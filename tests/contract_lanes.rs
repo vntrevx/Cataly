@@ -233,6 +233,50 @@ fn lane_opened_in_home_reopens_on_its_exact_file() {
     assert!(l.hub.stop().success());
 }
 
+#[test]
+fn interrupt_ends_the_turn_without_restarting_the_lane() {
+    if !enabled() {
+        return;
+    }
+    let mut l = Lanes::new();
+    l.start();
+    let key = "interrupt-lane";
+    l.open(key);
+    l.hub
+        .until(WAIT, || body_with(&l.model, "Work interrupt-lane"));
+    let before = l.record(key);
+    l.lane(
+        "send",
+        &json!({"key": key, "text": "SLOW interrupt this turn"}),
+    )
+    .unwrap();
+    l.hub
+        .until(WAIT, || body_with(&l.model, "SLOW interrupt this turn"));
+    l.lane("interrupt", &json!({"key": key})).unwrap();
+    let file = before["session_file"].as_str().unwrap();
+    l.hub.until(WAIT, || {
+        let contents = std::fs::read_to_string(file).ok()?;
+        let (_, after_prompt) = contents.split_once("SLOW interrupt this turn")?;
+        after_prompt.lines().skip(1).find_map(|line| {
+            let entry: Value = serde_json::from_str(line).ok()?;
+            (entry["message"]["stopReason"] == "aborted").then_some(())
+        })
+    });
+    l.lane(
+        "send",
+        &json!({"key": key, "text": "Continue after interruption"}),
+    )
+    .unwrap();
+    l.hub
+        .until(WAIT, || body_with(&l.model, "Continue after interruption"));
+    let after = l.record(key);
+    assert_eq!(after["state"], "running", "{after}");
+    for field in ["session_id", "session_file", "run_id"] {
+        assert_eq!(after[field], before[field], "{after}");
+    }
+    assert!(l.hub.stop().success());
+}
+
 /// Acceptance check 10 with stock OMP, and the lane start time and RSS per lane.
 #[test]
 fn hub_restart_brings_three_stock_lanes_back() {
@@ -389,28 +433,7 @@ fn update_resumes_the_lead_and_lanes_with_their_history() {
     let _ = old.wait();
     assert_eq!(hub_version(hub).as_deref(), Some(v2.as_str()));
 
-    let lead_after = hub.until(WAIT, || {
-        let v = lead(hub);
-        (v["phase"] == "live").then_some(v)
-    });
-    for field in ["session_id", "session_file"] {
-        assert_eq!(
-            lead_after["session"][field], lead_before["session"][field],
-            "{lead_after}"
-        );
-    }
-    for before in &lanes_before {
-        let key = before["key"].as_str().unwrap();
-        let after = l.record(key);
-        assert_eq!(after["session_id"], before["session_id"], "{after}");
-        assert_eq!(after["session_file"], before["session_file"], "{after}");
-        // The owner-held lane without a reopen intent stays down, its identity kept.
-        assert_eq!(after["live"], key == "u-1", "{after}");
-    }
-    assert_eq!(l.record("u-2")["state"], "held");
-    hub.until(WAIT, || {
-        (l.goal("u-1").as_deref() == Some("active")).then_some(())
-    });
+    assert_sessions_resumed(&l, &lead_before, &lanes_before);
 
     // The conversations came back: each next prompt carries the earlier turn.
     assert!(
@@ -427,7 +450,39 @@ fn update_resumes_the_lead_and_lanes_with_their_history() {
     .unwrap();
     let next = hub.until(WAIT, || body_with(&l.model, "HERON-2"));
     assert!(next.contains("Work u-1"), "the lane's history: {next}");
+
+    let out = run(hub, &command_link(hub), &["rollback", "--expect", V1]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(hub_version(hub).as_deref(), Some(V1));
+    assert_sessions_resumed(&l, &lead_before, &lanes_before);
     stop_hub(hub);
+}
+
+fn assert_sessions_resumed(l: &Lanes, lead_before: &Value, lanes_before: &[Value]) {
+    let lead = l.hub.until(WAIT, || {
+        let v = l.hub.json(&["lead", "status", "--json"]);
+        (v["phase"] == "live").then_some(v)
+    });
+    for field in ["session_id", "session_file"] {
+        assert_eq!(
+            lead["session"][field], lead_before["session"][field],
+            "{lead}"
+        );
+    }
+    for before in lanes_before {
+        let key = before["key"].as_str().unwrap();
+        let expected = if key == "u-1" { "running" } else { "held" };
+        let after = l.hub.until(WAIT, || {
+            let lane = l.record(key);
+            (lane["state"] == expected && lane["live"] == (key == "u-1")).then_some(lane)
+        });
+        for field in ["session_id", "session_file"] {
+            assert_eq!(after[field], before[field], "{after}");
+        }
+    }
+    l.hub.until(WAIT, || {
+        (l.goal("u-1").as_deref() == Some("active")).then_some(())
+    });
 }
 
 /// The text OMP returned to the model for each tool call it made, by tool name, over every request.

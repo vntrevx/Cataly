@@ -226,7 +226,13 @@ async fn answer(
         let _ = tx.send(chunk(&model, &role, None)).await;
         if let Some((name, args)) = text
             .lines()
-            .find_map(|l| l.trim().strip_prefix("CALL "))
+            // Discord quotes each line of the owner's message before sending it to OMP.
+            .find_map(|line| {
+                let line = line.trim();
+                line.strip_prefix("> ")
+                    .unwrap_or(line)
+                    .strip_prefix("CALL ")
+            })
             .and_then(|rest| rest.split_once(' '))
             .filter(|_| !after_tool)
         {

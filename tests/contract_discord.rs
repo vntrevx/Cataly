@@ -46,11 +46,18 @@ fn installed_omp() -> PathBuf {
 
 /// A hub whose lead runs stock OMP on the fake model and whose intake uses the fake Discord.
 fn hub(fake: &FakeDiscord, model: &FakeModel, discord_extra: &str) -> TestHub {
+    hub_with_lead_dir(fake, model, discord_extra, Some("work"))
+}
+
+fn hub_with_lead_dir(
+    fake: &FakeDiscord,
+    model: &FakeModel,
+    discord_extra: &str,
+    lead_dir: Option<&str>,
+) -> TestHub {
     let mut hub = TestHub::new("");
     let agent = hub.root.join("agent");
-    let work = hub.root.join("work");
     std::fs::create_dir_all(&agent).unwrap();
-    std::fs::create_dir_all(&work).unwrap();
     std::fs::write(
         agent.join("models.yml"),
         models_yml(model.port, &["primary"]),
@@ -59,11 +66,15 @@ fn hub(fake: &FakeDiscord, model: &FakeModel, discord_extra: &str) -> TestHub {
     hub.env.push(("PI_CODING_AGENT_DIR".into(), agent));
     let token = hub.private_file("token", "fake-token");
     fake.channel(CH, 0, None);
+    let cwd = lead_dir.map_or_else(String::new, |dir| {
+        let dir = hub.root.join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        format!("cwd = \"{}\"\n", dir.display())
+    });
     hub.write_config(&format!(
         "[omp]\npath = \"{}\"\n[sessions]\nextra_flags = [\"--no-skills\", \"--no-rules\", \"--no-context-files\"]\n\
-         [lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n{}{discord_extra}",
+         [lead]\nmodel = \"fake/primary\"\n{cwd}{}{discord_extra}",
         installed_omp().display(),
-        work.display(),
         fake.config(&token, OWNER, &[CH])
     ));
     hub
@@ -176,6 +187,55 @@ fn discord_requests_against_stock_omp() {
     assert!(
         stats["discord_wake_latency"]["count"].as_u64().unwrap() >= u64::try_from(wakes).unwrap()
     );
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn owner_message_restarts_a_home_lead_on_the_same_transcript() {
+    if !enabled() {
+        return;
+    }
+    let fake = FakeDiscord::start();
+    let model = FakeModel::start();
+    let mut hub = hub_with_lead_dir(&fake, &model, "", None);
+    hub.start();
+    settled(&hub);
+    let before = hub.json(&["lead", "status", "--json"])["session"].clone();
+    let source = 800_000_000_000_000_301u64;
+    fake.say(FakeDiscord::message(
+        CH,
+        source,
+        OWNER,
+        &format!("Restart the lead\nCALL cataly_lead {{\"op\":\"lead.restart\",\"message\":\"discord:{CH}/{source}\"}}"),
+    ));
+    // Fail with the tool response, rather than timing out on the restart event if admission fails.
+    let tool = hub.until(Duration::from_secs(10), || {
+        model.bodies().iter().find_map(|body| {
+            body["messages"]
+                .as_array()?
+                .iter()
+                .find_map(|msg| (msg["role"] == "tool").then(|| msg["content"].to_string()))
+        })
+    });
+    assert!(tool.contains("lead restart accepted"), "{tool}");
+    let result = hub.until(Duration::from_secs(15), || {
+        hub.events().into_iter().find(|event| {
+            event["kind"] == "owner.op"
+                && event["text"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("lead.restart"))
+        })
+    });
+    assert!(
+        result["text"].as_str().unwrap().ends_with("restarted"),
+        "{result}"
+    );
+    let after = hub.json(&["lead", "status", "--json"]);
+    assert_eq!(after["phase"], "live", "{after}");
+    assert_ne!(after["session"]["handle"], before["handle"], "{after}");
+    for field in ["session_id", "session_file", "cwd"] {
+        assert_eq!(after["session"][field], before[field], "{after}");
+    }
     assert!(hub.stop().success());
 }
 
