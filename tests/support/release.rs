@@ -99,10 +99,26 @@ pub fn bump(version: &str, by: u64) -> String {
 /// nested build drops the release workflow's variables: a variant with a release key compiled in
 /// would hold every test-signed update.
 pub fn variant(version: &str, broken: bool) -> PathBuf {
+    build_variant(version, broken, None)
+}
+
+/// For the owner update op, which starts its updater without the test shell's release key.
+pub fn variant_with_test_key(version: &str) -> PathBuf {
+    build_variant(version, false, Some(key_hex()))
+}
+
+fn build_variant(version: &str, broken: bool, key: Option<String>) -> PathBuf {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
     let out_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("install-variants");
     std::fs::create_dir_all(&out_dir).unwrap();
-    let name = format!("cataly-{version}{}", if broken { "-broken" } else { "" });
+    let suffix = if broken {
+        "-broken"
+    } else if key.is_some() {
+        "-test-key"
+    } else {
+        ""
+    };
+    let name = format!("cataly-{version}{suffix}");
     let lock = std::fs::File::create(out_dir.join(".lock")).unwrap();
     lock.lock().unwrap();
     let copy = out_dir.join(format!("src-{name}"));
@@ -130,16 +146,19 @@ pub fn variant(version: &str, broken: bool) -> PathBuf {
         return out;
     }
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-    let built = Command::new(cargo)
+    let mut command = Command::new(cargo);
+    command
         .args(["build", "--offline", "--bin", "cataly"])
         .current_dir(&copy)
         .env("CARGO_TARGET_DIR", out_dir.join("target"))
         // Without debug info a debug build stays under the 128 MiB binary bound (IR req. 9).
         .env("CARGO_PROFILE_DEV_DEBUG", "false")
         .env_remove("CATALY_RELEASE_KEY")
-        .env_remove("CATALY_COMMIT")
-        .status()
-        .unwrap();
+        .env_remove("CATALY_COMMIT");
+    if let Some(key) = key {
+        command.env("CATALY_RELEASE_KEY", key);
+    }
+    let built = command.status().unwrap();
     assert!(built.success(), "the {name} build failed");
     // Builds of older sources go; the new one appears whole or not at all.
     let _ = std::fs::remove_dir_all(&kept);

@@ -19,10 +19,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use support::discord::FakeDiscord;
+use support::github::FakeGithub;
 use support::model::{FakeModel, models_yml};
 use support::release::{
     V1, bump, command_link, hub_version, installed_hub, release, run, stop_hub, text,
-    trust_test_key, variant,
+    trust_test_key, variant_with_test_key,
 };
 use support::{BIN, TestHub};
 
@@ -359,21 +361,34 @@ fn body_with(model: &FakeModel, marker: &str) -> Option<String> {
         .find(|b| b.contains(marker))
 }
 
-/// A plain `cataly update` with live sessions in stock OMP: the new hub resumes the lead and the
-/// running lane on their exact session files with its goal still active, keeps the owner-held lane
-/// down with its identity (no reopen intent), carries each earlier turn into the next prompt, and
-/// the CLI says which sessions came back.
+/// An owner-requested update and a rollback with stock OMP: the lead and running lane resume
+/// on their exact session files, and the owner-held lane stays down with its identity.
 #[test]
 fn update_resumes_the_lead_and_lanes_with_their_history() {
+    const OWNER: &str = "400000000000000001";
+    const ROOM: &str = "600000000000000001";
     if !enabled() {
         return;
     }
-    let mut l = Lanes::with_config("[lead]\nmodel = \"fake/primary\"\ncwd = \"{work}\"\n");
+    let discord = FakeDiscord::start();
+    discord.channel(ROOM, 0, None);
+    let github = FakeGithub::start();
+    let mut l = Lanes::with_config(&format!(
+        "[lead]\nmodel = \"fake/primary\"\n[update]\napi_base = \"{}\"\ncheck = false\n",
+        github.base()
+    ));
+    let token = l.hub.private_file("discord-token", "fake-token");
+    let config = std::fs::read_to_string(l.hub.config_path()).unwrap();
+    l.hub.write_config(&format!(
+        "{config}{}",
+        discord.config(&token, OWNER, &[ROOM])
+    ));
     trust_test_key(&mut l.hub);
     let hub = &l.hub;
     let v2 = bump(V1, 1);
-    let r1 = release(&hub.root.join("r1"), &variant(V1, false), V1);
-    let r2 = release(&hub.root.join("r2"), &variant(&v2, false), &v2);
+    let r1 = release(&hub.root.join("r1"), &variant_with_test_key(V1), V1);
+    let r2 = release(&hub.root.join("r2"), &variant_with_test_key(&v2), &v2);
+    github.publish(&format!("v{v2}"), r2);
     // The installed bridge replaces the sandbox's own link.
     std::fs::remove_file(hub.root.join("agent/extensions/cataly.ts")).unwrap();
     let out = run(
@@ -418,20 +433,21 @@ fn update_resumes_the_lead_and_lanes_with_their_history() {
     .unwrap();
     let lanes_before: Vec<Value> = ["u-1", "u-2"].iter().map(|k| l.record(k)).collect();
 
-    let out = run(
-        hub,
-        &command_link(hub),
-        &["update", "--from", r2.to_str().unwrap()],
-    );
-    assert!(out.status.success(), "{}", text(&out));
-    let said = String::from_utf8_lossy(&out.stdout).into_owned();
-    eprintln!("cataly update: {said}");
+    let source = 800_000_000_000_000_101u64;
+    discord.say(FakeDiscord::message(
+        ROOM,
+        source,
+        OWNER,
+        &format!("Update Cataly\nCALL cataly_lead {{\"op\":\"update.install\",\"message\":\"discord:{ROOM}/{source}\"}}"),
+    ));
+    hub.until(WAIT, || {
+        (hub_version(hub).as_deref() == Some(v2.as_str())).then_some(())
+    });
+    assert!(old.wait().unwrap().success());
     assert!(
-        said.contains("lead를 이어서 열었습니다. lane 1개를 이어서 열었습니다: u-1."),
-        "{said}"
+        !github.seen().is_empty(),
+        "the update fetched its release from the test server"
     );
-    let _ = old.wait();
-    assert_eq!(hub_version(hub).as_deref(), Some(v2.as_str()));
 
     assert_sessions_resumed(&l, &lead_before, &lanes_before);
 
