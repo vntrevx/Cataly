@@ -193,6 +193,46 @@ fn open_report_claim_close_in_stock_omp() {
     assert!(l.hub.stop().success());
 }
 
+#[test]
+fn lane_opened_in_home_reopens_on_its_exact_file() {
+    if !enabled() {
+        return;
+    }
+    let mut l = Lanes::new();
+    l.start();
+    let home = std::fs::canonicalize(l.hub.root.join("home")).unwrap();
+    l.lane(
+        "open",
+        &json!({
+            "key": "home-lane",
+            "title": "Work in home",
+            "brief": "Do the work.",
+            "cwd": home,
+            "checks": [{ "kind": "command", "argv": ["true"] }],
+        }),
+    )
+    .unwrap();
+    let before = l.hub.until(WAIT, || {
+        let r = l.record("home-lane");
+        (r["live"] == true && r["state"] == "running").then_some(r)
+    });
+    assert_eq!(before["cwd"], json!(home));
+
+    // Park verifies the actual header's cwd against the lane record; reopen verifies it again.
+    l.lane("park", &json!({"key": "home-lane", "reason": "later"}))
+        .unwrap();
+    l.lane("reopen", &json!({"key": "home-lane", "note": "continue"}))
+        .unwrap();
+    let after = l.hub.until(WAIT, || {
+        let r = l.record("home-lane");
+        (r["live"] == true && r["state"] == "running").then_some(r)
+    });
+    for field in ["session_id", "session_file", "cwd"] {
+        assert_eq!(after[field], before[field], "{after}");
+    }
+    assert!(l.hub.stop().success());
+}
+
 /// Acceptance check 10 with stock OMP, and the lane start time and RSS per lane.
 #[test]
 fn hub_restart_brings_three_stock_lanes_back() {

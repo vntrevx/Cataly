@@ -2149,12 +2149,14 @@ mod tests {
         assert!(lane(&work).unwrap().is_some());
 
         if rustix::process::getuid().as_raw() != 0 {
+            // A shared /tmp (or its canonical target) is foreign-owned just like `/`.
             write(Path::new("/"));
-            assert_eq!(
-                exact(&file, &root, id, &Folder::Recorded(home.clone())).unwrap(),
-                None,
-                "a recorded folder another user owns"
-            );
+            assert!(matches!(
+                exact_checked(&file, &root, id, &Folder::Recorded(home.clone())),
+                Err(TranscriptError::Verification(
+                    VerificationCheck::WorkingDirectory
+                ))
+            ));
             write(&work);
         }
         let other =

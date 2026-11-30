@@ -523,6 +523,48 @@ fn lead_end_to_end_and_resume() {
     assert!(hub.stop().success());
 }
 
+#[test]
+fn lead_started_in_home_resumes_the_same_session() {
+    if !enabled() {
+        return;
+    }
+    let sandbox = Sandbox::new("lead-home");
+    let mut hub = TestHub::new("");
+    hub.env
+        .push(("PI_CODING_AGENT_DIR".into(), sandbox.root.join("agent")));
+    hub.write_config(&lead_config("fake/primary", None, ""));
+    hub.start();
+
+    let live = wait_lead(&hub, |v| v["phase"] == "live");
+    let file = Path::new(live["session"]["session_file"].as_str().unwrap());
+    let sent = hub.cli(&["lead", "send", "remember HOME-1"]);
+    assert!(sent.status.success(), "{sent:?}");
+    wait_lead(&hub, |v| {
+        v["sent"] == 0 && v["waiting"] == 0 && v["session"]["status"] == "idle"
+    });
+    wait_entry(file, "HOME-1");
+    let header: Value = std::fs::read_to_string(file)
+        .unwrap()
+        .lines()
+        .find_map(|line| {
+            let entry: Value = serde_json::from_str(line).unwrap();
+            (entry["type"] == "session").then_some(entry)
+        })
+        .unwrap();
+    let home = std::fs::canonicalize(hub.root.join("home")).unwrap();
+    let recorded = Path::new(header["cwd"].as_str().unwrap());
+    assert_eq!(std::fs::canonicalize(recorded).unwrap(), home);
+
+    // These are the same two operations lead.restart runs after the owner's reply.
+    assert_eq!(hub.json(&["lead", "stop", "--json"])["phase"], "stopped");
+    let again = hub.json(&["lead", "start", "--json"]);
+    assert_eq!(again["phase"], "live", "{again}");
+    for field in ["session_id", "session_file", "cwd"] {
+        assert_eq!(again["session"][field], live["session"][field], "{again}");
+    }
+    assert!(hub.stop().success());
+}
+
 /// The newest request body the fake model received whose text contains `marker`, as JSON text.
 fn body_with(model: &FakeModel, marker: &str) -> Option<String> {
     model

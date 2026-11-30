@@ -221,6 +221,7 @@ fn the_block_runs_omp_with_the_token_and_without_rpc_flags() {
     let pins: Vec<&str> = argv[exe - 2..exe].iter().map(String::as_str).collect();
     assert_eq!(pins, ["PI_PY=0", "PI_JS=0"]);
     assert!(!argv.iter().any(|a| a == "rpc-ui" || a == "--approval-mode"));
+    assert!(argv[exe + 1..].iter().any(|a| a == "--allow-home"));
     assert!(argv.iter().any(|a| a == "--model=fake/primary"));
     // What Tern 0.9.36 prints for `tern new tab --json`.
     let printed = br#"{"session": 1, "tab": 8589934593, "block": 8589934594}"#;

@@ -68,6 +68,9 @@ impl Launch<'_> {
         if rpc {
             argv.extend(["--mode", "rpc-ui"].map(String::from));
         }
+        // Keep the cwd picked by the hub even when it is home. OMP would otherwise move
+        // before writing the session header, leaving the recorded cwd wrong for exact resume.
+        argv.push("--allow-home".into());
         argv.extend([
             format!("--config={}", self.overlay.display()),
             format!("--model={}", self.model),
@@ -242,6 +245,7 @@ mod tests {
                 "--no-skills",
                 "--mode",
                 "rpc-ui",
+                "--allow-home",
                 "--config=/o.yml",
                 "--model=p/m",
                 "--thinking=low",
