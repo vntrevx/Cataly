@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use super::{Control, DeliverOutcome, Delivery, Status, Timing};
+use super::{Control, DeliverOutcome, Delivery, Snapshot, Status, Timing};
 use crate::omp::transcript::{self, Found};
 use crate::store::host::{
     Admit, Admitted, DeliveryRow, HANDOFF_PREFIX, HostDone, HostWrite, IN_DOUBT_NOTICE,
@@ -917,23 +917,32 @@ impl Mailbox {
     async fn check<S: Control>(&self, d: &DeliveryRow, session: Option<&S>) -> Check {
         let now = now_ms();
         let age = now - d.sent_ms;
-        let found = transcript::search(d.session_file.clone().into(), marker(&d.id)).await;
-        if found == Ok(Found::Yes) {
-            return Check::Delivered(age);
+        // While the process that took the batch runs, only the entry's presence decides (its
+        // absence proves nothing yet, see below): the search skips the proof of absence, which reads
+        // and parses the whole file, until that process is gone.
+        let holds = |s: &Snapshot| s.handle == d.handle && s.stop.is_none();
+        let mut found = None;
+        if session.is_some_and(|s| holds(&s.snapshot())) {
+            if transcript::present(d.session_file.clone().into(), marker(&d.id)).await == Ok(true) {
+                return Check::Delivered(age);
+            }
+        } else {
+            let full = transcript::search(d.session_file.clone().into(), marker(&d.id)).await;
+            if full == Ok(Found::Yes) {
+                return Check::Delivered(age);
+            }
+            found = Some(full);
         }
         let snapshot = session.map(Control::snapshot);
         // PATCH-01 rule 9: the ID in the file of the session now current, which is another one.
         if let Some(s) = &snapshot
             && let (Some(id), Some(file)) = (&s.session_id, &s.session_file)
             && *file != d.session_file
-            && transcript::search(file.clone().into(), marker(&d.id)).await == Ok(Found::Yes)
+            && transcript::present(file.clone().into(), marker(&d.id)).await == Ok(true)
         {
             return Check::Misdelivered(id.clone());
         }
-        if let Some(s) = snapshot
-            .as_ref()
-            .filter(|s| s.handle == d.handle && s.stop.is_none())
-        {
+        if let Some(s) = snapshot.as_ref().filter(|s| holds(s)) {
             // PATCH-01 rule 13: the user left the target session; the record waits for it.
             let left = s.session_id.as_ref().is_some_and(|id| *id != d.session_id);
             return if left && age < LEFT_KEEP_MS {
@@ -958,6 +967,10 @@ impl Mailbox {
         }
         // The process that held the batch is gone, so its file is final. On a worker it ended with
         // the connection, where the hub cannot see whether it took the batch: its file proves nothing.
+        let found = match found {
+            Some(found) => found,
+            None => transcript::search(d.session_file.clone().into(), marker(&d.id)).await,
+        };
         let absent = match found {
             Ok(Found::Absent) => Ok(()),
             Ok(Found::Yes) => return Check::Delivered(age),

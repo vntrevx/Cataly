@@ -577,6 +577,19 @@ pub(crate) enum Found {
 /// does not count. Absence needs every line of the file read and parsed within [`MARKER_BUDGET`].
 /// On an oversized file only the bounded tail is checked, which can prove presence, not absence.
 pub(crate) fn find_marker(path: &Path, marker: &str) -> Result<Found> {
+    marker_search(path, marker, true)
+}
+
+/// Whether a user entry of `path` carries `marker`: [`find_marker`]'s `Yes`, searched over the same
+/// parts of the file in the same order and budget, but without proving anything else, so lines
+/// that do not contain the marker are not parsed (and a search that `find_marker` would end on its
+/// time budget can finish). For a caller to which every other outcome means the same.
+fn has_marker(path: &Path, marker: &str) -> Result<bool> {
+    Ok(marker_search(path, marker, false)? == Found::Yes)
+}
+
+/// [`find_marker`]; with `proof` false, only `Yes` means anything.
+fn marker_search(path: &Path, marker: &str, proof: bool) -> Result<Found> {
     let started = Instant::now();
     let mut file = match read_only(path) {
         Ok(f) => f,
@@ -597,10 +610,10 @@ pub(crate) fn find_marker(path: &Path, marker: &str) -> Result<Found> {
         0
     };
     let mut scan = MarkerScan {
-        marker: marker.as_bytes(),
         text: marker,
         started,
         doubt: None,
+        proof,
     };
     if let Some(found) = scan.lines(&mut tail)? {
         return Ok(found);
@@ -621,10 +634,11 @@ pub(crate) fn find_marker(path: &Path, marker: &str) -> Result<Found> {
 /// One marker search: the first doubt is kept while the search goes on, since a later entry may
 /// still prove the marker there.
 struct MarkerScan<'a> {
-    marker: &'a [u8],
     text: &'a str,
     started: Instant,
     doubt: Option<String>,
+    /// Absence is to be proved: every line without the marker is checked to be JSON.
+    proof: bool,
 }
 
 impl MarkerScan<'_> {
@@ -658,7 +672,7 @@ impl MarkerScan<'_> {
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            if contains(&line, self.marker) {
+            if contains(&line, self.text) {
                 match serde_json::from_slice::<Value>(&line) {
                     Ok(entry) if user_text_has(&entry, self.text) => return Ok(Some(Found::Yes)),
                     Ok(_) => {}
@@ -667,7 +681,8 @@ impl MarkerScan<'_> {
                     }
                     Err(_) => self.doubt("the file ends inside an entry carrying the marker"),
                 }
-            } else if serde_json::from_slice::<serde::de::IgnoredAny>(&line).is_err() {
+            } else if self.proof && serde_json::from_slice::<serde::de::IgnoredAny>(&line).is_err()
+            {
                 self.doubt(if complete {
                     "an entry is not valid JSON"
                 } else {
@@ -682,8 +697,18 @@ impl MarkerScan<'_> {
     }
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
+/// Whether `needle` occurs in `haystack`: the standard library's substring search on a UTF-8 line
+/// (every line OMP writes), a byte-by-byte comparison on any other.
+fn contains(haystack: &[u8], needle: &str) -> bool {
+    !needle.is_empty()
+        && std::str::from_utf8(haystack).map_or_else(
+            |_| {
+                haystack
+                    .windows(needle.len())
+                    .any(|w| w == needle.as_bytes())
+            },
+            |text| text.contains(needle),
+        )
 }
 
 /// A user message, or the custom message the terminal runtime's bridge delivers (EXT req. 25), whose
@@ -1280,6 +1305,17 @@ pub(crate) async fn search(path: PathBuf, marker: String) -> Result<Found> {
         };
     }
     tokio::task::spawn_blocking(move || find_marker(&path, &marker))
+        .await
+        .map_err(|e| TranscriptError::Io(format!("search task: {e}")))?
+}
+
+/// Whether [`search`] would find `marker` (`Yes`), for a caller to which every other outcome
+/// means the same; a local file is searched without proving absence ([`has_marker`]).
+pub(crate) async fn present(path: PathBuf, marker: String) -> Result<bool> {
+    if crate::worker::split_remote(&path).is_some() {
+        return Ok(search(path, marker).await? == Found::Yes);
+    }
+    tokio::task::spawn_blocking(move || has_marker(&path, &marker))
         .await
         .map_err(|e| TranscriptError::Io(format!("search task: {e}")))?
 }
@@ -2193,11 +2229,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(find_marker(&path, "[cataly:aaa]").unwrap(), Found::Yes);
+        assert!(has_marker(&path, "[cataly:aaa]").unwrap());
         // A file that ends inside an entry proves nothing about a marker it does not show.
         assert!(matches!(
             find_marker(&path, "[cataly:bbb]").unwrap(),
             Found::Unknown(_)
         ));
+        // The assistant's echo is no entry carrying the marker, without a proof of absence too.
+        assert!(!has_marker(&path, "[cataly:bbb]").unwrap());
         let whole = fs::read_to_string(&path).unwrap();
         let complete = &whole[..=whole.rfind('\n').unwrap()];
         fs::write(&path, complete).unwrap();
@@ -2232,6 +2271,9 @@ mod tests {
         assert_eq!(find_marker(&path, "[cataly:old]").unwrap(), Found::Yes);
         assert_eq!(find_marker(&path, "[cataly:new]").unwrap(), Found::Yes);
         assert_eq!(find_marker(&path, "[cataly:none]").unwrap(), Found::Absent);
+        // The search without a proof of absence reads the head part too.
+        assert!(has_marker(&path, "[cataly:old]").unwrap());
+        assert!(!has_marker(&path, "[cataly:none]").unwrap());
         // The entry the tail starts inside is read whole by the head part.
         let edge = user(&format!("[cataly:edge] {}", "y".repeat(64)));
         let assistant = |text: &str| {
@@ -2248,6 +2290,7 @@ mod tests {
         .unwrap();
         assert_eq!(find_marker(&path, "[cataly:edge]").unwrap(), Found::Yes);
         assert_eq!(find_marker(&path, "[cataly:none]").unwrap(), Found::Absent);
+        assert!(has_marker(&path, "[cataly:edge]").unwrap());
     }
 
     /// An unparsable line, an entry over 8 MiB or a partial last entry leaves absence unknown; a
@@ -2262,6 +2305,8 @@ mod tests {
         };
         fs::write(&path, format!("{}\nnot json\n", user("[cataly:a] x"))).unwrap();
         assert_eq!(find_marker(&path, "[cataly:a]").unwrap(), Found::Yes);
+        assert!(has_marker(&path, "[cataly:a]").unwrap());
+        assert!(!has_marker(&path, "[cataly:b]").unwrap());
         assert!(
             matches!(find_marker(&path, "[cataly:b]").unwrap(), Found::Unknown(r) if r.contains("not valid JSON"))
         );

@@ -373,6 +373,13 @@
 
 ### Performance
 
+- Confirming that a running session took a written batch looks for the batch's marker in its
+  session file without also proving the marker absent, which read and parsed the whole file; the
+  full search runs once that process is gone, when absence decides. The marker scan also uses the
+  standard library's substring search. On a 45.8 MB lead transcript a check while the marker is
+  not there yet takes 268 → 41–46 ms of CPU, one that finds it near the end 46 → 8 ms (checks repeat
+  every 5 s, and shortly after each user message, until the batch is confirmed); a full search for
+  a session that is gone 268 → 94 ms.
 - Each headless session asks OMP for the events it acts on only (`set_event_filter`), so OMP no
   longer sends the streamed `message_update` and `tool_execution_update` frames, each repeating
   the message or output so far, which the hub read, parsed (about 5 ms of CPU per MB) and dropped.
