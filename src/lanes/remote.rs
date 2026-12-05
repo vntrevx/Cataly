@@ -360,7 +360,8 @@ impl<R: Runtime> Lanes<R> {
         {
             return;
         }
-        let Ok(rows) = self.env.store.read(|r| r.lanes(false)).await else {
+        // Only an open lane is brought back (`rec.open()` below).
+        let Ok(rows) = self.env.store.read(|r| r.lanes(true)).await else {
             return;
         };
         for row in rows {
