@@ -553,3 +553,37 @@ fn an_old_conversations_two_transcripts_do_not_hold_the_current_lead() {
     assert_eq!(current.row.unwrap().handle, "b");
     assert!(reads.lead_target(Some("A")).unwrap().hold.is_some());
 }
+
+/// A lane holding a receipt's handle retains it, found through the handle index even beside a
+/// record that is not JSON; without such a lane every record is read, and an unreadable one is
+/// still an error (the receipt is kept), as before.
+#[test]
+fn a_lane_record_retains_its_receipt_beside_an_unreadable_one() {
+    let db = database();
+    for (key, record) in [("broken", "{not json"), ("holder", r#"{"handle":"kept"}"#)] {
+        db.execute(
+            "INSERT INTO lanes(key,state,opened_ms,revision,record) VALUES(?1,'closed',0,1,?2)",
+            [key, record],
+        )
+        .unwrap();
+    }
+    let plan = db
+        .prepare(&format!("EXPLAIN QUERY PLAN {STARTUP_REFERENCED}"))
+        .unwrap()
+        .query_map(rusqlite::params!["x", None::<String>, 1], |row| {
+            row.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+        .join("; ");
+    assert!(plan.contains("USING INDEX lanes_handle"), "{plan}");
+    let reads = Reads(db);
+    assert!(reads.startup_referenced("kept", None, 1).unwrap());
+    assert!(reads.startup_referenced("other", None, 1).is_err());
+    reads
+        .0
+        .execute("DELETE FROM lanes WHERE key = 'broken'", [])
+        .unwrap();
+    assert!(!reads.startup_referenced("other", None, 1).unwrap());
+}

@@ -235,7 +235,8 @@ impl Reads {
         })
     }
 
-    /// Current/pinned bindings, any lane record and the episode containing an attempt retain it.
+    /// Current/pinned bindings, any lane record and the episode containing an attempt retain it
+    /// ([`STARTUP_REFERENCED`]).
     pub(crate) fn startup_referenced(
         &self,
         handle: &str,
@@ -243,14 +244,24 @@ impl Reads {
         created_ms: i64,
     ) -> rusqlite::Result<bool> {
         self.0.query_row(
-            "SELECT EXISTS(SELECT 1 FROM lead_bindings WHERE handle = ?1) \
-             OR EXISTS(SELECT 1 FROM lanes WHERE json_extract(record, '$.handle') = ?1) \
-             OR EXISTS(SELECT 1 FROM startup_episodes WHERE session_id = ?2 AND started_ms <= ?3)",
+            STARTUP_REFERENCED,
             params![handle, session, created_ms],
             |r| r.get(0),
         )
     }
 }
+
+/// Whether a startup receipt's handle is still referenced. A binding, or a lane found in the
+/// `lanes_handle` index (every lane keeps its run's receipt), answers first; only without one are
+/// all lane records read. `CASE` makes that order sure: whether `OR` skips its right side once the
+/// left is true differs between SQLite versions.
+const STARTUP_REFERENCED: &str = "SELECT CASE WHEN EXISTS(SELECT 1 FROM lead_bindings WHERE handle = ?1) \
+         OR EXISTS(SELECT 1 FROM lanes \
+                   WHERE json_valid(record) AND json_extract(record, '$.handle') = ?1) \
+     THEN 1 \
+     ELSE EXISTS(SELECT 1 FROM lanes WHERE json_extract(record, '$.handle') = ?1) \
+         OR EXISTS(SELECT 1 FROM startup_episodes WHERE session_id = ?2 AND started_ms <= ?3) \
+     END";
 
 #[cfg(test)]
 #[path = "anchor_tests.rs"]
