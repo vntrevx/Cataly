@@ -373,6 +373,9 @@
 
 ### Performance
 
+- A work session's turn start and end no longer rewrite its record when nothing in it changed:
+  with the fake OMP, a message to a running work session took 6 store commits (each a durable
+  `fsync`), now 2; its record was rewritten 4 times unchanged, now not at all.
 - Each headless session asks OMP for the events it acts on only (`set_event_filter`), so OMP no
   longer sends the streamed `message_update` and `tool_execution_update` frames, each repeating
   the message or output so far, which the hub read, parsed (about 5 ms of CPU per MB) and dropped.

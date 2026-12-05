@@ -446,16 +446,36 @@ impl<R: Runtime> Lanes<R> {
 
     /// Writes bookkeeping only (no revision change); a lane that moved on is left alone.
     async fn keep(&self, key: &str, f: impl FnOnce(&mut Record)) {
+        self.keep_if(key, |r| {
+            f(r);
+            true
+        })
+        .await;
+    }
+
+    /// [`Lanes::keep`] for a change `f` may find already made: it returns whether it changed the
+    /// record, and nothing is written when it did not.
+    async fn keep_if(&self, key: &str, f: impl FnOnce(&mut Record) -> bool) {
         let Ok(_turn) = self.turn(key).await else {
             return;
         };
-        self.keep_locked(key, f).await;
+        self.keep_locked_if(key, f).await;
     }
 
     /// [`Lanes::keep`] for a caller that holds the lane's turn.
     async fn keep_locked(&self, key: &str, f: impl FnOnce(&mut Record)) {
+        self.keep_locked_if(key, |r| {
+            f(r);
+            true
+        })
+        .await;
+    }
+
+    async fn keep_locked_if(&self, key: &str, f: impl FnOnce(&mut Record) -> bool) {
         if let Ok((mut rec, rev)) = self.load(key).await {
-            f(&mut rec);
+            if !f(&mut rec) {
+                return;
+            }
             if let Err(e) = self.save(&rec, Some(rev), None).await {
                 log::warn(
                     "lane bookkeeping not saved",
@@ -2415,6 +2435,38 @@ mod tests {
             lanes.load(&rec.key).await.unwrap().0.worktrees,
             Vec::<String>::new()
         );
+    }
+
+    /// Bookkeeping that finds its change already made (a turn start of a running lane, the idle
+    /// reset of a lane never noticed active) writes nothing; a real change is written once.
+    #[tokio::test]
+    async fn bookkeeping_without_a_change_writes_nothing() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("keep-unchanged");
+        let (lanes, rec) = registration_lane(store, &dir).await;
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE lane_writes (key TEXT NOT NULL);
+             CREATE TRIGGER count_lane_writes AFTER UPDATE ON lanes
+             BEGIN INSERT INTO lane_writes VALUES (new.key); END;",
+        )
+        .unwrap();
+        let writes = || -> i64 {
+            db.query_row("SELECT count(*) FROM lane_writes", [], |r| r.get(0))
+                .unwrap()
+        };
+        lanes
+            .keep_if(&rec.key, |r| {
+                std::mem::replace(&mut r.watch.active_noticed, false)
+            })
+            .await;
+        assert_eq!(writes(), 0);
+        lanes
+            .keep_if(&rec.key, |r| {
+                !std::mem::replace(&mut r.watch.active_noticed, true)
+            })
+            .await;
+        assert_eq!(writes(), 1);
+        assert!(lanes.load(&rec.key).await.unwrap().0.watch.active_noticed);
     }
 
     /// Closed lanes leave no turn lock behind, and a lock in use is never replaced.

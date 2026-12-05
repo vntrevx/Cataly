@@ -650,11 +650,12 @@ impl<R: Runtime> Lanes<R> {
             match event {
                 SessionEvent::TurnStarted => {
                     let mut tell = false;
-                    self.keep(&key, |r| {
+                    self.keep_if(&key, |r| {
                         if r.state == State::Held && !r.watch.active_noticed && r.intent.is_none() {
                             r.watch.active_noticed = true;
                             tell = true;
                         }
+                        tell
                     })
                     .await;
                     if tell {
@@ -667,7 +668,10 @@ impl<R: Runtime> Lanes<R> {
                 | SessionEvent::Settled { .. } => {
                     let idle = idle_after_readback(&*session).await;
                     if idle {
-                        self.keep(&key, |r| r.watch.active_noticed = false).await;
+                        self.keep_if(&key, |r| {
+                            std::mem::replace(&mut r.watch.active_noticed, false)
+                        })
+                        .await;
                     }
                     self.flush_inbox(&key, &session, false).await;
                     self.nudge.notify_one();
