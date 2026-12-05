@@ -373,6 +373,9 @@
 
 ### Performance
 
+- A Discord answer other than a 429 is no longer parsed a second time to look for the global rate
+  limit flag: one parse less for every REST answer, about 0.55 ms of CPU for a 100-message history
+  page (catch-up reads at least one per room).
 - Each headless session asks OMP for the events it acts on only (`set_event_filter`), so OMP no
   longer sends the streamed `message_update` and `tool_execution_update` frames, each repeating
   the message or output so far, which the hub read, parsed (about 5 ms of CPU per MB) and dropped.

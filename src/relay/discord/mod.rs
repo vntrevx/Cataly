@@ -360,12 +360,16 @@ impl Rest {
                 .routes
                 .insert(route.to_string(), Instant::now() + after);
         }
+        // Only a 429 sets the global limit: no other answer's body is parsed here.
+        if resp.status != 429 {
+            return;
+        }
         let global = resp.header("x-ratelimit-global") == Some("true")
             || serde_json::from_slice::<Value>(&resp.body)
                 .ok()
                 .and_then(|v| v.get("global").and_then(Value::as_bool))
                 == Some(true);
-        if resp.status == 429 && global {
+        if global {
             let after = seconds("retry-after").unwrap_or(Duration::from_secs(1));
             limits.global = Some(Instant::now() + after);
         }
@@ -1433,6 +1437,59 @@ fn cache_type(cache: &mut HashMap<Snowflake, u64>, id: Snowflake, kind: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A route's bucket follows every answer; only a 429, global by its header or its body, sets
+    /// the global limit.
+    #[test]
+    fn only_a_global_429_sets_the_global_limit() {
+        use hyper::body::Bytes;
+        use hyper::header::HeaderMap;
+        let rest = Rest::new(Base::parse("http://127.0.0.1:1").unwrap(), "t", None).unwrap();
+        let answer = |status: u16, headers: &[(&'static str, &'static str)], body: &str| {
+            let mut map = HeaderMap::new();
+            for (name, value) in headers {
+                map.insert(*name, HeaderValue::from_static(value));
+            }
+            Response {
+                status,
+                headers: map,
+                body: Bytes::from(body.to_string()),
+            }
+        };
+        let global = || rest.limits.lock().unwrap().global.is_some();
+        let spent = [
+            ("x-ratelimit-remaining", "0"),
+            ("x-ratelimit-reset-after", "5"),
+        ];
+        rest.observe(
+            "GET channels/messages",
+            &answer(200, &spent, r#"{"global":true}"#),
+        );
+        assert!(
+            rest.limits
+                .lock()
+                .unwrap()
+                .routes
+                .contains_key("GET channels/messages")
+        );
+        assert!(!global());
+        rest.observe(
+            "r",
+            &answer(429, &[("retry-after", "1")], r#"{"global":false}"#),
+        );
+        assert!(!global());
+        rest.observe(
+            "r",
+            &answer(429, &[("retry-after", "1")], r#"{"global":true}"#),
+        );
+        assert!(global());
+        rest.limits.lock().unwrap().global = None;
+        rest.observe(
+            "r",
+            &answer(429, &[("x-ratelimit-global", "true")], "not json"),
+        );
+        assert!(global());
+    }
 
     #[test]
     fn channel_type_cache_is_bounded() {
