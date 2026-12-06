@@ -6,6 +6,8 @@
 //! the read-only `model.resolve` (HOST req. 27). It never changes the model or the effort; a
 //! terminal session's other commands stay with its port.
 
+mod calls;
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -20,13 +22,12 @@ use crate::omp::launch::Target;
 use crate::proto::Response;
 use crate::sys::now_ms;
 use crate::{log, proto::ToolCapabilities};
+pub(crate) use calls::{Answer, Begun, Caller, Calls, Outcome};
 
 /// A launch token is good for one hello identity within this time of the launch.
 const TOKEN_LIFE_MS: i64 = 10 * 60 * 1000;
 /// Tokens kept at most (a hub starts few sessions).
 const TOKENS_MAX: usize = 64;
-/// Tool answers kept per hub for repeated call IDs (EXT req. 18).
-const ANSWERS_MAX: usize = 256;
 /// Session processes kept at most, oldest dropped first (a hub starts few sessions).
 const PIDS_MAX: usize = 256;
 /// Bridge links kept at most. Every session start (a lead restart, each lane) gets a new handle, so
@@ -84,7 +85,6 @@ struct PendingQuery {
 struct Inner {
     tokens: HashMap<String, Issued>,
     links: HashMap<String, Link>,
-    answers: VecDeque<(String, String)>,
     /// The control port of each terminal-runtime session (DESIGN 4.3).
     ports: HashMap<String, Arc<super::tern::Port>>,
     /// Session processes; a revoked role stays as `None` so its children cannot become the owner.
@@ -104,6 +104,8 @@ pub(crate) struct Links {
     inner: Mutex<Inner>,
     /// Wakes a query waiting for its session's bridge to connect.
     arrived: Notify,
+    /// The tool calls forwarded in this hub run.
+    calls: Calls,
 }
 
 impl std::fmt::Debug for Links {
@@ -463,23 +465,9 @@ impl Links {
         reports
     }
 
-    /// The answer already given to a tool call ID, so a retry does nothing twice (EXT req. 18).
-    pub(crate) fn answered(&self, call: &str) -> Option<String> {
-        self.lock()
-            .answers
-            .iter()
-            .find(|(c, _)| c == call)
-            .map(|(_, a)| a.clone())
-    }
-
-    pub(crate) fn remember(&self, call: &str, answer: &str) {
-        let mut inner = self.lock();
-        if inner.answers.len() >= ANSWERS_MAX {
-            inner.answers.pop_front();
-        }
-        inner
-            .answers
-            .push_back((call.to_string(), answer.to_string()));
+    /// The tool calls forwarded in this hub run (EXT req. 18).
+    pub(crate) fn calls(&self) -> &Calls {
+        &self.calls
     }
 
     /// Records the OMP process of a session, so a control connection from it or from one of its
@@ -538,8 +526,6 @@ mod tests {
         assert!(links.view("h1").connected);
         links.disconnect("h1", "k1");
         assert!(!links.view("h1").connected);
-        links.remember("c1", "done");
-        assert_eq!(links.answered("c1").as_deref(), Some("done"));
         links.adopt(40, "h1", Role::Lead);
         links.adopt(50, "h2", Role::Lane);
         assert_eq!(

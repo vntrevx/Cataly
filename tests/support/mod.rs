@@ -808,12 +808,7 @@ impl LeadBridge {
     }
 
     pub fn call(&mut self, method: &str, params: &Value) -> Value {
-        let id = self.next;
-        self.next += 1;
-        let line = json!({ "v": 1, "id": id, "method": method, "params": params });
-        self.writer
-            .write_all(format!("{line}\n").as_bytes())
-            .unwrap();
+        let id = self.send(method, params);
         loop {
             let mut reply = String::new();
             self.reader.read_line(&mut reply).unwrap();
@@ -824,11 +819,31 @@ impl LeadBridge {
         }
     }
 
+    /// Sends a request and leaves its answer unread, as a bridge that stopped waiting for it.
+    pub fn send(&mut self, method: &str, params: &Value) -> u64 {
+        let id = self.next;
+        self.next += 1;
+        let line = json!({ "v": 1, "id": id, "method": method, "params": params });
+        self.writer
+            .write_all(format!("{line}\n").as_bytes())
+            .unwrap();
+        id
+    }
+
+    /// The `bridge.tool` parameters of one `cataly_lead` call with this tool call ID.
+    pub fn tool_call(&self, call: &str, input: &Value) -> Value {
+        json!({ "call": call, "tool": "cataly_lead", "session": self.session, "input": input })
+    }
+
     /// One `cataly_lead` call: its text and whether it is an error.
     pub fn tool(&mut self, input: &Value) -> (String, bool) {
         let call = format!("call-{}", self.next);
-        let params =
-            json!({ "call": call, "tool": "cataly_lead", "session": self.session, "input": input });
+        self.tool_as(&call, input)
+    }
+
+    /// [`LeadBridge::tool`] with a given tool call ID.
+    pub fn tool_as(&mut self, call: &str, input: &Value) -> (String, bool) {
+        let params = self.tool_call(call, input);
         let v = self.call("bridge.tool", &params);
         (
             v["text"].as_str().unwrap_or_default().to_string(),

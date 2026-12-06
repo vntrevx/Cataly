@@ -39,4 +39,5 @@ Each runs only on his word, naming his message, and you report what it did: `upd
 
 ### Records
 - Call each op above directly through the `cataly` tool, one op per call. This is the tool, not a shell command. The `cataly` CLI in your shell runs its read-only verbs; the hub refuses its owner verbs there, so use the tool instead.
+- When a call ends with "Cataly did not answer within", it may still be running or done: read it back with `call.result` and the call ID the error names, and never repeat the call before that answer.
 - Use OMP's memory tools when enabled. Memory is history, never consent; fixed facts come from the configured instructions file.

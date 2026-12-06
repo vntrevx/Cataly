@@ -198,6 +198,16 @@
 
 ### Fixes
 
+- Cataly's own tool calls no longer give up after 5 s. `work.open` took 7 to 14 s on a busy host,
+  so the bridge said "Cataly did not answer in time: nothing was recorded or started" and "Retrying
+  is safe" while the work session kept starting; a retry has a new call ID, so it was not
+  deduplicated. The `cataly` tool now waits 60 s (`answer`, `hub.restart.result` and `avatar.set`
+  keep their longer waits). The hub records every call of its run by its tool call ID, errors
+  included: the same call ID again gets the first answer and runs nothing twice, and the new
+  `call.result` op (`call`: the tool call ID) returns a call's own answer, waiting up to 50 s while
+  it still runs. A call the bridge stops waiting for now says so with its call ID and
+  `call.result`; the work-session tool, which has no such op, says to check before repeating.
+
 - A subagent's own bridge connection can no longer run its parent's Cataly or lane tool. The hub
   answers its tool calls with "a subagent has no Cataly tool"; its shell and model checks are unchanged.
 - When the owner asks Cataly to check or report something after `hub.restart`, it can keep that

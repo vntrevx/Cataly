@@ -21,6 +21,7 @@ use tokio::sync::mpsc;
 use super::socket::{Line, read_line};
 use super::{Hub, shell_rule};
 use crate::host::Role;
+use crate::host::bridge::{Answer, Begun, Caller, Outcome};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
 use crate::omp::tools::{LANE_BRIDGE, LANE_BRIDGE_LEGACY, LEAD_BRIDGE, LEAD_BRIDGE_LEGACY};
@@ -803,12 +804,28 @@ async fn tool(hub: &Arc<Hub>, lane: Option<(&str, &str)>, params: &Value) -> Val
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    if !call.is_empty()
-        && let Some(text) = hub.links.answered(&call)
-    {
-        return json!({ "text": text });
-    }
     let input = params.get("input").cloned().unwrap_or(Value::Null);
+    let op = p::OP.text(&input).unwrap_or_default();
+    // A lookup is not a call to look up, and a call without an ID cannot be looked up.
+    let running = if call.is_empty() || op == super::tool::CALL_RESULT {
+        None
+    } else {
+        let caller = lane.map_or(Caller::Lead, |(handle, _)| Caller::Lane(handle.into()));
+        match hub.links.calls().begin(&caller, &call, op) {
+            Begun::New(running) => Some(running),
+            // The same call ID again runs nothing twice: it gets the first call's answer.
+            Begun::Again(seen) => {
+                return match seen.wait(None).await {
+                    Outcome::Done(Answer { text, error }) => {
+                        json!({ "text": text, "error": error })
+                    }
+                    Outcome::Running | Outcome::Lost => {
+                        json!({ "text": super::tool::lost(&call, op), "error": true })
+                    }
+                };
+            }
+        }
+    };
     let result = match lane {
         Some((handle, session)) => {
             hub.lanes
@@ -825,8 +842,11 @@ async fn tool(hub: &Arc<Hub>, lane: Option<(&str, &str)>, params: &Value) -> Val
         Ok(text) => (text, false),
         Err(text) => (text, true),
     };
-    if !call.is_empty() && !error {
-        hub.links.remember(&call, &text);
+    if let Some(running) = running {
+        running.finish(Answer {
+            text: text.clone(),
+            error,
+        });
     }
     json!({ "text": text, "error": error })
 }

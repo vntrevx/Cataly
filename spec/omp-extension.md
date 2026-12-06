@@ -205,11 +205,14 @@ logic can move to Rust, leaving the extension as a forwarder.
     main agent gets the report tool; subagents and role-less sessions get neither. Visibility is re-applied on every
     session transition, and any of the extension's tools found active in a subagent is removed.
 18. Each tool call is forwarded to the daemon with the session ID, agent ID and tool call ID, and the daemon's
-    answer text is returned unchanged. Timeout: 10 s for the report tool, 5 s for the background-job tool, except that an
-    operation the daemon lists with its own wait in the tool definition (`op_timeout_ms`) gets that wait: `answer` waits
-    for the messenger's post, up to 150 s. On
-    timeout or disconnect the tool returns an error stating that nothing was recorded or started, unless the
-    daemon later reports otherwise; a retry is safe because the daemon deduplicates by tool call ID.
+    answer text is returned unchanged. Timeout: the tool's own wait from its definition (`timeout_ms`: 60 s for
+    the background-job tool, 10 s for the report tool, 5 s when none is given), except that an operation the
+    daemon lists with its own wait (`op_timeout_ms`) gets that wait: `answer` waits for the messenger's post,
+    up to 150 s. The daemon records every call by its tool call ID for its run: the same call ID again gets the
+    first call's answer and runs nothing twice. On timeout or disconnect the call may still be running or done
+    in the daemon. When the definition names a `result_op` (the background-job tool's `call.result`), the
+    error names the call ID and that op, which returns the call's own answer, waiting while it still runs;
+    otherwise the error says to check what the call would change before repeating it.
 19. The extension never checks lane registration, run identity or ownership for a report. The daemon does, based
     on the connection's accepted identity (evidence-reporting requirement 3).
 20. The goal tool is not managed by the extension. The daemon sets the lane's goal through OMP's goal feature at

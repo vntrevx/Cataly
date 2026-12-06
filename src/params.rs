@@ -380,6 +380,8 @@ params! {
     EXPIRES_HOURS: "expires_hours", Type::Number, "a queued launch expires after this many hours", [Lead], false;
     /// The request ID.
     REQUEST_ID: "request_id", Type::Text, "a request ID: one open per ID", [Lead], false;
+    /// One of Cataly's own tool calls.
+    CALL: "call", Type::Text, "call.result: the tool call ID of your own call the tool gave up waiting for", [Lead], false;
     /// A repository.
     REPO: "repo", Type::Text, "the repository, as owner/name; worker.add: its origins, comma-separated", [Lead], false;
     /// A pull request.

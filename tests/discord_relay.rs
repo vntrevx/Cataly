@@ -4699,6 +4699,52 @@ fn the_lead_answers_the_owner_with_files_once() {
     assert!(hub.stop().success());
 }
 
+/// A lead call the bridge stopped waiting for is read back by its tool call ID (EXT req. 18): the
+/// lookup waits for the running call and gives its own answer, the same call ID again posts
+/// nothing twice, and a call that never reached the hub is named as such.
+#[test]
+fn a_call_the_bridge_stopped_waiting_for_is_read_back_by_its_id() {
+    let fake = FakeDiscord::start();
+    let mut hub = tool_hub(&fake, &[]);
+    hub.start();
+    ready(&hub);
+    let source = ask_tool_lead(&hub, &fake, 800_000_000_000_000_461, "slow post");
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let answer = json!({ "op": "answer", "message": format!("discord:{CH}/{source}"),
+        "text": "posted late" });
+    // Discord takes the post but holds its answer, so the call runs on past the bridge's wait.
+    let held = fake.hold_create(CH);
+    let slow = lead.tool_call("toolu_slow", &answer);
+    lead.send("bridge.tool", &slow);
+    fake.wait(WAIT, |f| {
+        f.creates()
+            .into_iter()
+            .find(|c| c.body["content"] == "posted late")
+    });
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        drop(held);
+    });
+    let read_back = json!({ "op": "call.result", "call": "toolu_slow" });
+    let (said, error) = lead.tool_as("toolu_lookup", &read_back);
+    release.join().unwrap();
+    assert!(!error && said.contains("posted as its reply"), "{said}");
+    let (again, error) = lead.tool_as("toolu_slow", &answer);
+    assert_eq!((again.as_str(), error), (said.as_str(), false));
+    let (said_twice, _) = lead.tool_as("toolu_lookup_2", &read_back);
+    assert_eq!(said_twice, said);
+    assert_eq!(fake.creates().len(), 1, "{:?}", fake.creates());
+    let (unknown, error) = lead.tool_as(
+        "toolu_lookup_3",
+        &json!({ "op": "call.result", "call": "toolu_never_sent" }),
+    );
+    assert!(
+        error && unknown.contains("no call toolu_never_sent reached Cataly"),
+        "{unknown}"
+    );
+    assert!(hub.stop().success());
+}
+
 /// OPC req. 66 for `answer`: the answer and a follow-up are masked before they are stored, and the
 /// same text again is still recognized as the same answer.
 #[test]
