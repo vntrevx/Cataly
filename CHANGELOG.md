@@ -85,7 +85,8 @@
 - Browser and computer use are on by default. The lead and lanes now have OMP's `eval` tool
   (where OMP's `browser` and `computer` helpers run), and every eval run waits for your
   approval; nothing runs eval without it. Set `eval = "deny"` under `[lead]` or `[lanes]` to turn
-  it off again. The setting takes effect when the hub restarts.
+  it off again, or `eval = "allow"` to let your own OMP approval settings decide instead. The
+  setting takes effect when the hub restarts.
 - The lead now does most work itself, with OMP's subagents for parallel parts. It opens a lane
   in its own thread only when you want the work in a thread, when it needs another PC, or for long
   repository work that should outlast a restart. Ask for a thread and you get one as before.
@@ -190,6 +191,13 @@
   subagents cannot answer an approval, so their eval calls are refused. Look-only lanes never
   have eval. With `deny`, eval is hidden and refused as before, and the lead and lanes know to
   tell you how to turn it on. `cataly setup` shows the setting in its summary.
+- `eval = "allow"` under `[cataly]` or `[work]` (each on its own): eval is on and Cataly sets no
+  approval for it, so each cell follows your own OMP approval settings like a `bash` call. Under
+  OMP's default (`yolo`) cells run without asking; `tools.approval.eval: prompt` in your OMP config
+  brings the approval back, and a work session's eval approval stays yours alone. A work session's
+  subagents run eval under the same settings. Look-only work sessions still never have eval. Rule 0
+  and the shell veto never see eval code, so with `allow` under OMP's default nothing checks a cell before it runs.
+  `cataly setup` and `cataly config check` know the new value.
 - Each launch now reads its `PI_PY`/`PI_JS` pins from the overlay file it names, so the pins always
   match that overlay, also on Tern and workers.
 

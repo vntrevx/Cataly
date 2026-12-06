@@ -2305,7 +2305,7 @@ mod tests {
     #[test]
     fn worker_env_ends_with_the_policy_pins() {
         use crate::omp::tools::{Eval, Role as ToolRole};
-        for (eval, value) in [(Eval::Deny, "0"), (Eval::Ask, "1")] {
+        for (eval, value) in [(Eval::Deny, "0"), (Eval::Ask, "1"), (Eval::Allow, "1")] {
             for role in [ToolRole::Lead, ToolRole::Lane] {
                 let overlay = crate::omp::launch::overlay(None, role, eval);
                 let pins = crate::omp::launch::pins(overlay.to_string().as_bytes()).unwrap();

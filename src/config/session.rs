@@ -134,7 +134,8 @@ pub(crate) struct LeadSettings {
     pub(crate) answers: Answers,
     /// Who takes the owner's messages in a lane's thread.
     pub(crate) lane_threads: LaneThreads,
-    /// The lead's eval setting: `ask` (default) holds every cell for the owner, `deny` hides eval.
+    /// The lead's eval setting: `ask` (default) holds every cell for the owner, `allow` leaves each
+    /// cell to the owner's OMP approvals, `deny` hides eval.
     pub(crate) eval: Eval,
     /// Owner messages that stop the current turn of the room's session instead of reaching it,
     /// lowercased; empty (the default) turns the stop off.
@@ -250,14 +251,15 @@ fn lane_threads(
     }
 }
 
-/// `[cataly] eval` and `[work] eval`: `ask` (the default) or `deny`. An invalid value refuses the
-/// whole file, so neither is ever guessed.
+/// `[cataly] eval` and `[work] eval`: `ask` (the default), `allow` or `deny`. An invalid value
+/// refuses the whole file, so none is ever guessed.
 pub(super) fn eval(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> Eval {
     match s.string(errors, "eval") {
         None | Some("ask") => Eval::Ask,
+        Some("allow") => Eval::Allow,
         Some("deny") => Eval::Deny,
         Some(_) => {
-            errors.push(s.error("eval", "expected ask or deny"));
+            errors.push(s.error("eval", "expected ask, allow or deny"));
             Eval::Deny
         }
     }
@@ -536,7 +538,12 @@ mod tests {
         assert_eq!(config.lead.as_ref().unwrap().eval, Eval::Ask);
         let deny = crate::config::parse("[lead]\nmodel = \"p/m\"\neval = \"deny\"\n").unwrap();
         assert_eq!(deny.lead.unwrap().eval, Eval::Deny);
-        for bad in ["\"allow\"", "\"yolo\"", "true"] {
+        let allow = crate::config::parse("[lead]\nmodel = \"p/m\"\neval = \"allow\"\n").unwrap();
+        assert_eq!(allow.lead.unwrap().eval, Eval::Allow);
+        let current =
+            crate::config::parse("[cataly]\nmodel = \"p/m\"\neval = \"allow\"\n").unwrap();
+        assert_eq!(current.lead.unwrap().eval, Eval::Allow);
+        for bad in ["\"Allow\"", "\"yolo\"", "\"prompt\"", "true"] {
             let errors = crate::config::parse(&format!("[lead]\nmodel = \"p/m\"\neval = {bad}\n"))
                 .unwrap_err();
             assert!(errors.iter().any(|e| e.path == "lead.eval"), "{bad}");

@@ -653,17 +653,24 @@ fn lead(planned: &Config, mut text: String, items: &mut Vec<Item>) -> Result<Str
 fn eval_item(planned: &Config) -> Item {
     use crate::omp::tools::Eval;
     let lead = planned.lead.as_ref().map_or_default(|l| l.eval);
-    let state = match (lead, planned.lanes.eval) {
-        (Eval::Ask, Eval::Ask) => "on, each run needs your approval",
-        (Eval::Ask, Eval::Deny) => {
-            "on for Cataly, off for work sessions; each run needs your approval"
-        }
-        (Eval::Deny, Eval::Ask) => {
-            "on for work sessions, off for Cataly; each run needs your approval"
-        }
-        (Eval::Deny, Eval::Deny) => "off; `eval = \"ask\"` under [cataly] or [work] turns it on",
+    let state = |eval| match eval {
+        Eval::Ask => "on, each run needs your approval",
+        Eval::Allow => "on, each run follows your OMP approval settings",
+        Eval::Deny => "off",
     };
-    Item::new("eval", format!("browser/computer use: {state}"), false)
+    let shown = if lead == planned.lanes.eval {
+        match lead {
+            Eval::Deny => "off; `eval = \"ask\"` under [cataly] or [work] turns it on".to_string(),
+            _ => state(lead).to_string(),
+        }
+    } else {
+        format!(
+            "Cataly {}; work sessions {}",
+            state(lead),
+            state(planned.lanes.eval)
+        )
+    };
+    Item::new("eval", format!("browser/computer use: {shown}"), false)
 }
 
 /// The home backup: kept as configured, switched off or on by `--backup`, or planned with `gh`.
@@ -1040,5 +1047,34 @@ mod tests {
     #[test]
     fn a_new_file_with_a_setting_is_valid() {
         assert!(config::parse(&set_key(NEW_FILE, "hub", "log_level", "info")).is_ok());
+    }
+
+    #[test]
+    fn the_eval_item_names_each_roles_setting() {
+        let shown = |lead: &str, work: &str| {
+            let text = format!(
+                "[cataly]\nmodel = \"p/m\"\neval = \"{lead}\"\n[work]\neval = \"{work}\"\n"
+            );
+            eval_item(&config::parse(&text).unwrap()).value
+        };
+        let allow = "on, each run follows your OMP approval settings";
+        let ask = "on, each run needs your approval";
+        assert_eq!(
+            shown("allow", "allow"),
+            format!("browser/computer use: {allow}")
+        );
+        assert_eq!(shown("ask", "ask"), format!("browser/computer use: {ask}"));
+        assert_eq!(
+            shown("allow", "ask"),
+            format!("browser/computer use: Cataly {allow}; work sessions {ask}")
+        );
+        assert_eq!(
+            shown("deny", "allow"),
+            format!("browser/computer use: Cataly off; work sessions {allow}")
+        );
+        assert_eq!(
+            shown("deny", "deny"),
+            "browser/computer use: off; `eval = \"ask\"` under [cataly] or [work] turns it on"
+        );
     }
 }

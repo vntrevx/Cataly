@@ -10,9 +10,10 @@
 //! Approvals also follow the owner's OMP settings: no approval mode and no shell patterns are set
 //! here (decision 19, DESIGN 12.2 A13). Every hidden tool comes from the policy table
 //! ([`tools::STOCK`]). Eval follows the role's `eval` setting ([`tools::Eval`]): `ask`, the default,
-//! turns both kernels on and asks for every call (`tools.approval.eval: prompt`); `deny` hides it by
-//! `eval.py: false` and `eval.js: false` and denies its approval. Either way `archive.enabled: false`
-//! keeps its archive prelude off. OMP ranks a setting's own environment variable (`PI_PY`, `PI_JS`)
+//! turns both kernels on and asks for every call (`tools.approval.eval: prompt`); `allow` turns both
+//! kernels on and sets no eval approval, leaving each call to the owner's own approvals; `deny` hides
+//! it by `eval.py: false` and `eval.js: false` and denies its approval. Every way
+//! `archive.enabled: false` keeps its archive prelude off. OMP ranks a setting's own environment variable (`PI_PY`, `PI_JS`)
 //! above `--config` and fills an unset one from `.env` files. Every launch therefore sets each bound
 //! variable to the value of the overlay file it names ([`policy_env`], [`tools::ENV`]), last in its
 //! environment.
@@ -354,15 +355,56 @@ mod tests {
             asked["tools"]["approval"]["eval"] = json!("deny");
             assert_eq!(asked, denied, "{role:?}");
         }
-        for eval in [Eval::Deny, Eval::Ask] {
+        for eval in EVALS {
             for role in ROLES {
                 let o = overlay(None, role, eval);
                 let approvals = o["tools"]["approval"].as_object().unwrap();
                 assert!(
                     approvals.values().all(|v| v == "deny" || v == "prompt"),
-                    "nothing is allowed unasked: {eval:?} {role:?} {approvals:?}"
+                    "the overlay never writes an allow approval: {eval:?} {role:?} {approvals:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    /// `eval = "allow"` offers eval as `ask` does but sets no eval approval, so the owner's own OMP
+    /// approvals decide each call (OMP deep-merges `tools.approval`); it changes nothing else and
+    /// never reaches a look-only lane.
+    fn eval_allow_leaves_each_call_to_the_owners_approvals_except_in_look_only_lanes() {
+        for role in ROLES {
+            let asked = overlay(None, role, Eval::Ask);
+            let mut allowed = overlay(None, role, Eval::Allow);
+            if role == Role::LookOnly {
+                assert_eq!(
+                    allowed,
+                    overlay(None, role, Eval::Deny),
+                    "a look-only lane keeps eval denied"
+                );
+                assert_eq!(
+                    pinned(&allowed),
+                    [("PI_PY", "0".into()), ("PI_JS", "0".into())]
+                );
+                continue;
+            }
+            assert_eq!(
+                allowed["eval"],
+                json!({ "py": true, "js": true }),
+                "{role:?}"
+            );
+            assert_eq!(allowed["archive"]["enabled"], false, "{role:?}");
+            assert!(
+                allowed["tools"]["approval"].get("eval").is_none(),
+                "no eval approval: the owner's own applies, {role:?}"
+            );
+            assert_eq!(
+                pinned(&allowed),
+                [("PI_PY", "1".into()), ("PI_JS", "1".into())],
+                "{role:?}"
+            );
+            // Only the eval approval differs from `ask`.
+            allowed["tools"]["approval"]["eval"] = json!("prompt");
+            assert_eq!(allowed, asked, "{role:?}");
         }
     }
 
@@ -377,7 +419,7 @@ mod tests {
             chains,
         };
         for role in ROLES {
-            for eval in [Eval::Deny, Eval::Ask] {
+            for eval in EVALS {
                 let o = overlay(None, role, eval);
                 assert!(o.get("retry").is_none(), "{role:?} {eval:?}: {o}");
                 let kept = overlay(Some(&old), role, eval);
@@ -403,7 +445,7 @@ mod tests {
 
     #[test]
     fn approvals_are_left_to_the_owners_omp_settings() {
-        for eval in [Eval::Deny, Eval::Ask] {
+        for eval in EVALS {
             for role in [Role::Lead, Role::Lane] {
                 let o = overlay(None, role, eval);
                 assert!(o.get("bash").is_none(), "no shell patterns, {role:?}");
@@ -413,6 +455,7 @@ mod tests {
     }
 
     const ROLES: [Role; 4] = [Role::Lead, Role::Lane, Role::Subagent, Role::LookOnly];
+    const EVALS: [Eval; 3] = [Eval::Deny, Eval::Ask, Eval::Allow];
 
     #[test]
     /// Finding 7: denial alone leaves a tool advertised, so a hidden row must have a feature gate.
@@ -438,7 +481,7 @@ mod tests {
     /// passed on.
     fn every_bound_setting_is_pinned_last_in_every_launch_environment() {
         let state = crate::sys::fs::tests::scratch("overlay-pins");
-        for (eval, value) in [(Eval::Deny, "0"), (Eval::Ask, "1")] {
+        for (eval, value) in [(Eval::Deny, "0"), (Eval::Ask, "1"), (Eval::Allow, "1")] {
             for role in [Role::Lead, Role::Lane] {
                 let path = write_overlay(&state, None, role, eval).unwrap();
                 let pins = policy_env(&path).unwrap();

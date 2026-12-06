@@ -1708,3 +1708,40 @@ fn lead_follows_the_owners_omp_approval_settings_in_stock_omp() {
     );
     assert!(hub.stop().success());
 }
+
+/// `[lead] eval = "allow"`: Cataly sets no eval approval, so the owner's own OMP settings decide.
+/// Under OMP's default every cell runs without a dialog; the owner's own
+/// `tools.approval.eval: prompt` survives the overlay and asks again, and a denial holds.
+#[test]
+fn lead_eval_allow_follows_the_owners_omp_approvals_in_stock_omp() {
+    if !enabled() {
+        return;
+    }
+    let lead_box = Sandbox::new("evalallow");
+    let mut hub = lead_hub(&lead_box, "fake/primary", "eval = \"allow\"\n");
+    hub.start();
+    wait_lead(&hub, |v| {
+        v["phase"] == "live" && v["bridge"]["connected"] == true
+    });
+    let model = &lead_box.model;
+    let cell = json!({ "language": "js", "code": "console.log('EVAL' + '-RAN')" });
+    // Two cells in a row, neither asked (`lead_calls` fails on any dialog).
+    for _ in 0..2 {
+        let ran = lead_calls(&hub, model, "eval", &cell);
+        assert!(ran.contains("EVAL-RAN"), "{ran}");
+    }
+    assert!(hub.stop().success());
+    std::fs::write(
+        lead_box.root.join("agent/config.yml"),
+        "tools:\n  approval:\n    eval: prompt\n",
+    )
+    .unwrap();
+    hub.start();
+    wait_lead(&hub, |v| {
+        v["phase"] == "live" && v["bridge"]["connected"] == true
+    });
+    let (dialog, denied) = lead_asks(&hub, model, "eval", &cell, "Deny");
+    assert!(dialog.to_string().contains("eval"), "{dialog}");
+    assert!(!denied.contains("EVAL-RAN"), "{denied}");
+    assert!(hub.stop().success());
+}

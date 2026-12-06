@@ -43,7 +43,8 @@ pub(crate) struct LaneSettings {
     /// `post_raw = false`), by path. Ignored: the text posts unless the thread is Cataly's
     /// (`[cataly] work_threads = "cataly"`); `config check` says so.
     pub(crate) quiet_posts: Vec<String>,
-    /// The lanes' eval setting (`ask` by default); generic subagents inherit it, look-only lanes deny.
+    /// The lanes' eval setting (`ask` by default, or `allow`, `deny`); generic subagents inherit it,
+    /// look-only lanes deny.
     pub(crate) eval: Eval,
 }
 
@@ -168,8 +169,15 @@ mod tests {
         assert_eq!(config.lanes.eval, crate::omp::tools::Eval::Ask);
         let deny = crate::config::parse("[lanes]\neval = \"deny\"\n").unwrap();
         assert_eq!(deny.lanes.eval, crate::omp::tools::Eval::Deny);
+        // Each role's setting stands alone.
+        let allow = crate::config::parse(
+            "[cataly]\nmodel = \"p/m\"\neval = \"deny\"\n[work]\neval = \"allow\"\n",
+        )
+        .unwrap();
+        assert_eq!(allow.lanes.eval, crate::omp::tools::Eval::Allow);
+        assert_eq!(allow.lead.unwrap().eval, crate::omp::tools::Eval::Deny);
         let errors = crate::config::parse(
-            "[lanes]\nmodel = \"bad\"\nceiling_cost = -1\nbogus = 1\neval = \"allow\"\n[lanes.oversight]\nnudge = \"1m\"\n[lanes.shell]\ndeny = [\"(\"]\n",
+            "[lanes]\nmodel = \"bad\"\nceiling_cost = -1\nbogus = 1\neval = \"yes\"\n[lanes.oversight]\nnudge = \"1m\"\n[lanes.shell]\ndeny = [\"(\"]\n",
         )
         .unwrap_err();
         let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();

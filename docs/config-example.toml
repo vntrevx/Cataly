@@ -25,7 +25,7 @@ model = "anthropic/claude-sonnet-4-5"   # provider/id
 thinking = "medium"
 cwd = "/home/owner/work"
 autostart = true
-eval = "ask"                            # browser/computer use; every run waits for your approval ("deny": off)
+eval = "ask"                            # browser/computer use; every run waits for your approval ("allow": your OMP approvals decide; "deny": off)
 
 # Retry and fallback use your OMP retry.* settings, not this file.
 

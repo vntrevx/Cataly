@@ -61,6 +61,11 @@ impl Lanes {
 
     /// The sandbox with `extra` appended to the config (`{work}` names the work directory).
     fn with_config(extra: &str) -> Self {
+        Self::with_settings("", extra)
+    }
+
+    /// [`Self::with_config`] with `lanes` added to the `[lanes]` section.
+    fn with_settings(lanes: &str, extra: &str) -> Self {
         let hub = TestHub::new("");
         let agent = hub.root.join("agent");
         let work = hub.root.join("work");
@@ -78,7 +83,7 @@ impl Lanes {
         hub.write_config(&format!(
             "[omp]\npath = \"{}\"\n[sessions]\nextra_flags = [\"--no-skills\", \"--no-rules\", \
              \"--no-context-files\"]\n[lanes]\nmodel = \"fake/primary\"\ncwd = \"{}\"\nobjection = \"2s\"\n\
-             [lanes.shell]\ndeny = [\"echo cataly-denied.*\"]\n{extra}",
+             {lanes}[lanes.shell]\ndeny = [\"echo cataly-denied.*\"]\n{extra}",
             installed_omp().display(),
             work.display()
         ));
@@ -597,6 +602,77 @@ fn a_lanes_eval_cell_waits_for_the_owner_in_stock_omp() {
         });
         eprintln!("lane eval answered {answer}: {result}");
         assert_eq!(result.contains("EVAL-RAN"), runs, "{answer}: {result}");
+    }
+    assert!(l.hub.stop().success());
+}
+
+/// The result of the eval call whose code contains `marker`, in any request the model saw.
+fn eval_result(model: &FakeModel, marker: &str) -> Option<String> {
+    model.bodies().iter().find_map(|body| {
+        let messages = body["messages"].as_array()?;
+        messages
+            .iter()
+            .zip(messages.iter().skip(1))
+            .find(|(call, result)| {
+                let function = &call["tool_calls"][0]["function"];
+                function["name"] == "eval"
+                    && function["arguments"].to_string().contains(marker)
+                    && result["role"] == "tool"
+            })
+            .map(|(_, result)| result["content"].to_string())
+    })
+}
+
+/// `[lanes] eval = "allow"` under OMP's default approvals: Cataly sets no eval approval, so a lane's
+/// own cell runs without a dialog, and so does a cell of its subagent, which inherits the lane's
+/// overlay. Any other dialog (the spawn) is approved; an eval dialog fails the case.
+#[test]
+fn a_lanes_eval_and_its_subagents_run_unasked_with_allow_in_stock_omp() {
+    if !enabled() {
+        return;
+    }
+    let mut l = Lanes::with_settings("eval = \"allow\"\n", "");
+    l.start();
+    l.open("al-1");
+    l.hub.until(WAIT, || {
+        let r = l.record("al-1");
+        (r["live"] == true && r["state"] == "running").then_some(())
+    });
+    let own = json!({ "language": "js", "code": "console.log('LANE' + '-RAN')" });
+    let sub = json!({ "language": "js", "code": "console.log('SUB' + '-RAN')" });
+    let task = json!({ "context": "Contract case.", "tasks": [{
+        "name": "TryEval", "solutionSpace": "given",
+        "task": format!("Run this.\nCALL eval {sub}"),
+    }]});
+    let cases = [
+        (format!("Run this.\nCALL eval {own}"), "LANE", "LANE-RAN"),
+        (
+            format!("Spawn a worker.\nCALL task {task}"),
+            "SUB",
+            "SUB-RAN",
+        ),
+    ];
+    for (text, marker, ran) in cases {
+        l.lane("send", &json!({ "key": "al-1", "text": text }))
+            .unwrap();
+        let result = l.hub.until(WAIT, || {
+            let read = l.lane("read", &json!({ "key": "al-1", "count": 1 })).ok()?;
+            for dialog in read["dialogs"].as_array().cloned().unwrap_or_default() {
+                assert!(
+                    !dialog["title"]
+                        .as_str()
+                        .is_some_and(|t| t.contains("Allow tool: eval")),
+                    "eval asked under allow: {dialog}"
+                );
+                let id = dialog["id"].as_str().unwrap_or_default();
+                let answer =
+                    json!({ "key": "al-1", "dialog": id, "answer": { "value": "Approve" } });
+                let _ = l.lane("answer", &answer);
+            }
+            eval_result(&l.model, marker)
+        });
+        eprintln!("lane eval {marker} under allow: {result}");
+        assert!(result.contains(ran), "{marker}: {result}");
     }
     assert!(l.hub.stop().success());
 }
