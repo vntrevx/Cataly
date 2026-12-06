@@ -134,7 +134,8 @@ lane lifecycle area consumes the completion checker, the step records and the pu
 19a. A thread the lead takes (`[cataly] work_threads = "cataly"`, DISC-IN req. 41) is the lead's: the daemon posts
     neither the lane's reports nor the last words of a turn without a report there. Each wakes the lead instead,
     marked as not posted; the report is held ("held: Cataly's thread") and its files are not posted. The lead
-    decides what goes in the thread.
+    receives private paths and file references from that report and may select any for a normal answer (reqs. 67–68).
+    A reference grants no permission to post and names the current local file, not a copy.
 20. A thread post reads "Lane update:" followed by the summary or display text, with the home directory
     shown as "~", any other absolute local path replaced by "[path removed]", web links reduced to origin and path,
     and mentions disabled. Each report ID is posted at most once.

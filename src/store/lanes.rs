@@ -5,6 +5,9 @@ use serde::Serialize;
 
 use super::Reads;
 
+/// The relay state of a report held because its thread is Cataly's (EVR req. 21, 24).
+pub(crate) const HELD_FOR_CATALY: &str = "held: Cataly's thread";
+
 /// One lane row: the JSON record plus the columns listings filter on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LaneRow {
@@ -109,6 +112,14 @@ pub(crate) enum LaneWrite {
         key: String,
         number: i64,
         relay: String,
+    },
+    /// Hold the exact unposted report chosen at recovery and write its lead notice together.
+    HoldUnpostedReport {
+        key: String,
+        run_id: String,
+        number: i64,
+        thread: String,
+        notice: Box<super::NewEvent>,
     },
     Journal {
         source: String,
@@ -312,6 +323,29 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LaneWrite, now: i64) -> rusqlite::
             )?;
             LaneDone::Done
         }
+        LaneWrite::HoldUnpostedReport {
+            key,
+            run_id,
+            number,
+            thread,
+            notice,
+        } => {
+            let changed = tx.execute(
+                "UPDATE reports SET relay = ?5
+                 WHERE key = ?1 AND run_id = ?2 AND number = ?3 AND kind = 'progress'
+                   AND relay = 'not posted'
+                   AND NOT EXISTS (SELECT 1 FROM reports
+                     WHERE key = ?1 AND run_id = ?2 AND number > ?3)
+                   AND EXISTS (SELECT 1 FROM lanes WHERE key = ?1 AND state != 'closed'
+                     AND thread = ?4 AND json_valid(record) AND json_extract(record, '$.run_id') = ?2)",
+                params![key, run_id, number, thread, HELD_FOR_CATALY],
+            )?;
+            if changed == 0 {
+                return Ok(LaneDone::Refused(MOVED_ON.into()));
+            }
+            super::writer::append_events(tx, vec![(**notice).clone()])?;
+            LaneDone::Done
+        }
         LaneWrite::Journal {
             source,
             lane,
@@ -458,6 +492,20 @@ impl Reads {
             .collect()
     }
 
+    /// The run and evidence of exactly the named report, while it is in the given relay state.
+    pub(crate) fn report_in_state(
+        &self,
+        key: &str,
+        number: i64,
+        relay: &str,
+    ) -> rusqlite::Result<Option<(String, String)>> {
+        self.0.query_row(
+            "SELECT run_id, evidence FROM reports WHERE key = ?1 AND number = ?2 AND relay = ?3",
+            params![key, number, relay],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        ).optional()
+    }
+
     /// Whether the lane recorded a report in `run` after `after` and no later than `until`.
     pub(crate) fn reported_between(
         &self,
@@ -521,6 +569,97 @@ mod tests {
             note: note.map(str::to_string),
             reopen: false,
             owner: None,
+        }
+    }
+
+    fn hold_report(number: i64) -> LaneWrite {
+        let mut notice = crate::store::tests::event("hub", "work.message", &[]);
+        notice.subject = "a".into();
+        LaneWrite::HoldUnpostedReport {
+            key: "a".into(),
+            run_id: "r1".into(),
+            number,
+            thread: "discord:10".into(),
+            notice: Box::new(notice),
+        }
+    }
+
+    fn recoverable_report(db: &rusqlite::Connection) {
+        db.execute_batch(
+            r#"INSERT INTO lanes (key, state, thread, opened_ms, revision, record)
+             VALUES ('a', 'running', 'discord:10', 1, 0, '{"run_id":"r1"}');
+             INSERT INTO reports (key, number, run_id, at_ms, kind, text, evidence, new_items, relay)
+             VALUES ('a', 1, 'r1', 1, 'progress', 'result', '{}', 0, 'not posted');"#,
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovered_report_hold_and_notice_commit_together_once() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("recover-report-atomic");
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        recoverable_report(&db);
+        db.execute_batch(
+            "CREATE TRIGGER fail_report_notice BEFORE INSERT ON events
+             WHEN NEW.job = 'hub' AND NEW.kind = 'work.message' AND NEW.subject = 'a'
+             BEGIN SELECT RAISE(ABORT, 'forced report notice failure'); END;",
+        )
+        .unwrap();
+        let recorded = || {
+            db.query_row(
+                "SELECT relay, (SELECT COUNT(*) FROM events WHERE kind = 'work.message' AND subject = 'a')
+                 FROM reports WHERE key = 'a' AND number = 1",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .unwrap()
+        };
+        let error = store.lanes(hold_report(1)).await.unwrap_err();
+        assert!(error.to_string().contains("forced report notice failure"));
+        assert_eq!(recorded(), ("not posted".into(), 0));
+        db.execute_batch("DROP TRIGGER fail_report_notice").unwrap();
+        assert_eq!(store.lanes(hold_report(1)).await.unwrap(), LaneDone::Done);
+        assert_eq!(
+            store.lanes(hold_report(1)).await.unwrap(),
+            LaneDone::Refused(MOVED_ON.into())
+        );
+        assert_eq!(recorded(), (HELD_FOR_CATALY.into(), 1));
+    }
+
+    #[tokio::test]
+    async fn stale_recovered_reports_are_not_held_or_announced() {
+        let cases = [
+            "UPDATE lanes SET state = 'closed' WHERE key = 'a'",
+            "UPDATE lanes SET thread = 'discord:20' WHERE key = 'a'",
+            r#"UPDATE lanes SET record = '{"run_id":"r2"}' WHERE key = 'a'"#,
+            "INSERT INTO reports SELECT key, 2, run_id, at_ms, kind, text, summary, evidence, new_items, relay FROM reports",
+        ];
+        for change in cases {
+            let (store, _writer, dir) = crate::store::tests::open_temp("recover-report-stale");
+            let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+            recoverable_report(&db);
+            db.execute_batch(change).unwrap();
+            assert_eq!(
+                store.lanes(hold_report(1)).await.unwrap(),
+                LaneDone::Refused(MOVED_ON.into()),
+                "{change}"
+            );
+            assert!(
+                store
+                    .read(|r| r.report_in_state("a", 1, "not posted"))
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "{change}"
+            );
+            assert_eq!(
+                store
+                    .read(crate::store::Reads::last_event_id)
+                    .await
+                    .unwrap(),
+                0,
+                "{change}"
+            );
         }
     }
 

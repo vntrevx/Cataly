@@ -695,7 +695,11 @@ reply (`needs: owner` or `needs: cataly`). When a turn ends without a report, th
 said in that turn to its thread, once; home folder paths show as `~` and secret-shaped text is
 masked, as in the hub's other posts. A turn that made a report posts only the report. With
 `[cataly] work_threads = "cataly"` neither posts: each wakes Cataly, and the report's state is
-`held: Cataly's thread` (its attachments are not posted either).
+`held: Cataly's thread`. Cataly sees the local paths privately and can choose files from the report's
+`To attach with op answer` list for the `attach` field of a normal Discord answer to the owner's
+own message. Omitting them posts no files. These references are not snapshots: files must still
+exist and pass the normal answer checks in a currently allowed directory. Remote worker PCs cannot
+attach files.
 
 On `submit`, Cataly runs the work session's proof in its working directory. For a command, set `argv` and
 optionally `expected_exit` (default 0), `pattern` (a regular expression on stdout), and `timeout`

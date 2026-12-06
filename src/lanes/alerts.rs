@@ -318,6 +318,10 @@ mod tests {
         let lanes = Lanes::new(Env {
             config: watched,
             omp: Omp::new(),
+            event_stream: crate::jobs::Stream::new(
+                store.clone(),
+                Arc::new(tokio::sync::Notify::new()),
+            ),
             store,
             state_dir: dir.to_path_buf(),
             events: Arc::new(move |e| sink.lock().unwrap().push(e)),

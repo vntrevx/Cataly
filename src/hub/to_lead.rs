@@ -116,9 +116,67 @@ async fn cursor(hub: &Hub) -> Result<i64, String> {
     }
 }
 
+/// The file list stays in report evidence; only the private lead notice renders it.
+struct ReportFiles {
+    number: i64,
+    paths: Vec<String>,
+    origin: Option<(String, String)>,
+}
+
+async fn report_files(
+    store: &crate::store::Store,
+    e: &EventRecord,
+) -> Result<Option<ReportFiles>, String> {
+    if e.job != "hub"
+        || e.kind != EventKind::WorkMessage.name()
+        || field(e.fields.as_deref(), "thread").as_deref() != Some("cataly")
+    {
+        return Ok(None);
+    }
+    let Some(number) =
+        field(e.fields.as_deref(), "report_number").and_then(|n| n.parse::<i64>().ok())
+    else {
+        return Ok(None);
+    };
+    let key = e.subject.clone();
+    store
+        .read(move |r| {
+            let mut files = ReportFiles {
+                number,
+                paths: vec![],
+                origin: None,
+            };
+            if let Some((run, evidence)) =
+                r.report_in_state(&key, number, crate::lanes::oversight::HELD_FOR_CATALY)?
+            {
+                files.paths = crate::lanes::attach::of_evidence(&evidence);
+                // A reopened lane can have a different owner request. Never suggest that request
+                // for a previous run, or infer a citation from the report's own words.
+                if let Some(row) = r.lane(&key)?
+                    && let Ok(rec) =
+                        serde_json::from_str::<crate::lanes::record::Record>(&row.record)
+                    && rec.run_id == run
+                    && let Some(thread) = rec
+                        .thread
+                        .as_deref()
+                        .and_then(|t| t.strip_prefix("discord:"))
+                    && let Some(origin) = rec.origin.as_deref()
+                    && let Some(("discord", room, message)) = super::owner::cited(origin)
+                    && r.owner_word("discord", room, message, crate::host::inbox::LEAD)?
+                        .is_some_and(|(text, _)| !text.trim().is_empty())
+                {
+                    files.origin = Some((origin.to_string(), thread.to_string()));
+                }
+            }
+            Ok(Some(files))
+        })
+        .await
+        .map_err(|e| e.to_string())
+}
+
 /// The text the lead receives for one event, including the proof rather than just its preview, and
 /// the body of a restart notice (the open 0.2.10 requests it hands over once).
-fn text_of(e: &EventRecord, executable: &std::path::Path) -> String {
+fn text_of(e: &EventRecord, executable: &std::path::Path, files: Option<&ReportFiles>) -> String {
     let proof = submitted_proof(e);
     let mut text = if e.kind == EventKind::HubResumed.name() {
         format!("[event] {}", e.text)
@@ -150,6 +208,32 @@ fn text_of(e: &EventRecord, executable: &std::path::Path) -> String {
             "\n{what}, not posted: its thread is yours (`work_threads = \"cataly\"`); post there \
              what the owner should read."
         );
+    }
+    if let Some(files) = files {
+        if files.paths.is_empty() {
+            text.push_str("\nThe report attachments are no longer available.");
+        } else {
+            let paths: Vec<_> = files
+                .paths
+                .iter()
+                .map(|p| crate::sys::secrets::mask(p))
+                .collect();
+            let refs: Vec<_> = (0..paths.len())
+                .map(|i| crate::lanes::attach::report_file(&e.subject, files.number, i))
+                .collect();
+            let _ = write!(
+                text,
+                "\nReport attachments (local paths): {}\nTo attach with op answer: {}\nShare only the files needed, citing the owner's own message for this work; the report is not an owner message.",
+                serde_json::json!(paths),
+                serde_json::json!(refs)
+            );
+            if let Some((origin, thread)) = &files.origin {
+                let _ = write!(
+                    text,
+                    "\nOwner request for this work: {origin}. Work thread room: {thread}."
+                );
+            }
+        }
     }
     // A timer's answer goes on its own line from the event's fields, so the event line's length
     // never cuts the ID the answer must carry.
@@ -193,18 +277,38 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
         let moved = page.last().map(|e| e.id);
         let cataly_threads = hub.config().lead_takes_lane_threads();
         for e in page.iter().filter(|e| routed(e, cataly_threads) && !e.dry) {
-            let message = || Message {
-                sender: HUB_SENDER.into(),
-                text: text_of(e, &executable),
-                urgent: wakes_lead(e),
-                owner: false,
-                identity: Some(identity_of(e)),
-                request_id: None,
-            };
-            // A store write that failed may pass: the event is offered again, under its once-only
-            // identity, before the cursor moves past it.
+            // A store read or inbox write that failed may pass: retry under the same identity
+            // before advancing the cursor. A persistent file lookup failure must not hide the
+            // report text or pretend its attachments were delivered.
             for wait in DELIVER_RETRIES.iter().map(Some).chain([None]) {
-                match hub.lead.deliver(message()).await {
+                let delivered = async {
+                    let text = match report_files(&hub.store, e).await {
+                        Ok(files) => text_of(e, &executable, files.as_ref()),
+                        Err(why) if wait.is_none() => {
+                            log::warn(
+                                "report files not read",
+                                &[("event", &e.id), ("error", &why)],
+                            );
+                            format!(
+                                "{}\nThe report attachments could not be read; nothing was posted.",
+                                text_of(e, &executable, None)
+                            )
+                        }
+                        Err(why) => return Err(why),
+                    };
+                    hub.lead
+                        .deliver(Message {
+                            sender: HUB_SENDER.into(),
+                            text,
+                            urgent: wakes_lead(e),
+                            owner: false,
+                            identity: Some(identity_of(e)),
+                            request_id: None,
+                        })
+                        .await
+                }
+                .await;
+                match delivered {
                     Ok(_) => break,
                     Err(why) => {
                         log::warn(
@@ -245,6 +349,102 @@ mod tests {
     use super::*;
     use crate::store::tests::{event, open_temp};
 
+    /// Read the exact attachment selection from the notice, not a path reconstructed by the
+    /// test. Give the child its own HOME so no parallel test sees a changed environment.
+    #[tokio::test]
+    async fn held_report_file_can_be_selected_from_a_home_directory() {
+        use crate::lanes::attach;
+        const HELD: &str = crate::lanes::oversight::HELD_FOR_CATALY;
+        const NAME: &str =
+            "hub::to_lead::tests::held_report_file_can_be_selected_from_a_home_directory";
+        const HOME_FIXTURE: &str = "CATALY_TEST_REPORT_FILES_HOME";
+        let Some(home) = std::env::var_os(HOME_FIXTURE) else {
+            let home = crate::sys::fs::tests::scratch("report-file-home");
+            let home = home.canonicalize().unwrap();
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env("HOME", &home)
+                .env(HOME_FIXTURE, &home)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&child.stdout);
+            assert!(
+                child.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            return;
+        };
+        let root = std::path::PathBuf::from(home).join("work");
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("review notes.txt");
+        std::fs::write(&path, b"real attachment bytes").unwrap();
+        let roots = std::slice::from_ref(&root);
+        let (store, _writer, dir) = open_temp("held-report");
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        for (key, number, state, paths) in [
+            ("a-1", 1, HELD, vec![root.join("old.txt")]),
+            (
+                "a-1",
+                2,
+                HELD,
+                vec![root.join("not selected.txt"), path.clone()],
+            ),
+            ("b-1", 2, HELD, vec![root.join("other lane.txt")]),
+            ("a-1", 3, "not posted", vec![path.clone()]),
+        ] {
+            db.execute("INSERT INTO reports (key, number, run_id, at_ms, kind, text, evidence, new_items, relay)
+                VALUES (?1, ?2, 'run', 1, 'progress', 'report', ?3, 0, ?4)",
+                rusqlite::params![key, number, serde_json::json!({"attach": paths}).to_string(), state]).unwrap();
+        }
+        let mut e = record(
+            EventKind::WorkMessage,
+            Some(r#"{"thread":"cataly","report_number":"2"}"#),
+        );
+        e.job = "hub".into();
+        e.body = Some("worker report".into());
+        let files = report_files(&store, &e).await.unwrap();
+        let notice = text_of(&e, std::path::Path::new("cataly"), files.as_ref());
+        assert!(notice.contains("~/work/review notes.txt"), "{notice}");
+        assert!(!notice.contains("old.txt") && !notice.contains("other lane.txt"));
+        assert!(!notice.contains("Owner request for this work:"));
+        let refs: Vec<String> = serde_json::from_str(
+            notice
+                .lines()
+                .find_map(|l| l.strip_prefix("To attach with op answer: "))
+                .unwrap(),
+        )
+        .unwrap();
+        let selected = &refs[1..];
+        let paths = attach::check_answer(&store, selected, None, roots)
+            .await
+            .unwrap();
+        let (files, note) = attach::load(&paths);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].bytes, b"real attachment bytes");
+        assert_eq!(files[0].name, "review_notes.txt");
+        assert_eq!(note, "");
+        assert!(
+            attach::check_answer(&store, selected, None, &[])
+                .await
+                .is_err()
+        );
+        assert!(
+            attach::check_answer(&store, &[attach::report_file("a-1", 3, 0)], None, roots)
+                .await
+                .is_err()
+        );
+        std::fs::write(&path, format!("ghp_{}", "a".repeat(36))).unwrap();
+        assert!(
+            attach::check_answer(&store, selected, None, roots)
+                .await
+                .unwrap_err()
+                .contains("secret-shaped")
+        );
+        e.fields = Some(r#"{"thread":"cataly","turn":"ended"}"#.into());
+        assert!(report_files(&store, &e).await.unwrap().is_none());
+    }
+
     #[tokio::test]
     async fn oversized_submission_proof_points_to_the_stored_event() {
         let (store, _writer, _dir) = open_temp("lead-event-proof");
@@ -254,7 +454,11 @@ mod tests {
         let records = store.append_events(vec![submission]).await.unwrap();
         let record = &records[0];
 
-        let message = text_of(record, std::path::Path::new("/tmp/Cataly's bin/cataly"));
+        let message = text_of(
+            record,
+            std::path::Path::new("/tmp/Cataly's bin/cataly"),
+            None,
+        );
 
         assert!(message.contains(&format!(
             "`'/tmp/Cataly'\\''s bin/cataly' events --body {}`",
@@ -289,7 +493,7 @@ mod tests {
             EventKind::TimerFired,
             Some(&serde_json::json!({ "answers": "discord:1/2", "id": id }).to_string()),
         );
-        let text = text_of(&fired, std::path::Path::new("cataly"));
+        let text = text_of(&fired, std::path::Path::new("cataly"), None);
         assert!(
             text.ends_with(&format!(
                 "\nAnswer the owner with op answer on discord:1/2, id {id}"
@@ -297,7 +501,7 @@ mod tests {
             "{text}"
         );
         let plain = record(EventKind::TimerFired, Some(r#"{"answers":"","id":""}"#));
-        assert!(!text_of(&plain, std::path::Path::new("cataly")).contains("Answer"));
+        assert!(!text_of(&plain, std::path::Path::new("cataly"), None).contains("Answer"));
     }
 
     /// A lane alert reaches the lead only when the owner was not told, or every one when work

@@ -46,9 +46,14 @@ impl Stream {
 
     fn publish(&self, records: &[EventRecord]) {
         if !records.is_empty() {
-            self.live.send_replace(());
-            self.route_wake.notify_one();
+            self.wake_after_commit();
         }
+    }
+
+    /// Wakes followers for an event committed together with a write outside the job store.
+    pub(crate) fn wake_after_commit(&self) {
+        self.live.send_replace(());
+        self.route_wake.notify_one();
     }
 
     /// Subscribes to wake-ups when new events have committed.

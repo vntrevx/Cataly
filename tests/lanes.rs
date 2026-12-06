@@ -1548,6 +1548,104 @@ fn work_messages(hub: &TestHub) -> Vec<(String, bool, Value, Option<String>)> {
     .collect()
 }
 
+fn report_attachment_in_lead_inbox(
+    hub: &TestHub,
+    marker: &str,
+    path: &std::path::Path,
+) -> Option<()> {
+    let list = json!([path]).to_string();
+    recovery::db(hub)
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM inbox WHERE target = 'lead' \
+             AND instr(text, ?1) > 0 AND instr(text, ?2) > 0)",
+            [marker, &list],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+        .then_some(())
+}
+
+fn insert_unposted_report(hub: &TestHub, run: &str, path: &std::path::Path) {
+    recovery::db(hub)
+        .execute(
+            "INSERT INTO reports (key, number, run_id, at_ms, kind, text, summary, evidence, \
+             new_items, relay) VALUES ('c-1', 2, ?1, 1, 'progress', 'held back', NULL, ?2, 0, \
+             'not posted')",
+            [run, &json!({"attach": [path]}).to_string()],
+        )
+        .unwrap();
+}
+
+/// A report left over from before reaches Cataly on a retry without another hub restart.
+fn assert_recovers_unposted_report(hub: &mut TestHub, run: &str, local_path: &std::path::Path) {
+    hub.stop();
+    insert_unposted_report(hub, run, local_path);
+    let db = recovery::db(hub);
+    db.execute_batch(
+        "CREATE TRIGGER refuse_held_report BEFORE UPDATE OF relay ON reports
+         WHEN OLD.key = 'c-1' AND OLD.number = 2 AND NEW.relay = 'held: Cataly''s thread'
+         BEGIN SELECT RAISE(ABORT, 'forced report hold failure'); END;",
+    )
+    .unwrap();
+    start(hub);
+    let pid = hub.pid();
+    hub.until(WAIT, || {
+        std::fs::read_to_string(hub.state().join("logs/hub.log"))
+            .ok()?
+            .lines()
+            .any(|line| {
+                line.contains("report not held for Cataly")
+                    && line.contains("forced report hold failure")
+            })
+            .then_some(())
+    });
+    let relay: String = db
+        .query_row(
+            "SELECT relay FROM reports WHERE key = 'c-1' AND number = 2",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(relay, "not posted");
+    assert!(
+        !work_messages(hub)
+            .iter()
+            .any(|(text, ..)| text == "held back")
+    );
+    assert!(report_attachment_in_lead_inbox(hub, "held back", local_path).is_none());
+    db.execute_batch("DROP TRIGGER refuse_held_report;")
+        .unwrap();
+    let carried = hub.until(WAIT, || {
+        work_messages(hub)
+            .into_iter()
+            .find(|(text, ..)| text == "held back")
+    });
+    assert!(carried.1, "{carried:?}");
+    assert_eq!(carried.2["thread"], "cataly");
+    assert_eq!(carried.2["report_number"], "2");
+    assert_eq!(hub.pid(), pid, "the same hub retried the hold");
+    assert_eq!(
+        work_messages(hub)
+            .iter()
+            .filter(|(text, ..)| text == "held back")
+            .count(),
+        1,
+    );
+    hub.until(WAIT, || {
+        report_attachment_in_lead_inbox(hub, "held back", local_path)
+    });
+    hub.until(WAIT, || {
+        let reports = lane(hub, "reports", &json!({ "key": "c-1" })).unwrap();
+        reports
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["text"] == "held back")
+            .filter(|r| r["relay"] == "held: Cataly's thread")
+            .map(|_| ())
+    });
+}
+
 /// With `work_threads = "cataly"` the thread is Cataly's: a turn's last words and a report post
 /// nothing there; each reaches Cataly as a waking `work.message` marked for its thread, and the
 /// report is held for it.
@@ -1564,6 +1662,9 @@ fn in_catalys_thread_lane_text_goes_to_cataly_not_the_thread() {
     // Longer than the event's own text, which is cut.
     let long = format!("Notes read.{}", " word".repeat(120));
     std::fs::write(data(&hub).join("answer.json"), json!(long).to_string()).unwrap();
+    let attachment = work.join("review notes.txt");
+    std::fs::write(&attachment, "test artifact").unwrap();
+    let local_path = attachment.canonicalize().unwrap();
     start(&mut hub);
     open(
         &hub,
@@ -1587,9 +1688,16 @@ fn in_catalys_thread_lane_text_goes_to_cataly_not_the_thread() {
     let reply = b.lane_tool(
         "c1",
         &rec["session_id"],
-        json!({ "op": "report", "text": "halfway" }),
+        json!({ "op": "report", "text": "halfway", "attach": ["review notes.txt"] }),
     );
     assert_eq!(reply["error"], false, "{reply}");
+    assert!(
+        reply["text"]
+            .as_str()
+            .unwrap()
+            .contains("available to Cataly"),
+        "{reply}"
+    );
     let reports = lane(&hub, "reports", &json!({ "key": "c-1" })).unwrap();
     assert_eq!(reports[0]["relay"], "held: Cataly's thread", "{reports}");
     let report = hub.until(WAIT, || {
@@ -1601,42 +1709,155 @@ fn in_catalys_thread_lane_text_goes_to_cataly_not_the_thread() {
     assert_eq!(report.2["thread"], "cataly");
     assert_eq!(report.2.get("turn"), None);
     assert_eq!(report.3.as_deref(), Some("halfway"));
-    // A report left unposted from before (0.2.10, or `work_threads = "work"`) is held at the next
-    // start, and Cataly hears it as a report in its thread.
-    hub.stop();
-    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
-    db.execute(
-        "INSERT INTO reports (key, number, run_id, at_ms, kind, text, summary, evidence, \
-         new_items, relay) VALUES ('c-1', 2, ?1, 1, 'progress', 'held back', NULL, '{}', 0, \
-         'not posted')",
-        [rec["run_id"].as_str().unwrap()],
-    )
-    .unwrap();
-    drop(db);
-    start(&mut hub);
-    let carried = hub.until(WAIT, || {
-        work_messages(&hub)
-            .into_iter()
-            .find(|(text, ..)| text == "held back")
-    });
-    assert!(carried.1, "{carried:?}");
-    assert_eq!(carried.2["thread"], "cataly");
+    assert_eq!(report.2["report_number"], "1");
+    assert!(!report.2.to_string().contains("review notes.txt"));
     hub.until(WAIT, || {
-        let reports = lane(&hub, "reports", &json!({ "key": "c-1" })).unwrap();
-        reports
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["text"] == "held back")
-            .filter(|r| r["relay"] == "held: Cataly's thread")
-            .map(|_| ())
+        report_attachment_in_lead_inbox(&hub, "halfway", &local_path)
     });
+    assert_recovers_unposted_report(&mut hub, rec["run_id"].as_str().unwrap(), &local_path);
     let posts = thread_posts(&fake);
     assert!(
         !posts
             .iter()
             .any(|p| p.contains("Notes read.") || p.contains("halfway") || p.contains("held back")),
         "{posts:?}"
+    );
+    assert!(
+        fake.calls("POST", &format!("/channels/{THREAD}/messages"))
+            .iter()
+            .all(|post| post.files.is_empty())
+    );
+    hub.stop();
+}
+
+/// The attachment values read from the lead's actual OMP transcript, without touching the path.
+fn offered_to_lead(hub: &TestHub, marker: &str) -> Vec<String> {
+    let snapshot = hub.json(&["lead", "status", "--json"]);
+    let transcript = snapshot["session"]["session_file"].as_str().unwrap();
+    // Use what OMP actually received, not the filename used to construct the fixture.
+    hub.until(WAIT, || {
+        std::fs::read_to_string(transcript)
+            .ok()?
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|entry| entry["message"]["role"] == "user")
+            .find_map(|entry| {
+                let text = entry["message"]["content"][0]["text"].as_str()?;
+                if !text.contains(marker) {
+                    return None;
+                }
+                text.lines().find_map(|line| {
+                    line.strip_prefix("To attach with op answer: ")
+                        .map(|list| serde_json::from_str::<Vec<String>>(list).unwrap())
+                })
+            })
+    })
+}
+
+/// The lead sees the file in a private hand-off. A report isn't owner authority: only a later
+/// owner request lets the lead post the offered attachment in the work thread.
+#[test]
+fn a_held_report_file_can_be_posted_by_the_lead_on_the_owners_word() {
+    const ARTIFACT: &[u8] = b"notes from the work session\n";
+    let (fake, mut hub, _work) =
+        discord_lane_hub_with(|_| "work_threads = 'cataly'\nanswers = 'tool'\n".into());
+    // The lead's own directory is elsewhere. In particular, a home-masked path in a tool
+    // call cannot accidentally work as a relative path in its working directory.
+    let work = hub.root.join("home/project with spaces");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("review notes.txt"), ARTIFACT).unwrap();
+    open(
+        &hub,
+        "with-file",
+        &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
+    );
+    let rec = record(&hub, "with-file");
+    let (mut lane, _) = hello(&hub, &rec);
+    let reply = lane.lane_tool(
+        "report-file",
+        &rec["session_id"],
+        json!({ "op": "report", "text": "Notes ready for review", "attach": ["review notes.txt"] }),
+    );
+    assert_eq!(reply["error"], false, "{reply}");
+
+    let (mut lead, meta) = lead_bridge(&hub);
+    let offered = offered_to_lead(&hub, "Notes ready for review");
+    assert_eq!(offered.len(), 1);
+    let posted_files = || {
+        fake.creates()
+            .into_iter()
+            .filter(|post| !post.files.is_empty())
+            .collect::<Vec<_>>()
+    };
+    assert!(posted_files().is_empty(), "a held report posted a file");
+
+    // No owner has asked yet; the citation will only be valid after their real request.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    // A live Discord snowflake after the thread's startup intake position.
+    let first = ((u64::try_from(now.as_millis()).unwrap() - 1_420_070_400_000) << 22) + 1;
+    let asked = first + 1;
+    let answer = json!({ "op": "answer", "message": format!("discord:{THREAD}/{asked}"),
+        "text": "Reviewed; here are the notes.", "attach": offered });
+    let (why, error) = lead_tool(&mut lead, &meta["session"], "before-owner", answer.clone());
+    assert!(error && why.contains("not an owner message"), "{why}");
+    assert!(posted_files().is_empty());
+
+    fake.say(FakeDiscord::message(
+        THREAD,
+        first,
+        OWNER,
+        "Just give me your verdict.",
+    ));
+    hub.until(WAIT, || handed(&hub, first).then_some(()));
+    let (plain, error) = lead_tool(
+        &mut lead,
+        &meta["session"],
+        "text-only",
+        json!({
+            "op": "answer", "message": format!("discord:{THREAD}/{first}"), "text": "The notes look good."
+        }),
+    );
+    assert!(!error, "{plain}");
+    let asked_id = asked.to_string();
+    assert!(
+        fake.bot_messages(THREAD)
+            .iter()
+            .any(|m| m["content"] == "The notes look good.")
+    );
+    assert!(
+        posted_files().is_empty(),
+        "a text-only answer disclosed the held artifact"
+    );
+
+    fake.say(FakeDiscord::message(
+        THREAD,
+        asked,
+        OWNER,
+        "Please post the reviewed file here.",
+    ));
+    hub.until(WAIT, || handed(&hub, asked).then_some(()));
+    for call in ["post-reviewed", "repeat-reviewed"] {
+        let (result, error) = lead_tool(&mut lead, &meta["session"], call, answer.clone());
+        assert!(!error, "{result}");
+    }
+    let posts = posted_files();
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    let post = &posts[0];
+    assert_eq!(post.path, format!("/channels/{THREAD}/messages"));
+    assert_eq!(post.body["attachments"][0]["filename"], "review_notes.txt");
+    assert_eq!(
+        post.file_bytes,
+        [("review_notes.txt".to_string(), ARTIFACT.to_vec())]
+    );
+    assert!(
+        fake.bot_messages(THREAD)
+            .iter()
+            .any(
+                |message| message["content"] == "Reviewed; here are the notes."
+                    && message["message_reference"]["message_id"] == asked_id.as_str()
+            )
     );
     hub.stop();
 }
@@ -1937,6 +2158,13 @@ fn report_attachments_reach_the_thread() {
     assert_eq!(
         post.files,
         vec![("before.png".to_string(), 11), ("a.webp".to_string(), 6)]
+    );
+    assert_eq!(
+        post.file_bytes,
+        [
+            ("before.png".to_string(), b"\x89PNG before".to_vec()),
+            ("a.webp".to_string(), b"RIFF a".to_vec()),
+        ]
     );
     let content = post.body["content"].as_str().unwrap();
     assert!(

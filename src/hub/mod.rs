@@ -908,6 +908,7 @@ fn lanes(
         store: store.clone(),
         state_dir: paths.state_dir.clone(),
         events: Arc::clone(events),
+        event_stream: jobs.stream().clone(),
         make: runtime(paths, agent_start, links),
         bridge_link: Arc::new(crate::omp::extension::check),
         lead_live: Arc::new(move || lead.snapshot().is_some()),

@@ -186,7 +186,7 @@ fn step<T: Send + 'static>(
     })
 }
 
-fn append_events(
+pub(super) fn append_events(
     tx: &Transaction<'_>,
     events: Vec<NewEvent>,
 ) -> rusqlite::Result<Vec<EventRecord>> {

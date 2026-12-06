@@ -2388,17 +2388,33 @@ mod tests {
         assert_eq!(lane(&home).unwrap(), None, "a lane keeps its exact folder");
         assert!(lane(&work).unwrap().is_some());
 
-        if rustix::process::getuid().as_raw() != 0 {
-            // A shared /tmp (or its canonical target) is foreign-owned just like `/`.
-            write(Path::new("/"));
-            assert!(matches!(
-                exact_checked(&file, &root, id, &Folder::Recorded(home.clone())),
-                Err(TranscriptError::Verification(
-                    VerificationCheck::WorkingDirectory
-                ))
-            ));
-            write(&work);
+        let refuses_recorded = |cwd: &Path| {
+            write(cwd);
+            let result = exact_checked(&file, &root, id, &Folder::Recorded(home.clone()));
+            assert!(
+                matches!(
+                    result,
+                    Err(TranscriptError::Verification(
+                        VerificationCheck::WorkingDirectory
+                    ))
+                ),
+                "recorded cwd {cwd:?}: {result:?}"
+            );
+        };
+        // The filesystem root can belong to the test's nonzero UID in a user namespace.
+        let uid = rustix::process::getuid().as_raw();
+        if let Some(foreign) = ["/", "/usr", "/etc", "/System", "/proc"]
+            .into_iter()
+            .filter_map(|p| fs::canonicalize(p).ok())
+            .find(|p| fs::metadata(p).is_ok_and(|m| m.is_dir() && m.uid() != uid))
+        {
+            refuses_recorded(&foreign);
         }
+        // Also prove rejection when the test host contains no foreign system directory.
+        let not_a_dir = home.join("not-a-directory");
+        fs::write(&not_a_dir, "").unwrap();
+        refuses_recorded(&not_a_dir);
+        write(&work);
         let other =
             root.join("2026-11-25T17-00-00-000Z_0b9e7c1a-1111-4222-8333-444455556666.jsonl");
         fs::write(

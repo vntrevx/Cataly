@@ -1353,6 +1353,10 @@ mod tests {
             config: config.clone(),
             omp,
             store: store.clone(),
+            event_stream: crate::jobs::Stream::new(
+                store.clone(),
+                Arc::new(tokio::sync::Notify::new()),
+            ),
             state_dir: dir.to_path_buf(),
             events: Arc::clone(&events),
             make: make(),

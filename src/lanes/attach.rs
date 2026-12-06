@@ -237,6 +237,63 @@ pub(crate) fn of_evidence(evidence: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// A stable selection from one held report. The private notice can mask its display path without
+/// making the name the lead passes to `answer` unusable (notably under the owner's home).
+const REPORT_FILE: &str = "report-file:";
+
+pub(crate) fn report_file(key: &str, number: i64, index: usize) -> String {
+    format!("{REPORT_FILE}{key}#{number}/{}", index + 1)
+}
+
+fn selection(name: &str) -> Option<(&str, i64, usize)> {
+    let (report, slot) = name.strip_prefix(REPORT_FILE)?.rsplit_once('/')?;
+    let (key, number) = report.rsplit_once('#')?;
+    let number = number.parse::<i64>().ok().filter(|n| *n > 0)?;
+    let slot = slot
+        .parse::<usize>()
+        .ok()?
+        .checked_sub(1)
+        .filter(|n| *n < COUNT_MAX)?;
+    Some((key, number, slot))
+}
+
+/// Resolve only the references Cataly's report notice names. A reference stands for a path, not
+/// permission to send or a saved copy of the bytes: the caller requires the owner's word and the
+/// same current roots and file checks as for a named path.
+pub(crate) async fn check_answer(
+    store: &crate::store::Store,
+    named: &[String],
+    base: Option<&Path>,
+    roots: &[PathBuf],
+) -> Result<Vec<String>, String> {
+    if named.len() > COUNT_MAX || !named.iter().any(|n| n.starts_with(REPORT_FILE)) {
+        return check(named, base, roots);
+    }
+    let mut paths = Vec::with_capacity(named.len());
+    for name in named {
+        let Some((key, number, slot)) = selection(name) else {
+            paths.push(name.clone());
+            continue;
+        };
+        let invalid = "attach: unknown report file; use the reference from the report notice";
+        let key = key.to_string();
+        let row = store
+            .read(move |r| r.report_in_state(&key, number, super::oversight::HELD_FOR_CATALY))
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or(invalid)?;
+        let path = of_evidence(&row.1).into_iter().nth(slot).ok_or(invalid)?;
+        if Path::new(&path)
+            .file_name()
+            .is_some_and(|name| crate::sys::secrets::find_rule(name.as_encoded_bytes()).is_some())
+        {
+            return Err("attach: the file name holds a secret-shaped string".into());
+        }
+        paths.push(path);
+    }
+    check(&paths, base, roots).map_err(|why| crate::sys::secrets::mask(&why).into_owned())
+}
+
 impl<R: Runtime> Lanes<R> {
     /// The working directories and worktrees of the open lanes on this machine: where the lead may
     /// post files from beside its own working directory (EVR req. 67).

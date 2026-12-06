@@ -25,7 +25,8 @@ pub(crate) fn definition(name: &str) -> Value {
         "description": "Cataly's records and watches. op is one of: answer (message: the owner message as \
     <relay>:<room>/<message> from its [<relay> <room>/<message>] tag, text, room?: another room such as a thread you \
     opened, not on Slack; attach?: 1 to 10 files, 24 MiB together, from your working directory or an open work session's, \
-    posted after the text as Discord attachments, only on Discord and only when message is the owner's own words; \
+    named by path or by a report-file reference from a held report; posted after the text as Discord attachments, \
+    only on Discord and only when message is the owner's own words; \
     id?: only the ID a timer.fired event names for that message, so each occurrence's follow-up posts once): \
     posts your answer to that owner message like an automatic answer (split, into the thread started from \
     it if any) and settles it; later calls for the same message post follow-ups. A repeat with the same text posts \
@@ -291,7 +292,7 @@ async fn answer(hub: &Hub, input: &Value, restart_result: bool) -> Result<String
             .map(|s| std::path::PathBuf::from(&s.cwd));
         let mut roots: Vec<std::path::PathBuf> = cwd.iter().cloned().collect();
         roots.extend(hub.lanes.open_dirs().await?);
-        crate::lanes::attach::check(&named, cwd.as_deref(), &roots)?
+        crate::lanes::attach::check_answer(&hub.store, &named, cwd.as_deref(), &roots).await?
     };
     let shared = match relay {
         "discord" => &hub.discord,

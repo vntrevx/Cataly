@@ -158,6 +158,7 @@ pub(crate) struct Env<R: Runtime> {
     pub(crate) store: Store,
     pub(crate) state_dir: PathBuf,
     pub(crate) events: Events,
+    pub(crate) event_stream: crate::jobs::Stream,
     pub(crate) make: Factory<R>,
     pub(crate) bridge_link: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     /// Whether the lead's session is live (it counts toward the session cap).
@@ -2384,6 +2385,7 @@ mod tests {
         let lanes = Lanes::new(Env {
             config,
             omp: Omp::new(),
+            event_stream: crate::jobs::Stream::new(store.clone(), Arc::new(Notify::new())),
             store,
             state_dir: dir.to_path_buf(),
             events: Arc::new(|_| panic!("registration does not emit lifecycle events")),
