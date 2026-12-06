@@ -81,6 +81,8 @@ pub(crate) struct DiscordRelay {
     pub(crate) store: Store,
     /// Seen marks recorded before this time were 0.2.10's 👀, taken off with the ⏳.
     pub(crate) eyes_until_ms: i64,
+    /// The owner's language for the note naming files left out of a post (DESIGN 12.2 A19).
+    pub(crate) language: crate::config::Language,
 }
 
 /// The meta key holding when a hub first marked requests with ⏳ rather than 0.2.10's 👀.
@@ -166,7 +168,7 @@ impl Relay for DiscordRelay {
         let Ok(channel) = id(room) else {
             return PartOutcome::Rejected("bad room".into());
         };
-        let (files, left_out) = crate::lanes::attach::load(paths);
+        let (files, left_out) = crate::lanes::attach::load(paths, self.language);
         let uploads: Vec<super::Upload<'_>> = files.iter().map(super::Upload::of).collect();
         let text = format!("{text}{left_out}");
         self.rest
@@ -541,6 +543,7 @@ impl<T: Runtime> Intake<T> {
                 follow_threads: settings.follow_threads,
                 store: env.store.clone(),
                 eyes_until_ms,
+                language: config.hub.language,
             }),
             crate::relay::pipeline::Parts {
                 store: env.store.clone(),

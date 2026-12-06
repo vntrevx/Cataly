@@ -10,6 +10,7 @@ use super::attach;
 use super::evidence::{self, Needs, ReportInput};
 use super::record::{Record, State};
 use super::{Lanes, Posted};
+use crate::config::Language;
 use crate::host::dialogs::GoalStatus;
 use crate::host::{Control, Runtime};
 use crate::jobs::event::{Emit, EventKind, Severity};
@@ -201,14 +202,18 @@ impl<R: Runtime> Lanes<R> {
             let _ = self.env.store.lanes(set("held: no thread".into())).await;
             return;
         };
-        let mark = match needs {
-            None => "",
-            Some(Needs::Owner) => "[needs: owner] ",
-            Some(Needs::Lead) => "[needs: cataly] ",
+        let language = self.cfg().hub.language;
+        let (head, mark) = match (language, needs) {
+            (Language::Korean, None) => ("작업 세션 소식", ""),
+            (Language::Korean, Some(Needs::Owner)) => ("작업 세션 소식", "[주인님 답 필요] "),
+            (Language::Korean, Some(Needs::Lead)) => ("작업 세션 소식", "[Cataly 답 필요] "),
+            (Language::English, None) => ("Work session update", ""),
+            (Language::English, Some(Needs::Owner)) => ("Work session update", "[needs: owner] "),
+            (Language::English, Some(Needs::Lead)) => ("Work session update", "[needs: cataly] "),
         };
-        let (files, left_out) = attach::load(&attach::of_evidence(&row.evidence));
+        let (files, left_out) = attach::load(&attach::of_evidence(&row.evidence), language);
         let text = format!(
-            "Work session update: {mark}{}{left_out}",
+            "{head}: {mark}{}{left_out}",
             evidence::thread_text(&row.text)
         );
         let seed = format!("lane-report:{}:{}", row.key, row.number);

@@ -172,7 +172,11 @@ async fn post_outcome(jobs: &Jobs, log: &mut Option<std::fs::File>) -> Result<()
             .with("result", result);
         jobs.ctx()
             .stream
-            .append(vec![post(emit, &kind.default_wording(), &config)])
+            .append(vec![post(
+                emit,
+                &kind.owner_wording(config.hub.language),
+                &config,
+            )])
             .await
             .map_err(|e| e.to_string())?;
         save(jobs, memory).await?;

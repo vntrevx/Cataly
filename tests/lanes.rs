@@ -1657,7 +1657,7 @@ fn reports_reach_the_thread_at_once() {
     let updates = || {
         thread_posts(&fake)
             .into_iter()
-            .filter(|p| p.starts_with("Work session update:"))
+            .filter(|p| p.starts_with("작업 세션 소식:"))
             .collect::<Vec<_>>()
     };
     let stuck = format!(
@@ -1687,13 +1687,13 @@ fn reports_reach_the_thread_at_once() {
     drop(first_post);
     hub.until(WAIT, || (updates().len() == 4).then_some(()));
     let all = updates();
-    assert_eq!(all[0], "Work session update: halfway");
+    assert_eq!(all[0], "작업 세션 소식: halfway");
     assert_eq!(
         all[1],
-        "Work session update: [needs: cataly] blocked on ~/notes.txt and [path removed], see https://ci.example/run"
+        "작업 세션 소식: [Cataly 답 필요] blocked on ~/notes.txt and [path removed], see https://ci.example/run"
     );
-    assert_eq!(all[2], "Work session update: [needs: owner] which photo?");
-    assert_eq!(all[3], "Work session update: all done");
+    assert_eq!(all[2], "작업 세션 소식: [주인님 답 필요] which photo?");
+    assert_eq!(all[3], "작업 세션 소식: all done");
     hub.until(WAIT, || {
         let reports = lane(&hub, "reports", &json!({ "key": "t-1" })).unwrap();
         reports
@@ -1783,7 +1783,7 @@ fn a_turn_without_a_report_posts_its_last_words_once() {
     assert!(!all.iter().any(|p| p == "The tests pass."), "{all:?}");
     assert_eq!(
         all.iter()
-            .filter(|p| *p == "Work session update: tests pass")
+            .filter(|p| *p == "작업 세션 소식: tests pass")
             .count(),
         1,
         "{all:?}"
@@ -1817,7 +1817,7 @@ fn a_progress_report_held_back_before_an_update_posts_once() {
     let posted = |fake: &FakeDiscord| {
         thread_posts(fake)
             .iter()
-            .filter(|p| *p == "Work session update: held back")
+            .filter(|p| *p == "작업 세션 소식: held back")
             .count()
     };
     start(&mut hub);
@@ -1856,7 +1856,7 @@ fn a_report_post_cut_short_by_a_crash_shows_once() {
     let shown = |fake: &FakeDiscord| {
         thread_posts(fake)
             .iter()
-            .filter(|p| *p == "Work session update: mid crash")
+            .filter(|p| *p == "작업 세션 소식: mid crash")
             .count()
     };
     hub.until(WAIT, || (shown(&fake) == 1).then_some(()));
@@ -1940,7 +1940,7 @@ fn report_attachments_reach_the_thread() {
     );
     let content = post.body["content"].as_str().unwrap();
     assert!(
-        content.starts_with("Work session update: [needs: owner] which mockup?"),
+        content.starts_with("작업 세션 소식: [주인님 답 필요] which mockup?"),
         "{content}"
     );
     assert_eq!(post.body["attachments"][1]["filename"], "a.webp");
@@ -2391,7 +2391,10 @@ fn the_lead_updates_only_on_the_owners_word() {
         })
     });
     assert!(
-        told.contains(&said.own) && told.contains("kept running"),
+        told.contains(&format!(
+            "주인님 메시지 {}에 따른 update.install: ",
+            said.own
+        )) && told.contains("허브는 그대로 실행 중입니다"),
         "{told}"
     );
     let head = std::fs::read_to_string(&log).unwrap();
@@ -3587,7 +3590,7 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
     });
     assert_eq!(
         posts[1]["content"],
-        "Work session update: [needs: cataly] the login test needs a fixture"
+        "작업 세션 소식: [Cataly 답 필요] the login test needs a fixture"
     );
     // An owner message in the thread reaches the lane, not the lead.
     fake.say(FakeDiscord::message(

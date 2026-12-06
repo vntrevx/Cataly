@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use super::Lanes;
 use super::record::Record;
+use crate::config::Language;
 use crate::host::Runtime;
 
 /// Files one message carries at most (Discord's limit).
@@ -200,8 +201,9 @@ pub(crate) fn check(
 }
 
 /// The checked files read again for the post, and the note naming those left out (empty when
-/// none is): one that went away, changed its kind or took a secret-shaped string since.
-pub(crate) fn load(paths: &[String]) -> (Vec<File>, String) {
+/// none is), in the owner's language: one that went away, changed its kind or took a
+/// secret-shaped string since.
+pub(crate) fn load(paths: &[String], language: Language) -> (Vec<File>, String) {
     let mut files = Vec::with_capacity(paths.len());
     let mut left_out = Vec::new();
     let mut left = TOTAL_MAX;
@@ -218,7 +220,11 @@ pub(crate) fn load(paths: &[String]) -> (Vec<File>, String) {
     let note = if left_out.is_empty() {
         String::new()
     } else {
-        format!("\n-# not attached: {}", left_out.join("; "))
+        let head = match language {
+            Language::Korean => "첨부하지 못한 파일",
+            Language::English => "not attached",
+        };
+        format!("\n-# {head}: {}", left_out.join("; "))
     };
     (files, note)
 }
@@ -370,7 +376,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(root.join("a.txt"), format!("now ghp_{}", "a".repeat(36))).unwrap();
-        let (files, note) = load(&named);
+        let (files, note) = load(&named, Language::English);
         assert_eq!(
             files,
             vec![File {
@@ -382,6 +388,11 @@ mod tests {
         assert_eq!(
             note,
             "\n-# not attached: a.txt (it holds a secret-shaped string (GitHub token))"
+        );
+        let (_, korean) = load(&named, Language::Korean);
+        assert_eq!(
+            korean,
+            "\n-# 첨부하지 못한 파일: a.txt (it holds a secret-shaped string (GitHub token))"
         );
         let evidence = serde_json::json!({ "files": [], "attach": named }).to_string();
         assert_eq!(of_evidence(&evidence), named);

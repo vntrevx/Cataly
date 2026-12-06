@@ -18,6 +18,7 @@ use serde_json::Value;
 
 use super::Hub;
 use super::owner::{self, CHILD_ENV, Word};
+use crate::config::Language;
 use crate::sys::command::{self, Exit, KILL_GRACE, Output, PASS_ENV, Spec};
 use crate::sys::install::Layout;
 use crate::sys::{lock, now_ms};
@@ -59,19 +60,76 @@ pub(crate) async fn install(hub: &Arc<Hub>, input: &Value) -> Result<String, Str
         let ended = if owner::after_reply(&hub, &word).await {
             run(&word, &log, service).await
         } else {
-            "not started: the reply was not posted within 10 minutes, or the hub stopped".into()
+            Ended::NoReply
         };
         hub.ending.clear();
+        let ended = ended.words(hub.config().hub.language);
         owner::record(&hub, "update.install", &word, &ended, true).await;
     });
     Ok(said)
 }
 
+/// How an update ended while this hub still ran; the owner is told it in his language. The
+/// details are the system's own words.
+enum Ended {
+    NotStarted(String),
+    /// The reply to the owner's message was not posted in time.
+    NoReply,
+    /// It ended with this status and the hub kept running; the log's last line.
+    KeptRunning(i32, String),
+    /// It failed with this status; the first line of its errors.
+    Failed(i32, String),
+    /// It ended without a status, by this (`None`: a signal); the log's last line.
+    Stopped(Option<String>, String),
+    /// Its end was not seen, for this reason.
+    Unseen(String),
+    /// No end within [`UPDATE_WAIT`]; the log.
+    NoEnd(String),
+}
+
+impl Ended {
+    fn words(&self, language: Language) -> String {
+        let minutes = UPDATE_WAIT.as_secs() / 60;
+        match language {
+            Language::Korean => match self {
+                Self::NotStarted(e) => format!("시작하지 않았습니다: {e}"),
+                Self::NoReply => format!("시작하지 않았습니다: {}", owner::no_reply(language)),
+                Self::KeptRunning(code, last) => {
+                    format!("업데이트가 끝났지만(상태 {code}) 허브는 그대로 실행 중입니다: {last}")
+                }
+                Self::Failed(code, line) => format!("업데이트가 실패했습니다(상태 {code}): {line}"),
+                Self::Stopped(None, last) => format!("업데이트가 신호로 끝났습니다: {last}"),
+                Self::Stopped(Some(how), last) => {
+                    format!("업데이트가 {how}(으)로 끝났습니다: {last}")
+                }
+                Self::Unseen(e) => format!("업데이트가 끝났는지 보지 못했습니다: {e}"),
+                Self::NoEnd(log) => format!(
+                    "{minutes}분 안에 끝나지 않았습니다. 아직 실행 중일 수 있습니다(기록: {log})"
+                ),
+            },
+            Language::English => match self {
+                Self::NotStarted(e) => format!("not started: {e}"),
+                Self::NoReply => format!("not started: {}", owner::no_reply(language)),
+                Self::KeptRunning(code, last) => {
+                    format!("the update ended (status {code}) and the hub kept running: {last}")
+                }
+                Self::Failed(code, line) => format!("the update failed (status {code}): {line}"),
+                Self::Stopped(None, last) => format!("the update ended by a signal: {last}"),
+                Self::Stopped(Some(how), last) => format!("the update ended by {how}: {last}"),
+                Self::Unseen(e) => format!("the update's end was not seen: {e}"),
+                Self::NoEnd(log) => {
+                    format!("no end seen within {minutes} minutes; it may still run (log: {log})")
+                }
+            },
+        }
+    }
+}
+
 /// Runs the update to its end and says how it ended; reached only while this hub still runs.
-async fn run(word: &Word, log: &Path, service: bool) -> String {
+async fn run(word: &Word, log: &Path, service: bool) -> Ended {
     let exe = match crate::sys::install::running_exe() {
         Ok(exe) => exe,
-        Err(e) => return format!("not started: {e}"),
+        Err(e) => return Ended::NotStarted(e),
     };
     let head = format!(
         "update started on the owner's message {}: {}\n",
@@ -79,7 +137,7 @@ async fn run(word: &Word, log: &Path, service: bool) -> String {
         word.text
     );
     if let Err(e) = crate::sys::fs::write_atomic(log, head.as_bytes()) {
-        return format!("not started: {e}");
+        return Ended::NotStarted(e.to_string());
     }
     let env: Vec<(&str, OsString)> = PASS_ENV
         .iter()
@@ -92,10 +150,7 @@ async fn run(word: &Word, log: &Path, service: bool) -> String {
         plain(&exe, log, &env).await
     };
     match ended {
-        Ok(code) => format!(
-            "the update ended (status {code}) and the hub kept running: {}",
-            last_line(log)
-        ),
+        Ok(code) => Ended::KeptRunning(code, last_line(log)),
         Err(e) => e,
     }
 }
@@ -120,7 +175,7 @@ fn systemd_argv(exe: &Path, log: &Path, at_ms: i64, env: &[(&str, OsString)]) ->
 }
 
 /// The update as a transient user unit. Stopping the hub ends this `systemd-run`, not the unit.
-async fn systemd(exe: &Path, log: &Path, env: &[(&str, OsString)]) -> Result<i32, String> {
+async fn systemd(exe: &Path, log: &Path, env: &[(&str, OsString)]) -> Result<i32, Ended> {
     let argv = systemd_argv(exe, log, now_ms(), env);
     let values: Vec<(&str, String)> = env
         .iter()
@@ -138,30 +193,31 @@ async fn systemd(exe: &Path, log: &Path, env: &[(&str, OsString)]) -> Result<i32
         output: Output::Capture,
     })
     .await
-    .map_err(|e| format!("not started: {e}"))?;
+    .map_err(|e| Ended::NotStarted(e.to_string()))?;
     if done.timed_out {
         return Err(no_end(log));
     }
     match done.exit {
         Exit::Code(code) if code == 0 || done.stderr.is_empty() => Ok(code),
-        Exit::Code(code) => Err(format!(
-            "the update failed (status {code}): {}",
+        Exit::Code(code) => Err(Ended::Failed(
+            code,
             String::from_utf8_lossy(&done.stderr)
                 .lines()
                 .next()
                 .unwrap_or_default()
+                .to_string(),
         )),
-        other => Err(format!("the update ended by {other:?}: {}", last_line(log))),
+        other => Err(Ended::Stopped(Some(format!("{other:?}")), last_line(log))),
     }
 }
 
 /// The update in a process group of its own, so the hub's end does not end it.
-async fn plain(exe: &Path, log: &Path, env: &[(&str, OsString)]) -> Result<i32, String> {
+async fn plain(exe: &Path, log: &Path, env: &[(&str, OsString)]) -> Result<i32, Ended> {
     let open = || {
         std::fs::OpenOptions::new()
             .append(true)
             .open(log)
-            .map_err(|e| format!("not started: {}: {e}", log.display()))
+            .map_err(|e| Ended::NotStarted(format!("{}: {e}", log.display())))
     };
     let mut c = tokio::process::Command::new(exe);
     c.arg("update")
@@ -172,22 +228,18 @@ async fn plain(exe: &Path, log: &Path, env: &[(&str, OsString)]) -> Result<i32, 
         .stderr(open()?)
         .process_group(0)
         .kill_on_drop(false);
-    let mut child = c.spawn().map_err(|e| format!("not started: {e}"))?;
+    let mut child = c.spawn().map_err(|e| Ended::NotStarted(e.to_string()))?;
     match tokio::time::timeout(UPDATE_WAIT, child.wait()).await {
         Ok(Ok(status)) => status
             .code()
-            .ok_or_else(|| format!("the update ended by a signal: {}", last_line(log))),
-        Ok(Err(e)) => Err(format!("the update's end was not seen: {e}")),
+            .ok_or_else(|| Ended::Stopped(None, last_line(log))),
+        Ok(Err(e)) => Err(Ended::Unseen(e.to_string())),
         Err(_) => Err(no_end(log)),
     }
 }
 
-fn no_end(log: &Path) -> String {
-    format!(
-        "no end seen within {} minutes; it may still run (log: {})",
-        UPDATE_WAIT.as_secs() / 60,
-        log.display()
-    )
+fn no_end(log: &Path) -> Ended {
+    Ended::NoEnd(log.display().to_string())
 }
 
 /// The log's last non-empty line, from its end only.

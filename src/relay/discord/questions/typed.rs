@@ -37,6 +37,11 @@ pub(super) struct Words {
     pub(super) follows: &'static str,
     /// The second and later messages of a large card, around the part number.
     part: [&'static str; 2],
+    /// A button press refused: its card is closed, it is not the owner's, or the button is not
+    /// one of the card's.
+    pub(super) closed: &'static str,
+    pub(super) owner_only: &'static str,
+    pub(super) not_part: &'static str,
     language: Language,
 }
 
@@ -63,6 +68,9 @@ pub(super) const fn words(language: Language) -> Words {
             confirm_head: "Cataly가 확인을 부탁해요",
             follows: "Cataly의 질문이 이어집니다.",
             part: ["위 질문의 ", "번째 부분입니다."],
+            closed: "이 질문은 닫혔습니다.",
+            owner_only: "주인님만 답할 수 있습니다.",
+            not_part: "이 버튼은 이 질문에 속하지 않습니다.",
             language,
         },
         Language::English => Words {
@@ -83,6 +91,9 @@ pub(super) const fn words(language: Language) -> Words {
             confirm_head: "Confirmation asked by the lead",
             follows: "A question from the lead follows.",
             part: ["Part ", " of the question above."],
+            closed: "This question is closed.",
+            owner_only: "Only Master can answer this.",
+            not_part: "This button is not part of the question.",
             language,
         },
     }

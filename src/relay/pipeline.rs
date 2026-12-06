@@ -1389,10 +1389,17 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 .with("room", room)
                 .with("reason", &why),
         );
-        let note = format!(
-            "This message was not handed on ({reason}). This room is held; check `cataly {} status`.",
-            R::NAME
-        );
+        let language = self.config.borrow().hub.language;
+        let note = match language {
+            crate::config::Language::Korean => format!(
+                "이 메시지는 전달되지 않았습니다({reason}). 이 방은 보류 중입니다. `cataly {} status`로 확인하세요.",
+                R::NAME
+            ),
+            crate::config::Language::English => format!(
+                "This message was not handed on ({reason}). This room is held; check `cataly {} status`.",
+                R::NAME
+            ),
+        };
         let nonce = self.relay.nonce(room, message, 9_999);
         if let PartOutcome::Rejected(e) | PartOutcome::Closed(e) | PartOutcome::Uncertain(e) =
             self.relay.post(room, Some(message), &note, &nonce).await

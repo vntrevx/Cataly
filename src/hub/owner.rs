@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use super::Hub;
 use super::dispatch::{Authority, dispatch};
+use crate::config::Language;
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
 use crate::params as p;
@@ -417,20 +418,62 @@ async fn lead_restart(hub: &Arc<Hub>, word: Word) -> Result<String, String> {
     );
     let hub = Arc::clone(hub);
     tokio::spawn(async move {
-        let done = if after_reply(&hub, &word).await {
+        let ended = if after_reply(&hub, &word).await {
             match call(&hub, method::LEAD_STOP, json!({})).await {
-                Ok(_) => call(&hub, method::LEAD_START, json!({})).await.map_or_else(
-                    |e| format!("stopped, but did not start again: {e}"),
-                    |_| "restarted".into(),
-                ),
-                Err(e) => format!("not stopped: {e}"),
+                Ok(_) => call(&hub, method::LEAD_START, json!({}))
+                    .await
+                    .map_or_else(Restart::NotStarted, |_| Restart::Done),
+                Err(e) => Restart::NotStopped(e),
             }
         } else {
-            "not done: the reply was not posted within 10 minutes, or the hub stopped".into()
+            Restart::NoReply
         };
+        let done = ended.words(hub.config().hub.language);
         record(&hub, "chat.restart", &word, &done, true).await;
     });
     Ok(said)
+}
+
+/// How a `chat.restart` ended; the owner is told it in his language.
+enum Restart {
+    Done,
+    NotStarted(String),
+    NotStopped(String),
+    NoReply,
+}
+
+impl Restart {
+    fn words(&self, language: Language) -> String {
+        match (self, language) {
+            (Self::Done, Language::Korean) => "다시 시작했습니다".into(),
+            (Self::Done, Language::English) => "restarted".into(),
+            (Self::NotStarted(e), Language::Korean) => {
+                format!("멈췄지만 다시 시작하지 못했습니다: {e}")
+            }
+            (Self::NotStarted(e), Language::English) => {
+                format!("stopped, but did not start again: {e}")
+            }
+            (Self::NotStopped(e), Language::Korean) => format!("멈추지 못했습니다: {e}"),
+            (Self::NotStopped(e), Language::English) => format!("not stopped: {e}"),
+            (Self::NoReply, language) => format!("{}{}", not_done(language), no_reply(language)),
+        }
+    }
+}
+
+/// The start of an owner-bound op's result when it did not run, in the owner's language.
+fn not_done(language: Language) -> &'static str {
+    match language {
+        Language::Korean => "하지 않았습니다: ",
+        Language::English => "not done: ",
+    }
+}
+
+/// Why an op that waits for the reply to the owner's message did not run, in his language.
+pub(crate) fn no_reply(language: Language) -> &'static str {
+    match language {
+        Language::Korean => "10분 안에 답이 올라가지 않았거나 허브가 멈췄습니다",
+        Language::English => "the reply was not posted within 10 minutes, or the hub stopped",
+    }
 }
 
 /// `voice.reply`: the owner's word is the voice request itself, which voice handed to the lead.

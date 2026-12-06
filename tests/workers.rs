@@ -1365,7 +1365,7 @@ fn a_worker_lane_runs_from_a_thread_and_checks_there() {
     fake.wait(WAIT, |f| {
         f.bot_messages(&thread)
             .iter()
-            .any(|m| m["content"] == "Work session update: the box needs a fixture")
+            .any(|m| m["content"] == "작업 세션 소식: the box needs a fixture")
             .then_some(())
     });
     // An owner message in the thread reaches the lane on the worker.

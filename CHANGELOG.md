@@ -198,6 +198,12 @@
 
 ### Fixes
 
+- More of what Cataly tells you is in `[hub] language`: the result of an op it ran on your message
+  (`chat.restart`, `update.install`, also when the update is finished by the next hub), a work
+  session's updates in its thread and their `needs` mark, the files left out of a post, the
+  pass/owner/fail marks on a submission proof card, the note on a message that held a room, and the
+  refusals of question, stop and work-session buttons. Keys, IDs, ops, commands and the system's own
+  error details stay as they are. Job event templates you did not reword stay English.
 - A subagent's own bridge connection can no longer run its parent's Cataly or lane tool. The hub
   answers its tool calls with "a subagent has no Cataly tool"; its shell and model checks are unchanged.
 - When the owner asks Cataly to check or report something after `hub.restart`, it can keep that

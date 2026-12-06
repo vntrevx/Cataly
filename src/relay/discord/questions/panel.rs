@@ -396,10 +396,9 @@ impl<T: Runtime> Intake<T> {
     /// A select, a modal button, a modal submit or Submit on a card with fields. The owner check
     /// and the card lookup are done by the caller.
     pub(super) async fn panel_press(self: Arc<Self>, card: Card, action: &str, press: Press) {
+        let words = typed::words(self.language);
         let Some(items) = card.items.clone() else {
-            return self
-                .tell(&press, "This button is not part of the question.")
-                .await;
+            return self.tell(&press, words.not_part).await;
         };
         if let Some(n) = action
             .strip_prefix("s:")
@@ -414,7 +413,6 @@ impl<T: Runtime> Intake<T> {
                 .cards
                 .set(&card.dialog, n, Val::Picks(picks.unwrap_or_default()));
         }
-        let words = typed::words(self.language);
         if let Some(list) = action.strip_prefix("m:") {
             let wanted = ids(list);
             if wanted.is_empty()
@@ -422,9 +420,7 @@ impl<T: Runtime> Intake<T> {
                     .iter()
                     .any(|n| !matches!(items.get(*n), Some(Item::Text { .. })))
             {
-                return self
-                    .tell(&press, "This button is not part of the question.")
-                    .await;
+                return self.tell(&press, words.not_part).await;
             }
             let draft = self.cards.draft(&card.dialog);
             self.reply(&press, modal(&card.stamp, &items, &wanted, &draft, &words))
@@ -464,9 +460,7 @@ impl<T: Runtime> Intake<T> {
             return;
         }
         if action != "go" {
-            return self
-                .tell(&press, "This button is not part of the question.")
-                .await;
+            return self.tell(&press, words.not_part).await;
         }
         let Some(card) = self.cards.take(&card.dialog) else {
             return;

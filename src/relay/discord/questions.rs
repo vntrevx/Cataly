@@ -1280,20 +1280,19 @@ impl<T: Runtime> Intake<T> {
         if press.custom_id.starts_with("ops:") {
             return self.ops_press(&press).await;
         }
+        let words = typed::words(self.language);
         let Some(card) = self.cards.by_message(press.message) else {
-            return self.refuse(&press, "This question is closed.").await;
+            return self.refuse(&press, words.closed).await;
         };
         if !press.by_owner(self.application, self.owner) || press.channel != card.channel {
-            return self.refuse(&press, "Only Master can answer this.").await;
+            return self.refuse(&press, words.owner_only).await;
         }
         let Some(action) = press
             .custom_id
             .strip_prefix(&format!("cy:{}:", card.stamp))
             .map(str::to_string)
         else {
-            return self
-                .refuse(&press, "This button is not part of the question.")
-                .await;
+            return self.refuse(&press, words.not_part).await;
         };
         let Some(index) = action
             .parse::<usize>()

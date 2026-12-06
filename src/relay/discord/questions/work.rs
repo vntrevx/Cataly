@@ -44,7 +44,10 @@ impl<T: Runtime> Intake<T> {
                 };
                 json!({"content": text})
             } else {
-                json!({"content": "This stop button is invalid."})
+                json!({"content": match lang {
+                    Language::Korean => "이 중지 버튼은 유효하지 않습니다.",
+                    Language::English => "This stop button is invalid.",
+                }})
             }
         } else if let Some(offset) = press
             .custom_id
@@ -57,7 +60,10 @@ impl<T: Runtime> Intake<T> {
                 None => work::page(&counts.work, offset, lang),
             }
         } else {
-            json!({"content": "This work-session page is invalid."})
+            json!({"content": match lang {
+                Language::Korean => "이 작업 세션 페이지는 유효하지 않습니다.",
+                Language::English => "This work-session page is invalid.",
+            }})
         };
         if let Err(error) = self
             .rest

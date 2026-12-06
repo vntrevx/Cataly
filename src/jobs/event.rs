@@ -1,6 +1,7 @@
 //! The typed event (WS req. 2, DESIGN 6.1): kinds with their named fields, default wording, owner
 //! templates (OJ req. 13), and the one-line text rule.
 
+use crate::config::Language;
 use crate::store::{EventRecord, NewEvent};
 
 /// Longest event text, in characters.
@@ -594,7 +595,20 @@ impl EventKind {
         Template::parse(self.default_template(), self)
             .unwrap_or_else(|_| Template(vec![Part::Text(self.default_template().into())]))
     }
+
+    /// The wording the owner reads in his language (DESIGN 12.2 A19). The kinds told to him
+    /// carry his words in their `{notice}`; an owner-bound op's result has a frame of its own.
+    pub(crate) fn owner_wording(self, language: Language) -> Template {
+        match (self, language) {
+            (Self::OwnerOp, Language::Korean) => Template::parse(OWNER_OP_KOREAN, self)
+                .unwrap_or_else(|_| Template(vec![Part::Text(OWNER_OP_KOREAN.into())])),
+            _ => self.default_wording(),
+        }
+    }
 }
+
+/// [`EventKind::OwnerOp`] for an owner whose language is Korean.
+const OWNER_OP_KOREAN: &str = "주인님 메시지 {message}에 따른 {op}: {result}";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Part {
@@ -782,7 +796,7 @@ pub(crate) fn owner_post(
 /// A hub event is stored; one for the owner ([`Emit::for_owner`]) also goes to the home room.
 pub(crate) fn hub_post(emit: Emit, config: &crate::config::Config, at_ms: i64) -> NewEvent {
     if emit.owner {
-        let template = emit.kind.default_wording();
+        let template = emit.kind.owner_wording(config.hub.language);
         owner_post(emit, &template, None, config, at_ms)
     } else {
         build("hub", emit, &[], false, &[], at_ms)
@@ -921,5 +935,36 @@ mod tests {
         let plain = hub_post(alert(), &config, 5);
         assert_eq!(plain.destinations, Vec::<String>::new());
         assert_eq!(plain.text, "lane l start held: first second");
+    }
+
+    /// An owner-bound op's result reaches the owner framed in his language; the op and the
+    /// message ID stay as they are.
+    #[test]
+    fn an_owner_op_result_is_framed_in_the_owners_language() {
+        for (language, result, text) in [
+            (
+                "ko",
+                "다시 시작했습니다",
+                "주인님 메시지 discord:10/20에 따른 chat.restart: 다시 시작했습니다",
+            ),
+            (
+                "en",
+                "restarted",
+                "chat.restart on your message discord:10/20: restarted",
+            ),
+        ] {
+            let config = crate::config::parse(&format!(
+                "[hub]\nlanguage = \"{language}\"\n[discord]\nowner = \"100000000000000001\"\nchannels = [\"100000000000000010\"]\n"
+            ))
+            .unwrap();
+            let done = Emit::new(EventKind::OwnerOp, Severity::Info, false, "hub")
+                .with("op", "chat.restart")
+                .with("message", "discord:10/20")
+                .with("result", result)
+                .for_owner();
+            let posted = hub_post(done, &config, 5);
+            assert_eq!(posted.destinations, [crate::config::HOME_DESTINATION]);
+            assert_eq!(posted.text, text);
+        }
     }
 }

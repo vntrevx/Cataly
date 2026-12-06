@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::checks::Outcome;
 use super::record::{Record, State};
 use super::{Lanes, evidence, git};
+use crate::config::Language;
 use crate::host::{Control, Runtime};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::sys::now_ms;
@@ -63,16 +64,23 @@ pub(super) struct Submission {
     receipt: Option<ProofReceipt>,
 }
 
+/// The checks' results for the lead, the work session and the close note: English marks.
 pub(super) fn lines(results: &[Outcome]) -> Vec<String> {
+    marked(results, Language::English)
+}
+
+/// The checks' results, each marked pass, owner or fail in `language`.
+fn marked(results: &[Outcome], language: Language) -> Vec<String> {
     results
         .iter()
         .map(|o| {
-            let mark = if o.pass {
-                "pass"
-            } else if o.owner {
-                "owner"
-            } else {
-                "fail"
+            let mark = match (language, o.pass, o.owner) {
+                (Language::English, true, _) => "pass",
+                (Language::English, false, true) => "owner",
+                (Language::English, false, false) => "fail",
+                (Language::Korean, true, _) => "통과",
+                (Language::Korean, false, true) => "주인님 확인",
+                (Language::Korean, false, false) => "실패",
             };
             format!(
                 "{mark} {}: {}",
@@ -98,7 +106,12 @@ impl Submission {
     }
 
     fn body(&self) -> String {
-        let items = lines(&self.results).join("\n");
+        self.body_in(Language::English)
+    }
+
+    /// The results and the note; the owner's card marks the results in his language.
+    fn body_in(&self, language: Language) -> String {
+        let items = marked(&self.results, language).join("\n");
         if self.note.is_empty() {
             items
         } else {
@@ -417,6 +430,7 @@ impl<R: Runtime> Lanes<R> {
             return Vec::new();
         };
         let mut cards = Vec::new();
+        let language = self.cfg().hub.language;
         for row in rows {
             let Ok(rec) = serde_json::from_str::<Record>(&row.record) else {
                 continue;
@@ -442,7 +456,7 @@ impl<R: Runtime> Lanes<R> {
                     run: s.run.clone(),
                     id: s.id.clone(),
                     thread: rec.thread.clone(),
-                    body: s.body(),
+                    body: s.body_in(language),
                     actionable,
                     finished,
                     closing,
