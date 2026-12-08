@@ -894,7 +894,7 @@ mod tests {
         let fake = Fake::start();
         fake.set(|s| {
             s.goal = Some("paused");
-            s.goal_refusals = 2;
+            s.goal_refusals = ["There is no paused goal to resume."; 2].into();
         });
         let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
         assert_eq!(
@@ -902,6 +902,30 @@ mod tests {
             Ok(GoalStatus::Active)
         );
         assert_eq!(changes(&fake, "resume"), 3);
+    }
+
+    /// A busy response from OMP (not the local session guard) leaves the goal paused.
+    /// Read it before sending the next resume.
+    #[tokio::test]
+    async fn a_busy_first_resume_from_omp_is_read_back_before_retry() {
+        use crate::host::testing::{Fake, spec};
+        let fake = Fake::start();
+        fake.set(|s| {
+            s.goal = Some("paused");
+            s.goal_refusals = ["busy: another change is in flight"].into();
+        });
+        let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
+        let before = fake.seen("goal").len();
+        assert_eq!(
+            goal_to(&*session, "resume", &GOING).await,
+            Ok(GoalStatus::Active)
+        );
+        let commands = fake.seen("goal");
+        let operations: Vec<_> = commands[before..]
+            .iter()
+            .map(|c| c["op"].as_str())
+            .collect();
+        assert_eq!(operations, [Some("resume"), Some("get"), Some("resume")]);
     }
 
     /// After contention, check what the other operation left before attempting another resume.
@@ -949,7 +973,7 @@ mod tests {
         let fake = Fake::start();
         fake.set(|s| {
             s.goal = Some("paused");
-            s.goal_refusals = 1;
+            s.goal_refusals = ["There is no paused goal to resume."].into();
         });
         let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
         // A pause acts on an active goal; this one reads paused, so nothing is retried.
