@@ -889,6 +889,39 @@ mod tests {
         assert_eq!(changes(&fake, "resume"), 3);
     }
 
+    /// After contention, check what the other operation left before attempting another resume.
+    #[tokio::test]
+    async fn a_goal_resume_waits_for_a_busy_session_before_deciding() {
+        use crate::host::testing::{Fake, spec};
+        for (settled, resumes) in [("paused", 1), ("active", 0)] {
+            let fake = Fake::start();
+            fake.set(|s| s.goal = Some("paused"));
+            let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
+            let reads = fake.seen("get_state").len();
+            fake.set(|s| s.hold_states = true);
+            let reader = Arc::clone(&session);
+            let pending = tokio::spawn(async move { reader.goal("get", None).await });
+            fake.wait_seen("get_state", reads + 1).await;
+
+            let resume = goal_to(&*session, "resume", &GOING);
+            tokio::pin!(resume);
+            // The first attempt meets a real mutation guard, not a fabricated error string.
+            tokio::select! {
+                biased;
+                early = &mut resume => panic!("resume returned while the session was busy: {early:?}"),
+                () = tokio::task::yield_now() => {}
+            }
+            fake.set(|s| {
+                s.goal = Some(settled);
+                s.hold_states = false;
+            });
+            fake.release_states();
+            pending.await.unwrap().unwrap();
+            assert_eq!(resume.await, Ok(GoalStatus::Active));
+            assert_eq!(changes(&fake, "resume"), resumes);
+        }
+    }
+
     /// A refusal the readback does not contradict is final, and the error says why OMP refused.
     #[tokio::test]
     async fn a_goal_refusal_the_readback_agrees_with_is_final_and_named() {
