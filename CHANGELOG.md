@@ -13,6 +13,9 @@
 
 ### Fixes
 
+- A work session whose goal is waiting for an answer no longer gives up on resuming just
+  because another session change briefly keeps it from reading the goal. The goal is checked
+  again before retrying, so an already active or budget-blocked goal is not resumed.
 - Discord voice waits one second between failed connection attempts. A ready call still gets an
   immediate reconnect, and leaving the voice channel cancels any waiting retry (#697).
 - A health file listed twice, in one health job or across two, is one check: it takes one strike per

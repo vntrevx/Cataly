@@ -143,7 +143,22 @@ pub(super) async fn goal_to<S: Control>(
     loop {
         let (goal, refused) = match session.goal(op, None).await {
             Ok(g) => (g, None),
-            Err(why) => (session.goal("get", None).await?, Some(why)),
+            Err(why) => {
+                // The same in-flight change can keep the readback out too. Wait to read what
+                // it left; never reissue a mutation merely because its readback was busy.
+                let goal = loop {
+                    match session.goal("get", None).await {
+                        Err(e)
+                            if e == crate::host::CHANGE_IN_FLIGHT
+                                && tokio::time::Instant::now() < until =>
+                        {
+                            tokio::time::sleep(GOAL_SETTLE_STEP).await;
+                        }
+                        result => break result?,
+                    }
+                };
+                (goal, Some(why))
+            }
         };
         if ok.contains(&goal.status) {
             return Ok(goal.status);
@@ -893,7 +908,7 @@ mod tests {
     #[tokio::test]
     async fn a_goal_resume_waits_for_a_busy_session_before_deciding() {
         use crate::host::testing::{Fake, spec};
-        for (settled, resumes) in [("paused", 1), ("active", 0)] {
+        for (settled, resumes) in [("paused", 1), ("active", 0), ("budget-limited", 0)] {
             let fake = Fake::start();
             fake.set(|s| s.goal = Some("paused"));
             let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
@@ -917,7 +932,12 @@ mod tests {
             });
             fake.release_states();
             pending.await.unwrap().unwrap();
-            assert_eq!(resume.await, Ok(GoalStatus::Active));
+            let outcome = resume.await;
+            if settled == "budget-limited" {
+                assert!(outcome.is_err(), "{outcome:?}");
+            } else {
+                assert_eq!(outcome, Ok(GoalStatus::Active));
+            }
             assert_eq!(changes(&fake, "resume"), resumes);
         }
     }
