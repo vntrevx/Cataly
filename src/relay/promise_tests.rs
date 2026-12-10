@@ -250,16 +250,26 @@ fn completed_objects_do_not_move_a_future_english_commitment_into_the_past() {
 fn the_time_of_a_completed_action_is_not_a_new_promise() {
     for text in [
         "14:05에 시작한 학습이 끝나면 알려드릴게요.",
+        "14:05에 시작한 뒤로 계속 돌고 있는데, 끝나면 알려드릴게요.",
         "19:30에 올린 PR 리뷰 결과 나오면 공유할게요.",
         "I'll tell you when the run that started at 19:10 finishes.",
     ] {
         assert_eq!(kinds(text), [Kind::When], "{text}");
     }
     assert_eq!(kinds("I'll summarize the job that finished at 19:30."), []);
-    assert_eq!(
-        kinds("I've verified it at 19:30 and will report again at 21:00."),
-        [Kind::By(at("2026-12-10T21:00:00+09:00"))]
-    );
+    for text in [
+        "I've verified it at 19:30 and will report again at 21:00.",
+        "I ran it at 19:00 and I'll report at 21:00.",
+        "I'll check at 21:00 what was posted at 19:30.",
+        "When the build started at 19:00 it failed, so I'll report by 21:00.",
+        "19:30에 확인한 후로 변화가 없어서, 21:00에 다시 볼게요.",
+    ] {
+        assert_eq!(
+            kinds(text),
+            [Kind::By(at("2026-12-10T21:00:00+09:00"))],
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -274,6 +284,7 @@ fn future_perfect_clauses_keep_the_promised_time() {
             "Once I have checked the logs at 21:00, I'll report.",
             "21:00",
         ),
+        ("Once I have checked at 21:00, I'll report.", "21:00"),
     ] {
         assert!(
             kinds(text).contains(&Kind::By(at(&format!("2026-12-10T{time}:00+09:00")))),
@@ -698,9 +709,24 @@ async fn a_work_report_starts_the_grace_window_for_the_actual_thread() {
         [],
     )
     .unwrap();
-    post(&store, "13", "thread", "결과 나오면 바로 알려 줄게.", true).await;
+    let answer = "푸시되면 그 SHA로 깨울게. 다른 레인 결과는 05:25~05:35로 예상해.";
+    assert_eq!(
+        read(answer, at("2026-12-10T05:12:00+09:00"), &zone())
+            .into_iter()
+            .map(|p| p.kind)
+            .collect::<Vec<_>>(),
+        [Kind::When]
+    );
+    post(&store, "13", "thread", answer, true).await;
     drain(&store).await;
-    let report = kept(&store).await[0].anchor.at_ms + 1000;
+    let watches = kept(&store).await;
+    assert!(
+        matches!(&watches[..], [watch] if matches!(watch.watch, Schedule::When { .. })),
+        "{watches:?}"
+    );
+    let report = watches[0].anchor.at_ms + 30 * MIN;
+    check(&store, &jobs, report - 1).await.unwrap();
+    assert!(due_events(&store).await.is_empty());
     db.execute(
         "INSERT INTO reports (key,number,run_id,at_ms,kind,text,evidence,new_items,relay)
         VALUES ('w1',1,'r',?1,'progress','ready','{}',0,'not posted')",
@@ -748,7 +774,7 @@ async fn jev_decides_when_it_answers_and_rules_apply_when_it_does_not() {
     {
         let (store, _, _dir, _stop) = held(&format!("promise-jev-{i}"));
         let text = format!(
-            "{} {{\"password\":\"synthetic-fig-value\"}}.\nThis unrelated line must stay local.",
+            "{} **Password:** `synthetic-fig-value` and `Authorization: Basic ZXhhbXBsZTphYmMxMjM=`.\nThis unrelated line must stay local.",
             text.trim_end_matches('.'),
         );
         post(&store, "13", "thread-b", &text, true).await;
@@ -795,5 +821,6 @@ async fn jev_decides_when_it_answers_and_rules_apply_when_it_does_not() {
         assert!(!calls[0].contains("unrelated line"));
         assert!(calls[0].contains("[masked]"));
         assert!(!calls[0].contains("synthetic-fig-value"));
+        assert!(!calls[0].contains("ZXhhbXBsZTphYmMxMjM="));
     }
 }

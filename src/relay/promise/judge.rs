@@ -473,6 +473,35 @@ mod tests {
         assert_eq!(read.unwrap(), Some(Vec::new()));
     }
 
+    #[tokio::test]
+    async fn a_work_condition_does_not_inherit_the_neighboring_estimate() {
+        let conditional = "푸시되면 그 SHA로 깨울게.";
+        let estimate = "다른 레인 결과는 22:25~22:35로 예상해.";
+        let (read, seen) = ask(
+            &[conditional, estimate],
+            vec![ok(&reply(json!({
+                "s1c1": answer("yes"),
+                "s2c1": answer("no"),
+                "s2c2": answer("no"),
+            })))],
+        )
+        .await;
+        assert_eq!(
+            read.unwrap()
+                .unwrap()
+                .iter()
+                .map(|p| p.kind)
+                .collect::<Vec<_>>(),
+            [Kind::When]
+        );
+        let (_, body) = sent(&seen);
+        let text = body["questions"]["s1c1"]["instructions"].as_str().unwrap();
+        assert!(
+            text.contains("푸시되면") && !text.contains("22:25") && !text.contains("22:35"),
+            "{text}"
+        );
+    }
+
     /// Every yes is bounded like the rules: the first four times said (earliest first), the
     /// shortest repeat and the first end of work.
     #[tokio::test]

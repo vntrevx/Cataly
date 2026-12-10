@@ -98,7 +98,7 @@ static PATTERNS: LazyLock<Result<Patterns, String>> = LazyLock::new(|| {
             r"\b(was|were|did|had|finished|started|ended|completed|posted|sent|ago|yesterday)\b|\b(?:i|we)(?:'ve|\s+have)?\s+(?:checked|confirmed|verified|reported|replied|answered|looked|told)\b",
         )?,
         en_past_clock: re(
-            r"\b(?:(?:that|which|i|we|they)\s+(?:(?:have|has|had)\s+)?|it\s+(?:has|had)\s+)(?:finished|started|ended|completed|posted|sent|checked|confirmed|verified|reported|replied|answered|looked|told|launched|ran)\s+(?:at|by|around)\s*$",
+            r"\b(?:(?P<future>(?:(?:when|once|after|as soon as)\s+(?:i|we|they|it)\s+(?:have|has)|(?:i'll|we'll|will)\s+(?:have|get)\s+[^,;]{1,80}?)\s+))?(?:finished|started|ended|completed|posted|sent|checked|confirmed|verified|reported|replied|answered|looked|told|launched|ran)\s+(?:it\s+)?(?:at|by|around)\s*$",
         )?,
         ko_past_clock: re(r"^(?:에\s*)?(?:시작한|끝난|올린|돌린|확인한|완료한|보낸|게시한)\s")?,
         estimate: re(
@@ -120,7 +120,7 @@ static PATTERNS: LazyLock<Result<Patterns, String>> = LazyLock::new(|| {
             r"\bevery\s+(\d+(?:\.\d+)?|an?|one|two|three|four|six|twelve|half an?)?\s*(?:(minutes?|mins?)|(hours?|hrs?)(?:\s+(?:and\s+)?(\d+|one|two|three|four|five|six|ten|twelve|fifteen|twenty|thirty|forty)\s*(?:minutes?|mins?)|\s+and\s+(a half))?)\b|\b(half-hourly|hourly)\b",
         )?,
         ko_when: re(
-            r"(끝나|끝내|마치|마무리되|완료되|완료하|종료되|종료하|보고하|(?:보고|결과|답)(?:이|가|을|를)?\s+(?:오|받으)|다\s+되|나오|올라오|들어오|도착하|통과하|제출되|머지되|배포되|준비되|돌아오|뜨)(면|는\s?대로|자마자)",
+            r"(끝나|끝내|마치|마무리되|완료되|완료하|종료되|종료하|보고하|(?:보고|결과|답)(?:이|가|을|를)?\s+(?:오|받으)|다\s+되|나오|올라오|들어오|도착하|통과하|제출되|머지되|배포되|푸시되|준비되|돌아오|뜨)(면|는\s?대로|자마자)",
         )?,
         en_when: re(
             r"\b(when|once|as soon as|after|if)\b[^,;]{0,60}?\b(finish(es|ed)?|done|complete[sd]?|lands?|ready|pass(es)?|merged?|ends?|reports|hears? back|comes? (back|in|out)|results?|is up|goes through)\b",
@@ -498,12 +498,20 @@ fn clocks(pat: &Patterns, clause: &str, rule: bool) -> Vec<Clock> {
     };
     let historical = |range: &std::ops::Range<usize>| {
         let korean = after(range.end).trim_start();
-        rule && (pat.en_past_clock.is_match(before(range.start))
+        // A participle can describe a promised action under a future auxiliary or condition.
+        rule && (pat
+            .en_past_clock
+            .captures(before(range.start))
+            .is_some_and(|c| c.name("future").is_none())
             || pat.ko_past_clock.find(korean).is_some_and(|past| {
                 let rest = korean.get(past.end()..).unwrap_or_default().trim_start();
-                !["후", "뒤", "다음", "나서"]
-                    .iter()
-                    .any(|after| rest.starts_with(after))
+                let next = rest
+                    .split(|c: char| c.is_whitespace() || matches!(c, ',' | '，'))
+                    .next();
+                !matches!(
+                    next,
+                    Some("후" | "후에" | "뒤" | "뒤에" | "다음" | "다음에" | "나서")
+                )
             }))
     };
     let mut covered: Vec<std::ops::Range<usize>> = Vec::new();

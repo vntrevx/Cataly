@@ -136,7 +136,7 @@ fn tilde(text: &str, home: &str) -> String {
 pub(crate) fn mask_all(text: &str) -> String {
     static PAIRS: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r#"(?-u:\b)((?i-u:basic)[ \t]+|(?i-u:(?:[a-z][a-z0-9]*[_-])*(?:password|passwd|secret|token|api[ _-]?key))["'`*_]*[ \t]*[:=][ \t]*)("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`+|[^ \t\r\n,;]+)"#,
+            r#"(?-u:\b)((?i-u:basic)[ \t]+|(?i-u:(?:[a-z][a-z0-9]*[_-])*(?:password|passwd|secret|token|api[ _-]?key))["'`*_]*[ \t]*[:=](?:(?:\*{1,2}|_{1,2})[ \t]+|[ \t]*))("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`+|[^ \t\r\n,;]+)"#,
         )
         .ok()
     });
@@ -150,15 +150,18 @@ pub(crate) fn mask_all(text: &str) -> String {
         let Some(value) = c.get(2) else { break };
         let name = c.get(1).map_or("", |m| m.as_str());
         let word = value.as_str();
-        // "Basic" needs a credential-shaped word, so prose such as "basic idea" stays.
-        let credential = word.len() >= 12
-            && word
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
-            && word.bytes().any(|b| b.is_ascii_digit() || b == b'=');
+        let basic = name.trim().eq_ignore_ascii_case("basic");
+        let body = if basic {
+            // Only Base64 belongs to the credential, not its Markdown or prose punctuation.
+            word.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '/' | '='))
+                .next()
+                .unwrap_or_default()
+        } else {
+            word
+        };
         out.push_str(masked.get(copied..value.start()).unwrap_or_default());
         copied = value.end();
-        if name.trim().eq_ignore_ascii_case("basic") && !credential {
+        if basic && !basic_credential(body) {
             out.push_str(word);
             continue;
         }
@@ -166,9 +169,17 @@ pub(crate) fn mask_all(text: &str) -> String {
             copied += code_value_tail(masked.get(copied..).unwrap_or_default(), word.len());
         }
         out.push_str(MASK);
+        if basic {
+            out.push_str(word.get(body.len()..).unwrap_or_default());
+        }
     }
     out.push_str(masked.get(copied..).unwrap_or_default());
     mask_known(&out).into_owned()
+}
+
+/// "Basic" needs a credential-shaped word, not prose such as "basic idea".
+fn basic_credential(word: &str) -> bool {
+    word.len() >= 12 && word.bytes().any(|b| b.is_ascii_digit() || b == b'=')
 }
 
 /// Through the matching backtick run, or the end of the line for an unfinished quoted value.
@@ -364,6 +375,13 @@ mod tests {
             mask_all("**DB_PASSWORD** = ``sample`violet``; next"),
             "**DB_PASSWORD** = [masked]; next"
         );
+        assert_eq!(
+            mask_all(
+                "**Password:** `sample violet` and `Authorization: Basic ZXhhbXBsZTphYmMxMjM=`."
+            ),
+            "**Password:** [masked] and `Authorization: Basic [masked]`."
+        );
+        assert_eq!(mask_all("a `basic idea`"), "a `basic idea`");
         assert_eq!(
             mask_all(
                 r#"`password` = "example private"; "refresh_token": "synthetic"; "user": "amy""#
