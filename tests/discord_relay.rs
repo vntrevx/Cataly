@@ -4847,19 +4847,28 @@ fn an_answer_that_promises_a_follow_up_is_watched() {
     let (said, error) = lead.tool(&json!({ "op": "answer",
         "message": format!("discord:{CH}/{plain}"), "text": "It finished at 21:15." }));
     assert!(!error, "{said}");
-    assert_eq!(promises(&hub).len(), 0);
     let source = ask_tool_lead(&hub, &fake, 800_000_000_000_000_399, "check it later");
     let (said, error) = lead.tool(&json!({ "op": "answer",
         "message": format!("discord:{CH}/{source}"),
         "text": "I'll check it again in 30 minutes, and if it finishes before then I'll tell you." }));
     assert!(!error && said.contains("posted as its reply"), "{said}");
+    // Read beside the answer, not before it: wait for both promises, then nothing else is kept.
+    let kept = hub.until(WAIT, || {
+        let kept = promises(&hub);
+        (kept.len() >= 2).then_some(kept)
+    });
     assert_eq!(
-        promises(&hub),
+        kept,
         [
             ("by".to_string(), source.clone()),
-            ("when".to_string(), source)
+            ("when".to_string(), source.clone())
         ]
     );
+    // The owner no longer needs them: Cataly ends the watch.
+    let (said, error) = lead.tool(&json!({ "op": "promise.end",
+        "message": format!("discord:{CH}/{source}") }));
+    assert!(!error && said.contains("2 watched"), "{said}");
+    assert_eq!(promises(&hub).len(), 0);
     assert!(hub.stop().success());
 }
 

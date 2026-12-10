@@ -32,9 +32,11 @@ pub(crate) enum CoordWrite {
         doc: String,
         expect: Option<i64>,
     },
+    /// Deletes a document: with `expect: Some(v)` only while its stored version is `v`.
     Delete {
         kind: String,
         id: String,
+        expect: Option<i64>,
     },
 }
 
@@ -75,12 +77,16 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &CoordWrite, now: i64) -> rusqlite:
             )?;
             Ok(CoordDone::Saved(version))
         }
-        CoordWrite::Delete { kind, id } => {
-            tx.execute(
-                "DELETE FROM coord WHERE kind = ?1 AND id = ?2",
-                params![kind, id],
+        CoordWrite::Delete { kind, id, expect } => {
+            let deleted = tx.execute(
+                "DELETE FROM coord WHERE kind = ?1 AND id = ?2 AND (?3 IS NULL OR version = ?3)",
+                params![kind, id, expect],
             )?;
-            Ok(CoordDone::Done)
+            Ok(if deleted == 0 && expect.is_some() {
+                CoordDone::Moved
+            } else {
+                CoordDone::Done
+            })
         }
     }
 }

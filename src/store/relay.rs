@@ -1626,28 +1626,45 @@ impl Reads {
         .collect()
     }
 
-    /// The newest part stored for posting in `room` of `relay`: one of an answer or follow-up to
-    /// `message` (wherever it goes) stored after `message_since`, or one going into `room` itself
-    /// stored after `room_since` (a promise is kept by either; `relay::promise`).
+    /// The newest outbox row now, 0 with none: parts stored after it are newer than everything
+    /// stored so far, whatever the clock says.
+    pub(crate) fn outbox_mark(&self) -> rusqlite::Result<i64> {
+        self.0.query_row(
+            "SELECT COALESCE(MAX(rowid), 0) FROM outbox_parts",
+            [],
+            |r| r.get(0),
+        )
+    }
+
+    /// The newest part of `relay` stored after the outbox row `after` and at or after `since_ms`,
+    /// not dropped, that goes where the owner of the message `message` in `room` reads: into
+    /// `room`, or where a part of that message's answer went. A part not pinned yet goes where
+    /// its first part goes; one whose room is not known yet goes nowhere. As (its row, when it
+    /// was stored). A promise is kept by such a part (`relay::promise`).
     pub(crate) fn posted_since(
         &self,
         relay: &str,
         room: &str,
         message: &str,
-        message_since: i64,
-        room_since: i64,
-    ) -> rusqlite::Result<Option<i64>> {
+        after: i64,
+        since_ms: i64,
+    ) -> rusqlite::Result<Option<(i64, i64)>> {
         self.0
             .prepare_cached(
-                "SELECT MAX(created_ms) FROM outbox_parts WHERE relay = ?1 AND state != 'dropped' \
-                 AND ((room = ?2 AND created_ms > ?4 \
-                       AND (source = ?3 OR substr(source, 1, length(?3) + 1) = ?3 || '~')) \
-                      OR (created_ms > ?5 AND COALESCE(destination, room) = ?2))",
+                "WITH reads(dest) AS (SELECT ?2 UNION SELECT destination FROM outbox_parts \
+                   WHERE relay = ?1 AND room = ?2 AND source = ?3 AND destination IS NOT NULL), \
+                 parts(row, at, dest) AS (SELECT p.rowid, p.created_ms, COALESCE(p.destination, \
+                   (SELECT f.destination FROM outbox_parts f WHERE f.relay = p.relay \
+                    AND f.room = p.room AND f.source = p.source AND f.idx = 0)) \
+                   FROM outbox_parts p WHERE p.relay = ?1 AND p.rowid > ?4 AND p.created_ms >= ?5 \
+                   AND p.state != 'dropped') \
+                 SELECT row, at FROM parts WHERE dest IN (SELECT dest FROM reads) \
+                 ORDER BY row DESC LIMIT 1",
             )?
-            .query_row(
-                params![relay, room, message, message_since, room_since],
-                |r| r.get(0),
-            )
+            .query_row(params![relay, room, message, after, since_ms], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()
     }
 
     /// All outstanding owed replies, across relays and without an admission-time cutoff, and the
@@ -2284,6 +2301,7 @@ mod tests {
             .coord(CoordWrite::Delete {
                 kind: TIMER.into(),
                 id: "t".into(),
+                expect: None,
             })
             .await
             .unwrap();

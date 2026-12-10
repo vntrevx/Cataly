@@ -1172,24 +1172,26 @@ impl<T: Runtime> Core<T> {
         text
     }
 
-    /// Stores one owner message or lead reply for the earlier-conversation lookup when it is on
-    /// (DISC-IN req. 55-56); the space is the room's listed parent, else the room.
     /// Keeps what Cataly's answer `text` to `message` in `room`, just stored for posting, promises
-    /// the owner (`relay::promise`).
-    async fn note_promises(&self, room: &str, message: &str, text: &str) {
+    /// the owner (`relay::promise`), in a task of its own: the answer never waits for it.
+    fn note_promises(&self, room: &str, message: &str, text: &str) {
         let config = Arc::clone(&self.config.borrow());
-        let judge = super::promise::Judge::of(&config, self.lead.omp_path());
-        // The model's reading, when one is configured, goes on by itself.
-        if let Err(e) =
-            super::promise::note(&self.store, self.name, room, message, text, judge).await
-        {
-            log::warn(
-                "promise in an answer not kept",
-                &[("message", &message), ("error", &e)],
-            );
-        }
+        let judge = super::promise::Judge::of(&config, self.lead.omp_path(), &self.spill_dir);
+        let (store, relay) = (self.store.clone(), self.name);
+        let (room, message, text) = (room.to_string(), message.to_string(), text.to_string());
+        tokio::spawn(async move {
+            if let Err(e) = super::promise::note(&store, relay, &room, &message, &text, judge).await
+            {
+                log::warn(
+                    "promise in an answer not kept",
+                    &[("message", &message), ("error", &e)],
+                );
+            }
+        });
     }
 
+    /// Stores one owner message or lead reply for the earlier-conversation lookup when it is on
+    /// (DISC-IN req. 55-56); the space is the room's listed parent, else the room.
     async fn remember(&self, room: &str, message: &str, who: &str, text: &str) {
         let settings = self.config.borrow().context.clone();
         if !settings.lookup {
@@ -2363,7 +2365,7 @@ impl<T: Runtime> Core<T> {
         // after a failed store keeps it once.
         self.remember(&h.room, &format!("{}:answer", h.message), "lead", text)
             .await;
-        self.note_promises(&h.room, &h.message, text).await;
+        self.note_promises(&h.room, &h.message, text);
         Ok(HandoffRow {
             answer: "posting".into(),
             ..h
@@ -2469,7 +2471,7 @@ impl<T: Runtime> Core<T> {
                 text,
             )
             .await;
-            self.note_promises(&h.room, &h.message, text).await;
+            self.note_promises(&h.room, &h.message, text);
         } else if stored.iter().all(|p| p.state == "confirmed") {
             return Ok(FollowUp::Posted(format!(
                 "this follow-up to {tag} is already posted: nothing posted again"
@@ -2584,7 +2586,7 @@ impl<T: Runtime> Core<T> {
                         })
                         .await
                         .map_err(|e| e.to_string())?;
-                    self.note_promises(&h.room, &h.message, &text).await;
+                    self.note_promises(&h.room, &h.message, &text);
                     self.store_later(h, &more).await?;
                 }
                 Err(why) => {
@@ -2699,7 +2701,7 @@ impl<T: Runtime> Core<T> {
                 })
                 .await
                 .map_err(|e| e.to_string())?;
-            self.note_promises(&h.room, &h.message, text).await;
+            self.note_promises(&h.room, &h.message, text);
             start = start.saturating_add(count);
         }
         Ok(())

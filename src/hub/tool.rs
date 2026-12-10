@@ -58,7 +58,9 @@ pub(crate) fn definition(name: &str) -> Value {
     reason?: needed to cancel a timer that answers an owner message while nothing was posted there \
     since it was set; post your result there first instead). When an answer promises the owner a \
     follow-up (at a time, after a delay, every so often, or when work ends), Cataly watches its room \
-    and sends [event promise.due] if nothing is posted there in time: keep it then. \
+    and sends [event promise.due] if nothing is posted there in time: keep it then. promise.end \
+    (message: the owner message): ends the watch of what your answers to it promised, and of the \
+    repeat in its room, once the owner no longer needs them (say so to him too). \
     digest (since?); inbox (your inbox, numbered as `cataly chat inbox` lists it), inbox.confirm (index: an \
     entry in doubt; recorded delivered only when your session file shows its batch, never sent again from here); \
     relay.recover (room: <relay>:<room>, no message needed: releases a room held only for a hand-off in doubt or \
@@ -201,6 +203,9 @@ pub(crate) async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String
         "job.start" => hub.streams.start(input).await,
         "job.stop" => hub.streams.stop(p::NAME.need(input, 64, true)?).await,
         "timers" => hub.timers.list().await,
+        "promise.end" => {
+            crate::relay::promise::end(&hub.store, p::MESSAGE.need(input, 400, true)?.trim()).await
+        }
         "timer.set" => hub.timers.set(input).await,
         "timer.cancel" => {
             let reason = p::REASON

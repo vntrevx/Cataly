@@ -387,8 +387,9 @@ impl Timers {
     }
 
     /// `timer.cancel`. A timer that answers an owner message goes only once something was posted
-    /// to that message, or into its room, after the timer was set, or with a `reason`: cancelling
-    /// a promised check with nothing said leaves the owner waiting.
+    /// where the owner reads that message after the timer was set (and after the answer to it that
+    /// promised a follow-up, if one is watched), or with a `reason`: cancelling a promised check
+    /// with nothing said leaves the owner waiting.
     pub(crate) async fn cancel(&self, name: &str, reason: Option<&str>) -> Result<String, String> {
         let mut state = self.loaded().await?;
         if let Some(entry) = state.timers.get(name)
@@ -402,9 +403,14 @@ impl Timers {
                 message.to_string(),
                 entry.timer.set_ms,
             );
+            // After the timer was set, and after the newest answer to that message promising a
+            // follow-up: that answer itself is no follow-up.
+            let mark = crate::relay::promise::mark_of(&self.store, &r, &m, &msg)
+                .await
+                .map_err(|e| format!("timer {name} not cancelled: {e}"))?;
             let posted = self
                 .store
-                .read(move |q| q.posted_since(&r, &m, &msg, set, set))
+                .read(move |q| q.posted_since(&r, &m, &msg, mark, set))
                 .await
                 .map_err(|e| format!("timer {name} not cancelled: {e}"))?;
             match (posted, reason) {
@@ -444,6 +450,7 @@ impl Timers {
             .coord(CoordWrite::Delete {
                 kind: TIMER.into(),
                 id: name.into(),
+                expect: None,
             })
             .await
             .map_err(|e| format!("timer {name} not cancelled: {e}"))?;
@@ -538,6 +545,7 @@ impl Timers {
             .coord(CoordWrite::Delete {
                 kind: TIMER.into(),
                 id: entry.timer.name.clone(),
+                expect: None,
             })
             .await;
         match removed {
@@ -1067,15 +1075,39 @@ mod tests {
         );
 
         timers.set(&set).await.unwrap();
-        // A follow-up to the message stored after the timer was set (a second later, whatever the
-        // clock's resolution).
+        // The answer that promised the check, stored after the timer was set, is no follow-up.
+        store
+            .relay(RelayWrite::Outbox {
+                relay: "discord".into(),
+                room: "c".into(),
+                source: "13".into(),
+                parts: vec![("n".into(), "I'll check it again in an hour.".into())],
+                to: Some("c".into()),
+                files: None,
+            })
+            .await
+            .unwrap();
+        crate::relay::promise::note(
+            &store,
+            "discord",
+            "c",
+            "13",
+            "I'll check it again in an hour.",
+            None,
+        )
+        .await
+        .unwrap();
+        let err = timers.cancel("a", None).await.unwrap_err();
+        assert!(err.contains("nothing was posted there"), "{err}");
+        // A follow-up to the message stored after it (a second later, whatever the clock's
+        // resolution).
         store
             .relay(RelayWrite::Outbox {
                 relay: "discord".into(),
                 room: "c".into(),
                 source: "13~f".into(),
                 parts: vec![("n".into(), "found it".into())],
-                to: None,
+                to: Some("c".into()),
                 files: None,
             })
             .await
