@@ -274,7 +274,7 @@ struct Setup {
     key: String,
     /// The SHA-256 of each target's binary, in `ALL` order.
     digests: Vec<String>,
-    setup_digest: String,
+    wizard_digest: String,
 }
 
 impl Setup {
@@ -282,14 +282,14 @@ impl Setup {
         let root = TempRoot::new("publish");
         let (repo, key, install, commit) = checkout(&root);
         fakes(&root);
-        let (digests, setup_digest) = artifacts(&root, &commit, &key);
+        let (digests, wizard_digest) = artifacts(&root, &commit, &key);
         previous(&root, install.as_bytes());
         let setup = Self {
             root,
             repo,
             key,
             digests,
-            setup_digest,
+            wizard_digest,
         };
         setup.run(&commit, "success");
         setup.answer(
@@ -350,7 +350,7 @@ impl Setup {
         ];
         if target == "windows-x64" {
             annotations.push(json!({ "title": format!("sha256 {WINDOWS_SETUP}"),
-                "message": self.setup_digest, "annotation_level": "notice" }));
+                "message": self.wizard_digest, "annotation_level": "notice" }));
         }
         self.answer(&format!("check-runs/{id}/annotations"), &json!(annotations));
     }
@@ -512,7 +512,7 @@ fn check_signed(s: &Setup) -> Vec<String> {
     for (target, digest) in ALL.iter().zip(&s.digests) {
         assert_eq!(&sha256(file(&format!("cataly-{V}-{target}"))), digest);
     }
-    assert_eq!(sha256(file(WINDOWS_SETUP)), s.setup_digest);
+    assert_eq!(sha256(file(WINDOWS_SETUP)), s.wizard_digest);
     // GitHub's signed asset is extensionless, but Windows CreateProcess and the launcher
     // need cataly.exe on disk. The npm tarball contains the very same checked bytes.
     let archive = s.folder().join(format!("cataly-windows-x64-{V}.tgz"));
@@ -718,7 +718,7 @@ fn setup_with_the_wrong_digest_is_never_signed() {
         out.contains(&format!(
             "publish: {WINDOWS_SETUP} from {RUN_URL} has SHA-256 {}; its build job reported {}",
             sha256(&changed),
-            s.setup_digest,
+            s.wizard_digest,
         )),
         "{out}"
     );

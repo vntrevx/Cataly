@@ -11,3 +11,6 @@ workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winsafe = { version = "=0.0.29", default-features = false, features = ["gui"] }
+
+[build-dependencies]
+find-msvc-tools = "0.1"

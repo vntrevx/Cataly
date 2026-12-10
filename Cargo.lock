@@ -327,6 +327,7 @@ dependencies = [
 name = "cataly-windows-setup"
 version = "0.0.0"
 dependencies = [
+ "find-msvc-tools",
  "winsafe",
 ]
 

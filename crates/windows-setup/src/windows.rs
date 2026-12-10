@@ -91,6 +91,7 @@ fn wizard() -> win::AnyResult<Option<Installation>> {
     let window = gui::WindowMain::new(gui::WindowMainOpts {
         title: TITLE,
         size: gui::dpi(420, 135),
+        class_icon: gui::Icon::Id(101),
         ..Default::default()
     });
     let label = gui::Label::new(
