@@ -839,3 +839,54 @@ async fn jev_decides_when_it_answers_and_rules_apply_when_it_does_not() {
         assert!(!calls[0].contains("ZXhhbXBsZTphYmMxMjM="));
     }
 }
+
+/// A Basic credential inside a longer answer is masked before any sentence reaches Jev, on a line
+/// of its own and inside the promising sentence alike.
+#[tokio::test]
+async fn a_basic_credential_in_a_long_answer_never_reaches_jev() {
+    let (store, _, _dir, _stop) = held("promise-jev-basic");
+    let secret = "ZGVwbG95OnN5bnRoZXRpYzEyMzQ=";
+    let text = format!(
+        "The deploy finished and the logs are clean.\n\
+         Authorization: Basic {secret}\n\
+         I'll retry the call with `Authorization: Basic {secret}` and report in 30 minutes.\n\
+         Nothing else changed today."
+    );
+    post(&store, "13", "thread-b", &text, true).await;
+    let candidate = note(pending(&store).await.remove(0), true);
+    let body = serde_json::json!({
+        "model": "test-judge",
+        "answers": {"s1c1": {
+            "type": "choice", "choice": "yes",
+            "confidence": 1.0, "probabilities": {"yes": 1.0, "no": 0.0}
+        }},
+        "usage": {"input_tokens": 1, "output_tokens": 1}
+    })
+    .to_string();
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let (base, seen) = crate::relay::http::tests::canned(vec![response]).await;
+    let judge = Judge::for_test(base, Duration::from_secs(2));
+    classify(&store, candidate, Some(judge), Language::English)
+        .await
+        .unwrap();
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    let sent = &calls[0];
+    assert!(sent.contains("report in 30 minutes"), "{sent}");
+    assert!(sent.contains("basic [masked]"), "{sent}");
+    assert!(!sent.contains("nothing else changed"), "{sent}");
+    for shown in [secret.to_string(), secret.to_lowercase()] {
+        assert!(!sent.contains(&shown), "{sent}");
+    }
+    let watches = kept(&store).await;
+    assert_eq!(watches.len(), 1);
+    assert!(
+        !watches[0]
+            .said
+            .to_lowercase()
+            .contains(&secret.to_lowercase())
+    );
+}
