@@ -65,10 +65,17 @@ fn value(key: &HKEY) -> Result<Option<PathValue>, String> {
 }
 
 fn write_value(key: &HKEY, value: PathValue) -> Result<(), String> {
-    let data = if value.expandable {
-        RegistryValue::ExpandSz(value.text)
+    // WinSafe leaves WString::from_str("") unallocated but passes a two-byte length to
+    // RegSetValueExW. A literal NUL allocates the UTF-16 terminator without changing the value.
+    let text = if value.text.is_empty() {
+        "\0".into()
     } else {
-        RegistryValue::Sz(value.text)
+        value.text
+    };
+    let data = if value.expandable {
+        RegistryValue::ExpandSz(text)
+    } else {
+        RegistryValue::Sz(text)
     };
     key.RegSetValueEx(Some(PATH), data).map_err(key_error)
 }
@@ -468,16 +475,16 @@ mod tests {
         fixture.remove().unwrap();
         assert!(fixture.read().is_none());
 
-        fixture.set(RegistryValue::ExpandSz(String::new()));
-        fixture.register().unwrap();
-        fixture.remove().unwrap();
-        assert_eq!(
-            fixture.read(),
-            Some(PathValue {
+        for expandable in [false, true] {
+            let empty = PathValue {
                 text: String::new(),
-                expandable: true,
-            })
-        );
+                expandable,
+            };
+            fixture.with_key(|key| write_value(key, empty.clone()).unwrap());
+            fixture.register().unwrap();
+            fixture.remove().unwrap();
+            assert_eq!(fixture.read(), Some(empty));
+        }
     }
 
     #[test]

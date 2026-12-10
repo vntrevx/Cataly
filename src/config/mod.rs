@@ -1353,7 +1353,9 @@ impl<'a> Section<'a> {
 pub(crate) mod tests {
     use super::*;
 
-    pub(crate) const VALID: &str = r#"
+    pub(crate) const PATH_PREFIX: &str = if cfg!(windows) { "C:" } else { "" };
+
+    const VALID: &str = r#"
 [hub]
 log_level = "debug"
 
@@ -1366,7 +1368,7 @@ kind = "cron"
 cron = "0 3 * * *"
 zone = "Europe/Berlin"
 argv = ["/bin/echo", "hi"]
-cwd = "/tmp"
+cwd = "{prefix}/tmp"
 timeout = "10m"
 destinations = ["phone", "log"]
 templates = { "run.done" = "{job} done: {outcome}" }
@@ -1375,7 +1377,7 @@ templates = { "run.done" = "{job} done: {outcome}" }
 kind = "once"
 at = "2030-01-01T09:00:00Z"
 argv = ["/bin/true"]
-cwd = "/"
+cwd = "{prefix}/"
 
 [jobs.site]
 kind = "probe"
@@ -1383,7 +1385,7 @@ every = "1m"
 fire = "every"
 skip_identical = true
 argv = ["/bin/true"]
-cwd = "/"
+cwd = "{prefix}/"
 dry_run = true
 "#;
 
@@ -1397,21 +1399,22 @@ dry_run = true
 
     #[test]
     fn renamed_config_and_legacy_config_have_the_same_effective_settings() {
+        let prefix = PATH_PREFIX;
         for (work_threads, lane_threads, cataly_takes_threads) in
             [("work", "lane", false), ("cataly", "lead", true)]
         {
             let canonical = parse(&format!(
-                "[cataly]\nmodel = 'fake/chat'\ncwd = '/main'\nautostart = false\neval = 'deny'\n\
+                "[cataly]\nmodel = 'fake/chat'\ncwd = '{prefix}/main'\nautostart = false\neval = 'deny'\n\
                  answers = 'tool'\nwork_threads = '{work_threads}'\n\
-                 [work]\nmodel = 'fake/work'\ncwd = '/project'\neval = 'deny'\n\
+                 [work]\nmodel = 'fake/work'\ncwd = '{prefix}/project'\neval = 'deny'\n\
                  thread_member = false\nowner_alerts = false\n\
                  [workers.box]\ndestination = 'dev@box'\nwork = 3\n",
             ))
             .unwrap();
             let legacy = parse(&format!(
-                "[lead]\nmodel = 'fake/chat'\ncwd = '/main'\nautostart = false\neval = 'deny'\n\
+                "[lead]\nmodel = 'fake/chat'\ncwd = '{prefix}/main'\nautostart = false\neval = 'deny'\n\
                  answers = 'tool'\nlane_threads = '{lane_threads}'\n\
-                 [lanes]\nmodel = 'fake/work'\ncwd = '/project'\neval = 'deny'\n\
+                 [lanes]\nmodel = 'fake/work'\ncwd = '{prefix}/project'\neval = 'deny'\n\
                  thread_member = false\nowner_alerts = false\n\
                  [workers.box]\ndestination = 'dev@box'\nlanes = 3\n",
             ))
@@ -1480,7 +1483,7 @@ dry_run = true
 
     #[test]
     fn valid_config_parses() {
-        let c = parse(VALID).unwrap();
+        let c = parse(&VALID.replace("{prefix}", PATH_PREFIX)).unwrap();
         assert_eq!(c.hub.log_level, Level::Debug);
         assert_eq!(c.jobs.len(), 3);
         let nightly = &c.jobs["nightly"];
@@ -1503,7 +1506,9 @@ dry_run = true
 
     #[test]
     fn errors_name_the_setting_path() {
-        let probe = "[jobs.p]\nkind = \"probe\"\nargv = [\"/bin/true\"]\ncwd = \"/\"\n";
+        let probe = format!(
+            "[jobs.p]\nkind = \"probe\"\nargv = [\"/bin/true\"]\ncwd = \"{PATH_PREFIX}/\"\n"
+        );
         assert_eq!(
             errors(&format!("{probe}every = \"10s\"\n")),
             ["jobs.p.every: must be between 30s and 86400s"]
@@ -1540,9 +1545,9 @@ dry_run = true
         );
         assert!(cron.contains(&"jobs.c.zone: unknown IANA time zone 'Mars/Base'".to_string()));
         assert!(cron.contains(&"jobs.c.cwd: must be an absolute path".to_string()));
-        let once = errors(
-            "[jobs.o]\nkind = \"once\"\nat = \"2030-01-01T09:00Z\"\nargv = [\"x\"]\ncwd = \"/\"\n",
-        );
+        let once = errors(&format!(
+            "[jobs.o]\nkind = \"once\"\nat = \"2030-01-01T09:00Z\"\nargv = [\"x\"]\ncwd = \"{PATH_PREFIX}/\"\n",
+        ));
         assert!(once[0].starts_with("jobs.o.at: expected an instant with seconds"));
         assert!(
             errors("[destinations.log]\nkind = \"command\"\nargv = [\"x\"]\n")[0]
@@ -1617,11 +1622,15 @@ dry_run = true
         );
     }
 
-    /// `docs/config-example.toml` is what owners copy: it must parse with this build's parser and
-    /// hold every part the reference promises.
+    /// The Linux example must parse as written on Unix. On Windows, use a drive-qualified
+    /// equivalent for the example owner's home, and validate the same configuration.
     #[test]
     fn documented_example_parses() {
         let text = include_str!("../../docs/config-example.toml");
+        #[cfg(windows)]
+        let adapted = text.replace("\"/home/owner", "\"C:/home/owner");
+        #[cfg(windows)]
+        let text = adapted.as_str();
         let c =
             parse(text).unwrap_or_else(|e| panic!("docs/config-example.toml: {}", describe(&e)));
         let lead = c.lead.as_ref().expect("[lead]");

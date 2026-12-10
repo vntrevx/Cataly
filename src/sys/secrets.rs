@@ -62,12 +62,21 @@ const PEM_BEGIN: &[u8] = b"-----BEGIN ";
 const PEM_END: &[u8] = b"-----END ";
 const PEM_TAIL: &[u8] = b"PRIVATE KEY-----";
 
-/// The owner's home directory, which [`mask`] shows as `~`: `HOME` without a trailing slash, when
-/// it is absolute and not the root.
+/// The owner's home directory, which [`mask`] shows as `~`, when absolute and not the root.
 static HOME: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| {
+    #[cfg(unix)]
     let home = std::env::var("HOME").ok()?;
-    let home = home.trim_end_matches('/');
-    (home.starts_with('/') && home.len() > 1).then(|| home.to_string())
+    #[cfg(windows)]
+    let home = std::env::home_dir()?.into_os_string().into_string().ok()?;
+    let home = home.trim_end_matches(std::path::is_separator);
+    #[cfg(unix)]
+    let valid = home.starts_with('/') && home.len() > 1;
+    #[cfg(windows)]
+    let valid = {
+        let path = std::path::Path::new(home);
+        path.is_absolute() && path.parent().is_some()
+    };
+    valid.then(|| home.to_string())
 });
 
 /// Replaces every secret-shaped span and every known secret value with [`MASK`] and shows the
@@ -121,7 +130,9 @@ fn tilde(text: &str, home: &str) -> String {
         let end = at + home.len();
         let before = text.get(..at).and_then(|t| t.chars().next_back());
         let after = text.get(end..).and_then(|t| t.chars().next());
-        if before.is_none_or(|c| !name(c) && c != '/') && after.is_none_or(|c| !name(c)) {
+        if before.is_none_or(|c| !name(c) && !std::path::is_separator(c))
+            && after.is_none_or(|c| !name(c))
+        {
             out.push_str(text.get(copied..at).unwrap_or_default());
             out.push('~');
             copied = end;

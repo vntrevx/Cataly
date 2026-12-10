@@ -588,8 +588,12 @@ mod tests {
                     .count()
             };
             assert_eq!(runs(), 1, "the child completed the command");
-            let (store, _writer) =
-                crate::store::Store::open(&dir.join("cataly.db"), &dir.join("backup")).unwrap();
+            let (store, _writer) = crate::store::Store::open_in_scratch(
+                &dir,
+                &dir.join("cataly.db"),
+                &dir.join("backup"),
+            )
+            .unwrap();
             let (ctx, _stop) = ctx_in(store, &dir, &config(&dir));
             let committed = fault == "after_owner_commit";
             let (memory, events, row) = ctx

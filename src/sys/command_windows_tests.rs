@@ -125,7 +125,20 @@ async fn cancelling_terminates_a_grandchild_even_after_the_launcher_exits() {
     cancel.send(true).unwrap();
     let done = waiter.await.unwrap();
     assert!(done.cancelled && !done.timed_out && !done.pipes_held);
-    assert_ne!(birth(pid).await.unwrap(), Some(instance));
+    assert_eq!(
+        done.exit,
+        Exit::Code(0),
+        "the launcher exited before cancellation"
+    );
+    // The job wait uses aggregate accounting, not this process handle. Check the original
+    // descendant's identity against a bounded deadline after cancellation.
+    timeout(Duration::from_secs(2), async {
+        while birth(pid).await.unwrap().as_ref() == Some(&instance) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the cancelled job's grandchild must exit");
 }
 
 #[tokio::test]

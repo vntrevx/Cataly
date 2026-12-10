@@ -733,7 +733,8 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_extraction_refuses_device_aliases_and_executable_generated_data() {
-        let options = zip::write::SimpleFileOptions::default();
+        // The published archive carries Unix modes; zip's Windows writer defaults to DOS metadata.
+        let options = zip::write::SimpleFileOptions::default().system(zip::System::Unix);
         for (member, mode, expected) in [
             ("omp-superkit/nuL.txt", 0o644, "unsafe or duplicate"),
             ("omp-superkit/docs./readme.md", 0o644, "unsafe or duplicate"),

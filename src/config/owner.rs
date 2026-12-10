@@ -441,9 +441,23 @@ fn health(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> Health {
 
 fn items(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> Option<Items> {
     let argv = s.argv(errors, "argv");
-    let cwd = s
-        .string(errors, "cwd")
-        .map_or_else(|| PathBuf::from("/"), PathBuf::from);
+    let cwd = if let Some(cwd) = s.string(errors, "cwd") {
+        PathBuf::from(cwd)
+    } else {
+        #[cfg(unix)]
+        let root = PathBuf::from("/");
+        #[cfg(windows)]
+        let Some(root) = winsafe::GetSystemDirectory().ok().and_then(|path| {
+            PathBuf::from(path)
+                .ancestors()
+                .last()
+                .map(ToOwned::to_owned)
+        }) else {
+            errors.push(s.error("cwd", "could not determine the system drive; set cwd"));
+            return None;
+        };
+        root
+    };
     if !cwd.is_absolute() {
         errors.push(s.error("cwd", "must be an absolute path"));
     }
@@ -478,6 +492,7 @@ fn pressure(
 
 #[cfg(test)]
 mod tests {
+    use crate::config::tests::PATH_PREFIX;
     use crate::config::{Work, parse};
 
     #[test]
@@ -493,23 +508,24 @@ kind = "quota"
 
 [jobs.b]
 kind = "backup"
-dir = "/srv/state"
+dir = "{prefix}/srv/state"
 name = "Backup"
 email = "b@example.org"
 patterns = ["sec[r]et-[0-9]+"]
 
 [jobs.h]
 kind = "health"
-files = [{ path = "/tmp/note.md", max_age = "6h" }]
+files = [{ path = "{prefix}/tmp/note.md", max_age = "6h" }]
 
 [jobs.mail]
 kind = "items"
 argv = ["/usr/local/bin/new-mail"]
+cwd = "{prefix}/"
 
 [jobs.host]
 kind = "pressure"
 "#;
-        let c = parse(text).unwrap();
+        let c = parse(&text.replace("{prefix}", PATH_PREFIX)).unwrap();
         let Work::Owner(super::Owner::Github(g)) = &c.jobs["gh"].work else {
             panic!("github kind");
         };
@@ -528,6 +544,23 @@ kind = "pressure"
         assert_eq!(
             c.jobs["host"].trigger.every(),
             Some(std::time::Duration::from_secs(60))
+        );
+    }
+
+    #[test]
+    fn an_items_job_can_omit_its_working_directory_but_not_use_a_relative_one() {
+        let text = "[jobs.items]\nkind = 'items'\nargv = ['new-mail']\n";
+        let config = parse(text).unwrap();
+        let Work::Owner(super::Owner::Items(items)) = &config.jobs["items"].work else {
+            panic!("items kind");
+        };
+        assert!(items.cwd.is_absolute());
+        assert!(items.cwd.parent().is_none(), "{}", items.cwd.display());
+        let errors = parse(&format!("{text}cwd = 'relative'\n")).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.path == "jobs.items.cwd" && error.message.contains("absolute"))
         );
     }
 
@@ -581,16 +614,16 @@ kind = "pressure"
     /// case folding (`(?i)`), Unicode-aware as the regex crate documents them.
     #[test]
     fn patterns_take_perl_classes_and_case_folding() {
-        let c = parse(
+        let c = parse(&format!(
             r#"
 [jobs.b]
 kind = "backup"
-dir = "/b"
+dir = "{PATH_PREFIX}/b"
 name = "n"
 email = "e"
-patterns = ['\d{4}-\d{2}', '(?i)secret', '\bkey\s*=\s*\w+']
+patterns = ['\d{{4}}-\d{{2}}', '(?i)secret', '\bkey\s*=\s*\w+']
 "#,
-        )
+        ))
         .unwrap();
         let Work::Owner(super::Owner::Backup(b)) = &c.jobs["b"].work else {
             panic!("backup kind");

@@ -222,7 +222,9 @@ fn clean_words(flat: &str) -> String {
                 Some(at) => origin_and_path(rest.get(at + 1..).unwrap_or_default()),
                 None => origin_and_path(rest),
             }
-        } else if core.starts_with('/') && core.len() > 1 {
+        } else if (core.starts_with('/') && core.len() > 1)
+            || (cfg!(windows) && std::path::Path::new(core).is_absolute())
+        {
             "[path removed]".to_string()
         } else {
             core.to_string()
@@ -272,7 +274,17 @@ mod tests {
     /// Thread text is masked by `secrets::mask` (the home directory, secrets), then cleaned.
     #[test]
     fn display_and_thread_text_clean() {
-        let home = std::env::var("HOME").unwrap();
+        #[cfg(unix)]
+        let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
+        #[cfg(windows)]
+        let home = std::env::home_dir().unwrap();
+        let native_path = home.join("x.rs");
+        let native_mask = std::path::Path::new("~").join("x.rs");
+        assert_eq!(
+            thread_text(&format!("see {}", native_path.display())),
+            format!("see {}", native_mask.display())
+        );
+        let home = home.display();
         assert_eq!(display("a\u{1b}[31mb\n\nc\u{7}"), "ab c");
         assert_eq!(
             thread_text(&format!(
@@ -288,6 +300,15 @@ mod tests {
             "([path removed]), ~/a.txt. see https://h.io/p."
         );
         assert_eq!(cut("abcdef", 3), "abc (truncated)");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn thread_text_removes_windows_absolute_paths_but_keeps_relative_ones() {
+        assert_eq!(
+            thread_text(r"(D:\work\proof.txt), \\worker\share\check.txt and D:relative.txt"),
+            "([path removed]), [path removed] and D:relative.txt"
+        );
     }
 
     /// A report's thread post keeps its lines: a blank line stays one, a list stays a list, an

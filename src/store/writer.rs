@@ -62,11 +62,17 @@ type Finisher = Box<dyn FnOnce(Option<&StoreError>) + Send>;
 pub(crate) fn start(
     conn: Connection,
     latency: Latency,
+    #[cfg(test)] scratch: Option<crate::sys::fs::tests::Scratch>,
 ) -> Result<(mpsc::Sender<Request>, super::WriterHandle), StoreError> {
     let (tx, rx) = mpsc::channel(QUEUE);
     let handle = std::thread::Builder::new()
         .name("cataly-store".into())
-        .spawn(move || run(conn, rx, &latency))
+        .spawn(move || {
+            // In tests, the guard remains live until the SQLite connection has closed.
+            #[cfg(test)]
+            let _scratch = scratch;
+            run(conn, rx, &latency)
+        })
         .map_err(|e| StoreError::Io(format!("writer thread: {e}")))?;
     Ok((tx, handle))
 }

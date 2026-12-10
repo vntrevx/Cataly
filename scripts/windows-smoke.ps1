@@ -260,7 +260,7 @@ try {
             }
             $bad = Invoke-Cataly @('install', '--from', $assets, '--prefix', $program, '--no-path') -Allowed @(6)
             $bridge = Join-Path $isolated.PI_CODING_AGENT_DIR 'extensions/cataly.ts'
-            if (($bad.Out + $bad.Err) -notmatch 'signature' -or
+            if (($bad.Out + $bad.Err) -notmatch 'SHA256SUMS\.sig does not match' -or
                     (Test-Path -LiteralPath (Join-Path $program 'current')) -or
                     (Test-Path -LiteralPath $installed) -or (Test-Path -LiteralPath $bridge)) {
                 throw "Tampered signature was not refused before install: $($bad.Err)`n$($bad.Out)"

@@ -815,16 +815,45 @@ pub(crate) mod tests {
         (ctx, stop_tx)
     }
 
-    pub(crate) fn probe_config(argv: &str, extra: &str) -> String {
-        format!("[jobs.p]\nkind = \"probe\"\nevery = \"30s\"\nargv = {argv}\ncwd = \"/\"\n{extra}")
+    pub(super) fn fixture_shell(unix: &str, windows: &str) -> Vec<String> {
+        if cfg!(windows) {
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                windows,
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+        } else {
+            ["sh", "-c", unix].into_iter().map(str::to_owned).collect()
+        }
+    }
+
+    pub(super) fn command_settings(argv: &[String]) -> String {
+        let argv = argv
+            .iter()
+            .map(|arg| config::file::toml_string(arg))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let cwd = config::file::toml_string(std::env::temp_dir().to_str().unwrap());
+        format!("argv = [{argv}]\ncwd = {cwd}\n")
+    }
+
+    pub(super) fn probe_config(argv: &[String], extra: &str) -> String {
+        let command = command_settings(argv);
+        format!("[jobs.p]\nkind = \"probe\"\nevery = \"30s\"\n{command}{extra}")
     }
 
     #[tokio::test]
     async fn run_once_is_dry_and_refuses_overlap() {
-        let (ctx, _stop, _dir) = ctx_with(
-            &probe_config(r#"["sh", "-c", "sleep 0.3; echo up"]"#, ""),
-            "jobs-once",
+        let argv = fixture_shell(
+            "sleep 0.3; echo up",
+            "Start-Sleep -Milliseconds 300; [Console]::Write('up' + [char]10)",
         );
+        let (ctx, _stop, _dir) = ctx_with(&probe_config(&argv, ""), "jobs-once");
         let jobs = Jobs {
             ctx: Arc::clone(&ctx),
         };
@@ -868,7 +897,8 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn hold_and_resume_rules() {
-        let (ctx, _stop, _dir) = ctx_with(&probe_config(r#"["true"]"#, ""), "jobs-hold");
+        let argv = fixture_shell("true", "exit 0");
+        let (ctx, _stop, _dir) = ctx_with(&probe_config(&argv, ""), "jobs-hold");
         let jobs = Jobs {
             ctx: Arc::clone(&ctx),
         };

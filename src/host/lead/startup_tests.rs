@@ -66,7 +66,8 @@ async fn start(
                     }
                     identities += 1;
                     json!({"sessionId": if delays.change_identity && identities == 2 { "B" } else { "A" },
-                        "sessionFile":"/tmp/owned-A.jsonl", "isStreaming":false,"isCompacting":false,
+                        "sessionFile":format!("{}/tmp/owned-A.jsonl", crate::config::tests::PATH_PREFIX),
+                        "isStreaming":false,"isCompacting":false,
                         "queuedMessageCount":0,"isSettled":true,"goal":null,
                         "model":{"provider":"fake","id":"primary"}})
                 }

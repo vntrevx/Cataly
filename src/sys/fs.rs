@@ -358,32 +358,38 @@ fn nofollow() -> i32 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[cfg(windows)]
     pub(crate) use super::windows::tests::grant_world_read;
 
     /// A unique, owner-only scratch directory under the system temp folder, removed with everything
-    /// in it when the guard drops (also when a test fails: unwinding runs the drop). See
+    /// in it when its last guard drops (also when a test fails: unwinding runs the drop). See
     /// `sys::tree::release`.
+    #[derive(Clone, Debug)]
+    pub(crate) struct Scratch(Arc<ScratchDir>);
+
     #[derive(Debug)]
-    pub(crate) struct Scratch(PathBuf);
+    struct ScratchDir {
+        path: PathBuf,
+    }
 
     impl std::ops::Deref for Scratch {
         type Target = Path;
         fn deref(&self) -> &Path {
-            &self.0
+            &self.0.path
         }
     }
 
     impl AsRef<Path> for Scratch {
         fn as_ref(&self) -> &Path {
-            &self.0
+            self
         }
     }
 
-    impl Drop for Scratch {
+    impl Drop for ScratchDir {
         fn drop(&mut self) {
-            crate::sys::tree::release(&self.0);
+            crate::sys::tree::release(&self.path);
         }
     }
 
@@ -396,7 +402,7 @@ pub(crate) mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         ensure_private_dir(&dir).unwrap();
-        Scratch(dir)
+        Scratch(Arc::new(ScratchDir { path: dir }))
     }
 
     /// Marks a test script executable by its owner only. The file this process wrote can still be

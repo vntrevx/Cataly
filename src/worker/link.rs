@@ -2655,6 +2655,28 @@ pub(crate) mod tests {
     }
 
     #[cfg(windows)]
+    const WORKER_INPUT_FIXTURE: &str = "worker::link::tests::worker_input_fixture";
+    #[cfg(windows)]
+    const WORKER_INPUT_MODE: &str = "CATALY_TEST_WORKER_INPUT";
+
+    #[cfg(windows)]
+    #[test]
+    fn worker_input_fixture() {
+        use std::io::{Read as _, Write as _};
+
+        if std::env::var_os(WORKER_INPUT_MODE).is_none() {
+            return;
+        }
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input).unwrap();
+        assert_eq!(input, "owned worker input");
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(b"\ninput ended\n").unwrap();
+        stdout.flush().unwrap();
+        std::thread::sleep(Duration::from_secs(20));
+    }
+
+    #[cfg(windows)]
     fn windows_worker(
         root: &Path,
     ) -> (
@@ -2662,15 +2684,16 @@ pub(crate) mod tests {
         tokio::task::JoinHandle<u8>,
         mpsc::Receiver<Accepted>,
     ) {
+        let bridge_exe = std::env::current_exe().unwrap();
         let worker = Arc::new(super::super::serve::Worker {
             hub: "123456".into(),
             root: root.to_path_buf(),
             socket: root.join("w.sock"),
-            omp: "powershell.exe".into(),
+            omp: bridge_exe.to_str().unwrap().to_owned(),
             path: None,
             attempts: super::super::attempt::Attempts::new(root),
             children: Mutex::new(HashMap::new()),
-            bridge_exe: std::env::current_exe().unwrap(),
+            bridge_exe,
         });
         crate::sys::fs::ensure_private_dir(worker.attempts.dir()).unwrap();
         crate::sys::fs::ensure_private_dir(&root.join("logs")).unwrap();
@@ -2787,17 +2810,16 @@ pub(crate) mod tests {
         assert!(link.create_session_dir(&outside).await.is_err());
         assert!(!outside.exists());
 
-        let argv = [
-            "omp",
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "$null = [Console]::In.ReadToEnd(); [Console]::WriteLine('input ended'); \
-             Start-Sleep -Seconds 60",
-        ]
-        .map(str::to_string);
+        let argv = ["omp", "--exact", WORKER_INPUT_FIXTURE, "--nocapture"].map(str::to_string);
         let mut attempt = link
-            .spawn(&argv, root.to_str().unwrap(), &[], "owned", None, None)
+            .spawn(
+                &argv,
+                root.to_str().unwrap(),
+                &[(WORKER_INPUT_MODE.into(), "1".into())],
+                "owned",
+                None,
+                None,
+            )
             .await
             .unwrap();
         assert!(link.signal(attempt.channel + 1, "KILL").await.is_err());
@@ -2810,21 +2832,38 @@ pub(crate) mod tests {
         let states = link.attempts(&["owned"]).await.unwrap();
         assert!(matches!(states["owned"], AttemptState::Running { .. }));
         // KILL must continue to work after the channel ended input and reaping has begun.
+        attempt
+            .stream
+            .write_all(b"owned worker input")
+            .await
+            .unwrap();
         attempt.stream.shutdown().await.unwrap();
-        let mut child_output = String::new();
-        tokio::time::timeout(
-            Duration::from_secs(5),
-            BufReader::new(&mut attempt.stream).read_line(&mut child_output),
-        )
+        let mut lines = BufReader::new(&mut attempt.stream).lines();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // Skip the test harness banner; the fixture writes this line only after EOF.
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line == "input ended" {
+                    return;
+                }
+            }
+            panic!("worker output ended without acknowledging input");
+        })
         .await
-        .unwrap()
         .unwrap();
-        assert_eq!(child_output.trim_end(), "input ended");
         link.signal(attempt.channel, "KILL").await.unwrap();
         let ended = tokio::time::timeout(Duration::from_secs(5), attempt.exit.wait())
             .await
             .unwrap();
-        assert!(matches!(ended, AttemptState::Reaped { .. }), "{ended:?}");
+        assert!(
+            matches!(
+                ended,
+                AttemptState::Reaped {
+                    exit: super::super::attempt::Reaped::Code(1),
+                    ..
+                }
+            ),
+            "{ended:?}"
+        );
         assert_eq!(link.attempts(&["owned"]).await.unwrap()["owned"], ended);
         link.mux.close();
         assert_eq!(serving.await.unwrap(), crate::cli::exit::OK);

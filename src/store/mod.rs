@@ -296,6 +296,8 @@ struct ReaderPool {
     idle: Mutex<Vec<Reads>>,
     #[cfg(windows)]
     _storage: Vec<std::fs::File>,
+    #[cfg(test)]
+    _scratch: Option<crate::sys::fs::tests::Scratch>,
 }
 
 /// Joins the writer thread; `Err` means the writer failed and the hub must exit.
@@ -304,6 +306,28 @@ pub(crate) type WriterHandle = std::thread::JoinHandle<Result<(), StoreError>>;
 impl Store {
     /// Opens (creating owner-only when missing) and migrates the store, then starts the writer thread.
     pub(crate) fn open(db: &Path, backup_dir: &Path) -> Result<(Self, WriterHandle), StoreError> {
+        Self::open_inner(
+            db,
+            backup_dir,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_in_scratch(
+        scratch: &crate::sys::fs::tests::Scratch,
+        db: &Path,
+        backup_dir: &Path,
+    ) -> Result<(Self, WriterHandle), StoreError> {
+        Self::open_inner(db, backup_dir, Some(scratch.clone()))
+    }
+
+    fn open_inner(
+        db: &Path,
+        backup_dir: &Path,
+        #[cfg(test)] scratch: Option<crate::sys::fs::tests::Scratch>,
+    ) -> Result<(Self, WriterHandle), StoreError> {
         #[cfg(unix)]
         prepare_file(db)?;
         #[cfg(windows)]
@@ -319,12 +343,19 @@ impl Store {
         ))?;
         schema::migrate(&mut conn, backup_dir)?;
         let commit_latency = Latency::default();
-        let (tx, handle) = writer::start(conn, commit_latency.clone())?;
+        let (tx, handle) = writer::start(
+            conn,
+            commit_latency.clone(),
+            #[cfg(test)]
+            scratch.clone(),
+        )?;
         let readers = Arc::new(ReaderPool {
             path: db.to_path_buf(),
             idle: Mutex::new(Vec::new()),
             #[cfg(windows)]
             _storage: storage,
+            #[cfg(test)]
+            _scratch: scratch,
         });
         Ok((
             Self {
@@ -589,7 +620,8 @@ pub(crate) mod tests {
 
     pub(crate) fn open_temp(tag: &str) -> (Store, WriterHandle, Scratch) {
         let dir = scratch(tag);
-        let (store, handle) = Store::open(&dir.join("cataly.db"), &dir.join("backup")).unwrap();
+        let (store, handle) =
+            Store::open_in_scratch(&dir, &dir.join("cataly.db"), &dir.join("backup")).unwrap();
         (store, handle, dir)
     }
 
@@ -762,6 +794,17 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn the_store_scratch_outlives_open_database_handles() {
+        let (store, writer, scratch) = open_temp("store-scratch-lifetime");
+        let root = scratch.to_path_buf();
+        drop(scratch);
+        assert!(root.join("cataly.db").is_file());
+        drop(store);
+        writer.join().unwrap().unwrap();
+        assert!(!root.exists(), "{} left behind", root.display());
     }
 
     /// Another connection may hold the write lock for a moment while the hub runs: here a FULL

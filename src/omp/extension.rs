@@ -86,27 +86,23 @@ fn check_at(link: &Path) -> Result<(), String> {
 
 #[cfg(windows)]
 fn check_at(link: &Path) -> Result<(), String> {
+    use crate::sys::fs::{FsError, read_private};
+
     let expected = file().as_bytes();
-    let found = crate::sys::fs::read_private(link, expected.len() as u64 + 1)
-        .map_err(|e| {
-            format!(
-                "the bridge at {} is not readable ({e}); see `cataly status --install`",
-                link.display()
-            )
-        })?
-        .ok_or_else(|| {
-            format!(
-                "the bridge at {} is missing; see `cataly status --install`",
-                link.display()
-            )
-        })?;
-    if found == expected {
-        Ok(())
-    } else {
-        Err(format!(
+    match read_private(link, expected.len() as u64) {
+        Ok(Some(found)) if found == expected => Ok(()),
+        Ok(Some(_)) | Err(FsError::TooLarge { .. }) => Err(format!(
             "the bridge at {} is not this version's; see `cataly status --install`",
             link.display()
-        ))
+        )),
+        Ok(None) => Err(format!(
+            "the bridge at {} is missing; see `cataly status --install`",
+            link.display()
+        )),
+        Err(e) => Err(format!(
+            "the bridge at {} is not readable ({e}); see `cataly status --install`",
+            link.display()
+        )),
     }
 }
 
