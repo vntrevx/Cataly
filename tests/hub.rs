@@ -29,10 +29,13 @@ fn second_hub_names_the_first_and_stale_socket_is_replaced() {
     let second = hub.cli(&["hub"]);
     assert_eq!(second.status.code(), Some(4));
     let err = String::from_utf8_lossy(&second.stderr);
+    #[cfg(unix)]
     assert!(
         err.contains(&format!("already running (pid {first}")),
         "{err}"
     );
+    #[cfg(windows)]
+    assert!(err.contains("already running (another process"), "{err}");
     assert_eq!(
         hub.json(&["status", "--json"])["pid"],
         first,

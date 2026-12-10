@@ -319,15 +319,7 @@ fn pin_directories(path: &Path, create: bool) -> io::Result<Vec<File>> {
     ancestors.reverse();
     let mut pinned = Vec::with_capacity(ancestors.len());
     for dir in ancestors {
-        // Listing access makes NTFS enforce the share mode. Attribute-only opens do not pin a
-        // directory against rename or concurrent conversion into a reparse point.
-        let open = || {
-            directory(
-                dir,
-                FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
-                FILE_SHARE_READ,
-            )
-        };
+        let open = || pin_directory(dir);
         let file = match open() {
             Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
                 // Supply the protected inheritable DACL at CreateDirectoryW, not after a window
@@ -340,6 +332,20 @@ fn pin_directories(path: &Path, create: bool) -> io::Result<Vec<File>> {
         pinned.push(file);
     }
     Ok(pinned)
+}
+
+fn pin_directory(path: &Path) -> io::Result<File> {
+    // NTFS opens the destination directory with FILE_WRITE_DATA when MoveFileEx publishes a
+    // sibling. A no-write-sharing pin therefore blocks our own atomic writes. Share writes only
+    // on directories whose live DACL prevents other users from writing, and never share DELETE.
+    // Keep the original no-write pin on untrusted ancestors, which a caller might be traversing.
+    let access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES;
+    let file = directory(path, access, FILE_SHARE_READ | FILE_SHARE_WRITE)?;
+    let acl = directory(path, READ_CONTROL | FILE_READ_ATTRIBUTES, FILE_SHARE_READ);
+    if acl.is_ok_and(|acl| check_access_handle(&acl, Access::ReadOnlyForOthers).is_ok()) {
+        return Ok(file);
+    }
+    directory(path, access, FILE_SHARE_READ)
 }
 
 fn parent_path(path: &Path) -> io::Result<&Path> {
@@ -727,6 +733,44 @@ pub(crate) mod tests {
             b"retained"
         );
         assert_eq!(fs::read_dir(&*root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn windows_directory_pins_allow_private_publication_but_not_replacement() {
+        const FILE_WRITE_DATA: u32 = 0x0002;
+        let root = scratch("win-pin-publication");
+        let folder = root.join("pinned");
+        ensure_private_dir(&folder).unwrap();
+        let pin = pin_directory(&folder).unwrap();
+        super::super::write_atomic(&folder.join("state"), b"new").unwrap();
+        assert_eq!(
+            super::super::read_private(&folder.join("state"), 32).unwrap(),
+            Some(b"new".to_vec())
+        );
+        assert!(fs::rename(&folder, root.join("moved")).is_err());
+        assert!(folder.join("state").is_file());
+        drop(pin);
+
+        let mut handle = directory(
+            &folder,
+            READ_CONTROL | WRITE_DAC,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+        )
+        .unwrap();
+        set_dacl(
+            &mut handle,
+            &format!("D:P(A;OICI;FA;;;{})(A;;FW;;;WD)", owner_sid().unwrap()),
+        )
+        .unwrap();
+        drop(handle);
+        let _pin = pin_directory(&folder).unwrap();
+        let denied = directory(
+            &folder,
+            FILE_WRITE_DATA | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+        )
+        .unwrap_err();
+        assert_eq!(denied.raw_os_error(), Some(32));
     }
 
     #[test]

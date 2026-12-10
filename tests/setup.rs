@@ -1250,7 +1250,7 @@ fn first_discord_setup_goes_on_without_voice_when_voice_cannot_start() {
         assert_eq!(done["applied"], true, "{done}");
         let voice = item(&done, "voice")["value"].as_str().unwrap().to_string();
         let why = if loose_key {
-            "open to others"
+            "group or other users have access"
         } else {
             "denies the bot Connect"
         };

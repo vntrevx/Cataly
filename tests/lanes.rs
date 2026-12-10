@@ -3211,13 +3211,18 @@ fn restart_follow_up_to_origin(explicit: Option<&str>) {
     assert_eq!(resumed["session"], *session);
     let event = restart_event_after(&hub, &first);
     assert_eq!(event["urgent"], false, "the follow-up is the only wake");
-    let (file, transcript) = lead_received(&hub, follow_up);
+    let marker = "[restart follow-up]";
+    let (file, transcript) = lead_received(&hub, marker);
     let prompt = transcript
         .lines()
-        .find(|line| line.contains(follow_up))
+        .find(|line| line.contains(marker))
         .unwrap();
     assert!(prompt.contains(&reference), "{prompt}");
-    assert_eq!(prompt.matches(follow_up).count(), 1);
+    assert_eq!(
+        prompt.matches(&format!("Follow-up: {follow_up}")).count(),
+        1,
+        "{prompt}"
+    );
     let after = record(&hub, "parked");
     assert_eq!(after["live"], false, "{after}");
     assert_eq!(after["state"], parked["state"], "{after}");
@@ -3235,7 +3240,8 @@ fn restart_follow_up_to_origin(explicit: Option<&str>) {
     };
     recover_lost_restart_result_receipt(&fake, &mut hub, bridge, session, source, answer(&result));
     let transcript = std::fs::read_to_string(file).unwrap();
-    assert_eq!(transcript.matches(follow_up).count(), 1, "{transcript}");
+    // Later service boots can independently ask for a work status check.
+    assert_eq!(transcript.matches(marker).count(), 1, "{transcript}");
     let replies: Vec<Value> = fake
         .bot_messages(CH)
         .into_iter()

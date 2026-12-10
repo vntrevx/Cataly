@@ -170,7 +170,7 @@ impl TestHub {
     }
 
     pub fn config_path(&self) -> PathBuf {
-        self.root.join("config/cataly/config.toml")
+        self.root.join("config").join("cataly").join("config.toml")
     }
 
     pub fn socket(&self) -> PathBuf {
