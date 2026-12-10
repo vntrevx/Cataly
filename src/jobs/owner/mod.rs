@@ -352,6 +352,7 @@ async fn run_kind(t: &mut Tick<'_>, owner: &Owner) -> Result<(), String> {
 pub(crate) mod tests {
     use super::*;
     use crate::config::Work;
+    #[cfg(unix)]
     use crate::jobs::tests::ctx_with;
 
     /// Runs one live tick of the named job and returns the kinds of its events.
@@ -368,6 +369,7 @@ pub(crate) mod tests {
             .collect()
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn failures_warn_once_per_reason_and_recover_once() {
         let dir = crate::sys::fs::tests::scratch("owner-fail");
@@ -428,6 +430,7 @@ pub(crate) mod tests {
 
     /// A one-off server error is retried on the next tick and never becomes an event (so never a
     /// note for the lead); the same kind of failure twice in a row does. A 404 is reported at once.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_transient_failure_is_reported_only_twice_in_a_row() {
         let dir = crate::sys::fs::tests::scratch("owner-transient");

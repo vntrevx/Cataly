@@ -76,7 +76,7 @@ Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `ex
   manual dispatches and release calls, and verify the executable against the release's
   `SHA256SUMS.txt` before running it. The release workflow requires a green run of this CI
   workflow on the tagged commit before it builds.
-- `release smoke (<target>)`, on pushes to `main` and dispatches only: the release binary built
+- `release smoke (<target>)`, on pushes to `main` and dispatches, plus Windows on pull requests: the release binary built
   with a throwaway key and installed from a signed local folder via the platform installer,
   then `cataly version` and `cataly health`.
 

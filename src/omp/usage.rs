@@ -485,6 +485,7 @@ pub(crate) mod tests {
     }"#;
 
     /// Moves the reader's newest answer `ms` into the past, as if that much time went by.
+    #[cfg(unix)]
     pub(crate) fn age(reader: &Reader, ms: i64) {
         if let Some(s) = reader.last.lock().unwrap().as_mut() {
             s.fetched_ms -= ms;

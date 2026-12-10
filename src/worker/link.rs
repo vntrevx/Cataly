@@ -2811,15 +2811,15 @@ pub(crate) mod tests {
         assert!(matches!(states["owned"], AttemptState::Running { .. }));
         // KILL must continue to work after the channel ended input and reaping has begun.
         attempt.stream.shutdown().await.unwrap();
-        let mut line = String::new();
+        let mut child_output = String::new();
         tokio::time::timeout(
             Duration::from_secs(5),
-            BufReader::new(&mut attempt.stream).read_line(&mut line),
+            BufReader::new(&mut attempt.stream).read_line(&mut child_output),
         )
         .await
         .unwrap()
         .unwrap();
-        assert_eq!(line.trim_end(), "input ended");
+        assert_eq!(child_output.trim_end(), "input ended");
         link.signal(attempt.channel, "KILL").await.unwrap();
         let ended = tokio::time::timeout(Duration::from_secs(5), attempt.exit.wait())
             .await

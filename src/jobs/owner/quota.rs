@@ -238,6 +238,7 @@ mod tests {
     /// Which of `ticks` (whether the hub rests, minutes since the tick before) of a job ticking
     /// every 5 minutes ran `omp usage`. A read is taken to end 2 s after its tick began, as the
     /// command does, so the next tick finds it that much younger than the minutes between them.
+    #[cfg(unix)]
     async fn reading_ticks(tag: &str, ticks: &[(bool, i64)]) -> Vec<usize> {
         use crate::omp::usage::Reader;
         use crate::omp::usage::tests::{VERIFIED, age};
@@ -276,6 +277,7 @@ mod tests {
     /// While the hub rests a scheduled tick reads once its last read is 15 minutes old; while it
     /// is active every 5-minute tick reads; once it wakes, a read 6 minutes old is read again on the
     /// next tick.
+    #[cfg(unix)]
     #[tokio::test]
     async fn reads_are_15_minutes_apart_only_while_the_hub_rests() {
         let resting = [
