@@ -1,11 +1,11 @@
 //! Negative controls change only disposable harness configuration, never production code.
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 
 use serde_json::{Value, json};
 
 use crate::hosted_harness::{Hosted, WAIT};
 use crate::policy::{self, Role};
-use crate::support::contract::installed_omp;
+use crate::support::contract::stock_command;
 use crate::support::path_without_omp;
 
 pub(crate) const UNKNOWN: &str = "unclassified_stock_fixture";
@@ -109,9 +109,8 @@ impl Hosted {
     pub(crate) fn stock_result(&self, args: &[&str]) -> Result<String, String> {
         let stdout = self.hub.root.join("stock.stdout");
         let stderr = self.hub.root.join("stock.stderr");
-        let mut command = Command::new(installed_omp());
+        let mut command = stock_command(&self.hub.root);
         command
-            .env_clear()
             .env("PATH", path_without_omp())
             .env("HOME", self.hub.root.join("home"))
             .env("XDG_CONFIG_HOME", self.hub.root.join("config"))

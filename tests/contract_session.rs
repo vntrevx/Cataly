@@ -28,7 +28,7 @@ mod support;
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -76,7 +76,7 @@ impl Sandbox {
     /// OMP in rpc-ui mode; `discover` lets it load the agent directory's extensions (the bridge
     /// link), else only `-e` paths in `extra` load.
     fn omp_with(&self, discover: bool, extra: &[String], env: &[(&str, PathBuf)]) -> Rpc {
-        let mut cmd = Command::new(installed_omp());
+        let mut cmd = support::contract::stock_command(&self.root);
         cmd.args([
             "--mode",
             "rpc-ui",
@@ -90,7 +90,6 @@ impl Sandbox {
         .args((!discover).then_some("--no-extensions"))
         .args(extra)
         .current_dir(self.root.join("work"))
-        .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", self.root.join("home"))
         .env("PI_CODING_AGENT_DIR", self.root.join("agent"))
@@ -306,9 +305,8 @@ fn rpc_contract_against_stock_omp() {
     assert_eq!(omp.result_of(&tool)["status"], "completed");
 
     // Lease: a live process holds its session.
-    let lease = Command::new(installed_omp())
+    let lease = support::contract::stock_command(&sandbox.root)
         .args(["session", "lease", "--json", "--", &id])
-        .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", sandbox.root.join("home"))
         .env("PI_CODING_AGENT_DIR", sandbox.root.join("agent"))

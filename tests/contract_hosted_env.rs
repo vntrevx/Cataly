@@ -35,7 +35,7 @@ mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use hosted_harness::{Hosted, WAIT};
 use hosted_surface::{Purpose, Surface};
@@ -387,8 +387,7 @@ fn overridden_by(
     for sub in ["home", "agent", "work"] {
         std::fs::create_dir_all(dir.join(sub)).unwrap();
     }
-    let out = Command::new(installed_omp())
-        .env_clear()
+    let out = support::contract::stock_command(dir)
         .envs(names.iter().map(|n| (n.as_str(), probe)))
         .env("PATH", path_without_omp())
         .env("HOME", dir.join("home"))
@@ -465,8 +464,7 @@ fn stock_bindings(host: &Hosted) -> BTreeSet<(String, String)> {
         for sub in ["home", "agent", "work"] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
-        let out = Command::new(installed_omp())
-            .env_clear()
+        let out = support::contract::stock_command(&dir)
             .env("PATH", path_without_omp())
             .env("HOME", dir.join("home"))
             .env("PI_CODING_AGENT_DIR", dir.join("agent"))

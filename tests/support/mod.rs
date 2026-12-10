@@ -862,7 +862,8 @@ pub fn path_without_omp() -> std::ffi::OsString {
 
 /// What every suite that runs stock OMP starts from (`contract_*.rs`).
 pub mod contract {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
 
     /// Whether the suite runs: only with `CATALY_CONTRACT_OMP=1`, and it says so when it does not.
     pub fn enabled() -> bool {
@@ -898,6 +899,23 @@ pub mod contract {
                 .find(|p| p.is_file())
                 .expect("omp on PATH")
         }
+    }
+
+    /// Starts stock OMP without provider credentials, but keeps Windows' required OS variables.
+    pub fn stock_command(root: &Path) -> Command {
+        let mut command = Command::new(installed_omp());
+        command.env_clear();
+        #[cfg(windows)]
+        {
+            for name in ["local", "roaming", "temp"] {
+                std::fs::create_dir_all(root.join(name)).unwrap();
+            }
+            super::windows::sandbox_env(&mut command, root);
+            command.env("CATALY_BRIDGE_EXE", super::BIN);
+        }
+        #[cfg(unix)]
+        let _ = root;
+        command
     }
 }
 
