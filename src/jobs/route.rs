@@ -373,6 +373,12 @@ mod tests {
     use crate::jobs::tests::{ctx_with, fixture_shell};
     use crate::store::tests::event;
 
+    // A cold shell can take seconds to launch on a loaded Windows runner. Observe the result
+    // within the real delivery and kill budgets plus the time to record the result.
+    const DELIVERY_SETTLE: Duration = DESTINATION_TIMEOUT
+        .saturating_add(KILL_GRACE)
+        .saturating_add(Duration::from_secs(3));
+
     #[tokio::test]
     async fn full_pages_drain_without_another_event() {
         let (ctx, _stop, _dir) = ctx_with("", "route-pages");
@@ -549,17 +555,21 @@ mod tests {
             .await
             .unwrap();
         let task = tokio::spawn(router(Arc::clone(&ctx)));
-        let mut states = Vec::new();
-        for _ in 0..200 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            states = ctx.store.read(|r| r.deliveries(1)).await.unwrap();
-            if states
-                .iter()
-                .all(|(_, s, _)| s != "waiting" && s != "attempting")
-            {
-                break;
+        let states = timeout(DELIVERY_SETTLE, async {
+            loop {
+                let states = ctx.store.read(|r| r.deliveries(1)).await.unwrap();
+                if states.len() == 3
+                    && states
+                        .iter()
+                        .all(|(_, s, _)| s != "waiting" && s != "attempting")
+                {
+                    break states;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        }
+        })
+        .await
+        .expect("command deliveries did not settle");
         let by = |d: &str| states.iter().find(|(n, _, _)| n == d).cloned().unwrap();
         assert_eq!(by("sink").1, "sent");
         assert_eq!(by("broken").1, "failed");
@@ -609,13 +619,10 @@ mod tests {
         let slots = u32::try_from(ctx.destination_slots.available_permits()).unwrap();
         deliver_waiting(&ctx).await.unwrap();
         // A receipt is stored before its task releases the slot.
-        let _slots = timeout(
-            Duration::from_secs(4),
-            ctx.destination_slots.acquire_many(slots),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let _slots = timeout(DELIVERY_SETTLE, ctx.destination_slots.acquire_many(slots))
+            .await
+            .expect("the fanout attempts did not release their slots")
+            .unwrap();
         for record in records {
             let names: &[&str] = if record.job == "solo-job" {
                 &["left"]

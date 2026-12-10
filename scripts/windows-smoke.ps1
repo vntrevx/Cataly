@@ -76,22 +76,29 @@ function Start-SandboxProcess([string]$Program, [string[]]$Arguments, [switch]$W
     }
 }
 
-function Complete-Process($Run, [int]$Milliseconds) {
-    if (-not $Run.Process.WaitForExit($Milliseconds)) {
+function Complete-Process($Run, [int]$Milliseconds, [string]$Stage) {
+    $timedOut = -not $Run.Process.WaitForExit($Milliseconds)
+    if ($timedOut) {
         $Run.Process.Kill($true)
-        throw "Cataly process $($Run.Process.Id) did not exit within $Milliseconds ms."
+        if (-not $Run.Process.WaitForExit(5000)) {
+            throw "$Stage (PID $($Run.Process.Id)) did not exit within $Milliseconds ms or after termination."
+        }
     }
     @{
         Code = $Run.Process.ExitCode
         Out = $Run.Stdout.WaitAsync([TimeSpan]::FromSeconds(5)).GetAwaiter().GetResult()
         Err = $Run.Stderr.WaitAsync([TimeSpan]::FromSeconds(5)).GetAwaiter().GetResult()
+        TimedOut = $timedOut
     }
 }
 
 function Invoke-Cataly([string[]]$Arguments, [int[]]$Allowed = @(0), [int]$Milliseconds = 15000) {
     $run = Start-SandboxProcess $Binary $Arguments
     try {
-        $reply = Complete-Process $run $Milliseconds
+        $reply = Complete-Process $run $Milliseconds "cataly $Arguments"
+        if ($reply.TimedOut) {
+            throw "cataly $Arguments timed out: $($reply.Err)`n$($reply.Out)"
+        }
         if ($reply.Code -notin $Allowed) {
             throw "cataly $Arguments exited $($reply.Code): $($reply.Err)`n$($reply.Out)"
         }
@@ -101,26 +108,36 @@ function Invoke-Cataly([string[]]$Arguments, [int[]]$Allowed = @(0), [int]$Milli
     }
 }
 
-function Invoke-Bootstrap([string]$Script, [string]$Assets, [string]$Prefix, [string]$Key) {
-    $run = Start-SandboxProcess (Join-Path $PSHOME 'pwsh.exe') @(
-        '-NoProfile', '-NonInteractive', '-File', $Script, '-From', $Assets, '-Prefix', $Prefix, '-NoPath'
-    )
+function Invoke-InstallerSmoke([string]$Stage, [string]$Program, [string[]]$Arguments,
+        [int]$Milliseconds, [string]$Key) {
+    Write-Host "Checking $Stage..."
+    $run = Start-SandboxProcess $Program $Arguments
     try {
-        $reply = Complete-Process $run 45000
+        $reply = Complete-Process $run $Milliseconds $Stage
         # The bootstrap announces its public trust key; keep the temporary key out of CI output.
         $reply.Out = $reply.Out.Replace($Key, '[test public key]')
         $reply.Err = $reply.Err.Replace($Key, '[test public key]')
+        if ($reply.TimedOut) {
+            throw "$Stage did not finish within $Milliseconds ms: $($reply.Err)`n$($reply.Out)"
+        }
         $reply
     } finally {
         $run.Process.Dispose()
     }
 }
 
-function Invoke-Setup([string]$Program, [switch]$Interactive) {
+function Invoke-Bootstrap([string]$Stage, [string]$Script, [string]$Assets, [string]$Prefix, [string]$Key) {
+    $argv = @(
+        '-NoProfile', '-NonInteractive', '-File', $Script, '-From', $Assets, '-Prefix', $Prefix, '-NoPath'
+    )
+    # Cold PowerShell and a freshly compiled verifier may also trigger first-run scanning.
+    Invoke-InstallerSmoke $Stage (Join-Path $PSHOME 'pwsh.exe') $argv 120000 $Key
+}
+
+function Invoke-Setup([string]$Stage, [string]$Program, [string]$Key, [switch]$Interactive) {
     $argv = if ($Interactive) { @() } else { @('/silent') }
-    $milliseconds = if ($Interactive) { 180000 } else { 45000 }
-    $run = Start-SandboxProcess $Program $argv
-    try { Complete-Process $run $milliseconds } finally { $run.Process.Dispose() }
+    $milliseconds = if ($Interactive) { 180000 } else { 120000 }
+    Invoke-InstallerSmoke $Stage $Program $argv $milliseconds $Key
 }
 
 function Stop-SandboxHub([string]$Runtime, $Hub) {
@@ -129,12 +146,12 @@ function Stop-SandboxHub([string]$Runtime, $Hub) {
     try {
         $relay.Process.StandardInput.WriteLine('{"v":1,"id":17,"method":"hub.stop","params":{}}')
         $relay.Process.StandardInput.Flush()
-        $reply = Complete-Process $relay 20000
-        if ($reply.Code -ne 0 -or $reply.Out -cnotmatch '^\r?\n\{"v":1,"id":17,"ok":\{\}\}\r?\n$') {
+        $reply = Complete-Process $relay 20000 'hub.stop bridge'
+        if ($reply.TimedOut -or $reply.Code -ne 0 -or $reply.Out -cnotmatch '^\r?\n\{"v":1,"id":17,"ok":\{\}\}\r?\n$') {
             throw "Hub did not acknowledge a graceful stop: $($reply.Err) $($reply.Out)"
         }
-        $end = Complete-Process $Hub 15000
-        if ($end.Code -ne 0) { throw "The hub did not exit cleanly: $($end.Err)" }
+        $end = Complete-Process $Hub 15000 'hub shutdown'
+        if ($end.TimedOut -or $end.Code -ne 0) { throw "The hub did not exit cleanly: $($end.Err)" }
     } finally {
         if (-not $relay.Process.HasExited) { $relay.Process.Kill($true) }
         $relay.Process.Dispose()
@@ -241,19 +258,19 @@ try {
             $setup = & (Join-Path $PSScriptRoot 'build-windows-setup.ps1') -Tag "v$Version" `
                 -OutputDirectory $scratch -FixtureBootstrap $bootstrap -FixtureAssets $assets -FixturePrefix $setupPrefix
             $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-            $missing = Invoke-Bootstrap $bootstrap $assets $program $testKey
+            $missing = Invoke-Bootstrap 'bootstrap rejects a missing signature' $bootstrap $assets $program $testKey
             if ($missing.Code -eq 0 -or ($missing.Out + $missing.Err) -notmatch 'SHA256SUMS\.sig' -or
                     (Test-Path -LiteralPath $program)) {
                 throw "Missing signature was not refused before install: $($missing.Err)`n$($missing.Out)"
             }
             $sig[0] = $sig[0] -bxor 1
             [IO.File]::WriteAllText($signature, [Convert]::ToHexString($sig).ToLowerInvariant(), $utf8)
-            $tampered = Invoke-Bootstrap $bootstrap $assets $program $testKey
+            $tampered = Invoke-Bootstrap 'bootstrap rejects a tampered signature' $bootstrap $assets $program $testKey
             if ($tampered.Code -eq 0 -or ($tampered.Out + $tampered.Err) -notmatch 'SHA256SUMS\.sig does not match' -or
                     (Test-Path -LiteralPath $program)) {
                 throw "Tampered bootstrap signature was not refused before install: $($tampered.Err)`n$($tampered.Out)"
             }
-            $badSetup = Invoke-Setup $setup
+            $badSetup = Invoke-Setup 'Setup rejects a tampered signature' $setup $testKey
             if ($badSetup.Code -eq 0 -or $badSetup.Err -notmatch 'SHA256SUMS\.sig does not match' -or
                     (Test-Path -LiteralPath $setupPrefix)) {
                 throw "Setup did not relay or refuse the bad signed release: $($badSetup.Err)`n$($badSetup.Out)"
@@ -267,7 +284,7 @@ try {
             }
             $sig[0] = $sig[0] -bxor 1
             [IO.File]::WriteAllText($signature, [Convert]::ToHexString($sig).ToLowerInvariant(), $utf8)
-            $good = Invoke-Bootstrap $bootstrap $assets $program $testKey
+            $good = Invoke-Bootstrap 'bootstrap installs a signed release' $bootstrap $assets $program $testKey
             if ($good.Code -ne 0 -or -not (Test-Path -LiteralPath $installed -PathType Leaf)) {
                 throw "Signed bootstrap failed: $($good.Err)`n$($good.Out)"
             }
@@ -277,7 +294,7 @@ try {
                 $isolated.PI_CODING_AGENT_DIR = Join-Path $scratch 'setup omp'
                 New-PrivateDirectory $isolated.PI_CODING_AGENT_DIR
                 if ($SetupWizard) { Write-Host 'Click Install in the disposable Cataly Setup window.' }
-                $goodSetup = Invoke-Setup $setup -Interactive:$SetupWizard
+                $goodSetup = Invoke-Setup 'Setup installs a signed release' $setup $testKey -Interactive:$SetupWizard
                 $Binary = Join-Path $setupPrefix 'bin/cataly.exe'
                 if ($goodSetup.Code -ne 0 -or -not (Test-Path -LiteralPath $Binary -PathType Leaf)) {
                     throw "Signed Setup failed: $($goodSetup.Err)`n$($goodSetup.Out)"
@@ -335,7 +352,7 @@ try {
     if ($hub) {
         try {
             if (-not $hub.Process.HasExited) { $hub.Process.Kill($true) }
-            $result = Complete-Process $hub 5000
+            $result = Complete-Process $hub 5000 'hub cleanup'
             if ($result.Err) { Write-Host $result.Err }
         } finally {
             $hub.Process.Dispose()
