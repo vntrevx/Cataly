@@ -56,11 +56,9 @@ pub(crate) fn definition(name: &str) -> Value {
     lasts): at that time text comes back to you as [event timer.fired] and wakes you; act on it, and answer the \
     owner with op answer on that message with the id the event names; timer.cancel (name, \
     reason?: needed to cancel a timer that answers an owner message while nothing was posted there \
-    since it was set; post your result there first instead). When an answer promises the owner a \
-    follow-up (at a time, after a delay, every so often, or when work ends), Cataly watches its room \
-    and sends [event promise.due] if nothing is posted there in time: keep it then. promise.end \
-    (message: the owner message): ends the watch of what your answers to it promised, and of the \
-    repeat in its room, once the owner no longer needs them (say so to him too). \
+    since it was set; post your result there first instead). Cataly sends [event promise.due] when an \
+    answer's promised follow-up is missing from its room: post it then. promise.end (message: the owner \
+    message): ends its watches and the room's repeat when the owner no longer needs them (tell him too). \
     digest (since?); inbox (your inbox, numbered as `cataly chat inbox` lists it), inbox.confirm (index: an \
     entry in doubt; recorded delivered only when your session file shows its batch, never sent again from here); \
     relay.recover (room: <relay>:<room>, no message needed: releases a room held only for a hand-off in doubt or \

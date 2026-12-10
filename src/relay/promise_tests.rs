@@ -263,6 +263,26 @@ fn the_time_of_a_completed_action_is_not_a_new_promise() {
 }
 
 #[test]
+fn future_perfect_clauses_keep_the_promised_time() {
+    for (text, time) in [
+        ("21:00에 확인한 후 알려드릴게요.", "21:00"),
+        ("밤 10시에 돌린 뒤 결과 알려드릴게요.", "22:00"),
+        ("I'll have it finished by 21:00.", "21:00"),
+        ("I'll have the results posted by 9pm.", "21:00"),
+        ("I'll get it verified by 21:00.", "21:00"),
+        (
+            "Once I have checked the logs at 21:00, I'll report.",
+            "21:00",
+        ),
+    ] {
+        assert!(
+            kinds(text).contains(&Kind::By(at(&format!("2026-12-10T{time}:00+09:00")))),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn night_hours_are_read_after_midnight() {
     let late = at("2026-12-10T23:00:00+09:00");
     let read_at = |text: &str| {

@@ -136,32 +136,59 @@ fn tilde(text: &str, home: &str) -> String {
 pub(crate) fn mask_all(text: &str) -> String {
     static PAIRS: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r#"(?-u:\b)((?i-u:basic)[ \t]+|(?i-u:(?:[a-z][a-z0-9]*[_-])*(?:password|passwd|secret|token|api[ _-]?key))["'`]*[ \t]*[:=][ \t]*)("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`+[^`\n]*`+|[^ \t\r\n,;]+)"#,
+            r#"(?-u:\b)((?i-u:basic)[ \t]+|(?i-u:(?:[a-z][a-z0-9]*[_-])*(?:password|passwd|secret|token|api[ _-]?key))["'`*_]*[ \t]*[:=][ \t]*)("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`+|[^ \t\r\n,;]+)"#,
         )
         .ok()
     });
     let masked = mask_shapes(text);
-    let out = match PAIRS.as_ref() {
-        Some(re) => re
-            .replace_all(&masked, |c: &regex::Captures<'_>| {
-                let name = c.get(1).map_or("", |m| m.as_str());
-                let value = c.get(2).map_or("", |m| m.as_str());
-                // "Basic" needs a credential-shaped word, so prose such as "basic idea" stays.
-                let credential = value.len() >= 12
-                    && value
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
-                    && value.bytes().any(|b| b.is_ascii_digit() || b == b'=');
-                if name.trim().eq_ignore_ascii_case("basic") && !credential {
-                    format!("{name}{value}")
-                } else {
-                    format!("{name}{MASK}")
-                }
-            })
-            .into_owned(),
-        None => masked.into_owned(),
+    let Some(re) = PAIRS.as_ref() else {
+        return mask_known(&masked).into_owned();
     };
+    let mut out = String::new();
+    let mut copied = 0;
+    while let Some(c) = re.captures_at(&masked, copied) {
+        let Some(value) = c.get(2) else { break };
+        let name = c.get(1).map_or("", |m| m.as_str());
+        let word = value.as_str();
+        // "Basic" needs a credential-shaped word, so prose such as "basic idea" stays.
+        let credential = word.len() >= 12
+            && word
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+            && word.bytes().any(|b| b.is_ascii_digit() || b == b'=');
+        out.push_str(masked.get(copied..value.start()).unwrap_or_default());
+        copied = value.end();
+        if name.trim().eq_ignore_ascii_case("basic") && !credential {
+            out.push_str(word);
+            continue;
+        }
+        if word.starts_with('`') {
+            copied += code_value_tail(masked.get(copied..).unwrap_or_default(), word.len());
+        }
+        out.push_str(MASK);
+    }
+    out.push_str(masked.get(copied..).unwrap_or_default());
     mask_known(&out).into_owned()
+}
+
+/// Through the matching backtick run, or the end of the line for an unfinished quoted value.
+fn code_value_tail(tail: &str, width: usize) -> usize {
+    let line = tail.split('\n').next().unwrap_or_default();
+    let mut at = 0;
+    while let Some(start) = line.get(at..).and_then(|s| s.find('`')) {
+        at += start;
+        let run = line
+            .get(at..)
+            .unwrap_or_default()
+            .bytes()
+            .take_while(|b| *b == b'`')
+            .count();
+        at += run;
+        if run == width {
+            return at;
+        }
+    }
+    line.len()
 }
 
 /// The name of the first built-in shape found in `bytes`, never the matched text.
@@ -333,6 +360,10 @@ mod tests {
             "{json}"
         );
         assert_eq!(mask_all("password=abc next"), "password=[masked] next");
+        assert_eq!(
+            mask_all("**DB_PASSWORD** = ``sample`violet``; next"),
+            "**DB_PASSWORD** = [masked]; next"
+        );
         assert_eq!(
             mask_all(
                 r#"`password` = "example private"; "refresh_token": "synthetic"; "user": "amy""#

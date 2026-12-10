@@ -98,7 +98,7 @@ static PATTERNS: LazyLock<Result<Patterns, String>> = LazyLock::new(|| {
             r"\b(was|were|did|had|finished|started|ended|completed|posted|sent|ago|yesterday)\b|\b(?:i|we)(?:'ve|\s+have)?\s+(?:checked|confirmed|verified|reported|replied|answered|looked|told)\b",
         )?,
         en_past_clock: re(
-            r"\b(?:finished|started|ended|completed|posted|sent|checked|confirmed|verified|reported|replied|answered|looked|told|launched|ran)\s+(?:it\s+)?(?:at|by|around)\s*$",
+            r"\b(?:(?:that|which|i|we|they)\s+(?:(?:have|has|had)\s+)?|it\s+(?:has|had)\s+)(?:finished|started|ended|completed|posted|sent|checked|confirmed|verified|reported|replied|answered|looked|told|launched|ran)\s+(?:at|by|around)\s*$",
         )?,
         ko_past_clock: re(r"^(?:에\s*)?(?:시작한|끝난|올린|돌린|확인한|완료한|보낸|게시한)\s")?,
         estimate: re(
@@ -404,7 +404,11 @@ fn timed(pat: &Patterns, clause: &str) -> bool {
         .find(head)
         .and_then(|m| head.get(..m.start()))
         .unwrap_or(head);
-    !pat.en_past.is_match(before_commitment) && !pat.estimate.is_match(clause)
+    (!pat.en_past.is_match(before_commitment)
+        || ["once ", "when ", "after ", "as soon as "]
+            .iter()
+            .any(|prefix| head.trim_start().starts_with(prefix)))
+        && !pat.estimate.is_match(clause)
 }
 
 fn when_cue(pat: &Patterns, clause: &str) -> bool {
@@ -493,8 +497,14 @@ fn clocks(pat: &Patterns, clause: &str, rule: bool) -> Vec<Clock> {
                 .any(|w| before(range.start).ends_with(w))
     };
     let historical = |range: &std::ops::Range<usize>| {
+        let korean = after(range.end).trim_start();
         rule && (pat.en_past_clock.is_match(before(range.start))
-            || pat.ko_past_clock.is_match(after(range.end).trim_start()))
+            || pat.ko_past_clock.find(korean).is_some_and(|past| {
+                let rest = korean.get(past.end()..).unwrap_or_default().trim_start();
+                !["후", "뒤", "다음", "나서"]
+                    .iter()
+                    .any(|after| rest.starts_with(after))
+            }))
     };
     let mut covered: Vec<std::ops::Range<usize>> = Vec::new();
     for c in pat.clock.captures_iter(clause) {
