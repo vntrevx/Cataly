@@ -582,25 +582,44 @@ mod tests {
         task.await.unwrap().unwrap();
     }
 
+    fn write_fanout_fixture(name: &str) {
+        let event = std::env::var("CATALY_EVENT").expect("the delivery must provide its event");
+        let record: EventRecord = serde_json::from_str(&event).unwrap();
+        assert!(matches!(
+            record.job.as_str(),
+            "first-job" | "second-job" | "solo-job"
+        ));
+        let path = Path::new(&record.text).join(format!("{name}-{}", record.job));
+        std::fs::write(path, event).unwrap();
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture for command fanout"]
+    fn fanout_left_child() {
+        write_fanout_fixture("left");
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture for command fanout"]
+    fn fanout_right_child() {
+        write_fanout_fixture("right");
+    }
+
     #[tokio::test]
     async fn command_fanout_delivers_the_body_of_each_event() {
         let output = crate::sys::fs::tests::scratch("route-fanout-output");
         let dir = output.to_str().unwrap();
+        // A real subprocess still receives the environment and writes its own output. Reuse
+        // the test executable instead of cold-starting five concurrent PowerShell interpreters.
+        let executable = std::env::current_exe().unwrap();
         let argv = |name: &str| {
-            let mut args = fixture_shell(
-                r#"case "$CATALY_EVENT" in *first-job*) job=first-job;; *second-job*) job=second-job;; *solo-job*) job=solo-job;; *) exit 4;; esac; printf %s "$CATALY_EVENT" > "$1/$0-$job""#,
-                &format!(
-                    "$job = ($env:CATALY_EVENT | ConvertFrom-Json).job; \
-                     if ($job -cnotin @('first-job', 'second-job', 'solo-job')) {{ exit 4 }}; \
-                     $path = [IO.Path]::Combine('{}', '{name}-' + $job); \
-                     [IO.File]::WriteAllText($path, $env:CATALY_EVENT)",
-                    dir.replace('\'', "''")
-                ),
-            );
-            if cfg!(unix) {
-                args.extend([name.into(), dir.into()]);
-            }
-            string_list(&args)
+            string_list(&[
+                executable.to_str().unwrap().into(),
+                "--exact".into(),
+                format!("jobs::route::tests::fanout_{name}_child"),
+                "--ignored".into(),
+                "--nocapture".into(),
+            ])
         };
         let cfg = format!(
             "[destinations.left]\nkind = \"command\"\nargv = {}\n\
@@ -615,6 +634,9 @@ mod tests {
         second.body = Some("second output\n".into());
         let mut solo = event("solo-job", "run.done", &["left"]);
         solo.body = Some("solo output\n".into());
+        for entry in [&mut first, &mut second, &mut solo] {
+            entry.text = dir.into();
+        }
         let records = ctx.stream.append(vec![first, second, solo]).await.unwrap();
         let slots = u32::try_from(ctx.destination_slots.available_permits()).unwrap();
         deliver_waiting(&ctx).await.unwrap();
@@ -635,7 +657,9 @@ mod tests {
             for &name in names {
                 assert!(
                     rows.iter()
-                        .any(|(d, state, _)| d == name && state == "sent")
+                        .any(|(d, state, _)| d == name && state == "sent"),
+                    "{} to {name}: {rows:?}",
+                    record.job
                 );
                 let delivered: serde_json::Value = serde_json::from_str(
                     &std::fs::read_to_string(output.join(format!("{name}-{}", record.job)))
