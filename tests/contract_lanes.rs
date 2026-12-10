@@ -83,9 +83,9 @@ impl Lanes {
     fn start(&mut self) {
         self.hub.start();
         self.hub.until(WAIT, || {
-            self.hub.json(&["status", "--json"])["omp"]
-                .is_object()
-                .then_some(())
+            let status = self.hub.json(&["status", "--json"]);
+            let probe = &status["omp"];
+            (probe.is_object() && probe["error"].is_null()).then_some(())
         });
     }
 
