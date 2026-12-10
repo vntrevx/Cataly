@@ -291,6 +291,7 @@ fn future_perfect_clauses_keep_the_promised_time() {
         ("I'll have the results posted by 9pm.", "21:00"),
         ("I'll get it verified by 21:00.", "21:00"),
         ("I'll keep you posted at 21:00.", "21:00"),
+        ("I'll get you started at 21:00.", "21:00"),
         ("We'll be finished by 21:00 and I'll report.", "21:00"),
         ("I'll make sure it's posted by 21:00.", "21:00"),
         (

@@ -99,7 +99,7 @@ static PATTERNS: LazyLock<Result<Patterns, String>> = LazyLock::new(|| {
             r"\b(was|were|did|had|finished|started|ended|completed|posted|sent|ran|ago|yesterday)\b|\b(?:i|we)(?:'ve|\s+have)?\s+(?:checked|confirmed|verified|reported|replied|answered|looked|told)\b",
         )?,
         en_past_clock: re(
-            r"\b(?:(?:that|which|i|we|you|they)\s+(?:(?:have|has|had)\s+)?|(?:was|were)\s+|it\s+(?:has|had)\s+)(?:finished|started|ended|completed|posted|sent|checked|confirmed|verified|reported|replied|answered|looked|told|launched|ran)\s+(?:it\s+)?(?:at|by|around)\s*$",
+            r"\b(?:(?:that|which|i|we|they|(?P<object>(?:keep|get|have|leave)\s+)?you)\s+(?:(?:have|has|had)\s+)?|(?:was|were)\s+|it\s+(?:has|had)\s+)(?:finished|started|ended|completed|posted|sent|checked|confirmed|verified|reported|replied|answered|looked|told|launched|ran)\s+(?:it\s+)?(?:at|by|around)\s*$",
         )?,
         en_perfect_condition: re(
             r"^\s*(?:once|when|after|as soon as)\s+(?:(?:i|we|they)(?:'ve|\s+have)|it(?:'s|\s+has))\b",
@@ -490,7 +490,10 @@ struct Clock {
 /// The surrounding words can date a past action instead of the promised follow-up.
 fn historical_clock(pat: &Patterns, before: &str, after: &str) -> bool {
     let after = after.trim_start();
-    (pat.en_past_clock.is_match(before) && !pat.en_perfect_condition.is_match(before))
+    (pat.en_past_clock
+        .captures(before)
+        .is_some_and(|m| m.name("object").is_none())
+        && !pat.en_perfect_condition.is_match(before))
         || pat.ko_past_clock.find(after).is_some_and(|past| {
             let rest = after.get(past.end()..).unwrap_or_default().trim_start();
             !["후", "뒤", "다음", "나서"].iter().any(|word| {
