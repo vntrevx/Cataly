@@ -4,7 +4,8 @@
 # and runs this):
 #
 #   sh scripts/release.sh <version> --add linux-x64=<binary> --add linux-arm64=<binary> \
-#     --add darwin-arm64=<binary> --add darwin-x64=<binary> --add windows-x64=<binary>
+#     --add darwin-arm64=<binary> --add darwin-x64=<binary> --add windows-x64=<binary> \
+#     --setup <windows-setup-exe>
 #
 # It refuses a working tree with uncommitted changes and a <version> other than Cargo.toml's, and
 # needs all five targets. Each binary is checked: `file` reports its target's executable format,
@@ -17,7 +18,8 @@
 #
 #   cataly-<version>-<target>                 the binary of every target
 #   cataly-<version>.ts                       the OMP extension (`cataly extension`), one for all
-#   install.sh, install.ps1                   the installers, which must already hold the release key
+#   install.sh, install.ps1                   the bootstraps, which must already hold the release key
+#   cataly-windows-x64-setup.exe              the graphical launcher from binary-windows-x64
 #   LICENSE, THIRD-PARTY-NOTICES-<target>.txt the notices of every target
 #   cataly-<version>.tgz, cataly-<target>-<version>.tgz   the npm and Bun packages (npm pack)
 #   SHA256SUMS                                every file above
@@ -36,7 +38,7 @@ fail() {
 }
 
 targets="linux-x64 linux-arm64 darwin-arm64 darwin-x64 windows-x64"
-usage="usage: sh scripts/release.sh <version> --add <target>=<binary> (once for each of $targets)"
+usage="usage: sh scripts/release.sh <version> --add <target>=<binary> (once for each of $targets) --setup <windows-setup-exe>"
 [ $# -ge 1 ] || fail "$usage"
 version=$1
 shift
@@ -46,10 +48,20 @@ keys="$HOME/.config/cataly-release"
 
 # The binaries as space-separated "<target>=<absolute path>" words.
 added=""
+setup=""
 while [ $# -gt 0 ]; do
-	if [ "$1" != --add ] || [ $# -lt 2 ]; then
-		fail "$usage"
-	fi
+	[ $# -ge 2 ] || fail "$usage"
+	case "$1" in
+	--setup)
+		[ -z "$setup" ] || fail "--setup is given twice"
+		[ -f "$2" ] || fail "$2 is not a file"
+		setup=$2
+		shift 2
+		continue
+		;;
+	--add) ;;
+	*) fail "$usage" ;;
+	esac
 	target=${2%%=*}
 	path=${2#*=}
 	if [ "$target" = "$2" ] || [ -z "$path" ]; then
@@ -70,6 +82,7 @@ while [ $# -gt 0 ]; do
 	added="$added $target=$path"
 	shift 2
 done
+[ -n "$setup" ] || fail "no Windows Setup executable; $usage"
 for target in $targets; do
 	case " $added" in
 	*" $target="*) ;;
@@ -121,6 +134,8 @@ check() {
 for pair in $added; do
 	check "${pair%%=*}" "${pair#*=}"
 done
+file -b "$setup" | grep -Eq 'PE32\+ executable .*[(]GUI[)].*x86-64' ||
+	fail "$setup is not a graphical Windows x64 executable: $(file -b "$setup")"
 
 out="$(dirname "$repo")/release-local/v$version"
 [ ! -e "$out" ] || fail "$out exists; remove it to sign $version again"
@@ -148,6 +163,7 @@ report=$("$bin" version --json) || fail "the linux-x64 binary gave no version re
 [ "$(echo "$report" | jq -r .target)" = linux-x64 ] || fail "the linux-x64 binary reports another target"
 "$bin" extension >"$part/cataly-$version.ts" || fail "the linux-x64 binary wrote no extension"
 cp install.sh install.ps1 "$part/"
+cp "$setup" "$part/cataly-windows-x64-setup.exe"
 cp LICENSE "$part/"
 # shellcheck disable=SC2086 # one word per target; release paths hold no white space
 sh scripts/npm-pack.sh "$version" "$part" $packs

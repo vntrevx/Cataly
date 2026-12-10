@@ -51,7 +51,11 @@ use super::tree::make_writable_and_remove;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+mod windows_path;
+#[cfg(windows)]
 pub(crate) use windows::{dispatch_windows_entrypoint, ensure_windows_runtime_active, restart_exe};
+#[cfg(windows)]
+pub(crate) use windows_path::register_user_path;
 
 /// The two files of a version folder.
 #[cfg(unix)]

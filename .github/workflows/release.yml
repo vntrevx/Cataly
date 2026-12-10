@@ -6,6 +6,7 @@ name: release
 # otherwise the full CI runs here. Then each target builds twice on its native runner, the two
 # binaries must be identical, and the job uploads the binary and its notices as the artifact
 # binary-<target> and reports its SHA-256 as the annotation "sha256 cataly-<version>-<target>".
+# The Windows artifact also contains the native graphical Setup and reports its digest separately.
 # macOS builds may be code-signed after the reproducibility check. The owner keeps the separate
 # checksum signing key on his machine and runs `sh scripts/publish.sh <version>`, which checks
 # this run and those digests, signs with scripts/release.sh, and publishes the release and npm packages.
@@ -149,6 +150,7 @@ jobs:
       darwin-arm64: ${{ steps.hash.outputs.darwin-arm64 }}
       darwin-x64: ${{ steps.hash.outputs.darwin-x64 }}
       windows-x64: ${{ steps.hash.outputs.windows-x64 }}
+      windows-setup: ${{ steps.hash.outputs.windows-setup }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Toolchain (rust-toolchain.toml) and target
@@ -234,6 +236,12 @@ jobs:
           ./scripts/windows-smoke.ps1 -Binary $binary -Version $env:VERSION -Commit $env:GITHUB_SHA
           New-Item -ItemType Directory -Path out | Out-Null
           Copy-Item -LiteralPath $binary -Destination "out/cataly-${env:VERSION}-windows-x64"
+      - name: Build the tagged per-user Windows Setup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: ./scripts/build-windows-setup.ps1 -Tag "v$env:VERSION" -OutputDirectory out
       # The notices list the crates linked for this target (docs/third-party.md); the script takes the
       # Rust target triple. Each target ships its own file beside its binary.
       - name: Third-party notices
@@ -242,14 +250,23 @@ jobs:
       # The digest scripts/publish.sh checks the downloaded artifact against: a check-run annotation of
       # this job, which the GitHub API serves (GET /repos/{owner}/{repo}/check-runs/{job id}/annotations).
       - id: hash
-        name: SHA-256 of the binary
+        name: SHA-256 of the release executables
         shell: bash
         run: |
           set -euo pipefail
+          sha256() {
+            if command -v sha256sum > /dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
+          }
           name="cataly-${{ needs.gate.outputs.version }}-${{ matrix.target }}"
-          if command -v sha256sum > /dev/null; then h=$(sha256sum "out/$name" | cut -d' ' -f1); else h=$(shasum -a 256 "out/$name" | cut -d' ' -f1); fi
+          h=$(sha256 "out/$name")
           echo "::notice title=sha256 $name::$h"
           echo "${{ matrix.target }}=$h" >> "$GITHUB_OUTPUT"
+          if [ "$RUNNER_OS" = Windows ]; then
+            setup="cataly-windows-x64-setup.exe"
+            h=$(sha256 "out/$setup")
+            echo "::notice title=sha256 $setup::$h"
+            echo "windows-setup=$h" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: binary-${{ matrix.target }}
@@ -274,20 +291,22 @@ jobs:
           DARWIN_ARM64: ${{ needs.build.outputs.darwin-arm64 }}
           DARWIN_X64: ${{ needs.build.outputs.darwin-x64 }}
           WINDOWS_X64: ${{ needs.build.outputs.windows-x64 }}
+          WINDOWS_SETUP: ${{ needs.build.outputs.windows-setup }}
         run: |
           set -euo pipefail
           next="sh scripts/publish.sh $V"
           case "$V" in *-*) next="$next --prerelease" ;; esac
           {
-            echo "### Cataly $V: five verified binaries"
+            echo "### Cataly $V: five verified binaries and Windows Setup"
             echo
-            echo "| target | SHA-256 of cataly-$V-<target> |"
+            echo "| asset | SHA-256 |"
             echo "| --- | --- |"
-            echo "| linux-x64 | \`$LINUX_X64\` |"
-            echo "| linux-arm64 | \`$LINUX_ARM64\` |"
-            echo "| darwin-arm64 | \`$DARWIN_ARM64\` |"
-            echo "| darwin-x64 | \`$DARWIN_X64\` |"
-            echo "| windows-x64 | \`$WINDOWS_X64\` |"
+            echo "| cataly-$V-linux-x64 | \`$LINUX_X64\` |"
+            echo "| cataly-$V-linux-arm64 | \`$LINUX_ARM64\` |"
+            echo "| cataly-$V-darwin-arm64 | \`$DARWIN_ARM64\` |"
+            echo "| cataly-$V-darwin-x64 | \`$DARWIN_X64\` |"
+            echo "| cataly-$V-windows-x64 | \`$WINDOWS_X64\` |"
+            echo "| cataly-windows-x64-setup.exe | \`$WINDOWS_SETUP\` |"
             echo
             echo "Next, on the owner's machine in a clean checkout of v$V: \`$next\`"
           } >> "$GITHUB_STEP_SUMMARY"

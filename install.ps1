@@ -1,15 +1,17 @@
-# Installs Windows x64 Cataly from signed assets. Does not install Bun or OMP,
-# start the hub, write config, or register sign-in startup.
+# Installs Windows x64 Cataly from signed assets and adds its bin folder to the user PATH.
+# Does not install Bun or OMP, start the hub, write config, or register sign-in startup.
 #
 #   .\install.ps1                              # newest stable Cataly release
 #   .\install.ps1 -Tag v1.2.3                   # exact release, including prereleases
 #   .\install.ps1 -From C:\path\to\assets        # signed local folder
 #   .\install.ps1 -Prefix 'C:\path\to\Cataly'    # alternate program folder
+#   .\install.ps1 -NoPath                      # leave the user and current shell PATH unchanged
 [CmdletBinding(DefaultParameterSetName = 'Release')]
 param(
     [Parameter(ParameterSetName = 'Local', Mandatory = $true)][string] $From,
     [Parameter(ParameterSetName = 'Release')][string] $Tag,
-    [string] $Prefix
+    [string] $Prefix,
+    [switch] $NoPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -234,9 +236,27 @@ try {
     # an arbitrary file that happens to occupy the intended installation path.
     $InstallArgs = @('install', '--from', $Tmp)
     if ($Prefix) { $InstallArgs += @('--prefix', $Prefix) }
+    if ($NoPath) { $InstallArgs += '--no-path' }
     Write-Host "Cataly $Version for windows-x64; release key $ReleaseKey"
     & $Executable @InstallArgs
     if ($LASTEXITCODE -ne 0) { throw "Cataly installer failed with status $LASTEXITCODE" }
+    if (-not $NoPath) {
+        $Program = if ($Prefix) { $Prefix } else { Join-Path $env:LOCALAPPDATA 'Cataly' }
+        $Bin = (Resolve-Path -LiteralPath (Join-Path $Program 'bin')).ProviderPath
+        $Command = Join-Path $Bin 'cataly.exe'
+        $Discoverable = Get-Command -Name 'cataly.exe' -All -CommandType Application -ErrorAction SilentlyContinue |
+            Where-Object { [StringComparer]::OrdinalIgnoreCase.Equals($_.Path, $Command) }
+        if (-not $Discoverable) {
+            $NextPath = if ($env:Path) { "$env:Path;$Bin" } else { $Bin }
+            # Do not truncate the process PATH or append inside an unterminated quoted entry.
+            if ($NextPath.Length -lt 32767 -and ([regex]::Matches($NextPath, '"').Count % 2) -eq 0) {
+                $env:Path = $NextPath
+            } else {
+                Write-Warning 'The current PowerShell PATH could not be updated.'
+            }
+        }
+        Write-Host "Cataly command: $Command. Other windows may need a new Windows sign-in to pick up the user PATH."
+    }
 } finally {
     Remove-Item -LiteralPath $Tmp -Recurse -Force
 }

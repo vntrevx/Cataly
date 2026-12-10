@@ -17,8 +17,9 @@ Release targets are linux-x64, linux-arm64, darwin-arm64, darwin-x64 and windows
 no bundled script runtime and no dependency cache: OMP is installed and
 updated by the owner with OMP's own tools.
 
-On Windows the bootstrap is `install.ps1`. It verifies the same signed manifest before invoking
-`cataly.exe install`. The installer switches a write-through `current` record instead of using
+On Windows the native setup wizard embeds `install.ps1`, which also works on its own for scripts.
+It verifies the same signed manifest before invoking `cataly.exe install`; the default adds
+the installed command directory to the user PATH. The installer switches a write-through `current` record instead of using
 symlinks and reconciles the private bridge file on recovery. The optional user sign-in entry
 starts the hub but does not supervise it.
 

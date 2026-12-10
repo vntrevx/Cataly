@@ -1,5 +1,6 @@
 # Runtime only: pwsh -NoProfile -File scripts/windows-smoke.ps1 -Binary target/release/cataly.exe
-# Signed local install: pwsh -NoProfile -File scripts/windows-smoke.ps1 -SignedInstall
+# Signed local install and silent Setup: pwsh -NoProfile -File scripts/windows-smoke.ps1 -SignedInstall
+# Add -SetupWizard to click Install instead of the successful silent run.
 # The pinned stock-OMP contract covers the owner-authorized restart and its Discord reply.
 [CmdletBinding(DefaultParameterSetName = 'Runtime')]
 param(
@@ -7,6 +8,8 @@ param(
     [string]$Binary,
     [Parameter(Mandatory, ParameterSetName = 'Install')]
     [switch]$SignedInstall,
+    [Parameter(ParameterSetName = 'Install')]
+    [switch]$SetupWizard,
     [Parameter(ParameterSetName = 'Runtime')]
     [string]$Version,
     [Parameter(ParameterSetName = 'Runtime')]
@@ -98,9 +101,9 @@ function Invoke-Cataly([string[]]$Arguments, [int[]]$Allowed = @(0), [int]$Milli
     }
 }
 
-function Invoke-Bootstrap([string]$Script, [string]$Assets, [string]$Key) {
+function Invoke-Bootstrap([string]$Script, [string]$Assets, [string]$Prefix, [string]$Key) {
     $run = Start-SandboxProcess (Join-Path $PSHOME 'pwsh.exe') @(
-        '-NoProfile', '-NonInteractive', '-File', $Script, '-From', $Assets
+        '-NoProfile', '-NonInteractive', '-File', $Script, '-From', $Assets, '-Prefix', $Prefix, '-NoPath'
     )
     try {
         $reply = Complete-Process $run 45000
@@ -111,6 +114,13 @@ function Invoke-Bootstrap([string]$Script, [string]$Assets, [string]$Key) {
     } finally {
         $run.Process.Dispose()
     }
+}
+
+function Invoke-Setup([string]$Program, [switch]$Interactive) {
+    $argv = if ($Interactive) { @() } else { @('/silent') }
+    $milliseconds = if ($Interactive) { 180000 } else { 45000 }
+    $run = Start-SandboxProcess $Program $argv
+    try { Complete-Process $run $milliseconds } finally { $run.Process.Dispose() }
 }
 
 function Stop-SandboxHub([string]$Runtime, $Hub) {
@@ -227,19 +237,28 @@ try {
             )
             $program = Join-Path $isolated.LOCALAPPDATA 'Cataly'
             $installed = Join-Path $program 'bin/cataly.exe'
-            $missing = Invoke-Bootstrap $bootstrap $assets $testKey
+            $setupPrefix = Join-Path $scratch 'setup program'
+            $setup = & (Join-Path $PSScriptRoot 'build-windows-setup.ps1') -Tag "v$Version" `
+                -OutputDirectory $scratch -FixtureBootstrap $bootstrap -FixtureAssets $assets -FixturePrefix $setupPrefix
+            $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+            $missing = Invoke-Bootstrap $bootstrap $assets $program $testKey
             if ($missing.Code -eq 0 -or ($missing.Out + $missing.Err) -notmatch 'SHA256SUMS\.sig' -or
                     (Test-Path -LiteralPath $program)) {
                 throw "Missing signature was not refused before install: $($missing.Err)`n$($missing.Out)"
             }
             $sig[0] = $sig[0] -bxor 1
             [IO.File]::WriteAllText($signature, [Convert]::ToHexString($sig).ToLowerInvariant(), $utf8)
-            $tampered = Invoke-Bootstrap $bootstrap $assets $testKey
+            $tampered = Invoke-Bootstrap $bootstrap $assets $program $testKey
             if ($tampered.Code -eq 0 -or ($tampered.Out + $tampered.Err) -notmatch 'SHA256SUMS\.sig does not match' -or
                     (Test-Path -LiteralPath $program)) {
                 throw "Tampered bootstrap signature was not refused before install: $($tampered.Err)`n$($tampered.Out)"
             }
-            $bad = Invoke-Cataly @('install', '--from', $assets) -Allowed @(6)
+            $badSetup = Invoke-Setup $setup
+            if ($badSetup.Code -eq 0 -or $badSetup.Err -notmatch 'SHA256SUMS\.sig does not match' -or
+                    (Test-Path -LiteralPath $setupPrefix)) {
+                throw "Setup did not relay or refuse the bad signed release: $($badSetup.Err)`n$($badSetup.Out)"
+            }
+            $bad = Invoke-Cataly @('install', '--from', $assets, '--prefix', $program, '--no-path') -Allowed @(6)
             $bridge = Join-Path $isolated.PI_CODING_AGENT_DIR 'extensions/cataly.ts'
             if (($bad.Out + $bad.Err) -notmatch 'signature' -or
                     (Test-Path -LiteralPath (Join-Path $program 'current')) -or
@@ -248,11 +267,28 @@ try {
             }
             $sig[0] = $sig[0] -bxor 1
             [IO.File]::WriteAllText($signature, [Convert]::ToHexString($sig).ToLowerInvariant(), $utf8)
-            $good = Invoke-Bootstrap $bootstrap $assets $testKey
+            $good = Invoke-Bootstrap $bootstrap $assets $program $testKey
             if ($good.Code -ne 0 -or -not (Test-Path -LiteralPath $installed -PathType Leaf)) {
                 throw "Signed bootstrap failed: $($good.Err)`n$($good.Out)"
             }
             $good.Out | Write-Host
+            $oldOmp = $isolated.PI_CODING_AGENT_DIR
+            try {
+                $isolated.PI_CODING_AGENT_DIR = Join-Path $scratch 'setup omp'
+                New-PrivateDirectory $isolated.PI_CODING_AGENT_DIR
+                if ($SetupWizard) { Write-Host 'Click Install in the disposable Cataly Setup window.' }
+                $goodSetup = Invoke-Setup $setup -Interactive:$SetupWizard
+                $Binary = Join-Path $setupPrefix 'bin/cataly.exe'
+                if ($goodSetup.Code -ne 0 -or -not (Test-Path -LiteralPath $Binary -PathType Leaf)) {
+                    throw "Signed Setup failed: $($goodSetup.Err)`n$($goodSetup.Out)"
+                }
+                Assert-Version
+            } finally {
+                $isolated.PI_CODING_AGENT_DIR = $oldOmp
+                if ([Environment]::GetEnvironmentVariable('Path', 'User') -cne $userPath) {
+                    throw 'Signed smoke must not edit the actual Windows user PATH.'
+                }
+            }
             $Binary = $installed
             # The installed command forwards to the versioned executable; observe the actual hub
             # PID rather than the forwarding process.

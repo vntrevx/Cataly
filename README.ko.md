@@ -149,17 +149,20 @@ bun add --global cataly
 `install.sh`는 최신 정식 릴리스를 받아 해시와 서명을 확인한 뒤 `~/.local/bin`에
 `cataly`를 설치합니다. npm과 Bun은 `cataly` 패키지로 같은 실행 파일을 설치합니다.
 
-Windows에서는 `npm install --global cataly`를 사용하거나,
-[최신 릴리스](https://github.com/vntrevx/Cataly/releases/latest)의 `install.ps1`을 받아 PowerShell에서 실행하세요.
+**Windows:** [Cataly 설치 파일 다운로드](https://github.com/vntrevx/Cataly/releases/latest/download/cataly-windows-x64-setup.exe)를
+누른 뒤, 받은 파일을 더블클릭하고 **설치**를 누르세요.
+현재 Windows 계정에 설치하고 사용자 `Path`에 `cataly`를 등록합니다.
+WSL, 관리자 권한, npm, PowerShell 명령 입력은 필요 없습니다.
+
+자동화할 때는 `npm install --global cataly` 또는 릴리스의 `install.ps1`을 사용하세요.
 
 ```powershell
 .\install.ps1
 ```
 
-설치 스크립트는 릴리스 서명을 검증한 뒤 `%LOCALAPPDATA%\Cataly`에 설치합니다.
-`cataly`라는 이름으로 실행하려면 사용자 `Path`에 `%LOCALAPPDATA%\Cataly\bin`을 추가하세요.
-`cataly.exe`의 전체 경로로도 실행할 수 있습니다. Windows는 headless OMP 세션을 지원하며
-Tern 세션은 지원하지 않습니다.
+Windows용 설치 프로그램은 릴리스 서명을 검증한 뒤 `%LOCALAPPDATA%\Cataly`에 설치합니다.
+세션을 실행하려면 [Windows용 OMP](https://omp.sh/)를 별도로 설치하세요.
+Windows에서는 headless OMP를 사용하며 Tern 세션은 지원하지 않습니다.
 Windows SSH 워커는 일반 체크아웃에서 실행할 수 있지만, 격리된 빈 작업공간은 지원하지 않습니다.
 
 ### 처음 설정

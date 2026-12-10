@@ -99,9 +99,13 @@ pub(crate) const COMMANDS: [Spec; 43] = [
     Spec {
         path: &["install"],
         args: &[],
-        flags: &[],
+        flags: if cfg!(windows) { &["--no-path"] } else { &[] },
         values: &["--from", "--prefix", "--preflight"],
-        summary: "install from a folder of release assets (--from); install.sh runs this; --preflight <binary> only checks that binary can read the store (install.sh runs it through the installed version first)",
+        summary: if cfg!(windows) {
+            "install signed release assets (--from) and add the command folder to the user PATH; --no-path leaves PATH unchanged; --preflight <binary> only checks the store"
+        } else {
+            "install from a folder of release assets (--from); install.sh runs this; --preflight <binary> only checks that binary can read the store (install.sh runs it through the installed version first)"
+        },
     },
     Spec {
         path: &["update"],

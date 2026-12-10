@@ -72,7 +72,8 @@ impl Install {
 
     fn install(&self) -> Command {
         let mut cmd = Self::command_in(&self.dir, Path::new(BIN));
-        cmd.args(["install", "--from"]).arg(&self.signed);
+        cmd.args(["install", "--no-path", "--from"])
+            .arg(&self.signed);
         cmd
     }
 

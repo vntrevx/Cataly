@@ -161,18 +161,20 @@ bun add --global cataly
 signature, and puts `cataly` in `~/.local/bin`. npm and Bun install the same
 binary from the `cataly` package.
 
-On Windows, use `npm install --global cataly` or download `install.ps1` from the
-[latest release](https://github.com/vntrevx/Cataly/releases/latest) and run it from PowerShell:
+**Windows:** [Download Cataly Setup](https://github.com/vntrevx/Cataly/releases/latest/download/cataly-windows-x64-setup.exe), double-click it,
+and choose **Install**. It installs just for your Windows account and adds `cataly` to your
+user `Path`. No WSL, administrator account, npm, or PowerShell commands are needed.
+
+For scripted installs, use `npm install --global cataly` or the release's `install.ps1`:
 
 ```powershell
 .\install.ps1
 ```
 
-The PowerShell installer verifies the signed release and installs under
-`%LOCALAPPDATA%\Cataly`. Add `%LOCALAPPDATA%\Cataly\bin` to your user `Path` to run
-`cataly` by name, or use the full path to `cataly.exe`. Windows supports
-headless OMP sessions, not Tern-hosted sessions. A Windows SSH worker can run with
-a normal checkout but does not offer isolated empty workspaces.
+The Windows installers verify the signed release and install under `%LOCALAPPDATA%\Cataly`.
+Install [OMP for Windows](https://omp.sh/) separately to run sessions. Windows supports
+headless OMP sessions, not Tern-hosted sessions. A Windows SSH worker can run with a normal
+checkout but does not offer isolated empty workspaces.
 
 ### First setup
 

@@ -10,6 +10,7 @@ use std::process::{Command, ExitCode, Stdio};
 
 use serde::{Deserialize, Serialize};
 
+use super::windows_path;
 use super::{
     BINARY, Behind, EXTENSION, Layout, RUNTIME_SYNCED, Record, copy_hashed, ensure_dir,
     fresh_staging, running_exe, verify_files,
@@ -27,7 +28,7 @@ const NATIVE_ROOT: &str = "cataly-install";
 const NATIVE_MAGIC: &[u8] = b"Cataly Windows program folder v1\n";
 const RETIRING: &str = "uninstalling";
 const ENTRY_MAX: u64 = 64 * 1024;
-const PROGRAM_ENTRIES: [&str; 11] = [
+const PROGRAM_ENTRIES: [&str; 12] = [
     "bin",
     "versions",
     "records",
@@ -39,6 +40,7 @@ const PROGRAM_ENTRIES: [&str; 11] = [
     ENTRIES,
     NATIVE_ROOT,
     RETIRING,
+    windows_path::RECEIPT,
 ];
 
 #[derive(Deserialize, Serialize)]
@@ -570,6 +572,7 @@ pub(crate) fn remove_all(layout: &Layout) -> Result<(), String> {
     if hash_if_present(&layout.command, BINARY_MAX)?.is_some_and(|hash| hash != e.launcher_sha256) {
         return Err(foreign(&layout.command));
     }
+    windows_path::remove_user_path(layout)?;
     if hash_if_present(&e.extension, EXTENSION_MAX)
         .ok()
         .flatten()

@@ -293,16 +293,12 @@ async fn omp_gate(minimum: &str, first: bool, say: Say) -> Result<(), Outcome> {
     }
 }
 
+#[cfg(unix)]
 fn path_note(l: &Layout) {
     let dir = l.command.parent().map_or_default(Path::to_path_buf);
     let on_path =
         std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d == dir));
-    if !on_path && cfg!(windows) {
-        out::line(&format!(
-            "note: {} is not on PATH; add it to your user PATH to run `cataly` by name",
-            dir.display()
-        ));
-    } else if !on_path {
+    if !on_path {
         out::line(&format!(
             "note: {} is not on PATH; add it in your shell profile to run `cataly` by name",
             dir.display()
@@ -349,7 +345,17 @@ async fn install(p: &Parsed, paths: &Paths, say: Say) -> Outcome {
         .unwrap_or(from)
         .display()
         .to_string();
-    from_folder(&l, paths, Path::new(&source), &source, false, say).await
+    let outcome = from_folder(&l, paths, Path::new(&source), &source, false, say).await;
+    #[cfg(windows)]
+    if matches!(outcome, Outcome::Done(_))
+        && !p.flag("--no-path")
+        && let Err(e) = layout_ops::register_user_path(&l)
+    {
+        return Outcome::NeedsAttention(format!(
+            "Cataly is installed, but could not register its command directory in the user PATH: {e}; rerun install.ps1 after resolving this or use -NoPath"
+        ));
+    }
+    outcome
 }
 
 /// Verifies the folder, then installs, reinstalls or updates. Holds the lock.
@@ -427,6 +433,7 @@ async fn first_install(l: &Layout, paths: &Paths, staged: Staged, say: Say) -> O
         .and_then(|()| layout_ops::retain(l));
     match result {
         Ok(()) => {
+            #[cfg(unix)]
             path_note(l);
             Outcome::Done(format!(
                 "cataly {version} installed in {}; nothing was started (see `cataly setup`)",

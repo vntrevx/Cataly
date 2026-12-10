@@ -363,7 +363,7 @@ jobs:
   # The release binary as a user gets it, on Windows PRs and on all targets on pushes to main,
   # dispatches and release calls: built with a
   # throwaway release key made in the job, its assets listed in a SHA256SUMS signed with that key,
-  # installed by install.sh or the Windows CLI from that folder into an empty home (Cataly verifies with
+  # installed by install.sh or Windows Setup from that folder into an empty home (Cataly verifies with
   # the key compiled into it), then `cataly version` and, against its own hub, `cataly health`.
   smoke:
     name: release smoke (${{ matrix.target }})
@@ -424,7 +424,7 @@ jobs:
           jq -e '.checks | length > 0' "$W/health.json"
           kill -TERM "$P"
           wait "$P"
-      - name: Windows release build with a throwaway key, signed install and runtime
+      - name: Windows release build with a throwaway key, signed Setup and runtime
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/windows-smoke.ps1 -SignedInstall
