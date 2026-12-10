@@ -349,8 +349,7 @@ fn windows_extension(package: &Package, remove: bool) -> Result<(), String> {
         ));
     }
     crate::sys::fs::ensure_private_dir(config_dir).map_err(|e| e.to_string())?;
-    let parent = link.parent().ok_or("the extension has no folder")?;
-    std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    crate::omp::extension::prepare_windows_parent(&link)?;
     let next = serde_json::to_vec(&(&package.dir, &link, &hash)).map_err(|e| e.to_string())?;
     if existing.is_none() {
         write_atomic(&receipt, &next).map_err(|e| e.to_string())?;

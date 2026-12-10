@@ -56,6 +56,25 @@ pub(crate) fn link() -> Result<PathBuf, String> {
     Ok(agent.join("extensions").join(LINK_NAME))
 }
 
+/// Creates a missing Windows extension directory with the token user's ownership, even when
+/// Windows would default new objects to the elevated Administrators group. Existing OMP folders
+/// keep their ACL; the native file publisher still checks their ownership and rejects redirects.
+#[cfg(windows)]
+pub(crate) fn prepare_windows_parent(link: &Path) -> Result<&Path, String> {
+    use std::io::ErrorKind;
+
+    let dir = link.parent().ok_or("the extension has no folder")?;
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() && !meta.is_symlink() => {}
+        Ok(_) => return Err(format!("{} is not an extension directory", dir.display())),
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            crate::sys::fs::ensure_private_dir(dir).map_err(|e| e.to_string())?;
+        }
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
+    }
+    Ok(dir)
+}
+
 /// `Ok` when the link exists and its target holds exactly this binary's bridge.
 pub(crate) fn check() -> Result<(), String> {
     check_at(&link()?)
@@ -110,6 +129,23 @@ fn check_at(link: &Path) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::sys::fs::tests::scratch;
+
+    #[cfg(windows)]
+    #[test]
+    fn preparing_the_extension_creates_a_private_parent_without_changing_existing_acl() {
+        use crate::sys::fs::{FsError, check_private_dir, tests::grant_world_read};
+
+        let root = scratch("windows-extension-parent");
+        let extension = root.join("agent").join("extensions").join(LINK_NAME);
+        let dir = prepare_windows_parent(&extension).unwrap();
+        check_private_dir(dir).unwrap();
+        grant_world_read(dir);
+        assert_eq!(prepare_windows_parent(&extension).unwrap(), dir);
+        assert!(matches!(
+            check_private_dir(dir),
+            Err(FsError::NotPrivate { .. })
+        ));
+    }
 
     fn code_lines(source: &str) -> usize {
         source

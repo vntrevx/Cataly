@@ -407,8 +407,18 @@ mod tests {
     async fn commands_prove_the_observed_exit_and_stdout_in_the_lane_directory() {
         let dir = scratch("proof-cwd");
         std::fs::write(dir.join("proof.txt"), "ready").unwrap();
+        let read_proof = if cfg!(windows) {
+            // The shell's built-in reads the relative path without loading PowerShell modules.
+            ["cmd.exe", "/D", "/C", "type proof.txt & exit /B 7"]
+                .map(str::to_string)
+                .to_vec()
+        } else {
+            ["/bin/sh", "-c", "cat proof.txt; exit 7"]
+                .map(str::to_string)
+                .to_vec()
+        };
         let signals = parse(&json!([
-            {"kind": "command", "argv": script("cat proof.txt; exit 7", "[Console]::Write((Get-Content -LiteralPath proof.txt -Raw)); exit 7"), "expected_exit": 7, "pattern": "^ready$"},
+            {"kind": "command", "argv": read_proof, "expected_exit": 7, "pattern": "^ready$"},
             {"kind": "command", "argv": script("printf ready; exit 7", "[Console]::Write('ready'); exit 7"), "pattern": "^ready$"},
             {"kind": "command", "argv": script("printf ready", "[Console]::Write('ready')"), "pattern": "^not ready$"},
             {"kind": "owner", "text": "Review the screenshot"}
@@ -417,7 +427,8 @@ mod tests {
         let out = run_all(&signals, &Place::Local, &dir, None).await;
         assert_eq!(
             out.iter().map(|o| (o.pass, o.owner)).collect::<Vec<_>>(),
-            [(true, false), (false, false), (false, false), (false, true)]
+            [(true, false), (false, false), (false, false), (false, true)],
+            "{out:?}"
         );
         assert!(out[0].detail.contains("ready"));
         assert!(out[1].detail.contains("exit 7, expected 0"));

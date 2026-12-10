@@ -776,6 +776,9 @@ fn log_failure(what: &str, job: &str, error: &JobsError) {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::future::{Future, poll_fn};
+    use std::task::Poll;
+
     use super::*;
     use crate::config;
     use crate::store::tests::open_temp;
@@ -849,21 +852,38 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn run_once_is_dry_and_refuses_overlap() {
-        let argv = fixture_shell(
-            "sleep 0.3; echo up",
-            "Start-Sleep -Milliseconds 300; [Console]::Write('up' + [char]10)",
-        );
+        let argv = if cfg!(windows) {
+            ["cmd.exe", "/D", "/C", "echo up"]
+                .map(str::to_owned)
+                .to_vec()
+        } else {
+            ["sh", "-c", "echo up"].map(str::to_owned).to_vec()
+        };
         let (ctx, _stop, _dir) = ctx_with(&probe_config(&argv, ""), "jobs-once");
         let jobs = Jobs {
             ctx: Arc::clone(&ctx),
         };
-        let first = jobs.clone();
-        let running = tokio::spawn(async move { first.run_once("p").await });
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // The first call claims the job before waiting for a command slot.
+        let slots = ctx
+            .command_slots
+            .acquire_many(u32::try_from(COMMAND_SLOTS).unwrap())
+            .await
+            .unwrap();
+        let running = jobs.run_once("p");
+        tokio::pin!(running);
+        assert!(
+            poll_fn(|cx| Poll::Ready(running.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
         assert!(matches!(jobs.run_once("p").await, Err(JobsError::Busy(_))));
-        let events = running.await.unwrap().unwrap();
+        drop(slots);
+        let events = running.await.unwrap();
         assert_eq!(events.len(), 1);
-        assert!(events[0].dry && events[0].kind == "probe.fired");
+        assert!(
+            events[0].dry && events[0].kind == "probe.fired",
+            "{events:?}"
+        );
         assert!(matches!(
             jobs.run_once("nope").await,
             Err(JobsError::NotFound(_))

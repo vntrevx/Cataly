@@ -569,6 +569,7 @@ fn kind_of(run: &RunRecord) -> &'static str {
 mod tests {
     use std::future::{Future, poll_fn};
     use std::task::Poll;
+    use std::time::Duration;
 
     use super::*;
     use crate::jobs::tests::{command_settings, ctx_in, ctx_with, fixture_shell, probe_config};
@@ -861,6 +862,8 @@ mod tests {
                 argv: fixture_shell("echo same", "[Console]::Write('same' + [char]10)"),
                 cwd: cwd.clone(),
             },
+            // The one-second deadline is for the timeout case, not PowerShell startup.
+            timeout: Duration::from_secs(30),
             ..(*job).clone()
         });
         let kinds: Vec<String> = execute(&ctx, req(&quick))
@@ -869,7 +872,12 @@ mod tests {
             .into_iter()
             .map(|e| e.kind)
             .collect();
-        assert_eq!(kinds, ["probe.recovered", "probe.fired"]);
+        assert_eq!(
+            kinds,
+            ["probe.recovered", "probe.fired"],
+            "runs: {:?}",
+            ctx.store.read(Reads::last_runs).await.unwrap()
+        );
         assert_eq!(execute(&ctx, req(&quick)).await.unwrap(), []);
         let last = ctx.store.read(Reads::last_runs).await.unwrap().remove(0);
         assert!(!last.kept);

@@ -369,7 +369,8 @@ async fn run_command(argv: &[String], event: &EventRecord) -> Result<(), Undeliv
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jobs::tests::ctx_with;
+    use crate::config::file::string_list;
+    use crate::jobs::tests::{ctx_with, fixture_shell};
     use crate::store::tests::event;
 
     #[tokio::test]
@@ -519,11 +520,29 @@ mod tests {
 
     #[tokio::test]
     async fn command_destination_records_delivery_outcomes() {
-        let cfg = "[destinations.sink]\nkind = \"command\"\nargv = [\"sh\", \"-c\", \"printf %s \\\"$CATALY_EVENT\\\" > \\\"$0.out\\\"\", \"PLACEHOLDER\"]\n\
-                   [destinations.broken]\nkind = \"command\"\nargv = [\"sh\", \"-c\", \"echo nope >&2; exit 4\"]\n";
-        let (_c, _s, dir) = ctx_with("", "route-tmp");
-        let target = dir.join("delivered");
-        let cfg = cfg.replace("PLACEHOLDER", target.to_str().unwrap());
+        let dir = crate::sys::fs::tests::scratch("route-tmp");
+        let target = dir.join("delivered.out");
+        let path = target.to_str().unwrap();
+        let mut sink = fixture_shell(
+            r#"printf %s "$CATALY_EVENT" > "$0""#,
+            &format!(
+                "[IO.File]::WriteAllText('{}', $env:CATALY_EVENT)",
+                path.replace('\'', "''")
+            ),
+        );
+        if cfg!(unix) {
+            sink.push(path.into());
+        }
+        let broken = fixture_shell(
+            "echo nope >&2; exit 4",
+            "[Console]::Error.WriteLine('nope'); exit 4",
+        );
+        let cfg = format!(
+            "[destinations.sink]\nkind = \"command\"\nargv = {}\n\
+             [destinations.broken]\nkind = \"command\"\nargv = {}\n",
+            string_list(&sink),
+            string_list(&broken),
+        );
         let (ctx, stop, _dir) = ctx_with(&cfg, "route");
         ctx.stream
             .append(vec![event("j", "run.done", &["sink", "broken", "gone"])])
@@ -547,8 +566,7 @@ mod tests {
         assert!(by("broken").2.unwrap().contains("nope"));
         assert_eq!(by("gone").1, "failed");
         let delivered: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("delivered.out")).unwrap())
-                .unwrap();
+            serde_json::from_str(&std::fs::read_to_string(target).unwrap()).unwrap();
         assert_eq!(delivered["kind"], "run.done");
         stop.send(true).unwrap();
         task.await.unwrap().unwrap();
@@ -557,17 +575,28 @@ mod tests {
     #[tokio::test]
     async fn command_fanout_delivers_the_body_of_each_event() {
         let output = crate::sys::fs::tests::scratch("route-fanout-output");
-        let script = r#"case "$CATALY_EVENT" in *first-job*) job=first-job;; *second-job*) job=second-job;; *solo-job*) job=solo-job;; *) exit 4;; esac; printf %s "$CATALY_EVENT" > "$1/$0-$job""#;
+        let dir = output.to_str().unwrap();
+        let argv = |name: &str| {
+            let mut args = fixture_shell(
+                r#"case "$CATALY_EVENT" in *first-job*) job=first-job;; *second-job*) job=second-job;; *solo-job*) job=solo-job;; *) exit 4;; esac; printf %s "$CATALY_EVENT" > "$1/$0-$job""#,
+                &format!(
+                    "$job = ($env:CATALY_EVENT | ConvertFrom-Json).job; \
+                     if ($job -cnotin @('first-job', 'second-job', 'solo-job')) {{ exit 4 }}; \
+                     $path = [IO.Path]::Combine('{}', '{name}-' + $job); \
+                     [IO.File]::WriteAllText($path, $env:CATALY_EVENT)",
+                    dir.replace('\'', "''")
+                ),
+            );
+            if cfg!(unix) {
+                args.extend([name.into(), dir.into()]);
+            }
+            string_list(&args)
+        };
         let cfg = format!(
-            r#"
-[destinations.left]
-kind = "command"
-argv = ["sh", "-c", '{script}', "left", "{dir}"]
-[destinations.right]
-kind = "command"
-argv = ["sh", "-c", '{script}', "right", "{dir}"]
-"#,
-            dir = output.display(),
+            "[destinations.left]\nkind = \"command\"\nargv = {}\n\
+             [destinations.right]\nkind = \"command\"\nargv = {}\n",
+            argv("left"),
+            argv("right"),
         );
         let (ctx, _stop, _dir) = ctx_with(&cfg, "route-fanout");
         let mut first = event("first-job", "run.done", &["left", "right"]);

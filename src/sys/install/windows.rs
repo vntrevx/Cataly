@@ -279,8 +279,7 @@ pub(crate) fn check_links(layout: &Layout) -> Result<(), String> {
 pub(crate) fn preflight_extension(layout: &Layout) -> Result<(), String> {
     check_links(layout)?;
     let extension = entries(layout)?.map_or_else(|| layout.extension.clone(), |e| e.extension);
-    let dir = extension.parent().ok_or("the extension has no folder")?;
-    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let dir = crate::omp::extension::prepare_windows_parent(&extension)?;
     let probe = dir.join(format!(".cataly-{}.probe", crate::sys::unique_stem()));
     drop(create_private(&probe).map_err(|e| e.to_string())?);
     fs::remove_file(&probe).map_err(|e| format!("{}: {e}", probe.display()))
@@ -351,8 +350,7 @@ fn deploy_extension(layout: &Layout, e: &Entries, record: &Record) -> Result<boo
     {
         return Err(format!("{} does not match its record", source.display()));
     }
-    let dir = e.extension.parent().ok_or("the extension has no folder")?;
-    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    crate::omp::extension::prepare_windows_parent(&e.extension)?;
     if existing.is_some() {
         write_atomic(&e.extension, &bytes)
     } else {

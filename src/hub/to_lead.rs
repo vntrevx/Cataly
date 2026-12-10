@@ -365,7 +365,7 @@ mod tests {
     use crate::store::tests::{event, open_temp};
 
     /// Read the exact attachment selection from the notice, not a path reconstructed by the
-    /// test. Give the child its own HOME so no parallel test sees a changed environment.
+    /// test. Give the child its own home so no parallel test sees a changed environment.
     #[tokio::test]
     async fn held_report_file_can_be_selected_from_a_home_directory() {
         use crate::lanes::attach;
@@ -379,6 +379,7 @@ mod tests {
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", NAME, "--nocapture"])
                 .env("HOME", &home)
+                .env("USERPROFILE", &home)
                 .env(HOME_FIXTURE, &home)
                 .output()
                 .unwrap();
@@ -420,7 +421,21 @@ mod tests {
         e.body = Some("worker report".into());
         let files = report_files(&store, &e).await.unwrap();
         let notice = text_of(&e, std::path::Path::new("cataly"), files.as_ref());
-        assert!(notice.contains("~/work/review notes.txt"), "{notice}");
+        let listed: Vec<std::path::PathBuf> = serde_json::from_str(
+            notice
+                .lines()
+                .find_map(|line| line.strip_prefix("Report attachments (local paths): "))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            listed.contains(
+                &std::path::Path::new("~")
+                    .join("work")
+                    .join("review notes.txt")
+            ),
+            "{notice}"
+        );
         assert!(!notice.contains("old.txt") && !notice.contains("other lane.txt"));
         assert!(!notice.contains("Owner request for this work:"));
         let refs: Vec<String> = serde_json::from_str(
