@@ -294,21 +294,24 @@ pub(crate) struct Store {
 struct ReaderPool {
     path: PathBuf,
     idle: Mutex<Vec<Reads>>,
+    #[cfg(windows)]
+    _storage: Vec<std::fs::File>,
 }
 
 /// Joins the writer thread; `Err` means the writer failed and the hub must exit.
 pub(crate) type WriterHandle = std::thread::JoinHandle<Result<(), StoreError>>;
 
 impl Store {
-    /// Opens (creating when missing, mode 0600) and migrates the store, then starts the writer thread.
+    /// Opens (creating owner-only when missing) and migrates the store, then starts the writer thread.
     pub(crate) fn open(db: &Path, backup_dir: &Path) -> Result<(Self, WriterHandle), StoreError> {
+        #[cfg(unix)]
         prepare_file(db)?;
-        let mut conn = Connection::open_with_flags(
-            db,
-            OpenFlags::SQLITE_OPEN_READ_WRITE
-                | OpenFlags::SQLITE_OPEN_CREATE
-                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
+        #[cfg(windows)]
+        let storage = prepare_file(db)?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        #[cfg(unix)]
+        let flags = flags | OpenFlags::SQLITE_OPEN_CREATE;
+        let mut conn = Connection::open_with_flags(db, flags)?;
         conn.execute_batch(&format!(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON; \
              PRAGMA journal_size_limit=1048576; PRAGMA busy_timeout={WRITE_WAIT_MS}; \
@@ -320,6 +323,8 @@ impl Store {
         let readers = Arc::new(ReaderPool {
             path: db.to_path_buf(),
             idle: Mutex::new(Vec::new()),
+            #[cfg(windows)]
+            _storage: storage,
         });
         Ok((
             Self {
@@ -542,6 +547,7 @@ impl ReaderPool {
 
 /// Creates the database file owner-only before SQLite does (its WAL and shared-memory files copy the
 /// main file's mode), and refuses an existing file that is not the owner's.
+#[cfg(unix)]
 fn prepare_file(db: &Path) -> Result<(), StoreError> {
     match std::fs::symlink_metadata(db) {
         Ok(meta) => {
@@ -552,6 +558,28 @@ fn prepare_file(db: &Path) -> Result<(), StoreError> {
             .map_err(|e| StoreError::Io(e.to_string())),
         Err(e) => Err(StoreError::Io(format!("{}: {e}", db.display()))),
     }
+}
+
+/// NTFS sidecars take the directory's inherited ACL, not the main file's protected ACL. Check the
+/// directory and preexisting sidecars before SQLite opens any path-based handle.
+#[cfg(windows)]
+fn prepare_file(db: &Path) -> Result<Vec<std::fs::File>, StoreError> {
+    use crate::sys::fs::{lock_file, open_checked_sidecar, pin_private_storage};
+
+    let parent = db
+        .parent()
+        .ok_or_else(|| StoreError::Io(format!("{} has no parent", db.display())))?;
+    let mut storage = pin_private_storage(parent).map_err(|e| StoreError::Io(e.to_string()))?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let mut path = db.as_os_str().to_os_string();
+        path.push(suffix);
+        drop(open_checked_sidecar(Path::new(&path)).map_err(|e| StoreError::Io(e.to_string()))?);
+    }
+    // Prevent replacement of the validated main database while SQLite owns its handles.
+    let (main, _parents) =
+        lock_file(db, true).map_err(|e| StoreError::Io(format!("{}: {e}", db.display())))?;
+    storage.push(main);
+    Ok(storage)
 }
 
 #[cfg(test)]
@@ -584,8 +612,9 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn pragmas_and_modes() {
+        #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
-        let (store, _h, dir) = open_temp("store-open");
+        let (store, handle, dir) = open_temp("store-open");
         let mode = store
             .read(|r| {
                 r.0.query_row("PRAGMA journal_mode", [], |row| row.get::<_, String>(0))
@@ -593,9 +622,16 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(mode, "wal");
+        #[cfg(unix)]
         assert_eq!(
             std::fs::metadata(dir.join("cataly.db")).unwrap().mode() & 0o777,
             0o600
+        );
+        #[cfg(windows)]
+        assert!(
+            crate::sys::fs::open_checked_private(&dir.join("cataly.db"))
+                .unwrap()
+                .is_some()
         );
         // Cross the automatic-checkpoint threshold, then reuse the checkpointed WAL. It may
         // grow for a transaction, but should not retain that high-water allocation afterward.
@@ -609,6 +645,41 @@ pub(crate) mod tests {
         let wal = std::fs::metadata(dir.join("cataly.db-wal")).unwrap().len();
         eprintln!("checkpointed WAL bytes: {wal}");
         assert!(wal <= 1024 * 1024, "retained WAL: {wal}");
+        #[cfg(windows)]
+        for name in ["cataly.db-wal", "cataly.db-shm"] {
+            assert!(
+                crate::sys::fs::open_checked_sidecar(&dir.join(name))
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        drop(store);
+        assert!(
+            tokio::task::spawn_blocking(move || handle.join())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_ok()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn refuses_a_loose_sidecar_before_sqlite_can_open_it() {
+        let dir = scratch("store-win-sidecar");
+        let wal = dir.join("cataly.db-wal");
+        crate::sys::fs::write_atomic(&wal, b"untrusted").unwrap();
+        crate::sys::fs::tests::grant_world_read(&wal);
+        let db = dir.join("cataly.db");
+        let Err(error) = Store::open(&db, &dir.join("backup")) else {
+            panic!("opened SQLite beside an unsafe WAL");
+        };
+        assert!(error.to_string().contains("DACL"));
+        assert_eq!(std::fs::read(&wal).unwrap(), b"untrusted");
+        assert!(
+            !db.exists(),
+            "SQLite must not be started before sidecar checks"
+        );
     }
 
     /// The bundled SQLite is built without the parts the store never uses (`.cargo/config.toml`).

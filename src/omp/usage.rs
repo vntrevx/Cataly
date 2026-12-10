@@ -491,6 +491,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn failed_refresh_uses_newest_last_good_answer() {
         use std::future::{Future, poll_fn};

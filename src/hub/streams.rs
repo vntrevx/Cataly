@@ -588,6 +588,8 @@ impl Line {
             let path = self
                 .dir
                 .join(format!("{}-{}.txt", self.name, crate::sys::unique_stem()));
+            #[cfg(windows)]
+            let path = path.with_extension("part");
             let file = crate::sys::fs::create_private(&path)
                 .map(|file| (file, path))
                 .map_err(|e| e.to_string());
@@ -606,17 +608,27 @@ impl Line {
         };
         let len = spill.len;
         let saved = spill.file.and_then(|(file, path)| {
-            let synced = file
-                .sync_all()
-                .map_err(|e| format!("sync file: {e}"))
-                .and_then(|()| {
-                    crate::sys::fs::sync_dir(&self.dir).map_err(|e| format!("sync directory: {e}"))
-                });
-            if let Err(e) = synced {
+            let synced = file.sync_all().map_err(|e| format!("sync file: {e}"));
+            drop(file);
+            let saved = synced.and_then(|()| {
+                #[cfg(unix)]
+                {
+                    crate::sys::fs::sync_dir(&self.dir)
+                        .map(|()| path.clone())
+                        .map_err(|e| format!("sync directory: {e}"))
+                }
+                #[cfg(windows)]
+                {
+                    let final_path = path.with_extension("txt");
+                    atomicwrites::move_atomic(&path, &final_path)
+                        .map(|()| final_path)
+                        .map_err(|e| format!("publish spill: {e}"))
+                }
+            });
+            if saved.is_err() {
                 let _ = std::fs::remove_file(&path);
-                return Err(e);
             }
-            Ok(path)
+            saved
         });
         match saved {
             Ok(path) if len > SPILL_MAX => Ended::Saved(

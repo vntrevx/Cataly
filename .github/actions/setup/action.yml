@@ -7,7 +7,7 @@ description: >
 
 inputs:
   target:
-    description: The release target this job builds (linux-x64, linux-arm64, darwin-arm64, darwin-x64).
+    description: The release target this job builds (linux-x64, linux-arm64, darwin-arm64, darwin-x64, windows-x64).
     required: true
   variant:
     description: Set by jobs of one name that build differently (`voice`); added to the cache key.
@@ -23,6 +23,11 @@ runs:
       name: Toolchain (rust-toolchain.toml)
       shell: bash
       run: rustup show active-toolchain || rustup toolchain install
+    - if: runner.os == 'Windows'
+      name: Require native Windows x64 MSVC
+      shell: bash
+      run: |
+        rustc -vV | tr -d '\r' | grep -qx 'host: x86_64-pc-windows-msvc'
     # Several runners share the machine's rustup; one installs at a time.
     - if: runner.environment == 'self-hosted'
       name: Toolchain (rust-toolchain.toml), one runner at a time

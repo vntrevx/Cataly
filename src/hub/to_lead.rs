@@ -457,16 +457,19 @@ mod tests {
                 .contains("secret-shaped")
         );
         // A folder on the reported path replaced by a link, even into an allowed folder.
-        let elsewhere = root.with_file_name("elsewhere");
-        std::fs::create_dir(&elsewhere).unwrap();
-        std::fs::write(elsewhere.join("review notes.txt"), b"other bytes").unwrap();
-        std::fs::rename(&root, root.with_file_name("work-before")).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, &root).unwrap();
-        let both = [root.clone(), elsewhere];
-        let err = attach::check_answer(&store, selected, None, &both)
-            .await
-            .unwrap_err();
-        assert!(err.contains("no longer at the path"), "{err}");
+        #[cfg(unix)]
+        {
+            let elsewhere = root.with_file_name("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            std::fs::write(elsewhere.join("review notes.txt"), b"other bytes").unwrap();
+            std::fs::rename(&root, root.with_file_name("work-before")).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &root).unwrap();
+            let both = [root.clone(), elsewhere];
+            let err = attach::check_answer(&store, selected, None, &both)
+                .await
+                .unwrap_err();
+            assert!(err.contains("no longer at the path"), "{err}");
+        }
         e.fields = Some(r#"{"thread":"cataly","turn":"ended"}"#.into());
         assert!(report_files(&store, &e).await.unwrap().is_none());
     }

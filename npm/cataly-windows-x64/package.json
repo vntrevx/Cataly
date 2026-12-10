@@ -1,0 +1,11 @@
+{
+	"name": "cataly-windows-x64",
+	"version": "0.0.0-source",
+	"description": "The Cataly binary and OMP extension for Windows x64; install the cataly package",
+	"license": "MIT",
+	"homepage": "https://cataly.dev/",
+	"os": ["win32"],
+	"cpu": ["x64"],
+	"files": ["cataly.exe", "cataly.ts", "LICENSE", "THIRD-PARTY-NOTICES.txt"],
+	"preferUnplugged": true
+}

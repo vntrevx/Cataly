@@ -16,6 +16,7 @@ mod hosted_harness;
 #[path = "support/hosted_surface.rs"]
 mod hosted_surface;
 #[path = "support/hosted_modes.rs"]
+#[cfg(unix)] // drives the Tern editor through a Unix FIFO
 mod modes;
 #[path = "support/hosted_optional.rs"]
 mod optional;

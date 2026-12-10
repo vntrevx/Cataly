@@ -24,7 +24,7 @@ print_stdout = "deny"
 
 [package]
 name = "cataly"
-version = "0.2.14"
+version = "0.2.15"
 description = "Cataly hub, CLI and job engine"
 edition.workspace = true
 rust-version.workspace = true
@@ -74,6 +74,19 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2
 # Read host memory and load in process rather than spawning `sysctl` for each sample.
 [target.'cfg(target_os = "macos")'.dependencies]
 sysctl = { version = "0.7.1", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+# Owner-only named pipes with kernel-reported process IDs, without application FFI.
+interprocess = { version = "2.4.11", default-features = false, features = ["tokio"] }
+widestring = { version = "1.2.1", default-features = false, features = ["std"] }
+# Owner-only file/directory creation, handle ACL and SID checks, and atomic UTF-16 renames.
+atomicwrites = { version = "0.4.4", default-features = false }
+hol-cigar-windows-ipc = { version = "0.9.4", default-features = false }
+win-security-identifier = { version = "0.2.0", default-features = false, features = ["std"] }
+winapi-util = { version = "0.1.11", default-features = false }
+windows-permissions = { version = "0.2.4", default-features = false }
+winsafe = { version = "=0.0.29", default-features = false, features = ["advapi", "psapi"] }
+process-wrap = { version = "11.1.0", default-features = false, features = ["tokio1", "job-object", "kill-on-drop"] }
 
 [dev-dependencies]
 # Dev-only paused time for startup-deadline tests; resolver 3 excludes it from product builds.

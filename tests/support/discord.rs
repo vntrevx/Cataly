@@ -666,8 +666,8 @@ impl FakeDiscord {
     pub fn config(&self, token_file: &std::path::Path, owner: &str, channels: &[&str]) -> String {
         let list: Vec<String> = channels.iter().map(|c| format!("\"{c}\"")).collect();
         format!(
-            "[discord]\ntoken_file = \"{}\"\napi_base = \"{}\"\nowner = \"{owner}\"\nchannels = [{}]\n",
-            token_file.display(),
+            "[discord]\ntoken_file = {}\napi_base = \"{}\"\nowner = \"{owner}\"\nchannels = [{}]\n",
+            super::toml_path(token_file),
             self.base(),
             list.join(", ")
         )

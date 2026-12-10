@@ -124,7 +124,8 @@
 
 ### 요구 사항
 
-- Linux 또는 macOS, x86_64 또는 arm64 (Apple Silicon과 Intel Mac). Windows는 지원하지 않습니다.
+- Linux 또는 macOS(x64·arm64), 또는 64비트 Windows 11(x64). Windows에서는 WSL 없이
+  `cataly.exe`와 공식 `omp.exe`를 실행합니다.
 - [OMP](https://omp.sh) 19.1.1 이상
 - Discord 봇(설정 과정에서 만드는 법을 안내합니다), 또는 Telegram이나 Slack 봇
 - npm, Bun으로 설치할 때: `PATH`에 Node.js 18 이상
@@ -148,6 +149,19 @@ bun add --global cataly
 `install.sh`는 최신 정식 릴리스를 받아 해시와 서명을 확인한 뒤 `~/.local/bin`에
 `cataly`를 설치합니다. npm과 Bun은 `cataly` 패키지로 같은 실행 파일을 설치합니다.
 
+Windows에서는 `npm install --global cataly`를 사용하거나,
+[최신 릴리스](https://github.com/vntrevx/Cataly/releases/latest)의 `install.ps1`을 받아 PowerShell에서 실행하세요.
+
+```powershell
+.\install.ps1
+```
+
+설치 스크립트는 릴리스 서명을 검증한 뒤 `%LOCALAPPDATA%\Cataly`에 설치합니다.
+`cataly`라는 이름으로 실행하려면 사용자 `Path`에 `%LOCALAPPDATA%\Cataly\bin`을 추가하세요.
+`cataly.exe`의 전체 경로로도 실행할 수 있습니다. Windows는 headless OMP 세션을 지원하며
+Tern 세션은 지원하지 않습니다.
+Windows SSH 워커는 일반 체크아웃에서 실행할 수 있지만, 격리된 빈 작업공간은 지원하지 않습니다.
+
 ### 처음 설정
 
 ```sh
@@ -155,8 +169,10 @@ cataly setup
 ```
 
 봇 토큰을 묻고 초대 링크를 보여준 다음 나머지를 준비합니다. 홈 방 `#cataly`,
-상태 방 `#cataly-ops`, 모델, 승인 버튼, 기본 작업, 그리고 허브를 띄우는 사용자
-서비스(Linux는 systemd, macOS는 launchd 에이전트)입니다. 끝나면 `#cataly`에 글을 쓰세요.
+상태 방 `#cataly-ops`, 모델, 승인 버튼, 기본 작업을 준비합니다.
+자동 실행에는 Linux에서 systemd, macOS에서 launchd를 사용합니다. Windows에서는
+`cataly install --service`로 로그인 시 자동 실행을 선택할 수 있습니다. 직접 시작하려면
+터미널에서 `cataly hub`를 실행하세요. 끝나면 `#cataly`에 글을 쓰세요.
 
 처음 Discord를 설정할 때 OpenAI 키 파일(`secrets/voice-key`, 권한 `600`)이 있으면 음성 통화도 켭니다.
 통화 요금은 이 키로 청구되며 기본 한도는 하루 30분, 3달러입니다. 키가 없어도 글로 대화할 수 있습니다.

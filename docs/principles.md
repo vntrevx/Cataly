@@ -30,10 +30,12 @@ Every design and review in Cataly is judged against these principles, in this or
 - No panics in production paths. Every external call (OMP, network, file system,
   subprocess) has a bound, a timeout and a recovery path.
 - Fail closed when safety is at stake.
-- Every behaviour ships with tests on Linux and macOS.
+- Every supported behaviour ships with tests on Linux, macOS and Windows. OS-specific
+  features use the native platform's tests.
 
 ## Fixed constraints
 
 - Bun stays on the machine because OMP runs on it. Every Cataly-owned process and command
   is Rust.
-- Releases target linux-x64, linux-arm64, darwin-arm64 and darwin-x64. macOS is first class.
+- Releases target linux-x64, linux-arm64, darwin-arm64, darwin-x64 and windows-x64.
+  Windows uses the native MSVC target and the GitHub-hosted `windows-latest` runner.

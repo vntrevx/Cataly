@@ -202,8 +202,8 @@ impl<R: Runtime> Lanes<R> {
         let (ok, status) = local(&["status", "--porcelain"]).await?;
         let link = self.worker_up(worker).await?;
         let root = PathBuf::from(&link.hello.root);
-        let clone = root.join("repos").join(format!("{origin}.git"));
-        let lane = root.join("lanes").join(key);
+        let clone = link.root_path(&["repos".as_ref(), format!("{origin}.git").as_ref()]);
+        let lane = link.root_path(&["lanes".as_ref(), key.as_ref()]);
         let there = Place::Worker(worker.to_string());
         let run = |argv: Vec<String>, cwd: PathBuf, limit: Duration| {
             let there = there.clone();
@@ -323,9 +323,9 @@ impl<R: Runtime> Lanes<R> {
     /// in, as the hub records it.
     pub(super) fn session_root(&self, rec: &Record) -> PathBuf {
         match (&rec.worker, &rec.session_file) {
-            (Some(_), Some(file)) => Path::new(file)
-                .parent()
-                .map_or_else(PathBuf::new, Path::to_path_buf),
+            (Some(_), Some(file)) => {
+                crate::worker::remote_parent(Path::new(file)).unwrap_or_default()
+            }
             _ => self
                 .env
                 .state_dir

@@ -47,10 +47,10 @@ fn hub(tg: &FakeTelegram, slack: &FakeSlack, discord: &FakeDiscord, model: &Fake
     let discord_token = hub.private_file("token", "fake-token");
     discord.channel(CH, 0, None);
     hub.write_config(&format!(
-        "[omp]\npath = \"{}\"\n[sessions]\nextra_flags = [\"--no-skills\", \"--no-rules\", \"--no-context-files\"]\n\
-         [lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n{}{}{}",
-        installed_omp().display(),
-        work.display(),
+        "[omp]\npath = {}\n[sessions]\nextra_flags = [\"--no-skills\", \"--no-rules\", \"--no-context-files\"]\n\
+         [lead]\nmodel = \"fake/primary\"\ncwd = {}\n{}{}{}",
+        support::toml_path(&installed_omp()),
+        support::toml_path(&work),
         tg.config(&tg_token),
         slack.config(&slack_tokens),
         discord.config(&discord_token, DISCORD_OWNER, &[CH]),

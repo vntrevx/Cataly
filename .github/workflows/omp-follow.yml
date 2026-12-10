@@ -2,7 +2,7 @@ name: omp follow
 
 # Follows each stock OMP release (DESIGN 3.4 and 10.5). After a nightly or manually dispatched ci
 # run on main, `decide` reads that run's `contract against latest OMP` jobs. A release newer than
-# TESTED (src/omp/mod.rs) that passed on all four targets gets the pull request "Mark OMP vX.Y.Z as
+# TESTED (src/omp/mod.rs) that passed on all five targets gets the pull request "Mark OMP vX.Y.Z as
 # tested" from the branch omp/tested; one that failed on any target gets the issue "OMP vX.Y.Z
 # breaks the contract suite" with the failing tests, targets, run link and log excerpts. An open
 # pull request or issue is updated, never duplicated. Pull request and push runs are never read.

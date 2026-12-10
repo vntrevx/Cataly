@@ -9,6 +9,8 @@
     clippy::panic,
     clippy::indexing_slicing
 )]
+// The relay sessions use the POSIX fake OMP engine.
+#![cfg(unix)]
 
 #[path = "discord_relay/migration.rs"]
 mod migration;

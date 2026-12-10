@@ -1,6 +1,7 @@
 //! A hung managed-extension probe must not prevent a stock OMP session from binding.
 //! Runs with `CATALY_CONTRACT_OMP=1` (`CATALY_CONTRACT_OMP_PATH` selects the executable).
 
+#![cfg(unix)] // the timing probe wraps stock OMP with a shell and Unix process signals
 #![allow(clippy::unwrap_used)]
 
 mod support;

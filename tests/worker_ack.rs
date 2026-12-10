@@ -11,6 +11,8 @@
     clippy::panic,
     clippy::indexing_slicing
 )]
+// The enrolled worker fixture uses POSIX ssh forced commands, signals and fake OMP.
+#![cfg(unix)]
 
 mod support;
 

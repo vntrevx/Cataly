@@ -5,11 +5,12 @@
 //! OMP child belongs to the hub's attempt token: recorded under the root before it starts, its exit
 //! recorded once reaped and then acknowledged on its channel, and answered for by `attempts` after a
 //! reconnect. When the stream ends (end of input, a write error, 45 s of silence) or a newer `serve`
-//! sends TERM, it closes its OMP children by the HOST-20 rule (end input, 15 s, TERM, 5 s, KILL) and
-//! exits.
+//! takes over, it closes and reaps its OMP children before exiting. Unix follows HOST-20 (end
+//! input, 15 s, TERM, 5 s, KILL); Windows closes input, then terminates its owned job if needed.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::io::IsTerminal as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -17,13 +18,14 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncWriteExt, BufReader};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 
 use super::attempt::{self, AttemptState, Attempts, Report};
 use super::mux::{Mux, Timing};
-use super::{
-    FILE_MAX, Hello, LINE_MAX, MARKER, PROTOCOL, Probed, WorkspaceIdentity, method, workspace,
-};
+#[cfg(unix)]
+use super::workspace;
+use super::{FILE_MAX, Hello, LINE_MAX, MARKER, PROTOCOL, Probed, WorkspaceIdentity, method};
 use crate::host::lead::Lease;
 use crate::omp::superkit;
 use crate::proto::{self, Line, Response, code};
@@ -51,6 +53,43 @@ const CHILDREN_MAX: usize = 16;
 const ATTEMPTS_BOUND: Duration = Duration::from_secs(10);
 /// The lease check after an attempt's OMP ended.
 const LEASE_BOUND: Duration = Duration::from_secs(5);
+
+#[cfg(windows)]
+const WORKSPACE_UNAVAILABLE: &str = "empty workspaces are unavailable on Windows: verified directory-handle launch is not supported";
+
+enum WorkspaceSupport {
+    #[cfg(unix)]
+    Descriptor(workspace::Image),
+    #[cfg(windows)]
+    Unavailable,
+}
+
+impl WorkspaceSupport {
+    fn capture() -> Self {
+        #[cfg(unix)]
+        {
+            let image = workspace::Image::capture();
+            if let Some(error) = image.capture_error() {
+                crate::log::warn(
+                    "worker workspace executable unavailable",
+                    &[("error", &error)],
+                );
+            }
+            Self::Descriptor(image)
+        }
+        #[cfg(windows)]
+        Self::Unavailable
+    }
+
+    fn available(&self) -> bool {
+        match self {
+            #[cfg(unix)]
+            Self::Descriptor(image) => image.capture_error().is_none(),
+            #[cfg(windows)]
+            Self::Unavailable => false,
+        }
+    }
+}
 
 /// `<config>/worker.toml`, written by `worker init`: where the worker's OMP is and the `PATH` its
 /// commands get (sshd starts the forced command with a short default `PATH`).
@@ -100,7 +139,7 @@ pub(crate) fn root(paths: &Paths, hub: &str) -> PathBuf {
     paths.state_dir.join("worker").join(hub)
 }
 
-/// `worker-<hub>.sock` in the runtime directory: the bridge socket of this hub's sessions.
+/// The bridge endpoint of this hub's sessions. On Windows this logical path names a private pipe.
 pub(crate) fn socket(paths: &Paths, hub: &str) -> PathBuf {
     paths.runtime_dir.join(format!("worker-{hub}.sock"))
 }
@@ -111,7 +150,7 @@ pub(crate) fn run(hub: &str, paths: &Paths) -> u8 {
         crate::cli::out::error_line(&format!("cataly worker serve: {m}"));
         crate::cli::exit::FAILED
     };
-    if rustix::termios::isatty(std::io::stdin()) {
+    if std::io::stdin().is_terminal() {
         return refuse(
             "worker mode runs only as the forced command of a hub's key; to enrol this machine run \
              `cataly worker init`",
@@ -140,7 +179,11 @@ pub(crate) fn run(hub: &str, paths: &Paths) -> u8 {
         }
     }
     // Give OMP canonical session paths from the first launch, as exact reopen requires.
-    let root = match root.canonicalize() {
+    #[cfg(unix)]
+    let canonical_root = root.canonicalize();
+    #[cfg(windows)]
+    let canonical_root = crate::sys::fs::canonical_private_directory(&root);
+    let root = match canonical_root {
         Ok(root) => root,
         Err(e) => return refuse(&format!("worker root: {e}")),
     };
@@ -167,25 +210,44 @@ pub(crate) fn run(hub: &str, paths: &Paths) -> u8 {
         path: file.path,
         attempts,
         children: Mutex::new(HashMap::new()),
+        #[cfg(windows)]
+        bridge_exe: match std::env::current_exe() {
+            Ok(path) => path,
+            Err(e) => return refuse(&format!("finding the worker bridge executable: {e}")),
+        },
     };
     let code = runtime.block_on(async move {
         let stdin = tokio::io::stdin();
         let stdout = tokio::io::stdout();
-        // A newer `serve` takes over with TERM (design 2.4): this one still reaps its children and
-        // records how they ended. Without the handler TERM keeps its default and ends the process.
-        let term = async {
-            use tokio::signal::unix::{SignalKind, signal};
-            match signal(SignalKind::terminate()) {
-                Ok(mut s) => {
-                    s.recv().await;
-                }
-                Err(_) => std::future::pending::<()>().await,
-            }
-        };
-        serve(Arc::new(worker), stdin, stdout, Timing::STANDARD, term).await
+        serve(
+            Arc::new(worker),
+            stdin,
+            stdout,
+            Timing::STANDARD,
+            shutdown_signal(),
+        )
+        .await
     });
     runtime.shutdown_timeout(Duration::from_secs(1));
     code
+}
+
+#[cfg(unix)]
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    match signal(SignalKind::terminate()) {
+        Ok(mut s) => {
+            s.recv().await;
+        }
+        Err(_) => std::future::pending::<()>().await,
+    }
+}
+
+#[cfg(windows)]
+async fn shutdown_signal() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending::<()>().await;
+    }
 }
 
 /// One hub connection's worker.
@@ -201,13 +263,17 @@ pub(crate) struct Worker {
     pub(crate) attempts: Attempts,
     /// Spawned children by channel.
     pub(crate) children: Mutex<HashMap<u32, Child>>,
+    /// A local, absolute bridge helper, never supplied by the hub.
+    #[cfg(windows)]
+    pub(crate) bridge_exe: PathBuf,
 }
 
-/// A spawned OMP: its PID, the signal that closes it, and its attempt token.
+/// A spawned OMP: its PID, Windows job authority, and its attempt token.
 pub(crate) struct Child {
     pid: Option<u32>,
-    stop: Arc<Notify>,
     attempt: String,
+    #[cfg(windows)]
+    kill: command::KillHandle,
 }
 
 impl Worker {
@@ -245,10 +311,22 @@ impl Worker {
         env.extend(
             extra
                 .iter()
-                .filter(|(k, _)| k.as_str() != "CATALY_SOCKET")
+                .filter(|(k, _)| {
+                    #[cfg(unix)]
+                    let reserved = k.as_str() == "CATALY_SOCKET";
+                    #[cfg(windows)]
+                    let reserved = k.eq_ignore_ascii_case("CATALY_SOCKET")
+                        || k.eq_ignore_ascii_case("CATALY_BRIDGE_EXE");
+                    !reserved
+                })
                 .map(|(k, v)| (k.clone(), v.clone())),
         );
         env.push(("CATALY_SOCKET".into(), self.socket.display().to_string()));
+        #[cfg(windows)]
+        env.push((
+            "CATALY_BRIDGE_EXE".into(),
+            self.bridge_exe.display().to_string(),
+        ));
         env
     }
 
@@ -259,11 +337,21 @@ impl Worker {
         if p.components().any(|c| matches!(c, Component::ParentDir)) {
             return Err(format!("{path}: '..' is not allowed"));
         }
+        #[cfg(windows)]
+        if !p.is_absolute()
+            && (p.has_root() || matches!(p.components().next(), Some(Component::Prefix(_))))
+        {
+            return Err(format!(
+                "{path}: not an absolute path or a plain relative path"
+            ));
+        }
         let full = if p.is_absolute() {
             p.to_path_buf()
         } else {
             self.root.join(p)
         };
+        #[cfg(windows)]
+        let full = crate::sys::fs::windows_local_path(&full).map_err(|e| format!("{path}: {e}"))?;
         let root = std::fs::canonicalize(&self.root).map_err(|e| format!("worker root: {e}"))?;
         // The nearest existing ancestor must resolve inside the root.
         let mut probe = full.as_path();
@@ -296,32 +384,78 @@ where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
     S: Future<Output = ()>,
 {
-    let image = workspace::Image::capture();
-    if let Some(error) = image.capture_error() {
-        crate::log::warn(
-            "worker workspace executable unavailable",
-            &[("error", &error)],
-        );
-    }
-    let _lock = match take_lock(&worker.root.join("serve.lock")).await {
+    let workspace = Arc::new(WorkspaceSupport::capture());
+    let _lock = match take_lock(&worker.root).await {
         Ok(lock) => lock,
         Err(e) => {
             crate::cli::out::error_line(&format!("cataly worker serve: {e}"));
             return crate::cli::exit::FAILED;
         }
     };
-    let (mux, control, _accepted) = Mux::start(read, write, timing);
-    let listener = match crate::hub::socket::bind(&worker.socket) {
+    #[cfg(windows)]
+    let stop = {
+        let listener = match bind_bridge(&takeover_path(&worker.root)) {
+            Ok(listener) => listener,
+            Err(e) => {
+                crate::cli::out::error_line(&format!("cataly worker serve takeover: {e}"));
+                return crate::cli::exit::FAILED;
+            }
+        };
+        async move {
+            tokio::select! {
+                () = stop => {}
+                () = wait_for_takeover(listener) => {}
+            }
+        }
+    };
+    let listener = match bind_bridge(&worker.socket) {
         Ok(l) => Some(l),
         Err(e) => {
             crate::log::warn("worker bridge socket", &[("error", &e)]);
+            #[cfg(windows)]
+            return crate::cli::exit::FAILED;
+            #[cfg(unix)]
             None
         }
     };
+    let (mux, control, _accepted) = Mux::start(read, write, timing);
     let bridge = listener.map(|listener| {
         let mux = mux.clone();
-        tokio::spawn(async move { bridges(mux, || listener.accept()).await })
+        tokio::spawn(async move { bridges(mux, || accept_bridge(&listener)).await })
     });
+    let (mut requests, replies) = dispatch(&worker, &workspace, &mux, control, stop).await;
+    mux.close();
+    let deadline = tokio::time::Instant::now() + CLOSE_WAIT + KILL_GRACE + Duration::from_secs(5);
+    if let Some(task) = bridge {
+        let _ = task.await;
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&worker.socket);
+    }
+    replies.abort();
+    // Drain requests still recording or starting a child before waiting on registered children.
+    // An exec receives the mux close as cancellation rather than extending the serve lifetime.
+    if tokio::time::timeout_at(deadline, async {
+        while requests.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        requests.shutdown().await;
+    }
+    while !worker.children().is_empty() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    crate::cli::exit::OK
+}
+
+/// Dispatch control requests until input, the mux or the platform shutdown source ends.
+async fn dispatch(
+    worker: &Arc<Worker>,
+    workspace: &Arc<WorkspaceSupport>,
+    mux: &Mux,
+    control: tokio::io::DuplexStream,
+    stop: impl Future<Output = ()>,
+) -> (JoinSet<()>, tokio::task::JoinHandle<()>) {
     let (read, mut write) = tokio::io::split(control);
     let (tx, mut rx) = mpsc::channel::<Response>(64);
     let replies = tokio::spawn(async move {
@@ -334,6 +468,7 @@ where
     });
     let mut reader = BufReader::new(read);
     let mut stop = std::pin::pin!(stop);
+    let mut requests = JoinSet::new();
     loop {
         let line = tokio::select! {
             l = proto::read_line(&mut reader, LINE_MAX) => l,
@@ -357,56 +492,57 @@ where
                 continue;
             }
         };
-        let (worker, image, mux, tx) =
-            (Arc::clone(&worker), image.clone(), mux.clone(), tx.clone());
-        tokio::spawn(async move {
+        let (worker, workspace, mux, tx) = (
+            Arc::clone(worker),
+            Arc::clone(workspace),
+            mux.clone(),
+            tx.clone(),
+        );
+        while requests.try_join_next().is_some() {}
+        requests.spawn(async move {
             let id = request.id;
-            let reply = match handle(&worker, &image, &mux, &request.method, request.params).await {
-                Ok(value) => Response::ok(id, value),
-                Err(message) => Response::err(id, code::REFUSED, message),
-            };
+            let reply =
+                match handle(&worker, &workspace, &mux, &request.method, request.params).await {
+                    Ok(value) => Response::ok(id, value),
+                    Err(message) => Response::err(id, code::REFUSED, message),
+                };
             let _ = tx.send(reply).await;
         });
     }
-    mux.close();
-    if let Some(task) = bridge {
-        task.abort();
-    }
-    replies.abort();
-    let _ = std::fs::remove_file(&worker.socket);
-    // Every OMP child ends by the HOST-20 rule and records how; this waits for the last.
-    let stops: Vec<Arc<Notify>> = worker
-        .children()
-        .values()
-        .map(|c| Arc::clone(&c.stop))
-        .collect();
-    for stop in &stops {
-        stop.notify_one();
-    }
-    let deadline = tokio::time::Instant::now() + CLOSE_WAIT + KILL_GRACE + Duration::from_secs(5);
-    while !worker.children().is_empty() && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    crate::cli::exit::OK
+    (requests, replies)
 }
 
 /// Takes `serve.lock`; an older `serve` of the same hub that still holds it (a half-open
-/// connection) gets TERM and up to 30 s to end (design 2.4).
-async fn take_lock(path: &Path) -> Result<crate::sys::lock::HubLock, String> {
+/// connection) is asked to shut down and gets up to 30 s to end (design 2.4).
+async fn take_lock(root: &Path) -> Result<crate::sys::lock::HubLock, String> {
     use crate::sys::lock::{LockOutcome, acquire};
+    let path = root.join("serve.lock");
     let deadline = tokio::time::Instant::now() + TAKEOVER;
     let mut signalled = false;
     loop {
-        match acquire(path).map_err(|e| e.to_string())? {
+        match acquire(&path).map_err(|e| e.to_string())? {
             LockOutcome::Acquired(lock) => return Ok(lock),
             LockOutcome::Held { pid } => {
                 if !signalled {
-                    signalled = true;
-                    if let Some(p) = pid
-                        .and_then(|p| i32::try_from(p).ok())
-                        .and_then(rustix::process::Pid::from_raw)
+                    #[cfg(unix)]
                     {
-                        let _ = rustix::process::kill_process(p, rustix::process::Signal::TERM);
+                        signalled = true;
+                        if let Some(p) = pid
+                            .and_then(|p| i32::try_from(p).ok())
+                            .and_then(rustix::process::Pid::from_raw)
+                        {
+                            let _ = rustix::process::kill_process(p, rustix::process::Signal::TERM);
+                        }
+                    }
+                    #[cfg(windows)]
+                    {
+                        // Never signal a PID from a lock file. Only this worker root's
+                        // same-owner takeover pipe can ask its current holder to drain.
+                        let _ = pid;
+                        signalled = matches!(
+                            tokio::time::timeout_at(deadline, request_takeover(root),).await,
+                            Ok(Ok(()))
+                        );
                     }
                 }
                 if tokio::time::Instant::now() >= deadline {
@@ -418,59 +554,184 @@ async fn take_lock(path: &Path) -> Result<crate::sys::lock::HubLock, String> {
     }
 }
 
+#[cfg(windows)]
+fn takeover_path(root: &Path) -> PathBuf {
+    root.join("serve.stop")
+}
+
+#[cfg(windows)]
+const TAKEOVER_REQUEST: &[u8; 22] = b"cataly-worker-stop-v1\n";
+
+#[cfg(windows)]
+async fn request_takeover(root: &Path) -> std::io::Result<()> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut stream = crate::sys::pipe::connect(&takeover_path(root)).await?;
+    stream.write_all(TAKEOVER_REQUEST).await?;
+    if stream.read_u8().await? == b'\n' {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(
+            "the worker did not acknowledge takeover",
+        ))
+    }
+}
+
+#[cfg(windows)]
+async fn wait_for_takeover(listener: BridgeListener) {
+    use tokio::io::AsyncReadExt as _;
+
+    loop {
+        match accept_bridge(&listener).await {
+            Ok(mut stream) if bridge_peer(&stream) => {
+                let matched = tokio::time::timeout(Duration::from_secs(1), async {
+                    let mut request = [0; TAKEOVER_REQUEST.len()];
+                    stream.read_exact(&mut request).await.is_ok() && &request == TAKEOVER_REQUEST
+                })
+                .await
+                .unwrap_or(false);
+                if matched {
+                    let _ =
+                        tokio::time::timeout(Duration::from_secs(1), stream.write_all(b"\n")).await;
+                    return;
+                }
+            }
+            Ok(_) => {}
+            Err(e) if transient_accept(&e) => tokio::time::sleep(Duration::from_millis(100)).await,
+            Err(e) => {
+                crate::log::warn("worker takeover pipe failed", &[("error", &e)]);
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+type BridgeListener = tokio::net::UnixListener;
+#[cfg(unix)]
+type BridgeStream = tokio::net::UnixStream;
+#[cfg(windows)]
+type BridgeListener = crate::sys::pipe::Listener;
+#[cfg(windows)]
+type BridgeStream = crate::sys::pipe::Stream;
+
+#[cfg(unix)]
+fn bind_bridge(path: &Path) -> Result<BridgeListener, String> {
+    crate::hub::socket::bind(path).map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+fn bind_bridge(path: &Path) -> Result<BridgeListener, String> {
+    crate::sys::pipe::bind(path).map_err(|e| e.to_string())
+}
+
+#[cfg(unix)]
+async fn accept_bridge(listener: &BridgeListener) -> std::io::Result<BridgeStream> {
+    listener.accept().await.map(|(stream, _)| stream)
+}
+
+#[cfg(windows)]
+async fn accept_bridge(listener: &BridgeListener) -> std::io::Result<BridgeStream> {
+    listener.accept().await
+}
+
+#[cfg(unix)]
+fn bridge_peer(stream: &BridgeStream) -> bool {
+    crate::sys::peer::check_peer(stream, crate::sys::own_uid()).is_ok()
+}
+
+#[cfg(windows)]
+fn bridge_peer(stream: &BridgeStream) -> bool {
+    crate::sys::peer::check_peer(stream).is_ok()
+}
+
+fn transient_accept(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+
+    if matches!(
+        e.kind(),
+        ErrorKind::Interrupted
+            | ErrorKind::WouldBlock
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::ConnectionReset
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use rustix::io::Errno;
+        matches!(
+            Errno::from_io_error(e),
+            Some(Errno::MFILE | Errno::NFILE | Errno::NOBUFS | Errno::NOMEM)
+        )
+    }
+    #[cfg(windows)]
+    {
+        const ERROR_TOO_MANY_OPEN_FILES: i32 = 4;
+        const ERROR_NOT_ENOUGH_MEMORY: i32 = 8;
+        const ERROR_OUTOFMEMORY: i32 = 14;
+        e.kind() == ErrorKind::BrokenPipe
+            || matches!(
+                e.raw_os_error(),
+                Some(ERROR_TOO_MANY_OPEN_FILES | ERROR_NOT_ENOUGH_MEMORY | ERROR_OUTOFMEMORY)
+            )
+    }
+}
+
 /// Carries each connection to the bridge socket as a channel to the hub. The hub decides what each
 /// may do; this side only checks that the peer is this user. A permanent accept failure closes
 /// the mux so the hub can reconnect.
 async fn bridges<F>(mux: Mux, mut accept: impl FnMut() -> F)
 where
-    F: Future<Output = std::io::Result<(tokio::net::UnixStream, tokio::net::unix::SocketAddr)>>,
+    F: Future<Output = std::io::Result<BridgeStream>>,
 {
-    use rustix::io::Errno;
-    use std::io::ErrorKind;
-
-    let own = crate::sys::own_uid();
+    let mut connections = JoinSet::new();
     let mut backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(60));
     loop {
-        let (mut stream, _) = match accept().await {
+        let next = tokio::select! {
+            () = mux.closed() => break,
+            _ = connections.join_next(), if !connections.is_empty() => continue,
+            accepted = accept() => accepted,
+        };
+        let mut stream = match next {
             Ok(accepted) => {
                 backoff.reset();
                 accepted
             }
             Err(e) => {
-                let transient = matches!(
-                    e.kind(),
-                    ErrorKind::Interrupted
-                        | ErrorKind::WouldBlock
-                        | ErrorKind::ConnectionAborted
-                        | ErrorKind::ConnectionReset
-                ) || matches!(
-                    Errno::from_io_error(&e),
-                    Some(Errno::MFILE | Errno::NFILE | Errno::NOBUFS | Errno::NOMEM)
-                );
-                if !transient {
+                if !transient_accept(&e) {
                     crate::log::warn("worker bridge accept failed", &[("error", &e)]);
                     mux.close();
-                    return;
+                    break;
                 }
                 let wait = backoff.next_delay();
                 crate::log::warn(
                     "worker bridge accept delayed",
                     &[("error", &e), ("retry_s", &wait.as_secs())],
                 );
-                tokio::time::sleep(wait).await;
+                tokio::select! {
+                    () = mux.closed() => break,
+                    () = tokio::time::sleep(wait) => {}
+                }
                 continue;
             }
         };
-        if crate::sys::peer::check_peer(&stream, own).is_err() {
+        if !bridge_peer(&stream) {
             continue;
         }
-        let Ok((_, mut channel)) = mux.open(&json!({ "kind": "bridge" })).await else {
-            return;
+        let header = json!({ "kind": "bridge" });
+        let opened = tokio::select! {
+            () = mux.closed() => break,
+            opened = mux.open(&header) => opened,
         };
-        tokio::spawn(async move {
+        let Ok((_, mut channel)) = opened else {
+            break;
+        };
+        connections.spawn(async move {
             let _ = tokio::io::copy_bidirectional(&mut stream, &mut channel).await;
         });
     }
+    connections.shutdown().await;
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -509,6 +770,7 @@ struct FileParams {
     path: String,
     data: Option<String>,
     max: Option<u64>,
+    #[cfg(unix)]
     cwd: Option<String>,
     workspace: Option<WorkspaceIdentity>,
 }
@@ -546,16 +808,18 @@ async fn blocking_file<T: Send + 'static>(
 
 async fn handle(
     worker: &Arc<Worker>,
-    image: &workspace::Image,
+    workspace: &WorkspaceSupport,
     mux: &Mux,
     name: &str,
     params: Value,
 ) -> Result<Value, String> {
     match name {
-        method::HELLO => Ok(serde_json::to_value(hello(worker, image).await).unwrap_or_default()),
+        method::HELLO => {
+            Ok(serde_json::to_value(hello(worker, workspace).await).unwrap_or_default())
+        }
         method::STATUS => status(worker).await,
-        method::EXEC => exec(worker, image, parse(params)?).await,
-        method::SPAWN => spawn(worker, image, mux, parse(params)?).await,
+        method::EXEC => exec(worker, workspace, mux, parse(params)?).await,
+        method::SPAWN => spawn(worker, workspace, mux, parse(params)?).await,
         method::SUPERKIT_PREPARE => {
             let params =
                 serde_json::from_value(params).map_err(|e| format!("bad parameters: {e}"))?;
@@ -584,6 +848,22 @@ async fn handle(
             })
             .await
         }
+        #[cfg(windows)]
+        method::MKDIR_SESSION => {
+            let p: FileParams = parse(params)?;
+            let worker = Arc::clone(worker);
+            blocking_file(
+                "creating the worker session directory took longer than 10 s",
+                move || {
+                    create_session_dir(&worker, &p.path)?;
+                    Ok(json!({}))
+                },
+            )
+            .await
+        }
+        #[cfg(windows)]
+        method::WORKSPACE => Err(WORKSPACE_UNAVAILABLE.into()),
+        #[cfg(unix)]
         method::WORKSPACE => {
             let worker = Arc::clone(worker);
             blocking_file("the workspace operation took longer than 10 s", move || {
@@ -689,7 +969,7 @@ async fn version_of(argv: Vec<String>, worker: &Worker) -> Probed {
     }
 }
 
-async fn hello(worker: &Worker, image: &workspace::Image) -> Hello {
+async fn hello(worker: &Worker, workspace: &WorkspaceSupport) -> Hello {
     let omp = version_of(worker.program(&["omp".into(), "--version".into()]), worker);
     let git = version_of(vec!["git".into(), "--version".into()], worker);
     let (omp, git) = tokio::join!(omp, git);
@@ -705,7 +985,7 @@ async fn hello(worker: &Worker, image: &workspace::Image) -> Hello {
         os: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         root: worker.root.display().to_string(),
-        empty_workspace: current && image.capture_error().is_none(),
+        empty_workspace: current && workspace.available(),
         managed_superkit: current,
         omp,
         git,
@@ -725,8 +1005,14 @@ async fn hello(worker: &Worker, image: &workspace::Image) -> Hello {
 
 /// What the worker's `cataly update` needs to find this user's program folder, files and OMP the
 /// way worker mode found them; commands otherwise get only [`command::PASS_ENV`].
-const LAYOUT_ENV: [&str; 8] = [
+const LAYOUT_ENV: &[&str] = &[
     "HOME",
+    #[cfg(windows)]
+    "USERPROFILE",
+    #[cfg(windows)]
+    "LOCALAPPDATA",
+    #[cfg(windows)]
+    "APPDATA",
     "XDG_CONFIG_HOME",
     "XDG_STATE_HOME",
     "XDG_DATA_HOME",
@@ -760,14 +1046,18 @@ async fn status(worker: &Worker) -> Result<Value, String> {
     }))
 }
 
-async fn exec(worker: &Worker, image: &workspace::Image, p: ExecParams) -> Result<Value, String> {
+async fn exec(
+    worker: &Worker,
+    workspace: &WorkspaceSupport,
+    mux: &Mux,
+    p: ExecParams,
+) -> Result<Value, String> {
     if p.argv.is_empty() {
         return Err("exec needs a program".into());
     }
     let mut child = ChildCommand::new(worker, &p.argv, &p.env);
     if let Some(identity) = &p.workspace {
-        child = child
-            .in_workspace(worker, image, p.cwd.as_deref(), identity)
+        child = ChildCommand::in_workspace(child, worker, workspace, p.cwd.as_deref(), identity)
             .await?;
     } else {
         child.cwd = Some(match &p.cwd {
@@ -782,7 +1072,10 @@ async fn exec(worker: &Worker, image: &workspace::Image, p: ExecParams) -> Resul
     } else {
         p.cap.min(EXEC_CAP)
     };
-    let done = command::run(&Spec {
+    if mux.is_closed() {
+        return Err("the worker stream is closed".into());
+    }
+    let running = command::spawn(&Spec {
         argv: &child.argv,
         cwd: child.cwd.as_deref(),
         env: &env,
@@ -791,8 +1084,8 @@ async fn exec(worker: &Worker, image: &workspace::Image, p: ExecParams) -> Resul
         output_cap: cap,
         output: Output::Capture,
     })
-    .await
     .map_err(|e| e.to_string())?;
+    let done = running.wait(Some(mux.cancellation())).await;
     Ok(super::link::exec_reply(&done))
 }
 
@@ -800,6 +1093,8 @@ struct ChildCommand {
     argv: Vec<String>,
     cwd: Option<PathBuf>,
     env: Vec<(String, String)>,
+    #[cfg(unix)]
+    launch_failure: Option<workspace::LaunchFailure>,
 }
 
 impl ChildCommand {
@@ -808,6 +1103,8 @@ impl ChildCommand {
             argv: worker.program(argv),
             cwd: None,
             env: worker.env(env),
+            #[cfg(unix)]
+            launch_failure: None,
         }
     }
 
@@ -820,30 +1117,33 @@ impl ChildCommand {
 
     async fn for_omp(
         worker: &Worker,
-        image: &workspace::Image,
+        workspace: &WorkspaceSupport,
         p: &SpawnParams,
-        logs: &Path,
-    ) -> Result<(Self, Option<workspace::LaunchFailure>), String> {
+    ) -> Result<Self, String> {
         let mut command = Self::new(worker, &p.argv, &p.env);
         if let Some(identity) = &p.workspace {
-            command = command
-                .in_workspace(worker, image, p.cwd.as_deref(), identity)
-                .await?;
-            let proof = workspace::LaunchFailure::new(logs)?;
-            command.env.push(proof.env());
-            return Ok((command, Some(proof)));
+            command =
+                Self::in_workspace(command, worker, workspace, p.cwd.as_deref(), identity).await?;
+            #[cfg(unix)]
+            {
+                let proof = workspace::LaunchFailure::new(&worker.root.join("logs"))?;
+                command.env.push(proof.env());
+                command.launch_failure = Some(proof);
+            }
+            return Ok(command);
         }
         command.cwd = Some(match &p.cwd {
             Some(c) => worker.confine(c)?,
             None => worker.root.clone(),
         });
-        Ok((command, None))
+        Ok(command)
     }
 
+    #[cfg(unix)]
     async fn in_workspace(
         mut self,
         worker: &Worker,
-        image: &workspace::Image,
+        workspace: &WorkspaceSupport,
         cwd: Option<&str>,
         identity: &WorkspaceIdentity,
     ) -> Result<Self, String> {
@@ -855,6 +1155,7 @@ impl ChildCommand {
             identity: identity.clone(),
         };
         let payload = launch.encode()?;
+        let WorkspaceSupport::Descriptor(image) = workspace;
         let exe = image.program(&worker.root).await?;
         self.argv
             .splice(..0, [exe, workspace::EXEC_ARG.into(), "--".into()]);
@@ -865,6 +1166,17 @@ impl ChildCommand {
         self.env.push((workspace::EXEC_ENV.into(), payload));
         Ok(self)
     }
+
+    #[cfg(windows)]
+    fn in_workspace(
+        _command: Self,
+        _worker: &Worker,
+        _workspace: &WorkspaceSupport,
+        _cwd: Option<&str>,
+        _identity: &WorkspaceIdentity,
+    ) -> std::future::Ready<Result<Self, String>> {
+        std::future::ready(Err(WORKSPACE_UNAVAILABLE.into()))
+    }
 }
 
 /// Starts the worker's own OMP for one attempt on a new channel: its stdout flows to the hub, the
@@ -873,7 +1185,7 @@ impl ChildCommand {
 /// and then its recorded end goes to the hub as the channel's one `exit` frame.
 async fn spawn(
     worker: &Arc<Worker>,
-    image: &workspace::Image,
+    workspace: &WorkspaceSupport,
     mux: &Mux,
     p: SpawnParams,
 ) -> Result<Value, String> {
@@ -881,7 +1193,10 @@ async fn spawn(
         return Err("spawn runs only omp".into());
     }
     let logs = worker.root.join("logs");
-    let (command, launch_failure) = ChildCommand::for_omp(worker, image, &p, &logs).await?;
+    let command = ChildCommand::for_omp(worker, workspace, &p).await?;
+    if mux.is_closed() {
+        return Err("the worker stream is closed".into());
+    }
     if worker.children().len() >= CHILDREN_MAX {
         return Err(format!(
             "{CHILDREN_MAX} OMP children already run for this hub"
@@ -911,27 +1226,30 @@ async fn spawn(
         Err(e) => Err(format!("the OMP child's identity was not recorded: {e}")),
     };
     let opened = match pipes {
-        Ok(pipes) => mux
-            .open(&json!({ "kind": "spawn", "pid": pid, "attempt": p.attempt }))
-            .await
-            .map(|(channel, stream)| (pipes, channel, stream)),
+        Ok(pipes) => {
+            let header = json!({ "kind": "spawn", "pid": pid, "attempt": p.attempt });
+            tokio::select! {
+                () = mux.closed() => Err("the worker stream is closed".to_string()),
+                open = mux.open(&header) => open.map(|(channel, stream)| (pipes, channel, stream)),
+            }
+        }
         Err(e) => Err(e),
     };
     let ((mut stdin, mut stdout), channel, stream) = match opened {
         Ok(opened) => opened,
         Err(e) => {
             let (exit, _) = child.close(Duration::ZERO, KILL_GRACE).await;
-            let state = closed_attempt(exit, launch_failure, None).await;
+            let state = closed_attempt(exit, command, None).await;
             return Ok(failed(&mut record, state, &e));
         }
     };
-    let stop = Arc::new(Notify::new());
     worker.children().insert(
         channel,
         Child {
             pid,
-            stop: Arc::clone(&stop),
             attempt: p.attempt.clone(),
+            #[cfg(windows)]
+            kill: child.kill_handle(),
         },
     );
     let (mut from_hub, mut to_hub) = tokio::io::split(stream);
@@ -945,12 +1263,11 @@ async fn spawn(
     let (worker2, mux2) = (Arc::clone(worker), mux.clone());
     tokio::spawn(async move {
         // The hub's end of input closes the child; so do the end of its output (it exited or was
-        // killed), the stream's end and a stop.
+        // killed) and the worker stream's end.
         let (mut input, mut output) = (input, output);
         let output_ended = tokio::select! {
             _ = &mut input => false,
             _ = &mut output => true,
-            () = stop.notified() => false,
             () = mux2.closed() => false,
         };
         input.abort();
@@ -962,9 +1279,8 @@ async fn spawn(
             .session()
             .filter(|_| !mux2.is_closed())
             .map(|session| (worker2.as_ref(), session));
-        let state = closed_attempt(exit, launch_failure, lease).await;
-        acknowledge(&mux2, channel, &mut record, state).await;
-        worker2.children().remove(&channel);
+        let state = closed_attempt(exit, command, lease).await;
+        acknowledge(&worker2, &mux2, channel, &mut record, state).await;
     });
     Ok(json!({
         "channel": channel,
@@ -985,16 +1301,19 @@ fn not_spawned() -> AttemptState {
 /// same PID. Only the verifier's private receipt, read after a reap, proves OMP never started.
 async fn closed_attempt(
     exit: command::Exit,
-    failure: Option<workspace::LaunchFailure>,
+    command: ChildCommand,
     lease: Option<(&Worker, &str)>,
 ) -> AttemptState {
+    #[cfg(unix)]
     if exit != command::Exit::Unknown
-        && failure
+        && command
+            .launch_failure
             .as_ref()
             .is_some_and(workspace::LaunchFailure::confirmed)
     {
         return not_spawned();
     }
+    drop(command);
     let lease = match lease {
         Some((worker, session)) => lease_of(worker, session).await,
         None => Lease::Unknown,
@@ -1005,8 +1324,17 @@ async fn closed_attempt(
 /// Records how the attempt's OMP ended, then acknowledges it as the channel's last frame. The lease
 /// is checked by the caller while the hub can still hear the answer; the durable record answers
 /// `attempts` after a reconnect.
-async fn acknowledge(mux: &Mux, channel: u32, record: &mut attempt::Attempt, state: AttemptState) {
+async fn acknowledge(
+    worker: &Worker,
+    mux: &Mux,
+    channel: u32,
+    record: &mut attempt::Attempt,
+    state: AttemptState,
+) {
     let state = record_end(record, state);
+    // Once the hub can see the acknowledgement, a subsequent query must not see this
+    // connection's live entry shadowing the durable end.
+    worker.children().remove(&channel);
     let report = Report {
         attempt: record.token().to_string(),
         state,
@@ -1110,7 +1438,8 @@ async fn attempts(worker: &Worker, p: AttemptsParams) -> Result<Value, String> {
     Ok(json!({ "attempts": states }))
 }
 
-/// TERM or KILL to one of this connection's own children.
+/// TERM or KILL to one of this connection's own Unix children.
+#[cfg(unix)]
 fn signal(worker: &Worker, p: &SignalParams) -> Result<Value, String> {
     let sig = match p.signal.as_str() {
         "TERM" => rustix::process::Signal::TERM,
@@ -1130,8 +1459,46 @@ fn signal(worker: &Worker, p: &SignalParams) -> Result<Value, String> {
     Ok(json!({}))
 }
 
+/// Windows can terminate an owned process job, but has no Unix TERM signal.
+#[cfg(windows)]
+fn signal(worker: &Worker, p: &SignalParams) -> Result<Value, String> {
+    match p.signal.as_str() {
+        "KILL" => {}
+        "TERM" => return Err("TERM is unavailable on Windows; close the child's input".into()),
+        other => return Err(format!("signal {other} is not TERM or KILL")),
+    }
+    let kill = worker
+        .children()
+        .get(&p.channel)
+        .map(|c| c.kill.clone())
+        .ok_or("no child of this hub on that channel")?;
+    kill.start_kill().map_err(|e| e.to_string())?;
+    Ok(json!({}))
+}
+
+#[cfg(windows)]
+fn create_session_dir(worker: &Worker, path: &str) -> Result<(), String> {
+    let path = worker.confine(path)?;
+    let sessions = worker.root.join("sessions");
+    let mut parts = path
+        .strip_prefix(&sessions)
+        .map_err(|_| "the session directory must be under the worker sessions root")?
+        .components();
+    if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
+        return Err(
+            "the session directory must be a direct child of the worker sessions root".into(),
+        );
+    }
+    crate::sys::fs::ensure_private_dir(&sessions).map_err(|e| e.to_string())?;
+    crate::sys::fs::ensure_private_dir(&path).map_err(|e| e.to_string())
+}
+
 /// `read`, `stat` and `write` under the root.
 fn file(worker: &Worker, name: &str, p: &FileParams) -> Result<Value, String> {
+    #[cfg(windows)]
+    if p.workspace.is_some() {
+        return Err(WORKSPACE_UNAVAILABLE.into());
+    }
     if name == method::READ {
         return read_file(worker, p);
     }
@@ -1163,23 +1530,7 @@ fn file(worker: &Worker, name: &str, p: &FileParams) -> Result<Value, String> {
 fn read_file(worker: &Worker, p: &FileParams) -> Result<Value, String> {
     use std::io::Read as _;
 
-    let (file, size, path) = if let Some(identity) = &p.workspace {
-        let cwd = p
-            .cwd
-            .as_deref()
-            .ok_or("workspace read needs its working directory")?;
-        let directory = workspace::open_verified(&worker.root, identity, Path::new(cwd))?;
-        let path = PathBuf::from(&p.path);
-        let (file, size) = directory
-            .open_file(&path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        (file, size, path)
-    } else {
-        let path = worker.confine(&p.path)?;
-        let file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let size = file.metadata().map_or(0, |m| m.len());
-        (file, size, path)
-    };
+    let (file, size, path) = open_read(worker, p)?;
     let max = p.max.unwrap_or(FILE_MAX).min(FILE_MAX);
     let mut bytes = Vec::new();
     // Workspace evidence must reach EOF. Detect data beyond the cap even if the file grew.
@@ -1203,13 +1554,37 @@ fn read_file(worker: &Worker, p: &FileParams) -> Result<Value, String> {
     }))
 }
 
-/// `~/.ssh/authorized_keys`.
+fn open_read(worker: &Worker, p: &FileParams) -> Result<(std::fs::File, u64, PathBuf), String> {
+    #[cfg(unix)]
+    if let Some(identity) = &p.workspace {
+        let cwd = p
+            .cwd
+            .as_deref()
+            .ok_or("workspace read needs its working directory")?;
+        let directory = workspace::open_verified(&worker.root, identity, Path::new(cwd))?;
+        let path = PathBuf::from(&p.path);
+        let (file, size) = directory
+            .open_file(&path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        return Ok((file, size, path));
+    }
+    let path = worker.confine(&p.path)?;
+    let file = std::fs::File::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let size = file.metadata().map_or(0, |m| m.len());
+    Ok((file, size, path))
+}
+
+/// The per-user `authorized_keys`; Win32 OpenSSH uses the profile of the dedicated worker user.
 pub(crate) fn authorized_keys() -> Result<PathBuf, String> {
-    std::env::var_os("HOME")
+    #[cfg(unix)]
+    let home = "HOME";
+    #[cfg(windows)]
+    let home = "USERPROFILE";
+    std::env::var_os(home)
         .map(PathBuf::from)
         .filter(|h| h.is_absolute())
         .map(|h| h.join(".ssh").join("authorized_keys"))
-        .ok_or_else(|| "HOME is not set to an absolute path".into())
+        .ok_or_else(|| format!("{home} is not set to an absolute path"))
 }
 
 /// Removes this hub's line from `authorized_keys` (design 2.2 `forget`).
@@ -1262,7 +1637,7 @@ fn transcript(worker: &Worker, name: &str, params: &Value) -> Result<Value, Stri
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use rustix::io::Errno;
@@ -1288,7 +1663,7 @@ mod tests {
                 async move {
                     match error {
                         Some(e) => Err(std::io::Error::from_raw_os_error(e.raw_os_error())),
-                        None => listener.accept().await,
+                        None => accept_bridge(listener).await,
                     }
                 }
             })

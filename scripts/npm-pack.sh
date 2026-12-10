@@ -6,7 +6,7 @@
 #
 # <out> already holds the extension cataly-<version>.ts (the same file for every target) and, for
 # each target, THIRD-PARTY-NOTICES-<target>.txt. For each target (linux-x64, linux-arm64,
-# darwin-arm64, darwin-x64) it packs cataly-<target>: npm/cataly-<target>/package.json with
+# darwin-arm64, darwin-x64, windows-x64) it packs cataly-<target>: npm/cataly-<target>/package.json with
 # <version>, the binary, the extension, LICENSE and that target's notices as
 # THIRD-PARTY-NOTICES.txt. Then it packs cataly: the launcher, the repository's README.md (its
 # relative image paths and links made absolute, since npm resolves neither) and LICENSE, with an
@@ -50,8 +50,9 @@ for pair in "$@"; do
 	target=${pair%%=*}
 	binary=${pair#*=}
 	case "$target" in
-	linux-x64 | linux-arm64 | darwin-arm64 | darwin-x64) ;;
-	*) fail "'$target' is not a release target (linux-x64, linux-arm64, darwin-arm64, darwin-x64)" ;;
+	linux-x64 | linux-arm64 | darwin-arm64 | darwin-x64) entry=cataly ;;
+	windows-x64) entry=cataly.exe ;;
+	*) fail "'$target' is not a release target (linux-x64, linux-arm64, darwin-arm64, darwin-x64, windows-x64)" ;;
 	esac
 	case " $targets " in
 	*" $target "*) fail "$target is given twice" ;;
@@ -63,8 +64,8 @@ for pair in "$@"; do
 	dir="$stage/cataly-$target"
 	mkdir "$dir"
 	stamp "$repo/npm/cataly-$target/package.json" "$dir/package.json"
-	cp "$binary" "$dir/cataly"
-	chmod 755 "$dir/cataly"
+	cp "$binary" "$dir/$entry"
+	chmod 755 "$dir/$entry"
 	cp "$extension" "$dir/cataly.ts"
 	cp "$repo/LICENSE" "$dir/"
 	cp "$notices" "$dir/THIRD-PARTY-NOTICES.txt"

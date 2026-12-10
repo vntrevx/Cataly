@@ -3,14 +3,13 @@
 //! close; a request runs to completion even if its caller disconnects.
 
 use std::fmt;
+#[cfg(unix)]
 use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::unix::OwnedWriteHalf;
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::Semaphore;
 
 use super::Hub;
@@ -27,12 +26,22 @@ const IDLE: Duration = Duration::from_secs(60);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const FOLLOW_PAGE: u32 = 256;
 
+#[cfg(unix)]
+pub(crate) type Listener = tokio::net::UnixListener;
+#[cfg(unix)]
+type Stream = tokio::net::UnixStream;
+#[cfg(windows)]
+pub(crate) type Listener = crate::sys::pipe::Listener;
+#[cfg(windows)]
+type Stream = crate::sys::pipe::Stream;
+
 /// Binding failed.
 #[derive(Debug)]
 pub(crate) enum BindError {
     /// Another hub answers on the socket.
     Live,
     Io(std::io::Error),
+    #[cfg(unix)]
     Fs(crate::sys::fs::FsError),
 }
 
@@ -41,13 +50,15 @@ impl fmt::Display for BindError {
         match self {
             Self::Live => f.write_str("another hub answers on the socket"),
             Self::Io(e) => write!(f, "cannot bind the socket: {e}"),
+            #[cfg(unix)]
             Self::Fs(e) => e.fmt(f),
         }
     }
 }
 
 /// Binds the socket. An existing socket file is removed only when connecting to it is refused.
-pub(crate) fn bind(path: &Path) -> Result<UnixListener, BindError> {
+#[cfg(unix)]
+pub(crate) fn bind(path: &Path) -> Result<Listener, BindError> {
     if std::fs::symlink_metadata(path).is_ok() {
         match std::os::unix::net::UnixStream::connect(path) {
             Ok(_) => return Err(BindError::Live),
@@ -61,25 +72,51 @@ pub(crate) fn bind(path: &Path) -> Result<UnixListener, BindError> {
             Err(e) => return Err(BindError::Io(e)),
         }
     }
-    let listener = UnixListener::bind(path).map_err(BindError::Io)?;
+    let listener = Listener::bind(path).map_err(BindError::Io)?;
     crate::sys::fs::set_owner_only(path).map_err(BindError::Fs)?;
     Ok(listener)
 }
 
+#[cfg(windows)]
+pub(crate) fn bind(path: &Path) -> Result<Listener, BindError> {
+    // A first instance rejects a pre-existing pipe, including one owned by another user. Never
+    // connect to it to test whether it is a hub; simply refuse to start.
+    crate::sys::pipe::bind(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied {
+            BindError::Live
+        } else {
+            BindError::Io(e)
+        }
+    })
+}
+
+async fn accept(listener: &Listener) -> std::io::Result<Stream> {
+    #[cfg(unix)]
+    {
+        listener.accept().await.map(|(stream, _)| stream)
+    }
+    #[cfg(windows)]
+    {
+        listener.accept().await
+    }
+}
+
 /// The accept loop; ends when the hub shuts down.
-pub(crate) async fn serve(
-    hub: Arc<Hub>,
-    listener: Arc<UnixListener>,
-) -> Result<(), std::io::Error> {
+pub(crate) async fn serve(hub: Arc<Hub>, listener: Arc<Listener>) -> Result<(), std::io::Error> {
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    #[cfg(unix)]
     let own_uid = crate::sys::own_uid();
     let mut shutdown = hub.shutdown.clone();
     loop {
-        let (stream, _) = tokio::select! {
-            accepted = listener.accept() => accepted?,
+        let stream = tokio::select! {
+            accepted = accept(&listener) => accepted?,
             _ = shutdown.changed() => return Ok(()),
         };
-        let peer = match check_peer(&stream, own_uid) {
+        #[cfg(unix)]
+        let checked = check_peer(&stream, own_uid);
+        #[cfg(windows)]
+        let checked = check_peer(&stream);
+        let peer = match checked {
             Ok(peer) => peer,
             Err(refused) => {
                 // Closed without a reply.
@@ -125,18 +162,28 @@ struct Placement(Option<Authority>);
 impl Placement {
     async fn of(hub: &Hub, pid: Option<i32>) -> Self {
         let Some(pid) = pid.and_then(|p| u32::try_from(p).ok()) else {
-            return Self(None);
+            return Self(cfg!(windows).then_some(Authority::Unplaced));
         };
         let chain = crate::sys::ancestry::chain(pid).await;
         if !chain.complete {
             log::debug("control caller ancestry incomplete", &[("pid", &pid)]);
         }
-        Self(match hub.links.place(&chain.pids) {
+        #[cfg(unix)]
+        let placed = hub.links.place(&chain.pids);
+        #[cfg(windows)]
+        let placed = hub
+            .links
+            .place_instances(&chain.pids, |pid| chain.birth(pid));
+        Self(match placed {
             Some((_, Some(Role::Lead))) => Some(Authority::Lead),
             Some((handle, Some(Role::Lane))) => Some(Authority::Lane(
                 hub.lanes.key_of(&handle).await.unwrap_or(handle),
             )),
             Some((_, None)) => Some(Authority::Unplaced),
+            #[cfg(windows)]
+            None if chain.end == crate::sys::ancestry::ChainEnd::Unverified => {
+                Some(Authority::Unplaced)
+            }
             None => None,
         })
     }
@@ -152,8 +199,11 @@ impl Placement {
     }
 }
 
-async fn connection(hub: &Arc<Hub>, stream: UnixStream, pid: Option<i32>) {
+async fn connection(hub: &Arc<Hub>, stream: Stream, pid: Option<i32>) {
+    #[cfg(unix)]
     let (read, writer) = stream.into_split();
+    #[cfg(windows)]
+    let (read, writer) = tokio::io::split(stream);
     let mut writer = writer;
     let mut reader = BufReader::new(read);
     let mut placement: Option<Placement> = None;
@@ -224,7 +274,7 @@ async fn connection(hub: &Arc<Hub>, stream: UnixStream, pid: Option<i32>) {
 /// then, with the acceptance on the wire: the hub may end at once, and the caller still reads it. A
 /// caller gone before the reply was written is not stopped for. Whether it was written.
 async fn answer(
-    writer: &mut OwnedWriteHalf,
+    writer: &mut (impl AsyncWrite + Unpin),
     reply: &Response,
     stop: Option<impl FnOnce()>,
 ) -> bool {
@@ -245,8 +295,8 @@ async fn follow(
     hub: &Arc<Hub>,
     id: u64,
     params: serde_json::Value,
-    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
-    writer: &mut OwnedWriteHalf,
+    reader: &mut BufReader<impl AsyncRead + Unpin>,
+    writer: &mut (impl AsyncWrite + Unpin),
 ) {
     let params: EventsParams = match serde_json::from_value(params) {
         Ok(p) => p,
@@ -302,7 +352,12 @@ async fn follow(
     }
 }
 
-async fn emit(writer: &mut OwnedWriteHalf, id: u64, event: &EventRecord, last: &mut i64) -> bool {
+async fn emit(
+    writer: &mut (impl AsyncWrite + Unpin),
+    id: u64,
+    event: &EventRecord,
+    last: &mut i64,
+) -> bool {
     *last = event.id;
     let item = serde_json::to_value(event).unwrap_or_default();
     send(writer, &Response::item(id, item)).await
@@ -312,11 +367,13 @@ async fn emit(writer: &mut OwnedWriteHalf, id: u64, event: &EventRecord, last: &
 mod tests {
     use super::*;
     use crate::sys::fs::tests::scratch;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     /// The child of [`stale_socket_replaced_live_one_refused`]: binds the socket and exits, leaving
     /// the file behind as a crashed hub would.
     #[test]
+    #[cfg(unix)]
     #[ignore = "run by stale_socket_replaced_live_one_refused as a child process"]
     fn stale_socket_child() {
         let Ok(path) = std::env::var("CATALY_STALE_SOCKET") else {
@@ -327,6 +384,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn stale_socket_replaced_live_one_refused() {
         let dir = scratch("sock");
         let live = dir.join("live.sock");
@@ -380,8 +438,10 @@ mod tests {
     /// acceptance, and `cataly update` reported the stop as held): by then the caller can already
     /// read the whole acceptance. A refusal begins nothing.
     #[tokio::test]
+    #[cfg(unix)]
     async fn an_accepted_stop_begins_only_once_its_answer_is_written() {
         use std::io::Read as _;
+        use tokio::net::UnixStream;
         let (caller, hub_end) = std::os::unix::net::UnixStream::pair().unwrap();
         caller.set_nonblocking(true).unwrap();
         hub_end.set_nonblocking(true).unwrap();
@@ -399,5 +459,32 @@ mod tests {
         let mut began = false;
         assert!(answer(&mut writer, &refused, Some(|| began = true)).await);
         assert!(!began);
+    }
+
+    #[tokio::test]
+    #[cfg(windows)]
+    async fn first_pipe_instance_owns_the_endpoint_and_identifies_its_peer() {
+        let dir = scratch("control-pipe");
+        let path = dir.join("hub.sock");
+        let listener = bind(&path).unwrap();
+        assert!(matches!(bind(&path), Err(BindError::Live)));
+        let (mut caller, mut server) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::try_join!(crate::sys::pipe::connect(&path), accept(&listener))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            crate::sys::peer::check_peer(&server).unwrap().pid,
+            i32::try_from(std::process::id()).ok()
+        );
+        let reply = Response::ok(7, serde_json::Value::Null);
+        let mut accepted = false;
+        assert!(answer(&mut server, &reply, Some(|| accepted = true)).await);
+        assert!(accepted);
+        let mut read = BufReader::new(&mut caller);
+        assert!(
+            matches!(read_line(&mut read).await, Line::Text(t) if t == reply.to_line().trim_end())
+        );
     }
 }

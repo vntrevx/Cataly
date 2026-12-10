@@ -290,6 +290,7 @@ fn ended_well(exit: command::Exit, step: Step) -> Result<(), String> {
         Step::Input => Err(format!(
             "OMP did not exit cleanly after end of input ({exit:?})"
         )),
+        #[cfg(unix)]
         Step::Term => {
             crate::log::warn(
                 "OMP was slow to exit after end of input and ended at TERM",
@@ -297,9 +298,12 @@ fn ended_well(exit: command::Exit, step: Step) -> Result<(), String> {
             );
             Ok(())
         }
+        #[cfg(unix)]
         Step::Kill => Err(format!(
             "OMP did not end after end of input or TERM ({exit:?})"
         )),
+        #[cfg(windows)]
+        Step::Kill => Err(format!("OMP did not end after end of input ({exit:?})")),
     }
 }
 
@@ -440,6 +444,7 @@ mod tests {
 
     /// A slow exit that TERM ended is no failed probe; a failed exit or one that needed KILL is.
     #[test]
+    #[cfg(unix)]
     fn a_slow_exit_ended_at_term_is_no_failure() {
         use command::Exit;
         assert!(ended_well(Exit::Code(0), Step::Input).is_ok());

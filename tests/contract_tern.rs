@@ -3,6 +3,7 @@
 //! hello with the single-use token and the hub controls the session through it. Runs only with
 //! `CATALY_CONTRACT_OMP=1` (`CATALY_CONTRACT_OMP_PATH` selects the executable).
 
+#![cfg(unix)] // these cases use the Tern stand-in's Unix PTY/FIFO and process groups
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

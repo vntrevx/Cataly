@@ -982,10 +982,20 @@ implementation). Reused modules meet sections 9 and 10.3 and have the same tests
 
 ### 11.1 Single binary
 
-One executable per target: `linux-x64`, `linux-arm64`, `darwin-arm64` and `darwin-x64` (the release
-workflow builds static musl binaries for Linux). One extension file, the same for all. Release assets: one
-binary per target, `cataly.ts`, `install.sh`, `SHA256SUMS`, `SHA256SUMS.sig` (IR-02, plus 11.4). Windows
-is not a target: there is no service manager or OMP build path for it in this design.
+One executable per target: `linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64` and `windows-x64`
+(static musl on Linux, native MSVC on Windows). One extension file, the same for all.
+Release assets include the target binaries, `cataly.ts`, `install.sh`, `install.ps1`, `SHA256SUMS`
+and `SHA256SUMS.sig` (IR-02, plus 11.4). Windows uses stock OMP headless, with an optional
+sign-in startup entry rather than a supervisor, and runs on GitHub-hosted `windows-latest`.
+
+On Windows, `%LOCALAPPDATA%\Cataly` contains `bin\cataly.exe`, `versions\<v>` and the atomic
+`current` version record. The stable executable selects the verified version. Activation
+reconciles an owner-only `cataly.ts` copy in OMP's extension folder. Configuration, secrets,
+state and runtime live separately under `%LOCALAPPDATA%\CatalyData`, so uninstall can retain
+them. The owner-only local named pipe uses the same line protocol as the Unix socket; the
+native helper checks the pipe's live ACL before it forwards the extension's launch token.
+Windows job objects own hosted process trees. Tern and isolated empty worker workspaces
+remain Unix-specific.
 
 ### 11.2 Where files live (same rule on Linux and macOS)
 

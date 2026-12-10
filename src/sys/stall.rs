@@ -1,11 +1,12 @@
 //! Liveness (DESIGN 2.2, OJ req. 47): the hub's main loop advances a counter every second; a detector
-//! thread pings the systemd watchdog only while the counter moves, and without a watchdog (launchd, or a
-//! hub started by hand) it ends the process after the stall limit.
+//! thread pings the systemd watchdog only while the counter moves, and without a watchdog (launchd,
+//! Windows or a hub started by hand) it ends the process after the stall limit.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use super::notify::Notifier;
 
 /// The counter the main loop advances.
@@ -63,7 +64,7 @@ impl StallWatch {
 /// Starts the detector thread. `on_stall` runs once, only when no systemd watchdog is armed.
 pub(crate) fn spawn_detector(
     heartbeat: Heartbeat,
-    notifier: Arc<Notifier>,
+    #[cfg(unix)] notifier: Arc<Notifier>,
     limit: Duration,
     tick: Duration,
     on_stall: impl FnOnce() + Send + 'static,
@@ -73,14 +74,20 @@ pub(crate) fn spawn_detector(
         .stack_size(64 * 1024)
         .spawn(move || {
             let mut watch = StallWatch::new(heartbeat.value(), Instant::now(), limit);
+            #[cfg(unix)]
             let mut last_ping: Option<Instant> = None;
+            #[cfg(unix)]
+            let watchdog = notifier.watchdog_interval();
+            #[cfg(windows)]
+            let watchdog: Option<Duration> = None;
             let mut on_stall = Some(on_stall);
             loop {
                 std::thread::sleep(tick);
                 let now = Instant::now();
                 match watch.observe(heartbeat.value(), now) {
                     Liveness::Progress => {
-                        if let Some(every) = notifier.watchdog_interval()
+                        #[cfg(unix)]
+                        if let Some(every) = watchdog
                             && last_ping.is_none_or(|t| now.saturating_duration_since(t) >= every)
                         {
                             notifier.watchdog();
@@ -89,7 +96,7 @@ pub(crate) fn spawn_detector(
                     }
                     Liveness::Quiet => {}
                     Liveness::Stalled => {
-                        if notifier.watchdog_interval().is_none()
+                        if watchdog.is_none()
                             && let Some(stall) = on_stall.take()
                         {
                             stall();
@@ -127,7 +134,8 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let handle = spawn_detector(
             beat.clone(),
-            Arc::new(Notifier::new(None, None)),
+            #[cfg(unix)]
+            Arc::new(Notifier::default()),
             Duration::from_millis(150),
             Duration::from_millis(20),
             move || tx.send(()).unwrap(),
@@ -140,6 +148,7 @@ mod tests {
 
     /// Under systemd (watchdog armed) a stall only stops the pings, so systemd restarts the hub;
     /// the detector never ends the process itself. Without a watchdog (launchd) it does, above.
+    #[cfg(unix)]
     #[test]
     fn under_a_watchdog_a_stall_stops_the_pings_and_leaves_the_restart_to_systemd() {
         use std::os::unix::net::UnixDatagram;

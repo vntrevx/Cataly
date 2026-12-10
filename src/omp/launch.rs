@@ -118,6 +118,14 @@ pub(crate) fn session_env(
     token: &str,
     pins: Vec<(&'static str, String)>,
 ) -> Vec<(String, String)> {
+    #[cfg(windows)]
+    let pins = {
+        let mut pins = pins;
+        if let Ok(exe) = std::env::current_exe() {
+            pins.push(("CATALY_BRIDGE_EXE", exe.display().to_string()));
+        }
+        pins
+    };
     session_env_with(credentials, socket, token, pins, |name| {
         std::env::var(name).ok()
     })

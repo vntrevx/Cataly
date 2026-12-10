@@ -15,7 +15,6 @@
 //!
 //! With voice on, a later run changes only what a voice flag names.
 
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use super::args::Parsed;
@@ -52,6 +51,10 @@ const CHANNEL: &str = "Cataly";
 /// Names Discord gives a new server's voice channel.
 const GENERAL: [&str; 2] = ["General", "일반"];
 const SECTION: &str = "voice";
+#[cfg(unix)]
+const KEY_PROTECTION: &str = "chmod 600";
+#[cfg(windows)]
+const KEY_PROTECTION: &str = "owner-only Windows permissions";
 
 /// What is left for after the owner's yes: a voice channel to create and the text channel, which
 /// is the lead's home channel once the Discord channels are settled.
@@ -110,7 +113,7 @@ pub(super) fn decide(
             items.push(Item::new(
                 "voice",
                 format!(
-                    "not enabled: save your {whose} key in secrets/voice-key (chmod 600), \
+                    "not enabled: save your {whose} key in secrets/voice-key ({KEY_PROTECTION}), \
                      then run `cataly setup --voice on{provider_arg}`{other}; text chat is ready without it"
                 ),
                 false,
@@ -540,18 +543,27 @@ fn default_key(paths: &Paths) -> PathBuf {
 
 fn check_key(path: &Path, whose: &str) -> Result<(), Failure> {
     let shown = path.display();
-    match std::fs::metadata(path) {
-        Ok(m) if !m.is_file() => Err(Failure::Refused(format!(
-            "{shown} is not a file; save your {whose} API key there, then run setup again"
+    #[cfg(unix)]
+    let checked = match std::fs::symlink_metadata(path) {
+        Ok(meta) => crate::sys::fs::check_private_file(path, &meta)
+            .map(|()| true)
+            .map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("cannot inspect {shown}: {e}")),
+    };
+    #[cfg(windows)]
+    let checked = crate::sys::fs::open_checked_private(path)
+        .map(|file| file.is_some())
+        .map_err(|e| e.to_string());
+    match checked {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Failure::Refused(format!(
+            "no voice key: save your {whose} API key in {shown} ({KEY_PROTECTION}), or name another \
+             file with --voice-key-file <path>, then run `cataly setup --voice on` again; voice was \
+             not enabled"
         ))),
-        Ok(m) if m.mode() & 0o077 != 0 => Err(Failure::Refused(format!(
-            "{shown} is open to others; run `chmod 600 {shown}`, then run setup again"
-        ))),
-        Ok(_) => Ok(()),
-        Err(_) => Err(Failure::Refused(format!(
-            "no voice key: save your {whose} API key in {shown} (`chmod 600 {shown}`), or name \
-             another file with --voice-key-file <path>, then run `cataly setup --voice on` again; \
-             voice was not enabled"
+        Err(e) => Err(Failure::Refused(format!(
+            "{e}; save your {whose} API key there with {KEY_PROTECTION}, then run setup again"
         ))),
     }
 }

@@ -58,7 +58,8 @@ check() {
 }
 
 for t in linux-x64:x86_64-unknown-linux-gnu linux-arm64:aarch64-unknown-linux-gnu \
-	darwin-arm64:aarch64-apple-darwin darwin-x64:x86_64-apple-darwin; do
+	darwin-arm64:aarch64-apple-darwin darwin-x64:x86_64-apple-darwin \
+	windows-x64:x86_64-pc-windows-msvc; do
 	check default "${t%%:*}" "${t#*:}"
 	check voice "${t%%:*}" "${t#*:}" --features voice
 done

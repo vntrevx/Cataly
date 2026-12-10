@@ -120,9 +120,13 @@ impl Default for SessionSettings {
 pub(crate) const LEAD_FOLDER: &str = "cataly-lead";
 
 /// Where a new chat session works when `[cataly] cwd` is unset: Cataly's own folder, so its files
-/// and the memory OMP keeps by folder never mix with the home folder's. `None` without `HOME`.
+/// and the memory OMP keeps by folder never mix with the home folder's.
 pub(crate) fn default_lead_cwd() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(LEAD_FOLDER))
+    #[cfg(unix)]
+    const HOME: &str = "HOME";
+    #[cfg(windows)]
+    const HOME: &str = "USERPROFILE";
+    std::env::var_os(HOME).map(|home| PathBuf::from(home).join(LEAD_FOLDER))
 }
 
 /// OMP's spending and time limits: as extra flags they reach every hosted session, the chat too.

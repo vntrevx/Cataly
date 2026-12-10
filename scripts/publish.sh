@@ -4,12 +4,12 @@
 #
 #   sh scripts/publish.sh <version> [--prerelease] [--dry-run] [--notes <file>]
 #
-#   1. The release workflow run for the tag v<version> must have succeeded on this commit. Its four
+#   1. The release workflow run for the tag v<version> must have succeeded on this commit. Its five
 #      artifacts binary-<target> are downloaded and each binary must have the SHA-256 its build job
 #      reported: the check-run annotation "sha256 cataly-<version>-<target>" of the job
 #      "build twice (<target>)", read through the GitHub API.
 #   2. scripts/release.sh signs them into release-local/v<version>, next to the repository. An
-#      existing folder from an earlier run is kept and checked instead: install.sh as in this
+#      existing folder from an earlier run is kept and checked instead: both installers as in this
 #      checkout, every file listed in SHA256SUMS with its hash, the signature against the key in
 #      install.sh, each binary with its reported SHA-256.
 #   3. Two installs, each under `env -i` with its own temporary HOME and XDG_* folders: install.sh
@@ -44,7 +44,7 @@ say() {
 }
 
 repo_slug=vntrevx/Cataly
-targets="linux-x64 linux-arm64 darwin-arm64 darwin-x64"
+targets="linux-x64 linux-arm64 darwin-arm64 darwin-x64 windows-x64"
 usage="usage: sh scripts/publish.sh <version> [--prerelease] [--dry-run] [--notes <file>]"
 [ $# -ge 1 ] || fail "$usage"
 version=$1
@@ -89,6 +89,7 @@ tagged=$(git rev-parse -q --verify "refs/tags/$tag^{commit}") || fail "there is 
 [ "$tagged" = "$commit" ] || fail "HEAD is $commit, not $tag ($tagged); run git checkout $tag"
 key=$(sed -n 's/^RELEASE_KEY="\([0-9a-f]\{64\}\)"$/\1/p' install.sh)
 [ -n "$key" ] || fail "install.sh holds no release key"
+grep -Fxq "\$ReleaseKey = '$key'" install.ps1 || fail "install.ps1 does not hold the same release key as install.sh"
 gh auth status >/dev/null 2>&1 || fail "gh is not logged in; run gh auth login"
 npm whoami >/dev/null 2>&1 || fail "npm is not logged in; run npm login"
 
@@ -201,7 +202,9 @@ else
 	done
 	sh scripts/release.sh "$version" "$@"
 fi
-cmp -s install.sh "$out/install.sh" || fail "$out/install.sh differs from this checkout's install.sh"
+for installer in install.sh install.ps1; do
+	cmp -s "$installer" "$out/$installer" || fail "$out/$installer differs from this checkout's $installer"
+done
 for file in SHA256SUMS SHA256SUMS.sig; do
 	[ -f "$out/$file" ] || fail "$out lacks $file"
 done

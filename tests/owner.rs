@@ -11,17 +11,23 @@
 
 mod support;
 
+#[cfg(unix)]
 use std::process::Command;
+#[cfg(unix)]
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(unix)]
+use serde_json::json;
 use support::TestHub;
 
 /// The head commit of PR `number` in the fixtures.
+#[cfg(unix)]
 fn head(number: u64) -> String {
     format!("{number:040x}")
 }
 
+#[cfg(unix)]
 fn now_ms() -> i64 {
     i64::try_from(
         std::time::SystemTime::now()
@@ -32,19 +38,24 @@ fn now_ms() -> i64 {
     .unwrap()
 }
 
-/// A hub whose OMP is the fake one; `jobs` is appended to the config.
-fn hub_with_fake_omp(jobs: impl Fn(&TestHub) -> String) -> TestHub {
+/// A hub with the supplied jobs. Unix also installs the shell-based fake OMP.
+fn owner_jobs_hub(jobs: impl Fn(&TestHub) -> String) -> TestHub {
     let hub = TestHub::new("");
+    #[cfg(unix)]
     let omp = hub.install_fake("omp");
-    let config = format!("[omp]\npath = \"{}\"\n\n{}", omp.display(), jobs(&hub));
+    let config = jobs(&hub);
+    #[cfg(unix)]
+    let config = format!("[omp]\npath = {}\n\n{config}", support::toml_path(&omp));
     hub.write_config(&config);
     hub
 }
 
+#[cfg(unix)]
 fn gh_json(hub: &TestHub, file: &str, value: &Value) {
     hub.fixture("gh", &format!("{file}.json"), Some(&value.to_string()));
 }
 
+#[cfg(unix)]
 fn pr_row(number: u64, author: &str) -> Value {
     json!({
         "number": number,
@@ -56,6 +67,7 @@ fn pr_row(number: u64, author: &str) -> Value {
 }
 
 /// Fixtures of one open PR with no activity.
+#[cfg(unix)]
 fn quiet_pr(hub: &TestHub, number: u64) {
     let base = format!("repos_o_r_pulls_{number}");
     let sha = head(number);
@@ -85,6 +97,7 @@ fn quiet_pr(hub: &TestHub, number: u64) {
     );
 }
 
+#[cfg(unix)]
 fn comment(id: u64, login: &str, body: &str) -> Value {
     json!({ "id": id, "user": { "login": login }, "body": body,
             "html_url": format!("https://github.com/o/r/pull/1#c{id}") })
@@ -92,10 +105,10 @@ fn comment(id: u64, login: &str, body: &str) -> Value {
 
 #[test]
 fn pr_follower_without_refs_does_not_require_gh() {
-    let mut hub = hub_with_fake_omp(|hub| {
+    let mut hub = owner_jobs_hub(|hub| {
         format!(
-            "[jobs.pr]\nkind = \"pr\"\nenabled = false\ngh = \"{}\"\n",
-            hub.root.join("missing-gh").display()
+            "[jobs.pr]\nkind = \"pr\"\nenabled = false\ngh = {}\n",
+            support::toml_path(&hub.root.join("missing-gh"))
         )
     });
     hub.start();
@@ -106,6 +119,7 @@ fn pr_follower_without_refs_does_not_require_gh() {
 /// Check 7: baseline reports nothing old; a new PR, a review by someone else and a failed check
 /// each produce one event; own and bot comments do not.
 #[test]
+#[cfg(unix)]
 fn github_watch_reports_each_new_thing_once() {
     let mut hub = TestHub::new("");
     let gh = hub.install_fake("gh");
@@ -185,8 +199,9 @@ fn github_watch_reports_each_new_thing_once() {
 }
 
 #[test]
+#[cfg(unix)]
 fn github_skips_only_prs_still_closed_in_this_list() {
-    let mut hub = hub_with_fake_omp(|hub| {
+    let mut hub = owner_jobs_hub(|hub| {
         let gh = hub.install_fake("gh");
         format!(
             "[jobs.gh]\nkind = \"github\"\nenabled = false\ngh = \"{}\"\n\
@@ -243,6 +258,7 @@ fn github_skips_only_prs_still_closed_in_this_list() {
 }
 
 /// What the change probe answers for one quiet open pull request with `reviews` reviews.
+#[cfg(unix)]
 fn probed(reviews: u64) -> Value {
     json!({ "pullRequest": {
         "state": "OPEN", "merged": false, "headRefOid": "h", "updatedAt": "t",
@@ -254,8 +270,9 @@ fn probed(reviews: u64) -> Value {
 }
 
 /// A github job following two open pull requests of `o/r`, with fake `gh`.
+#[cfg(unix)]
 fn two_open_prs() -> TestHub {
-    let hub = hub_with_fake_omp(|hub| {
+    let hub = owner_jobs_hub(|hub| {
         let gh = hub.install_fake("gh");
         format!(
             "[jobs.gh]\nkind = \"github\"\nenabled = false\ngh = \"{}\"\n\
@@ -271,6 +288,7 @@ fn two_open_prs() -> TestHub {
 }
 
 /// One tick of the job `gh`: its event kinds and how many times it started `gh`.
+#[cfg(unix)]
 fn counted_tick(hub: &TestHub) -> (Vec<String>, usize) {
     hub.fixture("gh", "calls.log", None);
     let kinds = hub.tick("gh");
@@ -282,6 +300,7 @@ fn counted_tick(hub: &TestHub) -> (Vec<String>, usize) {
 /// the list and the probe, whatever the number of pull requests. A pull request the probe sees
 /// changed is read in full (six calls), and what is new there is reported as ever.
 #[test]
+#[cfg(unix)]
 fn an_unchanged_open_pr_costs_no_gh_call_of_its_own() {
     let mut hub = two_open_prs();
     // The probe asks about the followed pull requests in the order of their keys.
@@ -314,6 +333,7 @@ fn an_unchanged_open_pr_costs_no_gh_call_of_its_own() {
 /// Without an answer from the change probe every open pull request is read in full, as before
 /// there was a probe, and the probe is left alone for a while.
 #[test]
+#[cfg(unix)]
 fn a_failed_change_probe_leaves_every_open_pr_read_in_full() {
     let mut hub = two_open_prs();
     hub.start();
@@ -340,6 +360,7 @@ fn a_failed_change_probe_leaves_every_open_pr_read_in_full() {
     assert!(hub.stop().success());
 }
 
+#[cfg(unix)]
 fn usage(percent: u32, resets_at_ms: i64) -> String {
     json!({
         "generatedAt": now_ms(),
@@ -353,9 +374,9 @@ fn usage(percent: u32, resets_at_ms: i64) -> String {
 
 /// Check 8: a band rise warns once per level, and a fall below every level says so once.
 #[test]
+#[cfg(unix)]
 fn quota_warns_once_per_level_and_recovers_once() {
-    let mut hub =
-        hub_with_fake_omp(|_| "[jobs.q]\nkind = \"quota\"\nenabled = false\n".to_string());
+    let mut hub = owner_jobs_hub(|_| "[jobs.q]\nkind = \"quota\"\nenabled = false\n".to_string());
     let later = now_ms() + 3_600_000;
     hub.fixture("omp", "usage.json", Some(&usage(50, later)));
     hub.start();
@@ -380,8 +401,9 @@ fn quota_warns_once_per_level_and_recovers_once() {
 /// A limit on its way to run out before its reset warns once in its window; what the job's first
 /// tick finds is recorded, not told.
 #[test]
+#[cfg(unix)]
 fn quota_warns_once_when_a_limit_runs_out_before_its_reset() {
-    let mut hub = hub_with_fake_omp(|_| {
+    let mut hub = owner_jobs_hub(|_| {
         "[jobs.q]\nkind = \"quota\"\nlevels = [99]\nenabled = false\n".to_string()
     });
     // (limit, per cent used, hours until its 5-hour window resets)
@@ -427,8 +449,9 @@ fn quota_warns_once_when_a_limit_runs_out_before_its_reset() {
 /// A login OMP dropped warns once while OMP lists it, and again when it is lost again after it
 /// came back; a login of a provider the job does not watch never warns.
 #[test]
+#[cfg(unix)]
 fn quota_warns_once_for_each_login_omp_dropped() {
-    let mut hub = hub_with_fake_omp(|_| {
+    let mut hub = owner_jobs_hub(|_| {
         "[jobs.q]\nkind = \"quota\"\nproviders = [\"acme\"]\nenabled = false\n".to_string()
     });
     let dropped = |logins: &[(&str, u64)]| {
@@ -484,7 +507,7 @@ fn quota_warns_once_for_each_login_omp_dropped() {
 /// and the hub starts without touching the file.
 #[test]
 fn the_retired_hold_key_is_accepted_with_one_warning() {
-    let mut hub = hub_with_fake_omp(|_| {
+    let mut hub = owner_jobs_hub(|_| {
         "# my quota job\n[jobs.q]\nkind = \"quota\"\nhold = 85 # gate\nenabled = false\n".into()
     });
     let path = hub.config_path();
@@ -504,6 +527,7 @@ fn the_retired_hold_key_is_accepted_with_one_warning() {
     assert!(hub.stop().success());
 }
 
+#[cfg(unix)]
 fn git(dir: &std::path::Path, args: &[&str]) {
     let out = Command::new("git")
         .arg("-C")
@@ -522,6 +546,7 @@ fn git(dir: &std::path::Path, args: &[&str]) {
 /// secret, and alerts again only when the file set changes. (That it never force-pushes is the
 /// backup module's unit test against a remote that moved on.)
 #[test]
+#[cfg(unix)]
 fn backup_refuses_secrets_and_big_files_and_alerts_on_change_only() {
     let mut hub = TestHub::new("");
     let work = hub.root.join("work");
@@ -564,6 +589,7 @@ fn backup_refuses_secrets_and_big_files_and_alerts_on_change_only() {
     assert!(hub.stop().success());
 }
 
+#[cfg(unix)]
 fn git_out(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
     Command::new("git")
         .arg("-C")
@@ -574,6 +600,7 @@ fn git_out(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
 }
 
 /// A hub with fake `omp` and `gh` (first on PATH) and Telegram as its messenger, as setup needs.
+#[cfg(unix)]
 fn backup_sandbox() -> TestHub {
     let mut hub = TestHub::new("");
     let omp = hub.install_fake("omp");
@@ -594,6 +621,7 @@ fn backup_sandbox() -> TestHub {
 /// list and remote, and adds the job. Restore: snapshot, change, restore from a local bare
 /// repository; the store opens (with its migrations) and the config is the one backed up.
 #[test]
+#[cfg(unix)]
 fn home_backup_setup_and_restore() {
     let mut hub = backup_sandbox();
     gh_json(
@@ -672,6 +700,7 @@ fn home_backup_setup_and_restore() {
 /// The scheduled snapshot checks the repository's visibility before every push: refused while it is
 /// public, pushed once it is private again. Returns the bare repository, the config and the event
 /// count of the snapshot.
+#[cfg(unix)]
 fn snapshot_follows_visibility(
     hub: &mut TestHub,
     state: &std::path::Path,
@@ -742,6 +771,7 @@ fn snapshot_follows_visibility(
 
 /// Change (the config is edited, the live store is lost), then restore from the bare repository:
 /// the config is the one backed up and the store opens with the events of the snapshot.
+#[cfg(unix)]
 fn restore_and_open(hub: &mut TestHub, bare: &std::path::Path, config: &str, events: usize) {
     let state = hub.state();
     hub.write_config("# changed\n");
@@ -782,12 +812,12 @@ fn restore_and_open(hub: &mut TestHub, bare: &std::path::Path, config: &str, eve
 #[test]
 fn health_reports_after_two_bad_ticks_and_clears_once() {
     let note = std::cell::RefCell::new(None);
-    let mut hub = hub_with_fake_omp(|hub| {
+    let mut hub = owner_jobs_hub(|hub| {
         let path = hub.root.join("note.md");
         *note.borrow_mut() = Some(path.clone());
         format!(
-            "[health]\nignore = [\"omp\"]\n\n[jobs.h]\nkind = \"health\"\nenabled = false\nfiles = [{{ path = \"{}\", max_age = \"1h\" }}]\n",
-            path.display()
+            "[health]\nignore = [\"omp\"]\n\n[jobs.h]\nkind = \"health\"\nenabled = false\nfiles = [{{ path = {}, max_age = \"1h\" }}]\n",
+            support::toml_path(&path)
         )
     });
     let note = note.into_inner().unwrap();
@@ -824,8 +854,9 @@ fn health_reports_after_two_bad_ticks_and_clears_once() {
 /// Check 12 (fake part): an OMP older than the minimum is named with the minimum in status and
 /// health, and no session start is possible.
 #[test]
+#[cfg(unix)]
 fn old_omp_is_refused_and_health_names_both_versions() {
-    let mut hub = hub_with_fake_omp(|_| String::new());
+    let mut hub = owner_jobs_hub(|_| String::new());
     hub.fixture("omp", "version", Some("19.0.0"));
     hub.start();
     let status = hub.until(Duration::from_secs(10), || {

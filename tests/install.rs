@@ -4,7 +4,9 @@
 //! notice against a fake GitHub. Everything runs in a temporary home and program folder; releases
 //! are signed with a test key handed to the debug binary through `CATALY_RELEASE_KEY`. Higher
 //! versions are real builds of a copy of this crate with the manifest version raised.
+//! The POSIX link/mode and shell scenarios here are complemented by `windows_install.rs`.
 
+#![cfg(unix)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

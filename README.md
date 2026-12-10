@@ -135,7 +135,8 @@ start fresh.
 
 ### Requirements
 
-- Linux or macOS, on x86_64 or arm64 (Apple Silicon and Intel Macs). Windows is not supported.
+- Linux or macOS on x64 or arm64, or 64-bit Windows 11 on x64. Windows uses native
+  `cataly.exe` and stock `omp.exe`; it does not require WSL.
 - [OMP](https://omp.sh) 19.1.1 or newer.
 - A Discord bot (setup walks you through making one), or a Telegram or Slack bot.
 - For the npm and Bun installs: Node.js 18 or newer on `PATH`.
@@ -160,6 +161,19 @@ bun add --global cataly
 signature, and puts `cataly` in `~/.local/bin`. npm and Bun install the same
 binary from the `cataly` package.
 
+On Windows, use `npm install --global cataly` or download `install.ps1` from the
+[latest release](https://github.com/vntrevx/Cataly/releases/latest) and run it from PowerShell:
+
+```powershell
+.\install.ps1
+```
+
+The PowerShell installer verifies the signed release and installs under
+`%LOCALAPPDATA%\Cataly`. Add `%LOCALAPPDATA%\Cataly\bin` to your user `Path` to run
+`cataly` by name, or use the full path to `cataly.exe`. Windows supports
+headless OMP sessions, not Tern-hosted sessions. A Windows SSH worker can run with
+a normal checkout but does not offer isolated empty workspaces.
+
 ### First setup
 
 ```sh
@@ -168,8 +182,10 @@ cataly setup
 
 Setup asks for your bot token and prints an invite link, then sets up the rest:
 your home room `#cataly`, the status room `#cataly-ops`, the model, approval
-buttons, the default jobs, and a user service (a systemd user unit on Linux, a
-launchd agent on macOS) that starts the hub. Then write in `#cataly`.
+buttons and the default jobs. To start automatically, Cataly uses systemd on Linux
+and launchd on macOS; on Windows its opt-in startup entry runs at user sign-in
+(`cataly install --service`). You can also run `cataly hub` in a terminal.
+Then write in `#cataly`.
 
 On a new Discord setup, Cataly enables voice if you supply a private OpenAI key
 file (`secrets/voice-key`, mode `600`). Calls use that key, with default daily

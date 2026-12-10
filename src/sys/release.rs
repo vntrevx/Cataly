@@ -4,6 +4,7 @@
 
 use std::cmp::Ordering;
 use std::fmt;
+#[cfg(unix)]
 use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
@@ -28,6 +29,8 @@ pub(crate) const TARGET: &str = if cfg!(all(target_os = "linux", target_arch = "
     "darwin-arm64"
 } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
     "darwin-x64"
+} else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+    "windows-x64"
 } else {
     "unsupported"
 };
@@ -356,8 +359,10 @@ pub(crate) fn unhex(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// The release target an executable's first bytes `head` belong to: 64-bit little-endian ELF or
-/// Mach-O, x86-64 or arm64.
+/// Bounded prefix for format checks. PE locates its header through the DOS stub.
+pub(crate) const FORMAT_HEAD_MAX: usize = if cfg!(windows) { 64 * 1024 } else { 64 };
+
+/// The release target an executable's first bytes `head` belong to.
 fn format_of(head: &[u8]) -> Option<&'static str> {
     let elf = head.get(..4) == Some(b"\x7fELF".as_slice())
         && head.get(4) == Some(&2)
@@ -375,13 +380,31 @@ fn format_of(head: &[u8]) -> Option<&'static str> {
             [0x07, 0x00, 0x00, 0x01] => Some("darwin-x64"),
             _ => None,
         }
+    } else if head.starts_with(b"MZ") {
+        let pe = usize::try_from(u32::from_le_bytes(head.get(60..64)?.try_into().ok()?)).ok()?;
+        let header = head.get(pe..)?.get(..26)?;
+        if pe < 64 || !header.starts_with(b"PE\0\0\x64\x86") {
+            return None;
+        }
+        let optional_size = u16::from_le_bytes(header.get(20..22)?.try_into().ok()?);
+        let flags = u16::from_le_bytes(header.get(22..24)?.try_into().ok()?);
+        if optional_size < 112
+            || head
+                .get(pe..)?
+                .get(..24 + usize::from(optional_size))
+                .is_none()
+            || flags & 0x2002 != 0x0002
+            || header.get(24..26)? != b"\x0b\x02"
+        {
+            return None;
+        }
+        Some("windows-x64")
     } else {
         None
     }
 }
 
-/// The executable format of this host (IR req. 23): ELF 64-bit on Linux, Mach-O 64-bit on macOS,
-/// for this binary's CPU. `head` is the file's first bytes.
+/// The executable format of this host (IR req. 23), for this binary's CPU.
 pub(crate) fn check_format(head: &[u8]) -> Result<(), String> {
     if format_of(head) == Some(TARGET) {
         Ok(())
@@ -391,6 +414,7 @@ pub(crate) fn check_format(head: &[u8]) -> Result<(), String> {
 }
 
 /// SHA-256 of a file, read in pieces, refusing more than `cap` bytes.
+#[cfg(unix)]
 pub(crate) fn sha256_file(path: &Path, cap: u64) -> Result<String, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
@@ -739,11 +763,27 @@ mod tests {
             head
         };
         let macho = |cpu: u8| vec![0xcf, 0xfa, 0xed, 0xfe, cpu, 0, 0, 1];
+        let mut pe = vec![0; 0x80 + 24 + 112];
+        pe[..2].copy_from_slice(b"MZ");
+        pe[60] = 0x80;
+        pe[0x80..0x86].copy_from_slice(b"PE\0\0\x64\x86");
+        pe[0x80 + 20] = 112;
+        pe[0x80 + 22] = 2;
+        pe[0x80 + 24..0x80 + 26].copy_from_slice(b"\x0b\x02");
+        assert_eq!(format_of(&pe[..64]), None);
+        assert_eq!(format_of(&pe[..pe.len() - 1]), None);
+        let mut dll = pe.clone();
+        dll[0x80 + 23] = 0x20;
+        assert_eq!(format_of(&dll), None);
+        let mut other_machine = pe.clone();
+        other_machine[0x80 + 4..0x80 + 6].copy_from_slice(b"\x64\xaa");
+        assert_eq!(format_of(&other_machine), None);
         let heads = [
             ("linux-x64", elf(0x3e)),
             ("linux-arm64", elf(0xb7)),
             ("darwin-arm64", macho(0x0c)),
             ("darwin-x64", macho(0x07)),
+            ("windows-x64", pe),
         ];
         for (target, head) in &heads {
             assert_eq!(format_of(head), Some(*target));
@@ -753,7 +793,7 @@ mod tests {
         assert_eq!(format_of(&elf(0x28)), None);
         assert!(check_format(b"#!/bin/sh\n").is_err());
         let own = std::fs::read(std::env::current_exe().unwrap()).unwrap();
-        check_format(own.get(..64).unwrap()).unwrap();
+        check_format(&own[..own.len().min(FORMAT_HEAD_MAX)]).unwrap();
     }
 
     #[test]

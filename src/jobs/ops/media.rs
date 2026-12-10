@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use super::render::{BANNER, BANNER_STEM, THUMB, THUMB_STEM};
 use crate::config::ops::OpsSettings;
+use crate::sys::fs::{FsError, read_bounded};
 
 /// The largest image uploaded: 8 MiB, under Discord's 10 MiB upload limit.
 pub(crate) const MAX_BYTES: u64 = 8 << 20;
@@ -63,31 +64,52 @@ pub(crate) struct Image {
     digest: String,
 }
 
-/// What the files `[ops]` names are on disk, without reading them: each one's device, inode,
-/// length and modification time. An unchanged pair is not read again.
+/// What the files `[ops]` names are on disk, without reading their bytes: each one's volume,
+/// identity, length and times. An unchanged pair is not read again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Stamp([Option<(PathBuf, Option<[u64; 5]>)>; 2]);
 
 impl Stamp {
     pub(crate) fn of(settings: &OpsSettings) -> Self {
-        use std::os::unix::fs::MetadataExt;
         let one = |file: &Option<PathBuf>| {
             let file = file.as_deref()?;
-            let found = expand(file)
-                .and_then(|path| std::fs::metadata(path).ok())
-                .map(|m| {
-                    [
-                        m.dev(),
-                        m.ino(),
-                        m.len(),
-                        m.mtime().cast_unsigned(),
-                        m.mtime_nsec().cast_unsigned(),
-                    ]
-                });
+            let found = expand(file).as_deref().and_then(file_stamp);
             Some((file.to_path_buf(), found))
         };
         Self([one(&settings.banner), one(&settings.thumbnail)])
     }
+}
+
+#[cfg(unix)]
+fn file_stamp(path: &Path) -> Option<[u64; 5]> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let m = std::fs::metadata(path).ok()?;
+    Some([
+        m.dev(),
+        m.ino(),
+        m.len(),
+        m.mtime().cast_unsigned(),
+        m.mtime_nsec().cast_unsigned(),
+    ])
+}
+
+#[cfg(windows)]
+fn file_stamp(path: &Path) -> Option<[u64; 5]> {
+    // Ask the opened file, not a pathname or timestamp alone: a replacement on the same
+    // volume can have the same size and timestamps without being the same file.
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let info = winapi_util::file::information(&file).ok()?;
+    Some([
+        info.volume_serial_number(),
+        info.file_index(),
+        file.metadata().ok()?.len(),
+        info.last_write_time()?,
+        info.creation_time()?,
+    ])
 }
 
 /// The panel's banner and the alerts' thumbnail.
@@ -199,30 +221,69 @@ fn image(
 
 /// The bytes of a PNG or JPEG file of at most [`MAX_BYTES`].
 fn read(file: &Path) -> Result<(Format, Vec<u8>), String> {
-    let file = expand(file).ok_or("HOME is not set to an absolute path")?;
+    let path = expand(file).ok_or(if cfg!(windows) {
+        "neither HOME nor USERPROFILE is set to an absolute path"
+    } else {
+        "HOME is not set to an absolute path"
+    })?;
     // A link to the owner's image is theirs too, so the link is followed.
-    let before = std::fs::metadata(&file).map_err(|e| e.kind().to_string())?;
+    let before = std::fs::metadata(&path).map_err(|e| e.kind().to_string())?;
     if !before.is_file() {
         return Err("not a regular file".into());
     }
     if before.len() > MAX_BYTES {
         return Err(format!("larger than {} MiB", MAX_BYTES >> 20));
     }
-    let bytes = std::fs::read(&file).map_err(|e| e.kind().to_string())?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_BYTES {
-        return Err(format!("larger than {} MiB", MAX_BYTES >> 20));
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed());
     }
+    let file = options.open(&path).map_err(|e| e.kind().to_string())?;
+    let meta = file.metadata().map_err(|e| e.kind().to_string())?;
+    let regular = meta.is_file();
+    #[cfg(windows)]
+    let regular = regular
+        && winapi_util::file::typ(&file)
+            .map_err(|e| e.kind().to_string())?
+            .is_disk();
+    if !regular {
+        return Err("not a regular file".into());
+    }
+    let bytes = read_bounded(&path, file, meta.len(), MAX_BYTES).map_err(|e| match e {
+        FsError::TooLarge { .. } => format!("larger than {} MiB", MAX_BYTES >> 20),
+        FsError::Io { source, .. } => source.kind().to_string(),
+        FsError::NotPrivate { .. } => e.to_string(),
+    })?;
     let format = Format::of(&bytes).ok_or("not a PNG or JPEG image")?;
     Ok((format, bytes))
 }
 
+fn home() -> Option<PathBuf> {
+    #[cfg(unix)]
+    let home = std::env::var_os("HOME");
+    #[cfg(windows)]
+    let home = ["HOME", "USERPROFILE"]
+        .into_iter()
+        .find_map(|var| std::env::var_os(var).filter(|dir| Path::new(dir).is_absolute()));
+    home.map(PathBuf::from)
+}
+
 /// `~/…` from the hub's home folder; every other path as it is.
 fn expand(path: &Path) -> Option<PathBuf> {
-    let Some(rest) = path.to_str().and_then(|p| p.strip_prefix("~/")) else {
+    let rest = path.to_str().and_then(|p| {
+        let rest = p.strip_prefix("~/");
+        #[cfg(windows)]
+        let rest = rest.or_else(|| p.strip_prefix("~\\"));
+        rest
+    });
+    let Some(rest) = rest else {
         return Some(path.to_path_buf());
     };
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    Some(home.join(rest))
+    Some(home()?.join(rest))
 }
 
 #[cfg(test)]
@@ -322,11 +383,46 @@ mod tests {
     }
 
     #[test]
+    fn replacing_the_image_with_the_same_size_and_mtime_invalidates_the_stamp() {
+        let dir = scratch("ops-media-replace");
+        let banner = write(&dir, "banner.jpg", b"\xFF\xD8\xFFold");
+        let settings = settings(Some(&banner), None);
+        let original = Stamp::of(&settings);
+        assert_eq!(original, Stamp::of(&settings));
+
+        let replacement = write(&dir, "next.jpg", b"\xFF\xD8\xFFnew");
+        let meta = std::fs::metadata(&banner).unwrap();
+        let times = std::fs::FileTimes::new().set_modified(meta.modified().unwrap());
+        #[cfg(windows)]
+        let times = {
+            use std::os::windows::fs::FileTimesExt as _;
+
+            times.set_created(meta.created().unwrap())
+        };
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+        std::fs::rename(replacement, banner).unwrap();
+
+        assert_ne!(original, Stamp::of(&settings));
+        let (loaded, complaints) = Media::load(&settings);
+        assert!(complaints.is_empty(), "{complaints:?}");
+        assert_eq!(loaded.banner.bytes.as_ref(), b"\xFF\xD8\xFFnew");
+    }
+
+    #[test]
     fn a_tilde_path_is_from_the_hub_s_home() {
-        let home = std::env::var_os("HOME").map(PathBuf::from);
         assert_eq!(
             expand(Path::new("~/skin/b.jpg")),
-            home.map(|h| h.join("skin/b.jpg"))
+            home().map(|h| h.join("skin/b.jpg"))
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            expand(Path::new(r"~\skin\b.jpg")),
+            home().map(|h| h.join(r"skin\b.jpg"))
         );
         assert_eq!(
             expand(Path::new("/srv/b.jpg")),

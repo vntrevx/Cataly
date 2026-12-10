@@ -49,7 +49,7 @@ async fn workspace(link: &Link, key: &str, token: &str, root_id: &str) -> Result
         .await?;
     let location: Location = serde_json::from_value(answer)
         .map_err(|e| format!("invalid worker workspace reply: {e}"))?;
-    if !Path::new(&location.cwd).is_absolute() {
+    if !link.path_is_absolute(&location.cwd) {
         return Err("the worker did not return an absolute workspace path".into());
     }
     Ok(location.cwd)

@@ -2,8 +2,7 @@
 //! group and forum topic by long polling, marks them seen, and posts answers as replies in place.
 //!
 //! - Start (TELE req. 16-17): the token must name a bot with a positive ID and no webhook may be set
-//!   (it is never changed); the poll state must be writable; state is bound to (bot, owner). Telegram
-//!   intake refuses to start on Windows (owner decision 4).
+//!   (it is never changed); the poll state must be writable and is bound to (bot, owner).
 //! - Poll (TELE req. 18-23): at most 100 new or edited messages, a 25 s wait, the next poll at once.
 //!   The saved offset is sent only while the last non-empty batch is under 24 hours old by the local
 //!   clock; a replay guard of the handed-off message identities in the latest batch (at most 100)
@@ -692,15 +691,8 @@ pub(crate) async fn run<T: Runtime>(
     env: Arc<Env<T>>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let off = |c: &Config| {
-        if !c.telegram.intake() {
-            Some("set [telegram] owner to start intake".into())
-        } else if cfg!(windows) {
-            Some("Telegram intake is not available on Windows".into())
-        } else {
-            None
-        }
-    };
+    let off =
+        |c: &Config| (!c.telegram.intake()).then(|| "set [telegram] owner to start intake".into());
     let (task, stop) = (Arc::clone(&shared), shutdown.clone());
     let events = Arc::clone(&env.events);
     intake::supervise(

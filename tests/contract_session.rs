@@ -33,9 +33,11 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+#[cfg(unix)]
+use support::LeadBridge;
 use support::contract::{enabled, installed_omp};
 use support::model::{CONTEXT_WINDOW, FakeModel, models_yml};
-use support::{LeadBridge, TestHub};
+use support::{TestHub, toml_path};
 
 const CASE: Duration = Duration::from_secs(30);
 
@@ -404,11 +406,11 @@ fn lead_hub(sandbox: &Sandbox, model: &str, extra: &str) -> TestHub {
 
 /// The lead's config with stock OMP; without `cwd` the lead's default folder is the hub's home.
 fn lead_config(model: &str, cwd: Option<&Path>, extra: &str) -> String {
-    let cwd = cwd.map_or_else(String::new, |c| format!("cwd = \"{}\"\n", c.display()));
+    let cwd = cwd.map_or_else(String::new, |c| format!("cwd = {}\n", toml_path(c)));
     format!(
-        "[omp]\npath = \"{}\"\n[sessions]\nextra_flags = [\"--no-skills\", \"--no-rules\", \"--no-context-files\"]\n\
+        "[omp]\npath = {}\n[sessions]\nextra_flags = [\"--no-skills\", \"--no-rules\", \"--no-context-files\"]\n\
          [lead]\nmodel = \"{model}\"\n{cwd}{extra}",
-        installed_omp().display(),
+        toml_path(&installed_omp()),
     )
 }
 
@@ -738,6 +740,9 @@ fn model_selectors_are_verified_against_stock_omp() {
     // wrapper around stock OMP loads only that file in a session's rpc-ui process (not the probe).
     let run = |selector: &str, old: Option<&Path>| {
         let mut hub = lead_hub(&sandbox, selector, "");
+        #[cfg(windows)]
+        let _ = old; // no old-extension injection wrapper on Windows
+        #[cfg(unix)]
         if let Some(old) = old {
             let real = installed_omp();
             let wrapper = sandbox.root.join("omp-old-bridge");
@@ -756,8 +761,8 @@ fn model_selectors_are_verified_against_stock_omp() {
             )
             .unwrap();
             let config = lead_config(selector, Some(&sandbox.root.join("work")), "").replace(
-                &format!("path = \"{}\"", real.display()),
-                &format!("path = \"{}\"", wrapper.display()),
+                &format!("path = {}", toml_path(&real)),
+                &format!("path = {}", toml_path(&wrapper)),
             );
             hub.write_config(&config);
         }
@@ -792,23 +797,26 @@ fn model_selectors_are_verified_against_stock_omp() {
         check.contains("thinking high requested, OMP reports medium"),
         "{clamped}"
     );
-    // The extension as it was before the capability: the same bridge without it in its hello.
-    let current = TestHub::new("").command(&["extension"]).output().unwrap();
-    let current = String::from_utf8(current.stdout).unwrap();
-    let older = current.replacen("...ids, ...caps, ", "...ids, ", 1);
-    assert_ne!(older, current, "the hello changed shape");
-    let old = sandbox.root.join("old-cataly.ts");
-    std::fs::write(&old, older).unwrap();
-    let unverified = run("fake/primary:high", Some(&old));
-    assert_eq!(
-        unverified["session"]["input_blocked"], false,
-        "{unverified}"
-    );
-    let check = unverified["model_check"].as_str().unwrap_or_default();
-    assert!(
-        check.starts_with("model unverified") && check.contains("older than the hub"),
-        "{unverified}"
-    );
+    #[cfg(unix)]
+    {
+        // The Unix wrapper injects the extension as it was before the capability.
+        let current = TestHub::new("").command(&["extension"]).output().unwrap();
+        let current = String::from_utf8(current.stdout).unwrap();
+        let older = current.replacen("...ids, ...caps, ", "...ids, ", 1);
+        assert_ne!(older, current, "the hello changed shape");
+        let old = sandbox.root.join("old-cataly.ts");
+        std::fs::write(&old, older).unwrap();
+        let unverified = run("fake/primary:high", Some(&old));
+        assert_eq!(
+            unverified["session"]["input_blocked"], false,
+            "{unverified}"
+        );
+        let check = unverified["model_check"].as_str().unwrap_or_default();
+        assert!(
+            check.starts_with("model unverified") && check.contains("older than the hub"),
+            "{unverified}"
+        );
+    }
 }
 
 #[test]
@@ -985,6 +993,7 @@ fn a_refusal_fallback_ends_at_the_next_turn() {
 
 /// Loads the installed bridge through a counting proxy of OMP's extension API and records what it
 /// registered, the entries it wrote and its own load cost (import plus factory) inside OMP.
+#[cfg(unix)]
 const PROBE: &str = r#"import { writeFileSync } from "node:fs";
 export default async function probe(pi: any) {
 	const seen = { on: [] as string[], tools: [] as string[], entries: [] as string[], loadMs: 0 };
@@ -1007,12 +1016,14 @@ export default async function probe(pi: any) {
 }
 "#;
 
+#[cfg(unix)]
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(f64::total_cmp);
     v[v.len() / 2]
 }
 
 /// One prompt through an ordinary (non-Cataly) session; returns once OMP has exited.
+#[cfg(unix)]
 fn ordinary_turn(mut omp: Rpc) {
     let p =
         omp.send(json!({"type": "prompt", "message": "hello", "streamingBehavior": "followUp"}));
@@ -1021,12 +1032,14 @@ fn ordinary_turn(mut omp: Rpc) {
 }
 
 /// OMP runs in which the bridge's load cost is measured; the bound applies to the fastest.
+#[cfg(unix)]
 const LOAD_RUNS: usize = 7;
 
 /// Acceptance check 11 and the bridge contract case (PATCH-12 "bridge load and inert behaviour"):
 /// in an ordinary OMP session the installed bridge registers only the session start and switch
 /// handlers, writes nothing and never connects; its own load cost inside OMP is measured, and OMP's
 /// start-up with and without the link.
+#[cfg(unix)] // probes a Unix listener and moves its installed symlink
 #[test]
 fn bridge_in_stock_omp() {
     if !enabled() {
@@ -1123,6 +1136,7 @@ fn bridge_in_stock_omp() {
 
 /// OMP start-up (spawn to `ready`) medians, interleaved: with the bridge link; with only an empty
 /// extension (OMP's own cost of loading any extension); with no extension at all.
+#[cfg(unix)]
 fn startup_medians(
     sandbox: &Sandbox,
     link: &Path,
@@ -1267,6 +1281,7 @@ fn a_saved_legacy_tool_denial_blocks_the_renamed_tool() {
 }
 
 /// Public renames must neither duplicate work nor broaden an authenticated session's role.
+#[cfg(unix)] // uses the shell OMP and its synthetic bridge reconnect key
 #[test]
 fn bridge_aliases_share_work_open_and_report_paths() {
     let mut hub = TestHub::new("");
@@ -1337,6 +1352,7 @@ fn bridge_aliases_share_work_open_and_report_paths() {
     alias_warnings(&hub);
 }
 
+#[cfg(unix)]
 fn reports_keep_alias_authority(hub: &TestHub, bridge: &mut LeadBridge) {
     let status = bridge.call(
         "bridge.tool",
@@ -1384,6 +1400,7 @@ fn reports_keep_alias_authority(hub: &TestHub, bridge: &mut LeadBridge) {
     assert_eq!(texts, ["Canonical report", "Legacy report"]);
 }
 
+#[cfg(unix)]
 fn alias_warnings(hub: &TestHub) {
     let log = std::fs::read_to_string(hub.state().join("logs/hub.log")).unwrap();
     let warnings: Vec<Value> = log

@@ -20,18 +20,33 @@ const CHANNEL: &str = "123456789012345678";
 const TOKEN: &str = "test-token-not-real";
 
 fn config(hub: &TestHub, discord: &FakeDiscord, jobs: &[(&str, &str)]) -> String {
-    let omp = hub.install_fake("omp");
+    #[cfg(unix)]
+    let omp = format!(
+        "[omp]\npath = {}\n\n",
+        support::toml_path(&hub.install_fake("omp"))
+    );
+    #[cfg(windows)]
+    let omp = "";
     let token = hub.private_file("discord-token", TOKEN);
     let mut text = format!(
-        "[omp]\npath = \"{}\"\n\n[discord]\ntoken_file = \"{}\"\napi_base = \"{}\"\n\n[outgoing]\nbanned_characters = [\"\u{2014}\"]\n\n[destinations.chan]\nkind = \"discord\"\nchannel = \"{CHANNEL}\"\n\n",
-        omp.display(),
-        token.display(),
+        "{omp}[discord]\ntoken_file = {}\napi_base = \"{}\"\n\n[outgoing]\nbanned_characters = [\"\u{2014}\"]\n\n[destinations.chan]\nkind = \"discord\"\nchannel = \"{CHANNEL}\"\n\n",
+        support::toml_path(&token),
         discord.base()
     );
     for (name, says) in jobs {
+        #[cfg(unix)]
+        let argv = serde_json::json!(["printf", "%s", says]);
+        #[cfg(windows)]
+        let argv = serde_json::json!([
+            "bun",
+            "-e",
+            "process.stdout.write(Bun.argv.at(-1))",
+            "--",
+            says
+        ]);
         text.push_str(&support::probe(
             name,
-            &format!(r#"["printf", "%s", "{says}"]"#),
+            &argv.to_string(),
             "destinations = [\"chan\"]\n",
         ));
     }

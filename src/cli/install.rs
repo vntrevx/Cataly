@@ -4,6 +4,7 @@
 //! its own exit status: done, held (nothing changed), switched back, needs attention.
 
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,7 @@ use super::client::{Client, ClientError};
 use super::{Failure, exit, out, owner_language};
 use crate::config::{Config, Language};
 use crate::proto::{Status, method};
+#[cfg(unix)]
 use crate::sys::command::{KILL_GRACE, Output, Spec};
 use crate::sys::install::{self as layout_ops, Layout, Staged};
 use crate::sys::lock::{self, HubLock, LockOutcome};
@@ -295,7 +297,12 @@ fn path_note(l: &Layout) {
     let dir = l.command.parent().map_or_default(Path::to_path_buf);
     let on_path =
         std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d == dir));
-    if !on_path {
+    if !on_path && cfg!(windows) {
+        out::line(&format!(
+            "note: {} is not on PATH; add it to your user PATH to run `cataly` by name",
+            dir.display()
+        ));
+    } else if !on_path {
         out::line(&format!(
             "note: {} is not on PATH; add it in your shell profile to run `cataly` by name",
             dir.display()
@@ -316,7 +323,18 @@ async fn install(p: &Parsed, paths: &Paths, say: Say) -> Outcome {
         Ok(l) => l,
         Err(e) => return Outcome::Held(e),
     };
+    #[cfg(windows)]
+    if l.package.is_some() {
+        return Outcome::Held(
+            "this executable belongs to a package; use install.ps1 for a native installation"
+                .into(),
+        );
+    }
     // A foreign file at a link path refuses before anything, the program folder included, exists.
+    #[cfg(windows)]
+    if let Err(e) = program_separate(&l, paths) {
+        return Outcome::Held(e);
+    }
     if let Err(e) = layout_ops::check_links(&l) {
         return Outcome::Held(e);
     }
@@ -623,8 +641,15 @@ fn hub_gone(paths: &Paths) -> bool {
     match lock::is_held(&paths.lock_file()) {
         Ok(held) => !held,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::symlink_metadata(&paths.socket)
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            #[cfg(windows)]
+            {
+                matches!(Client::connect(&paths.socket), Err(ClientError::NoHub))
+            }
+            #[cfg(unix)]
+            {
+                std::fs::symlink_metadata(&paths.socket)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            }
         }
         Err(_) => false,
     }
@@ -769,6 +794,7 @@ async fn preflight(candidate: &Path, paths: &Paths) -> Outcome {
 /// Starts the hub through the user service Cataly created, else detached from the runtime, and
 /// waits for it.
 async fn start_and_wait(l: &Layout, paths: &Paths, version: &str, say: Say) -> Result<(), String> {
+    #[cfg(unix)]
     if l.service_marker().exists() {
         rewrite_service(l, version).await?;
         crate::sys::service::start().await?;
@@ -784,6 +810,25 @@ async fn start_and_wait(l: &Layout, paths: &Paths, version: &str, say: Say) -> R
             .spawn()
             .map_err(|e| say.hub_not_started(&e.to_string()))?;
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::Stdio;
+
+        layout_ops::sync_runtime(l)?;
+        if l.service_marker().exists() {
+            crate::sys::service::start_registered(l)?;
+        } else {
+            std::process::Command::new(l.hub_command())
+                .arg("hub")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+                .spawn()
+                .map_err(|e| say.hub_not_started(&e.to_string()))?;
+        }
+    }
     let deadline = Instant::now() + START_WAIT;
     while Instant::now() < deadline {
         if hub_version(paths).as_deref() == Some(version) {
@@ -795,9 +840,11 @@ async fn start_and_wait(l: &Layout, paths: &Paths, version: &str, say: Say) -> R
 }
 
 /// How long `version`'s binary may take to rewrite the service definition.
+#[cfg(unix)]
 const REFRESH_WAIT: Duration = Duration::from_secs(60);
 /// What that binary needs to find this user's files and service manager, besides the variables
 /// every child gets.
+#[cfg(unix)]
 const REFRESH_ENV: [&str; 7] = [
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
@@ -811,6 +858,7 @@ const REFRESH_ENV: [&str; 7] = [
 /// Has `version`'s own binary rewrite the service definition and the manager reload it, so the
 /// hub starts with the definition that version writes. A binary from before `service refresh`
 /// keeps the definition as it is.
+#[cfg(unix)]
 async fn rewrite_service(l: &Layout, version: &str) -> Result<(), String> {
     let binary = l.binary_of(version);
     if !release::candidate_report(&binary).await?.service_refresh {
@@ -919,6 +967,12 @@ async fn package_update(
         return Outcome::Done(say.up_to_date(current, &release.tag));
     }
     let version = release.version.to_string();
+    if cfg!(windows) {
+        return Outcome::Held(format!(
+            "Windows cannot replace this running package executable; stop Cataly and run `{}`",
+            manager.install_hint(&version)
+        ));
+    }
     let answering = hub_version(paths).is_some();
     let running = answering && !p.flag("--no-restart");
     let closed = if running {
@@ -1091,6 +1145,13 @@ async fn rollback(p: &Parsed, paths: &Paths, say: Say) -> Outcome {
         Ok(g) => g,
         Err(o) => return o,
     };
+    #[cfg(windows)]
+    if l.package.is_none()
+        && let Err(e) = layout_ops::check_links(&l)
+            .and_then(|()| layout_ops::settle_records(&l, None).map(drop))
+    {
+        return Outcome::Held(e);
+    }
     if let Some(manager) = l.package.as_ref().and_then(|p| p.manager.as_ref()) {
         return Outcome::Held(
             say.package_keeps_no_previous(manager.name(), &manager.install_hint("<version>")),
@@ -1168,23 +1229,91 @@ async fn uninstall(p: &Parsed, paths: &Paths) -> Outcome {
         Ok(g) => g,
         Err(o) => return o,
     };
-    if hub_version(paths).is_some() {
+    #[cfg(windows)]
+    if let Err(e) = program_separate(&l, paths) {
+        return Outcome::Held(e);
+    }
+    if hub_version(paths).is_some() || (cfg!(windows) && !hub_gone(paths)) {
         return Outcome::Held("the hub is running; stop it first".into());
     }
+    #[cfg(windows)]
+    let _no_start = if l.package.is_none() {
+        // A starting hub takes this same lock before serving. Keep it until the native
+        // uninstall has published its tombstone, which any later start is required to check.
+        if let Err(e) = crate::sys::fs::ensure_private_dir(&paths.state_dir) {
+            return Outcome::Held(e.to_string());
+        }
+        match lock::acquire(&paths.lock_file()) {
+            Ok(LockOutcome::Acquired(held)) => Some(held),
+            Ok(LockOutcome::Held { .. }) => {
+                return Outcome::Held("the hub is starting; stop it first".into());
+            }
+            Err(e) => return Outcome::Held(e.to_string()),
+        }
+    } else {
+        None
+    };
     if let Err(e) = crate::sys::service::disable(&l).await {
         return Outcome::Held(e);
     }
     if let Some(package) = &l.package {
         return package_uninstall(package);
     }
-    drop(lock);
-    match layout_ops::remove_all(&l) {
+    #[cfg(unix)]
+    let removed = {
+        drop(lock);
+        layout_ops::remove_all(&l)
+    };
+    #[cfg(windows)]
+    let removed = {
+        let removed = layout_ops::remove_all(&l);
+        drop(lock);
+        removed
+    };
+    match removed {
+        #[cfg(windows)]
+        Ok(()) => Outcome::Done(format!(
+            "Windows program folder {} scheduled for removal after Cataly exits; config and state are kept",
+            l.root.display()
+        )),
+        #[cfg(unix)]
         Ok(()) => Outcome::Done(format!(
             "removed {}, the command link and the extension link; config and state are kept",
             l.root.display()
         )),
         Err(e) => Outcome::NeedsAttention(e),
     }
+}
+
+#[cfg(windows)]
+fn program_separate(l: &Layout, paths: &Paths) -> Result<(), String> {
+    // Resolve existing ancestors even for paths that do not exist yet. NTFS compares path
+    // components case-insensitively by default.
+    let resolve = |path: &Path| {
+        let at = path.ancestors().find_map(|ancestor| {
+            let real = std::fs::canonicalize(ancestor).ok()?;
+            let rest = path.strip_prefix(ancestor).ok()?;
+            Some(real.join(rest))
+        });
+        let path = at.as_deref().unwrap_or(path);
+        path.to_string_lossy().to_lowercase()
+    };
+    let program = resolve(&l.root);
+    for path in [
+        &paths.config_file,
+        &paths.state_dir,
+        &paths.runtime_dir,
+        &l.extension,
+    ] {
+        if Path::new(&resolve(path)).starts_with(&program) {
+            return Err(format!(
+                "{} cannot contain retained files at {}",
+                l.root.display(),
+                path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `cataly service enable|disable` (IR req. 40).
@@ -1194,6 +1323,13 @@ async fn service(enable: bool, paths: &Paths) -> Outcome {
         Err(e) => return Outcome::Held(e),
     };
     if !enable {
+        #[cfg(windows)]
+        if l.service_marker().exists()
+            && !hub_gone(paths)
+            && let Err(e) = stop_hub(paths, Say(Language::English)).await
+        {
+            return Outcome::Held(e);
+        }
         return match crate::sys::service::disable(&l).await {
             Ok(Some(path)) => {
                 Outcome::Done(format!("service stopped and {} removed", path.display()))
@@ -1268,19 +1404,39 @@ async fn refresh_service(paths: &Paths) -> Outcome {
             ));
         }
     };
-    let done = match service_inputs(paths, &config) {
-        Ok((path_line, env_path, _)) => match layout_ops::sync_runtime(&l) {
-            Ok(_) => {
-                let unit = crate::sys::service::Unit {
-                    command: &l.hub_command(),
-                    path: &path_line,
-                    env_file: &env_path,
-                };
-                crate::sys::service::refresh(&l, &unit).await
-            }
-            Err(e) => Err(e),
+    let (path_line, env_path, _) = match service_inputs(paths, &config) {
+        Ok(inputs) => inputs,
+        Err(e) => return Outcome::Held(e),
+    };
+    if let Err(e) = layout_ops::sync_runtime(&l) {
+        return Outcome::Held(e);
+    }
+    #[cfg(unix)]
+    let done = crate::sys::service::refresh(
+        &l,
+        &crate::sys::service::Unit {
+            command: &l.hub_command(),
+            path: &path_line,
+            env_file: &env_path,
         },
-        Err(e) => Err(e),
+    )
+    .await;
+    #[cfg(windows)]
+    let done = match tokio::task::spawn_blocking(move || {
+        crate::sys::service::refresh(
+            &l,
+            &crate::sys::service::Unit {
+                command: &l.command,
+                path: &path_line,
+                env_file: &env_path,
+                credentials: &config.sessions.credentials,
+            },
+        )
+    })
+    .await
+    {
+        Ok(done) => done,
+        Err(e) => Err(format!("service refresh task: {e}")),
     };
     match done {
         Ok(Some(file)) => Outcome::Done(format!("service rewritten at {}", file.display())),
@@ -1331,11 +1487,35 @@ pub(super) async fn enable_service(
     let (path_line, env_path, keys) = service_inputs(paths, config)?;
     layout_ops::sync_runtime(l)?;
     let unit = crate::sys::service::Unit {
+        #[cfg(unix)]
         command: &l.hub_command(),
+        #[cfg(windows)]
+        command: &l.command,
         path: &path_line,
         env_file: &env_path,
+        #[cfg(windows)]
+        credentials: &config.sessions.credentials,
     };
+    #[cfg(unix)]
     let file = crate::sys::service::enable(l, &unit).await?;
+    #[cfg(windows)]
+    let file = {
+        let file = crate::sys::service::enable(l, &unit)?;
+        let version = l.current_version().ok_or("there is no active release")?;
+        let until = Instant::now() + START_WAIT;
+        loop {
+            if hub_version(paths).as_deref() == Some(version.as_str()) {
+                break file;
+            }
+            if Instant::now() >= until {
+                return Err(
+                    "sign-in startup is registered, but the hub did not answer; see the hub log"
+                        .into(),
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
     let mut notes = vec![format!("PATH={path_line}")];
     let verb = if keys.created {
         "written to"
@@ -1454,7 +1634,7 @@ fn status(p: &Parsed) -> Result<(), Failure> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::io::BufRead as _;
     use std::os::unix::net::UnixListener;

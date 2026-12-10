@@ -9,6 +9,8 @@
     clippy::panic,
     clippy::indexing_slicing
 )]
+// The watch harness runs the POSIX fake OMP engine.
+#![cfg(unix)]
 
 mod support;
 

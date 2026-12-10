@@ -5,6 +5,7 @@
 //! the managed Superkit package passed explicitly to hosted launches. Health fails, and session
 //! starts are refused, when the link is missing or does not hold this binary's bridge.
 
+#[cfg(unix)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -39,7 +40,10 @@ fn agent_dir_with(lookup: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option
     if let Some(dir) = lookup("PI_CODING_AGENT_DIR") {
         return Some(PathBuf::from(dir));
     }
+    #[cfg(unix)]
     let home = PathBuf::from(lookup("HOME")?);
+    #[cfg(windows)]
+    let home = PathBuf::from(lookup("USERPROFILE").or_else(|| lookup("HOME"))?);
     let profile = lookup("PI_CONFIG_DIR").map_or_else(|| PathBuf::from(".omp"), PathBuf::from);
     // OMP takes the profile folder below the home directory even when it starts with a slash.
     let below_home = profile.strip_prefix("/").unwrap_or(&profile);
@@ -48,7 +52,7 @@ fn agent_dir_with(lookup: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option
 
 /// Where the extension link lives.
 pub(crate) fn link() -> Result<PathBuf, String> {
-    let agent = agent_dir().ok_or("neither PI_CODING_AGENT_DIR nor HOME is set")?;
+    let agent = agent_dir().ok_or("neither PI_CODING_AGENT_DIR nor the home directory is set")?;
     Ok(agent.join("extensions").join(LINK_NAME))
 }
 
@@ -57,6 +61,7 @@ pub(crate) fn check() -> Result<(), String> {
     check_at(&link()?)
 }
 
+#[cfg(unix)]
 fn check_at(link: &Path) -> Result<(), String> {
     let hint = "see `cataly status --install`";
     let meta = std::fs::symlink_metadata(link)
@@ -77,6 +82,32 @@ fn check_at(link: &Path) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(windows)]
+fn check_at(link: &Path) -> Result<(), String> {
+    let expected = file().as_bytes();
+    let found = crate::sys::fs::read_private(link, expected.len() as u64 + 1)
+        .map_err(|e| {
+            format!(
+                "the bridge at {} is not readable ({e}); see `cataly status --install`",
+                link.display()
+            )
+        })?
+        .ok_or_else(|| {
+            format!(
+                "the bridge at {} is missing; see `cataly status --install`",
+                link.display()
+            )
+        })?;
+    if found == expected {
+        Ok(())
+    } else {
+        Err(format!(
+            "the bridge at {} is not this version's; see `cataly status --install`",
+            link.display()
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -135,6 +166,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn check_sees_missing_foreign_and_stale_links() {
         let dir = scratch("bridge-link");
         let link = dir.join("agent/extensions/cataly.ts");
@@ -168,10 +200,26 @@ mod tests {
         std::fs::remove_file(&link).unwrap();
         std::fs::write(&link, expected).unwrap();
         assert!(check_at(&link).unwrap_err().contains("not the bridge link"));
+    }
+
+    #[test]
+    fn shipped_bridge_keeps_its_source_budget_and_release_version() {
         assert!(code_lines(SOURCE) <= 600);
         assert!(file().contains(&format!(
             "const VERSION = \"{}\";",
             env!("CARGO_PKG_VERSION")
         )));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn check_requires_a_private_native_file_from_this_version() {
+        let dir = scratch("bridge-file");
+        let link = dir.join("cataly.ts");
+        assert!(check_at(&link).unwrap_err().contains("missing"));
+        crate::sys::fs::write_atomic(&link, SOURCE.as_bytes()).unwrap();
+        assert!(check_at(&link).unwrap_err().contains("not this version"));
+        crate::sys::fs::write_atomic(&link, file().as_bytes()).unwrap();
+        check_at(&link).unwrap();
     }
 }

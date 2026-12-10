@@ -14,6 +14,24 @@ use std::time::Duration;
 
 use support::{TestHub, probe};
 
+#[cfg(unix)]
+fn file_output(file: &std::path::Path) -> serde_json::Value {
+    serde_json::json!(["cat", file])
+}
+
+// Bun is already required by the test environment. Use it where Windows has no `cat`
+// executable so the job still emits the fixture's exact bytes.
+#[cfg(windows)]
+fn file_output(file: &std::path::Path) -> serde_json::Value {
+    serde_json::json!([
+        "bun",
+        "-e",
+        "await Bun.write(Bun.stdout, Bun.file(Bun.argv.at(-1)))",
+        "--",
+        file
+    ])
+}
+
 fn now_ms() -> i64 {
     i64::try_from(
         std::time::SystemTime::now()
@@ -29,7 +47,10 @@ fn now_ms() -> i64 {
 fn condition_job_fires_on_change_to_success() {
     let mut hub = TestHub::new("");
     let flag = hub.root.join("flag");
+    #[cfg(unix)]
     let argv = format!(r#"["sh", "-c", "cat {}"]"#, flag.display());
+    #[cfg(windows)]
+    let argv = file_output(&flag).to_string();
     hub.write_config(&probe("site", &argv, "enabled = false\n"));
     hub.start();
     let tick = |hub: &TestHub| -> Vec<String> {
@@ -58,7 +79,7 @@ fn every_success_with_identical_output_skipped() {
     let mut hub = TestHub::new("");
     let file = hub.root.join("out");
     std::fs::write(&file, "a").unwrap();
-    let argv = format!(r#"["cat", "{}"]"#, file.display());
+    let argv = file_output(&file).to_string();
     hub.write_config(&probe(
         "feed",
         &argv,
@@ -82,12 +103,29 @@ fn every_success_with_identical_output_skipped() {
 fn job_verbs_and_command_destination() {
     let mut hub = TestHub::new("");
     let sink = hub.root.join("delivered");
+    #[cfg(unix)]
+    let destination = serde_json::json!([
+        "sh",
+        "-c",
+        format!("printf %s \"$CATALY_EVENT\" >> {}", sink.display())
+    ]);
+    #[cfg(windows)]
+    let destination = serde_json::json!([
+        "bun",
+        "-e",
+        "require('node:fs').appendFileSync(Bun.argv.at(-1), process.env.CATALY_EVENT)",
+        "--",
+        sink
+    ]);
+    #[cfg(unix)]
+    let ping = r#"["echo", "pong"]"#;
+    #[cfg(windows)]
+    let ping = r#"["bun", "-e", "console.log('pong')"]"#;
     let config = format!(
-        "[destinations.note]\nkind = \"command\"\nargv = [\"sh\", \"-c\", \"printf %s \\\"$CATALY_EVENT\\\" >> {}\"]\n{}",
-        sink.display(),
+        "[destinations.note]\nkind = \"command\"\nargv = {destination}\n{}",
         probe(
             "ping",
-            r#"["echo", "pong"]"#,
+            ping,
             "destinations = [\"note\"]\ntemplates = { \"probe.fired\" = \"{job} answered\" }\n"
         )
     );
@@ -152,7 +190,7 @@ fn long_event_body_is_available_after_restart_without_an_event_log() {
     let source = hub.root.join("probe-output");
     let body = format!("first line\n{}last line", "중간 출력\n".repeat(512));
     std::fs::write(&source, &body).unwrap();
-    let argv = serde_json::json!(["cat", source]).to_string();
+    let argv = file_output(&source).to_string();
     hub.write_config(&probe("long", &argv, ""));
     hub.start();
     let id = hub.until(Duration::from_secs(10), || {
@@ -178,7 +216,11 @@ fn long_event_body_is_available_after_restart_without_an_event_log() {
 
 #[test]
 fn hub_crash_mid_run_breaks_the_run_off_and_holds_the_job() {
-    let mut hub = TestHub::new(&probe("slow", r#"["sleep", "30"]"#, ""));
+    #[cfg(unix)]
+    let slow = r#"["sleep", "30"]"#;
+    #[cfg(windows)]
+    let slow = r#"["bun", "-e", "await Bun.sleep(30000)"]"#;
+    let mut hub = TestHub::new(&probe("slow", slow, ""));
     hub.start();
     // Running and durably recorded (the run record precedes the child).
     hub.until(Duration::from_secs(10), || {
@@ -214,12 +256,25 @@ fn hub_crash_mid_run_breaks_the_run_off_and_holds_the_job() {
 
 #[test]
 fn graceful_stop_terminates_running_children() {
+    #[cfg(windows)]
+    use winsafe::{HPROCESS, co};
+
     let mut hub = TestHub::new("");
     let pidfile = hub.root.join("child.pid");
+    #[cfg(unix)]
     let argv = format!(
         r#"["sh", "-c", "echo $$ > {}; exec sleep 60"]"#,
         pidfile.display()
     );
+    #[cfg(windows)]
+    let argv = serde_json::json!([
+        "bun",
+        "-e",
+        "require('node:fs').writeFileSync(Bun.argv.at(-1), String(process.pid)); await Bun.sleep(60000)",
+        "--",
+        pidfile
+    ])
+    .to_string();
     hub.write_config(&probe("slow", &argv, ""));
     hub.start();
     let pid = hub.until(Duration::from_secs(10), || {
@@ -227,15 +282,31 @@ fn graceful_stop_terminates_running_children() {
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok())
     });
+    #[cfg(windows)]
+    let child = HPROCESS::OpenProcess(co::PROCESS::SYNCHRONIZE, false, pid).unwrap();
+    #[cfg(windows)]
+    assert_eq!(
+        child.WaitForSingleObject(Some(0)).unwrap(),
+        co::WAIT::TIMEOUT
+    );
     let started = std::time::Instant::now();
     assert!(hub.stop().success());
     assert!(started.elapsed() < Duration::from_secs(10));
-    let alive = std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .status()
-        .unwrap()
-        .success();
-    assert!(!alive, "the job child got TERM");
+    #[cfg(unix)]
+    {
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "the job child got TERM");
+    }
+    #[cfg(windows)]
+    assert_eq!(
+        child.WaitForSingleObject(Some(0)).unwrap(),
+        co::WAIT::OBJECT_0,
+        "the hub did not terminate its job child"
+    );
     hub.start();
     let job = hub.job("slow");
     assert_eq!(
@@ -247,13 +318,26 @@ fn graceful_stop_terminates_running_children() {
 
 #[test]
 fn timed_job_runs_and_late_one_shot_is_skipped() {
+    let mut hub = TestHub::new("");
     let at = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(2);
+    #[cfg(unix)]
+    let (cwd, soon, missed) = (
+        support::toml_path(std::path::Path::new("/")),
+        r#"["echo", "ran"]"#,
+        r#"["true"]"#,
+    );
+    #[cfg(windows)]
+    let (cwd, soon, missed) = (
+        support::toml_path(&hub.root),
+        r#"["bun", "-e", "process.stdout.write('ran\\n')"]"#,
+        r#"["bun", "-e", "process.exit(0)"]"#,
+    );
     let config = format!(
-        "[jobs.soon]\nkind = \"once\"\nat = \"{}\"\nargv = [\"echo\", \"ran\"]\ncwd = \"/\"\n\
-         [jobs.missed]\nkind = \"once\"\nat = \"2020-01-01T00:00:00Z\"\nargv = [\"true\"]\ncwd = \"/\"\n",
+        "[jobs.soon]\nkind = \"once\"\nat = \"{}\"\nargv = {soon}\ncwd = {cwd}\n\
+         [jobs.missed]\nkind = \"once\"\nat = \"2020-01-01T00:00:00Z\"\nargv = {missed}\ncwd = {cwd}\n",
         at.strftime("%Y-%m-%dT%H:%M:%SZ")
     );
-    let mut hub = TestHub::new(&config);
+    hub.write_config(&config);
     hub.start();
     hub.until(Duration::from_secs(15), || {
         hub.event_kinds()
@@ -292,10 +376,8 @@ fn a_reload_gives_a_running_job_its_new_command_and_period() {
     std::fs::write(&before, "one").unwrap();
     std::fs::write(&after, "another").unwrap();
     let job = |file: &std::path::Path, every: &str| {
-        format!(
-            "[jobs.feed]\nkind = \"probe\"\nevery = \"{every}\"\nargv = {}\ncwd = \"/\"\nfire = \"every\"\n",
-            serde_json::json!(["cat", file])
-        )
+        probe("feed", &file_output(file).to_string(), "fire = \"every\"\n")
+            .replace("every = \"1h\"", &format!("every = \"{every}\""))
     };
     let bodies = |hub: &TestHub, count: usize| {
         hub.until(Duration::from_secs(10), || {

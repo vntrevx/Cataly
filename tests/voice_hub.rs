@@ -6,7 +6,8 @@
 //! pacing, barge-in), 4 and 8 (pass-to-lead outcomes, transports agree), 5 (reply proof) and 6
 //! (holds).
 
-#![cfg(feature = "voice")]
+// This voice harness drives the POSIX fake OMP engine.
+#![cfg(all(unix, feature = "voice"))]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

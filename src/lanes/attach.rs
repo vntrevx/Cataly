@@ -13,6 +13,7 @@ use super::Lanes;
 use super::record::Record;
 use crate::config::Language;
 use crate::host::Runtime;
+use crate::sys::fs::{FsError, read_bounded};
 
 /// Files one message carries at most (Discord's limit).
 pub(crate) const COUNT_MAX: usize = 10;
@@ -166,9 +167,50 @@ fn read(real: &Path, max: u64) -> Result<(&'static str, Vec<u8>), String> {
     if before.len() > max {
         return Err("the files are larger than 24 MiB together".into());
     }
-    let bytes = std::fs::read(real).map_err(|e| e.to_string())?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        crate::sys::fs::windows_no_reparse(real).map_err(|e| e.to_string())?;
+        // FILE_FLAG_OPEN_REPARSE_POINT: validate the leaf itself even if it was swapped
+        // after the path check.
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(real).map_err(|e| e.to_string())?;
+    let opened = file.metadata().map_err(|e| e.to_string())?;
+    let regular = opened.is_file();
+    #[cfg(windows)]
+    let regular = {
+        use std::os::windows::fs::MetadataExt as _;
+
+        // FILE_ATTRIBUTE_REPARSE_POINT is also used for Windows links other than symlinks.
+        regular
+            && opened.file_attributes() & 0x400 == 0
+            && winapi_util::file::typ(&file)
+                .map_err(|e| e.to_string())?
+                .is_disk()
+    };
+    if !regular {
+        return Err("not a regular file".into());
+    }
+    let bytes = read_bounded(real, file, opened.len(), max).map_err(|e| match e {
+        FsError::TooLarge { .. } => "the files are larger than 24 MiB together".into(),
+        _ => e.to_string(),
+    })?;
     let after = std::fs::symlink_metadata(real).map_err(|e| e.to_string())?;
-    if after.len() != before.len()
+    if !after.is_file()
+        || opened.len() != before.len()
+        || opened.modified().ok() != before.modified().ok()
+        || after.len() != before.len()
         || after.modified().ok() != before.modified().ok()
         || u64::try_from(bytes.len()).ok() != Some(after.len())
     {
@@ -397,17 +439,12 @@ pub(super) fn of_report(rec: &Record, given: &[String]) -> Result<Vec<String>, S
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn dir() -> PathBuf {
-        let d = std::env::temp_dir().join(format!("cataly-attach-{}", crate::host::random_hex(6)));
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
+    use crate::sys::fs::tests::scratch;
 
     #[test]
     fn checks_paths_kinds_sizes_and_secrets() {
-        let root = dir();
-        let other = dir();
+        let root = scratch("attach-allowed");
+        let other = scratch("attach-outside");
         std::fs::create_dir_all(root.join("mock")).unwrap();
         std::fs::create_dir_all(root.join(".cache")).unwrap();
         std::fs::write(root.join("mock/a b.png"), b"\x89PNG one").unwrap();
@@ -420,8 +457,9 @@ mod tests {
         )
         .unwrap();
         std::fs::write(other.join("o.png"), b"x").unwrap();
+        #[cfg(unix)]
         std::os::unix::fs::symlink(other.join("o.png"), root.join("link.png")).unwrap();
-        let roots = [root.clone()];
+        let roots = [root.to_path_buf()];
         let s = |v: &[&str]| v.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
 
         let ok = check(&s(&["mock/a b.png", "mock/notes.txt"]), Some(&root), &roots).unwrap();
@@ -442,6 +480,7 @@ mod tests {
         refused(&[".cache/c.png"], "path part '.cache'");
         refused(&["run.sh"], "not on the allow list");
         refused(&["leak.txt"], "secret-shaped string (GitHub token)");
+        #[cfg(unix)]
         refused(&["link.png"], "not inside a directory");
         refused(&["../x.png"], "path part '..'");
         refused(&["mock/a b.png", "mock/a b.png"], "named twice");
@@ -465,8 +504,6 @@ mod tests {
         half("h1.png");
         half("h2.png");
         refused(&["h1.png", "h2.png"], "larger than 24 MiB together");
-        let _ = std::fs::remove_dir_all(&root);
-        let _ = std::fs::remove_dir_all(&other);
     }
 
     #[test]
@@ -549,13 +586,13 @@ mod tests {
 
     #[test]
     fn a_file_that_fails_when_posted_is_left_out_and_named() {
-        let root = dir();
+        let root = scratch("attach-reread");
         std::fs::write(root.join("a.txt"), b"first").unwrap();
         std::fs::write(root.join("b.webp"), b"second").unwrap();
         let named = check(
             &["a.txt".to_string(), "b.webp".to_string()],
             Some(&root),
-            std::slice::from_ref(&root),
+            &[root.to_path_buf()],
         )
         .unwrap();
         std::fs::write(root.join("a.txt"), format!("now ghp_{}", "a".repeat(36))).unwrap();
@@ -580,6 +617,5 @@ mod tests {
         let evidence = serde_json::json!({ "files": [], "attach": named }).to_string();
         assert_eq!(of_evidence(&evidence), named);
         assert_eq!(of_evidence("{\"files\":[]}"), Vec::<String>::new());
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

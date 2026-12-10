@@ -8,6 +8,8 @@
     clippy::panic,
     clippy::indexing_slicing
 )]
+// Relay turns depend on the POSIX fake OMP engine.
+#![cfg(unix)]
 
 mod support;
 

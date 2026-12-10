@@ -81,6 +81,13 @@ struct PendingQuery {
     reply: oneshot::Sender<Value>,
 }
 
+struct Process {
+    pid: u32,
+    birth: Option<String>,
+    handle: String,
+    role: Option<Role>,
+}
+
 #[derive(Default)]
 struct Inner {
     tokens: HashMap<String, Issued>,
@@ -88,7 +95,7 @@ struct Inner {
     /// The control port of each terminal-runtime session (DESIGN 4.3).
     ports: HashMap<String, Arc<super::tern::Port>>,
     /// Session processes; a revoked role stays as `None` so its children cannot become the owner.
-    pids: VecDeque<(u32, String, Option<Role>)>,
+    pids: VecDeque<Process>,
     /// The queryable connection of each session.
     queries: HashMap<String, Query>,
     /// Each numbered query belongs to the exact connection that received it.
@@ -265,9 +272,9 @@ impl Links {
         if inner.links.get(handle).is_some_and(|link| link.key == key) {
             inner.links.remove(handle);
         }
-        for (process, owner, role) in &mut inner.pids {
-            if Some(*process) == pid && owner == handle {
-                *role = None;
+        for process in &mut inner.pids {
+            if Some(process.pid) == pid && process.handle == handle {
+                process.role = None;
             }
         }
         if inner
@@ -531,24 +538,45 @@ impl Links {
 
     /// Records the OMP process of a session, so a control connection from it or from one of its
     /// descendants gets that session's role (DESIGN 8).
+    #[cfg(any(unix, test))]
     pub(crate) fn adopt(&self, pid: u32, handle: &str, role: Role) {
+        self.adopt_instance(pid, None, handle, role);
+    }
+
+    /// Records the process instance, including its native creation identity on Windows.
+    pub(crate) fn adopt_instance(&self, pid: u32, birth: Option<String>, handle: &str, role: Role) {
         let mut inner = self.lock();
-        inner.pids.retain(|(p, _, _)| *p != pid);
+        inner.pids.retain(|process| process.pid != pid);
         if inner.pids.len() >= PIDS_MAX {
             inner.pids.pop_front();
         }
-        inner.pids.push_back((pid, handle.to_string(), Some(role)));
+        inner.pids.push_back(Process {
+            pid,
+            birth,
+            handle: handle.to_string(),
+            role: Some(role),
+        });
     }
 
     /// The nearest session process in `chain`; a revoked role is explicitly unplaced, never owner.
+    #[cfg(any(unix, test))]
     pub(crate) fn place(&self, chain: &[u32]) -> Option<(String, Option<Role>)> {
+        self.place_instances(chain, |_| None)
+    }
+
+    /// Placement uses the observed process instance, never a recycled PID.
+    pub(crate) fn place_instances<'a>(
+        &self,
+        chain: &[u32],
+        birth: impl Fn(u32) -> Option<&'a str>,
+    ) -> Option<(String, Option<Role>)> {
         let inner = self.lock();
         chain.iter().find_map(|pid| {
             inner
                 .pids
                 .iter()
-                .find(|(p, _, _)| p == pid)
-                .map(|(_, handle, role)| (handle.clone(), *role))
+                .find(|process| process.pid == *pid && process.birth.as_deref() == birth(*pid))
+                .map(|process| (process.handle.clone(), process.role))
         })
     }
 }
@@ -556,6 +584,18 @@ impl Links {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reused_pid_never_inherits_a_registered_role() {
+        let links = Links::default();
+        links.adopt_instance(40, Some("first".into()), "h1", Role::Lead);
+        assert_eq!(links.place_instances(&[40], |_| Some("reused")), None);
+        assert_eq!(links.place_instances(&[40], |_| None), None);
+        assert_eq!(
+            links.place_instances(&[40], |_| Some("first")),
+            Some(("h1".into(), Some(Role::Lead)))
+        );
+    }
 
     #[test]
     fn tokens_are_single_use_and_keys_find_their_session() {

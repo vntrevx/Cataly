@@ -11,6 +11,8 @@
     clippy::panic,
     clippy::indexing_slicing
 )]
+// This harness installs POSIX tools and services and drives its terminal tests through a Unix PTY.
+#![cfg(unix)]
 
 mod support;
 

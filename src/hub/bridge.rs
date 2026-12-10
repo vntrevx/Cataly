@@ -349,7 +349,8 @@ async fn write<W: AsyncWrite + Unpin>(writer: &mut W, response: &Response) -> bo
 }
 
 /// Serves one bridge connection from its hello until it closes or falls silent (EXT req. 15). `pid`
-/// is the connecting process (OMP itself): once accepted, its descendants act in the session's role.
+/// is the connecting process (OMP or its Windows pipe helper): once accepted, OMP's descendants
+/// act in the session's role.
 /// `worker` names the worker whose stream carries the connection, if one does.
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn serve<R, W>(
@@ -405,19 +406,10 @@ pub(crate) async fn serve<R, W>(
         Ok(found) => found,
         Err(reason) => return refuse(hub, &mut writer, id, hello.ext != PROTOCOL, reason).await,
     };
-    let mut adopted_pid = None;
-    if let Some(pid) = pid.and_then(|p| u32::try_from(p).ok()) {
-        // A process that started the hub (one of its ancestors) is the owner's environment, which
-        // every owner command shares, not a session's: it is never placed in the session's role.
-        // A session's child that carries a launch token and is left unplaced still fails closed.
-        if !crate::sys::ancestry::chain(std::process::id())
-            .await
-            .pids
-            .contains(&pid)
-        {
-            hub.links.adopt(pid, &handle, role);
-            adopted_pid = Some(pid);
-        }
+    let adopted = session_process(pid, &raw).await;
+    let adopted_pid = adopted.as_ref().map(|(pid, _)| *pid);
+    if let Some((pid, birth)) = &adopted {
+        hub.links.adopt_instance(*pid, birth.clone(), &handle, role);
     }
     if !sub {
         hub.links.connect(&handle, role, &key, &hello.session);
@@ -552,8 +544,8 @@ pub(crate) async fn serve<R, W>(
                         handle = next_handle;
                         role = next_role;
                         port = target;
-                        if let Some(pid) = adopted_pid {
-                            hub.links.adopt(pid, &handle, role);
+                        if let Some((pid, birth)) = &adopted {
+                            hub.links.adopt_instance(*pid, birth.clone(), &handle, role);
                         }
                         if !sub {
                             hub.links.connect(&handle, role, &key, current);
@@ -605,6 +597,29 @@ pub(crate) async fn serve<R, W>(
         port.detach(&key);
     }
     log::info("bridge closed", &[("handle", &handle)]);
+}
+
+async fn session_process(
+    peer: Option<i32>,
+    #[cfg_attr(unix, allow(unused_variables))] hello: &Value,
+) -> Option<(u32, Option<String>)> {
+    let peer = u32::try_from(peer?).ok()?;
+    #[cfg(unix)]
+    let (pid, birth) = (peer, None);
+    #[cfg(windows)]
+    let (pid, birth) = {
+        // The presented PID is only a hint. A native peer's checked immediate parent must
+        // actually be the OMP process; neither a string in hello nor a recycled PID proves it.
+        let chain = crate::sys::ancestry::chain(peer).await;
+        let parent = *chain.pids.get(1)?;
+        if hello.get("pid")?.as_u64()? != u64::from(parent) {
+            return None;
+        }
+        (parent, Some(chain.birth(parent)?.to_owned()))
+    };
+    // An ancestor of the hub is shared by ordinary owner commands, so never place it in a role.
+    let ancestors = crate::sys::ancestry::chain(std::process::id()).await;
+    (!ancestors.pids.contains(&pid)).then_some((pid, birth))
 }
 
 /// Tells a refused hello `none`; a protocol mismatch is also recorded (EXT req. 4).

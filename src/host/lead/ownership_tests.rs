@@ -7,7 +7,15 @@ async fn prebind_crash_reconciliation_requires_the_recorded_process_to_exit() {
     let dir = crate::sys::fs::tests::scratch("startup-owner");
     assert_eq!(reconcile(&dir, "missing").await.unwrap(), Cleanup::Unknown);
     let owner = Ownership::prepare(&dir, "attempt").unwrap();
+    #[cfg(unix)]
     let argv = ["sh".into(), "-c".into(), "read line".into()];
+    #[cfg(windows)]
+    let argv = [
+        "cmd.exe".into(),
+        "/d".into(),
+        "/c".into(),
+        "set /p line=".into(),
+    ];
     let child = command::attach(&argv, Some(&dir), &[], None, 4096).unwrap();
     owner.spawned(child.pid()).await.unwrap();
     assert_eq!(reconcile(&dir, "attempt").await.unwrap(), Cleanup::Unknown);
@@ -62,6 +70,7 @@ async fn only_a_worker_reap_confirms_a_remote_attempt() {
 /// Tern's close only asks the block to end: a terminal cleanup is confirmed once the recorded
 /// process is gone, never while it still runs, and OMP exiting by itself within the grace needs no
 /// close at all.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_terminal_close_is_confirmed_only_by_the_process_exit() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -113,6 +122,7 @@ async fn a_terminal_close_is_confirmed_only_by_the_process_exit() {
 /// A hub that stopped during a Tern start before the bridge hello recorded only the block: its
 /// reconciliation is a confirmed close of that block, or Tern's answer that it has no such block
 /// (it already ended), kept once confirmed. Any other refusal stays unknown.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_block_without_its_process_is_reconciled_by_its_close_or_its_absence() {
     use std::os::unix::fs::PermissionsExt as _;

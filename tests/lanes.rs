@@ -8,6 +8,8 @@
     clippy::panic,
     clippy::indexing_slicing
 )]
+// These lane scenarios use the POSIX fake OMP engine and Unix bridge/PTY fixtures.
+#![cfg(unix)]
 
 mod support;
 

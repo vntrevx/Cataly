@@ -310,6 +310,11 @@ impl Mux {
         *self.shared.closed.borrow()
     }
 
+    /// A bounded command observes stream loss even if it subscribes after the close.
+    pub(super) fn cancellation(&self) -> watch::Receiver<bool> {
+        self.shared.closed.subscribe()
+    }
+
     /// Waits until the stream ends.
     pub(crate) async fn closed(&self) {
         let mut rx = self.shared.closed.subscribe();

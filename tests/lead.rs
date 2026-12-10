@@ -6,6 +6,8 @@
     clippy::panic,
     clippy::indexing_slicing
 )]
+// Lead lifecycle scenarios run the POSIX fake OMP, including signal and FIFO fixtures.
+#![cfg(unix)]
 
 mod support;
 

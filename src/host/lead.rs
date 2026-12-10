@@ -21,6 +21,7 @@ mod rollover;
 mod sleep;
 
 use std::collections::VecDeque;
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -316,6 +317,10 @@ fn new_session_folder(set: Option<PathBuf>) -> Result<PathBuf, String> {
         return Ok(set);
     }
     let folder = default_lead_cwd().ok_or("no working directory: set [lead] cwd")?;
+    #[cfg(windows)]
+    crate::sys::fs::ensure_private_dir(&folder)
+        .map_err(|e| format!("lead cwd: {}: {e}", folder.display()))?;
+    #[cfg(unix)]
     match std::fs::DirBuilder::new().mode(0o700).create(&folder) {
         Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
             return Err(format!("lead cwd: {}: {e}", folder.display()));

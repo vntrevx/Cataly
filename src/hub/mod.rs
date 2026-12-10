@@ -31,6 +31,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 
@@ -52,6 +53,7 @@ use crate::sys::fs::{ensure_private_dir, write_atomic};
 use crate::sys::install::Layout;
 use crate::sys::latency::Latency;
 use crate::sys::lock::{self, LockOutcome};
+#[cfg(unix)]
 use crate::sys::notify::Notifier;
 use crate::sys::paths::Paths;
 use crate::sys::stall::{self, Heartbeat};
@@ -346,9 +348,13 @@ pub(crate) fn run(paths: &Paths) -> ExitCode {
             return ExitCode::from(exit::FAILED);
         }
     };
-    if let Err(error) = prepare_runtime(&paths) {
-        refuse(&format!("cataly hub: {error}"));
-        return ExitCode::from(exit::FAILED);
+    match prepare_runtime(&paths) {
+        Ok(true) => return ExitCode::SUCCESS,
+        Ok(false) => {}
+        Err(error) => {
+            refuse(&format!("cataly hub: {error}"));
+            return ExitCode::from(exit::FAILED);
+        }
     }
     // A panic is logged with its location; the task's supervisor counts it and restarts the task.
     std::panic::set_hook(Box::new(|info| {
@@ -366,7 +372,7 @@ pub(crate) fn run(paths: &Paths) -> ExitCode {
             ],
         );
     }));
-    let _lock = match lock::acquire(&paths.lock_file()) {
+    let hub_lock = match lock::acquire(&paths.lock_file()) {
         Ok(LockOutcome::Acquired(lock)) => lock,
         Ok(LockOutcome::Held { pid }) => {
             let who = pid.map_or_else(|| "another process".to_string(), |p| format!("pid {p}"));
@@ -381,14 +387,13 @@ pub(crate) fn run(paths: &Paths) -> ExitCode {
             return ExitCode::from(exit::FAILED);
         }
     };
-    let config =
-        match config::session::profile_migration::load(&paths.state_dir, &paths.config_file) {
-            Ok(config) => config,
-            Err(error) => {
-                refuse(&format!("cataly hub: config {error}"));
-                return ExitCode::from(exit::FAILED);
-            }
-        };
+    let config = match load_locked_config(&paths) {
+        Ok(config) => config,
+        Err(error) => {
+            refuse(&format!("cataly hub: {error}"));
+            return ExitCode::from(exit::FAILED);
+        }
+    };
     log::set_level(config.hub.log_level);
     crate::sys::secrets::learn_env(std::env::vars_os());
     // A voice build's voice task reports this itself, with the missing key named too.
@@ -423,16 +428,25 @@ pub(crate) fn run(paths: &Paths) -> ExitCode {
     let code = runtime.block_on(serve(&paths, config, store));
     runtime.shutdown_timeout(Duration::from_secs(1));
     if code == RESTART {
-        return restart();
+        return restart(hub_lock);
     }
     ExitCode::from(code)
+}
+
+fn load_locked_config(paths: &Paths) -> Result<Config, String> {
+    #[cfg(windows)]
+    crate::sys::install::ensure_windows_runtime_active()
+        .map_err(|error| format!("install: {error}"))?;
+    config::session::profile_migration::load(&paths.state_dir, &paths.config_file)
+        .map_err(|error| format!("config {error}"))
 }
 
 /// Runs this hub again in this process after its orderly stop (the owner's `hub.restart` with no
 /// service manager to restart it, `sys::service::restart`). The lock and socket go with the old
 /// image's descriptors (all close on exec). Run from the runtime, the hub restarts on the version a
 /// switch has since put there. Returns only when the new image cannot start.
-fn restart() -> ExitCode {
+#[cfg(unix)]
+fn restart(_lock: lock::HubLock) -> ExitCode {
     use std::os::unix::process::CommandExt;
     log::info("hub restarting in place", &[]);
     let error = match crate::sys::install::running_exe() {
@@ -446,7 +460,43 @@ fn restart() -> ExitCode {
     ExitCode::from(exit::FAILED)
 }
 
-fn prepare_runtime(paths: &Paths) -> Result<(), String> {
+#[cfg(windows)]
+fn restart(lock: lock::HubLock) -> ExitCode {
+    // The next process must be able to acquire the single-instance lock before serving clients.
+    drop(lock);
+    let result = crate::sys::install::restart_exe()
+        .and_then(|exe| spawn_successor(&exe, None).map_err(|e| e.to_string()));
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            refuse(&format!("cataly hub: restart: {error}"));
+            ExitCode::from(exit::FAILED)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn spawn_successor(exe: &std::path::Path, version: Option<&str>) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut command = Command::new(exe);
+    if let Some(version) = version {
+        command.env(crate::sys::install::RUNTIME_SYNCED, version);
+    }
+    command
+        .args(std::env::args_os().skip(1))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+        .spawn()
+        .map(drop)
+}
+
+fn prepare_runtime(paths: &Paths) -> Result<bool, String> {
     for dir in [&paths.logs_dir, &paths.files_dir, &paths.runtime_dir] {
         ensure_private_dir(dir).map_err(|error| error.to_string())?;
     }
@@ -456,22 +506,31 @@ fn prepare_runtime(paths: &Paths) -> Result<(), String> {
 
 /// A hub started from a stale runtime repairs the interrupted switch and re-execs the verified
 /// executable at the same path (and PID) before it can serve the newer command and extension.
-fn catch_up_runtime() -> Result<(), String> {
-    use std::os::unix::process::CommandExt;
+fn catch_up_runtime() -> Result<bool, String> {
     let Some(behind) = crate::sys::install::runtime_behind()? else {
-        return Ok(());
+        return Ok(false);
     };
     log::info("hub executable recovered", &[("version", &behind.version)]);
-    let error = std::process::Command::new(&behind.run)
-        .args(std::env::args_os().skip(1))
-        .env(crate::sys::install::RUNTIME_SYNCED, &behind.version)
-        .exec();
-    Err(format!("verified hub executable did not start: {error}"))
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        let error = std::process::Command::new(&behind.run)
+            .args(std::env::args_os().skip(1))
+            .env(crate::sys::install::RUNTIME_SYNCED, &behind.version)
+            .exec();
+        Err(format!("verified hub executable did not start: {error}"))
+    }
+    #[cfg(windows)]
+    {
+        spawn_successor(&behind.run, Some(&behind.version))
+            .map(|()| true)
+            .map_err(|e| format!("verified hub executable did not start: {e}"))
+    }
 }
 
 /// Signal handlers first (an early TERM is still graceful), then the control socket. `Err` is the
 /// exit status after the refusal was reported.
-fn open(paths: &Paths) -> Result<(Signals, Arc<tokio::net::UnixListener>), u8> {
+fn open(paths: &Paths) -> Result<(Signals, Arc<socket::Listener>), u8> {
     let signals = Signals::install().map_err(|e| {
         refuse(&format!("cataly hub: signal handlers: {e}"));
         exit::FAILED
@@ -540,6 +599,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         Ok(jobs) => jobs,
         Err(e) => {
             refuse(&format!("cataly hub: job recovery: {e}"));
+            #[cfg(unix)]
             let _ = std::fs::remove_file(&paths.socket);
             return exit::FAILED;
         }
@@ -678,12 +738,19 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     spawn_release_tasks(&hub, &supervisor, &shutdown_rx, release_layout);
     streams.resume().await;
     let heartbeat = spawn_background(&supervisor, paths, omp, config_rx, &store, &shutdown_rx);
+    #[cfg(unix)]
     let notifier = Arc::new(Notifier::from_env());
     let marker = paths.stall_marker();
-    if let Err(e) = start_detector(heartbeat, Arc::clone(&notifier), marker.clone()) {
+    if let Err(e) = start_detector(
+        heartbeat,
+        #[cfg(unix)]
+        Arc::clone(&notifier),
+        marker.clone(),
+    ) {
         log::warn("stall detector not started", &[("error", &e)]);
     }
     announce(&jobs, &marker, job_count).await;
+    #[cfg(unix)]
     notifier.ready();
     log::info(
         "hub ready",
@@ -691,6 +758,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     );
 
     let code = wait_for_stop(&hub, signals, &mut exit_rx).await;
+    #[cfg(unix)]
     notifier.stopping();
     log::info("hub stopping", &[("status", &code)]);
     let _ = shutdown_tx.send(true);
@@ -706,6 +774,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     // A voice call, told to stop with the rest, finishes its accounting while the store is open.
     #[cfg(feature = "voice")]
     hub.voice.wound_down().await;
+    #[cfg(unix)]
     let _ = std::fs::remove_file(&paths.socket);
     code
 }
@@ -919,7 +988,10 @@ fn runtime(
     Box::new(move |config: &Config, exe: &Path, kind: RuntimeKind| {
         if kind == RuntimeKind::Tern {
             return Hosted::Tern(crate::host::tern::Tern {
+                #[cfg(unix)]
                 program: crate::omp::resolve(&config.sessions.tern),
+                #[cfg(windows)]
+                program: None,
                 block_session: config.sessions.tern_session.clone(),
                 omp: exe.to_path_buf(),
                 state: state.clone(),
@@ -1205,11 +1277,12 @@ fn watch_writer(writer: crate::store::WriterHandle) -> std::io::Result<()> {
 
 fn start_detector(
     heartbeat: Heartbeat,
-    notifier: Arc<Notifier>,
+    #[cfg(unix)] notifier: Arc<Notifier>,
     marker: std::path::PathBuf,
 ) -> std::io::Result<()> {
     stall::spawn_detector(
         heartbeat,
+        #[cfg(unix)]
         notifier,
         STALL_LIMIT,
         Duration::from_secs(1),
@@ -1253,12 +1326,20 @@ async fn maintenance(store: Store, mut stop: watch::Receiver<bool>) -> Result<()
 
 /// The signals the hub handles, installed before the socket answers so an early TERM is graceful.
 struct Signals {
+    #[cfg(unix)]
     term: tokio::signal::unix::Signal,
+    #[cfg(unix)]
     int: tokio::signal::unix::Signal,
+    #[cfg(unix)]
     hup: tokio::signal::unix::Signal,
+    #[cfg(windows)]
+    int: tokio::signal::windows::CtrlC,
+    #[cfg(windows)]
+    close: tokio::signal::windows::CtrlClose,
 }
 
 impl Signals {
+    #[cfg(unix)]
     fn install() -> std::io::Result<Self> {
         Ok(Self {
             term: signal(SignalKind::terminate())?,
@@ -1266,9 +1347,18 @@ impl Signals {
             hup: signal(SignalKind::hangup())?,
         })
     }
+
+    #[cfg(windows)]
+    fn install() -> std::io::Result<Self> {
+        Ok(Self {
+            int: tokio::signal::windows::ctrl_c()?,
+            close: tokio::signal::windows::ctrl_close()?,
+        })
+    }
 }
 
 /// Waits for a stop signal, a reload signal (handled in place), or an exit request from the supervisor.
+#[cfg(unix)]
 async fn wait_for_stop(
     hub: &Hub,
     signals: Signals,
@@ -1289,6 +1379,28 @@ async fn wait_for_stop(
                     Err(error) => log::warn("config reload failed", &[("error", &error)]),
                 }
             }
+            changed = exit_rx.changed() => {
+                if changed.is_err() {
+                    return exit::INTERNAL;
+                }
+                if let Some(code) = *exit_rx.borrow() {
+                    return code;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn wait_for_stop(
+    _hub: &Hub,
+    Signals { mut int, mut close }: Signals,
+    exit_rx: &mut watch::Receiver<Option<u8>>,
+) -> u8 {
+    loop {
+        tokio::select! {
+            _ = int.recv() => return exit::OK,
+            _ = close.recv() => return exit::OK,
             changed = exit_rx.changed() => {
                 if changed.is_err() {
                     return exit::INTERNAL;

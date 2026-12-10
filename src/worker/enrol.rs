@@ -257,12 +257,7 @@ pub(crate) fn authorized_line(
     key: &HubKey,
     from: &[String],
 ) -> Result<String, String> {
-    let program = cataly.display().to_string();
-    if program.contains(['"', '\\', '\n']) || program.contains(char::is_whitespace) {
-        return Err(format!(
-            "{program} has a space or quote; install cataly under a plain path"
-        ));
-    }
+    let program = authorized_program(cataly)?;
     if from.iter().any(|f| {
         f.is_empty()
             || !f
@@ -281,6 +276,44 @@ pub(crate) fn authorized_line(
         key.hub,
         key.line()
     ))
+}
+
+#[cfg(unix)]
+fn authorized_program(cataly: &Path) -> Result<String, String> {
+    let program = cataly.display().to_string();
+    if program.contains(['"', '\\', '\n']) || program.contains(char::is_whitespace) {
+        return Err(format!(
+            "{program} has a space or quote; install cataly under a plain path"
+        ));
+    }
+    Ok(program)
+}
+
+#[cfg(windows)]
+fn authorized_program(cataly: &Path) -> Result<String, String> {
+    let program = cataly
+        .to_str()
+        .ok_or("the Cataly command path is not UTF-8")?;
+    let program = program.strip_prefix(r"\\?\").unwrap_or(program);
+    let mut chars = program.bytes();
+    if !chars.next().is_some_and(|b| b.is_ascii_alphabetic())
+        || chars.next() != Some(b':')
+        || !matches!(chars.next(), Some(b'\\' | b'/'))
+        || !chars
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'\\' | b'/' | b'.' | b'-' | b'_'))
+        || !Path::new(program)
+            .extension()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+    {
+        return Err(format!(
+            "{program} is not a plain Windows executable path; install cataly under a drive path \
+             without spaces or shell metacharacters for the OpenSSH forced command"
+        ));
+    }
+    // The standard Win32 OpenSSH shell (cmd.exe) can execute this without quoting. The
+    // restricted alphabet prevents either SSH option quotes or cmd expansion/metacharacters.
+    Ok(program.replace('/', "\\"))
 }
 
 /// `authorized_keys` text with this hub's line replaced by `line` (or removed with `None`); every
@@ -490,6 +523,7 @@ mod tests {
         assert!(HubKey::parse("ssh-ed25519 !!!! cataly-hub-3f2a9c").is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn the_authorized_line_is_restricted_and_replaced_in_place() {
         let key = HubKey::parse(&format!("ssh-ed25519 {BLOB} cataly-hub-3f2a9c")).unwrap();
@@ -513,6 +547,32 @@ mod tests {
         assert_eq!(moved.lines().count(), 2);
         assert_eq!(replace_line(&moved, "3f2a9c", None), existing);
         assert_eq!(replace_line("", "3f2a9c", None), "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_enrolment_keeps_the_forced_command_literal_and_restricted() {
+        let key = HubKey::parse(&format!("ssh-ed25519 {BLOB} cataly-hub-3f2a9c")).unwrap();
+        let from = vec!["100.64.1.2".to_string()];
+        let line = authorized_line(Path::new(r"\\?\C:\Cataly\cataly.exe"), &key, &from).unwrap();
+        assert_eq!(
+            line,
+            format!(
+                r#"restrict,from="100.64.1.2",command="C:\Cataly\cataly.exe worker serve --hub 3f2a9c" {}"#,
+                key.line()
+            )
+        );
+        for invalid in [
+            r"C:\Program Files\cataly.exe",
+            r"C:\%USERPROFILE%\cataly.exe",
+            r"C:\Cataly&whoami\cataly.exe",
+            r"C:relative\cataly.exe",
+        ] {
+            assert!(
+                authorized_line(Path::new(invalid), &key, &[]).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

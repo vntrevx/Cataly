@@ -16,13 +16,15 @@ pub(crate) mod enrol;
 pub(crate) mod link;
 pub(crate) mod mux;
 pub(crate) mod serve;
+#[cfg(unix)]
 mod workspace;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod attempt_tests;
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(unix)]
 pub(crate) use workspace::{EXEC_ARG as WORKSPACE_EXEC_ARG, run_child as run_workspace_child};
 
 /// Proof of a worker-owned lane workspace allocation.
@@ -49,6 +51,8 @@ pub(crate) const PROTOCOL: u32 = 2;
 /// The command the hub asks for. It does not exist: a server that applies the forced command
 /// ignores it, one that runs it instead fails with "not found" (design 2.2).
 pub(crate) const MARKER: &str = "cataly-worker-v1";
+/// Prefix of a Unix worker's descriptor-verified command launch error.
+const WORKSPACE_EXEC_ERROR: &str = "worker workspace launch: ";
 /// Longest channel-0 line: up to 8 MiB as base64, plus the managed package licence when uploading.
 pub(crate) const LINE_MAX: usize = 12 * 1024 * 1024;
 /// Largest file `read` returns and `write` accepts.
@@ -66,6 +70,8 @@ pub(crate) mod method {
     pub(crate) const READ: &str = "read";
     pub(crate) const STAT: &str = "stat";
     pub(crate) const WRITE: &str = "write";
+    /// Create a private session directory on a Windows worker.
+    pub(crate) const MKDIR_SESSION: &str = "mkdir_session";
     pub(crate) const WORKSPACE: &str = "workspace";
     pub(crate) const SUPERKIT_PREPARE: &str = "superkit_prepare";
     pub(crate) const FORGET: &str = "forget";
@@ -120,7 +126,7 @@ impl Place {
     }
 }
 
-/// The prefix of a path on a worker as the hub records it: `worker:<name>:/abs/path`.
+/// The prefix of a path on a worker as the hub records it: `worker:<name>:<absolute path>`.
 const REMOTE: &str = "worker:";
 
 /// A worker's path as the hub records it.
@@ -132,7 +138,80 @@ pub(crate) fn remote_path(worker: &str, path: &str) -> String {
 pub(crate) fn split_remote(path: &std::path::Path) -> Option<(&str, &str)> {
     let text = path.to_str()?.strip_prefix(REMOTE)?;
     let (worker, rest) = text.split_once(':')?;
-    rest.starts_with('/').then_some((worker, rest))
+    (rest.starts_with('/') || windows_absolute(rest)).then_some((worker, rest))
+}
+
+fn windows_absolute(path: &str) -> bool {
+    let (path, verbatim) = path
+        .strip_prefix(r"\\?\")
+        .map_or((path, false), |path| (path, true));
+    let mut bytes = path.bytes();
+    let drive = bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.next() == Some(b':')
+        && matches!(bytes.next(), Some(b'\\' | b'/'));
+    let unc = if verbatim {
+        path.strip_prefix(r"UNC\")
+    } else {
+        path.strip_prefix(r"\\")
+    };
+    drive
+        || unc.is_some_and(|unc| {
+            let mut parts = unc.split('\\');
+            parts
+                .next()
+                .is_some_and(|server| !server.is_empty() && !matches!(server, "." | "?" | ".."))
+                && parts.next().is_some_and(|share| !share.is_empty())
+        })
+}
+
+fn worker_absolute(path: &str, os: &str) -> bool {
+    if os == "windows" {
+        windows_absolute(path)
+    } else {
+        path.starts_with('/')
+    }
+}
+
+/// A stored remote session's parent, using the remote path dialect, not the hub's.
+pub(crate) fn remote_parent(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let (worker, file) = split_remote(path)?;
+    let slash = if file.starts_with('/') {
+        file.rfind('/')
+    } else {
+        file.rfind(['/', '\\'])
+    }?;
+    let parent = file.get(..slash)?;
+    // Preserve the separator of a filesystem root (`/`, `C:\`, or `\\?\C:\`).
+    let end = if parent.is_empty() || parent.ends_with(':') {
+        slash + 1
+    } else {
+        slash
+    };
+    Some(remote_path(worker, file.get(..end)?).into())
+}
+
+#[cfg(test)]
+mod remote_path_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn remote_records_use_the_workers_path_dialect() {
+        for (file, parent) in [
+            ("/var/sessions/live.jsonl", "/var/sessions"),
+            (r"/var/sessions/a\b.jsonl", "/var/sessions"),
+            (r"\\?\C:\data\sessions\live.jsonl", r"\\?\C:\data\sessions"),
+            (r"C:\live.jsonl", r"C:\"),
+        ] {
+            let recorded = remote_path("box", file);
+            assert_eq!(split_remote(Path::new(&recorded)), Some(("box", file)));
+            assert_eq!(
+                remote_parent(Path::new(&recorded)),
+                Some(remote_path("box", parent).into())
+            );
+        }
+        assert_eq!(split_remote(Path::new("worker:box:C:relative")), None);
+    }
 }
 
 /// The `hello` answer: what the worker is and whether it can run lanes.

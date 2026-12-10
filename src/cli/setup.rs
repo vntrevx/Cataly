@@ -15,6 +15,8 @@
 //! change. `--expect <hash>` makes a scripted edit refuse a file that changed since its preview.
 
 use std::io::BufRead as _;
+#[cfg(windows)]
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -56,29 +58,59 @@ const ANSWER_WAIT: Duration = Duration::from_mins(30);
 /// The owner's terminal. Answers are read on their own thread, so every wait for one is bounded.
 pub(super) struct Terminal {
     lines: mpsc::Receiver<String>,
+    #[cfg(windows)]
+    read: mpsc::Sender<()>,
 }
 
 impl Terminal {
     /// The terminal, when stdin is one and JSON was not asked for; scripts get none.
     fn open(as_json: bool) -> Option<Self> {
-        if as_json || !rustix::termios::isatty(std::io::stdin()) {
+        let stdin = std::io::stdin();
+        #[cfg(unix)]
+        let terminal = rustix::termios::isatty(&stdin);
+        #[cfg(windows)]
+        let terminal = stdin.is_terminal();
+        if as_json || !terminal {
             return None;
         }
         let (tx, lines) = mpsc::channel();
+        #[cfg(windows)]
+        let (read, requests) = mpsc::channel();
         std::thread::spawn(move || {
-            for line in std::io::stdin().lock().lines() {
+            let input = stdin.lock().lines();
+            // A Windows console read must start after the prompt sets its echo mode.
+            #[cfg(windows)]
+            let input = {
+                let mut input = input;
+                std::iter::from_fn(move || {
+                    requests.recv().ok()?;
+                    input.next()
+                })
+            };
+            for line in input {
                 let Ok(line) = line else { break };
                 if tx.send(line).is_err() {
                     break;
                 }
             }
         });
-        Some(Self { lines })
+        Some(Self {
+            lines,
+            #[cfg(windows)]
+            read,
+        })
     }
 
     /// One answer, trimmed; `None` when stdin closed or no answer came in time.
     pub(super) fn ask(&self, question: &str) -> Option<String> {
         out::prompt(&format!("{question} "));
+        #[cfg(windows)]
+        let answer = self
+            .read
+            .send(())
+            .ok()
+            .and_then(|()| self.lines.recv_timeout(ANSWER_WAIT).ok());
+        #[cfg(unix)]
         let answer = self.lines.recv_timeout(ANSWER_WAIT).ok();
         if answer.is_none() {
             out::line("");
@@ -96,6 +128,7 @@ impl Terminal {
 
     /// One answer typed without echo. `None` also when echo cannot be turned off: then nothing is
     /// asked, so a token never shows on the screen.
+    #[cfg(unix)]
     pub(super) fn hidden(&self, question: &str) -> Option<String> {
         use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
         let stdin = std::io::stdin();
@@ -105,6 +138,31 @@ impl Terminal {
         tcsetattr(&stdin, OptionalActions::Now, &quiet).ok()?;
         let answer = self.ask(question);
         let _ = tcsetattr(&stdin, OptionalActions::Now, &saved);
+        out::line("");
+        answer
+    }
+
+    #[cfg(windows)]
+    pub(super) fn hidden(&self, question: &str) -> Option<String> {
+        use winsafe::HSTD;
+        use winsafe::co::{CONSOLE, STD_HANDLE};
+
+        struct Restore(HSTD, CONSOLE);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = self.0.SetConsoleMode(self.1);
+            }
+        }
+
+        // GetStdHandle borrows the process's stdin; closing it here affects the reader too.
+        let stdin = HSTD::GetStdHandle(STD_HANDLE::INPUT).ok()?.leak();
+        let mode = stdin.GetConsoleMode().ok()?;
+        stdin
+            .SetConsoleMode(mode ^ (mode & CONSOLE::ENABLE_ECHO_INPUT))
+            .ok()?;
+        let restore = Restore(stdin, mode);
+        let answer = self.ask(question);
+        drop(restore);
         out::line("");
         answer
     }
@@ -455,13 +513,8 @@ pub(super) fn run(p: &Parsed, paths: &Paths, as_json: bool) -> Result<(), Failur
     if let Some(what) = edited {
         decided.items.insert(0, Item::new("config", what, true));
     }
-    if !tightened.is_empty() {
-        let list: Vec<String> = tightened.iter().map(|d| d.display().to_string()).collect();
-        decided.items.push(Item::new(
-            "folders",
-            format!("{} made owner-only (0700)", list.join(", ")),
-            false,
-        ));
+    if let Some(item) = tightened_folders(&tightened) {
+        decided.items.push(item);
     }
     let pending = decided.items.iter().any(|i| i.change);
     if !as_json {
@@ -484,6 +537,26 @@ pub(super) fn run(p: &Parsed, paths: &Paths, as_json: bool) -> Result<(), Failur
         }
     }
     Ok(())
+}
+
+fn tightened_folders(folders: &[PathBuf]) -> Option<Item> {
+    if folders.is_empty() {
+        return None;
+    }
+    let protection = if cfg!(windows) {
+        "owner-only"
+    } else {
+        "owner-only (0700)"
+    };
+    let list: Vec<String> = folders
+        .iter()
+        .map(|dir| dir.display().to_string())
+        .collect();
+    Some(Item::new(
+        "folders",
+        format!("{} made {protection}", list.join(", ")),
+        false,
+    ))
 }
 
 /// Cataly's own folders: the config folder, its `secrets` and the state folder, made owner-only.
@@ -798,7 +871,9 @@ fn service(
     let layout = Layout::of_running().map_err(Failure::Refused)?;
     let exists = layout.service_marker().exists();
     let installed = layout.installed();
-    let manager = if cfg!(target_os = "macos") {
+    let manager = if cfg!(windows) {
+        "Windows sign-in startup"
+    } else if cfg!(target_os = "macos") {
         "launchd agent"
     } else {
         "systemd user service"
@@ -826,6 +901,15 @@ fn service(
             items.push(Item::new("service", format!("on ({manager})"), record));
             ServiceStep::Keep
         }
+        (None, false, _) if cfg!(windows) => {
+            items.push(Item::new(
+                "service",
+                "off: use `cataly hub` to start it now or `cataly setup --service on` \
+                 to start it at sign-in",
+                false,
+            ));
+            ServiceStep::Keep
+        }
         (None, false, true) if !planned.setup.service => {
             items.push(Item::new(
                 "service",
@@ -848,9 +932,14 @@ fn service(
             ServiceStep::Enable(layout)
         }
         (Some(true), false, false) => {
-            return Err(Failure::Refused(
-                "install Cataly first; the service runs the installed command".into(),
-            ));
+            let what = if cfg!(windows) {
+                manager
+            } else {
+                "the service"
+            };
+            return Err(Failure::Refused(format!(
+                "install Cataly first; {what} runs the installed command"
+            )));
         }
         (None, false, false) => {
             items.push(Item::new(

@@ -115,6 +115,7 @@ fn hosted(runtime: &str, fallback: bool) -> Hosted {
 
 /// Replaces the Tern stand-in with a terminal whose tabs inherit the hostile variables. The red
 /// control also drops the hub's pins from the block's command line, as a hub without them would.
+#[cfg(unix)]
 fn hostile_terminal(host: &Hosted, drop_pins: bool) {
     let bin = host.hub.root.join("bin");
     std::fs::rename(bin.join("tern"), bin.join("tern-stand-in")).unwrap();
@@ -570,6 +571,7 @@ fn headless_lead_and_lane_keep_pins_against_listed_and_dotenv_variables() {
     assert!(host.hub.stop().success());
 }
 
+#[cfg(unix)]
 #[test]
 fn tern_lead_and_lane_keep_pins_against_inherited_and_dotenv_variables() {
     if !enabled() {
@@ -584,6 +586,7 @@ fn tern_lead_and_lane_keep_pins_against_inherited_and_dotenv_variables() {
     assert!(host.hub.stop().success());
 }
 
+#[cfg(unix)]
 #[test]
 fn tern_without_the_pins_fails_the_contract() {
     if !enabled() {

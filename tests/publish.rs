@@ -1,6 +1,6 @@
 //! The release scripts (DESIGN 11.4) against fixtures: `scripts/publish.sh --dry-run` with the fake
 //! `gh` and `npm`, which runs `scripts/release.sh` for real. A throwaway ed25519 key in a temporary
-//! `~/.config/cataly-release`, four fake release binaries carrying the build stamp (the linux-x64
+//! `~/.config/cataly-release`, five fake release binaries carrying the build stamp (the linux-x64
 //! one a tiny ELF that executes `tests/support/fake-cataly`), a release run whose build jobs report
 //! their digests, and an earlier release to upgrade from. Checked: the folder is signed and the
 //! signature verifies, the order and arguments of the gh and npm calls, a failed run and a digest
@@ -29,7 +29,13 @@ const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 const V: &str = "9.9.9";
 const PREV: &str = "9.9.8";
 const TAG: &str = "v9.9.9";
-const ALL: [&str; 4] = ["linux-x64", "linux-arm64", "darwin-arm64", "darwin-x64"];
+const ALL: [&str; 5] = [
+    "linux-x64",
+    "linux-arm64",
+    "darwin-arm64",
+    "darwin-x64",
+    "windows-x64",
+];
 const RUN: u64 = 42;
 const RUN_URL: &str = "https://github.com/vntrevx/Cataly/actions/runs/42";
 const API: &str = "repos_vntrevx_Cataly";
@@ -81,6 +87,19 @@ fn macho(cpu: u32, stamp: &str) -> Vec<u8> {
     for word in [0xfeed_facf, cpu, 3, 2, 0, 0, 0, 0] {
         out.extend(u32::to_le_bytes(word));
     }
+    out.extend(stamp.as_bytes());
+    out
+}
+
+/// A PE32+ console executable header for x64; the publisher checks but never runs it.
+fn pe(stamp: &str) -> Vec<u8> {
+    let mut out = vec![0; 0x80 + 24 + 240 + 40];
+    out[..2].copy_from_slice(b"MZ");
+    out[0x3c] = 0x80;
+    out[0x80..0x88].copy_from_slice(b"PE\0\0\x64\x86\x01\0");
+    out[0x94..0x98].copy_from_slice(b"\xf0\0\x22\0");
+    out[0x98..0x9a].copy_from_slice(b"\x0b\x02");
+    out[0xdc] = 3; // Windows CUI subsystem
     out.extend(stamp.as_bytes());
     out
 }
@@ -145,6 +164,13 @@ fn checkout(root: &Path) -> (PathBuf, String, String, String) {
         .unwrap();
     let install = install.replacen(line, &format!("RELEASE_KEY=\"{key}\""), 1);
     write_mode(&repo.join("install.sh"), install.as_bytes(), 0o755);
+    let powershell = std::fs::read_to_string(format!("{ROOT}/install.ps1")).unwrap();
+    let line = powershell
+        .lines()
+        .find(|l| l.starts_with("$ReleaseKey = '"))
+        .unwrap();
+    let powershell = powershell.replacen(line, &format!("$ReleaseKey = '{key}'"), 1);
+    write_mode(&repo.join("install.ps1"), powershell.as_bytes(), 0o644);
     sh(
         "git init -q && git add -A && git -c user.name=t -c user.email=t@t commit -q -m release \
          && git tag v9.9.9",
@@ -193,7 +219,9 @@ fn artifacts(root: &Path, commit: &str, key: &str) -> Vec<String> {
             "linux-x64" => (elf(0x3e, &script, &stamp), "x86_64-unknown-linux-musl"),
             "linux-arm64" => (elf(0xb7, &script, &stamp), "aarch64-unknown-linux-musl"),
             "darwin-arm64" => (macho(0x0100_000c, &stamp), "aarch64-apple-darwin"),
-            _ => (macho(0x0100_0007, &stamp), "x86_64-apple-darwin"),
+            "darwin-x64" => (macho(0x0100_0007, &stamp), "x86_64-apple-darwin"),
+            "windows-x64" => (pe(&stamp), "x86_64-pc-windows-msvc"),
+            _ => unreachable!(),
         };
         let dir = root.join(format!("bin/gh-data/artifacts/binary-{target}"));
         write_mode(&dir.join(format!("cataly-{V}-{target}")), &bytes, 0o755);
@@ -443,6 +471,7 @@ fn check_signed(s: &Setup) -> Vec<String> {
             format!("cataly-{V}.ts"),
             format!("cataly-{V}.tgz"),
             "install.sh".into(),
+            "install.ps1".into(),
             "LICENSE".into(),
             "SHA256SUMS".into(),
             "SHA256SUMS.sig".into(),
@@ -467,6 +496,21 @@ fn check_signed(s: &Setup) -> Vec<String> {
     for (target, digest) in ALL.iter().zip(&s.digests) {
         assert_eq!(&sha256(file(&format!("cataly-{V}-{target}"))), digest);
     }
+    // GitHub's signed asset is extensionless, but Windows CreateProcess and the launcher
+    // need cataly.exe on disk. The npm tarball contains the very same checked bytes.
+    let archive = s.folder().join(format!("cataly-windows-x64-{V}.tgz"));
+    let unpack = |name: &str| {
+        Command::new("tar")
+            .arg("-xOzf")
+            .arg(&archive)
+            .arg(name)
+            .output()
+            .unwrap()
+    };
+    let exe = unpack("package/cataly.exe");
+    assert!(exe.status.success(), "{exe:?}");
+    assert_eq!(&exe.stdout, file(&format!("cataly-{V}-windows-x64")));
+    assert!(!unpack("package/cataly").status.success());
     names
 }
 
@@ -489,7 +533,8 @@ fn check_reads(s: &Setup) {
         "api repos/vntrevx/Cataly/actions/runs/42/jobs?per_page=100".into(),
     ];
     want.extend(
-        (500..504).map(|id| format!("api repos/vntrevx/Cataly/check-runs/{id}/annotations")),
+        (500..500 + ALL.len())
+            .map(|id| format!("api repos/vntrevx/Cataly/check-runs/{id}/annotations")),
     );
     want.extend(
         ALL.map(|t| format!("run download 42 -R vntrevx/Cataly -n binary-{t} --dir <tmp>")),
@@ -511,6 +556,7 @@ fn check_reads(s: &Setup) {
             "cataly-linux-arm64",
             "cataly-darwin-arm64",
             "cataly-darwin-x64",
+            "cataly-windows-x64",
             "cataly",
         ]
         .map(|p| format!("view {p}@{V} version")),
@@ -567,6 +613,7 @@ fn a_dry_run_signs_checks_both_installs_and_prints_every_change_in_order() {
         "cataly-linux-arm64",
         "cataly-darwin-arm64",
         "cataly-darwin-x64",
+        "cataly-windows-x64",
         "cataly",
     ] {
         want.push(format!(
@@ -617,13 +664,13 @@ fn a_failed_run_is_refused() {
 #[test]
 fn a_digest_mismatch_is_refused() {
     let s = Setup::new();
-    s.digest(503, "darwin-x64", &"a".repeat(64));
+    s.digest(504, "windows-x64", &"a".repeat(64));
     let (ok, out) = s.publish();
     assert!(!ok, "{out}");
     assert!(
         out.contains(&format!(
-            "publish: cataly-{V}-darwin-x64 from {RUN_URL} has SHA-256 {}; its build job reported {}",
-            s.digests[3],
+            "publish: cataly-{V}-windows-x64 from {RUN_URL} has SHA-256 {}; its build job reported {}",
+            s.digests[4],
             "a".repeat(64)
         )),
         "{out}"
@@ -647,6 +694,7 @@ fn a_published_release_is_never_added_to_or_replaced() {
         "cataly-linux-arm64",
         "cataly-darwin-arm64",
         "cataly-darwin-x64",
+        "cataly-windows-x64",
         "cataly",
     ];
     s.on_npm(&all);
