@@ -1089,7 +1089,7 @@ mod tests {
                     relay: "discord".into(),
                     room: "c".into(),
                     source: source.into(),
-                    parts: vec![(source.into(), text.into())],
+                    parts: vec![(source.into(), text.into(), false)],
                     to: Some("c".into()),
                     files: None,
                 })

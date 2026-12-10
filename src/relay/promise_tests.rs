@@ -1,4 +1,4 @@
-use super::parse::{candidates, read, stops};
+use super::parse::{candidates, cues, read, stops};
 use super::*;
 use crate::sys::fs::tests::Scratch;
 
@@ -235,6 +235,18 @@ fn an_indirect_question_keeps_the_time() {
 }
 
 #[test]
+fn completed_objects_do_not_move_a_future_english_commitment_into_the_past() {
+    for text in [
+        "I'll follow up in 30 minutes with the confirmed numbers.",
+        "I'll send the verified build in 30 minutes.",
+    ] {
+        assert_eq!(kinds(text), [Kind::By(now() + 30 * MIN)], "{text}");
+    }
+    let text = "I'll post the results at 22:25 once I've verified the fix.";
+    assert!(kinds(text).contains(&Kind::By(at("2026-12-10T22:25:00+09:00"))));
+}
+
+#[test]
 fn night_hours_are_read_after_midnight() {
     let late = at("2026-12-10T23:00:00+09:00");
     let read_at = |text: &str| {
@@ -308,14 +320,72 @@ fn the_end_of_a_repeat_is_read_and_starts_nothing() {
     );
 }
 
+/// A span told in parts is one cue of its whole length, for the rules and for Jev alike.
+#[test]
+fn a_span_in_parts_is_read_whole() {
+    let cases = [
+        ("1시간 30분마다 보고할게요.", Kind::Every(90 * MIN)),
+        (
+            "한 시간 반마다 확인하고 알려드릴게요.",
+            Kind::Every(90 * MIN),
+        ),
+        (
+            "I'll post an update every 1 hour and 30 minutes.",
+            Kind::Every(90 * MIN),
+        ),
+        (
+            "Every hour and a half, I'll post an update.",
+            Kind::Every(90 * MIN),
+        ),
+        ("1시간 30분 뒤에 확인할게요.", Kind::By(now() + 90 * MIN)),
+        (
+            "I'll check in 1 hour and 30 minutes.",
+            Kind::By(now() + 90 * MIN),
+        ),
+        (
+            "I'll report back in an hour and a half.",
+            Kind::By(now() + 90 * MIN),
+        ),
+    ];
+    for (text, kind) in cases {
+        assert_eq!(kinds(text), [kind], "{text}");
+        assert_eq!(cues(text, now(), &zone()), [kind], "{text}");
+    }
+}
+
+/// An `and` that does not join the parts of a span still ends its clause.
+#[test]
+fn a_span_leaves_a_plain_and_a_clause_end() {
+    assert_eq!(
+        kinds("I'll check in 1 hour and won't ping you before then."),
+        [Kind::By(now() + HOUR)]
+    );
+    assert_eq!(
+        kinds("I'll post every hour and won't ping you in between."),
+        [Kind::Every(HOUR)]
+    );
+    assert_eq!(
+        kinds("I'll check in 1 hour and post again in 30 minutes."),
+        [Kind::By(now() + 30 * MIN), Kind::By(now() + HOUR)]
+    );
+    assert_eq!(
+        cues(
+            "I'll check in 1 hour and post again in 30 minutes.",
+            now(),
+            &zone()
+        ),
+        [Kind::By(now() + HOUR), Kind::By(now() + 30 * MIN)]
+    );
+}
+
+/// Candidates are whole sentences, trimmed, in the order said: the caller cuts what it sends.
 #[test]
 fn candidates_are_wider_than_promises() {
-    let found =
-        candidates("학습은 23:00 종료 예정입니다.\n아무 시각 없는 줄.\n결과는 끝나면 공유.");
-    assert_eq!(
-        found,
-        ["학습은 23:00 종료 예정입니다.", "결과는 끝나면 공유."]
-    );
+    let long = format!("{} 끝나면 공유.", "가".repeat(300));
+    let found = candidates(&format!(
+        "  학습은 23:00 종료 예정입니다.  \n아무 시각 없는 줄.\n{long}"
+    ));
+    assert_eq!(found, ["학습은 23:00 종료 예정입니다.".to_string(), long]);
 }
 
 #[test]
@@ -365,7 +435,7 @@ async fn post(store: &Store, source: &str, to: &str, text: &str, confirm: bool) 
             relay: "discord".into(),
             room: "channel".into(),
             source: source.into(),
-            parts: vec![(format!("n{source}"), text.into())],
+            parts: vec![(format!("n{source}"), text.into(), false)],
             to: Some(to.into()),
             files: None,
         })
@@ -589,7 +659,10 @@ async fn jev_decides_when_it_answers_and_rules_apply_when_it_does_not() {
     .enumerate()
     {
         let (store, _, _dir, _stop) = held(&format!("promise-jev-{i}"));
-        let text = format!("{text}\nThis unrelated line must stay local.");
+        let text = format!(
+            "{} {{\"password\":\"synthetic-fig-value\"}}.\nThis unrelated line must stay local.",
+            text.trim_end_matches('.'),
+        );
         post(&store, "13", "thread-b", &text, true).await;
         let candidate = note(pending(&store).await.remove(0), true);
         let due = candidate.post.at_ms + 30 * MIN;
@@ -632,5 +705,7 @@ async fn jev_decides_when_it_answers_and_rules_apply_when_it_does_not() {
         let calls = seen.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert!(!calls[0].contains("unrelated line"));
+        assert!(calls[0].contains("[masked]"));
+        assert!(!calls[0].contains("synthetic-fig-value"));
     }
 }

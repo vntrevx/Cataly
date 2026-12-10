@@ -95,11 +95,11 @@ impl Relay for DiscordRelay {
     const REPEATABLE: bool = true;
     const LIVE_ONCE: bool = true;
 
-    fn parts(&self, answer: &str) -> Result<Vec<String>, String> {
+    fn parts(&self, answer: &str) -> Result<Vec<text::SplitPart>, String> {
         let answer = answer.trim();
         text::check(answer, &self.checks)
             .map_err(|e| format!("refused by the outgoing text checks: {e}"))?;
-        text::split(&text::render_tables(answer), DISCORD_LIMIT)
+        text::split_parts(&text::render_tables(answer), DISCORD_LIMIT)
             .ok_or_else(|| "empty answer".into())
     }
 

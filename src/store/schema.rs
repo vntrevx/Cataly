@@ -14,7 +14,7 @@ struct Migration {
     additive: bool,
 }
 
-const MIGRATIONS: [Migration; 20] = [
+const MIGRATIONS: [Migration; 21] = [
     Migration {
         sql: include_str!("migrations/0001_init.sql"),
         additive: false,
@@ -100,8 +100,13 @@ const MIGRATIONS: [Migration; 20] = [
         additive: true,
     },
     Migration {
-        sql: include_str!("migrations/0019_posted_parts.sql"),
+        sql: include_str!("migrations/0020_posted_parts.sql"),
         // New receipts only; the outbox keeps its existing columns and write contract.
+        additive: true,
+    },
+    Migration {
+        sql: include_str!("migrations/0021_promise_notices.sql"),
+        // Old outbox writers name the columns they populate.
         additive: true,
     },
 ];
@@ -205,7 +210,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!((latest(), floor.as_str()), (20, "11"));
+        assert_eq!((latest(), floor.as_str()), (21, "11"));
     }
 
     #[test]
@@ -396,6 +401,31 @@ mod tests {
                 .timer_follow_up("discord", "request", "42", 0)
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn receipt_store_can_upgrade_and_use_notices() {
+        let dir = scratch("schema-promise-notices");
+        let mut conn = Connection::open(dir.join("s.db")).unwrap();
+        for migration in MIGRATIONS.iter().take(20) {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        conn.execute_batch(
+            "PRAGMA user_version = 20; INSERT INTO meta VALUES ('min_reader', '11');",
+        )
+        .unwrap();
+        let backup = dir.join("backup");
+        migrate(&mut conn, &backup).unwrap();
+        check_reader(&conn, latest(), 20, &backup).unwrap();
+        conn.execute(
+            "INSERT INTO promise_notices VALUES (1, 'slack', 'room:123.456', 'registered', 4)",
+            [],
+        )
+        .unwrap();
+        let reads = crate::store::Reads(conn);
+        let notices = reads.promise_notices("slack", 10).unwrap();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].destination, "room:123.456");
     }
 
     #[test]

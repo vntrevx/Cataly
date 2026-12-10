@@ -16,8 +16,9 @@ use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::{Semaphore, SemaphorePermit, TryAcquireError};
 
-use super::parse::{Kind, Promise, capped, condition, cues};
+use super::parse::{self, Kind, Promise, SAID_MAX, capped, condition, cues};
 use crate::config::session::PROMISE_JEV_KEY;
+use crate::jobs::event::one_line;
 use crate::log;
 use crate::relay::http::{self, Base, Outcome, Policy, Request};
 
@@ -27,6 +28,7 @@ const PATH: &str = "/v1/systemone";
 const MODEL: &str = "jev-latest";
 /// How long one request may take; it is never repeated.
 const TIMEOUT: Duration = Duration::from_secs(30);
+const CANDIDATES_MAX: usize = 20;
 /// Requests at once; an answer arriving while they run keeps the rules' reading alone.
 static JUDGES: Semaphore = Semaphore::const_new(2);
 
@@ -134,9 +136,17 @@ impl Judge {
     ) -> Result<Option<Vec<Promise>>, String> {
         let mut sent: Vec<&str> = Vec::new();
         let mut asked: Vec<Asked> = Vec::new();
+        let mut local = Vec::new();
         for s in sentences {
+            // Do not ask about a sentence the model cannot see in full. Keep the local reading
+            // of these sentences even when the model rejects all of the ones it did see.
+            if sent.len() == CANDIDATES_MAX || s.chars().take(SAID_MAX + 1).count() > SAID_MAX {
+                local.extend(parse::read(s, now, zone));
+                continue;
+            }
             let found = cues(s, now, zone);
             if found.is_empty() {
+                local.extend(parse::read(s, now, zone));
                 continue;
             }
             sent.push(s);
@@ -180,9 +190,10 @@ impl Judge {
                 .filter_map(|(q, _)| {
                     Some(Promise {
                         kind: q.kind,
-                        said: (*sent.get(q.sentence)?).to_string(),
+                        said: one_line(sent.get(q.sentence)?, SAID_MAX),
                     })
-                }),
+                })
+                .chain(local),
         )))
     }
 }
@@ -192,7 +203,13 @@ fn payload(sentences: &[&str], asked: &[Asked], now: i64, zone: &TimeZone) -> se
     let state = sentences
         .iter()
         .enumerate()
-        .map(|(i, s)| format!("{}. {}", i + 1, serde_json::Value::String((*s).to_string())))
+        .map(|(i, s)| {
+            format!(
+                "{}. {}",
+                i + 1,
+                serde_json::Value::String(one_line(s, SAID_MAX))
+            )
+        })
         .collect::<Vec<_>>()
         .join("\n");
     let posted = when(now, zone);
@@ -540,6 +557,30 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn only_sent_sentences_are_subject_to_jev_rejection() {
+        let long = format!(
+            "I'll report at 23:45 {} tomorrow.",
+            "with the relevant results ".repeat(9)
+        );
+        let mut sentences = vec![long.as_str()];
+        sentences.extend(std::iter::repeat_n("Time noted: 22:25.", CANDIDATES_MAX));
+        sentences.push("I'll let you know when it finishes.");
+        let replies = (1..=CANDIDATES_MAX)
+            .map(|i| (format!("s{i}c1"), answer("no")))
+            .collect::<serde_json::Map<_, _>>();
+        let (read, seen) = ask(&sentences, vec![ok(&reply(replies.into()))]).await;
+        let read = read.unwrap().unwrap();
+        assert_eq!(
+            read.into_iter().map(|p| p.kind).collect::<Vec<_>>(),
+            [Kind::By(at("2026-12-11T23:45:00+09:00")), Kind::When],
+        );
+        let (_, body) = sent(&seen);
+        let state = body["state"].as_str().unwrap();
+        assert_eq!(state.lines().count(), CANDIDATES_MAX);
+        assert!(!state.contains("relevant results") && !state.contains("when it finishes"));
     }
 
     /// A request that never completes ends at the judge's deadline as an error.

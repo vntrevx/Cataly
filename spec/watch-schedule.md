@@ -377,8 +377,8 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
      decides which candidates are promises. Only masked sentences naming time, delay, cadence or
      a work condition go to it (at most 20 of up to 200 characters). The hub calculates schedules
      and links work sessions from the original answer. A valid negative decision is not reconsidered
-     by the local rules. The hub uses the rules when Jev is disabled, unavailable, or gives no valid
-     answer. At most two decisions run at once, off the answer's posting path.
+     by the local rules. The hub uses the rules for unsent candidates and when Jev is disabled,
+     unavailable, or gives no valid answer. At most two decisions run off the answer's posting path.
 75k. The hub writes the new watches and queues one confirmation for the answer's actual room in the
      same transaction as consuming its receipts. A replay, an ended or duplicate watch, and a failed
      commit do not queue another confirmation. The relay claims each queued confirmation before its

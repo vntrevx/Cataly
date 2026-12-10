@@ -187,7 +187,7 @@ impl Reads {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut words = self.0.prepare_cached(
-            "SELECT o.text FROM posted_parts p JOIN outbox_parts o ON o.relay = p.relay \
+            "SELECT o.text, o.newline_after, o.idx FROM posted_parts p JOIN outbox_parts o ON o.relay = p.relay \
              AND o.room = p.room AND o.source = p.source AND o.idx = p.idx \
              AND o.state = 'confirmed' AND o.files IS NULL \
              WHERE p.pending = 1 AND p.relay = ?1 AND p.room = ?2 AND p.source = ?3 \
@@ -203,16 +203,32 @@ impl Reads {
                         answer.turn,
                         answer.destination
                     ],
-                    |r| r.get::<_, String>(0),
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, bool>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    },
                 )?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            // The relay's splitter trims the whitespace at each cut. Restore a word boundary.
+            // Restore the actual line break, or separate nonadjacent parts (posted elsewhere or
+            // not posted). Without a line break, continue the same sentence at the word boundary.
             answer.text = (!parts.is_empty()).then(|| {
-                parts
-                    .iter()
-                    .map(|part| part.trim())
-                    .collect::<Vec<_>>()
-                    .join(" ")
+                let mut text = String::new();
+                for (i, (part, _, idx)) in parts.iter().enumerate() {
+                    if let Some((_, newline, previous)) =
+                        i.checked_sub(1).and_then(|i| parts.get(i))
+                    {
+                        text.push(if *newline || previous.saturating_add(1) != *idx {
+                            '\n'
+                        } else {
+                            ' '
+                        });
+                    }
+                    text.push_str(part.trim());
+                }
+                text
             });
         }
         Ok(answers)
@@ -315,12 +331,16 @@ fn timer_post(
                  WHERE relay = ?1 AND room = ?2 AND source = ?3 AND turn = 0 \
                  UNION ALL SELECT idx, destination, 1 FROM outbox_parts WHERE relay = ?1 \
                  AND room = ?2 AND source = ?3 AND turn = 0 AND state = 'confirmed' \
-                 AND destination IS NOT NULL) ORDER BY idx DESC, legacy LIMIT 1), ?2) AS destination) \
+                 AND destination IS NOT NULL) ORDER BY idx DESC, legacy LIMIT 1), \
+             CASE WHEN NOT EXISTS (SELECT 1 FROM outbox_parts WHERE relay = ?1 AND room = ?2 \
+                 AND source = ?3 AND turn = 0 AND state = 'pending') THEN ?2 END) AS destination) \
          SELECT id, pending FROM posted_parts WHERE relay = ?1 AND id > ?4 \
          AND destination = (SELECT destination FROM target) \
          AND NOT (room = ?2 AND source = ?3 AND turn = 0) ORDER BY id DESC LIMIT 1",
     )?
-    .query_row(params![relay, room, message, after], |r| Ok((r.get(0)?, r.get(1)?)))
+    .query_row(params![relay, room, message, after], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })
     .optional()
 }
 
@@ -513,6 +533,62 @@ mod tests {
     }
 
     #[test]
+    fn timer_waits_for_the_original_destination_instead_of_using_the_parent() {
+        let mut db = db();
+        let initial = ("discord", "parent", "42", 0);
+        let unrelated = ("discord", "parent", "43", 0);
+        queued(&db, initial, Some("thread"), 0, false);
+        queued(&db, unrelated, Some("parent"), 0, false);
+        let wrong_room = confirm(&mut db, unrelated, 10);
+        change(&mut db, &RelayWrite::PostRead { id: wrong_room }, 10);
+        assert!(!db.timer_follow_up("discord", "parent", "42", 0).unwrap());
+
+        confirm(&mut db, initial, 11);
+        let follow = ("discord", "thread", "44", 0);
+        queued(&db, follow, Some("thread"), 0, false);
+        let right_room = confirm(&mut db, follow, 12);
+        change(&mut db, &RelayWrite::PostRead { id: right_room }, 12);
+        assert!(db.timer_follow_up("discord", "parent", "42", 0).unwrap());
+    }
+
+    #[test]
+    fn confirmed_adjacent_parts_keep_the_line_break_removed_by_the_splitter() {
+        let mut db = db();
+        let text = format!(
+            "Internal case {}\nI'll report in 30 minutes.",
+            "X".repeat(32)
+        );
+        let parts = crate::relay::text::split_parts(&text, 56).unwrap();
+        assert_eq!(parts.len(), 2);
+        change(
+            &mut db,
+            &RelayWrite::Outbox {
+                relay: "slack".into(),
+                room: "channel".into(),
+                source: "100".into(),
+                parts: parts
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, p)| (format!("nonce{i}"), p.text, p.newline_after))
+                    .collect(),
+                to: Some("thread".into()),
+                files: None,
+            },
+            1,
+        );
+        db.0.execute(
+            "UPDATE outbox_parts SET destination = 'thread' WHERE idx = 1",
+            [],
+        )
+        .unwrap();
+        confirm(&mut db, ("slack", "channel", "100", 0), 10);
+        confirm(&mut db, ("slack", "channel", "100", 1), 11);
+        let answers = db.pending_answers(10).unwrap();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].text.as_deref(), Some(text.as_str()));
+    }
+
+    #[test]
     fn reset_forgets_receipts_but_never_reuses_the_cutoff() {
         let mut db = db();
         let part = ("discord", "room", "42", 0);
@@ -664,7 +740,7 @@ mod tests {
                 turn: 0,
                 destination: "thread".into(),
                 at_ms: 13,
-                text: Some("I will check by Friday.".into()),
+                text: Some("I will check\nby Friday.".into()),
             },
             "the newest receipt anchors the words in part order, without the caption"
         );

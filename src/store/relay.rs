@@ -264,7 +264,7 @@ pub(crate) enum RelayWrite {
         relay: String,
         room: String,
         source: String,
-        parts: Vec<(String, String)>,
+        parts: Vec<(String, String, bool)>,
         to: Option<String>,
         files: Option<String>,
     },
@@ -277,7 +277,7 @@ pub(crate) enum RelayWrite {
         source: String,
         turn: i64,
         start: i64,
-        parts: Vec<(String, String)>,
+        parts: Vec<(String, String, bool)>,
     },
     /// Pins a pending part's destination and whether an attempt may already have taken effect.
     PartState {
@@ -1052,25 +1052,25 @@ fn write_replies(
                 |r| r.get(0),
             )?;
             if existing == 0 {
-                for (idx, (nonce, text)) in parts.iter().enumerate() {
-                    tx.execute(
-                        "INSERT INTO outbox_parts (relay, room, source, idx, text, nonce, destination, \
-                         state, created_ms, updated_ms, files) \
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?8, 'pending', ?7, ?7, ?9)",
-                        params![
-                            relay,
-                            room,
-                            source,
-                            i64::try_from(idx).unwrap_or(i64::MAX),
-                            text,
-                            nonce,
-                            now,
-                            // Only the first part: the rest follow it, so an untried later part
-                            // never names a room over one where an earlier part was pinned.
-                            to.as_ref().filter(|_| idx == 0),
-                            files.as_ref().filter(|_| idx + 1 == parts.len())
-                        ],
-                    )?;
+                let mut insert = tx.prepare_cached(
+                    "INSERT INTO outbox_parts (relay, room, source, idx, text, nonce, destination, \
+                     state, created_ms, updated_ms, files, newline_after) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?8, 'pending', ?7, ?7, ?9, ?10)",
+                )?;
+                for (idx, (nonce, text, newline_after)) in parts.iter().enumerate() {
+                    // Only the first part names a room. The rest follow the last attempted part.
+                    insert.execute(params![
+                        relay,
+                        room,
+                        source,
+                        i64::try_from(idx).unwrap_or(i64::MAX),
+                        text,
+                        nonce,
+                        now,
+                        to.as_ref().filter(|_| idx == 0),
+                        files.as_ref().filter(|_| idx + 1 == parts.len()),
+                        newline_after,
+                    ])?;
                 }
             }
             // A late answer to a request let go with nothing stored is its answer all the same.
@@ -1201,10 +1201,11 @@ fn write_marks(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
             if !open || last_turn.is_none_or(|t| t >= *turn) || last_idx != Some(start - 1) {
                 return Ok(RelayDone::Done);
             }
-            for (i, (nonce, text)) in parts.iter().enumerate() {
+            for (i, (nonce, text, newline_after)) in parts.iter().enumerate() {
                 tx.execute(
                     "INSERT INTO outbox_parts (relay, room, source, idx, text, nonce, state, turn, \
-                     created_ms, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8, ?8)",
+                     created_ms, updated_ms, newline_after) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8, ?8, ?9)",
                     params![
                         relay,
                         room,
@@ -1213,7 +1214,8 @@ fn write_marks(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
                         text,
                         nonce,
                         turn,
-                        now
+                        now,
+                        newline_after,
                     ],
                 )?;
             }
@@ -1921,7 +1923,7 @@ mod tests {
                 relay: "discord".into(),
                 room: "c".into(),
                 source: "12".into(),
-                parts: vec![("n0".into(), "answer".into())],
+                parts: vec![("n0".into(), "answer".into(), false)],
                 to: None,
                 files: None,
             })
@@ -1972,7 +1974,10 @@ mod tests {
             relay: "discord".into(),
             room: "c".into(),
             source: "12".into(),
-            parts: vec![("n0".into(), "a".into()), ("n1".into(), "b".into())],
+            parts: vec![
+                ("n0".into(), "a".into(), false),
+                ("n1".into(), "b".into(), false),
+            ],
             to: None,
             files: None,
         })
@@ -2048,7 +2053,7 @@ mod tests {
             source: "12".into(),
             turn,
             start,
-            parts: vec![(format!("n{start}"), format!("turn {turn}"))],
+            parts: vec![(format!("n{start}"), format!("turn {turn}"), false)],
         };
         // Nothing before the answer is stored.
         r(later(1, 0)).await.unwrap();
@@ -2056,7 +2061,10 @@ mod tests {
             relay: "discord".into(),
             room: "c".into(),
             source: "12".into(),
-            parts: vec![("n0".into(), "a".into()), ("n1".into(), "b".into())],
+            parts: vec![
+                ("n0".into(), "a".into(), false),
+                ("n1".into(), "b".into(), false),
+            ],
             to: None,
             files: None,
         })

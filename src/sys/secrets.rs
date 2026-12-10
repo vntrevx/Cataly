@@ -136,7 +136,7 @@ fn tilde(text: &str, home: &str) -> String {
 pub(crate) fn mask_all(text: &str) -> String {
     static PAIRS: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r#"(?-u:\b)((?i-u:basic)[ \t]+|(?i-u:password|passwd|secret|token|api[ _-]?key)[ \t]*[:=][ \t]*)("[^"\n]*"|'[^'\n]*'|[^ \t\r\n,;]+)"#,
+            r#"(?-u:\b)((?i-u:basic)[ \t]+|(?i-u:password|passwd|secret|token|api[ _-]?key)["']?[ \t]*[:=][ \t]*)("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^ \t\r\n,;]+)"#,
         )
         .ok()
     });
@@ -323,6 +323,16 @@ mod tests {
             "{shown}"
         );
         assert!(!mask_all("my password: Kx9-velvet-77 and Kx9-velvet-77").contains("velvet"));
+        let json = mask_all(r#"{"password": "hunter\"two\"x", 'token':'s3cr\'et', "user": "amy"}"#);
+        assert!(
+            !json.contains("hunter") && !json.contains("two") && !json.contains("s3cr"),
+            "{json}"
+        );
+        assert!(
+            json.contains(r#""password": [masked]"#) && json.contains("amy"),
+            "{json}"
+        );
+        assert_eq!(mask_all("password=abc next"), "password=[masked] next");
         let beside = format!("ghp_{} Kx9-velvet-77", "a1".repeat(18));
         assert_eq!(mask(&beside), "[masked] [masked]");
     }

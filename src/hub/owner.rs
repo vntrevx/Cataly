@@ -922,7 +922,7 @@ mod tests {
                 relay: relay.clone(),
                 room: room.clone(),
                 source: message.clone(),
-                parts: vec![("nonce".into(), "restart acknowledged".into())],
+                parts: vec![("nonce".into(), "restart acknowledged".into(), false)],
                 to: None,
                 files: None,
             })

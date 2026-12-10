@@ -467,11 +467,12 @@ Starting and resuming Cataly. These limits are fixed, not settings:
 By default Cataly reads its posted answers with local rules in Korean and English. Set
 `[cataly] promise_jev = true`, include `TYPESAFE_API_KEY` in `[sessions] credentials`, and set
 that environment variable for the hub to opt in to the [TypeSafe System One API]. The API call can
-incur charges. Cataly sends at most 20 masked candidate sentences, cut to 200 characters each,
+incur charges. Cataly sends at most 20 masked candidate sentences of up to 200 characters each,
 and asks whether each time, period, or work condition in them is a follow-up promise. It sends no
 files, conversation history, or separate metadata identifying the owner or work session. Cataly
 computes the schedule from the answer. If Jev is off, unavailable, or returns an invalid result,
-Cataly uses the local rules. None of these checks delays the answer. After creating one or more
+Cataly uses the local rules. The rules also cover candidates outside those limits. These checks
+do not delay the answer. After creating one or more
 watches, Cataly posts one short confirmation in the actual room of that answer. If a send has an
 uncertain outcome, Cataly does not send the confirmation again.
 

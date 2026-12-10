@@ -18,9 +18,7 @@ pub(super) const EVERY_MAX_MS: i64 = 12 * 3_600_000;
 /// The most times one answer is watched for.
 const BY_MAX: usize = 4;
 /// How much of the promising sentence is kept, in characters.
-const SAID_MAX: usize = 200;
-/// The most candidate sentences sent to the model.
-const CANDIDATES_MAX: usize = 20;
+pub(super) const SAID_MAX: usize = 200;
 /// How much of a condition's words the model is shown, in characters.
 const CONDITION_MAX: usize = 80;
 
@@ -58,11 +56,13 @@ struct Patterns {
     en_hour: Regex,
     /// `30분 후`, `한 시간 반 뒤`, `1시간 30분 안에`.
     ko_after: Regex,
-    /// `in 30 minutes`, `within an hour`, `in about half an hour`.
+    /// `in 30 minutes`, `within an hour`, `in about half an hour`, `in 1 hour and 30 minutes`,
+    /// `in an hour and a half`.
     en_after: Regex,
-    /// `30분마다`, `1시간 간격으로`, `시간마다`, `매시간`, `매 30분`.
+    /// `30분마다`, `1시간 간격으로`, `시간마다`, `1시간 30분마다`, `한 시간 반마다`, `매시간`, `매 30분`.
     ko_every: Regex,
-    /// `every 30 minutes`, `every hour`, `hourly`.
+    /// `every 30 minutes`, `every hour`, `every 1 hour and 30 minutes`, `every hour and a half`,
+    /// `hourly`.
     en_every: Regex,
     /// `끝나면`, `나오는 대로`, `완료되자마자`.
     ko_when: Regex,
@@ -93,7 +93,7 @@ static PATTERNS: LazyLock<Result<Patterns, String>> = LazyLock::new(|| {
             r"\b(i'll|i will|i'm going to|i am going to|i shall|we'll|we will|let you know|get back to you|will (check|report|update|post|send|ping|follow up|look|share|confirm|reply|answer|circle back|come back|write))\b",
         )?,
         en_past: re(
-            r"\b(was|were|did|had|finished|started|ended|completed|posted|sent|checked|confirmed|verified|reported|replied|answered|looked|told|ago|yesterday)\b",
+            r"\b(was|were|did|had|finished|started|ended|completed|posted|sent|ago|yesterday)\b|\b(?:i|we)\s+(?:checked|confirmed|verified|reported|replied|answered|looked|told)\b",
         )?,
         estimate: re(
             r"\beta\b|예상|expected|estimated|projected|(종료|완료|끝날|마칠|도착|될)\s?예정",
@@ -105,13 +105,13 @@ static PATTERNS: LazyLock<Result<Patterns, String>> = LazyLock::new(|| {
             r"(?:(\d+(?:\.\d+)?|한|두|세|네|다섯|여섯)\s?시간(\s?반)?)?\s?(?:(\d+)\s?분)?\s?(?:정도|쯤|가량)?\s?(후|뒤|안에|안으로|내로|이내|있다가)",
         )?,
         en_after: re(
-            r"\b(in|within)\s+(about\s+|around\s+|roughly\s+|~\s*)?(\d+(?:\.\d+)?|an?|one|two|three|four|five|ten|fifteen|twenty|thirty|forty|half an?|a few)\s*(minutes?|mins?|m|hours?|hrs?|h)\b",
+            r"\b(in|within)\s+(about\s+|around\s+|roughly\s+|~\s*)?(\d+(?:\.\d+)?|an?|one|two|three|four|five|ten|fifteen|twenty|thirty|forty|half an?|a few)\s*(?:(minutes?|mins?|m)|(hours?|hrs?|h)(?:\s+(?:and\s+)?(\d+)\s*(?:minutes?|mins?|m)|\s+and\s+(a half))?)\b",
         )?,
         ko_every: re(
-            r"(?:(\d+(?:\.\d+)?|한|두|세|네|다섯|여섯)\s?)?(시간|분)\s?(마다|간격(?:으로)?|에\s?한\s?번)|매\s?(\d+)?\s?(시간|분)",
+            r"(?:(\d+(?:\.\d+)?|한|두|세|네|다섯|여섯)\s?)?(시간)(\s?반)?(?:\s?(\d+)\s?분)?\s?(?:마다|간격(?:으로)?|에\s?한\s?번)|(?:(\d+(?:\.\d+)?|한|두|세|네|다섯|여섯)\s?)?(분)\s?(?:마다|간격(?:으로)?|에\s?한\s?번)|매\s?(?:(\d+)\s?)?(시간)(\s?반)?(?:\s?(\d+)\s?분)?|매\s?(\d+)?\s?(분)",
         )?,
         en_every: re(
-            r"\bevery\s+(\d+(?:\.\d+)?|an?|one|two|three|four|six|twelve|half an?)?\s*(minutes?|mins?|hours?|hrs?)\b|\b(half-hourly|hourly)\b",
+            r"\bevery\s+(\d+(?:\.\d+)?|an?|one|two|three|four|six|twelve|half an?)?\s*(?:(minutes?|mins?)|(hours?|hrs?)(?:\s+(?:and\s+)?(\d+)\s*(?:minutes?|mins?)|\s+and\s+(a half))?)\b|\b(half-hourly|hourly)\b",
         )?,
         ko_when: re(
             r"(끝나|끝내|마치|마무리되|완료되|완료하|종료되|종료하|보고하|(?:보고|결과|답)(?:이|가|을|를)?\s+(?:오|받으)|다\s+되|나오|올라오|들어오|도착하|통과하|제출되|머지되|배포되|준비되|돌아오|뜨)(면|는\s?대로|자마자)",
@@ -166,7 +166,7 @@ pub(crate) fn read(text: &str, now: i64, zone: &TimeZone) -> Vec<Promise> {
                 said: one_line(sentence.trim(), SAID_MAX),
             });
         };
-        let clauses = clauses(&sentence);
+        let clauses = clauses(pat, &sentence);
         for (i, &clause) in clauses.iter().enumerate() {
             if negated(clause) || ends_repeat(pat, clause) {
                 continue;
@@ -229,7 +229,7 @@ pub(crate) fn stops(text: &str) -> bool {
     patterns().is_some_and(|pat| {
         sentences(&normal(text))
             .iter()
-            .any(|s| clauses(s).into_iter().any(|c| ends_repeat(pat, c)))
+            .any(|s| clauses(pat, s).into_iter().any(|c| ends_repeat(pat, c)))
     })
 }
 
@@ -288,8 +288,15 @@ fn sentences(text: &str) -> Vec<String> {
     out
 }
 
-/// Clauses of a sentence: cut after punctuation and common coordinating or causal endings.
-fn clauses(sentence: &str) -> Vec<&str> {
+/// Clauses of a sentence: cut after punctuation and common coordinating or causal endings, never
+/// inside one span of time (`in 1 hour and 30 minutes`, `every hour and a half`).
+fn clauses<'s>(pat: &Patterns, sentence: &'s str) -> Vec<&'s str> {
+    let spans: Vec<std::ops::Range<usize>> = pat
+        .en_after
+        .find_iter(sentence)
+        .chain(pat.en_every.find_iter(sentence))
+        .map(|m| m.range())
+        .collect();
     let mut cuts = vec![0];
     for (at, c) in sentence.char_indices() {
         if matches!(c, ',' | ';' | '，') {
@@ -324,6 +331,7 @@ fn clauses(sentence: &str) -> Vec<&str> {
             cuts.push(at + joint.len());
         }
     }
+    cuts.retain(|cut| !spans.iter().any(|r| r.start < *cut && *cut < r.end));
     cuts.sort_unstable();
     cuts.dedup();
     cuts.push(sentence.len());
@@ -385,7 +393,12 @@ fn timed(pat: &Patterns, clause: &str) -> bool {
     let head = indirect(pat, clause)
         .and_then(|at| clause.get(..at))
         .unwrap_or(clause);
-    !pat.en_past.is_match(head) && !pat.estimate.is_match(clause)
+    let before_commitment = pat
+        .en_commit
+        .find(head)
+        .and_then(|m| head.get(..m.start()))
+        .unwrap_or(head);
+    !pat.en_past.is_match(before_commitment) && !pat.estimate.is_match(clause)
 }
 
 fn when_cue(pat: &Patterns, clause: &str) -> bool {
@@ -433,6 +446,19 @@ fn span(amount: f64, unit: &str) -> i64 {
         amount
     };
     (minutes * 60_000.0).round() as i64
+}
+
+/// Milliseconds in one span told in parts, in either language: `hours` hours, half an hour more
+/// with `half` (`한 시간 반`, `an hour and a half`) and `minutes` minutes in digits (`""` for none),
+/// as in `1시간 30분` or `1 hour and 30 minutes`. `None` when it overflows.
+fn hours_and_minutes(hours: f64, half: bool, minutes: &str) -> Option<i64> {
+    let half = if half { span(0.5, "hours") } else { 0 };
+    let minutes = if minutes.is_empty() {
+        0
+    } else {
+        span(minutes.parse().ok()?, "minutes")
+    };
+    span(hours, "hours").checked_add(half)?.checked_add(minutes)
 }
 
 /// The text of group `i`, or "".
@@ -569,26 +595,20 @@ fn delays<'a>(pat: &'a Patterns, clause: &'a str) -> impl Iterator<Item = i64> +
             return None;
         }
         let hours = if c.get(1).is_some() {
-            span(amount(group(&c, 1))?, "시간")
+            amount(group(&c, 1))?
         } else {
-            0
+            0.0
         };
-        let half = if c.get(2).is_some() {
-            span(0.5, "시간")
-        } else {
-            0
-        };
-        let minutes = if c.get(3).is_some() {
-            span(group(&c, 3).parse().ok()?, "분")
-        } else {
-            0
-        };
-        hours.checked_add(half)?.checked_add(minutes)
+        hours_and_minutes(hours, c.get(2).is_some(), group(&c, 3))
     });
-    let en = pat
-        .en_after
-        .captures_iter(clause)
-        .filter_map(|c| Some(span(amount(group(&c, 3))?, group(&c, 4))));
+    let en = pat.en_after.captures_iter(clause).filter_map(|c| {
+        let n = amount(group(&c, 3))?;
+        if c.get(5).is_some() {
+            hours_and_minutes(n, c.get(7).is_some(), group(&c, 6))
+        } else {
+            Some(span(n, "minutes"))
+        }
+    });
     ko.chain(en).filter(|d| (1..=AHEAD_MAX_MS).contains(d))
 }
 
@@ -709,13 +729,17 @@ fn repeat_cues<'a>(pat: &'a Patterns, clause: &'a str) -> impl Iterator<Item = R
         let whole = c.get(0)?;
         let rest = clause.get(whole.end()..)?.trim_start();
         let starts = clause.get(..whole.start())?.trim().is_empty();
-        let (n, unit) = match (c.get(2), c.get(5)) {
-            (Some(unit), _) => (group(&c, 1), unit.as_str()),
-            (None, Some(unit)) => (group(&c, 4), unit.as_str()),
-            (None, None) => return None,
+        // `N시간 반 M분마다` and `매 N시간 반 M분`, else `N분마다` and `매 N분`.
+        let period = if c.get(2).or(c.get(8)).is_some() {
+            let hours = c.get(1).or(c.get(7)).map_or("", |m| m.as_str());
+            let minutes = c.get(4).or(c.get(10)).map_or("", |m| m.as_str());
+            hours_and_minutes(amount(hours)?, c.get(3).or(c.get(9)).is_some(), minutes)?
+        } else {
+            let minutes = c.get(5).or(c.get(11)).map_or("", |m| m.as_str());
+            span(amount(minutes)?, "minutes")
         };
         Some(RepeatCue {
-            period: span(amount(n)?, unit),
+            period,
             linked: starts && (standalone(rest) || clause.ends_with("고 ")),
             compact: starts && pat.ko_compact_report.is_match(rest.trim_end()),
             described: pat.ko_adnominal.is_match(rest),
@@ -724,10 +748,13 @@ fn repeat_cues<'a>(pat: &'a Patterns, clause: &'a str) -> impl Iterator<Item = R
     let en = pat.en_every.captures_iter(clause).filter_map(move |c| {
         let whole = c.get(0)?;
         let before = clause.get(..whole.start())?;
-        let period = match c.get(3).map(|m| m.as_str()) {
+        let period = match c.get(6).map(|m| m.as_str()) {
             Some("hourly") => span(1.0, "hours"),
             Some(_) => span(30.0, "minutes"),
-            None => span(amount(group(&c, 1))?, group(&c, 2)),
+            None if c.get(3).is_some() => {
+                hours_and_minutes(amount(group(&c, 1))?, c.get(5).is_some(), group(&c, 4))?
+            }
+            None => span(amount(group(&c, 1))?, "minutes"),
         };
         Some(RepeatCue {
             period,
@@ -771,7 +798,7 @@ pub(super) fn cues(text: &str, now: i64, zone: &TimeZone) -> Vec<Kind> {
     };
     let mut found: Vec<Kind> = Vec::new();
     for sentence in sentences(&normal(text)) {
-        for clause in clauses(&sentence) {
+        for clause in clauses(pat, &sentence) {
             let kinds = due(pat, clause, now, zone)
                 .into_iter()
                 .map(Kind::By)
@@ -792,7 +819,7 @@ pub(super) fn cues(text: &str, now: i64, zone: &TimeZone) -> Vec<Kind> {
 pub(super) fn condition(text: &str) -> Option<String> {
     let pat = patterns()?;
     sentences(&normal(text)).iter().find_map(|sentence| {
-        clauses(sentence)
+        clauses(pat, sentence)
             .into_iter()
             .find_map(|clause| condition_in(pat, clause))
             .map(|said| one_line(said, CONDITION_MAX))
@@ -800,8 +827,8 @@ pub(super) fn condition(text: &str) -> Option<String> {
 }
 
 /// The sentences of `text` the model reads: each naming a time, a delay, a repeat or the end of
-/// something, whatever its verb or tense; at most [`CANDIDATES_MAX`], each cut to [`SAID_MAX`].
-/// `text` is masked already.
+/// something, whatever its verb or tense. The caller reads each complete sentence and applies
+/// the model request limits. `text` is masked already.
 pub(crate) fn candidates(text: &str) -> Vec<String> {
     let Some(pat) = patterns() else {
         return Vec::new();
@@ -824,7 +851,6 @@ pub(crate) fn candidates(text: &str) -> Vec<String> {
                 || pat.en_every.is_match(s)
                 || condition_in(pat, s).is_some()
         })
-        .take(CANDIDATES_MAX)
-        .map(|s| one_line(s.trim(), SAID_MAX))
+        .map(|s| s.trim().to_string())
         .collect()
 }
