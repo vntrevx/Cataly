@@ -108,7 +108,7 @@ fn worker_update_uses_the_native_owner_connection() {
         assert_eq!(plain.stdout, format!("{note}\n").as_bytes());
     } else {
         assert_eq!(reply, serde_json::json!({"done": true, "results": []}));
-        assert!(plain.stdout.is_empty());
+        assert_eq!(plain.stdout, b"");
     }
     assert!(hub.stop().success());
 }

@@ -95,16 +95,7 @@ fn exact_reply(discord: &FakeDiscord, request: u64, text: &str) {
     });
 }
 
-/// Drive owner operations only through stock OMP's registered tool on authenticated relay
-/// requests. A real named-pipe handshake is required both before and after each restart.
-#[test]
-fn stock_headless_bridge_and_owner_restarts() {
-    if !enabled() {
-        return;
-    }
-    let omp = installed_omp();
-    let model = FakeModel::start_with_tools(script);
-    let discord = FakeDiscord::start();
+fn windows_hub(omp: &std::path::Path, model: &FakeModel, discord: &FakeDiscord) -> TestHub {
     discord.channel(ROOM, 0, None);
     let mut hub = TestHub::new("");
     let agent = hub.root.join("agent");
@@ -124,7 +115,7 @@ fn stock_headless_bridge_and_owner_restarts() {
         "[hub]\nlanguage = \"en\"\n[update]\ncheck = false\n[omp]\npath = {}\n\
          [sessions]\nruntime = \"headless\"\nextra_flags = [\"--no-skills\", \"--no-rules\", \"--no-context-files\"]\n\
          [lead]\nmodel = \"fake/primary\"\ncwd = {}\nanswers = \"tool\"\neval = \"deny\"\n{}",
-        toml_path(&omp),
+        toml_path(omp),
         toml_path(&work),
         discord.config(&token, OWNER, &[ROOM])
     ));
@@ -135,6 +126,20 @@ fn stock_headless_bridge_and_owner_restarts() {
     );
     assert!(!std::fs::symlink_metadata(&bridge).unwrap().is_symlink());
     hub.start();
+    hub
+}
+
+/// Drive owner operations only through stock OMP's registered tool on authenticated relay
+/// requests. A real named-pipe handshake is required both before and after each restart.
+#[test]
+fn stock_headless_bridge_and_owner_restarts() {
+    if !enabled() {
+        return;
+    }
+    let omp = installed_omp();
+    let model = FakeModel::start_with_tools(script);
+    let discord = FakeDiscord::start();
+    let mut hub = windows_hub(&omp, &model, &discord);
     let first = ready_lead(&hub, None);
     let before = hub.until(WAIT, || {
         let s = hub.json(&["status", "--json"]);
