@@ -155,6 +155,7 @@ function Assert-Version {
 
 $hub = $null
 $runtime = $Binary
+$target = $null
 try {
     New-PrivateDirectory $scratch
     foreach ($dir in ($isolated.Values | Sort-Object -Unique)) { New-PrivateDirectory $dir }
@@ -186,7 +187,9 @@ try {
             try {
                 $env:CATALY_RELEASE_KEY = $testKey
                 $env:CATALY_COMMIT = $Commit
-                $target = Join-Path $scratch 'build'
+                # Opus's MSBuild tracker appends deep paths. Keep its build root short, while
+                # the separate runtime fixture below still tests directories with spaces.
+                $target = Join-Path $root ('target/ws-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
                 & cargo build --locked --release --features voice --target x86_64-pc-windows-msvc --target-dir $target
                 if ($LASTEXITCODE -ne 0) { throw 'Signed Windows release build failed.' }
             } finally {
@@ -301,6 +304,9 @@ try {
         } finally {
             $hub.Process.Dispose()
         }
+    }
+    if ($target -and (Test-Path -LiteralPath $target)) {
+        Remove-Item -LiteralPath $target -Recurse -Force
     }
     if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
 }

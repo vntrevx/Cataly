@@ -190,7 +190,6 @@ fn model_picker_requires_an_exact_catalog_id_in_stock_omp() {
         ),
     )
     .unwrap();
-    #[cfg(unix)]
     let path = hub.config_path();
     #[cfg(unix)]
     std::fs::set_permissions(

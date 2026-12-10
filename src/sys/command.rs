@@ -507,7 +507,8 @@ fn exit_of(status: ExitStatus) -> Exit {
     status.code().map_or(Exit::Unknown, Exit::Code)
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
+#[cfg(windows)]
 #[path = "command_windows_tests.rs"]
 mod windows_tests;
 

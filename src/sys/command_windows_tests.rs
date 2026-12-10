@@ -142,7 +142,7 @@ async fn attached_child_ends_on_input_close_without_a_forced_kill() {
         .close(Duration::from_secs(5), Duration::from_secs(2))
         .await;
     assert_eq!(end, (Exit::Code(0), Step::Input));
-    assert!(!pump.await.unwrap().is_empty());
+    assert_ne!(pump.await.unwrap(), b"");
 }
 
 #[tokio::test]
