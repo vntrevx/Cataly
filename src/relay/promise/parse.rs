@@ -99,7 +99,7 @@ static PATTERNS: LazyLock<Result<Patterns, String>> = LazyLock::new(|| {
             r"\b(was|were|did|had|finished|started|ended|completed|posted|sent|ran|ago|yesterday)\b|\b(?:i|we)(?:'ve|\s+have)?\s+(?:checked|confirmed|verified|reported|replied|answered|looked|told)\b",
         )?,
         en_past_clock: re(
-            r"\b(?:(?:that|which|i|we|they)\s+(?:(?:have|has|had)\s+)?|(?:was|were)\s+|it\s+(?:has|had)\s+)(?:finished|started|ended|completed|posted|sent|checked|confirmed|verified|reported|replied|answered|looked|told|launched|ran)\s+(?:it\s+)?(?:at|by|around)\s*$",
+            r"\b(?:(?:that|which|i|we|you|they)\s+(?:(?:have|has|had)\s+)?|(?:was|were)\s+|it\s+(?:has|had)\s+)(?:finished|started|ended|completed|posted|sent|checked|confirmed|verified|reported|replied|answered|looked|told|launched|ran)\s+(?:it\s+)?(?:at|by|around)\s*$",
         )?,
         en_perfect_condition: re(
             r"^\s*(?:once|when|after|as soon as)\s+(?:(?:i|we|they)(?:'ve|\s+have)|it(?:'s|\s+has))\b",
@@ -487,6 +487,19 @@ struct Clock {
     two_digits: bool,
 }
 
+/// The surrounding words can date a past action instead of the promised follow-up.
+fn historical_clock(pat: &Patterns, before: &str, after: &str) -> bool {
+    let after = after.trim_start();
+    (pat.en_past_clock.is_match(before) && !pat.en_perfect_condition.is_match(before))
+        || pat.ko_past_clock.find(after).is_some_and(|past| {
+            let rest = after.get(past.end()..).unwrap_or_default().trim_start();
+            !["후", "뒤", "다음", "나서"].iter().any(|word| {
+                rest.strip_prefix(word)
+                    .is_some_and(|suffix| !suffix.starts_with('로'))
+            })
+        })
+}
+
 fn clocks(pat: &Patterns, clause: &str, rule: bool) -> Vec<Clock> {
     let mut found = Vec::new();
     let before = |at: usize| clause.get(..at).unwrap_or_default();
@@ -500,18 +513,7 @@ fn clocks(pat: &Patterns, clause: &str, rule: bool) -> Vec<Clock> {
                 .any(|w| before(range.start).ends_with(w))
     };
     let historical = |range: &std::ops::Range<usize>| {
-        let korean = after(range.end).trim_start();
-        // An earlier tense in a future time condition does not make the clock historical.
-        let english = before(range.start);
-        rule && ((pat.en_past_clock.is_match(english)
-            && !pat.en_perfect_condition.is_match(english))
-            || pat.ko_past_clock.find(korean).is_some_and(|past| {
-                let rest = korean.get(past.end()..).unwrap_or_default().trim_start();
-                !["후", "뒤", "다음", "나서"].iter().any(|after| {
-                    rest.strip_prefix(after)
-                        .is_some_and(|rest| !rest.starts_with('로'))
-                })
-            }))
+        rule && historical_clock(pat, before(range.start), after(range.end))
     };
     let mut covered: Vec<std::ops::Range<usize>> = Vec::new();
     for c in pat.clock.captures_iter(clause) {

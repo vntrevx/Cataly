@@ -261,6 +261,7 @@ fn the_time_of_a_completed_action_is_not_a_new_promise() {
         "I'll summarize the job that finished at 19:30.",
         "I'll get back to you about the job that finished at 19:30.",
         "I'll have a look at what they posted at 19:30.",
+        "I'll review the message you sent at 19:30.",
     ] {
         assert_eq!(kinds(text), [], "{text}");
     }
@@ -739,7 +740,7 @@ async fn a_work_report_starts_the_grace_window_for_the_actual_thread() {
     );
     let report = watches[0].anchor.at_ms + 30 * MIN;
     check(&store, &jobs, report - 1).await.unwrap();
-    assert!(due_events(&store).await.is_empty());
+    assert_eq!(due_events(&store).await.len(), 0);
     db.execute(
         "INSERT INTO reports (key,number,run_id,at_ms,kind,text,evidence,new_items,relay)
         VALUES ('w1',1,'r',?1,'progress','ready','{}',0,'not posted')",
