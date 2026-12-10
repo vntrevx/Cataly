@@ -854,6 +854,13 @@ async fn a_basic_credential_in_a_long_answer_never_reaches_jev() {
     );
     post(&store, "13", "thread-b", &text, true).await;
     let candidate = note(pending(&store).await.remove(0), true);
+    // The line of its own names no time, so only the masked text shows it.
+    assert!(
+        candidate.text.contains("\nAuthorization: Basic [masked]\n"),
+        "{}",
+        candidate.text
+    );
+    assert!(!candidate.text.contains(secret), "{}", candidate.text);
     let body = serde_json::json!({
         "model": "test-judge",
         "answers": {"s1c1": {

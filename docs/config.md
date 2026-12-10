@@ -472,8 +472,8 @@ and asks whether each time, period, or work condition in them is a follow-up pro
 files, conversation history, or separate metadata identifying the owner or work session. Cataly
 computes the schedule from the answer. If Jev is off, unavailable, or returns an invalid result,
 Cataly uses the local rules. The rules also cover candidates outside those limits. The rules do
-not reconsider a valid "no" from Jev, so a model that answers "no" to every candidate turns the
-watches off while the setting stays on. These checks
+not reconsider a valid "no" from Jev, so a model that answers "no" to every candidate it reads
+creates no watch for those sentences while the setting stays on. These checks
 do not delay the answer. After creating one or more
 watches, Cataly posts one short confirmation in the actual room of that answer. If a send has an
 uncertain outcome, Cataly does not send the confirmation again.
