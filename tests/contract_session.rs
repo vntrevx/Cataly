@@ -28,14 +28,14 @@ mod support;
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::{ChildStdin, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 #[cfg(unix)]
 use support::LeadBridge;
-use support::contract::{enabled, installed_omp};
+use support::contract::{StockChild, enabled, installed_omp, spawn_stock, stock_status};
 use support::model::{CONTEXT_WINDOW, FakeModel, models_yml};
 use support::{TestHub, toml_path};
 
@@ -98,9 +98,13 @@ impl Sandbox {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-        let mut child = cmd.spawn().unwrap();
-        let stdin = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
+        let mut child = spawn_stock(cmd).unwrap();
+        #[cfg(unix)]
+        let (stdin, stdout) = (child.stdin.take(), child.stdout.take());
+        #[cfg(windows)]
+        let (stdin, stdout) = (child.stdin().take(), child.stdout().take());
+        let stdin = stdin.unwrap();
+        let stdout = stdout.unwrap();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
@@ -132,7 +136,7 @@ impl Sandbox {
 }
 
 struct Rpc {
-    child: Child,
+    child: StockChild,
     stdin: Option<ChildStdin>,
     rx: mpsc::Receiver<Value>,
     next: u32,
@@ -202,7 +206,7 @@ impl Rpc {
         let wait = support::patience(Duration::from_secs(15));
         let deadline = Instant::now() + wait;
         while Instant::now() < deadline {
-            if let Ok(Some(status)) = self.child.try_wait() {
+            if let Some(status) = stock_status(&mut self.child).expect("OMP process status") {
                 assert!(status.success(), "OMP exit {status}");
                 return;
             }

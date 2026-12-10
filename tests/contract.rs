@@ -55,7 +55,9 @@ fn probe_against_the_installed_omp() {
     hub.start();
     let status = hub.until(Duration::from_secs(60), || {
         let s = hub.json(&["status", "--json"]);
-        s["omp"].is_object().then_some(s)
+        // A startup failure with a scheduled retry is not the final negotiation result.
+        (s["omp"].is_object() && (s["omp"]["error"].is_null() || s["omp"]["retry"].is_null()))
+            .then_some(s)
     });
     let report = &status["omp"];
     eprintln!("omp probe report: {report}");

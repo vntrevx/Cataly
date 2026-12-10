@@ -300,7 +300,7 @@ fn pinned_settings(state: &Path, schema: &Map<String, Value>) -> BTreeMap<String
 /// Names that relocate the profile, select the runtime or are process plumbing are left alone; they
 /// change which settings are read, not one setting's value.
 fn candidates(exe: &Path) -> BTreeSet<String> {
-    const PLUMBING: [&str; 20] = [
+    const PLUMBING: &[&str] = &[
         "PATH",
         "HOME",
         "USER",
@@ -321,6 +321,19 @@ fn candidates(exe: &Path) -> BTreeSet<String> {
         "PI_CONFIG_FILES",
         "OMP_PROFILE",
         "PI_PROFILE",
+        // Bun's Windows home and OS environment, not OMP setting overrides.
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
     ];
     // Each prefix belongs to a reader other than OMP's settings resolver, and setting every such
     // name to a probe value ("0", "yes", ...) would change or break the probe process itself rather

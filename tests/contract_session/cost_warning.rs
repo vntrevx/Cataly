@@ -32,9 +32,9 @@ fn stock_omp_cost_warning_reaches_the_work_thread_without_stopping_work() {
     hub.env.push(("PI_CODING_AGENT_DIR".into(), agent));
     let token = hub.private_file("token", "fake-token");
     hub.write_config(&format!(
-        "[hub]\nlanguage = \"en\"\n[omp]\npath = \"{}\"\n[work]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n{}",
-        installed_omp().display(),
-        sandbox.root.join("work").display(),
+        "[hub]\nlanguage = \"en\"\n[omp]\npath = {}\n[work]\nmodel = \"fake/primary\"\ncwd = {}\n{}",
+        crate::support::toml_path(&installed_omp()),
+        crate::support::toml_path(&sandbox.root.join("work")),
         discord.config(&token, OWNER, &[HOME])
     ));
     hub.start();

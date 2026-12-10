@@ -107,6 +107,10 @@ str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto
 # rustix, with its pty feature for tests only).
 rustix = { version = "1.1.6", default-features = false, features = ["std", "pty"] }
 
+[target.'cfg(windows)'.dev-dependencies]
+# Direct stock OMP contract fixtures own all subprocesses just like the hub.
+process-wrap = { version = "11.1.0", default-features = false, features = ["std"] }
+
 [profile.release]
 panic = "unwind"
 codegen-units = 1

@@ -1,11 +1,11 @@
 //! Negative controls change only disposable harness configuration, never production code.
-use std::process::{Child, Stdio};
+use std::process::Stdio;
 
 use serde_json::{Value, json};
 
 use crate::hosted_harness::{Hosted, WAIT};
 use crate::policy::{self, Role};
-use crate::support::contract::stock_command;
+use crate::support::contract::{StockChild, spawn_stock, stock_command, stock_status};
 use crate::support::path_without_omp;
 
 pub(crate) const UNKNOWN: &str = "unclassified_stock_fixture";
@@ -46,7 +46,7 @@ pub(crate) enum Control {
     DenyRemoved,
 }
 
-struct Running(Child);
+struct Running(StockChild);
 impl Drop for Running {
     fn drop(&mut self) {
         if self.0.try_wait().unwrap().is_none() {
@@ -121,8 +121,10 @@ impl Hosted {
             .stdin(Stdio::null())
             .stdout(std::fs::File::create(&stdout).unwrap())
             .stderr(std::fs::File::create(&stderr).unwrap());
-        let mut running = Running(command.spawn().unwrap());
-        let status = self.hub.until(WAIT, || running.0.try_wait().unwrap());
+        let mut running = Running(spawn_stock(command).unwrap());
+        let status = self
+            .hub
+            .until(WAIT, || stock_status(&mut running.0).unwrap());
         let stdout = std::fs::read_to_string(stdout).unwrap();
         if status.success() {
             Ok(stdout)

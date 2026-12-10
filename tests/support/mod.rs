@@ -863,7 +863,42 @@ pub fn path_without_omp() -> std::ffi::OsString {
 /// What every suite that runs stock OMP starts from (`contract_*.rs`).
 pub mod contract {
     use std::path::{Path, PathBuf};
-    use std::process::Command;
+    use std::process::{Command, ExitStatus};
+
+    #[cfg(unix)]
+    pub type StockChild = std::process::Child;
+    #[cfg(windows)]
+    pub type StockChild = Box<dyn process_wrap::std::ChildWrapper>;
+
+    /// Attach the native fixture to an owned Windows job before it can start descendants.
+    pub fn spawn_stock(command: Command) -> std::io::Result<StockChild> {
+        #[cfg(unix)]
+        {
+            let mut command = command;
+            command.spawn()
+        }
+        #[cfg(windows)]
+        {
+            use process_wrap::std::{CommandWrap, JobObject, KillOnDrop};
+            CommandWrap::from(command)
+                .wrap(KillOnDrop)
+                .wrap(JobObject)
+                .spawn()
+        }
+    }
+
+    pub fn stock_status(child: &mut StockChild) -> std::io::Result<Option<ExitStatus>> {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        #[cfg(windows)]
+        if child.inner_mut().try_wait()?.is_some() {
+            // A standalone fixture is finished when OMP exits; optional helpers may outlive
+            // their parent. Kill only this fixture's descendants and wait for all job handles.
+            child.start_kill()?;
+        }
+        Ok(None)
+    }
 
     /// Whether the suite runs: only with `CATALY_CONTRACT_OMP=1`, and it says so when it does not.
     pub fn enabled() -> bool {

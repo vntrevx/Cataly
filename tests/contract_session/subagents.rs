@@ -31,8 +31,8 @@ fn owner_reads_live_subagents_from_stock_omp() {
         &sandbox,
         "fake/primary",
         &format!(
-            "[work]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
-            work.display()
+            "[work]\nmodel = \"fake/primary\"\ncwd = {}\n",
+            crate::support::toml_path(&work)
         ),
     );
     hub.start();
