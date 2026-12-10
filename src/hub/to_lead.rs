@@ -364,6 +364,11 @@ mod tests {
     use super::*;
     use crate::store::tests::{event, open_temp};
 
+    fn notice_list(notice: &str, label: &str) -> Vec<String> {
+        let json = notice.lines().find_map(|line| line.strip_prefix(label));
+        serde_json::from_str(json.unwrap()).unwrap()
+    }
+
     /// Read the exact attachment selection from the notice, not a path reconstructed by the
     /// test. Give the child its own home so no parallel test sees a changed environment.
     #[tokio::test]
@@ -421,30 +426,15 @@ mod tests {
         e.body = Some("worker report".into());
         let files = report_files(&store, &e).await.unwrap();
         let notice = text_of(&e, std::path::Path::new("cataly"), files.as_ref());
-        let listed: Vec<std::path::PathBuf> = serde_json::from_str(
-            notice
-                .lines()
-                .find_map(|line| line.strip_prefix("Report attachments (local paths): "))
-                .unwrap(),
-        )
-        .unwrap();
+        let listed = notice_list(&notice, "Report attachments (local paths): ");
+        let sep = std::path::MAIN_SEPARATOR;
         assert!(
-            listed.contains(
-                &std::path::Path::new("~")
-                    .join("work")
-                    .join("review notes.txt")
-            ),
+            listed.contains(&format!("~{sep}work{sep}review notes.txt")),
             "{notice}"
         );
         assert!(!notice.contains("old.txt") && !notice.contains("other lane.txt"));
         assert!(!notice.contains("Owner request for this work:"));
-        let refs: Vec<String> = serde_json::from_str(
-            notice
-                .lines()
-                .find_map(|l| l.strip_prefix("To attach with op answer: "))
-                .unwrap(),
-        )
-        .unwrap();
+        let refs = notice_list(&notice, "To attach with op answer: ");
         let selected = &refs[1..];
         let paths = attach::check_answer(&store, selected, None, roots)
             .await
