@@ -434,9 +434,10 @@ impl Timers {
                 ),
                 (false, None) => {
                     return Err(format!(
-                        "timer {name} not cancelled: it answers {reference}, and nothing was posted \
-                         there since it was set ({}). Post what you found to the owner first with op \
-                         answer on {reference}, then cancel it; or give reason to cancel it anyway \
+                        "timer {name} not cancelled: it answers {reference}, but no verified \
+                         follow-up was found since it was set ({}). If you just posted there, \
+                         let Cataly check the reply before retrying. Otherwise post what you found \
+                         with op answer on {reference}, or give reason to cancel it anyway \
                          (a follow-up the answer promised is still watched)",
                         when(entry.timer.set_ms)
                     ));
@@ -1072,7 +1073,7 @@ mod tests {
         timers.set(&set).await.unwrap();
         let err = timers.cancel("a", None).await.unwrap_err();
         assert!(
-            err.contains("nothing was posted there") && err.contains("op answer on discord:c/13"),
+            err.contains("no verified follow-up") && err.contains("op answer on discord:c/13"),
             "{err}"
         );
         assert_eq!(kept(&store).await.len(), 1);

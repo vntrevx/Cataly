@@ -604,9 +604,8 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     }
     {
         let (store, jobs, stop) = (store.clone(), jobs.clone(), shutdown_rx.clone());
-        let dir = paths.state_dir.join("promise-judge");
         supervisor.spawn("promises", move || {
-            crate::relay::promise::run(store.clone(), jobs.clone(), dir.clone(), stop.clone())
+            crate::relay::promise::run(store.clone(), jobs.clone(), stop.clone())
         });
     }
     release_doubt_holds(&store).await;

@@ -5,7 +5,6 @@ mod judge;
 mod parse;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use jiff::{Timestamp, tz::TimeZone};
@@ -13,8 +12,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinSet;
 
-use self::judge::{Judge, added};
+use self::judge::Judge;
 use self::parse::{Kind, Promise};
+use crate::config::Language;
 use crate::jobs::Jobs;
 use crate::jobs::event::{Emit, EventKind, Severity, one_line};
 use crate::log;
@@ -135,7 +135,8 @@ async fn barrier(store: &Store, id: String, mark: i64) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-async fn put(store: &Store, kept: Kept) -> Result<(), String> {
+/// Prepares a new watch under WATCH; the writer commits it with the answer receipt and notice.
+async fn put(store: &Store, kept: &Kept) -> Result<Option<(String, String)>, String> {
     let p = &kept.anchor;
     let id = kept.id();
     let read_id = id.clone();
@@ -149,7 +150,7 @@ async fn put(store: &Store, kept: Kept) -> Result<(), String> {
                     .and_then(|d| d.body.parse::<i64>().ok())
                     .is_some_and(|end| end >= mark))
             };
-            if ended(&end_id)? || (repeating && ended(&read_id)?) || !r.post_exists(mark)? {
+            if ended(&end_id)? || (repeating && ended(&read_id)?) {
                 return Ok(false);
             }
             Ok(r.coord(PROMISE, &read_id)?
@@ -158,18 +159,9 @@ async fn put(store: &Store, kept: Kept) -> Result<(), String> {
         })
         .await
         .map_err(|e| e.to_string())?;
-    if save {
-        store
-            .coord(CoordWrite::Put {
-                kind: PROMISE.into(),
-                id,
-                doc: serde_json::to_string(&kept).map_err(|e| e.to_string())?,
-                expect: None,
-            })
-            .await
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    save.then(|| serde_json::to_string(kept).map(|doc| (id, doc)))
+        .transpose()
+        .map_err(|e| e.to_string())
 }
 
 async fn replace(store: &Store, kind: &str, doc: Doc, next: Option<&Kept>) -> Result<bool, String> {
@@ -248,11 +240,11 @@ pub(crate) async fn timer_followed(
                     newest = Some(p.anchor);
                 }
             }
-            if r.timer_latest_pending(&relay, &room, &message, mark)? {
+            if r.timer_latest_pending(&relay, &room, &message)? {
                 return Ok(false);
             }
             match newest {
-                Some(anchor) => Ok(r.followed_post(&anchor, mark.max(anchor.id), 0)?.is_some()),
+                Some(anchor) => Ok(r.followed_post(&anchor, mark, None, true)?.is_some()),
                 None => r.timer_follow_up(&relay, &room, &message, mark),
             }
         })
@@ -286,22 +278,34 @@ async fn named_key(store: &Store, text: &str) -> Result<Option<String>, String> 
 
 struct Candidates {
     post: PostedPart,
-    key: Option<String>,
-    rules: Vec<Promise>,
+    text: String,
     sentences: Vec<String>,
     zone: TimeZone,
 }
 
-async fn note(store: &Store, mut post: PostedPart, model: bool) -> Result<Candidates, String> {
+fn note(mut post: PostedPart, model: bool) -> Candidates {
     let text = crate::sys::secrets::mask_all(post.text.take().as_deref().unwrap_or_default());
-    let zone = TimeZone::system();
-    let rules = parse::read(&text, post.at_ms, &zone);
     let sentences = if model {
         parse::candidates(&text)
     } else {
         Vec::new()
     };
-    let key = if rules.iter().any(|p| !matches!(p.kind, Kind::By(_))) || !sentences.is_empty() {
+    Candidates {
+        post,
+        text,
+        sentences,
+        zone: TimeZone::system(),
+    }
+}
+
+async fn register(
+    store: &Store,
+    candidate: Candidates,
+    promises: Vec<Promise>,
+    language: Language,
+) -> Result<(), String> {
+    let Candidates { post, text, .. } = candidate;
+    let key = if promises.iter().any(|p| !matches!(p.kind, Kind::By(_))) {
         named_key(store, &text).await?
     } else {
         None
@@ -320,47 +324,76 @@ async fn note(store: &Store, mut post: PostedPart, model: bool) -> Result<Candid
         }
         barrier(store, id, post.id).await?;
     }
-    for promise in &rules {
-        put(store, Kept::from(&post, promise.clone(), key.clone())).await?;
+    let mut watches = Vec::new();
+    let mut labels = Vec::new();
+    for promise in promises {
+        let kind = promise.kind;
+        let kept = Kept::from(&post, promise, key.clone());
+        if let Some(watch) = put(store, &kept).await? {
+            watches.push(watch);
+            labels.push(notice_label(kind, language));
+        }
     }
-    Ok(Candidates {
-        post,
-        key,
-        rules,
-        sentences,
-        zone,
-    })
-}
-
-async fn ack(store: &Store, id: i64) -> Result<(), String> {
+    let heading = match language {
+        Language::Korean => "약속이 등록되었습니다",
+        Language::English => "Follow-up registered",
+    };
+    let notice = (!labels.is_empty()).then(|| format!("{heading} · {}", labels.join(" / ")));
     store
-        .relay(RelayWrite::PostRead { id })
+        .relay(RelayWrite::PromiseRead {
+            anchor: post,
+            watches,
+            notice,
+        })
         .await
         .map(drop)
         .map_err(|e| e.to_string())
 }
 
-async fn refine(store: Store, candidate: Candidates, judge: Judge) -> Result<(), String> {
-    let Candidates {
-        post,
-        key,
-        rules,
-        sentences,
-        zone,
-    } = candidate;
-    match judge.read(&sentences, post.at_ms, &zone).await {
-        Ok(model) => {
-            let _guard = WATCH.lock().await;
-            for p in added(&rules, model) {
-                put(&store, Kept::from(&post, p, key.clone())).await?;
+fn notice_label(kind: Kind, language: Language) -> String {
+    match (kind, language) {
+        (Kind::By(at), _) => when(at),
+        (Kind::Every(period), Language::Korean) if period % 3_600_000 == 0 => {
+            format!("{}시간마다", period / 3_600_000)
+        }
+        (Kind::Every(period), language) => {
+            let minutes = period / 60_000;
+            let seconds = (period % 60_000) / 1000;
+            match (language, seconds) {
+                (Language::Korean, 0) => format!("{minutes}분마다"),
+                (Language::Korean, _) => format!("{minutes}분 {seconds}초마다"),
+                (Language::English, 0) => format!("every {minutes} min"),
+                (Language::English, _) => format!("every {minutes} min {seconds} s"),
             }
         }
-        Err(e) => log::warn(
-            "promise model did not answer; the rules' reading stands",
-            &[("error", &e)],
-        ),
+        (Kind::When, Language::Korean) => "작업 보고 또는 종료 시".into(),
+        (Kind::When, Language::English) => "when work reports or ends".into(),
     }
-    ack(&store, post.id).await
+}
+
+async fn classify(
+    store: &Store,
+    candidate: Candidates,
+    judge: Option<Judge>,
+    language: Language,
+) -> Result<(), String> {
+    let decide = || parse::read(&candidate.text, candidate.post.at_ms, &candidate.zone);
+    let promises = if let Some(judge) = judge {
+        match judge
+            .read(&candidate.sentences, candidate.post.at_ms, &candidate.zone)
+            .await
+        {
+            Ok(Some(promises)) => promises,
+            Ok(None) => decide(),
+            Err(e) => {
+                log::warn("promise judge unavailable; using rules", &[("error", &e)]);
+                decide()
+            }
+        }
+    } else {
+        decide()
+    };
+    register(store, candidate, promises, language).await
 }
 
 /// Drain the durable confirmed-post receipts before examining deadlines. Rules run in receipt
@@ -368,7 +401,6 @@ async fn refine(store: Store, candidate: Candidates, judge: Judge) -> Result<(),
 pub(crate) async fn run(
     store: Store,
     jobs: Jobs,
-    dir: PathBuf,
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let mut tasks = JoinSet::new();
@@ -378,9 +410,10 @@ pub(crate) async fn run(
             return Ok(());
         }
         let config = jobs.ctx().config();
-        let judge = Judge::of(&config, jobs.ctx().omp.path(), &dir);
+        let judge = Judge::of(&config);
+        let language = config.hub.language;
         let pending = store
-            .read(|r| r.pending_posts(PAGE))
+            .read(|r| r.pending_answers(PAGE))
             .await
             .map_err(|e| e.to_string())?;
         for post in pending {
@@ -388,18 +421,19 @@ pub(crate) async fn run(
             if running.contains(&id) {
                 continue;
             }
-            let candidate = note(&store, post, judge.is_some()).await?;
-            if let Some(judge) = judge.clone().filter(|_| !candidate.sentences.is_empty())
-                && let Ok(permit) = Judge::try_acquire()
-            {
+            let candidate = note(post, judge.is_some());
+            if let Some(judge) = judge.clone().filter(|_| !candidate.sentences.is_empty()) {
+                let Ok(permit) = Judge::try_acquire() else {
+                    continue;
+                };
                 running.insert(id);
                 let store = store.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
-                    (id, refine(store, candidate, judge).await)
+                    (id, classify(&store, candidate, Some(judge), language).await)
                 });
             } else {
-                ack(&store, id).await?;
+                classify(&store, candidate, None, language).await?;
             }
         }
         check(&store, &jobs, now_ms()).await?;
@@ -472,11 +506,11 @@ async fn followed(
     store: &Store,
     a: &PostedPart,
     after: i64,
-    since: i64,
+    since: Option<i64>,
 ) -> Result<Option<(i64, i64)>, String> {
     let a = a.clone();
     store
-        .read(move |r| r.followed_post(&a, after, since))
+        .read(move |r| r.followed_post(&a, after, since, false))
         .await
         .map_err(|e| e.to_string())
 }
@@ -505,7 +539,7 @@ async fn step(store: &Store, kept: &mut Kept, now: i64) -> Result<Step, String> 
     }
     match &mut kept.watch {
         Schedule::By { at } if now >= at.saturating_add(GRACE_MS) => {
-            Ok(if followed(store, a, id, a.at_ms).await?.is_some() {
+            Ok(if followed(store, a, id, None).await?.is_some() {
                 Step::Done
             } else {
                 Step::Wake(
@@ -532,7 +566,7 @@ async fn step(store: &Store, kept: &mut Kept, now: i64) -> Result<Step, String> 
             if now < due.saturating_add(GRACE_MS) {
                 return Ok(if found { Step::Save } else { Step::Wait });
             }
-            if let Some((row, at)) = followed(store, a, *cursor, a.at_ms).await? {
+            if let Some((row, at)) = followed(store, a, *cursor, None).await? {
                 *cursor = row;
                 *missed = 0;
                 *due = at.saturating_add(*period);
@@ -581,7 +615,7 @@ async fn when_step(
             return Ok(Step::Wait);
         }
         *told = true;
-        return Ok(if followed(store, a, a.id, a.at_ms).await?.is_some() {
+        return Ok(if followed(store, a, a.id, None).await?.is_some() {
             Step::Save
         } else {
             Step::Wake(
@@ -606,7 +640,7 @@ async fn when_step(
         if now < at.saturating_add(GRACE_MS) {
             return Ok(if moved { Step::Save } else { Step::Wait });
         }
-        return Ok(if followed(store, a, a.id, at).await?.is_some() {
+        return Ok(if followed(store, a, a.id, Some(at)).await?.is_some() {
             Step::Done
         } else {
             Step::Wake(

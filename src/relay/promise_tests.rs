@@ -1,7 +1,6 @@
-use super::judge::judged;
 use super::parse::{candidates, read, stops};
 use super::*;
-use crate::sys::fs::tests::{Scratch, make_executable};
+use crate::sys::fs::tests::Scratch;
 
 const MIN: i64 = 60_000;
 const HOUR: i64 = 60 * MIN;
@@ -114,13 +113,22 @@ fn a_word_when_work_ends_is_read_in_both_languages() {
         "끝나면 바로 알려 줄게.",
         "결과 나오는 대로 올릴게요.",
         "완료되자마자 보고하겠습니다.",
+        "작업 세션이 보고하면 바로 알려 드릴게요",
+        "작업이 종료되면 바로 보고할게요",
+        "레인 보고 오면 알려드릴게요.",
+        "결과 받으면 바로 알려드릴게요.",
+        "답이 오면 알려드릴게요.",
+        "다 되면 알려드릴게요.",
         "CI 통과하면 말씀드릴게요.",
         "I'll let you know when it finishes.",
+        "I'll update you when the work session reports back",
+        "I'll update you when I hear back.",
         "Once the run is done, I'll post the numbers.",
         "I will report as soon as CI passes.",
         "If it ends early I'll tell you.",
     ] {
         assert_eq!(kinds(text), [Kind::When], "{text}");
+        assert_eq!(candidates(text).len(), 1, "{text}");
     }
 }
 
@@ -157,6 +165,18 @@ fn a_past_clause_beside_a_promise_leaves_the_promise() {
         kinds("The run ended at 21:15; I'll check the logs again at 22:00."),
         [Kind::By(at("2026-12-10T22:00:00+09:00"))]
     );
+    for (text, minutes) in [
+        ("돌려놨으니 30분 뒤에 확인할게요.", 30),
+        (
+            "작업 세션을 띄웠으니 1시간 뒤에 결과 확인해서 알려드릴게요.",
+            60,
+        ),
+        ("올렸으니까 10분 뒤 확인할게요.", 10),
+        ("I started the build so I'll check in 20 minutes.", 20),
+        ("I checked at 19:15 so I'll check again in 20 minutes.", 20),
+    ] {
+        assert_eq!(kinds(text), [Kind::By(now() + minutes * MIN)], "{text}");
+    }
 }
 
 #[test]
@@ -299,54 +319,6 @@ fn candidates_are_wider_than_promises() {
 }
 
 #[test]
-fn the_model_adds_and_never_takes_away() {
-    let by = |t| Promise {
-        kind: Kind::By(t),
-        said: String::new(),
-    };
-    let every = |t| Promise {
-        kind: Kind::Every(t),
-        said: String::new(),
-    };
-    let when = Promise {
-        kind: Kind::When,
-        said: String::new(),
-    };
-    // A time, a repeat or an end the rules lack is added; what the rules have is never replaced.
-    assert_eq!(added(&[by(5)], vec![]), []);
-    assert_eq!(added(&[], vec![by(5)]), [by(5)]);
-    assert_eq!(
-        added(&[by(5)], vec![by(3), when.clone()]),
-        [by(3), when.clone()]
-    );
-    assert_eq!(added(&[by(5), when.clone()], vec![by(5), when]), []);
-    assert_eq!(added(&[every(30)], vec![every(10)]), []);
-    assert_eq!(added(&[every(10)], vec![every(30)]), []);
-}
-
-#[test]
-fn the_model_reply_is_checked() {
-    let sentences = vec!["at 22:00".to_string(), "every 30 minutes".to_string()];
-    let reply = r#"Sure. {"promises": [
-        {"sentence": 1, "kind": "by", "at": "2026-12-10T22:00:00+09:00"},
-        {"sentence": 2, "kind": "every", "every_minutes": 30},
-        {"sentence": 3, "kind": "when"},
-        {"sentence": 1, "kind": "by", "at": "2026-12-10T19:00:00+09:00"},
-        {"sentence": 2, "kind": "every", "every_minutes": 1},
-        {"sentence": 2, "kind": "soon"}
-    ]}"#;
-    let read = judged(reply, &sentences, now()).unwrap();
-    assert_eq!(
-        read.iter().map(|p| p.kind).collect::<Vec<_>>(),
-        [
-            Kind::By(at("2026-12-10T22:00:00+09:00")),
-            Kind::Every(30 * MIN)
-        ]
-    );
-    assert!(judged("no json here", &sentences, now()).is_err());
-}
-
-#[test]
 fn a_work_session_is_named_only_as_a_word() {
     assert!(named("i'll report when ci finishes", "ci"));
     assert!(named("w2 is done. next", "w2"));
@@ -415,14 +387,21 @@ async fn post(store: &Store, source: &str, to: &str, text: &str, confirm: bool) 
 }
 
 async fn pending(store: &Store) -> Vec<PostedPart> {
-    store.read(|r| r.pending_posts(100)).await.unwrap()
+    store.read(|r| r.pending_answers(100)).await.unwrap()
+}
+
+async fn notices(store: &Store) -> Vec<crate::store::promise::PromiseNotice> {
+    store
+        .read(|r| r.promise_notices("discord", 100))
+        .await
+        .unwrap()
 }
 
 async fn drain(store: &Store) {
     for p in pending(store).await {
-        let id = p.id;
-        note(store, p, false).await.unwrap();
-        ack(store, id).await.unwrap();
+        classify(store, note(p, false), None, Language::Korean)
+            .await
+            .unwrap();
     }
 }
 
@@ -486,10 +465,13 @@ async fn unfinished_post_is_not_a_promise_and_a_retried_read_does_not_replace_it
     assert_eq!(pending(&store).await.len(), 0);
     post(&store, "13", "channel", "I'll report in 30 minutes.", true).await;
     let p = pending(&store).await.remove(0);
-    note(&store, p.clone(), false).await.unwrap();
-    note(&store, p.clone(), false).await.unwrap();
+    for _ in 0..2 {
+        classify(&store, note(p.clone(), false), None, Language::Korean)
+            .await
+            .unwrap();
+    }
     assert_eq!(kept(&store).await.len(), 1);
-    ack(&store, p.id).await.unwrap();
+    assert_eq!(notices(&store).await.len(), 1);
     assert_eq!(pending(&store).await.len(), 0);
 }
 
@@ -535,6 +517,7 @@ async fn end_records_a_barrier_even_before_any_watch_exists() {
     );
     drain(&store).await;
     assert_eq!(kept(&store).await.len(), 0);
+    assert_eq!(notices(&store).await.len(), 0);
     post(
         &store,
         "13~second",
@@ -586,70 +569,68 @@ async fn password_is_masked_before_rule_or_model_reading() {
         true,
     )
     .await;
-    let candidate = note(&store, pending(&store).await.remove(0), true)
+    let candidate = note(pending(&store).await.remove(0), true);
+    assert!(candidate.sentences.iter().all(|s| !s.contains(secret)));
+    classify(&store, candidate, None, Language::Korean)
         .await
         .unwrap();
-    assert!(candidate.sentences.iter().all(|s| !s.contains(secret)));
     assert_eq!(kept(&store).await.len(), 1);
     assert!(!kept(&store).await[0].said.contains(secret));
 }
 
-/// A fake OMP for the model: writes its arguments and the attached prompt file, then prints
-/// `reply` and exits with `code`.
-fn fake_omp(dir: &Scratch, reply: &str, code: i32) -> std::path::PathBuf {
-    let exe = dir.join("omp-fake");
-    std::fs::write(
-        &exe,
-        format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{args}'\nfor a in \"$@\"; do case \"$a\" in @*) cat \"${{a#@}}\" > '{prompt}';; esac; done\ncat <<'EOF'\n{reply}\nEOF\nexit {code}\n",
-            args = dir.join("args").display(),
-            prompt = dir.join("prompt").display(),
-        ),
-    )
-    .unwrap();
-    make_executable(&exe);
-    exe
-}
-
-fn judge(dir: &Scratch, exe: std::path::PathBuf) -> Judge {
-    Judge {
-        exe,
-        model: "provider/judge".into(),
-        env: Vec::new(),
-        dir: dir.join("judge"),
-        timeout: std::time::Duration::from_secs(20),
-    }
-}
-
 #[tokio::test]
-async fn the_model_adds_only_supported_candidates_and_failure_leaves_rules() {
-    for (i, (text, code, expected)) in [
-        ("결과 공유는 23:50 전후로.", 0, 1),
-        ("I'll check in 30 minutes.", 3, 1),
+async fn jev_decides_when_it_answers_and_rules_apply_when_it_does_not() {
+    for (i, (text, choice, expected)) in [
+        ("결과 공유는 30분 뒤로.", Some("yes"), true),
+        ("I'll check in 30 minutes.", Some("no"), false),
+        ("I'll check in 30 minutes.", None, true),
     ]
     .into_iter()
     .enumerate()
     {
-        let (store, _, dir, _stop) = held(&format!("promise-judge-{i}"));
-        post(&store, "13", "channel", text, true).await;
-        let candidate = note(&store, pending(&store).await.remove(0), true)
+        let (store, _, _dir, _stop) = held(&format!("promise-jev-{i}"));
+        let text = format!("{text}\nThis unrelated line must stay local.");
+        post(&store, "13", "thread-b", &text, true).await;
+        let candidate = note(pending(&store).await.remove(0), true);
+        let due = candidate.post.at_ms + 30 * MIN;
+        let response = choice.map_or_else(String::new, |choice| {
+            let body = serde_json::json!({
+                "model": "test-judge",
+                "answers": {"s1c1": {
+                    "type": "choice", "choice": choice,
+                    "confidence": 1.0, "probabilities": {"yes": 0.5, "no": 0.5}
+                }},
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            })
+            .to_string();
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+        });
+        let (base, seen) = crate::relay::http::tests::canned(vec![response]).await;
+        let judge = Judge::for_test(base, Duration::from_secs(2));
+        classify(&store, candidate, Some(judge), Language::Korean)
             .await
             .unwrap();
-        let due = Timestamp::from_millisecond(candidate.post.at_ms + HOUR).unwrap();
-        let json = format!(r#"{{"promises":[{{"kind":"by","sentence":1,"at":"{due}"}}]}}"#);
-        let exe = fake_omp(&dir, &json, code);
-        refine(store.clone(), candidate, judge(&dir, exe))
-            .await
-            .unwrap();
-        assert_eq!(kept(&store).await.len(), expected);
+        let watches = kept(&store).await;
+        let saved_notices = notices(&store).await;
+        if expected {
+            assert!(
+                matches!(&watches[..], [watch] if matches!(watch.watch, Schedule::By { at } if at == due)),
+                "{watches:?}"
+            );
+            assert!(
+                matches!(&saved_notices[..], [notice] if notice.destination == "thread-b" && notice.text.starts_with("약속이 등록되었습니다 · ")),
+                "{saved_notices:?}"
+            );
+        } else {
+            assert_eq!(watches.len(), 0);
+            assert_eq!(saved_notices.len(), 0);
+        }
         assert_eq!(pending(&store).await.len(), 0);
-        let args = std::fs::read_to_string(dir.join("args")).unwrap();
-        assert!(args.contains("--no-tools") && args.contains("--config="));
-        assert!(!args.contains(text));
-        assert!(
-            std::fs::read_to_string(dir.join("prompt"))
-                .unwrap()
-                .contains(text.to_lowercase().as_str())
-        );
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(!calls[0].contains("unrelated line"));
     }
 }

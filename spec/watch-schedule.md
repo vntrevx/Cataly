@@ -341,7 +341,8 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
 
 75g. The hub records a monotonically numbered receipt when it confirms a lead answer part. It reads the
      confirmed text for promises, not pending sends, and uses the confirmed destination and time. Receipt
-     inspection survives a restart and does not delay posting. The text is masked first. A sentence promises with a first-person
+     inspection survives a restart and does not delay posting. The text is masked first. With the local
+     rules, a sentence promises with a first-person
      commitment on a verb of doing (Korean `ㄹ게`/`겠` endings and the like, English `I'll`, `I will`, `let you
      know`), and a negated clause (`않을게`, `won't`) promises nothing. Four kinds are read, in Korean and
      English: a time of day (`22:25`, `10시 반`, `오후 3시`, `at 9pm`, `tomorrow at 9`; an hour without a half
@@ -354,7 +355,7 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
      파일`). A sentence that ends the updates (`이번이 마지막 보고`, `보고는 이제 그만할게요`, `this is the
      final update`, `no more hourly updates`) promises nothing and ends the repeat watched in its room.
      Reading leans to finding a promise: a missed one costs more than a wrong one.
-75h. The hub stores the times a part names (at most four), one work condition per request and destination,
+75h. The hub stores the times an answer names (at most four), one work condition per request and destination,
      and one repeat per destination; a newer repeat replaces the old one. Only a confirmed answer from a
      different turn in the promising answer's actual room counts. A reply in another room to the same
      request does not count.
@@ -372,16 +373,16 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
      made from a check is refused if the record changed since it was read, and a damaged record is dropped.
      The lead's tool `promise.end` (an owner message) ends the watch of what its answers to that message
      promised and of the repeat in its room.
-75j. `[cataly] promise_model` (an OMP model selector, unset by default) adds a model's reading: the answer's
-     sentences that name a time, delay, repeat or end (at most 20, masked, quoted as data) go in a private file
-     named to one OMP run in print mode with no session, tools, extensions, skills, rules or context files,
-     under a hosted overlay that never redeems saved resets, through the executable and credentials of
-     Cataly's sessions, with 90 s to answer one JSON object; at most two such runs at once, an answer arriving
-     while two run keeps the rules' reading. Its promises, checked like the rules', are added where the rules
-     found none of their kind (a time they lack, a repeat, an end of work); none of the rules' is
-     replaced, and a record a newer answer wrote, or a repeat ended since, is left alone. A model that fails or
-     answers out of shape leaves the rules' reading.
-75k. Without `promise_model` no model is called.
+75j. With `[cataly] promise_jev` and an explicitly passed `TYPESAFE_API_KEY`, TypeSafe System One
+     decides which candidates are promises. Only masked sentences naming time, delay, cadence or
+     a work condition go to it (at most 20 of up to 200 characters). The hub calculates schedules
+     and links work sessions from the original answer. A valid negative decision is not reconsidered
+     by the local rules. The hub uses the rules when Jev is disabled, unavailable, or gives no valid
+     answer. At most two decisions run at once, off the answer's posting path.
+75k. The hub writes the new watches and queues one confirmation for the answer's actual room in the
+     same transaction as consuming its receipts. A replay, an ended or duplicate watch, and a failed
+     commit do not queue another confirmation. The relay claims each queued confirmation before its
+     send, never retries an ambiguous send itself, and never considers the confirmation a lead answer.
 
 ### H. Start-up summary and health report (WS-33, WS-34, WS-40)
 

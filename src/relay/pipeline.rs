@@ -14,7 +14,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{Notify, RwLock, watch};
 
@@ -467,6 +467,14 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 );
             }
         }
+    }
+
+    /// Delivers hub notices beside the answer loop, never through the lead's answer outbox.
+    pub(crate) fn promise_notices(&self) -> tokio::task::JoinSet<()> {
+        let mut task = tokio::task::JoinSet::new();
+        let core = Arc::clone(&self.core);
+        task.spawn(async move { core.promise_notices().await });
+        task
     }
 
     /// The lead's answer to the owner message `message` in `room`, posted where its auto answer
@@ -2956,6 +2964,60 @@ impl<T: Runtime> Core<T> {
                 ],
             );
         }
+    }
+
+    async fn promise_notices(&self) {
+        while !*self.stop.borrow() {
+            if let Err(error) = self.post_promise_notices().await {
+                log::warn(
+                    "promise notices not read",
+                    &[("relay", &self.name), ("error", &error)],
+                );
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+    }
+
+    async fn post_promise_notices(&self) -> Result<(), crate::store::StoreError> {
+        let relay = self.name;
+        let notices = self
+            .store
+            .read(move |r| r.promise_notices(relay, 16))
+            .await?;
+        for notice in notices {
+            let _try = self.tries.read().await;
+            if *self.stop.borrow() {
+                break;
+            }
+            // Claim durably before sending. Slack and Telegram cannot safely retry an
+            // ambiguous send, so no relay replays the notice after a failed or lost attempt.
+            let claim = self
+                .store
+                .relay(RelayWrite::TakePromiseNotice {
+                    relay: relay.into(),
+                    id: notice.id,
+                })
+                .await?;
+            if claim != RelayDone::PromiseNoticeTaken(true) {
+                continue;
+            }
+            let nonce = self.relay.nonce(
+                &notice.destination,
+                &format!("promise-registration/{}", notice.id),
+                0,
+            );
+            let outcome = self
+                .relay
+                .post(&notice.destination, None, &notice.text, &nonce)
+                .await;
+            if !matches!(outcome, PartOutcome::Posted { .. }) {
+                log::warn(
+                    "promise registration notice not posted",
+                    &[("relay", &relay), ("receipt", &notice.id)],
+                );
+            }
+        }
+        Ok(())
     }
 
     /// A follow-up has no hand-off of its own; retain the uncertain answer or end that

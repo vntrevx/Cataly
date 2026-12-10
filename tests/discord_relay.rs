@@ -4847,10 +4847,12 @@ fn an_answer_that_promises_a_follow_up_is_watched() {
     let (said, error) = lead.tool(&json!({ "op": "answer",
         "message": format!("discord:{CH}/{plain}"), "text": "It finished at 21:15." }));
     assert!(!error, "{said}");
-    let source = ask_tool_lead(&hub, &fake, 800_000_000_000_000_399, "check it later");
-    let (said, error) = lead.tool(&json!({ "op": "answer",
+    let source = ask_with_thread(&fake, 800_000_000_000_000_399, "check it later");
+    wait_handed(&hub, &source);
+    let answer = json!({ "op": "answer",
         "message": format!("discord:{CH}/{source}"),
-        "text": "I'll check it again in 30 minutes, and if it finishes before then I'll tell you." }));
+        "text": "I'll check it again in 30 minutes, and if it finishes before then I'll tell you." });
+    let (said, error) = lead.tool(&answer);
     assert!(!error && said.contains("posted as its reply"), "{said}");
     // Read beside the answer, not before it: wait for both promises, then nothing else is kept.
     let kept = hub.until(WAIT, || {
@@ -4863,6 +4865,29 @@ fn an_answer_that_promises_a_follow_up_is_watched() {
             ("by".to_string(), source.clone()),
             ("when".to_string(), source.clone())
         ]
+    );
+    let registered = |message: &Value| {
+        message["content"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("약속이 등록되었습니다 · "))
+    };
+    let notice = fake.wait(WAIT, |f| {
+        f.bot_messages(&source).into_iter().find(registered)
+    });
+    let text = notice["content"].as_str().unwrap();
+    assert!(text.contains(" / 작업 보고 또는 종료 시"), "{text}");
+    assert!(
+        !fake.bot_messages(CH).iter().any(registered),
+        "the notice belongs in the answer's thread"
+    );
+    let (said, error) = lead.tool(&answer);
+    assert!(!error && said.contains("already posted"), "{said}");
+    assert_eq!(
+        fake.bot_messages(&source)
+            .iter()
+            .filter(|m| registered(m))
+            .count(),
+        1
     );
     // The owner no longer needs them: Cataly ends the watch.
     let (said, error) = lead.tool(&json!({ "op": "promise.end",

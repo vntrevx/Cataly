@@ -49,8 +49,8 @@
   answer. If nothing is posted there by 10 minutes past the time, each period, or 10 minutes after
   the work session reports, is submitted or ends, Cataly is woken with a `promise.due` event to keep it, and
   can end a watch you no longer need with its tool's `promise.end`. Fixed rules read the promises
-  in Korean and English; set `[cataly] promise_model` to have an OMP model read the candidate
-  sentences too (off by default, no model call without it).
+  in Korean and English by default. With `[cataly] promise_jev`, Jev decides which candidates are
+  promises. When the hub saves new watches, it posts one confirmation in the answer's room.
 
 ### Changed
 

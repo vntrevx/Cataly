@@ -31,9 +31,23 @@ BEGIN
     ON CONFLICT (relay, room, source, idx) DO NOTHING;
 END;
 
--- A reset from an older writer also forgets receipts for the account it unbinds.
+-- Notices of newly watched promises, owed to the owner where the promising answer went. The ID is
+-- the receipt that anchored the answer, so one answer queues at most one notice.
+CREATE TABLE promise_notices (
+    id          INTEGER PRIMARY KEY,
+    relay       TEXT NOT NULL,
+    destination TEXT NOT NULL,
+    text        TEXT NOT NULL CHECK (text <> ''),
+    at_ms       INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX promise_notices_relay ON promise_notices (relay, id);
+CREATE INDEX promise_notices_age ON promise_notices (at_ms);
+
+-- A reset from an older writer also forgets receipts and notices for the account it unbinds.
 CREATE TRIGGER binding_forgets_posted_parts
 AFTER DELETE ON bindings
 BEGIN
     DELETE FROM posted_parts WHERE relay = OLD.relay;
+    DELETE FROM promise_notices WHERE relay = OLD.relay;
 END;

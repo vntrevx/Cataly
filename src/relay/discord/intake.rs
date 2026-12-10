@@ -790,6 +790,7 @@ impl<T: Runtime> Intake<T> {
         mut config: watch::Receiver<Arc<Config>>,
     ) -> Stop {
         let _cards = self.cards.running();
+        let _notices = self.pipeline.promise_notices();
         let mut presence = (self.settings().presence == crate::config::Presence::Auto)
             .then(|| Presence::new(self.lead.state(), config.borrow().hub.language));
         let gateway = Gateway {

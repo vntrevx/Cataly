@@ -382,6 +382,16 @@ mod tests {
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].at_ms, 4);
         assert!(
+            !reads
+                .timer_follow_up("discord", "request", "42", 0)
+                .unwrap()
+        );
+        let mut conn = reads.0;
+        let tx = conn.transaction().unwrap();
+        super::super::promise::mark_read(&tx, posts[0].id).unwrap();
+        tx.commit().unwrap();
+        let reads = crate::store::Reads(conn);
+        assert!(
             reads
                 .timer_follow_up("discord", "request", "42", 0)
                 .unwrap()

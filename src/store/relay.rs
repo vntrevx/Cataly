@@ -298,7 +298,19 @@ pub(crate) enum RelayWrite {
         linked: bool,
     },
     /// One confirmed post was inspected for promises; its receipt remains usable for ordering.
+    #[cfg(test)]
     PostRead { id: i64 },
+    /// One answer from [`Reads::pending_answers`](super::Reads::pending_answers) was read for
+    /// promises. Only while `anchor` is still its group's newest pending receipt and the group is
+    /// still eligible: writes the prepared `watches` (promise ID, document), queues `notice` when a
+    /// watch was written, and consumes every receipt of the group, all at once. Otherwise nothing.
+    PromiseRead {
+        anchor: super::promise::PostedPart,
+        watches: Vec<(String, String)>,
+        notice: Option<String>,
+    },
+    /// Claims a queued promise notice of this relay before it is sent, so it is sent at most once.
+    TakePromiseNotice { relay: String, id: i64 },
     /// The answer of a hand-off: `abandoned`, `posted` (a follow-up answered a request let go), or
     /// `dropped` with its pending parts discarded.
     Answer {
@@ -341,6 +353,11 @@ pub(crate) enum RelayDone {
     Kept(bool),
     /// The queued command is finished, but its selected receipt could not be rendered.
     ControlUnpostable(String),
+    /// [`RelayWrite::PromiseRead`]: whether the answer's receipts were consumed (and the rest
+    /// written).
+    PromiseRead(bool),
+    /// [`RelayWrite::TakePromiseNotice`]: whether this call claimed the notice.
+    PromiseNoticeTaken(bool),
 }
 
 /// One stored earlier-conversation row.
@@ -501,6 +518,7 @@ fn reset(tx: &Transaction<'_>, relay: &str) -> rusqlite::Result<()> {
         "owed_replies",
         "outbox_parts",
         "posted_parts",
+        "promise_notices",
         "open_questions",
         "relay_state",
     ] {
@@ -612,7 +630,17 @@ pub(super) fn write(
         | RelayWrite::Outbox { .. }
         | RelayWrite::PartState { .. }
         | RelayWrite::PartDone { .. } => write_replies(tx, change, now),
+        #[cfg(test)]
         RelayWrite::PostRead { id } => super::promise::mark_read(tx, *id).map(|()| RelayDone::Done),
+        RelayWrite::PromiseRead {
+            anchor,
+            watches,
+            notice,
+        } => super::promise::read_answer(tx, anchor, watches, notice.as_deref(), now)
+            .map(RelayDone::PromiseRead),
+        RelayWrite::TakePromiseNotice { relay, id } => {
+            super::promise::take_notice(tx, relay, *id).map(RelayDone::PromiseNoticeTaken)
+        }
         RelayWrite::Answer { .. } | RelayWrite::Question { .. } | RelayWrite::Continue { .. } => {
             write_marks(tx, change, now)
         }
