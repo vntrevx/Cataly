@@ -46,6 +46,14 @@ fn stage_opted_in_package(hub: &mut TestHub) {
     for name in ["package.zip", "LICENSE"] {
         fs::write(dir.join(name), "").unwrap();
     }
+    for path in [
+        package.join("index.ts"),
+        package.join("package.json"),
+        dir.join("package.zip"),
+        dir.join("LICENSE"),
+    ] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let record = json!({"tag": "v0.5.5", "commit": "a".repeat(40), "digest": digest});
     for path in [dir.join("provenance.json"), root.join("active.json")] {
         fs::write(&path, record.to_string()).unwrap();

@@ -15,8 +15,8 @@ use cigar_windows_ipc::PrivateStorageDirectory;
 use win_security_identifier::{GetCurrentSid, SecurityIdentifier};
 use windows_permissions::constants::{SeObjectType, SecurityInformation};
 use windows_permissions::wrappers::{
-    ConvertSecurityDescriptorToStringSecurityDescriptor, ConvertSidToStringSid, GetSecurityInfo,
-    SetSecurityInfo,
+    ConvertSecurityDescriptorToStringSecurityDescriptor, ConvertSidToStringSid, GetAce,
+    GetSecurityInfo, SetSecurityInfo,
 };
 use windows_permissions::{LocalBox, SecurityDescriptor, Sid};
 
@@ -101,10 +101,7 @@ pub(crate) fn check_owner_handle(handle: &impl AsRawHandle) -> io::Result<()> {
 fn trusted_trustee(sid: &str, owner: &str) -> bool {
     // SYSTEM and administrators are privileged independently of this discretionary ACL. Owner
     // Rights represents the verified object's owner, not a group that includes other users.
-    matches!(
-        sid,
-        "SY" | "S-1-5-18" | "BA" | ADMINISTRATORS | "OW" | "S-1-3-4"
-    ) || sid == owner
+    matches!(sid, "S-1-5-18" | ADMINISTRATORS | "S-1-3-4") || sid == owner
 }
 
 fn read_only_rights(rights: &str) -> bool {
@@ -144,9 +141,9 @@ fn check_access(descriptor: &SecurityDescriptor, access: Access) -> io::Result<(
             return Err(refused("owned by another Windows user"));
         }
     }
-    if descriptor.dacl().is_none() {
-        return Err(refused("security descriptor has no restrictive DACL"));
-    }
+    let dacl = descriptor
+        .dacl()
+        .ok_or_else(|| refused("security descriptor has no restrictive DACL"))?;
     // Let Windows render the live ACL to SDDL. Avoid interpreting raw variable-length ACEs or
     // granting access based on an unrecognized conditional, object-specific or callback ACE.
     let text =
@@ -169,9 +166,9 @@ fn check_access(descriptor: &SecurityDescriptor, access: Access) -> io::Result<(
         let entries = entries
             .strip_suffix(')')
             .ok_or_else(|| refused("unrecognized DACL"))?;
-        for ace in entries.split(")(") {
+        for (index, ace) in (0u32..).zip(entries.split(")(")) {
             let fields: Vec<_> = ace.split(';').collect();
-            let [kind, flags, rights, "", "", sid] = fields.as_slice() else {
+            let [kind, flags, rights, "", "", _] = fields.as_slice() else {
                 return Err(refused("unrecognized DACL entry"));
             };
             if *kind == "D" {
@@ -180,14 +177,23 @@ fn check_access(descriptor: &SecurityDescriptor, access: Access) -> io::Result<(
             if *kind != "A" {
                 return Err(refused("unrecognized DACL entry type"));
             }
+            // SDDL may spell the current token SID as a well-known alias (for example LA
+            // for a local Administrator). Compare the numeric trustee from this exact ACL.
+            let entry = GetAce(dacl, index)?;
+            let sid = entry
+                .sid()
+                .ok_or_else(|| refused("DACL entry has no trustee"))?;
+            let numeric = ConvertSidToStringSid(sid)?;
+            let sid = numeric
+                .to_str()
+                .ok_or_else(|| refused("invalid trustee SID"))?;
             let readable = matches!(access, Access::ReadOnlyForOthers) && read_only_rights(rights);
             if !(trusted_trustee(sid, owner) || readable) {
                 return Err(refused(
                     "other Windows users are granted access by the DACL",
                 ));
             }
-            let own_ace = *sid == owner || (*sid == "SY" && owner == "S-1-5-18");
-            if own_ace && flags.contains("OI") && matches!(*rights, "FA" | "0x1f01ff") {
+            if sid == owner && flags.contains("OI") && matches!(*rights, "FA" | "0x1f01ff") {
                 inherits_owner_access = true;
             }
         }
