@@ -227,7 +227,10 @@ pub(crate) fn split_parts(text: &str, limit: usize) -> Option<Vec<SplitPart>> {
             fence = scan(&part);
         }
         rest = rest.get(cut..).unwrap_or_default();
-        let newline_after = rest.starts_with('\n')
+        let newline_after = rest
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .any(|c| c == '\n')
             || part
                 .get(part.trim_end().len()..)
                 .is_some_and(|tail| tail.contains('\n'));

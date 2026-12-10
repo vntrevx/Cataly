@@ -2,6 +2,11 @@
 -- Old writers name their outbox columns, so they can insert without a boundary.
 ALTER TABLE outbox_parts ADD COLUMN newline_after INTEGER NOT NULL DEFAULT 0
     CHECK (newline_after IN (0, 1));
+ALTER TABLE posted_parts ADD COLUMN promised INTEGER NOT NULL DEFAULT 0
+    CHECK (promised IN (0, 1));
+
+CREATE INDEX posted_parts_promised ON posted_parts (relay, room, message, id)
+    WHERE promised = 1;
 
 CREATE TABLE IF NOT EXISTS promise_notices (
     id          INTEGER PRIMARY KEY,

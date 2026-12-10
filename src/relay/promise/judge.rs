@@ -135,21 +135,23 @@ impl Judge {
         zone: &TimeZone,
     ) -> Result<Option<Vec<Promise>>, String> {
         let mut sent: Vec<&str> = Vec::new();
+        let mut indices = Vec::new();
         let mut asked: Vec<Asked> = Vec::new();
         let mut local = Vec::new();
-        for s in sentences {
+        for (i, s) in sentences.iter().enumerate() {
             // Do not ask about a sentence the model cannot see in full. Keep the local reading
             // of these sentences even when the model rejects all of the ones it did see.
             if sent.len() == CANDIDATES_MAX || s.chars().take(SAID_MAX + 1).count() > SAID_MAX {
-                local.extend(parse::read(s, now, zone));
+                local.extend(parse::read(s, now, zone).into_iter().map(|p| (i, p)));
                 continue;
             }
             let found = cues(s, now, zone);
             if found.is_empty() {
-                local.extend(parse::read(s, now, zone));
+                local.extend(parse::read(s, now, zone).into_iter().map(|p| (i, p)));
                 continue;
             }
             sent.push(s);
+            indices.push(i);
             let n = sent.len();
             asked.extend(found.into_iter().enumerate().map(|(j, kind)| Asked {
                 name: format!("s{n}c{}", j + 1),
@@ -182,19 +184,23 @@ impl Judge {
             Outcome::Uncertain(why) | Outcome::Failed(why) => return Err(why),
         };
         let chosen = choices(&response.body, &asked)?;
-        Ok(Some(capped(
+        local.extend(
             asked
                 .iter()
                 .zip(chosen)
                 .filter(|(_, yes)| *yes)
                 .filter_map(|(q, _)| {
-                    Some(Promise {
-                        kind: q.kind,
-                        said: one_line(sent.get(q.sentence)?, SAID_MAX),
-                    })
-                })
-                .chain(local),
-        )))
+                    Some((
+                        *indices.get(q.sentence)?,
+                        Promise {
+                            kind: q.kind,
+                            said: one_line(sent.get(q.sentence)?, SAID_MAX),
+                        },
+                    ))
+                }),
+        );
+        local.sort_by_key(|(i, _)| *i);
+        Ok(Some(capped(local.into_iter().map(|(_, p)| p))))
     }
 }
 

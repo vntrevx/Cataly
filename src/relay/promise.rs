@@ -227,26 +227,10 @@ pub(crate) async fn timer_followed(
     let _guard = WATCH.lock().await;
     store
         .read(move |r| {
-            let mut newest: Option<PostedPart> = None;
-            for doc in r.coord_all(PROMISE)? {
-                let Ok(p) = serde_json::from_str::<Kept>(&doc.body) else {
-                    continue;
-                };
-                if p.anchor.relay == relay
-                    && p.anchor.room == room
-                    && p.anchor.message == message
-                    && newest.as_ref().is_none_or(|a| a.id < p.anchor.id)
-                {
-                    newest = Some(p.anchor);
-                }
-            }
             if r.timer_latest_pending(&relay, &room, &message)? {
                 return Ok(false);
             }
-            match newest {
-                Some(anchor) => Ok(r.followed_post(&anchor, mark, None, true)?.is_some()),
-                None => r.timer_follow_up(&relay, &room, &message, mark),
-            }
+            r.timer_follow_up(&relay, &room, &message, mark)
         })
         .await
         .map_err(|e| e.to_string())
@@ -305,6 +289,7 @@ async fn register(
     language: Language,
 ) -> Result<(), String> {
     let Candidates { post, text, .. } = candidate;
+    let needs_follow_up = !promises.is_empty();
     let key = if promises.iter().any(|p| !matches!(p.kind, Kind::By(_))) {
         named_key(store, &text).await?
     } else {
@@ -344,6 +329,7 @@ async fn register(
             anchor: post,
             watches,
             notice,
+            promised: needs_follow_up,
         })
         .await
         .map(drop)
@@ -510,7 +496,7 @@ async fn followed(
 ) -> Result<Option<(i64, i64)>, String> {
     let a = a.clone();
     store
-        .read(move |r| r.followed_post(&a, after, since, false))
+        .read(move |r| r.followed_post(&a, after, since))
         .await
         .map_err(|e| e.to_string())
 }

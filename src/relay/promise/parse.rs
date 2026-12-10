@@ -47,6 +47,8 @@ struct Patterns {
     ko_commit: Regex,
     en_commit: Regex,
     en_past: Regex,
+    en_past_clock: Regex,
+    ko_past_clock: Regex,
     estimate: Regex,
     /// `22:25`, `9:05 pm`.
     clock: Regex,
@@ -93,8 +95,12 @@ static PATTERNS: LazyLock<Result<Patterns, String>> = LazyLock::new(|| {
             r"\b(i'll|i will|i'm going to|i am going to|i shall|we'll|we will|let you know|get back to you|will (check|report|update|post|send|ping|follow up|look|share|confirm|reply|answer|circle back|come back|write))\b",
         )?,
         en_past: re(
-            r"\b(was|were|did|had|finished|started|ended|completed|posted|sent|ago|yesterday)\b|\b(?:i|we)\s+(?:checked|confirmed|verified|reported|replied|answered|looked|told)\b",
+            r"\b(was|were|did|had|finished|started|ended|completed|posted|sent|ago|yesterday)\b|\b(?:i|we)(?:'ve|\s+have)?\s+(?:checked|confirmed|verified|reported|replied|answered|looked|told)\b",
         )?,
+        en_past_clock: re(
+            r"\b(?:finished|started|ended|completed|posted|sent|checked|confirmed|verified|reported|replied|answered|looked|told|launched|ran)\s+(?:it\s+)?(?:at|by|around)\s*$",
+        )?,
+        ko_past_clock: re(r"^(?:에\s*)?(?:시작한|끝난|올린|돌린|확인한|완료한|보낸|게시한)\s")?,
         estimate: re(
             r"\beta\b|예상|expected|estimated|projected|(종료|완료|끝날|마칠|도착|될)\s?예정",
         )?,
@@ -105,13 +111,13 @@ static PATTERNS: LazyLock<Result<Patterns, String>> = LazyLock::new(|| {
             r"(?:(\d+(?:\.\d+)?|한|두|세|네|다섯|여섯)\s?시간(\s?반)?)?\s?(?:(\d+)\s?분)?\s?(?:정도|쯤|가량)?\s?(후|뒤|안에|안으로|내로|이내|있다가)",
         )?,
         en_after: re(
-            r"\b(in|within)\s+(about\s+|around\s+|roughly\s+|~\s*)?(\d+(?:\.\d+)?|an?|one|two|three|four|five|ten|fifteen|twenty|thirty|forty|half an?|a few)\s*(?:(minutes?|mins?|m)|(hours?|hrs?|h)(?:\s+(?:and\s+)?(\d+)\s*(?:minutes?|mins?|m)|\s+and\s+(a half))?)\b",
+            r"\b(in|within)\s+(about\s+|around\s+|roughly\s+|~\s*)?(\d+(?:\.\d+)?|an?|one|two|three|four|five|ten|fifteen|twenty|thirty|forty|half an?|a few)\s*(?:(minutes?|mins?|m)|(hours?|hrs?|h)(?:\s+(?:and\s+)?(\d+|one|two|three|four|five|six|ten|twelve|fifteen|twenty|thirty|forty)\s*(?:minutes?|mins?|m)|\s+and\s+(a half))?)\b",
         )?,
         ko_every: re(
             r"(?:(\d+(?:\.\d+)?|한|두|세|네|다섯|여섯)\s?)?(시간)(\s?반)?(?:\s?(\d+)\s?분)?\s?(?:마다|간격(?:으로)?|에\s?한\s?번)|(?:(\d+(?:\.\d+)?|한|두|세|네|다섯|여섯)\s?)?(분)\s?(?:마다|간격(?:으로)?|에\s?한\s?번)|매\s?(?:(\d+)\s?)?(시간)(\s?반)?(?:\s?(\d+)\s?분)?|매\s?(\d+)?\s?(분)",
         )?,
         en_every: re(
-            r"\bevery\s+(\d+(?:\.\d+)?|an?|one|two|three|four|six|twelve|half an?)?\s*(?:(minutes?|mins?)|(hours?|hrs?)(?:\s+(?:and\s+)?(\d+)\s*(?:minutes?|mins?)|\s+and\s+(a half))?)\b|\b(half-hourly|hourly)\b",
+            r"\bevery\s+(\d+(?:\.\d+)?|an?|one|two|three|four|six|twelve|half an?)?\s*(?:(minutes?|mins?)|(hours?|hrs?)(?:\s+(?:and\s+)?(\d+|one|two|three|four|five|six|ten|twelve|fifteen|twenty|thirty|forty)\s*(?:minutes?|mins?)|\s+and\s+(a half))?)\b|\b(half-hourly|hourly)\b",
         )?,
         ko_when: re(
             r"(끝나|끝내|마치|마무리되|완료되|완료하|종료되|종료하|보고하|(?:보고|결과|답)(?:이|가|을|를)?\s+(?:오|받으)|다\s+되|나오|올라오|들어오|도착하|통과하|제출되|머지되|배포되|준비되|돌아오|뜨)(면|는\s?대로|자마자)",
@@ -172,7 +178,7 @@ pub(crate) fn read(text: &str, now: i64, zone: &TimeZone) -> Vec<Promise> {
                 continue;
             }
             if committed && timed(pat, clause) {
-                for at in due(pat, clause, now, zone) {
+                for at in due(pat, clause, now, zone, true) {
                     promise(Kind::By(at));
                 }
             }
@@ -449,14 +455,14 @@ fn span(amount: f64, unit: &str) -> i64 {
 }
 
 /// Milliseconds in one span told in parts, in either language: `hours` hours, half an hour more
-/// with `half` (`한 시간 반`, `an hour and a half`) and `minutes` minutes in digits (`""` for none),
+/// with `half` (`한 시간 반`, `an hour and a half`) and `minutes` in words or digits (`""` for none),
 /// as in `1시간 30분` or `1 hour and 30 minutes`. `None` when it overflows.
 fn hours_and_minutes(hours: f64, half: bool, minutes: &str) -> Option<i64> {
     let half = if half { span(0.5, "hours") } else { 0 };
     let minutes = if minutes.is_empty() {
         0
     } else {
-        span(minutes.parse().ok()?, "minutes")
+        span(amount(minutes)?, "minutes")
     };
     span(hours, "hours").checked_add(half)?.checked_add(minutes)
 }
@@ -474,7 +480,7 @@ struct Clock {
     two_digits: bool,
 }
 
-fn clocks(pat: &Patterns, clause: &str) -> Vec<Clock> {
+fn clocks(pat: &Patterns, clause: &str, rule: bool) -> Vec<Clock> {
     let mut found = Vec::new();
     let before = |at: usize| clause.get(..at).unwrap_or_default();
     let after = |at: usize| clause.get(at..).unwrap_or_default();
@@ -486,12 +492,19 @@ fn clocks(pat: &Patterns, clause: &str) -> Vec<Clock> {
                 .iter()
                 .any(|w| before(range.start).ends_with(w))
     };
+    let historical = |range: &std::ops::Range<usize>| {
+        rule && (pat.en_past_clock.is_match(before(range.start))
+            || pat.ko_past_clock.is_match(after(range.end).trim_start()))
+    };
     let mut covered: Vec<std::ops::Range<usize>> = Vec::new();
     for c in pat.clock.captures_iter(clause) {
         let (Some(whole), Some(hour)) = (c.get(0), c.get(1)) else {
             continue;
         };
-        if bounded(clause, &whole.range()) && !start_of(&whole.range()) {
+        if bounded(clause, &whole.range())
+            && !start_of(&whole.range())
+            && !historical(&whole.range())
+        {
             found.push(Clock {
                 hour: num(hour.as_str()),
                 minute: num(group(&c, 2)),
@@ -511,7 +524,11 @@ fn clocks(pat: &Patterns, clause: &str) -> Vec<Clock> {
             continue;
         };
         let whole = c.get(0).map_or(hour.range(), |m| m.range());
-        if c.get(2).is_some() || !bounded(clause, &hour.range()) || start_of(&whole) {
+        if c.get(2).is_some()
+            || !bounded(clause, &hour.range())
+            || start_of(&whole)
+            || historical(&whole)
+        {
             continue;
         }
         let minute = if c.get(5).is_some() {
@@ -543,7 +560,7 @@ fn clocks(pat: &Patterns, clause: &str) -> Vec<Clock> {
                     ]
                     .iter()
                     .any(|w| rest.starts_with(w))));
-        if named {
+        if named && !historical(&hour.range()) {
             found.push(Clock {
                 hour: num(hour.as_str()),
                 minute: 0,
@@ -562,9 +579,9 @@ fn clocks(pat: &Patterns, clause: &str) -> Vec<Clock> {
 
 /// The instants `clause` promises, earliest first: the times of day it names, and the end of each
 /// delay it names from `now`. A time something runs from (`17:26부터`, `since 9:00`) is none.
-fn due(pat: &Patterns, clause: &str, now: i64, zone: &TimeZone) -> Vec<i64> {
+fn due(pat: &Patterns, clause: &str, now: i64, zone: &TimeZone, rule: bool) -> Vec<i64> {
     let tomorrow = clause.contains("내일") || clause.contains("tomorrow");
-    let mut found: Vec<i64> = clocks(pat, clause)
+    let mut found: Vec<i64> = clocks(pat, clause, rule)
         .into_iter()
         .filter_map(|c| {
             at_time(
@@ -799,7 +816,7 @@ pub(super) fn cues(text: &str, now: i64, zone: &TimeZone) -> Vec<Kind> {
     let mut found: Vec<Kind> = Vec::new();
     for sentence in sentences(&normal(text)) {
         for clause in clauses(pat, &sentence) {
-            let kinds = due(pat, clause, now, zone)
+            let kinds = due(pat, clause, now, zone, false)
                 .into_iter()
                 .map(Kind::By)
                 .chain(repeat_cues(pat, clause).map(|cue| Kind::Every(cue.period)))

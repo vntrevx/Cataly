@@ -53,6 +53,7 @@ pub(super) fn read_answer(
     anchor: &PostedPart,
     watches: &[(String, String)],
     notice: Option<&str>,
+    promised: bool,
     now: i64,
 ) -> rusqlite::Result<bool> {
     let current: bool = tx.query_row(
@@ -75,6 +76,12 @@ pub(super) fn read_answer(
     )?;
     if !current {
         return Ok(false);
+    }
+    if promised {
+        tx.execute(
+            "UPDATE posted_parts SET promised = 1 WHERE id = ?1",
+            [anchor.id],
+        )?;
     }
     for (id, doc) in watches {
         let put = CoordWrite::Put {
@@ -261,14 +268,12 @@ impl Reads {
         anchor: &PostedPart,
         after: i64,
         since_ms: Option<i64>,
-        inspected_only: bool,
     ) -> rusqlite::Result<Option<(i64, i64)>> {
         self.0
             .prepare_cached(
                 "SELECT id, at_ms FROM posted_parts WHERE relay = ?1 AND destination = ?2 \
                  AND id > ?3 AND (?4 IS NULL OR at_ms >= ?4) \
                  AND NOT (room = ?5 AND source = ?6 AND turn = ?7) \
-                 AND (NOT ?8 OR pending = 0) \
                  ORDER BY id DESC LIMIT 1",
             )?
             .query_row(
@@ -280,7 +285,6 @@ impl Reads {
                     anchor.room,
                     anchor.source,
                     anchor.turn,
-                    inspected_only,
                 ],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -325,7 +329,11 @@ fn timer_post(
     // Use the last confirmed original part, in part order. An original part from before the
     // migration can still locate the room, but never counts as a receipt after the cutoff.
     conn.prepare_cached(
-        "WITH target AS (SELECT COALESCE( \
+        "WITH promised AS (SELECT id, source, turn, destination FROM posted_parts \
+             WHERE relay = ?1 AND room = ?2 AND message = ?3 AND promised = 1 \
+             ORDER BY id DESC LIMIT 1), \
+         target AS (SELECT COALESCE( \
+             (SELECT destination FROM promised), \
              (SELECT destination FROM ( \
                  SELECT idx, destination, 0 AS legacy FROM posted_parts \
                  WHERE relay = ?1 AND room = ?2 AND source = ?3 AND turn = 0 \
@@ -334,9 +342,11 @@ fn timer_post(
                  AND destination IS NOT NULL) ORDER BY idx DESC, legacy LIMIT 1), \
              CASE WHEN NOT EXISTS (SELECT 1 FROM outbox_parts WHERE relay = ?1 AND room = ?2 \
                  AND source = ?3 AND turn = 0 AND state = 'pending') THEN ?2 END) AS destination) \
-         SELECT id, pending FROM posted_parts WHERE relay = ?1 AND id > ?4 \
+         SELECT id, pending FROM posted_parts WHERE relay = ?1 \
+         AND id > MAX(?4, COALESCE((SELECT id FROM promised), 0)) \
          AND destination = (SELECT destination FROM target) \
-         AND NOT (room = ?2 AND source = ?3 AND turn = 0) ORDER BY id DESC LIMIT 1",
+         AND NOT (room = ?2 AND source = COALESCE((SELECT source FROM promised), ?3) \
+                  AND turn = COALESCE((SELECT turn FROM promised), 0)) ORDER BY id DESC LIMIT 1",
     )?
     .query_row(params![relay, room, message, after], |r| {
         Ok((r.get(0)?, r.get(1)?))
@@ -365,6 +375,14 @@ pub(super) fn maintain(tx: &Transaction<'_>, old: i64) -> rusqlite::Result<()> {
             tx.prepare_cached(
                 "SELECT id FROM posted_parts WHERE relay = ?1 AND room = ?2 AND source = ?3 \
                  AND turn = 0 ORDER BY idx DESC LIMIT 1",
+            )?
+            .query_row(params![relay, room, message], |r| r.get::<_, i64>(0))
+            .optional()?,
+        );
+        keep.extend(
+            tx.prepare_cached(
+                "SELECT id FROM posted_parts WHERE relay = ?1 AND room = ?2 AND message = ?3 \
+                 AND promised = 1 ORDER BY id DESC LIMIT 1",
             )?
             .query_row(params![relay, room, message], |r| r.get::<_, i64>(0))
             .optional()?,
@@ -499,19 +517,15 @@ mod tests {
         confirm(&mut db, wrong_relay, 13);
         queued(&db, next_turn, Some("thread"), 1, false);
 
-        assert_eq!(db.followed_post(&anchor, mark, None, false).unwrap(), None);
+        assert_eq!(db.followed_post(&anchor, mark, None).unwrap(), None);
         assert!(!db.timer_follow_up("discord", "request", "42", 0).unwrap());
         // The wall clock moved back. A later receipt still keeps a timed promise.
         let follow = confirm(&mut db, next_turn, 9);
         assert_eq!(
-            db.followed_post(&anchor, mark, None, false).unwrap(),
+            db.followed_post(&anchor, mark, None).unwrap(),
             Some((follow, 9))
         );
-        assert_eq!(
-            db.followed_post(&anchor, mark, Some(10), false).unwrap(),
-            None
-        );
-        assert_eq!(db.followed_post(&anchor, mark, None, true).unwrap(), None);
+        assert_eq!(db.followed_post(&anchor, mark, Some(10)).unwrap(), None);
         assert!(
             !db.timer_follow_up("discord", "request", "42", mark)
                 .unwrap()
@@ -556,7 +570,7 @@ mod tests {
         );
         queued(&db, control, Some("room"), 0, false);
         assert_eq!(confirm(&mut db, control, 12), mark);
-        assert_eq!(db.followed_post(&anchor, mark, None, false).unwrap(), None);
+        assert_eq!(db.followed_post(&anchor, mark, None).unwrap(), None);
         assert_eq!(db.pending_answers(10).unwrap(), [anchor]);
     }
 
@@ -702,6 +716,7 @@ mod tests {
                 .map(|(id, doc)| ((*id).into(), (*doc).into()))
                 .collect(),
             notice: notice.map(Into::into),
+            promised: !watches.is_empty(),
         };
         let done = relay::write(&tx, &change, 20)?;
         tx.commit().unwrap();

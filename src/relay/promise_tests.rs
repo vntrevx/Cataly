@@ -247,6 +247,22 @@ fn completed_objects_do_not_move_a_future_english_commitment_into_the_past() {
 }
 
 #[test]
+fn the_time_of_a_completed_action_is_not_a_new_promise() {
+    for text in [
+        "14:05에 시작한 학습이 끝나면 알려드릴게요.",
+        "19:30에 올린 PR 리뷰 결과 나오면 공유할게요.",
+        "I'll tell you when the run that started at 19:10 finishes.",
+    ] {
+        assert_eq!(kinds(text), [Kind::When], "{text}");
+    }
+    assert_eq!(kinds("I'll summarize the job that finished at 19:30."), []);
+    assert_eq!(
+        kinds("I've verified it at 19:30 and will report again at 21:00."),
+        [Kind::By(at("2026-12-10T21:00:00+09:00"))]
+    );
+}
+
+#[test]
 fn night_hours_are_read_after_midnight() {
     let late = at("2026-12-10T23:00:00+09:00");
     let read_at = |text: &str| {
@@ -334,12 +350,20 @@ fn a_span_in_parts_is_read_whole() {
             Kind::Every(90 * MIN),
         ),
         (
+            "I'll post an update every hour and thirty minutes.",
+            Kind::Every(90 * MIN),
+        ),
+        (
             "Every hour and a half, I'll post an update.",
             Kind::Every(90 * MIN),
         ),
         ("1시간 30분 뒤에 확인할게요.", Kind::By(now() + 90 * MIN)),
         (
             "I'll check in 1 hour and 30 minutes.",
+            Kind::By(now() + 90 * MIN),
+        ),
+        (
+            "I'll check in one hour and thirty minutes.",
             Kind::By(now() + 90 * MIN),
         ),
         (
@@ -543,6 +567,50 @@ async fn unfinished_post_is_not_a_promise_and_a_retried_read_does_not_replace_it
     assert_eq!(kept(&store).await.len(), 1);
     assert_eq!(notices(&store).await.len(), 1);
     assert_eq!(pending(&store).await.len(), 0);
+}
+
+#[tokio::test]
+async fn an_expired_promise_is_not_the_timers_follow_up() {
+    let (store, jobs, _dir, _stop) = held("promise-expired-timer");
+    post(&store, "13", "origin-thread", "The work has started.", true).await;
+    drain(&store).await;
+    let mark = store.read(Reads::last_post_id).await.unwrap();
+    post(
+        &store,
+        "13~promise",
+        "other-thread",
+        "I'll report in 30 minutes.",
+        true,
+    )
+    .await;
+    drain(&store).await;
+    check(&store, &jobs, due(&kept(&store).await[0]))
+        .await
+        .unwrap();
+    assert_eq!(kept(&store).await.len(), 0);
+
+    post(
+        &store,
+        "14",
+        "origin-thread",
+        "A different room's update.",
+        true,
+    )
+    .await;
+    drain(&store).await;
+    let followed = || {
+        timer_followed(
+            &store,
+            "discord".into(),
+            "channel".into(),
+            "13".into(),
+            mark,
+        )
+    };
+    assert!(!followed().await.unwrap());
+    post(&store, "15", "other-thread", "The results are in.", true).await;
+    drain(&store).await;
+    assert!(followed().await.unwrap());
 }
 
 #[tokio::test]

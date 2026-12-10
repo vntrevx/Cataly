@@ -136,7 +136,7 @@ fn tilde(text: &str, home: &str) -> String {
 pub(crate) fn mask_all(text: &str) -> String {
     static PAIRS: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r#"(?-u:\b)((?i-u:basic)[ \t]+|(?i-u:password|passwd|secret|token|api[ _-]?key)["']?[ \t]*[:=][ \t]*)("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|[^ \t\r\n,;]+)"#,
+            r#"(?-u:\b)((?i-u:basic)[ \t]+|(?i-u:(?:[a-z][a-z0-9]*[_-])*(?:password|passwd|secret|token|api[ _-]?key))["'`]*[ \t]*[:=][ \t]*)("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`+[^`\n]*`+|[^ \t\r\n,;]+)"#,
         )
         .ok()
     });
@@ -333,6 +333,18 @@ mod tests {
             "{json}"
         );
         assert_eq!(mask_all("password=abc next"), "password=[masked] next");
+        assert_eq!(
+            mask_all(
+                r#"`password` = "example private"; "refresh_token": "synthetic"; "user": "amy""#
+            ),
+            r#"`password` = [masked]; "refresh_token": [masked]; "user": "amy""#
+        );
+        assert_eq!(
+            mask_all(
+                r#"{"client_secret":"synthetic", "DB_PASSWORD":"synthetic", "secret_name":"visible"}"#
+            ),
+            r#"{"client_secret":[masked], "DB_PASSWORD":[masked], "secret_name":"visible"}"#
+        );
         let beside = format!("ghp_{} Kx9-velvet-77", "a1".repeat(18));
         assert_eq!(mask(&beside), "[masked] [masked]");
     }

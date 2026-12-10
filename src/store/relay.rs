@@ -308,6 +308,7 @@ pub(crate) enum RelayWrite {
         anchor: super::promise::PostedPart,
         watches: Vec<(String, String)>,
         notice: Option<String>,
+        promised: bool,
     },
     /// Claims a queued promise notice of this relay before it is sent, so it is sent at most once.
     TakePromiseNotice { relay: String, id: i64 },
@@ -626,17 +627,28 @@ pub(super) fn write(
         | RelayWrite::Hold { .. }
         | RelayWrite::ReleaseDoubts { .. }
         | RelayWrite::Flag { .. } => write_queue(tx, change, now),
-        RelayWrite::ReadMark { .. }
-        | RelayWrite::Outbox { .. }
-        | RelayWrite::PartState { .. }
-        | RelayWrite::PartDone { .. } => write_replies(tx, change, now),
+        RelayWrite::ReadMark {
+            relay,
+            room,
+            message,
+        } => {
+            tx.execute(
+                "INSERT OR IGNORE INTO read_marks (relay, room, message, at_ms) VALUES (?1, ?2, ?3, ?4)",
+                params![relay, room, message, now],
+            )?;
+            settle(tx, relay, room, message, now).map(|()| RelayDone::Done)
+        }
+        RelayWrite::Outbox { .. } | RelayWrite::PartState { .. } | RelayWrite::PartDone { .. } => {
+            write_replies(tx, change, now)
+        }
         #[cfg(test)]
         RelayWrite::PostRead { id } => super::promise::mark_read(tx, *id).map(|()| RelayDone::Done),
         RelayWrite::PromiseRead {
             anchor,
             watches,
             notice,
-        } => super::promise::read_answer(tx, anchor, watches, notice.as_deref(), now)
+            promised,
+        } => super::promise::read_answer(tx, anchor, watches, notice.as_deref(), *promised, now)
             .map(RelayDone::PromiseRead),
         RelayWrite::TakePromiseNotice { relay, id } => {
             super::promise::take_notice(tx, relay, *id).map(RelayDone::PromiseNoticeTaken)
@@ -1025,17 +1037,6 @@ fn write_replies(
     now: i64,
 ) -> rusqlite::Result<RelayDone> {
     match change {
-        RelayWrite::ReadMark {
-            relay,
-            room,
-            message,
-        } => {
-            tx.execute(
-                "INSERT OR IGNORE INTO read_marks (relay, room, message, at_ms) VALUES (?1, ?2, ?3, ?4)",
-                params![relay, room, message, now],
-            )?;
-            settle(tx, relay, room, message, now).map(|()| RelayDone::Done)
-        }
         RelayWrite::Outbox {
             relay,
             room,
