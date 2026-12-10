@@ -510,12 +510,12 @@ type FileIdentity = (u64, u64);
 type FileIdentity = (u64, u64, u64);
 
 #[cfg(unix)]
-fn file_identity(_file: &File, info: &Metadata) -> Result<FileIdentity> {
-    Ok((info.dev(), info.ino()))
+fn file_identity(info: &Metadata) -> FileIdentity {
+    (info.dev(), info.ino())
 }
 
 #[cfg(windows)]
-fn file_identity(file: &File, _info: &Metadata) -> Result<FileIdentity> {
+fn file_identity(file: &File) -> Result<FileIdentity> {
     let id = winapi_util::file::information(file)?;
     // Retaining a creation time also invalidates the cache if the filesystem recycles an index.
     let created = id.creation_time().filter(|_| id.file_index() != 0);
@@ -1416,7 +1416,10 @@ fn message_entries(
     if info.len() > FILE_LIMIT {
         return Err(TranscriptError::TooLarge);
     }
-    let identity = file_identity(&file, &info)?;
+    #[cfg(unix)]
+    let identity = file_identity(&info);
+    #[cfg(windows)]
+    let identity = file_identity(&file)?;
     if offsets.identity != Some(identity) || info.len() < offsets.length {
         offsets.tags.clear();
         offsets.spoken = None;
@@ -2026,7 +2029,10 @@ impl Spend {
         if meta.len() > SPEND_FILE_MAX {
             return Err("larger than 64 MiB".into());
         }
-        let identity = file_identity(&file, &meta).map_err(|e| format!("unreadable: {e}"))?;
+        #[cfg(unix)]
+        let identity = file_identity(&meta);
+        #[cfg(windows)]
+        let identity = file_identity(&file).map_err(|e| format!("unreadable: {e}"))?;
         if self.identity != Some(identity) || meta.len() < self.offset {
             *self = Self {
                 identity: Some(identity),

@@ -280,7 +280,6 @@ async fn answer(
             .unwrap());
     }
     let text = last_user_text(&body);
-    let scripted = script.and_then(|script| script(&text, &body));
     let after_tool = body["messages"]
         .as_array()
         .is_some_and(|m| m.last().is_some_and(|l| l["role"] == "tool"));
@@ -297,16 +296,7 @@ async fn answer(
         }
         let role = json!({"role": "assistant", "content": ""});
         let _ = tx.send(chunk(&model, &role, None)).await;
-        let tool = text
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("CALL "))
-            .and_then(|rest| rest.split_once(' '))
-            .filter(|_| !after_tool)
-            .map(|(name, args)| (name.to_owned(), args.to_owned()));
-        if let Some((name, args)) = scripted
-            .map(|(name, args)| (name.to_owned(), args.to_string()))
-            .or(tool)
-        {
+        if let Some((name, args)) = named_tool(&text, &body, after_tool, script) {
             let id = format!("call_named_{number}");
             let call = json!({"tool_calls": [{"index": 0, "id": id, "type": "function",
                 "function": {"name": name, "arguments": args}}]});
@@ -348,4 +338,20 @@ async fn answer(
         .header("content-type", "text/event-stream")
         .body(ChannelBody(rx))
         .unwrap())
+}
+
+fn named_tool(
+    text: &str,
+    body: &Value,
+    after_tool: bool,
+    script: Option<ToolScript>,
+) -> Option<(String, String)> {
+    if let Some((name, args)) = script.and_then(|script| script(text, body)) {
+        return Some((name.to_owned(), args.to_string()));
+    }
+    text.lines()
+        .find_map(|line| line.trim().strip_prefix("CALL "))
+        .and_then(|rest| rest.split_once(' '))
+        .filter(|_| !after_tool)
+        .map(|(name, args)| (name.to_owned(), args.to_owned()))
 }

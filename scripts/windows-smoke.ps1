@@ -236,8 +236,11 @@ try {
                     (Test-Path -LiteralPath $program)) {
                 throw "Tampered bootstrap signature was not refused before install: $($tampered.Err)`n$($tampered.Out)"
             }
-            $bad = Invoke-Cataly @('install', '--from', $assets) -Allowed @(1, 2, 3)
-            if (($bad.Out + $bad.Err) -notmatch 'signature' -or (Test-Path -LiteralPath $program)) {
+            $bad = Invoke-Cataly @('install', '--from', $assets) -Allowed @(6)
+            $bridge = Join-Path $isolated.PI_CODING_AGENT_DIR 'extensions/cataly.ts'
+            if (($bad.Out + $bad.Err) -notmatch 'signature' -or
+                    (Test-Path -LiteralPath (Join-Path $program 'current')) -or
+                    (Test-Path -LiteralPath $installed) -or (Test-Path -LiteralPath $bridge)) {
                 throw "Tampered signature was not refused before install: $($bad.Err)`n$($bad.Out)"
             }
             $sig[0] = $sig[0] -bxor 1

@@ -15,7 +15,8 @@ use super::{
     fresh_staging, running_exe, verify_files,
 };
 use crate::sys::fs::{
-    check_private_dir, create_atomic, open_checked_private, read_private, write_atomic,
+    check_private_dir, create_atomic, create_private, open_checked_private, read_private,
+    write_atomic,
 };
 use crate::sys::lock::{self, LockOutcome};
 use crate::sys::release::{self, BINARY_MAX, EXTENSION_MAX, TARGET};
@@ -272,6 +273,17 @@ pub(crate) fn check_links(layout: &Layout) -> Result<(), String> {
     }
 }
 
+/// Confirm the bridge parent can host an owner-only sibling before asking a live hub to stop.
+pub(crate) fn preflight_extension(layout: &Layout) -> Result<(), String> {
+    check_links(layout)?;
+    let extension = entries(layout)?.map_or_else(|| layout.extension.clone(), |e| e.extension);
+    let dir = extension.parent().ok_or("the extension has no folder")?;
+    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let probe = dir.join(format!(".cataly-{}.probe", crate::sys::unique_stem()));
+    drop(create_private(&probe).map_err(|e| e.to_string())?);
+    fs::remove_file(&probe).map_err(|e| format!("{}: {e}", probe.display()))
+}
+
 fn ensure_launcher(layout: &Layout, e: &Entries, current: &Record) -> Result<bool, String> {
     if let Some(hash) = hash_if_present(&layout.command, BINARY_MAX)? {
         return if hash == e.launcher_sha256 {
@@ -352,6 +364,7 @@ fn deploy_extension(layout: &Layout, e: &Entries, record: &Record) -> Result<boo
 /// start or `status --install` can finish copying the extension from that verified version.
 pub(crate) fn switch(layout: &Layout, version: &str) -> Result<(), String> {
     check_links(layout)?;
+    let previous = current(layout)?;
     let record = record(layout, version)?;
     verify_files(layout, &record)?;
     let e = if let Some(e) = entries(layout)? {
@@ -369,7 +382,19 @@ pub(crate) fn switch(layout: &Layout, version: &str) -> Result<(), String> {
     write_atomic(&layout.current(), version.as_bytes()).map_err(|e| e.to_string())?;
     #[cfg(debug_assertions)]
     crate::sys::fault::point("install-windows-current");
-    deploy_extension(layout, &e, &record).map(drop)
+    if let Err(error) = deploy_extension(layout, &e, &record) {
+        // A reported failure is not a crash. Keep the old verified selection so the caller can
+        // bring back the old hub; a crash instead leaves the new selection for normal recovery.
+        let restored = match previous {
+            Some(previous) => {
+                write_atomic(&layout.current(), previous.as_bytes()).map_err(|e| e.to_string())
+            }
+            None => fs::remove_file(layout.current()).map_err(|e| e.to_string()),
+        };
+        restored.map_err(|restore| format!("{error}; could not restore activation: {restore}"))?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub(crate) fn create_links(layout: &Layout) -> Result<(), String> {
@@ -622,6 +647,8 @@ exit 1
 
 #[cfg(test)]
 mod tests {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
     use super::{
         BINARY, EXTENSION, Layout, Record, TARGET, claim_native_root, current, fs, switch,
         sync_runtime, write_atomic,
@@ -664,6 +691,15 @@ mod tests {
         }
         switch(&layout, "1.0.0").unwrap();
         let facade = fs::read(&layout.command).unwrap();
+        let bridge_in_use = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3) // Allow existing readers, but not replacement.
+            .open(&layout.extension)
+            .unwrap();
+        assert!(switch(&layout, "2.0.0").is_err());
+        assert_eq!(current(&layout).unwrap().as_deref(), Some("1.0.0"));
+        assert_eq!(fs::read(&layout.extension).unwrap(), b"extension 1.0.0");
+        drop(bridge_in_use);
         switch(&layout, "2.0.0").unwrap();
         assert_eq!(current(&layout).unwrap().as_deref(), Some("2.0.0"));
         assert_eq!(fs::read(layout.runtime()).unwrap(), b"binary 2.0.0");

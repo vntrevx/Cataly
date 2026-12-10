@@ -464,6 +464,11 @@ async fn switch_to(
     }
     let answering = hub_version(paths).is_some();
     let running = answering && restart;
+    #[cfg(windows)]
+    if running && let Err(e) = layout_ops::preflight_extension(l) {
+        staged.discard();
+        return Outcome::Held(e);
+    }
     let closed = if running {
         if let Err(why) = stop_hub(paths, say).await {
             staged.discard();
@@ -1187,6 +1192,10 @@ async fn rollback(p: &Parsed, paths: &Paths, say: Say) -> Outcome {
     let answering = hub_version(paths).is_some();
     let running = answering && !p.flag("--no-restart");
     if running {
+        #[cfg(windows)]
+        if let Err(e) = layout_ops::preflight_extension(&l) {
+            return Outcome::Held(e);
+        }
         if let Err(e) = config.verify(&paths.config_file) {
             return Outcome::Held(e);
         }
@@ -1634,7 +1643,8 @@ fn status(p: &Parsed) -> Result<(), Failure> {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use std::io::BufRead as _;
     use std::os::unix::net::UnixListener;

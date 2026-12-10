@@ -614,7 +614,8 @@ fn own_unit(cgroup: &str) -> Option<&str> {
     })
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::super::fs::tests::{make_executable, scratch};
     use super::*;

@@ -458,20 +458,27 @@ mod tests {
         );
         // A folder on the reported path replaced by a link, even into an allowed folder.
         #[cfg(unix)]
-        {
-            let elsewhere = root.with_file_name("elsewhere");
-            std::fs::create_dir(&elsewhere).unwrap();
-            std::fs::write(elsewhere.join("review notes.txt"), b"other bytes").unwrap();
-            std::fs::rename(&root, root.with_file_name("work-before")).unwrap();
-            std::os::unix::fs::symlink(&elsewhere, &root).unwrap();
-            let both = [root.clone(), elsewhere];
-            let err = attach::check_answer(&store, selected, None, &both)
-                .await
-                .unwrap_err();
-            assert!(err.contains("no longer at the path"), "{err}");
-        }
+        assert_attachment_symlink_refused(&store, selected, &root).await;
         e.fields = Some(r#"{"thread":"cataly","turn":"ended"}"#.into());
         assert!(report_files(&store, &e).await.unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    async fn assert_attachment_symlink_refused(
+        store: &crate::store::Store,
+        selected: &[String],
+        root: &std::path::Path,
+    ) {
+        let elsewhere = root.with_file_name("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("review notes.txt"), b"other bytes").unwrap();
+        std::fs::rename(root, root.with_file_name("work-before")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root).unwrap();
+        let both = [root.to_path_buf(), elsewhere];
+        let err = crate::lanes::attach::check_answer(store, selected, None, &both)
+            .await
+            .unwrap_err();
+        assert!(err.contains("no longer at the path"), "{err}");
     }
 
     #[tokio::test]

@@ -600,7 +600,9 @@ pub(crate) fn check_links(layout: &Layout) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-pub(crate) use windows::{check_links, create_links, remove_all, sync_runtime};
+pub(crate) use windows::{
+    check_links, create_links, preflight_extension, remove_all, sync_runtime,
+};
 
 /// Creates the links that are missing (first install). The extension folder is created 0700 when
 /// absent, and nothing else of OMP's (IR req. 16-17).
@@ -1095,7 +1097,8 @@ pub(crate) fn remove_all(layout: &Layout) -> Result<(), String> {
 #[path = "install_floor_tests.rs"]
 mod floor_tests;
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use std::fs::Permissions;
 
