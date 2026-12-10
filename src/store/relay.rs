@@ -1626,6 +1626,30 @@ impl Reads {
         .collect()
     }
 
+    /// The newest part stored for posting in `room` of `relay`: one of an answer or follow-up to
+    /// `message` (wherever it goes) stored after `message_since`, or one going into `room` itself
+    /// stored after `room_since` (a promise is kept by either; `relay::promise`).
+    pub(crate) fn posted_since(
+        &self,
+        relay: &str,
+        room: &str,
+        message: &str,
+        message_since: i64,
+        room_since: i64,
+    ) -> rusqlite::Result<Option<i64>> {
+        self.0
+            .prepare_cached(
+                "SELECT MAX(created_ms) FROM outbox_parts WHERE relay = ?1 AND state != 'dropped' \
+                 AND ((room = ?2 AND created_ms > ?4 \
+                       AND (source = ?3 OR substr(source, 1, length(?3) + 1) = ?3 || '~')) \
+                      OR (created_ms > ?5 AND COALESCE(destination, room) = ?2))",
+            )?
+            .query_row(
+                params![relay, room, message, message_since, room_since],
+                |r| r.get(0),
+            )
+    }
+
     /// All outstanding owed replies, across relays and without an admission-time cutoff, and the
     /// restart follow-ups whose result is not confirmed, unless their inbox entry failed.
     pub(crate) fn owed_reply_count(&self) -> rusqlite::Result<i64> {

@@ -11,6 +11,7 @@ pub(crate) mod discord;
 pub(crate) mod http;
 pub(crate) mod intake;
 pub(crate) mod pipeline;
+pub(crate) mod promise;
 pub(crate) mod slack;
 pub(crate) mod stop;
 pub(crate) mod superkit;

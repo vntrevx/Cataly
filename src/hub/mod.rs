@@ -602,6 +602,12 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         let (timers, stop) = (Arc::clone(&timers), shutdown_rx.clone());
         supervisor.spawn("timers", move || Arc::clone(&timers).run(stop.clone()));
     }
+    {
+        let (store, jobs, stop) = (store.clone(), jobs.clone(), shutdown_rx.clone());
+        supervisor.spawn("promises", move || {
+            crate::relay::promise::run(store.clone(), jobs.clone(), stop.clone())
+        });
+    }
     release_doubt_holds(&store).await;
     // Debug builds only: the hub wires the panel's people once the panel waits for them, as a
     // loaded host may.

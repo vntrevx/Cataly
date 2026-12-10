@@ -336,7 +336,7 @@ params! {
     MESSAGE: "message", Type::Text, "the owner's message as received (discord:<room>/<message>), or the announcing message ID", [Lead], false;
     FOLLOW_UP: "follow_up", Type::Text, "hub.restart: the one check or report the owner asked for after restart", [Lead], false;
     /// Why.
-    REASON: "reason", Type::Text, "why; phone.call with urgent: what is lost by waiting", [Lead], false;
+    REASON: "reason", Type::Text, "why; phone.call with urgent: what is lost by waiting; timer.cancel: why a timer that answers an owner message goes while nothing was posted there since it was set", [Lead], false;
     /// A job, integration or worker name.
     NAME: "name", Type::Text, "a name: the job's, the timer's, the integration's, the worker's or (persona.set) Cataly's own", [Lead], false;
     /// When a one-shot timer fires.

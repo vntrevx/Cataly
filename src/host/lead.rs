@@ -2157,6 +2157,11 @@ impl<R: Runtime> Lead<R> {
         self.followers.subscribe()
     }
 
+    /// The OMP executable the probe found, which the lead runs.
+    pub(crate) fn omp_path(&self) -> Option<std::path::PathBuf> {
+        self.env.omp.path()
+    }
+
     /// The current session's snapshot without waiting.
     pub(crate) fn snapshot(&self) -> Option<Arc<Snapshot>> {
         self.current().map(|s| s.snapshot())

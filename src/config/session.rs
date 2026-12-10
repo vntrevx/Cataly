@@ -184,6 +184,9 @@ pub(crate) struct LeadSettings {
     /// Owner messages that stop the current turn of the room's session instead of reaching it,
     /// lowercased; empty (the default) turns the stop off.
     pub(crate) stop_words: Vec<String>,
+    /// The model that reads the follow-ups an answer promises next to the rules (`relay::promise`);
+    /// `None` (the default): the rules alone, with no model call.
+    pub(crate) promise_model: Option<String>,
 }
 
 /// `[cataly] stop_words`: at most this many, each at most this many characters.
@@ -469,6 +472,12 @@ fn lead_section(
     let lane_threads = lane_threads(errors, &mut l, warnings);
     let eval = eval(errors, &mut l);
     let stop_words = stop_words(errors, &mut l);
+    let promise_model = l.string(errors, "promise_model").map(str::to_string);
+    if let Some(m) = &promise_model
+        && !model_selector(m)
+    {
+        errors.push(l.error("promise_model", "expected provider/id"));
+    }
     l.finish(errors);
     let model = model.filter(|m| model_selector(m))?;
     Some(LeadSettings {
@@ -483,6 +492,7 @@ fn lead_section(
         lane_threads,
         eval,
         stop_words,
+        promise_model: promise_model.filter(|m| model_selector(m)),
     })
 }
 
@@ -715,6 +725,27 @@ mod tests {
             let errors = lead(bad).unwrap_err();
             assert!(
                 errors.iter().any(|e| e.path == "cataly.stop_words"),
+                "{bad}: {errors:?}"
+            );
+        }
+    }
+
+    /// The promise model is off unless named, and named as a model selector.
+    #[test]
+    fn the_promise_model_is_off_by_default() {
+        let lead = |extra: &str| {
+            crate::config::parse(&format!("[cataly]\nmodel = \"p/m\"\n{extra}"))
+                .map(|c| c.lead.unwrap().promise_model)
+        };
+        assert_eq!(lead("").unwrap(), None);
+        assert_eq!(
+            lead("promise_model = \"p/small\"").unwrap().as_deref(),
+            Some("p/small")
+        );
+        for bad in ["\"small\"", "\"p/ x\"", "3"] {
+            let errors = lead(&format!("promise_model = {bad}")).unwrap_err();
+            assert!(
+                errors.iter().any(|e| e.path == "cataly.promise_model"),
                 "{bad}: {errors:?}"
             );
         }

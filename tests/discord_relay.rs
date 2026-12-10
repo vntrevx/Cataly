@@ -4814,6 +4814,55 @@ fn an_answer_with_an_id_is_a_follow_up_of_its_own() {
     assert!(hub.stop().success());
 }
 
+/// The promises the hub keeps to watch, from Cataly's answers, as (kind, owner message): the state
+/// the watch acts on (its `promise.due` events, minutes later, are covered by the unit tests).
+fn promises(hub: &TestHub) -> Vec<(String, String)> {
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut stmt = db
+        .prepare(
+            "SELECT json_extract(doc, '$.kind'), json_extract(doc, '$.message') FROM coord \
+             WHERE kind = 'promise' ORDER BY id",
+        )
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// An answer posted through the tool that promises a follow-up at a time and when work ends is
+/// watched from when it is posted; one that only tells the past is not.
+#[test]
+fn an_answer_that_promises_a_follow_up_is_watched() {
+    let fake = FakeDiscord::start();
+    let mut hub = tool_hub(&fake, &[]);
+    hub.start();
+    ready(&hub);
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let plain = ask_tool_lead(&hub, &fake, 800_000_000_000_000_398, "how is it going");
+    let (said, error) = lead.tool(&json!({ "op": "answer",
+        "message": format!("discord:{CH}/{plain}"), "text": "It finished at 21:15." }));
+    assert!(!error, "{said}");
+    assert_eq!(promises(&hub).len(), 0);
+    let source = ask_tool_lead(&hub, &fake, 800_000_000_000_000_399, "check it later");
+    let (said, error) = lead.tool(&json!({ "op": "answer",
+        "message": format!("discord:{CH}/{source}"),
+        "text": "I'll check it again in 30 minutes, and if it finishes before then I'll tell you." }));
+    assert!(!error && said.contains("posted as its reply"), "{said}");
+    assert_eq!(
+        promises(&hub),
+        [
+            ("by".to_string(), source.clone()),
+            ("when".to_string(), source)
+        ]
+    );
+    assert!(hub.stop().success());
+}
+
 /// With `answers = "tool"` the `answer` call follows the thread started from the request, like an
 /// automatic answer: posted there without a reference, and the owed reply settles.
 #[test]

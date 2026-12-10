@@ -140,6 +140,31 @@ impl Reads {
             ])
     }
 
+    /// The first time work session `key` was submitted for its proof or ended after `since_ms`, with
+    /// the event's kind.
+    pub(crate) fn work_end_after(
+        &self,
+        key: &str,
+        since_ms: i64,
+    ) -> rusqlite::Result<Option<(i64, String)>> {
+        use crate::jobs::event::EventKind;
+        self.0
+            .prepare_cached(
+                "SELECT at_ms, kind FROM events WHERE subject = ?1 AND at_ms > ?2 \
+                 AND kind IN (?3, ?4) ORDER BY at_ms, id LIMIT 1",
+            )?
+            .query_row(
+                params![
+                    key,
+                    since_ms,
+                    EventKind::WorkSubmitted.name(),
+                    EventKind::WorkEnded.name()
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+    }
+
     pub(crate) fn last_event_id(&self) -> rusqlite::Result<i64> {
         self.0
             .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))

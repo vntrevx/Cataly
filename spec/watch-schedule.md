@@ -332,6 +332,44 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
      fires no more, stays listed and cancellable, and its removal is tried again a minute later. An event the
      lead's inbox did not take is offered again, under its once-only identity, after 1, 2 and 4 s. With no timer
      kept the timer task waits for a new one, not for a clock.
+75f. A timer that names an owner message is cancelled only when something the lead posted, to that message
+     wherever it went or into its room, was stored after the timer was set, or when the cancel gives a reason
+     (logged). Otherwise the cancel is refused and says to post the result to that message first: a promised
+     check cancelled with nothing said leaves the owner waiting.
+
+### G3. Promised follow-ups (added in 0.2.14)
+
+75g. Every answer the lead posts to an owner message (its tool's answer, a follow-up, a final message, a later
+     turn's text) is read for the follow-ups it promises, once it is stored for posting. A sentence promises only
+     with a first-person commitment (Korean `ㄹ게`/`겠` endings and the like, English `I'll`, `I will`, `let you
+     know`). Four kinds are read, in Korean and English: a time of day (`22:25`, `10시 반`, `오후 3시`, `at 9pm`,
+     `tomorrow at 9`; an hour without a half of the day is the next one), a delay from the answer (`30분 뒤`,
+     `in an hour`), a repeat (`30분마다`, `every hour`, 5 minutes to 12 hours) and the end of work (`끝나면`,
+     `나오는 대로`, `when it finishes`). A clause told in the past or giving only an estimate (`ETA`, `예상`,
+     `expected`) promises no time. Reading leans to finding a promise: a missed one costs more than a wrong one.
+75h. Promises are kept in the store: one time and one end of work per owner message, one repeat per room; a newer
+     one replaces the kept one of its kind. A follow-up counts when the lead stored, after the promise, an answer
+     part to that owner message (wherever it goes), or one going into the promise's room.
+     - A time: due 10 minutes after the time promised; kept if a follow-up to the message was stored since the
+       promise, or one in the room since 10 minutes before the time.
+     - A repeat: each period from the last follow-up; checked 10 minutes after each. It ends after 24 hours,
+       when its work session closes, or when an answer in the room ends the updates (`마지막 보고`, `final
+       update`).
+     - The end of work: the open work session the answer names by key, else the one whose thread is the room
+       or that was opened from the owner message. Due 10 minutes after that session is submitted or ends; with
+       no such session, due an hour after the promise. Watched at most 24 hours.
+75i. A promise that comes due with no follow-up becomes an urgent `promise.due` event for the lead naming the
+     owner message, when the promise was made, its sentence and what passed; it wakes a sleeping lead. A time or
+     an end of work is then removed; a repeat goes on from the event. The promises are checked once a minute;
+     a damaged record is dropped.
+75j. `[cataly] promise_model` (an OMP model selector, unset by default) adds a model's reading: the answer's
+     sentences that name a time, delay, repeat or end (at most 20, masked) go to one OMP run in print mode with no
+     session, tools, extensions, skills, rules or context files, through the executable and credentials of
+     Cataly's sessions, with 90 s to answer one JSON object. Its promises, checked like the rules', are added to
+     the rules' (the earlier time, the shorter repeat); none of the rules' is dropped, and one kept for a newer
+     answer is left alone. A model that fails or answers out of shape leaves the rules' reading. The answer
+     never waits for the model.
+75k. Without `promise_model` no model is called.
 
 ### H. Start-up summary and health report (WS-33, WS-34, WS-40)
 

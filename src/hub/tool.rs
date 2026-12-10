@@ -54,7 +54,11 @@ pub(crate) fn definition(name: &str) -> Value {
     timers, timer.set (name, text: your note to yourself, at: an instant with its offset or a delay such as 20m, \
     or cron with zone for a repeating one; message?: the owner message it answers, kept answerable while the timer \
     lasts): at that time text comes back to you as [event timer.fired] and wakes you; act on it, and answer the \
-    owner with op answer on that message with the id the event names; timer.cancel (name); \
+    owner with op answer on that message with the id the event names; timer.cancel (name, \
+    reason?: needed to cancel a timer that answers an owner message while nothing was posted there \
+    since it was set; post your result there first instead). When an answer promises the owner a \
+    follow-up (at a time, after a delay, every so often, or when work ends), Cataly watches its room \
+    and sends [event promise.due] if nothing is posted there in time: keep it then. \
     digest (since?); inbox (your inbox, numbered as `cataly chat inbox` lists it), inbox.confirm (index: an \
     entry in doubt; recorded delivered only when your session file shows its batch, never sent again from here); \
     relay.recover (room: <relay>:<room>, no message needed: releases a room held only for a hand-off in doubt or \
@@ -198,7 +202,15 @@ pub(crate) async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String
         "job.stop" => hub.streams.stop(p::NAME.need(input, 64, true)?).await,
         "timers" => hub.timers.list().await,
         "timer.set" => hub.timers.set(input).await,
-        "timer.cancel" => hub.timers.cancel(p::NAME.need(input, 64, true)?).await,
+        "timer.cancel" => {
+            let reason = p::REASON
+                .text(input)
+                .map(str::trim)
+                .filter(|r| !r.is_empty());
+            hub.timers
+                .cancel(p::NAME.need(input, 64, true)?, reason)
+                .await
+        }
         "job.run" => {
             let name = p::NAME.need(input, 64, true)?.to_string();
             let events = hub.jobs.run_once(&name).await.map_err(|e| e.to_string())?;

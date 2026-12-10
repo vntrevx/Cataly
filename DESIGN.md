@@ -448,6 +448,7 @@ Every timed or watching behaviour is a row in one `jobs` table plus a built-in *
 | --- | --- | --- | --- |
 | `cron`, `once`, `probe`, `stream` | WS-26 to WS-30, WS-02 | trigger / 30 s for probes | per WS requirements 52-75 |
 | Cataly's timers (`hub::timers`, set by Cataly's tool) | WS req. 75a-75e | trigger | urgent `timer.fired` once per occurrence; late ones fire once |
+| Promise watch (`relay::promise`, from Cataly's answers) | WS req. 75f-75k | 60 s | urgent `promise.due` once per missed time, end of work or period |
 | `pr` (follower) | WS-24, WS-25 | 3 min | new item, state difference |
 | `github` (owner PRs + notifications) | OJ-05, OJ-06 | 3 min / 1 min | new item |
 | `quota` (+ limits view) | OJ-07, OJ-09, WS-23 | 5 min / 2 min | level crossing |
