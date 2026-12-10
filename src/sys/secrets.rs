@@ -136,7 +136,7 @@ fn tilde(text: &str, home: &str) -> String {
 pub(crate) fn mask_all(text: &str) -> String {
     static PAIRS: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r#"(?-u:\b)((?i-u:basic)[ \t]+|(?i-u:(?:[a-z][a-z0-9]*[_-])*(?:password|passwd|secret|token|api[ _-]?key))["'`*_]*[ \t]*[:=](?:(?:\*{1,2}|_{1,2})[ \t]+|[ \t]*))("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`+|[^ \t\r\n,;]+)"#,
+            r#"(?-u:\b)((?i-u:basic)[ \t]+|_{0,2}(?i-u:(?:[a-z][a-z0-9]*[_-])*(?:password|passwd|secret|token|api[ _-]?key))["'`*_]*[ \t]*[:=](?:(?:\*{1,2}|_{1,2})[ \t]+|[ \t]*))("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`+|[^ \t\r\n,;]+)"#,
         )
         .ok()
     });
@@ -382,6 +382,10 @@ mod tests {
             "**Password:** [masked] and `Authorization: Basic [masked]`."
         );
         assert_eq!(mask_all("a `basic idea`"), "a `basic idea`");
+        assert_eq!(
+            mask_all("__Password:__ sample-violet"),
+            "__Password:__ [masked]"
+        );
         assert_eq!(
             mask_all(
                 r#"`password` = "example private"; "refresh_token": "synthetic"; "user": "amy""#

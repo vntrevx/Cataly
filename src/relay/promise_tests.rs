@@ -148,6 +148,7 @@ fn past_times_and_estimates_promise_nothing() {
         "I checked at 9:30 and it was fine.",
         "The run is expected to end in 40 minutes.",
         "알게 되면 좋겠네요.",
+        "main에 직접 푸시되면 안 되니까 PR로 올릴게.",
         "It runs every hour on its own.",
         "version 2.10 is out",
     ] {
@@ -256,7 +257,13 @@ fn the_time_of_a_completed_action_is_not_a_new_promise() {
     ] {
         assert_eq!(kinds(text), [Kind::When], "{text}");
     }
-    assert_eq!(kinds("I'll summarize the job that finished at 19:30."), []);
+    for text in [
+        "I'll summarize the job that finished at 19:30.",
+        "I'll get back to you about the job that finished at 19:30.",
+        "I'll have a look at what they posted at 19:30.",
+    ] {
+        assert_eq!(kinds(text), [], "{text}");
+    }
     for text in [
         "I've verified it at 19:30 and will report again at 21:00.",
         "I ran it at 19:00 and I'll report at 21:00.",
@@ -276,15 +283,21 @@ fn the_time_of_a_completed_action_is_not_a_new_promise() {
 fn future_perfect_clauses_keep_the_promised_time() {
     for (text, time) in [
         ("21:00에 확인한 후 알려드릴게요.", "21:00"),
+        ("21:00에 확인한 후엔 알려드릴게요.", "21:00"),
         ("밤 10시에 돌린 뒤 결과 알려드릴게요.", "22:00"),
         ("I'll have it finished by 21:00.", "21:00"),
+        ("I'll have posted it by 21:00.", "21:00"),
         ("I'll have the results posted by 9pm.", "21:00"),
         ("I'll get it verified by 21:00.", "21:00"),
+        ("I'll keep you posted at 21:00.", "21:00"),
+        ("We'll be finished by 21:00 and I'll report.", "21:00"),
+        ("I'll make sure it's posted by 21:00.", "21:00"),
         (
             "Once I have checked the logs at 21:00, I'll report.",
             "21:00",
         ),
         ("Once I have checked at 21:00, I'll report.", "21:00"),
+        ("Once I've checked at 21:00, I'll report.", "21:00"),
     ] {
         assert!(
             kinds(text).contains(&Kind::By(at(&format!("2026-12-10T{time}:00+09:00")))),

@@ -48,6 +48,7 @@ struct Patterns {
     en_commit: Regex,
     en_past: Regex,
     en_past_clock: Regex,
+    en_perfect_condition: Regex,
     ko_past_clock: Regex,
     estimate: Regex,
     /// `22:25`, `9:05 pm`.
@@ -95,10 +96,13 @@ static PATTERNS: LazyLock<Result<Patterns, String>> = LazyLock::new(|| {
             r"\b(i'll|i will|i'm going to|i am going to|i shall|we'll|we will|let you know|get back to you|will (check|report|update|post|send|ping|follow up|look|share|confirm|reply|answer|circle back|come back|write))\b",
         )?,
         en_past: re(
-            r"\b(was|were|did|had|finished|started|ended|completed|posted|sent|ago|yesterday)\b|\b(?:i|we)(?:'ve|\s+have)?\s+(?:checked|confirmed|verified|reported|replied|answered|looked|told)\b",
+            r"\b(was|were|did|had|finished|started|ended|completed|posted|sent|ran|ago|yesterday)\b|\b(?:i|we)(?:'ve|\s+have)?\s+(?:checked|confirmed|verified|reported|replied|answered|looked|told)\b",
         )?,
         en_past_clock: re(
-            r"\b(?:(?P<future>(?:(?:when|once|after|as soon as)\s+(?:i|we|they|it)\s+(?:have|has)|(?:i'll|we'll|will)\s+(?:have|get)\s+[^,;]{1,80}?)\s+))?(?:finished|started|ended|completed|posted|sent|checked|confirmed|verified|reported|replied|answered|looked|told|launched|ran)\s+(?:it\s+)?(?:at|by|around)\s*$",
+            r"\b(?:(?:that|which|i|we|they)\s+(?:(?:have|has|had)\s+)?|(?:was|were)\s+|it\s+(?:has|had)\s+)(?:finished|started|ended|completed|posted|sent|checked|confirmed|verified|reported|replied|answered|looked|told|launched|ran)\s+(?:it\s+)?(?:at|by|around)\s*$",
+        )?,
+        en_perfect_condition: re(
+            r"^\s*(?:once|when|after|as soon as)\s+(?:(?:i|we|they)(?:'ve|\s+have)|it(?:'s|\s+has))\b",
         )?,
         ko_past_clock: re(r"^(?:에\s*)?(?:시작한|끝난|올린|돌린|확인한|완료한|보낸|게시한)\s")?,
         estimate: re(
@@ -404,20 +408,19 @@ fn timed(pat: &Patterns, clause: &str) -> bool {
         .find(head)
         .and_then(|m| head.get(..m.start()))
         .unwrap_or(head);
-    (!pat.en_past.is_match(before_commitment)
-        || ["once ", "when ", "after ", "as soon as "]
-            .iter()
-            .any(|prefix| head.trim_start().starts_with(prefix)))
+    (!pat.en_past.is_match(before_commitment) || pat.en_perfect_condition.is_match(head))
         && !pat.estimate.is_match(clause)
 }
 
 fn when_cue(pat: &Patterns, clause: &str) -> bool {
     let object = indirect(pat, clause);
-    ko_when(pat, clause).next().is_some()
-        || pat
-            .en_when
-            .find_iter(clause)
-            .any(|m| Some(m.start()) != object)
+    ko_when(pat, clause).any(|m| {
+        let rest = clause.get(m.end()..).unwrap_or_default().trim_start();
+        !rest.starts_with("안 되") && !rest.starts_with("안 돼")
+    }) || pat
+        .en_when
+        .find_iter(clause)
+        .any(|m| Some(m.start()) != object)
 }
 
 /// Where `clause` says when something ends in Korean (`끝나면`, not `끝나면서`).
@@ -498,20 +501,16 @@ fn clocks(pat: &Patterns, clause: &str, rule: bool) -> Vec<Clock> {
     };
     let historical = |range: &std::ops::Range<usize>| {
         let korean = after(range.end).trim_start();
-        // A participle can describe a promised action under a future auxiliary or condition.
-        rule && (pat
-            .en_past_clock
-            .captures(before(range.start))
-            .is_some_and(|c| c.name("future").is_none())
+        // An earlier tense in a future time condition does not make the clock historical.
+        let english = before(range.start);
+        rule && ((pat.en_past_clock.is_match(english)
+            && !pat.en_perfect_condition.is_match(english))
             || pat.ko_past_clock.find(korean).is_some_and(|past| {
                 let rest = korean.get(past.end()..).unwrap_or_default().trim_start();
-                let next = rest
-                    .split(|c: char| c.is_whitespace() || matches!(c, ',' | '，'))
-                    .next();
-                !matches!(
-                    next,
-                    Some("후" | "후에" | "뒤" | "뒤에" | "다음" | "다음에" | "나서")
-                )
+                !["후", "뒤", "다음", "나서"].iter().any(|after| {
+                    rest.strip_prefix(after)
+                        .is_some_and(|rest| !rest.starts_with('로'))
+                })
             }))
     };
     let mut covered: Vec<std::ops::Range<usize>> = Vec::new();
