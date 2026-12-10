@@ -22,6 +22,11 @@ CREATE INDEX posted_parts_origin_pending ON posted_parts (relay, room, message, 
 CREATE TRIGGER outbox_posted_part
 AFTER UPDATE OF state ON outbox_parts
 WHEN OLD.state <> 'confirmed' AND NEW.state = 'confirmed' AND NEW.destination IS NOT NULL
+ AND NOT EXISTS (
+     SELECT 1 FROM handoffs h
+     WHERE h.relay = NEW.relay AND h.room = NEW.room AND h.message = NEW.source
+       AND h.target = '#superkit'
+ )
 BEGIN
     INSERT INTO posted_parts (relay, room, message, source, idx, turn, destination, at_ms)
     VALUES (NEW.relay, NEW.room,

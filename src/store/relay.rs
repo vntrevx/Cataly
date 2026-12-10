@@ -821,7 +821,10 @@ fn write_superkit(
                     relay: relay.clone(),
                     room: room.clone(),
                     source: message.clone(),
-                    parts: parts.clone(),
+                    parts: parts
+                        .iter()
+                        .map(|(nonce, text)| (nonce.clone(), text.clone(), false))
+                        .collect(),
                     to: None,
                     files: None,
                 },

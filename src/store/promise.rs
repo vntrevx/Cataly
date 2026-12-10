@@ -533,6 +533,34 @@ mod tests {
     }
 
     #[test]
+    fn a_local_control_receipt_is_not_a_lead_follow_up() {
+        let mut db = db();
+        let original = ("discord", "room", "42", 0);
+        let control = ("discord", "room", "43", 0);
+        queued(&db, original, Some("room"), 0, false);
+        let mark = confirm(&mut db, original, 10);
+        let anchor = db.pending_answers(1).unwrap().remove(0);
+        change(
+            &mut db,
+            &RelayWrite::Handed {
+                relay: "discord".into(),
+                room: "room".into(),
+                message: "43".into(),
+                seq: 2,
+                target: relay::SUPERKIT_TARGET.into(),
+                request_id: "control".into(),
+                digest: "digest".into(),
+                owed: None,
+            },
+            11,
+        );
+        queued(&db, control, Some("room"), 0, false);
+        assert_eq!(confirm(&mut db, control, 12), mark);
+        assert_eq!(db.followed_post(&anchor, mark, None, false).unwrap(), None);
+        assert_eq!(db.pending_answers(10).unwrap(), [anchor]);
+    }
+
+    #[test]
     fn timer_waits_for_the_original_destination_instead_of_using_the_parent() {
         let mut db = db();
         let initial = ("discord", "parent", "42", 0);
