@@ -50,11 +50,12 @@ git config core.hooksPath .githooks
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on every pull request, every push to `main`, nightly and on a
-manual dispatch, on the four release targets: `linux-x64` (`ubuntu-latest`), `linux-arm64`
-(`ubuntu-24.04-arm`), `darwin-arm64` (`macos-latest`) and `darwin-x64` (`macos-15-intel`). A
-pull request runs the two Linux targets only, unless it has the label `macos` when the run's
-`targets` job runs: add the label, then re-run all jobs. A dispatch takes `os` = `linux`,
-`macos` or `all` (the default) to pick the Linux or macOS rows.
+manual dispatch, on the five release targets: `linux-x64` (`ubuntu-latest`), `linux-arm64`
+(`ubuntu-24.04-arm`), `darwin-arm64` (`macos-latest`), `darwin-x64` (`macos-15-intel`) and
+`windows-x64` (`windows-latest`). A pull request runs Linux by default; add `windows` or `macos`
+to also test that platform, or `ci:all` to test all five targets. Labels are read by the
+`targets` job: after changing them, re-run all jobs. A dispatch takes `os` = `linux`, `macos`,
+`windows` or `all` (the default).
 Every job sets up through `.github/actions/setup`: the toolchain from `rust-toolchain.toml`, the
 Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `extension/bun.lock`.
 
@@ -66,7 +67,7 @@ Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `ex
 - `release build (<target>)`: both release builds, binary size and idle memory, beside `build`.
 - `cargo deny`: advisories, bans, licences and sources (cargo-deny 0.22.1, checked against its
   published SHA-256), then `scripts/dependency-count.sh`: the packages the default and the voice
-  release build depend on (proc macros included) on each of the four release targets, each equal
+  release build depend on (proc macros included) on each of the five release targets, each equal
   to its line in `scripts/dependency-ceilings`. A pull request that changes a count sets it there,
   and one that adds a dependency says why.
 - `contract against OMP (<target>)`: every `contract*` test against stock OMP 19.1.1, the

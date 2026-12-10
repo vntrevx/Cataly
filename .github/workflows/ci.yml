@@ -60,9 +60,9 @@ env:
 # runners (one fat-LTO codegen unit and hub timing on a shared 8-CPU machine), and they kept the
 # build jobs waiting for a free cue runner.
 #
-# Pull requests run Linux and hosted Windows, unless the pull request has the label `macos` when
-# `targets` runs: add the label, then re-run all jobs (a re-run reads the labels again). Pushes to
-# main, the nightly, dispatches and releases run every target.
+# Pull requests run Linux by default, plus `macos` and/or `windows` if labeled. `ci:all` enables
+# every platform for changes such as releases. After applying a label, rerun all jobs to pick it
+# up. Pushes to main, the nightly and release calls still run all platforms.
 jobs:
   # The release targets this run covers: every target, or with a manual dispatch one family.
   # `patience` stretches the tests' waits (CATALY_TEST_PATIENCE) on the slower macOS
@@ -88,7 +88,7 @@ jobs:
   targets:
     name: targets
     if: (github.repository == 'vntrevx/Cataly' || vars.FORK_CI == 'on') && github.event.action != 'closed'
-    # A pull request's labels (`macos`), read when the job runs.
+    # A pull request's platform labels, read when the job runs.
     permissions:
       contents: read
       pull-requests: read
@@ -114,13 +114,18 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
+          macos=false
+          windows=false
           # Read at run time, not from the event, so that a re-run sees the labels as they are then.
           if [ "$EVENT" = pull_request ] && [ "$OS" = all ]; then
-            if gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[].name' | grep -qx macos; then
-              echo "pull request #$PR has the label macos: every target runs"
+            labels=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[].name')
+            if grep -qx 'ci:all' <<< "$labels"; then
+              echo "pull request #$PR labeled ci:all: every target runs"
             else
               OS=pr
-              echo "pull request #$PR without the label macos: Linux and Windows targets"
+              if grep -qx macos <<< "$labels"; then macos=true; fi
+              if grep -qx windows <<< "$labels"; then windows=true; fi
+              echo "pull request #$PR targets: Linux, macOS=$macos, Windows=$windows"
             fi
           fi
           all='[
@@ -137,8 +142,9 @@ jobs:
           # that pass on GitHub's runners can run out there (a Discord approval press, a hub's exit).
           # One target at a time (before) took a test step 24-28 minutes; three at once with all
           # three runners busy took 7.5-8.5 minutes and passed twice in a row.
-          matrix=$(echo "$all" | jq -c --arg os "$OS" '{include: [.[] |
-            select($os == "all" or .family == $os or ($os == "pr" and .family != "macos")) |
+          matrix=$(echo "$all" | jq -c --arg os "$OS" --argjson macos "$macos" --argjson windows "$windows" '{include: [.[] |
+            select($os == "all" or .family == $os or ($os == "pr" and
+              (.family == "linux" or (.family == "macos" and $macos) or (.family == "windows" and $windows)))) |
             . + {runs_on: .os}]}')
           echo "$matrix"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
