@@ -1982,7 +1982,6 @@ impl Workers {
             .coord(CoordWrite::Delete {
                 kind: KIND.into(),
                 id: name.into(),
-                expect: None,
             })
             .await;
         Ok((!forgot).then(|| {

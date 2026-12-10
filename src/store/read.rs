@@ -140,8 +140,7 @@ impl Reads {
             ])
     }
 
-    /// The first time work session `key` was submitted for its proof or ended at or after
-    /// `since_ms`, with the event's kind.
+    /// The first report, submission or end of the named work session since the promise.
     pub(crate) fn work_end_after(
         &self,
         key: &str,
@@ -150,8 +149,12 @@ impl Reads {
         use crate::jobs::event::EventKind;
         self.0
             .prepare_cached(
-                "SELECT at_ms, kind FROM events WHERE subject = ?1 AND at_ms >= ?2 \
-                 AND kind IN (?3, ?4) ORDER BY at_ms, id LIMIT 1",
+                "SELECT at_ms, kind FROM ( \
+                 SELECT at_ms, kind FROM events WHERE subject = ?1 AND at_ms >= ?2 \
+                   AND kind IN (?3, ?4) AND NOT dry \
+                 UNION ALL \
+                 SELECT at_ms, 'work.report' FROM reports WHERE key = ?1 AND at_ms >= ?2 \
+                 ) ORDER BY at_ms LIMIT 1",
             )?
             .query_row(
                 params![

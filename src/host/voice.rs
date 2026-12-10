@@ -235,7 +235,6 @@ impl<R: Runtime> HubVoice<R> {
             .coord(CoordWrite::Delete {
                 kind: HOLD.into(),
                 id: HOLD.into(),
-                expect: None,
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -532,7 +531,6 @@ impl<R: Runtime> VoiceHost for HubVoice<R> {
             CoordWrite::Delete {
                 kind: REPLY.into(),
                 id: key,
-                expect: None,
             }
         } else {
             r.spoken = spoken;

@@ -450,18 +450,21 @@ impl Reads {
     pub(crate) fn lane_for(
         &self,
         relay: &str,
+        destination: &str,
         room: &str,
         message: &str,
         since_ms: i64,
     ) -> rusqlite::Result<Option<String>> {
         self.0
             .prepare_cached(
-                "SELECT key FROM lanes WHERE (state != 'closed' OR closed_ms > ?4) \
+                "SELECT key FROM lanes WHERE (state != 'closed' OR closed_ms >= ?5) \
                  AND (thread = ?1 || ':' || ?2 OR (json_valid(record) \
-                      AND json_extract(record, '$.origin') = ?1 || ':' || ?2 || '/' || ?3)) \
-                 ORDER BY opened_ms DESC, key LIMIT 1",
+                      AND json_extract(record, '$.origin') = ?1 || ':' || ?3 || '/' || ?4)) \
+                 ORDER BY (thread = ?1 || ':' || ?2) DESC, opened_ms DESC, key LIMIT 1",
             )?
-            .query_row(params![relay, room, message, since_ms], |r| r.get(0))
+            .query_row(params![relay, destination, room, message, since_ms], |r| {
+                r.get(0)
+            })
             .optional()
     }
 

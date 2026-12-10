@@ -14,7 +14,7 @@ struct Migration {
     additive: bool,
 }
 
-const MIGRATIONS: [Migration; 19] = [
+const MIGRATIONS: [Migration; 20] = [
     Migration {
         sql: include_str!("migrations/0001_init.sql"),
         additive: false,
@@ -97,6 +97,11 @@ const MIGRATIONS: [Migration; 19] = [
     Migration {
         sql: include_str!("migrations/0019_superkit_owner_proof.sql"),
         // Old writers name the reply columns and leave proof NULL.
+        additive: true,
+    },
+    Migration {
+        sql: include_str!("migrations/0019_posted_parts.sql"),
+        // New receipts only; the outbox keeps its existing columns and write contract.
         additive: true,
     },
 ];
@@ -200,7 +205,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!((latest(), floor.as_str()), (19, "11"));
+        assert_eq!((latest(), floor.as_str()), (20, "11"));
     }
 
     #[test]
@@ -330,6 +335,57 @@ mod tests {
         assert_eq!(used("discord"), 8);
         assert_eq!(used("slack"), 4);
         assert_eq!(used("telegram"), 0);
+    }
+
+    #[test]
+    fn posted_part_upgrade_keeps_legacy_replies_without_backdating_receipts() {
+        let dir = scratch("schema-posted-parts");
+        let conn = Connection::open(dir.join("s.db")).unwrap();
+        for migration in MIGRATIONS.iter().take(18) {
+            conn.execute_batch(migration.sql).unwrap();
+        }
+        conn.execute_batch(
+            "PRAGMA user_version = 18;
+             INSERT INTO meta (key, value) VALUES ('min_reader', '11');
+             INSERT INTO outbox_parts (relay, room, source, idx, text, nonce, state, created_ms,
+               updated_ms, destination)
+             VALUES ('discord', 'request', '42', 0, 'initial', 'n0', 'confirmed', 1, 2, 'thread'),
+                    ('discord', 'request', '42~later', 0, 'later', 'n1', 'pending', 3, 3, 'thread');",
+        )
+        .unwrap();
+        let reads = crate::store::Reads(conn);
+        let original = reads.parts("discord", "request", "42").unwrap();
+        let mut conn = reads.0;
+        let backup_dir = dir.join("backup");
+        migrate(&mut conn, &backup_dir).unwrap();
+        check_reader(&conn, latest(), 18, &backup_dir).unwrap();
+        let reads = crate::store::Reads(conn);
+        assert_eq!(reads.parts("discord", "request", "42").unwrap(), original);
+        assert_eq!(reads.last_post_id().unwrap(), 0);
+        assert!(
+            !reads
+                .timer_follow_up("discord", "request", "42", 0)
+                .unwrap()
+        );
+
+        // The confirmation update continues to work for an older writer without any new arguments.
+        reads
+            .0
+            .execute(
+                "UPDATE outbox_parts SET state = 'confirmed', remote = '123', linked = 0, \
+             updated_ms = 4, uncertain = 0 WHERE relay = 'discord' AND room = 'request' \
+             AND source = '42~later' AND idx = 0",
+                [],
+            )
+            .unwrap();
+        let posts = reads.pending_posts(10).unwrap();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].at_ms, 4);
+        assert!(
+            reads
+                .timer_follow_up("discord", "request", "42", 0)
+                .unwrap()
+        );
     }
 
     #[test]

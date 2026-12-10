@@ -259,6 +259,15 @@ fn text_of(e: &EventRecord, executable: &std::path::Path, files: Option<&ReportF
     {
         let _ = write!(text, "\nAnswer the owner with op answer on {on}, id {id}");
     }
+    if e.kind == EventKind::PromiseDue.name()
+        && let Some(on) = field(e.fields.as_deref(), "answers")
+        && let Some(room) = field(e.fields.as_deref(), "room")
+    {
+        let _ = write!(
+            text,
+            "\nPost the follow-up (or explain what changed) with op answer on {on}, room {room}. If the owner no longer needs it, use promise.end on {on}."
+        );
+    }
     let body = proof.as_deref().or(e.body.as_deref());
     if let Some(body) = body.filter(|b| !b.trim().is_empty()) {
         if body.len() <= BODY_INLINE {

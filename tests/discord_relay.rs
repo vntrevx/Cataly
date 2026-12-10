@@ -4824,7 +4824,7 @@ fn promises(hub: &TestHub) -> Vec<(String, String)> {
     .unwrap();
     let mut stmt = db
         .prepare(
-            "SELECT json_extract(doc, '$.kind'), json_extract(doc, '$.message') FROM coord \
+            "SELECT json_extract(doc, '$.watch.kind'), json_extract(doc, '$.message') FROM coord \
              WHERE kind = 'promise' ORDER BY id",
         )
         .unwrap();

@@ -68,6 +68,9 @@ struct Timer {
     /// When it fires next, epoch milliseconds.
     due_ms: i64,
     set_ms: i64,
+    /// Confirmed relay posts through this point predate the timer. Older records have no mark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    post_mark: Option<i64>,
     /// Times it fired.
     #[serde(default)]
     fired: u32,
@@ -244,6 +247,7 @@ fn timer_of(input: &Value, now: i64) -> Result<(Timer, Option<(Cron, TimeZone)>)
             zone,
             due_ms,
             set_ms: now,
+            post_mark: None,
             fired: 0,
         },
         schedule,
@@ -339,6 +343,14 @@ impl Timers {
                 "at most {TIMERS_MAX} timers; cancel one with timer.cancel"
             ));
         }
+        if timer.message.is_some() {
+            timer.post_mark = Some(
+                self.store
+                    .read(crate::store::Reads::last_post_id)
+                    .await
+                    .map_err(|e| format!("timer not set: {e}"))?,
+            );
+        }
         let doc = serde_json::to_string(&timer).map_err(|e| e.to_string())?;
         let saved = self
             .store
@@ -397,33 +409,30 @@ impl Timers {
             && let Some(reference) = entry.timer.message.clone()
             && let Some((relay, room, message)) = super::owner::cited(&reference)
         {
-            let (r, m, msg, set) = (
-                relay.to_string(),
-                room.to_string(),
-                message.to_string(),
-                entry.timer.set_ms,
-            );
-            // After the timer was set, and after the newest answer to that message promising a
-            // follow-up: that answer itself is no follow-up.
-            let mark = crate::relay::promise::mark_of(&self.store, &r, &m, &msg)
+            let posted = if let (None, Some(mark)) = (reason, entry.timer.post_mark) {
+                crate::relay::promise::timer_followed(
+                    &self.store,
+                    relay.into(),
+                    room.into(),
+                    message.into(),
+                    mark,
+                )
                 .await
-                .map_err(|e| format!("timer {name} not cancelled: {e}"))?;
-            let posted = self
-                .store
-                .read(move |q| q.posted_since(&r, &m, &msg, mark, set))
-                .await
-                .map_err(|e| format!("timer {name} not cancelled: {e}"))?;
+                .map_err(|e| format!("timer {name} not cancelled: {e}"))?
+            } else {
+                false
+            };
             match (posted, reason) {
-                (Some(_), _) => {}
-                (None, Some(reason)) => log::info(
-                    "timer cancelled with nothing posted to its message",
+                (true, _) => {}
+                (false, Some(reason)) => log::info(
+                    "timer cancelled with a reason",
                     &[
                         ("timer", &name),
                         ("message", &reference),
-                        ("reason", &reason),
+                        ("reason", &crate::sys::secrets::mask_all(reason)),
                     ],
                 ),
-                (None, None) => {
+                (false, None) => {
                     return Err(format!(
                         "timer {name} not cancelled: it answers {reference}, and nothing was posted \
                          there since it was set ({}). Post what you found to the owner first with op \
@@ -450,7 +459,6 @@ impl Timers {
             .coord(CoordWrite::Delete {
                 kind: TIMER.into(),
                 id: name.into(),
-                expect: None,
             })
             .await
             .map_err(|e| format!("timer {name} not cancelled: {e}"))?;
@@ -545,7 +553,6 @@ impl Timers {
             .coord(CoordWrite::Delete {
                 kind: TIMER.into(),
                 id: entry.timer.name.clone(),
-                expect: None,
             })
             .await;
         match removed {
@@ -1047,7 +1054,7 @@ mod tests {
     /// or with a reason; never silently with nothing said.
     #[tokio::test]
     async fn a_timer_for_a_message_goes_only_after_an_answer_or_with_a_reason() {
-        let (timers, store, dir) = timers("timers-cancel-owed");
+        let (timers, store, _dir) = timers("timers-cancel-owed");
         store
             .relay(RelayWrite::Handed {
                 relay: "discord".into(),
@@ -1075,46 +1082,35 @@ mod tests {
         );
 
         timers.set(&set).await.unwrap();
-        // The answer that promised the check, stored after the timer was set, is no follow-up.
-        store
-            .relay(RelayWrite::Outbox {
-                relay: "discord".into(),
-                room: "c".into(),
-                source: "13".into(),
-                parts: vec![("n".into(), "I'll check it again in an hour.".into())],
-                to: Some("c".into()),
-                files: None,
-            })
-            .await
-            .unwrap();
-        crate::relay::promise::note(
-            &store,
-            "discord",
-            "c",
-            "13",
-            "I'll check it again in an hour.",
-            None,
-        )
-        .await
-        .unwrap();
-        let err = timers.cancel("a", None).await.unwrap_err();
-        assert!(err.contains("nothing was posted there"), "{err}");
-        // A follow-up to the message stored after it (a second later, whatever the clock's
-        // resolution).
-        store
-            .relay(RelayWrite::Outbox {
-                relay: "discord".into(),
-                room: "c".into(),
-                source: "13~f".into(),
-                parts: vec![("n".into(), "found it".into())],
-                to: Some("c".into()),
-                files: None,
-            })
-            .await
-            .unwrap();
-        let db = rusqlite::Connection::open(dir.1.join("cataly.db")).unwrap();
-        db.execute("UPDATE outbox_parts SET created_ms = created_ms + 1000", [])
-            .unwrap();
+        for (source, text) in [("13", "I'll check in an hour."), ("13~f", "Found it.")] {
+            store
+                .relay(RelayWrite::Outbox {
+                    relay: "discord".into(),
+                    room: "c".into(),
+                    source: source.into(),
+                    parts: vec![(source.into(), text.into())],
+                    to: Some("c".into()),
+                    files: None,
+                })
+                .await
+                .unwrap();
+            // Storage alone is not a post. Even after posting, this result needs classification.
+            assert!(timers.cancel("a", None).await.is_err());
+            store
+                .relay(RelayWrite::PartDone {
+                    relay: "discord".into(),
+                    room: "c".into(),
+                    source: source.into(),
+                    idx: 0,
+                    remote: source.into(),
+                    linked: true,
+                })
+                .await
+                .unwrap();
+            assert!(timers.cancel("a", None).await.is_err());
+            let id = store.read(crate::store::Reads::last_post_id).await.unwrap();
+            store.relay(RelayWrite::PostRead { id }).await.unwrap();
+        }
         assert_eq!(
             timers.cancel("a", None).await,
             Ok("timer a cancelled".into())

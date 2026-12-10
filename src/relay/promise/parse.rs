@@ -1,0 +1,763 @@
+//! Rule-based reading of the follow-ups promised in an answer.
+
+use std::sync::LazyLock;
+
+use jiff::Timestamp;
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
+use regex::{Captures, Regex};
+
+use crate::jobs::event::one_line;
+use crate::log;
+
+/// The furthest ahead a time is taken as a promise.
+pub(super) const AHEAD_MAX_MS: i64 = 36 * 3_600_000;
+/// The shortest and longest repeat taken.
+pub(super) const EVERY_MIN_MS: i64 = 5 * 60_000;
+pub(super) const EVERY_MAX_MS: i64 = 12 * 3_600_000;
+/// The most times one answer is watched for.
+pub(super) const BY_MAX: usize = 4;
+/// How much of the promising sentence is kept, in characters.
+const SAID_MAX: usize = 200;
+/// The most candidate sentences sent to the model.
+const CANDIDATES_MAX: usize = 20;
+
+/// What a sentence promises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    /// A follow-up by this instant (a time of day, or a delay from the answer), epoch ms.
+    By(i64),
+    /// A follow-up every this many milliseconds.
+    Every(i64),
+    /// A follow-up when the work it is about ends.
+    When,
+}
+
+/// One promise read from an answer, with the sentence that made it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Promise {
+    pub(crate) kind: Kind,
+    pub(crate) said: String,
+}
+
+/// The fixed patterns, compiled once.
+struct Patterns {
+    /// Korean first-person commitments other than the `ㄹ게` and `겠` endings ([`commits`]), on a
+    /// verb of doing: `할 예정`, `올릴 거예요`, `볼 테니` (never `걸릴 거야`, `나올 예정`).
+    ko_commit: Regex,
+    en_commit: Regex,
+    en_past: Regex,
+    estimate: Regex,
+    /// `22:25`, `9:05 pm`.
+    clock: Regex,
+    /// `10시`, `10시 반`, `10시 30분`; `시간` (hours) is no time of day.
+    ko_hour: Regex,
+    /// `at 10`, `by 10pm`, `around 9 am`; a bare hour needs its preposition.
+    en_hour: Regex,
+    /// `30분 후`, `한 시간 반 뒤`, `1시간 30분 안에`.
+    ko_after: Regex,
+    /// `in 30 minutes`, `within an hour`, `in about half an hour`.
+    en_after: Regex,
+    /// `30분마다`, `1시간 간격으로`, `시간마다`, `매시간`, `매 30분`.
+    ko_every: Regex,
+    /// `every 30 minutes`, `every hour`, `hourly`.
+    en_every: Regex,
+    /// `끝나면`, `나오는 대로`, `완료되자마자`.
+    ko_when: Regex,
+    /// `when it finishes`, `once the run is done`, `as soon as CI passes`, `if it ends early`.
+    en_when: Regex,
+    ko_stop: Regex,
+    en_stop: Regex,
+    /// A complement of a checking verb (`check that it finished`), not the timing of the check.
+    en_indirect: Regex,
+    /// A cadence that belongs to a descriptive clause or a refresh, not to the speaker.
+    en_descriptive: Regex,
+    ko_compact_report: Regex,
+    /// A word that modifies a noun (`갱신되는 파일`, `하던 보고`): a repeat right before it
+    /// describes the noun, not the speaker's follow-ups.
+    ko_adnominal: Regex,
+}
+
+static PATTERNS: LazyLock<Result<Patterns, String>> = LazyLock::new(|| {
+    let re = |p: &str| Regex::new(p).map_err(|e| e.to_string());
+    Ok(Patterns {
+        ko_commit: re(
+            r"(할|볼|드릴|올릴|알릴|보낼|남길|줄)\s?(거예요|거에요|거야|겁니다|것입니다|예정|테니)",
+        )?,
+        en_commit: re(
+            r"\b(i'll|i will|i'm going to|i am going to|i shall|we'll|we will|let you know|get back to you|will (check|report|update|post|send|ping|follow up|look|share|confirm|reply|answer|circle back|come back|write))\b",
+        )?,
+        en_past: re(
+            r"\b(was|were|did|had|finished|started|ended|completed|posted|sent|ago|yesterday)\b",
+        )?,
+        estimate: re(
+            r"\beta\b|예상|expected|estimated|projected|(종료|완료|끝날|마칠|도착|될)\s?예정",
+        )?,
+        clock: re(r"(\d{1,2}):(\d{2})(\s*(am|pm))?")?,
+        ko_hour: re(r"(\d{1,2})\s?시(간)?(\s?(\d{1,2})\s?분|\s?(반))?")?,
+        en_hour: re(r"(\b(at|by|around|before|until|till)\s+)?\b(\d{1,2})\s*(am|pm)?\b")?,
+        ko_after: re(
+            r"(?:(\d+(?:\.\d+)?|한|두|세|네|다섯|여섯)\s?시간(\s?반)?)?\s?(?:(\d+)\s?분)?\s?(?:정도|쯤|가량)?\s?(후|뒤|안에|안으로|내로|이내|있다가)",
+        )?,
+        en_after: re(
+            r"\b(in|within)\s+(about\s+|around\s+|roughly\s+|~\s*)?(\d+(?:\.\d+)?|an?|one|two|three|four|five|ten|fifteen|twenty|thirty|forty|half an?|a few)\s*(minutes?|mins?|m|hours?|hrs?|h)\b",
+        )?,
+        ko_every: re(
+            r"(?:(\d+(?:\.\d+)?|한|두|세|네|다섯|여섯)\s?)?(시간|분)\s?(마다|간격(?:으로)?|에\s?한\s?번)|매\s?(\d+)?\s?(시간|분)",
+        )?,
+        en_every: re(
+            r"\bevery\s+(\d+(?:\.\d+)?|an?|one|two|three|four|six|twelve|half an?)?\s*(minutes?|mins?|hours?|hrs?)\b|\b(half-hourly|hourly)\b",
+        )?,
+        ko_when: re(
+            r"(끝나|끝내|마치|마무리되|완료되|완료하|나오|올라오|들어오|도착하|통과하|제출되|머지되|배포되|준비되|돌아오|뜨)(면|는\s?대로|자마자)",
+        )?,
+        en_when: re(
+            r"\b(when|once|as soon as|after|if)\b[^,;]{0,60}?\b(finish(es|ed)?|done|complete[sd]?|lands?|ready|pass(es)?|merged?|ends?|comes? (back|in|out)|results?|is up|goes through)\b",
+        )?,
+        ko_stop: re(
+            r"(?:이번이|이게|여기까지가)\s*마지막\s*(?:보고|업데이트)(?:입니다|예요|이에요|야)?[.!。]*$|마지막\s*(?:보고|업데이트)(?:입니다|예요|이에요|야|를\s*(?:드립|올립|남깁))|(?:보고|업데이트)(?:는|를)?\s*(?:이제|여기서)?\s*(?:그만|중단)\s*(?:할게|하겠|합니다|할께)|더\s*(?:이상|는)\s*(?:보고|업데이트)(?:하지|는|를\s*하지)\s*않",
+        )?,
+        en_stop: re(
+            r"^(?:(?:this|here) is (?:the|my) (?:final|last) update|(?:(?:i'll|i will|we'll|we will) (?:stop|be stopping)|(?:i'm|i am|we're|we are) stopping|stopping|no more) (?:the |my )?(?:(?:hourly|regular|periodic) )?updates)(?: here| now| for now| from me| going forward)*[.!]*$",
+        )?,
+        en_indirect: re(
+            r"\b(?:check|confirm|verify|see|find out|make sure)\b[^,;]{0,80}?\b(whether|if|that)\b|\b(whether)\b",
+        )?,
+        en_descriptive: re(
+            r"\b(?:that|which)\s+(?:(?:is|are|gets?|will)\s+)?(?:refresh(?:es|ed|ing)?|updat(?:e[sd]?|ing)|poll(?:s|ed|ing)?|runs?)\b|\b(?:refresh(?:es|ed|ing)?|poll(?:s|ed|ing)?|auto-updat(?:e[sd]?|ing))\s+$",
+        )?,
+        ko_compact_report: re(r"^한\s*줄(?:씩)?[.!。]*$")?,
+        ko_adnominal: re(r"^(?:(?:자동(?:으로)?|주기적으로|계속|정기적으로)\s+)?\S*(는|던)(\s|$)")?,
+    })
+});
+
+/// The patterns; `None` (logged) if one did not compile, which the tests rule out.
+fn patterns() -> Option<&'static Patterns> {
+    match &*PATTERNS {
+        Ok(p) => Some(p),
+        Err(e) => {
+            log::warn("promise patterns not compiled", &[("error", e)]);
+            None
+        }
+    }
+}
+
+/// The promises in `text`, an answer posted at `now` (epoch ms) on a machine in `zone`: every time
+/// it names (at most [`BY_MAX`]), the shortest repeat and one end of work. A clause that ends
+/// the updates promises nothing.
+pub(crate) fn read(text: &str, now: i64, zone: &TimeZone) -> Vec<Promise> {
+    let Some(pat) = patterns() else {
+        return Vec::new();
+    };
+    let mut by: Vec<Promise> = Vec::new();
+    let mut every: Option<Promise> = None;
+    let mut when: Option<Promise> = None;
+    for sentence in sentences(&normal(text)) {
+        let committed = commits(pat, &sentence);
+        let said = || one_line(sentence.trim(), SAID_MAX);
+        let clauses = clauses(&sentence);
+        for (i, &clause) in clauses.iter().enumerate() {
+            if negated(clause) || ends_repeat(pat, clause) {
+                continue;
+            }
+            if committed && timed(pat, clause) {
+                for at in due(pat, clause, now, zone) {
+                    if by.len() < BY_MAX && !by.iter().any(|p| p.kind == Kind::By(at)) {
+                        by.push(Promise {
+                            kind: Kind::By(at),
+                            said: said(),
+                        });
+                    }
+                }
+            }
+            for cue in repeat_cues(pat, clause) {
+                if repeat_commit(pat, &clauses, i, &cue)
+                    && every
+                        .as_ref()
+                        .is_none_or(|p| matches!(p.kind, Kind::Every(t) if cue.period < t))
+                {
+                    every = Some(Promise {
+                        kind: Kind::Every(cue.period),
+                        said: said(),
+                    });
+                }
+            }
+            if committed && when.is_none() && when_cue(pat, clause) {
+                when = Some(Promise {
+                    kind: Kind::When,
+                    said: said(),
+                });
+            }
+        }
+    }
+    by.sort_by_key(|p| match p.kind {
+        Kind::By(at) => at,
+        _ => 0,
+    });
+    by.into_iter().chain(every).chain(when).collect()
+}
+
+/// Whether `text` ends the promised repeats in its room.
+pub(crate) fn stops(text: &str) -> bool {
+    patterns().is_some_and(|pat| {
+        sentences(&normal(text))
+            .iter()
+            .any(|s| clauses(s).into_iter().any(|c| ends_repeat(pat, c)))
+    })
+}
+
+fn ends_repeat(pat: &Patterns, clause: &str) -> bool {
+    let clause = clause.trim().trim_end_matches([',', ';', '，']).trim_end();
+    let clause = [" and", " but", " then"]
+        .iter()
+        .find_map(|end| clause.strip_suffix(end))
+        .unwrap_or(clause);
+    !clause.ends_with('?') && (pat.ko_stop.is_match(clause) || pat.en_stop.is_match(clause))
+}
+
+/// Whether `clause` says what the speaker will not do (`기다리지 않을게`, `I won't`).
+fn negated(clause: &str) -> bool {
+    [
+        "지 않을",
+        "지 않겠",
+        "지 않고",
+        "안 할",
+        "안 볼",
+        "won't",
+        "will not",
+        "not going to",
+        "i'll not",
+    ]
+    .iter()
+    .any(|w| clause.contains(w))
+}
+
+/// Lower case, straight apostrophes, `a.m.`/`p.m.` as `am`/`pm`, no emphasis marks.
+fn normal(text: &str) -> String {
+    text.to_lowercase()
+        .replace(['’', '‘'], "'")
+        .replace("a.m.", "am")
+        .replace("p.m.", "pm")
+        .replace(['*', '_', '`'], "")
+}
+
+/// Sentences: lines, cut after `.`, `!`, `?` or `。` that ends a word.
+fn sentences(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\n' {
+            out.push(std::mem::take(&mut current));
+            continue;
+        }
+        current.push(c);
+        if matches!(c, '.' | '!' | '?' | '。') && chars.peek().is_none_or(|n| n.is_whitespace()) {
+            out.push(std::mem::take(&mut current));
+        }
+    }
+    out.push(current);
+    out.retain(|s| !s.trim().is_empty());
+    out
+}
+
+/// Clauses of a sentence: cut after `,` and `;`, and after `and`, `but`, `then`, `고`, `는데`, `지만`,
+/// `며`.
+fn clauses(sentence: &str) -> Vec<&str> {
+    let mut cuts = vec![0];
+    for (at, c) in sentence.char_indices() {
+        if matches!(c, ',' | ';' | '，') {
+            cuts.push(at + c.len_utf8());
+        }
+    }
+    for joint in [" and ", " but ", " then ", "고 ", "는데 ", "지만 ", "며 "] {
+        for (at, _) in sentence.match_indices(joint) {
+            cuts.push(at + joint.len());
+        }
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts.push(sentence.len());
+    cuts.iter()
+        .zip(cuts.iter().skip(1))
+        .filter_map(|(from, to)| sentence.get(*from..*to))
+        .filter(|c| !c.trim().is_empty())
+        .collect()
+}
+
+/// The final consonant of a Hangul syllable (0 none, 8 ㄹ, 20 ㅆ), `None` for anything else.
+fn final_of(c: char) -> Option<u32> {
+    let code = u32::from(c);
+    (0xAC00..=0xD7A3)
+        .contains(&code)
+        .then(|| (code - 0xAC00) % 28)
+}
+
+/// Whether `sentence` commits its speaker: a Korean `ㄹ게`/`ㄹ께` ending (`할게`, `드릴게`), `겠` after
+/// a verb of doing (`하겠`, `드리겠`, `보겠`), the other Korean forms of `ko_commit`, or an English
+/// first-person future.
+fn commits(pat: &Patterns, sentence: &str) -> bool {
+    if pat.ko_commit.is_match(sentence) || pat.en_commit.is_match(sentence) {
+        return true;
+    }
+    let chars: Vec<char> = sentence.chars().collect();
+    chars
+        .iter()
+        .zip(chars.iter().skip(1))
+        .enumerate()
+        .any(|(i, (&before, &at))| {
+            let after = chars.get(i + 2).copied();
+            let rieul = final_of(before) == Some(8) && !matches!(before, '알' | '될' | '길' | '멀');
+            let ending = after.is_none_or(|a| a == '요' || final_of(a).is_none());
+            ((at == '게' || at == '께') && rieul && ending)
+                || (at == '겠' && matches!(before, '하' | '리' | '보' | '주' | '오' | '가'))
+        })
+}
+
+/// Where an English indirect question or the complement of a checking verb starts.
+fn indirect(pat: &Patterns, clause: &str) -> Option<usize> {
+    let matched = pat.en_indirect.captures(clause)?;
+    matched.get(1).or_else(|| matched.get(2)).map(|m| m.start())
+}
+
+/// A time or delay may describe a future action, not a past action or estimate. The object of
+/// checking (e.g. `끝났나 확인할게` or `check that it finished`) does not make the check past.
+fn timed(pat: &Patterns, clause: &str) -> bool {
+    let mut chars = clause.chars().peekable();
+    while let Some(c) = chars.next() {
+        if final_of(c) == Some(20) && !matches!(c, '있' | '겠') {
+            match chars.peek().copied() {
+                Some('나') => {}
+                Some('는') if chars.clone().nth(1) == Some('지') => {}
+                _ => return false,
+            }
+        }
+    }
+    let head = indirect(pat, clause)
+        .and_then(|at| clause.get(..at))
+        .unwrap_or(clause);
+    !pat.en_past.is_match(head) && !pat.estimate.is_match(clause)
+}
+
+fn when_cue(pat: &Patterns, clause: &str) -> bool {
+    let object = indirect(pat, clause);
+    ko_when(pat, clause)
+        || pat
+            .en_when
+            .find_iter(clause)
+            .any(|m| Some(m.start()) != object)
+}
+
+/// Whether `clause` promises to tell when something ends (`끝나면`, not `끝나면서`).
+fn ko_when(pat: &Patterns, clause: &str) -> bool {
+    pat.ko_when
+        .find_iter(clause)
+        .any(|m| !clause.get(m.end()..).unwrap_or("").starts_with('서'))
+}
+
+/// A number in words or digits; `None` when it is neither.
+fn amount(word: &str) -> Option<f64> {
+    Some(match word.trim() {
+        "" | "a" | "an" | "one" | "한" => 1.0,
+        "two" | "두" => 2.0,
+        "three" | "세" => 3.0,
+        "four" | "네" => 4.0,
+        "five" | "다섯" | "a few" => 5.0,
+        "six" | "여섯" => 6.0,
+        "ten" => 10.0,
+        "twelve" => 12.0,
+        "fifteen" => 15.0,
+        "twenty" => 20.0,
+        "thirty" => 30.0,
+        "forty" => 40.0,
+        "half a" | "half an" => 0.5,
+        digits => digits.parse().ok()?,
+    })
+}
+
+/// Milliseconds in `amount` of `unit` (minutes or hours, in either language).
+#[allow(clippy::cast_possible_truncation)]
+pub(super) fn span(amount: f64, unit: &str) -> i64 {
+    let minutes = if unit.starts_with('h') || unit == "시간" {
+        amount * 60.0
+    } else {
+        amount
+    };
+    (minutes * 60_000.0).round() as i64
+}
+
+/// The text of group `i`, or "".
+fn group<'t>(c: &Captures<'t>, i: usize) -> &'t str {
+    c.get(i).map_or("", |m| m.as_str())
+}
+
+/// A clock reading before it is placed on the calendar.
+struct Clock {
+    hour: u32,
+    minute: u32,
+    meridiem: Meridiem,
+    two_digits: bool,
+}
+
+fn clocks(pat: &Patterns, clause: &str) -> Vec<Clock> {
+    let mut found = Vec::new();
+    let before = |at: usize| clause.get(..at).unwrap_or_default();
+    let after = |at: usize| clause.get(at..).unwrap_or_default();
+    let start_of = |range: &std::ops::Range<usize>| {
+        clause
+            .get(range.end..)
+            .is_some_and(|rest| rest.trim_start().starts_with("부터"))
+            || ["since ", "from "]
+                .iter()
+                .any(|w| before(range.start).ends_with(w))
+    };
+    let mut covered: Vec<std::ops::Range<usize>> = Vec::new();
+    for c in pat.clock.captures_iter(clause) {
+        let (Some(whole), Some(hour)) = (c.get(0), c.get(1)) else {
+            continue;
+        };
+        if bounded(clause, &whole.range()) && !start_of(&whole.range()) {
+            found.push(Clock {
+                hour: num(hour.as_str()),
+                minute: num(group(&c, 2)),
+                meridiem: Meridiem::of(
+                    c.get(4).map(|m| m.as_str()),
+                    before(whole.start()),
+                    after(whole.end()),
+                ),
+                // `09:00` is a 24-hour time; `9:00` may be either half of the day.
+                two_digits: hour.as_str().len() == 2,
+            });
+        }
+        covered.push(whole.range());
+    }
+    for c in pat.ko_hour.captures_iter(clause) {
+        let Some(hour) = c.get(1) else {
+            continue;
+        };
+        let whole = c.get(0).map_or(hour.range(), |m| m.range());
+        if c.get(2).is_some() || !bounded(clause, &hour.range()) || start_of(&whole) {
+            continue;
+        }
+        let minute = if c.get(5).is_some() {
+            30
+        } else {
+            num(group(&c, 4))
+        };
+        found.push(Clock {
+            hour: num(hour.as_str()),
+            minute,
+            meridiem: Meridiem::of(None, before(hour.start()), ""),
+            two_digits: false,
+        });
+    }
+    for c in pat.en_hour.captures_iter(clause) {
+        let (Some(whole), Some(hour)) = (c.get(0), c.get(3)) else {
+            continue;
+        };
+        if covered.iter().any(|r| r.contains(&hour.start())) || !bounded(clause, &hour.range()) {
+            continue;
+        }
+        let rest = clause.get(whole.end()..).unwrap_or("").trim_start();
+        let named = c.get(4).is_some()
+            || (c.get(1).is_some()
+                && (rest.is_empty()
+                    || rest.starts_with(['.', '!', '?'])
+                    || [
+                        "o'clock", "today", "tonight", "tomorrow", "and ", "then", "kst", "utc",
+                    ]
+                    .iter()
+                    .any(|w| rest.starts_with(w))));
+        if named {
+            found.push(Clock {
+                hour: num(hour.as_str()),
+                minute: 0,
+                meridiem: Meridiem::of(
+                    c.get(4).map(|m| m.as_str()),
+                    before(whole.start()),
+                    after(whole.end()),
+                ),
+                two_digits: false,
+            });
+        }
+    }
+    found.retain(|c| c.hour <= 23 && c.minute <= 59);
+    found
+}
+
+/// The instants `clause` promises, earliest first: the times of day it names, and the end of each
+/// delay it names from `now`. A time something runs from (`17:26부터`, `since 9:00`) is none.
+fn due(pat: &Patterns, clause: &str, now: i64, zone: &TimeZone) -> Vec<i64> {
+    let tomorrow = clause.contains("내일") || clause.contains("tomorrow");
+    let mut found: Vec<i64> = clocks(pat, clause)
+        .into_iter()
+        .filter_map(|c| {
+            at_time(
+                c.hour,
+                c.minute,
+                c.meridiem,
+                c.two_digits,
+                tomorrow,
+                now,
+                zone,
+            )
+        })
+        .chain(delays(pat, clause).filter_map(|delay| now.checked_add(delay)))
+        .filter(|t| {
+            t.checked_sub(now)
+                .is_some_and(|d| (1..=AHEAD_MAX_MS).contains(&d))
+        })
+        .collect();
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
+/// Bounded delays in milliseconds. Reject an out-of-range amount before adding it to the answer time.
+fn delays<'a>(pat: &'a Patterns, clause: &'a str) -> impl Iterator<Item = i64> + 'a {
+    let ko = pat.ko_after.captures_iter(clause).filter_map(|c| {
+        if c.get(1).is_none() && c.get(3).is_none() {
+            return None;
+        }
+        let hours = if c.get(1).is_some() {
+            span(amount(group(&c, 1))?, "시간")
+        } else {
+            0
+        };
+        let half = if c.get(2).is_some() {
+            span(0.5, "시간")
+        } else {
+            0
+        };
+        let minutes = if c.get(3).is_some() {
+            span(group(&c, 3).parse().ok()?, "분")
+        } else {
+            0
+        };
+        hours.checked_add(half)?.checked_add(minutes)
+    });
+    let en = pat
+        .en_after
+        .captures_iter(clause)
+        .filter_map(|c| Some(span(amount(group(&c, 3))?, group(&c, 4))));
+    ko.chain(en).filter(|d| (1..=AHEAD_MAX_MS).contains(d))
+}
+
+/// Whether the number at `range` of `text` stands alone: no letter, digit, `:`, `.` or `+` right
+/// before it (`v1`, `12:30:45`, `+09:00`), and no digit right after it.
+fn bounded(text: &str, range: &std::ops::Range<usize>) -> bool {
+    let before = text.get(..range.start).and_then(|t| t.chars().next_back());
+    let after = text.get(range.end..).and_then(|t| t.chars().next());
+    before.is_none_or(|c| !c.is_ascii_alphanumeric() && !matches!(c, ':' | '.' | '+'))
+        && after.is_none_or(|c| !c.is_ascii_digit())
+}
+
+fn num(text: &str) -> u32 {
+    text.parse().unwrap_or(0)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Meridiem {
+    Am,
+    Pm,
+    /// `밤`, `tonight`: evening hours, and after midnight up to 4 (`밤 1시`, `밤 12시 반`).
+    Night,
+    Either,
+}
+
+impl Meridiem {
+    /// An explicit suffix wins, then a nearby day-part (`오후 3시`, `tonight at 10`, `at 10 tonight`).
+    fn of(english: Option<&str>, before: &str, after: &str) -> Self {
+        match english.map(str::trim) {
+            Some("am") => return Self::Am,
+            Some("pm") => return Self::Pm,
+            _ => {}
+        }
+        if after
+            .trim_start()
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .next()
+            == Some("tonight")
+        {
+            return Self::Night;
+        }
+        let skip = before.chars().count().saturating_sub(12);
+        let tail: String = before.chars().skip(skip).collect();
+        if ["밤", "tonight"].iter().any(|w| tail.contains(w)) {
+            Self::Night
+        } else if ["오후", "저녁", "evening"].iter().any(|w| tail.contains(w)) {
+            Self::Pm
+        } else if ["오전", "아침", "새벽", "morning"]
+            .iter()
+            .any(|w| tail.contains(w))
+        {
+            Self::Am
+        } else {
+            Self::Either
+        }
+    }
+}
+
+/// The first instant after `now` at `h:m` in `zone` (tomorrow's with `tomorrow`). An hour without
+/// a half of the day, not written as a 24-hour `HH`, may be either half.
+fn at_time(
+    h: u32,
+    m: u32,
+    meridiem: Meridiem,
+    two_digits: bool,
+    tomorrow: bool,
+    now: i64,
+    zone: &TimeZone,
+) -> Option<i64> {
+    let hours: Vec<u32> = match meridiem {
+        Meridiem::Pm if h < 12 => vec![h + 12],
+        Meridiem::Night | Meridiem::Am if h == 12 => vec![0],
+        Meridiem::Night if (5..12).contains(&h) => vec![h + 12],
+        Meridiem::Either if h <= 12 && !two_digits => vec![h % 12, h % 12 + 12],
+        _ => vec![h],
+    };
+    let today: Date = Timestamp::from_millisecond(now)
+        .ok()?
+        .to_zoned(zone.clone())
+        .date();
+    let days: Vec<Date> = if tomorrow {
+        vec![today.tomorrow().ok()?]
+    } else {
+        vec![today, today.tomorrow().ok()?]
+    };
+    days.iter()
+        .flat_map(|d| hours.iter().map(move |h| (*d, *h)))
+        .filter_map(|(d, h)| {
+            let h = i8::try_from(h).ok()?;
+            let m = i8::try_from(m).ok()?;
+            d.at(h, m, 0, 0)
+                .to_zoned(zone.clone())
+                .ok()
+                .map(|z| z.timestamp().as_millisecond())
+        })
+        .filter(|t| *t > now)
+        .min()
+}
+
+struct RepeatCue {
+    period: i64,
+    linked: bool,
+    compact: bool,
+}
+
+/// Cadences that can belong to the speaker, rather than a noun or background refresh. A cadence
+/// can borrow the next clause's commitment only if it stands on its own ("Every 30 minutes,")
+/// or leads a connected Korean clause ("30분마다 확인하고 알려드릴게요").
+fn repeat_cues<'a>(pat: &'a Patterns, clause: &'a str) -> impl Iterator<Item = RepeatCue> + 'a {
+    let standalone = |rest: &str| {
+        rest.trim_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '，'))
+            .is_empty()
+    };
+    let ko = pat.ko_every.captures_iter(clause).filter_map(move |c| {
+        let whole = c.get(0)?;
+        let rest = clause.get(whole.end()..)?.trim_start();
+        if pat.ko_adnominal.is_match(rest) {
+            return None;
+        }
+        let starts = clause.get(..whole.start())?.trim().is_empty();
+        let (n, unit) = match (c.get(2), c.get(5)) {
+            (Some(unit), _) => (group(&c, 1), unit.as_str()),
+            (None, Some(unit)) => (group(&c, 4), unit.as_str()),
+            (None, None) => return None,
+        };
+        Some(RepeatCue {
+            period: span(amount(n)?, unit),
+            linked: starts && (standalone(rest) || clause.ends_with("고 ")),
+            compact: starts && pat.ko_compact_report.is_match(rest.trim_end()),
+        })
+    });
+    let en = pat.en_every.captures_iter(clause).filter_map(move |c| {
+        let whole = c.get(0)?;
+        let before = clause.get(..whole.start())?;
+        if pat.en_descriptive.is_match(before) {
+            return None;
+        }
+        let period = match c.get(3).map(|m| m.as_str()) {
+            Some("hourly") => span(1.0, "hours"),
+            Some(_) => span(30.0, "minutes"),
+            None => span(amount(group(&c, 1))?, group(&c, 2)),
+        };
+        Some(RepeatCue {
+            period,
+            linked: before.trim().is_empty() && standalone(clause.get(whole.end()..)?),
+            compact: false,
+        })
+    });
+    ko.chain(en)
+        .filter(|cue| (EVERY_MIN_MS..=EVERY_MAX_MS).contains(&cue.period))
+}
+
+/// A cadence shares the speaker's commitment when they say it in that clause, or in the
+/// immediately following clause if the cadence leads it. A compact cadence is itself a promise.
+fn repeat_commit(pat: &Patterns, clauses: &[&str], i: usize, cue: &RepeatCue) -> bool {
+    cue.compact
+        || clauses.get(i).is_some_and(|clause| commits(pat, clause))
+        || (cue.linked
+            && clauses.get(i + 1).is_some_and(|next| {
+                !negated(next) && !ends_repeat(pat, next) && commits(pat, next)
+            }))
+}
+
+/// Whether a proposed model reading is grounded in a cue of that kind. Allow elliptical
+/// commitments the rules cannot read, but not a negation, a stop, or a third party's cadence.
+pub(super) fn supports_kind(text: &str, kind: Kind) -> bool {
+    patterns().is_some_and(|pat| {
+        sentences(&normal(text)).iter().any(|sentence| {
+            let committed = commits(pat, sentence);
+            let clauses = clauses(sentence);
+            clauses.iter().enumerate().any(|(i, &clause)| {
+                if negated(clause) || ends_repeat(pat, clause) {
+                    return false;
+                }
+                match kind {
+                    Kind::By(_) => {
+                        timed(pat, clause)
+                            && (!clocks(pat, clause).is_empty()
+                                || delays(pat, clause).next().is_some())
+                    }
+                    Kind::Every(period) => repeat_cues(pat, clause).any(|cue| {
+                        cue.period == period
+                            && (!committed || repeat_commit(pat, &clauses, i, &cue))
+                    }),
+                    Kind::When => when_cue(pat, clause),
+                }
+            })
+        })
+    })
+}
+
+/// The sentences of `text` the model reads: each naming a time, a delay, a repeat or the end of
+/// something, whatever its verb or tense; at most [`CANDIDATES_MAX`], each cut to [`SAID_MAX`].
+/// `text` is masked already.
+pub(crate) fn candidates(text: &str) -> Vec<String> {
+    let Some(pat) = patterns() else {
+        return Vec::new();
+    };
+    sentences(&normal(text))
+        .into_iter()
+        .filter(|s| {
+            pat.clock.is_match(s)
+                || pat.ko_hour.captures_iter(s).any(|c| c.get(2).is_none())
+                || pat
+                    .en_hour
+                    .captures_iter(s)
+                    .any(|c| c.get(1).is_some() || c.get(4).is_some())
+                || pat
+                    .ko_after
+                    .captures_iter(s)
+                    .any(|c| c.get(1).is_some() || c.get(3).is_some())
+                || pat.en_after.is_match(s)
+                || pat.ko_every.is_match(s)
+                || pat.en_every.is_match(s)
+                || ko_when(pat, s)
+                || pat.en_when.is_match(s)
+        })
+        .take(CANDIDATES_MAX)
+        .map(|s| one_line(s.trim(), SAID_MAX))
+        .collect()
+}

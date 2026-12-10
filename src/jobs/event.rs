@@ -529,9 +529,8 @@ const KINDS: [KindRow; 74] = [
     (
         EventKind::PromiseDue,
         "promise.due",
-        &["answers", "set", "said", "why"],
-        "your answer to {answers} ({set}) promised the owner a follow-up: \"{said}\"; {why}. Keep it \
-         now: post it with op answer on {answers}, or say there why it changed",
+        &["answers", "room", "set", "said", "why"],
+        "your answer to {answers} ({set}) promised a follow-up: \"{said}\"; {why}.",
     ),
     (
         EventKind::LaneStarted,

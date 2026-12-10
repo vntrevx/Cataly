@@ -47,7 +47,7 @@
   time (`22:25`, `오후 3시`), after a delay (`in 30 minutes`, `30분 뒤`), on a repeat (`every hour`,
   `1시간마다`) or when work ends (`when it finishes`, `끝나면`), the hub watches where you read that
   answer. If nothing is posted there by 10 minutes past the time, each period, or 10 minutes after
-  the work session is submitted or ends, Cataly is woken with a `promise.due` event to keep it, and
+  the work session reports, is submitted or ends, Cataly is woken with a `promise.due` event to keep it, and
   can end a watch you no longer need with its tool's `promise.end`. Fixed rules read the promises
   in Korean and English; set `[cataly] promise_model` to have an OMP model read the candidate
   sentences too (off by default, no model call without it).
