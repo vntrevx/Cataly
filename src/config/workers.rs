@@ -23,6 +23,8 @@ pub(crate) struct WorkerSettings {
     pub(crate) tailscale: bool,
     /// Normalised Git origins (`github.com/owner/name`): placement evidence and doctor checks.
     pub(crate) repos: Vec<String>,
+    /// Allow new Git work sessions on this worker to export explicit project facts.
+    pub(crate) memory_sync: bool,
     /// Remote lanes at once.
     pub(crate) lanes: u32,
     /// How often the hub checks the worker while no lane keeps it connected: `hello` and `status`
@@ -139,6 +141,7 @@ pub(super) fn parse(
         let check = s
             .duration(errors, "check", CHECK_MIN, super::DAY)
             .unwrap_or(CHECK);
+        let memory_sync = s.bool(errors, "memory_sync").unwrap_or(false);
         s.finish(errors);
         out.insert(
             name.clone(),
@@ -148,6 +151,7 @@ pub(super) fn parse(
                 name: display,
                 tailscale,
                 repos,
+                memory_sync,
                 lanes,
                 check,
             },

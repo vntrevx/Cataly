@@ -9,6 +9,7 @@ pub(crate) mod bridge;
 pub(crate) mod dispatch;
 #[cfg(test)]
 mod maintenance_tests;
+mod memory;
 pub(crate) mod owner;
 mod persona;
 mod phone;
@@ -87,6 +88,7 @@ pub(crate) struct Hub {
     pub(crate) telegram: Arc<crate::relay::intake::Shared>,
     pub(crate) slack: Arc<crate::relay::intake::Shared>,
     links: Arc<crate::host::bridge::Links>,
+    memory: Arc<tokio::sync::Semaphore>,
     workers: Arc<crate::worker::link::Workers>,
     streams: Arc<streams::Streams>,
     timers: Arc<timers::Timers>,
@@ -703,6 +705,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         telegram: relays.telegram,
         slack: relays.slack,
         links,
+        memory: Arc::new(tokio::sync::Semaphore::new(1)),
         workers,
         streams: Arc::clone(&streams),
         timers,

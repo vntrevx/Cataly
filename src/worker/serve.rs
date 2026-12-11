@@ -191,6 +191,8 @@ pub(crate) fn run(hub: &str, paths: &Paths) -> u8 {
     if let Err(e) = crate::sys::fs::ensure_private_dir(attempts.dir()) {
         return refuse(&e.to_string());
     }
+    // An unavailable optional module does not stop ordinary sessions on this worker.
+    let _ = crate::omp::extension::prepare_worker_memory_module(&root);
     crate::log::set_level(crate::log::Level::Warn);
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)

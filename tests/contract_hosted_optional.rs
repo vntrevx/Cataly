@@ -66,6 +66,12 @@ fn optional_stock_features_are_classified_and_owner_disables_survive() {
             "modelRoles": {"default":"fake/primary", "smol":"fake/primary", "slow":"fake/primary", "tiny":"fake/primary", "memory":"fake/primary"},
         });
         let host = Hosted::new("headless", "");
+        let config = std::fs::read_to_string(host.hub.config_path()).unwrap();
+        host.hub.write_config(&config.replacen(
+            "[sessions]\n",
+            "[sessions]\nmemory_backend = \"omp\"\n",
+            1,
+        ));
         std::fs::write(host.hub.root.join("agent/config.yml"), settings.to_string()).unwrap();
         let models = json!({"providers":{"fake":{
             "baseUrl":format!("http://127.0.0.1:{}/v1", host.model.port),
@@ -90,6 +96,109 @@ fn optional_stock_features_are_classified_and_owner_disables_survive() {
                 "{backend}: {surface:?}"
             );
         }
+    }
+}
+
+#[test]
+fn hosted_memory_defaults_to_mnemopi_unless_the_owner_selects_otherwise() {
+    fn memory_tools(surface: &Surface, offered: bool) {
+        for name in ["retain", "recall", "reflect", "memory_edit"] {
+            assert_eq!(
+                surface.tools.contains(name) || surface.commands.contains(name),
+                offered,
+                "{name}: {surface:?}"
+            );
+        }
+    }
+    if !enabled() {
+        return;
+    }
+    let harrier = "http://127.0.0.1:1/v1";
+    for (runtime, choice, global, project, expected) in [
+        ("headless", "", "", "", "mnemopi"),
+        ("tern", "", "off", "", "mnemopi"),
+        ("headless", "off", "mnemopi", "", "off"),
+        ("headless", "omp", "off", "local", "local"),
+    ] {
+        let global = if global.is_empty() {
+            String::new()
+        } else {
+            format!("memory:\n  backend: \"{global}\"\n")
+        };
+        // Test configuration precedence without making any embedding or memory extraction calls.
+        let mut host = Hosted::new(
+            runtime,
+            &format!(
+                concat!(
+                    "{}mnemopi:\n  noEmbeddings: true\n  autoRecall: false\n  autoRetain: false\n",
+                    "  embeddingApiUrl: {}\n  embeddingModel: fixture-harrier\n"
+                ),
+                global, harrier,
+            ),
+        );
+        if !project.is_empty() {
+            std::fs::write(
+                host.hub.root.join("work/.omp/config.yml"),
+                format!("memory:\n  backend: \"{project}\"\n"),
+            )
+            .unwrap();
+        }
+        if !choice.is_empty() {
+            let config = std::fs::read_to_string(host.hub.config_path()).unwrap();
+            host.hub.write_config(&config.replacen(
+                "[sessions]\n",
+                &format!("[sessions]\nmemory_backend = \"{choice}\"\n"),
+                1,
+            ));
+        }
+        host.start();
+        let from = host.lead("Witness the hosted memory tool surface.");
+        let lead = main_surface(&host, from);
+        lead.witness(Role::Lead, runtime);
+        memory_tools(&lead, expected == "mnemopi");
+        let overlay = host.hub.state().join("omp-overlay.yml");
+        let output = host.stock(&[
+            "config",
+            "list",
+            "--json",
+            "--config",
+            overlay.to_str().unwrap(),
+        ]);
+        let settings: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(
+            settings["memory.backend"]["value"], expected,
+            "{runtime} {choice}"
+        );
+        assert_eq!(settings["mnemopi.embeddingApiUrl"]["value"], harrier);
+        assert_eq!(
+            settings["mnemopi.embeddingModel"]["value"],
+            "fixture-harrier"
+        );
+
+        if choice.is_empty() {
+            for (key, look_only, role) in [
+                ("memory-work", false, Role::Lane),
+                ("memory-look", true, Role::LookOnly),
+            ] {
+                let from = host.model.bodies().len();
+                host.open(key, look_only);
+                let session = host.lane_session(key);
+                let work = host.hub.until(WAIT, || {
+                    host.model
+                        .bodies()
+                        .iter()
+                        .skip(from)
+                        .map(Surface::parse)
+                        .find(|surface| {
+                            surface.purpose == Purpose::Coding
+                                && surface.agent.as_ref().is_some_and(|a| a.session == session)
+                        })
+                });
+                work.witness(role, runtime);
+                memory_tools(&work, !look_only);
+            }
+        }
+        assert!(host.hub.stop().success());
     }
 }
 
