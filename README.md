@@ -162,8 +162,11 @@ signature, and puts `cataly` in `~/.local/bin`. npm and Bun install the same
 binary from the `cataly` package.
 
 **Windows:** [Download Cataly Setup](https://github.com/vntrevx/Cataly/releases/latest/download/cataly-windows-x64-setup.exe), double-click it,
-and choose **Install**. It installs just for your Windows account and adds `cataly` to your
-user `Path`. No WSL, administrator account, npm, or PowerShell commands are needed.
+and choose **Install**, then **Connect Discord**. The wizard helps you connect your bot, starts
+Cataly in the background, and offers **Open Discord Panel** once it sees the panel in your
+server. If you skip Discord, open Cataly Setup again when you're ready. Start at sign-in is
+optional. Setup installs just for your Windows account and adds `cataly` to your user `Path`.
+No WSL, administrator account, npm, or PowerShell commands are needed.
 
 For scripted installs, use `npm install --global cataly` or the release's `install.ps1`:
 
@@ -176,7 +179,7 @@ Install [OMP for Windows](https://omp.sh/) separately to run sessions. Windows s
 headless OMP sessions, not Tern-hosted sessions. A Windows SSH worker can run with a normal
 checkout but does not offer isolated empty workspaces.
 
-### First setup
+### First setup from a terminal
 
 ```sh
 cataly setup

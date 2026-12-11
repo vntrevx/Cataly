@@ -851,6 +851,45 @@ async fn start_and_wait(l: &Layout, paths: &Paths, version: &str, say: Say) -> R
     Err(say.no_hub_reported(version, START_WAIT.as_secs()))
 }
 
+/// Starts the installed wizard's hub now without opting into sign-in startup.
+#[cfg(windows)]
+pub(super) async fn start_onboarding_hub(
+    paths: &Paths,
+    language: Language,
+    digest: &str,
+) -> Result<(), String> {
+    let mut client = match Client::connect(&paths.socket) {
+        Ok(client) => client,
+        Err(ClientError::NoHub) => {
+            let layout = Layout::of_running()?;
+            let version = layout.current_version().ok_or("Cataly is not installed")?;
+            start_and_wait(&layout, paths, &version, Say(language)).await?;
+            Client::connect(&paths.socket).map_err(|err| err.to_string())?
+        }
+        Err(err) => return Err(err.to_string()),
+    };
+    let status = |client: &mut Client| -> Result<Status, String> {
+        let reply = client
+            .call(method::STATUS, json!({}), HUB_ANSWER)
+            .map_err(|err| err.to_string())?;
+        serde_json::from_value(reply).map_err(|err| err.to_string())
+    };
+    let mut observed = status(&mut client)?;
+    if observed.config_error.is_some() || observed.config_digest.as_deref() != Some(digest) {
+        client
+            .call(method::CONFIG_RELOAD, json!({}), super::CALL_TIMEOUT)
+            .map_err(|err| format!("Cataly is running but could not apply the settings: {err}"))?;
+        observed = status(&mut client)?;
+    }
+    if let Some(error) = observed.config_error {
+        return Err(format!("Cataly could not apply the settings: {error}"));
+    }
+    if observed.config_digest.as_deref() != Some(digest) {
+        return Err("Cataly's settings changed during setup. Select Retry to apply them.".into());
+    }
+    Ok(())
+}
+
 /// How long `version`'s binary may take to rewrite the service definition.
 #[cfg(unix)]
 const REFRESH_WAIT: Duration = Duration::from_secs(60);
@@ -1420,7 +1459,7 @@ async fn refresh_service(paths: &Paths) -> Outcome {
             ));
         }
     };
-    let (path_line, env_path, _) = match service_inputs(paths, &config) {
+    let (path_line, env_path, _) = match service_inputs(paths, &config, true) {
         Ok(inputs) => inputs,
         Err(e) => return Outcome::Held(e),
     };
@@ -1466,8 +1505,9 @@ async fn refresh_service(paths: &Paths) -> Outcome {
 fn service_inputs(
     paths: &Paths,
     config: &crate::config::Config,
+    require_omp: bool,
 ) -> Result<(String, PathBuf, crate::sys::service::EnvFile), String> {
-    if crate::omp::resolve(&config.omp.path).is_none() {
+    if require_omp && crate::omp::resolve(&config.omp.path).is_none() {
         return Err(format!(
             "OMP ('{}') is not an executable file or on PATH; install it or set [omp] path",
             config.omp.path
@@ -1493,6 +1533,23 @@ fn service_inputs(
     Ok((path_line, env_path, keys))
 }
 
+/// The wizard already started the hub. Register sign-in separately, without requiring OMP
+/// for users who only connected Discord so far.
+#[cfg(windows)]
+pub(super) fn register_onboarding_startup(paths: &Paths, config: &Config) -> Result<(), String> {
+    let layout = Layout::of_running()?;
+    let (path, env_file, _) = service_inputs(paths, config, false)?;
+    crate::sys::service::register(
+        &layout,
+        &crate::sys::service::Unit {
+            command: &layout.command,
+            path: &path,
+            env_file: &env_file,
+            credentials: &config.sessions.credentials,
+        },
+    )
+}
+
 /// Writes and starts the user service that runs the installed hub (the caller checked it is
 /// installed) with `config`. Returns the service file and notes on its PATH and provider keys.
 pub(super) async fn enable_service(
@@ -1500,7 +1557,7 @@ pub(super) async fn enable_service(
     paths: &Paths,
     config: &crate::config::Config,
 ) -> Result<(PathBuf, Vec<String>), String> {
-    let (path_line, env_path, keys) = service_inputs(paths, config)?;
+    let (path_line, env_path, keys) = service_inputs(paths, config, true)?;
     layout_ops::sync_runtime(l)?;
     let unit = crate::sys::service::Unit {
         #[cfg(unix)]

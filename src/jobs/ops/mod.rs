@@ -13,7 +13,7 @@
 //! table and mute.
 
 pub(crate) mod media;
-mod recovery;
+pub(crate) mod recovery;
 pub(crate) mod render;
 pub(crate) mod voice;
 
@@ -38,7 +38,7 @@ use crate::lanes::board::{self, Board, EVERY_MS, Post};
 use crate::lanes::docs::{self, BOARD};
 use crate::log;
 use crate::proto::JobView;
-use crate::relay::discord::{Rest, Snowflake, Upload, nonce};
+use crate::relay::discord::{Rest, RestError, Snowflake, Upload, nonce};
 use crate::store::{EventRecord, Reads, Store};
 use crate::sys::now_ms;
 
@@ -696,6 +696,29 @@ fn channel_id(text: &str) -> Result<Snowflake, String> {
     Snowflake::parse(text).ok_or_else(|| format!("'{text}' is not a Discord ID"))
 }
 
+/// A forbidden write does not identify a specific missing permission.
+fn message_error(error: RestError, attached: bool, embedded: bool) -> String {
+    if error.status != Some(403) {
+        return error.why;
+    }
+    let mut permissions = vec![
+        "View Channel",
+        "Send Messages (Send Messages in Threads for a thread)",
+    ];
+    if attached {
+        permissions.push("Attach Files");
+    }
+    if embedded {
+        permissions.push("Embed Links");
+    }
+    format!(
+        "{}; in Discord, check the Cataly bot's role and the destination channel's permission overrides \
+         for {}; allow any that are missing",
+        error.why,
+        permissions.join(", ")
+    )
+}
+
 impl Board for Messages<'_> {
     fn board_find<'a>(
         &'a self,
@@ -714,11 +737,13 @@ impl Board for Messages<'_> {
             let channel = channel_id(channel).map_err(|e| (false, e))?;
             let mut body = self.body(text).map_err(|e| (false, e))?;
             render::set(&mut body, "nonce", json!(nonce(&format!("ops:{seed}"), 0)));
+            let files = self.uploads(text);
+            let embedded = body.get("embeds").is_some();
             let created = self
                 .rest
-                .create_with(channel, body, &self.uploads(text))
+                .create_with(channel, body, &files)
                 .await
-                .map_err(|e| (e.uncertain, e.why))?;
+                .map_err(|e| (e.uncertain, message_error(e, !files.is_empty(), embedded)))?;
             created
                 .get("id")
                 .and_then(Value::as_str)
@@ -737,18 +762,20 @@ impl Board for Messages<'_> {
         Box::pin(async move {
             let (channel, message) = (channel_id(channel)?, channel_id(message)?);
             let body = self.body(text)?;
+            let embedded = body.get("embeds").is_some();
             if upload {
                 // The edit's attachment list is the files uploaded with it: the old images go.
+                let files = self.uploads(text);
                 self.rest
-                    .edit_with(channel, message, body, &self.uploads(text))
+                    .edit_with(channel, message, body, &files)
                     .await
-                    .map_err(|e| e.why)
+                    .map_err(|e| message_error(e, !files.is_empty(), embedded))
             } else {
                 // Without `attachments` the edit keeps the uploaded images.
                 self.rest
                     .edit(channel, message, body)
                     .await
-                    .map_err(|e| e.why)
+                    .map_err(|e| message_error(e, false, embedded))
             }
         })
     }

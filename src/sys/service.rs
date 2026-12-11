@@ -49,7 +49,9 @@ use super::install::Layout;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::{STARTUP_ARG, disable, enable, refresh, restart, start_registered};
+pub(crate) use windows::{
+    STARTUP_ARG, disable, enable, refresh, register, restart, start_registered,
+};
 
 /// systemd unit name and launchd label.
 #[cfg(unix)]
