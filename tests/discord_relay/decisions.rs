@@ -18,7 +18,8 @@ fn fresh_id(after: u64) -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis();
-    let ms = u64::try_from(now).unwrap() - 1_420_070_400_000;
+    // A millisecond on, so it is after anything the hub stamped before.
+    let ms = u64::try_from(now).unwrap() + 1 - 1_420_070_400_000;
     (ms << 22) + after
 }
 
@@ -288,7 +289,8 @@ fn a_post_in_doubt_is_found_again_not_posted_twice() {
     assert!(hub.stop().success());
 }
 
-/// A history the bot may not read leaves a post in doubt as it is: nothing is posted again, and
+/// A history the bot may not read leaves a post in doubt as it is: Discord answers an empty page
+/// without Read Message History, which is never taken for absence, so nothing is posted again;
 /// closing it forgets it, telling that its message could not be reached.
 #[test]
 fn an_unreadable_history_never_counts_as_absence() {
@@ -297,24 +299,35 @@ fn an_unreadable_history_never_counts_as_absence() {
     hub.start();
     ready(&hub);
     let (mut lead, _) = LeadBridge::connect(&hub);
-    fake.script_in(BOARD, &[500, 500, 500, 500]);
-    fake.deny(BOARD, 50_013);
+    // The create never lands, but its outcome is unknown; the history reads empty and the
+    // permission check refuses.
+    fake.script_in(BOARD, &[502, 502, 502, 502]);
+    fake.fail_reads(&format!("/channels/{BOARD}/threads/archived/public"), 403);
     let (said, error) = open(&mut lead, "db", "Pick a database", "SQLite or Postgres");
     assert!(error && said.contains("may have been posted"), "{said}");
+    let creates = fake
+        .calls("POST", &format!("/channels/{BOARD}/messages"))
+        .len();
     let listed = hub.until(WAIT, || {
         let listed = list(&mut lead);
         listed.contains("last try: HTTP 403").then_some(listed)
     });
     assert!(listed.contains("in doubt"), "{listed}");
-    let creates = fake.calls("POST", &format!("/channels/{BOARD}/messages"));
-    assert_eq!(creates.len(), 4, "the one create's attempts only");
+    let read = fake.calls("GET", &format!("/channels/{BOARD}/messages"));
+    assert!(!read.is_empty(), "the history was read");
+    assert_eq!(
+        fake.calls("POST", &format!("/channels/{BOARD}/messages"))
+            .len(),
+        creates,
+        "nothing posted again"
+    );
     let said = op(&mut lead, &json!({ "op": "decision.close", "key": "db" }));
     assert!(
         said.contains("decision db closed") && said.contains("could not be reached"),
         "{said}"
     );
     assert_eq!(fake.calls("DELETE", "/messages/").len(), 0);
-    assert_eq!(shown(&fake, BOARD).len(), 1);
+    assert_eq!(list(&mut lead), "no open decisions");
     assert!(hub.stop().success());
 }
 
@@ -422,7 +435,17 @@ fn the_board_follows_its_room_and_rests_while_off() {
         "{posts:?}"
     );
 
+    // A previous room the bot may not reach holds the move: its message is not left behind.
+    fake.deny(BOARD_THREAD, 50_001);
     reload(&hub, Some(BOARD));
+    let (said, error) = open(&mut lead, "db", "Pick a database", "Postgres, decided soon");
+    assert!(
+        error && said.contains("board's previous room") && said.contains("kept"),
+        "{said}"
+    );
+    assert_eq!(shown(&fake, BOARD), Vec::new());
+    assert_eq!(shown(&fake, BOARD_THREAD).len(), 1);
+    fake.deny(BOARD_THREAD, 0);
     open_ok(&mut lead, "db", "Pick a database", "Postgres, decided soon");
     assert_eq!(shown(&fake, BOARD_THREAD), Vec::new());
     let posts = shown(&fake, BOARD);

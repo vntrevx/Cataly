@@ -890,26 +890,28 @@ impl Rest {
     }
 
     /// An empty history page alone does not prove absence when history permission is missing.
-    pub(crate) async fn history_readable(&self, channel: Snowflake) -> Result<(), String> {
-        let room = self
-            .channel(channel)
-            .await
-            .map_err(|error| error.to_string())?;
+    /// `Err` keeps Discord's refusal, so a caller can tell a room it may not read.
+    pub(crate) async fn history_readable(&self, channel: Snowflake) -> Result<(), RestError> {
+        let unclear = |why: &str| RestError {
+            status: None,
+            code: None,
+            why: why.into(),
+            uncertain: false,
+        };
+        let room = self.channel(channel).await?;
         let parent = match room.get("type").and_then(Value::as_u64) {
             Some(1 | 3) => None,
             Some(10..=12) => Some(
                 room.get("parent_id")
                     .and_then(Value::as_str)
                     .and_then(Snowflake::parse)
-                    .ok_or("thread history has no parent")?,
+                    .ok_or_else(|| unclear("thread history has no parent"))?,
             ),
             Some(_) => Some(channel),
-            None => return Err("unrecognized history channel".into()),
+            None => return Err(unclear("unrecognized history channel")),
         };
         if let Some(parent) = parent {
-            self.readable(parent)
-                .await
-                .map_err(|error| error.to_string())?;
+            self.readable(parent).await?;
         }
         Ok(())
     }

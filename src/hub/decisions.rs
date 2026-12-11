@@ -89,9 +89,17 @@ struct Decision {
     /// Creates confirmed absent so far: the next one takes a fresh nonce.
     #[serde(default)]
     creates: u32,
+    /// Times it was opened: with `opened_ms`, which asking a `decision.replied` event is for.
+    #[serde(default)]
+    asks: u32,
 }
 
 impl Decision {
+    /// Which asking of the decision this is, as its `decision.replied` event names it.
+    fn ask(&self) -> String {
+        format!("{}.{}", self.opened_ms, self.asks)
+    }
+
     /// The start of the last line, by which a message of the decision is found again.
     fn mark(&self) -> String {
         format!("-# {} · ", self.key)
@@ -173,6 +181,43 @@ fn first_answer(messages: &[(String, String)], since_ms: i64) -> Option<(String,
         .min_by_key(|(_, at)| *at)
 }
 
+/// The message a decision links and the rooms where it was asked.
+struct Linked {
+    room: Snowflake,
+    message: Snowflake,
+    watch: Vec<String>,
+}
+
+/// `message` and `room` of `decision.open`: where it was asked is the room named, else the
+/// message's room, and the thread started from the message, which takes the message's ID.
+fn linked(input: &Value) -> Result<Linked, String> {
+    let cited = p::MESSAGE.need(input, 400, true)?;
+    let (relay, room, message) = super::owner::cited(cited.trim())
+        .ok_or("message: the message the decision links, as discord:<room>/<message>")?;
+    if relay != "discord" {
+        return Err("message: the decisions board links Discord messages only".into());
+    }
+    let (room, message) = (snowflake(room, "message")?, snowflake(message, "message")?);
+    let asked = match p::ROOM.text(input) {
+        Some(named) => {
+            let place = named.strip_prefix("discord:").ok_or(
+                "room: where you asked it, as discord:<room>; only Discord rooms are watched",
+            )?;
+            snowflake(place, "room")?
+        }
+        None => room,
+    };
+    let mut watch = vec![asked.to_string()];
+    if asked != message {
+        watch.push(message.to_string());
+    }
+    Ok(Linked {
+        room,
+        message,
+        watch,
+    })
+}
+
 /// Why a post failed, with the permissions to check when Discord refused it.
 fn why(error: &RestError) -> String {
     if error.status == Some(403) {
@@ -186,10 +231,18 @@ fn why(error: &RestError) -> String {
     }
 }
 
+/// The `[outgoing]` checks on a board message, before anything is sent.
+fn outgoing(config: &Config, content: &str) -> Result<(), String> {
+    crate::relay::text::check(content, &config.outgoing)
+        .map_err(|e| format!("refused by [outgoing]: {e}"))
+}
+
 /// A failed step: `closed` when Discord refused the room itself (gone, or no access), so the
-/// message there cannot be reached.
+/// message there cannot be reached; `gone` when the room no longer exists, so neither can it be
+/// there.
 struct Failed {
     closed: bool,
+    gone: bool,
     why: String,
 }
 
@@ -197,6 +250,7 @@ impl From<RestError> for Failed {
     fn from(e: RestError) -> Self {
         Self {
             closed: e.closed() && !e.archived(),
+            gone: e.unknown_channel(),
             why: why(&e),
         }
     }
@@ -204,7 +258,11 @@ impl From<RestError> for Failed {
 
 impl From<String> for Failed {
     fn from(why: String) -> Self {
-        Self { closed: false, why }
+        Self {
+            closed: false,
+            gone: false,
+            why,
+        }
     }
 }
 
@@ -293,14 +351,14 @@ impl Decisions {
         Ok((rest, channel))
     }
 
+    /// The lock of one decision's key. Locks no one holds or waits for are dropped as another is
+    /// taken: a lock is shared only under the map's own lock, so none is dropped while in use.
     async fn key_lock(&self, key: &str) -> OwnedMutexGuard<()> {
-        let lock = Arc::clone(
-            self.keys
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .entry(key.to_string())
-                .or_default(),
-        );
+        let lock = {
+            let mut keys = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+            keys.retain(|_, lock| Arc::strong_count(lock) > 1);
+            Arc::clone(keys.entry(key.to_string()).or_default())
+        };
         lock.lock_owned().await
     }
 
@@ -426,60 +484,44 @@ impl Decisions {
     /// `decision.open`: opens a decision, or changes the open one with that key.
     async fn open(&self, input: &Value) -> Result<String, String> {
         const NOTHING: &str = "nothing was kept; open it again";
-        let config = self.config();
         let key = key_of(input)?;
-        let title = one_line(p::TITLE.need(input, 400, true)?, TITLE_MAX);
+        let mask = |t: &str| crate::sys::secrets::mask(t).into_owned();
+        // Masked whole before it is cut, so no part of a secret is left.
+        let title = one_line(&mask(p::TITLE.need(input, 400, true)?), TITLE_MAX);
         let summary = p::TEXT.need(input, SUMMARY_MAX * 4, false)?.trim();
         if summary.is_empty() || summary.chars().count() > SUMMARY_MAX {
             return Err(format!("text: 1 to {SUMMARY_MAX} characters"));
         }
-        let cited = p::MESSAGE.need(input, 400, true)?;
-        let (relay, room, message) = super::owner::cited(cited.trim())
-            .ok_or("message: the message the decision links, as discord:<room>/<message>")?;
-        if relay != "discord" {
-            return Err("message: the decisions board links Discord messages only".into());
-        }
-        let (room_id, message_id) = (snowflake(room, "message")?, snowflake(message, "message")?);
-        // Where it was asked: the room named, else the message's room; and the thread started
-        // from the message, which takes the message's ID.
-        let asked = match p::ROOM.text(input) {
-            Some(named) => {
-                let place = named.strip_prefix("discord:").ok_or(
-                    "room: where you asked it, as discord:<room>; only Discord rooms are watched",
-                )?;
-                snowflake(place, "room")?.to_string()
-            }
-            None => room.to_string(),
-        };
-        let mut watch = vec![asked];
-        if !watch.contains(&message.to_string()) {
-            watch.push(message.to_string());
-        }
+        let linked = linked(input)?;
+        // The config is read under the decision's lock, so a reload meanwhile is seen.
+        let _held = self.key_lock(&key).await;
+        let config = self.config();
         let (rest, channel) = self
             .board(&config)
             .await
             .map_err(|e| format!("{e}; {NOTHING}"))?;
         // The link names the server of the message's own room; a direct message has none.
         let guild = rest
-            .channel(room_id)
+            .channel(linked.room)
             .await
             .map_err(|e| format!("message: its room could not be read ({}); {NOTHING}", e.why))?
             .get("guild_id")
             .and_then(Value::as_str)
             .unwrap_or("@me")
             .to_string();
-        let link = format!("https://discord.com/channels/{guild}/{room_id}/{message_id}");
-        let mask = |t: &str| crate::sys::secrets::mask(t).into_owned();
-        let _held = self.key_lock(&key).await;
+        let link = format!(
+            "https://discord.com/channels/{guild}/{}/{}",
+            linked.room, linked.message
+        );
         let prior = self.get(&key).await?;
         let now = now_ms();
         let mut d = Decision {
             key: key.clone(),
-            title: mask(&title),
+            title,
             summary: mask(summary),
-            message: format!("discord:{room}/{message}"),
+            message: format!("discord:{}/{}", linked.room, linked.message),
             link,
-            watch,
+            watch: linked.watch,
             opened_ms: prior.as_ref().map_or(now, |p| p.opened_ms),
             asked_ms: now,
             replied_ms: None,
@@ -489,12 +531,19 @@ impl Decisions {
             tried_ms: prior.as_ref().map_or(0, |p| p.tried_ms),
             stale: true,
             creates: prior.as_ref().map_or(0, |p| p.creates),
+            asks: prior.as_ref().map_or(0, |p| p.asks).saturating_add(1),
         };
         if !d.fits() {
             return Err("the title and text are too long for one Discord message".into());
         }
-        crate::relay::text::check(&d.body(config.hub.language), &config.outgoing)
-            .map_err(|e| format!("refused by [outgoing]: {e}"))?;
+        // As it shows now and once marked answered.
+        let marked = Decision {
+            replied_ms: Some(now),
+            ..d.clone()
+        };
+        for shown in [&d, &marked] {
+            outgoing(&config, &shown.body(config.hub.language))?;
+        }
         if prior.is_none() {
             let _adding = self.adding.lock().await;
             let (open, _) = self.all().await?;
@@ -509,7 +558,7 @@ impl Decisions {
         }
         self.retry().remove(&key);
         let verb = if prior.is_some() { "updated" } else { "opened" };
-        match self.show(&rest, channel, &mut d, config.hub.language).await {
+        match self.show(&rest, channel, &mut d, &config).await {
             Ok(()) => Ok(format!(
                 "decision {key} {verb} on the board; close it with decision.close once the owner \
                  has decided"
@@ -527,8 +576,8 @@ impl Decisions {
     /// `decision.close`: deletes its message and forgets it.
     async fn close(&self, input: &Value) -> Result<String, String> {
         let key = key_of(input)?;
-        let config = self.config();
         let _held = self.key_lock(&key).await;
+        let config = self.config();
         let id = key.clone();
         let doc = self
             .store
@@ -564,7 +613,9 @@ impl Decisions {
             };
             match gone {
                 Ok(()) => {}
-                Err(Failed { closed: true, why }) => {
+                Err(Failed {
+                    closed: true, why, ..
+                }) => {
                     let _ = write!(
                         note,
                         "; its board room could not be reached ({why}), so its message, if it is \
@@ -607,33 +658,44 @@ impl Decisions {
         channel: Snowflake,
         d: &Decision,
     ) -> Result<Option<String>, Failed> {
-        let bot = rest.bot_id().await?.to_string();
+        let bot = rest.bot_id().await?;
         let floor = d.tried_ms - SKEW_MS;
         let mut before = None;
         for _ in 0..PAGES {
             let page = rest.messages(channel, before, PAGE).await?;
             // Without Read Message History, Discord answers an empty page.
-            if page.is_empty() && before.is_none() {
-                rest.history_readable(channel).await.map_err(|e| {
-                    Failed::from(format!("the decisions room's history is not readable: {e}"))
-                })?;
+            if page.is_empty() {
+                rest.history_readable(channel).await?;
             }
-            let id_of = |m: &Value| {
-                m.get("id")
+            let mut oldest = None;
+            for m in &page {
+                // A page it cannot tell apart is never taken for absence.
+                let unclear =
+                    || Failed::from("the decisions room's history is unclear".to_string());
+                let id = m
+                    .get("id")
                     .and_then(Value::as_str)
                     .and_then(Snowflake::parse)
-            };
-            // An older message of the same key (left by a close whose room could not be reached)
-            // is as good: it is edited to show this one.
-            let found = page.iter().find(|m| {
-                let by_bot = m.pointer("/author/id").and_then(Value::as_str) == Some(bot.as_str());
-                let content = m.get("content").and_then(Value::as_str).unwrap_or_default();
-                by_bot && d.shown_by(content)
-            });
-            if let Some(m) = found.and_then(id_of) {
-                return Ok(Some(m.to_string()));
+                    .ok_or_else(unclear)?;
+                let author = m
+                    .pointer("/author/id")
+                    .and_then(Value::as_str)
+                    .and_then(Snowflake::parse)
+                    .ok_or_else(unclear)?;
+                oldest = Some(id);
+                if author != bot {
+                    continue;
+                }
+                let content = m
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .ok_or_else(unclear)?;
+                // An older message of the same key (left by a close whose room could not be
+                // reached) is as good: it is edited to show this one.
+                if d.shown_by(content) {
+                    return Ok(Some(id.to_string()));
+                }
             }
-            let oldest = page.last().and_then(id_of);
             match oldest {
                 Some(oldest) if page.len() == usize::from(PAGE) && oldest.sent_ms() >= floor => {
                     before = Some(oldest);
@@ -648,17 +710,21 @@ impl Decisions {
     }
 
     /// Brings the decision's message in `channel` up to date: moves it from another room, finds a
-    /// create in doubt, edits it, or (absent or deleted by hand) creates it. Saves each step.
+    /// create in doubt, edits it, or (absent or deleted by hand) creates it. Saves each step. The
+    /// message is checked against `[outgoing]` before anything is sent.
     async fn show(
         &self,
         rest: &Rest,
         channel: Snowflake,
         d: &mut Decision,
-        lang: Language,
+        config: &Config,
     ) -> Result<(), String> {
+        let content = d.body(config.hub.language);
+        outgoing(config, &content)?;
         let here = channel.to_string();
         if let Some(old) = d.channel.clone().filter(|c| *c != here) {
-            // The board moved: the message in the old room goes first, unless that room is gone.
+            // The board moved: the message in the old room goes first. A room that no longer
+            // exists has none; one the bot may not reach holds the move, so no message is lost.
             let old_room = snowflake(&old, "decision room")?;
             let gone = match self.message_of(rest, old_room, d).await {
                 Ok(None) => Ok(()),
@@ -666,8 +732,13 @@ impl Decisions {
                 Err(e) => Err(e),
             };
             match gone {
-                Ok(()) | Err(Failed { closed: true, .. }) => {}
-                Err(Failed { why, .. }) => return Err(why),
+                Ok(()) | Err(Failed { gone: true, .. }) => {}
+                Err(Failed { why, .. }) => {
+                    return Err(format!(
+                        "its message in the board's previous room {old} could not be deleted \
+                         ({why}); it moves once that room can be reached, or close it"
+                    ));
+                }
             }
             d.channel = None;
             d.posted = None;
@@ -683,7 +754,6 @@ impl Decisions {
             d.doubt = false;
             self.save(d).await?;
         }
-        let content = d.body(lang);
         if let Some(posted) = d.posted.clone() {
             match edit(
                 rest,
@@ -709,7 +779,9 @@ impl Decisions {
         d.doubt = true;
         d.tried_ms = now_ms();
         self.save(d).await?;
-        let seed = format!("decision:{}:{}:{}", d.key, d.opened_ms, d.creates);
+        // A nonce of its own per room: Discord may answer a nonce with the same author's earlier
+        // message, wherever it is.
+        let seed = format!("decision:{}:{}:{}:{channel}", d.key, d.opened_ms, d.creates);
         let body = json!({ "content": content, "nonce": nonce(&seed, 0) });
         match rest.create(channel, body).await {
             Ok(v) => {
@@ -734,8 +806,7 @@ impl Decisions {
     /// and brings messages that are not up to date up to date, at most once a minute after a
     /// failure.
     async fn pass(&self) {
-        let config = self.config();
-        if config.decisions.is_none() {
+        if self.config().decisions.is_none() {
             return;
         }
         let open = match self.all().await {
@@ -744,6 +815,11 @@ impl Decisions {
         };
         for listed in open {
             let _held = self.key_lock(&listed.key).await;
+            // The config as it is now: a reload while an earlier decision was posted counts.
+            let config = self.config();
+            if config.decisions.is_none() {
+                return;
+            }
             // Read again under its lock: it may have changed or closed meanwhile.
             let mut d = match self.get(&listed.key).await {
                 Ok(Some(d)) => d,
@@ -777,7 +853,7 @@ impl Decisions {
                 continue;
             }
             let shown = match self.board(&config).await {
-                Ok((rest, channel)) => self.show(&rest, channel, &mut d, config.hub.language).await,
+                Ok((rest, channel)) => self.show(&rest, channel, &mut d, &config).await,
                 Err(e) => Err(e),
             };
             match shown {
@@ -801,13 +877,14 @@ impl Decisions {
     /// Tells Cataly the owner wrote in `room` where `d` was asked, unless an earlier pass did, then
     /// marks it; a failed event is tried again at the next pass.
     async fn replied(&self, d: &mut Decision, room: &str, at: i64) {
-        let (key, asked) = (d.key.clone(), d.asked_ms);
-        let told = self.store.read(move |r| r.decision_told(&key, asked)).await;
+        let (key, ask) = (d.key.clone(), d.ask());
+        let told = self.store.read(move |r| r.decision_told(&key, &ask)).await;
         match told {
             Ok(true) => {}
             Ok(false) => {
                 let emit = Emit::new(EventKind::DecisionReplied, Severity::Info, false, &d.key)
                     .with("key", &d.key)
+                    .with("ask", d.ask())
                     .with("title", &d.title)
                     .with("room", format!("discord:{room}"))
                     .with("at", crate::jobs::instant_text(at));
@@ -863,6 +940,7 @@ mod tests {
             tried_ms: 0,
             stale: true,
             creates: 0,
+            asks: 1,
         }
     }
 

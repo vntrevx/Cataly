@@ -140,18 +140,20 @@ impl Reads {
             ])
     }
 
-    /// Whether Cataly was told that the owner answered decision `key` since it was last asked at
-    /// `asked_ms`: the told event and the decision's record are written apart, so the event is the
+    /// Whether Cataly was told that the owner answered decision `key` as asked the time `ask`
+    /// names: the told event and the decision's record are written apart, so the event is the
     /// record that it went out.
-    pub(crate) fn decision_told(&self, key: &str, asked_ms: i64) -> rusqlite::Result<bool> {
+    pub(crate) fn decision_told(&self, key: &str, ask: &str) -> rusqlite::Result<bool> {
         self.0
             .prepare_cached(
-                "SELECT 1 FROM events WHERE at_ms >= ?1 AND kind = ?2 AND subject = ?3 LIMIT 1",
+                "SELECT 1 FROM events WHERE kind = ?1 AND subject = ?2 \
+                 AND CASE WHEN json_valid(fields) THEN json_extract(fields, '$.ask') = ?3 END \
+                 LIMIT 1",
             )?
             .exists(params![
-                asked_ms,
                 crate::jobs::event::EventKind::DecisionReplied.name(),
-                key
+                key,
+                ask
             ])
     }
 

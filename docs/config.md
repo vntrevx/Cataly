@@ -1251,11 +1251,12 @@ post whose outcome is unknown, the hub looks for it among the bot's messages in 
 key on their last line), reading the history back to when it was sent, up to 2000 messages,
 before posting again; a history it cannot read, or not that far back, is never taken for absence.
 A board in a thread Discord archived is opened again to edit or delete its messages. Changing
-`destination` moves each open decision's message to the new room at its next change. When the
-room is gone or the bot may no longer reach it, closing a decision forgets it and says its
-message, if still there, is left for you to delete. At most 50 decisions are open at once; a
-title is cut to 100 characters and a summary takes at most 1000, with room kept for the answer
-line.
+`destination` moves each open decision's message to the new room at its next change; while the
+bot may not reach the previous room, the move waits (`decisions` says why), and a previous room
+that no longer exists has nothing to move. When the room is gone or the bot may no longer reach
+it, closing a decision forgets it and says its message, if still there, is left for you to
+delete. At most 50 decisions are open at once; a title is cut to 100 characters and a summary
+takes at most 1000, with room kept for the answer line.
 
 With the board off (`destination` removed or `""`), kept decisions are left as they are: not
 watched, changed or deleted, and `decision.close` refuses; turning it on again picks them up.

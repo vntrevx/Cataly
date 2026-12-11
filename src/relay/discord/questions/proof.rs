@@ -328,7 +328,10 @@ impl<T: Runtime> Intake<T> {
             }
         }
         if page.is_empty() {
-            self.rest.history_readable(channel).await?;
+            self.rest
+                .history_readable(channel)
+                .await
+                .map_err(|e| e.to_string())?;
         }
         if page.len() < usize::from(PAGE) {
             return Ok(Search::Absent);

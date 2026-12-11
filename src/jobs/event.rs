@@ -508,7 +508,7 @@ const KINDS: [KindRow; 74] = [
     (
         EventKind::DecisionReplied,
         "decision.replied",
-        &["key", "title", "room", "at"],
+        &["key", "ask", "title", "room", "at"],
         "the owner wrote in {room} at {at}, after decision {key} ({title}) was put on the \
          decisions board: if his words settle it, close it with decision.close; if not, leave it",
     ),

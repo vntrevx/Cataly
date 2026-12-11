@@ -60,7 +60,9 @@ pub(crate) async fn find_panel(
         }
     }
     if page.is_empty() {
-        rest.history_readable(channel).await?;
+        rest.history_readable(channel)
+            .await
+            .map_err(|e| e.to_string())?;
     }
     if page.len() < 100 {
         Ok(Found::Absent)
