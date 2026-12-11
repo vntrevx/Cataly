@@ -1125,8 +1125,9 @@ top it shows:
 - the buttons, then the version in small print.
 
 Buttons, for the owner only (anyone else gets a private refusal): 📊 details (a private reply
-with every limit), 🔄 refresh (once a minute at most), 🔕 mute (silences new alerts for `mute`;
-while muted it turns green and unmutes; the panel keeps updating), 📡 watched channels, and Models.
+with every limit, cut at the end to fit one message), 🔄 refresh (once a minute at most), 🔕 mute
+(silences new alerts for `mute`; while muted it turns green and unmutes; the panel keeps
+updating), 📡 watched channels, and Models.
 
 **Models** opens a private list of the running sessions, including Cataly. Select a session to see its current
 model and suggestions from the hub configuration and that session's OMP host. You can also enter
@@ -1179,15 +1180,16 @@ than one account of a provider (two Claude subscriptions, say), each account get
 line, and the details, the amber reason and the quota alerts name it in brackets:
 `anthropic (private2)`. A provider with one reported account shows its name alone. An account that
 reports no limit still gets its line, with `?` for its share. The name is, in this order: the
-account's `accounts` entry, matched by its email (in any letter case) first and then by OMP's
-account ID; else the part of its email before the `@` (the whole email when another account or
-dropped login of the provider shares that part); else `#` and its place in OMP's list, for an
-account OMP gives no email. A name follows its account when OMP lists the accounts in another
-order. Names that still meet get the account's place beside them (`private #1`, `private #2`);
-those marks and the `#` fallback do depend on OMP's order. A login OMP dropped
-(`quota.login_expired`) of a reported account takes that account's name; one of another account
-(the other of two subscriptions, whose report OMP no longer lists) is named from its `accounts`
-entry or email, also beside a provider's one remaining account; one with neither has no name.
+account's `accounts` entry, matched by its email (compared in lower case) first and then by OMP's
+account ID; else the part of its email before the `@` (the whole email when another account of the
+provider shares that part); else `#` and its place in OMP's list, for an account OMP gives no
+email. A name follows its account when OMP lists the accounts in another order. Names that still
+meet get the account's place beside them (`private #1`, `private #2`); those marks and the `#`
+fallback do depend on OMP's order. A login OMP dropped (`quota.login_expired`) of a reported
+account takes that account's name; logins are matched to accounts by account ID, or by email when
+one side has no ID. Dropped logins of an account OMP no longer reports (the other of two
+subscriptions, say) are named from its `accounts` entry or email when the provider has another
+account, reported or dropped; one with neither has no name.
 The panel shows at most six usage lines and counts the rest. `omp usage --json` shows each
 account's `metadata.email` and `metadata.accountId`.
 
@@ -1396,8 +1398,8 @@ Events: `pr.baseline` (`pr`, `title`, `state`), `pr.feedback` (`pr`, `author`, `
 #### `quota`: provider usage alerts
 
 Warns once when a provider limit rises past an alert level, and says once when it falls back below
-every level (after its window resets). Usage never holds a session start; `omp usage` and the
-ops panel show every limit.
+every level (after its window resets). Usage never holds a session start; `omp usage` shows every
+limit, as the ops panel's details do while they fit one message.
 
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|

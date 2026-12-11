@@ -514,8 +514,8 @@ fn quota_alerts_name_the_account_of_a_provider_with_several() {
           "cause": "oauth refresh failed", "disabledAtMs": now_ms() - 60_000 },
         { "id": 8, "provider": "solo", "type": "oauth", "email": "me.old@example.com",
           "cause": "oauth refresh failed", "disabledAtMs": now_ms() - 60_000 },
-        { "id": 9, "provider": "solo", "type": "api_key",
-          "cause": "replaced by oauth login", "disabledAtMs": now_ms() - 60_000 }
+        { "id": 9, "provider": "solo", "type": "oauth",
+          "cause": "oauth refresh failed", "disabledAtMs": now_ms() - 60_000 }
     ]);
     hub.fixture("omp", "usage.json", Some(&with_dropped(&calm, dropped)));
     let events = hub.run_job("q");
