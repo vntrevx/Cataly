@@ -539,6 +539,7 @@ impl Flow<'_> {
             }
             let deadline = tokio::time::Instant::now() + wait;
             while !present(&guilds) && tokio::time::Instant::now() + POLL <= deadline {
+                #[cfg(windows)]
                 if self.term.is_some_and(Terminal::wizard_closed) {
                     return Err(self.stop("guild", "Discord setup was stopped.".into()));
                 }

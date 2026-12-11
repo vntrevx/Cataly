@@ -89,15 +89,9 @@ impl Terminal {
     }
 
     /// The GUI stopped waiting and closed its private input pipe.
+    #[cfg(windows)]
     pub(super) fn wizard_closed(&self) -> bool {
-        #[cfg(windows)]
-        {
-            self.wizard.as_ref().is_some_and(|closed| *closed.borrow())
-        }
-        #[cfg(not(windows))]
-        {
-            false
-        }
+        self.wizard.as_ref().is_some_and(|closed| *closed.borrow())
     }
 
     #[cfg(windows)]

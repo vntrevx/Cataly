@@ -249,7 +249,7 @@ fn a_forbidden_panel_post_reports_the_discord_error_and_channel_permissions_to_c
         assert!(refusal.contains(part), "{refusal}");
     }
     assert!(!refusal.contains("Embed Links"), "{refusal}");
-    assert!(fake.bot_messages(OPS).is_empty());
+    assert_eq!(fake.bot_messages(OPS), [] as [Value; 0]);
     assert!(hub.stop().success());
 }
 
