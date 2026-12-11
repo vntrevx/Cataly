@@ -1117,7 +1117,8 @@ top it shows:
 - 🖥️ host: load bar and per cent, free memory and disk, and live sessions (Cataly and the
   work sessions), as numbers only (load and memory rounded to 5 %); a host low on memory or disk is told
   by its alert, not by the panel's colour;
-- 👥 Cataly and work sessions: Cataly's state and model, work sessions running and waiting, workers, and the number of unanswered messages;
+- 👥 Cataly and work sessions: Cataly's state and model, work sessions running and waiting, workers, and the number of unanswered messages (and of open decisions, with the
+  [decisions board](#decisions) on);
 - 🔋 usage: one line per provider, by the name OMP reports, with its most used limit, a bar, the
   per cent and the reset time, and the 📊 details button beside it;
 - 🛠️ jobs: all fine, or which jobs need attention;
@@ -1187,6 +1188,71 @@ banner = "~/skin/panel-banner.png"
 thumbnail = "~/skin/panel-thumb.jpg"
 alerts = { github = false }
 ```
+
+---
+
+## `[decisions]`
+
+The decisions board: one Discord room (a channel or a thread) where Cataly keeps one short
+message per decision you still have to make, and deletes it once you have decided, so the room
+shows exactly what waits on you. Off unless `destination` is set; off, nothing changes.
+
+| Key | Type | Default | Allowed | What it does |
+|---|---|---|---|---|
+| `destination` | string | none (off) | a Discord destination in `[destinations]`; `""` turns the board off | The room the board's messages go to. |
+
+The board is kept on Discord only: a Telegram, Slack or command destination is a configuration
+error. The bot needs to view the room, send messages there (Send Messages in Threads for a
+thread) and read its history.
+
+```toml
+[destinations.decisions]
+kind = "discord"
+channel = "100000000000000014"   # a channel or thread ID, or a channel name
+
+[decisions]
+destination = "decisions"
+```
+
+Cataly's tool keeps it, as its guidance says: when Cataly asks you something only you can decide,
+it opens a decision in the same turn (`decision.open`: a key, a title, a short summary and the
+message it links), and it closes it (`decision.close`) in the turn you decide. Each decision is
+one message:
+
+```text
+⏳ **Which database for the new service**
+SQLite is enough for one host; Postgres if it will run on several.
+→ https://discord.com/channels/<server>/<room>/<message>
+-# db-choice · 3시간 전부터 대기
+```
+
+The last line shows its key and how long it has waited (as Discord shows a time, in your zone; in
+English with `[hub] language = "en"`). The link goes to the message the decision links, built by
+the hub. Mentions in a decision never ping. Opening a decision again under its key edits the same
+message; closing it deletes the message. Cataly's `decisions` op lists the open ones.
+
+The hub never closes a decision itself. When you write in the room where a decision was asked
+(the room of its linked message, or the room Cataly names, and the thread started from that
+message) after it was opened, the message gets a line `💬 질문한 곳에 새 글 <time>` (`💬 the owner
+wrote there`) and Cataly is told once with a quiet `[event decision.replied]`; whether your words
+settle it is Cataly's call. It is checked every 15 seconds.
+
+Open decisions are kept in the store (coordination documents of kind `decision`), so they stay
+across hub restarts and updates. The store is the record, not the room: a message you delete by
+hand comes back at the decision's next change, and closing a decision whose message is gone
+just forgets it. A message that could not be posted or edited is tried again within a minute or
+two. After a post whose outcome is unknown, the hub looks for it among the bot's last 100
+messages in the room before posting again; a history it cannot read is never taken for absence.
+Changing `destination` moves each open decision's message to the new room at its next change. At
+most 50 decisions are open at once; a title is cut to 100 characters and a summary takes at most
+1000.
+
+With the board on, the ops panel's 👥 line shows the open decisions beside the unanswered
+messages (`결정 대기 2`, `Open decisions 2`).
+
+Compatibility: 0.2.15 and earlier refuse a config with `[decisions]` (unknown setting). They
+read a store with open decisions as before; the board's records stay unused until this version
+runs again.
 
 ---
 

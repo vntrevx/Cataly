@@ -165,6 +165,8 @@ pub(crate) struct People {
     pub(crate) workers: Vec<WorkerLine>,
     pub(crate) work: Vec<work::Line>,
     pub(crate) work_error: Option<String>,
+    /// Open decisions on the decisions board; `None` while the board is off.
+    pub(crate) decisions: Option<usize>,
 }
 
 /// One worker on the panel: what the hub knows of it, and its lanes.
@@ -195,6 +197,7 @@ impl Default for People {
             workers: Vec::new(),
             work: Vec::new(),
             work_error: None,
+            decisions: None,
         }
     }
 }
@@ -710,8 +713,11 @@ pub(crate) fn people_value(p: &People, unanswered: Option<i64>, lang: Language) 
     let working = ThreadStatus::Working.word(lang);
     let needs = ThreadStatus::NeedsYou.word(lang);
     let unanswered = unanswered.map_or_else(|| "?".to_string(), |n| n.to_string());
+    let decisions = p
+        .decisions
+        .map_or_default(|n| format!(" · {} {n}", t(lang, "결정 대기", "Open decisions")));
     format!(
-        "Cataly: {lead}{model}{fallback}\n{}: {working} {} · {needs} {}\n{} {unanswered}",
+        "Cataly: {lead}{model}{fallback}\n{}: {working} {} · {needs} {}\n{} {unanswered}{decisions}",
         t(lang, "작업 세션", "Work sessions"),
         p.running,
         p.waiting,
@@ -1553,6 +1559,7 @@ pub(crate) mod tests {
                 workers: Vec::new(),
                 work: Vec::new(),
                 work_error: None,
+                decisions: None,
             },
             unanswered: Some(2),
             voice: None,

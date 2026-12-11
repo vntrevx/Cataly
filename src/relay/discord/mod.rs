@@ -1133,6 +1133,24 @@ impl Rest {
         }
     }
 
+    /// Deletes a message; a message already gone answers Unknown Message
+    /// ([`RestError::unknown_message`]).
+    pub(crate) async fn delete(
+        &self,
+        channel: Snowflake,
+        message: Snowflake,
+    ) -> Result<(), RestError> {
+        self.call(
+            "DELETE channels/messages",
+            Method::DELETE,
+            &format!("/channels/{channel}/messages/{message}"),
+            None,
+            Kind::Idempotent,
+        )
+        .await
+        .map(drop)
+    }
+
     /// Pins a message; refused without the permission to pin.
     pub(crate) async fn pin(
         &self,

@@ -1539,6 +1539,30 @@ impl Reads {
         )
     }
 
+    /// When the owner first wrote in one of `rooms` after `since_ms`, whoever his message was handed
+    /// to (Cataly or a work session): the decisions board marks a decision asked there answered.
+    pub(crate) fn owner_wrote_since(
+        &self,
+        relay: &str,
+        rooms: &[String],
+        since_ms: i64,
+    ) -> rusqlite::Result<Option<i64>> {
+        let mut first: Option<i64> = None;
+        for room in rooms {
+            let at: Option<i64> = self.0.query_row(
+                "SELECT MIN(created_ms) FROM handoffs WHERE relay = ?1 AND room = ?2 \
+                 AND created_ms > ?3",
+                params![relay, room, since_ms],
+                |r| r.get(0),
+            )?;
+            first = match (first, at) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        Ok(first)
+    }
+
     /// Original transcripts of recently delivered requests, restricted to proven retired leads.
     pub(crate) fn retired_answer_files(
         &self,

@@ -6,6 +6,7 @@
 
 mod avatar;
 pub(crate) mod bridge;
+pub(crate) mod decisions;
 pub(crate) mod dispatch;
 #[cfg(test)]
 mod maintenance_tests;
@@ -90,6 +91,7 @@ pub(crate) struct Hub {
     workers: Arc<crate::worker::link::Workers>,
     streams: Arc<streams::Streams>,
     timers: Arc<timers::Timers>,
+    decisions: Arc<decisions::Decisions>,
     phone: Arc<phone::Phone>,
     #[cfg(feature = "voice")]
     pub(crate) voice: Arc<voice::Voice<Hosted>>,
@@ -136,7 +138,7 @@ impl Hub {
         });
         let summary = if let Some(view) = view.as_ref().filter(|_| show_people) {
             let (people, unanswered) = tokio::join!(
-                panel_people(view, &self.lanes, workers.clone()),
+                panel_people(view, &self.lanes, workers.clone(), &self.jobs),
                 self.store.read(crate::store::Reads::owed_reply_count),
             );
             Some(crate::jobs::ops::render::people_value(
@@ -665,6 +667,13 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         let (timers, stop) = (Arc::clone(&timers), shutdown_rx.clone());
         supervisor.spawn("timers", move || Arc::clone(&timers).run(stop.clone()));
     }
+    let decisions = decisions::Decisions::new(jobs.clone(), store.clone());
+    {
+        let (decisions, stop) = (Arc::clone(&decisions), shutdown_rx.clone());
+        supervisor.spawn("decisions", move || {
+            Arc::clone(&decisions).run(stop.clone())
+        });
+    }
     release_doubt_holds(&store).await;
     // Debug builds only: the hub wires the panel's people once the panel waits for them, as a
     // loaded host may.
@@ -709,6 +718,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         workers,
         streams: Arc::clone(&streams),
         timers,
+        decisions,
         phone: phone::Phone::new(&paths.state_dir),
         #[cfg(feature = "voice")]
         voice: relays.voice,
@@ -1061,10 +1071,11 @@ fn ops_people(
     workers: &Arc<crate::worker::link::Workers>,
 ) {
     let (lead, lanes, workers) = (Arc::clone(lead), Arc::clone(lanes), Arc::clone(workers));
+    let wired = jobs.clone();
     jobs.ctx().ops.set_people(Arc::new(move || {
-        let (lead, lanes) = (Arc::clone(&lead), Arc::clone(&lanes));
+        let (lead, lanes, jobs) = (Arc::clone(&lead), Arc::clone(&lanes), wired.clone());
         let views = workers.list();
-        Box::pin(async move { panel_people(&lead.view().await, &lanes, views).await })
+        Box::pin(async move { panel_people(&lead.view().await, &lanes, views, &jobs).await })
     }));
 }
 
@@ -1073,9 +1084,16 @@ async fn panel_people(
     view: &crate::host::lead::View,
     lanes: &crate::lanes::Lanes<Hosted>,
     workers: Vec<crate::worker::link::View>,
+    jobs: &Jobs,
 ) -> crate::jobs::ops::render::People {
     use crate::jobs::ops::render::{LeadState, People, WorkerLine};
     let counts = lanes.ops_counts().await;
+    let board = jobs.ctx().config.borrow().decisions.is_some();
+    let decisions = if board {
+        decisions::Decisions::count(&jobs.ctx().store).await
+    } else {
+        None
+    };
     // A worker's lanes are its open lane records, lost ones included.
     let workers = workers
         .into_iter()
@@ -1112,6 +1130,7 @@ async fn panel_people(
         workers,
         work: counts.work,
         work_error: counts.work_error,
+        decisions,
     }
 }
 

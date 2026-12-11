@@ -10,7 +10,7 @@
 //! thread start, a history read or a message create, push dispatches, and send op 7, op 9 or a
 //! close code. With a bot token set, bot-authenticated routes check it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -133,6 +133,8 @@ struct State {
     everyone: Option<u64>,
     /// A thread start is made at once but its reply waits while this is set.
     hold_thread_starts: bool,
+    /// Channels whose message edits answer Unknown Message for a message not in their history.
+    strict_edits: HashSet<String>,
     /// Setup: forums cannot be made (a server without them).
     no_forums: bool,
     /// Attachments served at `GET /files/<name>`, as the CDN would.
@@ -247,6 +249,16 @@ impl FakeDiscord {
     /// but its reply waits until this is turned off: the hub does not know the thread yet.
     pub fn hold_thread_starts(&self, on: bool) {
         self.state.lock().unwrap().hold_thread_starts = on;
+    }
+
+    /// In `channel`, an edit of a message not in its history (deleted, as by [`Self::remove`])
+    /// answers Unknown Message, as Discord does.
+    pub fn strict_edits(&self, channel: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .strict_edits
+            .insert(channel.into());
     }
 
     /// Sets `locked` on a thread started with [`Self::start_thread`], as Discord shows it.
@@ -452,6 +464,14 @@ impl FakeDiscord {
         let list = s.history.entry(channel).or_default();
         list.push(message);
         list.sort_by_key(|m| m["id"].as_str().unwrap().parse::<u64>().unwrap());
+    }
+
+    /// Removes a message from a channel's history, as a person deleting it by hand.
+    pub fn remove(&self, channel: &str, id: &str) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(list) = s.history.get_mut(channel) {
+            list.retain(|m| m["id"] != id);
+        }
     }
 
     /// Adds a message to its history and sends it live.
@@ -1320,6 +1340,8 @@ fn edit_message(s: &mut State, id: &str, mid: &str, body: &Value) -> Response<Fu
             return reply(400, &json!({"message": "Invalid Form Body", "code": 50035}));
         }
         *m = next;
+    } else if s.strict_edits.contains(id) {
+        return reply(404, &json!({"message": "Unknown Message", "code": 10008}));
     }
     reply(200, &json!({ "id": mid, "channel_id": id }))
 }

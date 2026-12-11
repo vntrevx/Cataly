@@ -55,6 +55,10 @@ pub(crate) fn definition(name: &str) -> Value {
     or cron with zone for a repeating one; message?: the owner message it answers, kept answerable while the timer \
     lasts): at that time text comes back to you as [event timer.fired] and wakes you; act on it, and answer the \
     owner with op answer on that message with the id the event names; timer.cancel (name); \
+    decisions (the open ones on the decisions board, when [decisions] is set), decision.open (key, title, text: a short summary of what \
+    he must decide, message: discord:<room>/<message> it links, such as the owner message you asked it in answer to; room?: discord:<room> \
+    where you asked it, if elsewhere): one message per decision in the decisions room, the same key updates it; decision.close (key): \
+    deletes it once he decided. When he writes where one was asked, [event decision.replied] tells you once; the hub never closes one; \
     digest (since?); inbox (your inbox, numbered as `cataly chat inbox` lists it), inbox.confirm (index: an \
     entry in doubt; recorded delivered only when your session file shows its batch, never sent again from here); \
     relay.recover (room: <relay>:<room>, no message needed: releases a room held only for a hand-off in doubt or \
@@ -199,6 +203,7 @@ pub(crate) async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String
         "timers" => hub.timers.list().await,
         "timer.set" => hub.timers.set(input).await,
         "timer.cancel" => hub.timers.cancel(p::NAME.need(input, 64, true)?).await,
+        "decisions" | "decision.open" | "decision.close" => hub.decisions.op(op, input).await,
         "job.run" => {
             let name = p::NAME.need(input, 64, true)?.to_string();
             let events = hub.jobs.run_once(&name).await.map_err(|e| e.to_string())?;

@@ -12,6 +12,8 @@
 // The relay sessions use the POSIX fake OMP engine.
 #![cfg(unix)]
 
+#[path = "discord_relay/decisions.rs"]
+mod decisions;
 #[path = "discord_relay/migration.rs"]
 mod migration;
 #[path = "discord_relay/phone.rs"]
