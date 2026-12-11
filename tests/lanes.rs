@@ -1579,7 +1579,15 @@ fn waiting_lane_gets_the_answer(config: &str) {
             .filter(|e| e["text"].as_str().unwrap().contains("다시 이어 갑니다"))
             .count()
     };
-    assert_eq!(resumed(), 1);
+    // OMP can update its transcript before Cataly finishes persisting the resume notice.
+    let expect_resumed = |count| {
+        let observed = hub.until(WAIT, || {
+            let seen = resumed();
+            (seen >= count).then_some(seen)
+        });
+        assert_eq!(observed, count);
+    };
+    expect_resumed(1);
     // The lead's message does the same.
     set_goal_in_a_turn("paused");
     lane(
@@ -1592,7 +1600,7 @@ fn waiting_lane_gets_the_answer(config: &str) {
         session_file().contains("the owner picked A").then_some(())
     });
     assert_eq!(goal(&hub, &rec["session_id"]), "active");
-    assert_eq!(resumed(), 2);
+    expect_resumed(2);
     // A goal blocked by its budget is not the lane's to lift: the message waits and the lead
     // hears why.
     set_goal_in_a_turn("budget-limited");
