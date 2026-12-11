@@ -847,17 +847,17 @@ mod tests {
     #[test]
     fn launchd_finds_bun_installed_after_the_old_agent() {
         let dir = scratch("service-legacy-path");
-        let user_bin = dir.join(".bun/bin");
-        let homebrew_bin = dir.join("homebrew/bin");
-        let legacy_bin = dir.join("old path");
-        for bin in [&user_bin, &homebrew_bin, &legacy_bin] {
-            std::fs::create_dir_all(bin).unwrap();
+        let user_tools = dir.join(".bun/bin");
+        let brew_tools = dir.join("homebrew/bin");
+        let original_tools = dir.join("old path");
+        for tools in [&user_tools, &brew_tools, &original_tools] {
+            std::fs::create_dir_all(tools).unwrap();
         }
-        let legacy_path = Some(legacy_bin.as_os_str());
-        let homebrew = &[homebrew_bin.as_path()];
-        let homebrew_bun = homebrew_bin.join("bun");
-        let user_bun = user_bin.join("bun");
-        let path_bun = legacy_bin.join("bun");
+        let legacy_path = Some(original_tools.as_os_str());
+        let homebrew = &[brew_tools.as_path()];
+        let homebrew_bun = brew_tools.join("bun");
+        let user_bun = user_tools.join("bun");
+        let path_bun = original_tools.join("bun");
         for (candidate, home) in [
             (&homebrew_bun, Path::new("relative")),
             (&user_bun, &*dir),
@@ -871,12 +871,14 @@ mod tests {
             );
         }
 
-        let path = legacy_bin.to_str().unwrap();
+        let path = original_tools.to_str().unwrap();
         let unit = unit(path, Path::new("/h/service.env"));
         let text = definition_with_env(&unit, Some(&user_bun), |_| None).unwrap();
-        let user_bin = user_bin.to_str().unwrap();
-        assert!(text.contains(&format!("<array><string>{user_bin}/bun</string>")));
-        assert!(text.contains(&format!("<key>PATH</key><string>{path}:{user_bin}:")));
+        assert!(text.contains(&format!("<array><string>{}</string>", user_bun.display())));
+        assert!(text.contains(&format!(
+            "<key>PATH</key><string>{path}:{}:",
+            user_tools.display()
+        )));
     }
 
     #[test]
