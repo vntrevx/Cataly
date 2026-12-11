@@ -176,8 +176,7 @@ impl Usage {
     /// A dropped login is named from what OMP lists for it alone, the same way (its alias by email
     /// or account ID, else its email), and never marked: where its provider has several reported
     /// accounts, or one it is known not to be of (another account ID, or without both IDs another
-    /// email). A
-    /// login without an email or alias, or of a provider with no report, has no name.
+    /// email). A login without an email or alias, or of a provider with no report, has no name.
     pub(crate) fn account_names(&self, aliases: &BTreeMap<String, String>) -> AccountNames {
         let mut names = AccountNames::default();
         for (i, first) in self.accounts.iter().enumerate() {
