@@ -1167,6 +1167,25 @@ fn accounts_of_one_provider_are_told_apart_on_the_panel() {
     for text in [&panel, &table, &plain] {
         assert_eq!(crate::sys::secrets::mask(text), text.as_str());
     }
+    // An account of several that reports no limit keeps its line, with an unknown share.
+    let empty = crate::omp::usage::parse_usage(
+        br#"{"reports":[
+          {"provider":"anthropic","limits":[{"id":"a","label":"5h","amount":{"used":40,"limit":100}}],
+           "metadata":{"email":"me@example.com"}},
+          {"provider":"anthropic","limits":[],"metadata":{"email":"other@example.com"}}]}"#,
+    )
+    .unwrap();
+    let lines: Vec<(Option<String>, Option<f64>)> = worst_per_account(&empty, &BTreeMap::new())
+        .into_iter()
+        .map(|l| (l.account, l.percent))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            (Some("me".into()), Some(40.0)),
+            (Some("other".into()), None)
+        ]
+    );
 }
 
 /// A quota alert names the account where its provider has several, and only there.

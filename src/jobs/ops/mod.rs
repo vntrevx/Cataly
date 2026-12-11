@@ -974,23 +974,34 @@ fn limits_of(usage: &Usage, aliases: &BTreeMap<String, String>) -> Vec<Limit> {
     usage.limits.iter().map(|l| limit_of(l, &names)).collect()
 }
 
-/// One line per account: its most used limit. A provider with one account keeps one line, shown
-/// by the provider's name alone.
+/// One line per account, in OMP's order: its most used limit. A provider with one account keeps
+/// one line, shown by the provider's name alone; a named account that reports no limit shows with
+/// an unknown share, so each of several accounts has its line.
 fn worst_per_account(usage: &Usage, aliases: &BTreeMap<String, String>) -> Vec<Limit> {
-    let mut worst: Vec<&crate::omp::usage::Limit> = Vec::new();
-    for l in &usage.limits {
-        let used = |l: &crate::omp::usage::Limit| l.used_percent.unwrap_or(-1.0);
-        match worst
-            .iter_mut()
-            .find(|w| w.provider == l.provider && w.account == l.account)
-        {
-            Some(w) if used(w) < used(l) => *w = l,
-            Some(_) => {}
-            None => worst.push(l),
-        }
-    }
     let names = usage.account_names(aliases);
-    worst.into_iter().map(|l| limit_of(l, &names)).collect()
+    let used = |l: &&crate::omp::usage::Limit| l.used_percent.unwrap_or(-1.0);
+    usage
+        .accounts
+        .iter()
+        .filter_map(|a| {
+            let worst = usage
+                .limits
+                .iter()
+                .filter(|l| l.provider == a.provider && l.account == a.ordinal)
+                .reduce(|w, l| if used(&w) < used(&l) { l } else { w });
+            match (worst, names.of_account(a)) {
+                (Some(l), _) => Some(limit_of(l, &names)),
+                (None, Some(name)) => Some(Limit {
+                    provider: a.provider.clone(),
+                    account: Some(name.to_string()),
+                    label: String::new(),
+                    percent: None,
+                    reset_ms: None,
+                }),
+                (None, None) => None,
+            }
+        })
+        .collect()
 }
 
 impl Jobs {

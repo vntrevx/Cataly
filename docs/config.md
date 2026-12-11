@@ -1177,16 +1177,19 @@ configuration change reaches it at the next pass after `cataly config reload` or
 <a id="accounts-of-one-provider"></a>**Accounts of one provider.** When `omp usage` reports more
 than one account of a provider (two Claude subscriptions, say), each account gets its own usage
 line, and the details, the amber reason and the quota alerts name it in brackets:
-`anthropic (private2)`. A provider with one reported account shows its name alone, whatever logins
-OMP dropped. The name is, in this order: the account's `accounts` entry, matched by its email
-first and then by OMP's account ID; else the part of its email before the `@` (the whole email
-when another account or dropped login of the provider shares that part); else `#` and its place
-in OMP's list, for an account OMP gives no email. A name follows its account when OMP lists the
-accounts in another order; only the `#` fallback depends on that order. Names that still meet keep
-the account's place beside them (`private #1`, `private #2`). A login OMP dropped, of a provider
-with several accounts, is named the same way from its `accounts` entry or email. The panel shows
-at most six usage lines and counts the rest; the details show every limit. `omp usage --json`
-shows each account's `metadata.email` and `metadata.accountId`.
+`anthropic (private2)`. A provider with one reported account shows its name alone. An account that
+reports no limit still gets its line, with `?` for its share. The name is, in this order: the
+account's `accounts` entry, matched by its email (in any letter case) first and then by OMP's
+account ID; else the part of its email before the `@` (the whole email when another account or
+dropped login of the provider shares that part); else `#` and its place in OMP's list, for an
+account OMP gives no email. A name follows its account when OMP lists the accounts in another
+order. Names that still meet get the account's place beside them (`private #1`, `private #2`);
+those marks and the `#` fallback do depend on OMP's order. A login OMP dropped
+(`quota.login_expired`) of a reported account takes that account's name; one of another account
+(the other of two subscriptions, whose report OMP no longer lists) is named from its `accounts`
+entry or email, also beside a provider's one remaining account; one with neither has no name.
+The panel shows at most six usage lines and counts the rest. `omp usage --json` shows each
+account's `metadata.email` and `metadata.accountId`.
 
 ```toml
 [ops.accounts]
@@ -1411,8 +1414,9 @@ Events: `quota.level` (`limit`, `provider`, `account`, `account_name`, `provider
 `account_name`, `provider_account`, `since`), `quota.pace` (`limit`, `provider`, `account`,
 `account_name`, `provider_account`, `percent`, `window`, `reset_in`, `runs_out_in`). `account` is
 the account's place among the provider's accounts in OMP's list (1 for a provider with one).
-`account_name` is the name the ops panel gives the account, or the dropped login, where its
-provider has [several accounts](#accounts-of-one-provider), and empty otherwise.
+`account_name` is the name the ops panel gives the account where its provider has
+[several accounts](#accounts-of-one-provider), or the dropped login's name as told there, and
+empty otherwise.
 `provider_account` is the provider with that name in brackets (`anthropic (private2)`), or the
 provider alone; the default wording uses it.
 
@@ -1426,8 +1430,8 @@ alerts tell the rest.
 `quota.login_expired` comes once for each login OMP dropped by itself, as `omp usage` lists it: an
 OAuth login whose refresh failed or that the provider revoked, with no working login of the same
 account. Sessions on that account fail until someone signs in again with `omp login`. The event
-names the provider and how long ago OMP dropped the login, and the account by its name where the
-provider has several accounts (`account_name` above). A login lost again
+names the provider and how long ago OMP dropped the login, and the account by its name as
+[told for the ops panel](#accounts-of-one-provider) (`account_name` above). A login lost again
 after it came back is reported again. `providers` limits this as it limits the levels.
 
 #### `backup`: commit and push a folder

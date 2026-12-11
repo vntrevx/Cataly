@@ -507,12 +507,15 @@ fn quota_alerts_name_the_account_of_a_provider_with_several() {
         ],
         "{events:?}"
     );
-    // A login of acme OMP dropped is named too; one of solo, beside its one account, is not.
+    // A dropped login of another account is named, beside solo's one account too; one without an
+    // email is not.
     let dropped = json!([
         { "id": 7, "provider": "acme", "type": "oauth", "email": "me.third@example.com",
           "cause": "oauth refresh failed", "disabledAtMs": now_ms() - 60_000 },
         { "id": 8, "provider": "solo", "type": "oauth", "email": "me.old@example.com",
-          "cause": "oauth refresh failed", "disabledAtMs": now_ms() - 60_000 }
+          "cause": "oauth refresh failed", "disabledAtMs": now_ms() - 60_000 },
+        { "id": 9, "provider": "solo", "type": "api_key",
+          "cause": "replaced by oauth login", "disabledAtMs": now_ms() - 60_000 }
     ]);
     hub.fixture("omp", "usage.json", Some(&with_dropped(&calm, dropped)));
     let events = hub.run_job("q");
@@ -532,6 +535,7 @@ fn quota_alerts_name_the_account_of_a_provider_with_several() {
         [
             "OMP dropped a login for acme (me.third)",
             "OMP dropped a login for solo",
+            "OMP dropped a login for solo (me.old)",
         ],
         "{events:?}"
     );

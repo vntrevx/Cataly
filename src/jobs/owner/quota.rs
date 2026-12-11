@@ -151,9 +151,10 @@ fn bands(t: &mut Tick<'_>, q: &Quota, l: &Limit, names: &AccountNames) {
     }
 }
 
-/// The provider of a quota event and its account's name: `account_name` is the name the ops panel
-/// gives the account where its provider has several, else empty; `provider_account` is the
-/// provider with that name beside it, `anthropic (private2)`, or the provider alone.
+/// The provider of a quota event and its account's name: `account_name` is the name
+/// [`AccountNames`] gives the account or dropped login (as the ops panel shows it), else empty;
+/// `provider_account` is the provider with that name beside it, `anthropic (private2)`, or the
+/// provider alone.
 fn named(emit: Emit, provider: &str, name: Option<&str>) -> Emit {
     let provider_account = match name {
         Some(name) => format!("{provider} ({name})"),
