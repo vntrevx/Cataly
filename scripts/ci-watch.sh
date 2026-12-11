@@ -5,8 +5,8 @@
 #   sh scripts/ci-watch.sh [--dry-run]
 #
 # For each open pull request whose newest ci run on its head commit ended in failure or timed out on
-# its first or second attempt, the failed jobs run again. A third failure stays for a person to
-# read. It never merges: merging is the owner's decision.
+# its first or second attempt, any failed jobs run again. A run with no failed jobs or a third
+# failure stays for a person to read. It never merges: merging is the owner's decision.
 #
 # Main gets the same retries: the newest ci run of a push to main (not a nightly, dispatch or
 # workflow_call run) that failed or timed out on its first or second attempt runs its failed jobs
@@ -41,6 +41,19 @@ act() {
 	fi
 }
 
+# Read the selected attempt, not an older attempt's failed jobs. GitHub can report a failed run
+# even though every job in the attempt passed; its failed-jobs endpoint cannot retry that run.
+failed_jobs() {
+	gh api --paginate "repos/$repo/actions/runs/$1/attempts/$2/jobs?per_page=100" >"$tmp/jobs.json" || return
+	jq -rs '[.[].jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out")
+		| "- " + .name] | .[]' "$tmp/jobs.json"
+}
+
+rerun_failed() {
+	echo "$1: ci run $2 attempt $3 $4; running its failed jobs again"
+	act gh run rerun "$2" -R "$repo" --failed
+}
+
 tab=$(printf '\t')
 gh pr list -R "$repo" --state open --limit 200 --json number,headRefOid >"$tmp/prs.json"
 prs=$(jq -r 'unique_by(.headRefOid)[] | [.number, .headRefOid] | @tsv' "$tmp/prs.json")
@@ -59,8 +72,12 @@ while IFS=$tab read -r pr sha; do
 	fi
 	case $conclusion in
 	failure | timed_out)
-		echo "#$pr: ci run $id attempt $attempt $conclusion; running its failed jobs again"
-		act gh run rerun "$id" -R "$repo" --failed
+		jobs=$(failed_jobs "$id" "$attempt")
+		if [ -n "$jobs" ]; then
+			rerun_failed "#$pr" "$id" "$attempt" "$conclusion"
+		else
+			echo "#$pr: ci run $id attempt $attempt $conclusion; no failed jobs to retry"
+		fi
 		;;
 	esac
 done <<EOF
@@ -88,14 +105,15 @@ open_issue() {
 
 case $conclusion in
 failure | timed_out)
+	jobs=$(failed_jobs "$id" "$attempt")
 	if [ "$attempt" -lt "$ATTEMPTS" ]; then
-		echo "main: ci run $id attempt $attempt $conclusion; running its failed jobs again"
-		act gh run rerun "$id" -R "$repo" --failed
+		if [ -n "$jobs" ]; then
+			rerun_failed main "$id" "$attempt" "$conclusion"
+		else
+			echo "main: ci run $id attempt $attempt $conclusion; no failed jobs to retry ($url)"
+		fi
 		exit 0
 	fi
-	gh api --paginate "repos/$repo/actions/runs/$id/jobs?filter=latest&per_page=100" >"$tmp/jobs.json"
-	jobs=$(jq -rs '[.[].jobs[]? | select(.conclusion == "failure" or .conclusion == "timed_out")
-			| "- " + .name] | .[]' "$tmp/jobs.json")
 	{
 		echo "The ci run of a push to main failed on all $attempt attempts."
 		echo
