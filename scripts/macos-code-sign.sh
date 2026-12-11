@@ -12,6 +12,14 @@ notary_key=${CATALY_MACOS_NOTARY_KEY:-}
 notary_key_id=${CATALY_MACOS_NOTARY_KEY_ID:-}
 notary_issuer=${CATALY_MACOS_NOTARY_ISSUER_ID:-}
 unset CATALY_MACOS_CERTIFICATE CATALY_MACOS_CERTIFICATE_PASSWORD CATALY_MACOS_NOTARY_KEY
+# One approved release uses the 0.2.15 behavior only if signing is entirely unconfigured.
+# A partial configuration is still an error, and all other tags require Apple signing.
+if [[ ${GITHUB_REF:-} == refs/tags/v0.2.16 &&
+    -z $team && -z $certificate && -z $password &&
+    -z $notary_key && -z $notary_key_id && -z $notary_issuer ]]; then
+    echo '::warning::Cataly 0.2.16 is not Developer ID signed or Apple notarized; macOS may require approval or renewed privacy permissions.'
+    exit 0
+fi
 [[ $team =~ ^[A-Z0-9]{10}$ && -n $certificate ]] || fail 'configure the 10-character team ID and PKCS#12 certificate together'
 [[ -n $notary_key && -n $notary_key_id && -n $notary_issuer ]] ||
     fail 'configure the App Store Connect team API key, its key ID and its issuer ID'
