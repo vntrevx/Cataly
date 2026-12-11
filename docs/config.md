@@ -230,14 +230,15 @@ an agent only when it is bootstrapped. When launchd refuses the rewritten agent,
 previous one back, bootstraps it and fails with launchd's message; if that one is refused too, the
 message says the service is not loaded and gives the `launchctl bootstrap` command that loads it.
 
-macOS privacy grants belong to the executable's identity as well as its path. The native hub runs
-from `~/.local/share/cataly/runtime/cataly` (or `$XDG_DATA_HOME/cataly/runtime/cataly`), whether
-started by launchd or `cataly hub`. When upgrading from an ad-hoc build or a version-specific path,
-reapprove the permissions you use (such as Accessibility, Screen Recording or Files and Folders)
-in System Settings the first time. Subsequent releases keep the same identity as long as the
-Developer ID team and installation path stay the same. You can remove obsolete Cataly entries in
-System Settings yourself; the updater does not reset your privacy settings. A pre-migration rollback,
-a move or a switch to another installation method can require approval again.
+On macOS, install Bun and put it on `PATH` before enabling or refreshing the service. The launchd
+agent starts Bun at the absolute path found then. Bun runs the installed Cataly binary and brings
+its exit status back to launchd. If you move Bun, run `cataly service refresh` to record its new path.
+
+macOS checks Bun's permissions when a headless OMP launched by this service uses Accessibility or
+Screen Recording. If macOS asks for either permission, grant it to Bun in System Settings only if
+you use the feature. A permissions grant to Cataly or an OMP terminal session is not a grant to Bun.
+The updater does not grant permissions or clear old Cataly entries. Direct `cataly hub` launches
+and sessions started in Tern keep their own launch context.
 
 ## Value formats
 

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Changes
+
+- The macOS login service starts Cataly through Bun. macOS checks Bun's Accessibility and Screen
+  Recording permissions for headless OMP rather than Cataly's. Run `cataly service refresh` to
+  switch an existing service to Bun.
+
 ## 0.2.16 (2026-12-11)
 
 ### Fixes

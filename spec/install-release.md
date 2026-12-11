@@ -207,9 +207,10 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 
 40. An explicit command writes a systemd user unit (Linux) or a launchd agent in `~/Library/LaunchAgents` (macOS)
     that runs the daemon from a stable regular file verified against the active version (or directly from the
-    npm/Bun platform package), restarting on failure with a 5 s delay, and enables it. A matching command
-    disables and removes it. Install and update never enable or disable it. Restarting after an update is the
-    owner's choice or the restart option's job.
+    npm/Bun platform package), restarting on failure with a 5 s delay, and enables it. The macOS agent starts Bun
+    at the absolute path found on `PATH`; Bun starts the daemon, forwards its signals and reports its exit status.
+    A matching command disables and removes it. Install and update never enable or disable it. Restarting after
+    an update is the owner's choice or the restart option's job.
 
 ### G. Building and publishing a release (IR-30 to IR-35)
 

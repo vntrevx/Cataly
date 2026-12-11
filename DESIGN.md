@@ -1014,8 +1014,8 @@ link (IR requirement 20). One atomic rename of `current` switches the command li
 the managed hub's verified executable is installed at its stable path by a separate atomic rename.
 Running processes keep their executable and the extension they loaded; the hello catches skew.
 On macOS, `cataly hub` invoked through the command link also re-executes this copy before starting
-the hub. This keeps manual launches and launchd on the same privacy identity without changing the
-command or extension links that older updaters and rollback versions expect.
+the hub. The launchd agent runs the same binary as a child of Bun, so headless OMP uses Bun's
+privacy identity. Neither path changes the command or extension links that older updaters expect.
 
 **npm and Bun installs.** Either package manager installs the same launcher (`bin/cataly.js`).
 The `cataly` command requires Node.js 18 or newer on `PATH` and runs the binary of the
@@ -1023,7 +1023,7 @@ platform package `cataly-<target>` (an optional dependency with `os`/`cpu` set,
 so only the matching one installs; no install scripts). That package holds `cataly` and `cataly.ts` side by
 side. A binary whose real path is `…/node_modules/cataly-<target>/cataly` is a package install: the hub links
 OMP's extension to the package's `cataly.ts` when it starts, the user service runs the package's binary
-directly (the path a global upgrade through the same package manager keeps), and `cataly update` hands the
+(at the path a global upgrade through the same package manager keeps), and `cataly update` hands the
 install step to the manager found from the path: npm under `<prefix>/lib/node_modules` (`npm install
 --global --prefix <prefix> cataly@<v>`), Bun under `<BUN_INSTALL>/install/global/node_modules` (`bun add
 --global cataly@<v>` with that `BUN_INSTALL`). The stop, restart and 30 s wait are the switch's; a new
