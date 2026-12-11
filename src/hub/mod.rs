@@ -958,6 +958,7 @@ fn voice_task(
             config: config.clone(),
             rest: Arc::new(move || rest_jobs.ctx().discord(&rest_config.borrow())),
             ops: ops_tx,
+            codex_call: None,
         },
     );
     let tap = voice.tap(ops);

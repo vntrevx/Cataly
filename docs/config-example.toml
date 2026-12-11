@@ -37,6 +37,19 @@ owner = "100000000000000002"            # your user ID
 channels = ["100000000000000003"]       # watched channels; the only one is also Cataly's home
 remote_approvals = false
 
+# Optional Discord voice using the hub user's ChatGPT sign-in (`codex login`).
+# Use `cataly setup --voice on --voice-provider codex`, or uncomment and set the channel IDs here.
+# The owner starts in the configured text channel: `/voice start` for chat and briefings,
+# `/voice start work` to send explicit spoken instructions to Cataly. Results are text only.
+# [voice]
+# enabled = true
+# provider = "codex"                     # WebRTC only; no API key, model or USD pricing settings
+# voice_channel = "100000000000000020"
+# text_channel = "100000000000000003"
+# voice = "cove"
+# daily_minutes = 30
+# total_minutes = 0                       # no total cap
+
 # Phone calls: Cataly phones you when a blocking question goes unanswered (docs/phone.md).
 # The keys are in secrets/twilio and secrets/phone-key, next to this file. Numbers are examples.
 [phone]
