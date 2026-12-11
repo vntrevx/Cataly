@@ -1174,15 +1174,18 @@ one changed on disk (another file, length or modification time), so an image rep
 reaches the panel already posted, with its attachment uploaded again, within a minute; a
 configuration change reaches it at the next pass after `cataly config reload` or a restart.
 
-<a id="accounts-of-one-provider"></a>**Accounts of one provider.** When OMP reports more than one
-account of a provider (two Claude subscriptions, say), each account gets its own usage line, and
-the details, the amber reason and the quota alerts name it in brackets: `anthropic (private2)`. A
-provider with one account shows its name alone. The name is, in this order: the account's
-`accounts` entry, matched by its email or by OMP's account ID; else the part of its email before
-the `@` (the whole email when two accounts of the provider share that part); else `#` and its
-place in OMP's list, for an account OMP gives no email. A name follows its account when OMP lists
-the accounts in another order; only the `#` fallback depends on that order. The same name given
-to two accounts keeps their place beside it (`private #1`, `private #2`). `omp usage --json`
+<a id="accounts-of-one-provider"></a>**Accounts of one provider.** When `omp usage` reports more
+than one account of a provider (two Claude subscriptions, say), each account gets its own usage
+line, and the details, the amber reason and the quota alerts name it in brackets:
+`anthropic (private2)`. A provider with one reported account shows its name alone, whatever logins
+OMP dropped. The name is, in this order: the account's `accounts` entry, matched by its email
+first and then by OMP's account ID; else the part of its email before the `@` (the whole email
+when another account or dropped login of the provider shares that part); else `#` and its place
+in OMP's list, for an account OMP gives no email. A name follows its account when OMP lists the
+accounts in another order; only the `#` fallback depends on that order. Names that still meet keep
+the account's place beside them (`private #1`, `private #2`). A login OMP dropped, of a provider
+with several accounts, is named the same way from its `accounts` entry or email. The panel shows
+at most six usage lines and counts the rest; the details show every limit. `omp usage --json`
 shows each account's `metadata.email` and `metadata.accountId`.
 
 ```toml
@@ -1402,15 +1405,16 @@ ops panel show every limit.
 `cataly config check` warns about it; delete the line. The hub no longer removes it at start
 (it did from 0.2.4 to 0.2.9, keeping `config.toml.before-0.2.4`).
 
-Events: `quota.level` (`limit`, `provider`, `account`, `account_name`, `percent`, `window`,
-`reset_in`), `quota.recovered` (`limit`, `provider`, `account`, `account_name`, `percent`),
-`quota.login_expired` (`provider`, `account_name`, `since`), `quota.pace` (`limit`, `provider`,
-`account`, `account_name`, `percent`, `window`, `reset_in`, `runs_out_in`). `account` is the
-account's place among the provider's accounts in OMP's list (1 for a provider with one).
-`account_name` is the name the ops panel gives the account where its provider has
-[several](#accounts-of-one-provider), and `account` otherwise; the default wording uses it. For
-`quota.login_expired` it is the dropped login's name from `[ops.accounts]`, else the part before
-the `@` of the email OMP lists for it, where the provider has another account; otherwise empty.
+Events: `quota.level` (`limit`, `provider`, `account`, `account_name`, `provider_account`,
+`percent`, `window`, `reset_in`), `quota.recovered` (`limit`, `provider`, `account`,
+`account_name`, `provider_account`, `percent`), `quota.login_expired` (`provider`,
+`account_name`, `provider_account`, `since`), `quota.pace` (`limit`, `provider`, `account`,
+`account_name`, `provider_account`, `percent`, `window`, `reset_in`, `runs_out_in`). `account` is
+the account's place among the provider's accounts in OMP's list (1 for a provider with one).
+`account_name` is the name the ops panel gives the account, or the dropped login, where its
+provider has [several accounts](#accounts-of-one-provider), and empty otherwise.
+`provider_account` is the provider with that name in brackets (`anthropic (private2)`), or the
+provider alone; the default wording uses it.
 
 `quota.pace` comes once in a limit's window when, at the average rate of the window so far, the
 limit is used up before the window resets: it says how much is used, how long until the reset
@@ -1423,7 +1427,7 @@ alerts tell the rest.
 OAuth login whose refresh failed or that the provider revoked, with no working login of the same
 account. Sessions on that account fail until someone signs in again with `omp login`. The event
 names the provider and how long ago OMP dropped the login, and the account by its name where the
-provider has another account (`account_name` above). A login lost again
+provider has several accounts (`account_name` above). A login lost again
 after it came back is reported again. `providers` limits this as it limits the levels.
 
 #### `backup`: commit and push a folder

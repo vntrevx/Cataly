@@ -14,6 +14,7 @@
 //! `email` and `accountId` (and `orgId`, `orgName`), which tell the accounts of one provider apart.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -60,16 +61,17 @@ impl Identity {
         }
     }
 
-    /// The `[ops] accounts` name set for this account, matched by its email (in any letter case)
-    /// or by OMP's account identifier.
+    /// The `[ops.accounts]` name set for this account: by its email (in any letter case) first,
+    /// then by OMP's account identifier.
     fn alias<'a>(&self, aliases: &'a BTreeMap<String, String>) -> Option<&'a str> {
-        aliases.iter().find_map(|(key, name)| {
-            let email = self
-                .email
-                .as_deref()
-                .is_some_and(|e| e.eq_ignore_ascii_case(key));
-            (email || self.id.as_deref() == Some(key)).then_some(name.as_str())
-        })
+        let email = self.email.as_deref().and_then(|email| {
+            aliases
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(email))
+        });
+        email
+            .or_else(|| self.id.as_deref().and_then(|id| aliases.get_key_value(id)))
+            .map(|(_, name)| name.as_str())
     }
 
     /// The part of the email before the `@`, or the whole email when it has none.
@@ -79,16 +81,24 @@ impl Identity {
     }
 }
 
+/// One account OMP reports usage for: one entry of `reports`, also one without limits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Account {
+    /// Provider ID as OMP reports it.
+    pub(crate) provider: String,
+    /// 1-based ordinal among this provider's reports, in the order OMP lists them (which may
+    /// change between reads).
+    pub(crate) ordinal: usize,
+    pub(crate) identity: Identity,
+}
+
 /// One usage limit of one account.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Limit {
     /// Provider ID as OMP reports it.
     pub(crate) provider: String,
-    /// 1-based ordinal of the account among this provider's reports, in the order OMP lists them
-    /// (which may change between reads). [`AccountNames`] names the account for display.
+    /// The [`Account::ordinal`] of the account it belongs to; [`AccountNames`] names it for display.
     pub(crate) account: usize,
-    /// The account's email and identifier as OMP reports them.
-    pub(crate) identity: Identity,
     /// The limit's own identity.
     pub(crate) id: String,
     pub(crate) label: String,
@@ -110,10 +120,10 @@ impl Limit {
     }
 }
 
-/// A parsed usage answer.
-/// A login OMP dropped by itself and lists in `disabledCredentials`: an OAuth login whose refresh
-/// failed or that the provider revoked, with no working login of the same account (omp 19.1.1
-/// lists no other kind). It works again only after someone signs in.
+/// A login OMP dropped and lists in `disabledCredentials`: an OAuth login whose refresh failed or
+/// that the provider revoked, with no working login of the same account. omp 19.1.1 describes no
+/// other kind; omp 18.15.0 lists every disabled stored login, such as an API key an OAuth login
+/// replaced. It works again only after someone signs in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ExpiredLogin {
     /// Provider ID as OMP reports it.
@@ -126,10 +136,20 @@ pub(crate) struct ExpiredLogin {
     pub(crate) since_ms: Option<i64>,
 }
 
+/// A parsed usage answer.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub(crate) struct Usage {
+    pub(crate) accounts: Vec<Account>,
     pub(crate) limits: Vec<Limit>,
     pub(crate) expired_logins: Vec<ExpiredLogin>,
+}
+
+/// What [`Usage::account_names`] names: a reported account by its ordinal, or a dropped login by
+/// OMP's number for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Member {
+    Account(usize),
+    Login(u64),
 }
 
 impl Usage {
@@ -140,77 +160,82 @@ impl Usage {
         self.limits.iter().any(|l| l.paid && l.provider == provider)
     }
 
-    /// Names telling apart the accounts of each provider that has more than one in this answer
-    /// (its reports and the logins OMP dropped); a provider with one account gets none. An
-    /// account's name is its `aliases` entry, else the part of its email before the `@` (the whole
-    /// email when two accounts share that part), else `#` and its ordinal. The name follows the
-    /// account, not its place in OMP's list; only the `#` fallback depends on that order. A dropped
-    /// login has a name only from its alias or email.
+    /// Names telling apart the accounts of each provider OMP reports more than one account for; a
+    /// provider with one report gets none, whatever logins it dropped. A name is the account's
+    /// `aliases` entry, else the part of its email before the `@` (the whole email when another
+    /// account or dropped login of the provider shares that part), else `#` and its ordinal. The
+    /// name follows the account, not its place in OMP's list; only the `#` fallback depends on that
+    /// order. A dropped login of such a provider is named the same way, only from an alias or
+    /// email. Names that still meet get the ordinal (`#2`) or login number (`login #7`) beside them.
     pub(crate) fn account_names(&self, aliases: &BTreeMap<String, String>) -> AccountNames {
-        let mut accounts: Vec<(&str, usize, &Identity)> = Vec::new();
-        for l in &self.limits {
-            if !accounts
-                .iter()
-                .any(|(p, n, _)| *p == l.provider && *n == l.account)
-            {
-                accounts.push((&l.provider, l.account, &l.identity));
-            }
-        }
-        let mut providers: Vec<&str> = accounts.iter().map(|(p, _, _)| *p).collect();
-        providers.extend(self.expired_logins.iter().map(|l| l.provider.as_str()));
         let mut names = AccountNames::default();
-        for (i, provider) in providers.iter().enumerate() {
-            if providers.iter().take(i).any(|p| p == provider) {
+        for (i, first) in self.accounts.iter().enumerate() {
+            let provider = first.provider.as_str();
+            if self.accounts.iter().take(i).any(|a| a.provider == provider) {
                 continue;
             }
-            let mine: Vec<(usize, &Identity)> = accounts
+            let mut members: Vec<(Member, &Identity)> = self
+                .accounts
                 .iter()
-                .filter(|(p, _, _)| p == provider)
-                .map(|(_, n, who)| (*n, *who))
+                .filter(|a| a.provider == provider)
+                .map(|a| (Member::Account(a.ordinal), &a.identity))
                 .collect();
-            let logins: Vec<&ExpiredLogin> = self
-                .expired_logins
-                .iter()
-                .filter(|l| l.provider == *provider)
-                .collect();
-            if mine.len() + logins.len() < 2 {
+            if members.len() < 2 {
                 continue;
             }
-            let shown: Vec<String> = mine
+            members.extend(
+                self.expired_logins
+                    .iter()
+                    .filter(|l| l.provider == provider)
+                    .map(|l| (Member::Login(l.id), &l.identity)),
+            );
+            let mut shown: Vec<Option<String>> = members
                 .iter()
-                .map(|(n, who)| {
+                .map(|(member, who)| {
                     if let Some(alias) = who.alias(aliases) {
-                        return alias.to_string();
+                        return Some(alias.to_string());
                     }
-                    match (who.user(), &who.email) {
-                        (Some(user), Some(email))
-                            if mine
-                                .iter()
-                                .any(|(_, o)| o.user() == Some(user) && o.email != who.email) =>
-                        {
-                            email.clone()
-                        }
-                        (Some(user), _) => user.to_string(),
-                        (None, _) => format!("#{n}"),
+                    let shared = |user: &str| {
+                        members
+                            .iter()
+                            .any(|(_, o)| o.user() == Some(user) && o.email != who.email)
+                    };
+                    match (who.user(), &who.email, member) {
+                        (Some(user), Some(email), _) if shared(user) => Some(email.clone()),
+                        (Some(user), _, _) => Some(user.to_string()),
+                        (None, _, Member::Account(n)) => Some(format!("#{n}")),
+                        (None, _, Member::Login(_)) => None,
                     }
                 })
                 .collect();
-            // The same name twice (one email listed twice, or one alias given to two accounts)
-            // keeps the ordinal beside it.
-            for ((n, _), name) in mine.iter().zip(&shown) {
-                let name = if shown.iter().filter(|s| *s == name).count() > 1 {
-                    format!("{name} #{n}")
-                } else {
-                    name.clone()
-                };
-                names.limits.push(((provider.to_string(), *n), name));
+            // Each round marks every name that meets another with its own place; an alias such as
+            // `work #1` can meet a marked name again, so the rounds repeat, one per member at most.
+            for _ in 0..members.len() {
+                let twice: Vec<bool> = shown
+                    .iter()
+                    .map(|name| name.is_some() && shown.iter().filter(|s| *s == name).count() > 1)
+                    .collect();
+                if !twice.contains(&true) {
+                    break;
+                }
+                for ((name, (member, _)), twice) in shown.iter_mut().zip(&members).zip(twice) {
+                    if let (Some(name), true) = (name, twice) {
+                        let _ = match member {
+                            Member::Account(n) => write!(name, " #{n}"),
+                            Member::Login(id) => write!(name, " login #{id}"),
+                        };
+                    }
+                }
             }
-            for l in logins {
-                let name = l.identity.alias(aliases).or_else(|| l.identity.user());
-                if let Some(name) = name {
-                    names
-                        .logins
-                        .push(((provider.to_string(), l.id), name.to_string()));
+            for ((member, _), name) in members.iter().zip(shown) {
+                match (member, name) {
+                    (Member::Account(n), Some(name)) => {
+                        names.accounts.push(((provider.to_string(), *n), name));
+                    }
+                    (Member::Login(id), Some(name)) => {
+                        names.logins.push(((provider.to_string(), *id), name));
+                    }
+                    (_, None) => {}
                 }
             }
         }
@@ -221,20 +246,21 @@ impl Usage {
 /// The names [`Usage::account_names`] gives the accounts of providers with more than one.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct AccountNames {
-    limits: Vec<((String, usize), String)>,
+    accounts: Vec<((String, usize), String)>,
     logins: Vec<((String, u64), String)>,
 }
 
 impl AccountNames {
     /// The name of the account `l` belongs to; `None` when its provider has one account.
     pub(crate) fn of(&self, l: &Limit) -> Option<&str> {
-        self.limits
+        self.accounts
             .iter()
             .find(|((p, n), _)| *p == l.provider && *n == l.account)
             .map(|(_, name)| name.as_str())
     }
 
-    /// The name of a dropped login's account, when its provider has more than one and OMP named it.
+    /// The name of a dropped login's account, when its provider has more than one account and
+    /// OMP names the login's.
     pub(crate) fn of_login(&self, l: &ExpiredLogin) -> Option<&str> {
         self.logins
             .iter()
@@ -299,7 +325,11 @@ pub(crate) fn parse_usage(bytes: &[u8]) -> Result<Usage, String> {
             ordinals.push((provider.clone(), 1));
             1
         };
-        let identity = Identity::read(report.get("metadata"));
+        usage.accounts.push(Account {
+            provider: provider.clone(),
+            ordinal: account,
+            identity: Identity::read(report.get("metadata")),
+        });
         let limits = report
             .get("limits")
             .and_then(Value::as_array)
@@ -348,7 +378,6 @@ pub(crate) fn parse_usage(bytes: &[u8]) -> Result<Usage, String> {
             usage.limits.push(Limit {
                 provider: provider.clone(),
                 account,
-                identity: identity.clone(),
                 id,
                 label,
                 used_percent,
@@ -811,7 +840,7 @@ pub(crate) mod tests {
         ];
         let usage = accounts(&live);
         assert_eq!(
-            usage.limits[1].identity,
+            usage.accounts[1].identity,
             Identity {
                 email: Some("owner.private@example.com".into()),
                 id: Some("a-1".into())
@@ -887,22 +916,78 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>(),
             [some("me #1"), some("me #2")]
         );
-        // A dropped login counts as an account of its provider and is named by its email.
-        let mut usage = accounts(&[("anthropic", Some("me@example.com"), "a-1")]);
-        assert_eq!(names(&usage, &[])[0].1, None);
-        let dropped = ExpiredLogin {
+        // One alias on two accounts beside a third account's alias of that name with its mark:
+        // every name stays its own.
+        let usage = accounts(&[
+            ("anthropic", Some("a@example.com"), "a-1"),
+            ("anthropic", Some("b@example.com"), "a-2"),
+            ("anthropic", Some("c@example.com"), "a-3"),
+        ]);
+        let shown: Vec<Option<String>> = names(
+            &usage,
+            &[
+                ("a@example.com", "work"),
+                ("b@example.com", "work"),
+                ("c@example.com", "work #1"),
+            ],
+        )
+        .into_iter()
+        .map(|(_, n)| n)
+        .collect();
+        assert_eq!(
+            shown,
+            [some("work #1 #1"), some("work #2"), some("work #1 #3")]
+        );
+        // An email alias wins over an account ID alias of the same account.
+        assert_eq!(
+            names(&usage, &[("a-1", "by id"), ("A@example.com", "by email")])[0].1,
+            some("by email")
+        );
+    }
+
+    /// Whether a provider has several accounts is told by its reports, one without limits
+    /// included; a dropped login alone never makes it so (omp 18.15.0 also lists an API key an
+    /// OAuth login replaced). Of a provider with several, a dropped login is named, and its email
+    /// counts when two share the part before the `@`.
+    #[test]
+    fn several_accounts_are_told_by_reports_and_dropped_logins_named_beside_them() {
+        let empty = parse_usage(
+            br#"{"reports":[
+              {"provider":"anthropic","limits":[{"id":"a","label":"5h","amount":{"used":1,"limit":2}}],
+               "metadata":{"email":"me@example.com"}},
+              {"provider":"anthropic","limits":[],"metadata":{"email":"other@example.com"}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            empty.account_names(&BTreeMap::new()).of(&empty.limits[0]),
+            Some("me")
+        );
+        let dropped = |email: &str| ExpiredLogin {
             provider: "anthropic".into(),
             id: 4,
             identity: Identity {
-                email: Some("other@example.com".into()),
+                email: Some(email.into()),
                 id: None,
             },
             since_ms: None,
         };
-        usage.expired_logins.push(dropped.clone());
-        let all = usage.account_names(&BTreeMap::new());
-        assert_eq!(all.of(&usage.limits[0]), Some("me"));
-        assert_eq!(all.of_login(&dropped), Some("other"));
+        let mut one = accounts(&[("anthropic", Some("me@example.com"), "a-1")]);
+        one.expired_logins.push(dropped("old@example.com"));
+        let names_one = one.account_names(&BTreeMap::new());
+        assert_eq!(names_one.of(&one.limits[0]), None);
+        assert_eq!(names_one.of_login(&one.expired_logins[0]), None);
+        let mut two = accounts(&[
+            ("anthropic", Some("me@corp.example.com"), "a-1"),
+            ("anthropic", Some("other@example.com"), "a-2"),
+        ]);
+        two.expired_logins.push(dropped("me@home.example.com"));
+        let names_two = two.account_names(&BTreeMap::new());
+        assert_eq!(names_two.of(&two.limits[0]), Some("me@corp.example.com"));
+        assert_eq!(names_two.of(&two.limits[1]), Some("other"));
+        assert_eq!(
+            names_two.of_login(&two.expired_logins[0]),
+            Some("me@home.example.com")
+        );
     }
 
     #[test]

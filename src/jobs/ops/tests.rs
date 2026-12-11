@@ -1180,8 +1180,14 @@ fn quota_alerts_name_the_account_of_a_provider_with_several() {
         text: String::new(),
     };
     let named = r#"{"provider":"anthropic","account":"2","account_name":"private2","percent":"85","runs_out_in":"1h"}"#;
-    let single = r#"{"provider":"openai-codex","account":"1","account_name":"1","percent":"85"}"#;
+    let single = r#"{"provider":"openai-codex","account":"1","account_name":"","percent":"85"}"#;
     let older = r#"{"provider":"anthropic","account":"1","percent":"85"}"#;
+    let digit = r#"{"provider":"anthropic","account":"1","account_name":"1","percent":"85"}"#;
+    assert_eq!(
+        render::line(&recent("quota.level", digit), Language::English),
+        "🔋 anthropic (1) usage at 85%",
+        "a name that reads as the ordinal still shows"
+    );
     assert_eq!(
         render::line(&recent("quota.level", named), Language::Korean),
         "🔋 anthropic (private2) 사용량 85%"

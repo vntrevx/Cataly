@@ -459,7 +459,7 @@ fn quota_alerts_name_the_account_of_a_provider_with_several() {
     });
     let later = now_ms() + 3_600_000;
     // (provider, email, per cent used of its one limit)
-    let reports = |all: &[(&str, &str, u32)]| {
+    let with_dropped = |all: &[(&str, &str, u32)], dropped: Value| {
         let reports: Vec<Value> = all
             .iter()
             .map(|(provider, email, used)| {
@@ -470,9 +470,10 @@ fn quota_alerts_name_the_account_of_a_provider_with_several() {
             })
             .collect();
         json!({ "generatedAt": now_ms(), "reports": reports, "accountsWithoutUsage": [],
-                "disabledCredentials": [], "capacity": {} })
+                "disabledCredentials": dropped, "capacity": {} })
         .to_string()
     };
+    let reports = |all: &[(&str, &str, u32)]| with_dropped(all, json!([]));
     let calm = [
         ("acme", "me.first@example.com", 10),
         ("acme", "me.second@example.com", 10),
@@ -500,9 +501,37 @@ fn quota_alerts_name_the_account_of_a_provider_with_several() {
     assert_eq!(
         texts,
         [
-            "quota acme account me.first five",
-            "quota acme account second five",
+            "quota acme (me.first) account 2 five",
+            "quota acme (second) account 1 five",
             "quota solo account 1 five",
+        ],
+        "{events:?}"
+    );
+    // A login of acme OMP dropped is named too; one of solo, beside its one account, is not.
+    let dropped = json!([
+        { "id": 7, "provider": "acme", "type": "oauth", "email": "me.third@example.com",
+          "cause": "oauth refresh failed", "disabledAtMs": now_ms() - 60_000 },
+        { "id": 8, "provider": "solo", "type": "oauth", "email": "me.old@example.com",
+          "cause": "oauth refresh failed", "disabledAtMs": now_ms() - 60_000 }
+    ]);
+    hub.fixture("omp", "usage.json", Some(&with_dropped(&calm, dropped)));
+    let events = hub.run_job("q");
+    let mut texts: Vec<&str> = events
+        .iter()
+        .filter(|e| e["kind"] == "quota.login_expired")
+        .map(|e| {
+            let text = e["text"].as_str().unwrap();
+            // Drop "<since> ago; …" from the wording.
+            let before = text.split_once(" ago;").unwrap().0;
+            before.rsplit_once(' ').unwrap().0
+        })
+        .collect();
+    texts.sort_unstable();
+    assert_eq!(
+        texts,
+        [
+            "OMP dropped a login for acme (me.third)",
+            "OMP dropped a login for solo",
         ],
         "{events:?}"
     );

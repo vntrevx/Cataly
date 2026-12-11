@@ -37,7 +37,7 @@ use crate::lanes::BoxFut;
 use crate::lanes::board::{self, Board, EVERY_MS, Post};
 use crate::lanes::docs::{self, BOARD};
 use crate::log;
-use crate::omp::usage::Usage;
+use crate::omp::usage::{AccountNames, Usage};
 use crate::proto::JobView;
 use crate::relay::discord::{Rest, Snowflake, Upload, nonce};
 use crate::store::{EventRecord, Reads, Store};
@@ -958,37 +958,39 @@ async fn gather(
     }
 }
 
+fn limit_of(l: &crate::omp::usage::Limit, names: &AccountNames) -> Limit {
+    Limit {
+        provider: l.provider.clone(),
+        account: names.of(l).map(str::to_string),
+        label: l.label.clone(),
+        percent: l.used_percent,
+        reset_ms: l.reset_ms,
+    }
+}
+
 /// Every limit of a usage answer, each with its account's name where its provider has several.
 fn limits_of(usage: &Usage, aliases: &BTreeMap<String, String>) -> Vec<Limit> {
     let names = usage.account_names(aliases);
-    usage
-        .limits
-        .iter()
-        .map(|l| Limit {
-            provider: l.provider.clone(),
-            account: names.of(l).map(str::to_string),
-            label: l.label.clone(),
-            percent: l.used_percent,
-            reset_ms: l.reset_ms,
-        })
-        .collect()
+    usage.limits.iter().map(|l| limit_of(l, &names)).collect()
 }
 
 /// One line per account: its most used limit. A provider with one account keeps one line, shown
 /// by the provider's name alone.
 fn worst_per_account(usage: &Usage, aliases: &BTreeMap<String, String>) -> Vec<Limit> {
-    let mut out: Vec<Limit> = Vec::new();
-    for line in limits_of(usage, aliases) {
-        match out
+    let mut worst: Vec<&crate::omp::usage::Limit> = Vec::new();
+    for l in &usage.limits {
+        let used = |l: &crate::omp::usage::Limit| l.used_percent.unwrap_or(-1.0);
+        match worst
             .iter_mut()
-            .find(|o| o.provider == line.provider && o.account == line.account)
+            .find(|w| w.provider == l.provider && w.account == l.account)
         {
-            Some(o) if o.percent.unwrap_or(-1.0) < line.percent.unwrap_or(-1.0) => *o = line,
+            Some(w) if used(w) < used(l) => *w = l,
             Some(_) => {}
-            None => out.push(line),
+            None => worst.push(l),
         }
     }
-    out
+    let names = usage.account_names(aliases);
+    worst.into_iter().map(|l| limit_of(l, &names)).collect()
 }
 
 impl Jobs {

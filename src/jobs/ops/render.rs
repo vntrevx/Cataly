@@ -49,8 +49,8 @@ const EPHEMERAL: u64 = 1 << 6;
 const TEXT_TOTAL_MAX: usize = 4000;
 /// Characters [`stamp`] adds in place of [`UPDATED_AT`] (`<t:1795660240:R>` for its 9).
 const STAMP_GROWTH: usize = 8;
-/// Provider lines on the panel; the usage button shows them all.
-const PROVIDERS_SHOWN: usize = 6;
+/// Usage lines on the panel, one per account; the usage button shows every limit.
+const USAGE_LINES_SHOWN: usize = 6;
 const ISSUES_SHOWN: usize = 3;
 const BAR_CELLS: usize = 8;
 
@@ -690,13 +690,13 @@ fn usage_value(limits: Option<&[Limit]>, stale_ms: Option<i64>, lang: Language) 
     lines.extend(
         limits
             .iter()
-            .take(PROVIDERS_SHOWN)
+            .take(USAGE_LINES_SHOWN)
             .map(|l| limit_line(l, lang, false)),
     );
-    if limits.len() > PROVIDERS_SHOWN {
+    if limits.len() > USAGE_LINES_SHOWN {
         lines.push(match lang {
-            Language::Korean => format!("외 {}개", limits.len() - PROVIDERS_SHOWN),
-            Language::English => format!("{} more", limits.len() - PROVIDERS_SHOWN),
+            Language::Korean => format!("외 {}개", limits.len() - USAGE_LINES_SHOWN),
+            Language::English => format!("{} more", limits.len() - USAGE_LINES_SHOWN),
         });
     }
     lines.join("\n")
@@ -1360,11 +1360,11 @@ fn get(r: &Recent, name: &str) -> String {
     plain(&field(r.fields.as_deref(), name).unwrap_or_default())
 }
 
-/// A quota event's provider, with its account's name beside it when the provider has several:
-/// `account_name` is then set and is not the bare ordinal `account`.
+/// A quota event's provider, with its account's name beside it when the provider has several
+/// (`account_name` is empty otherwise, and absent from events before it).
 fn quota_provider(r: &Recent) -> String {
     let (provider, name) = (get(r, "provider"), get(r, "account_name"));
-    if name.is_empty() || name == get(r, "account") {
+    if name.is_empty() {
         provider
     } else {
         format!("{provider} ({name})")

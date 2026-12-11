@@ -132,9 +132,10 @@ pub(super) fn parse(
     if let Some(mut a) = o.table(errors, "accounts") {
         for (account, value) in a.entries() {
             let name = value.as_str().map_or_default(str::trim);
+            // Shown the same on the panel and in event text, which blanks these characters.
             let fits = !name.is_empty()
                 && name.chars().count() <= ACCOUNT_NAME_MAX
-                && !name.chars().any(char::is_control);
+                && !name.chars().any(crate::jobs::event::blanked);
             if account.trim().is_empty() {
                 errors.push(a.error(account, "needs an email or account ID as its key"));
             } else if fits {
@@ -209,6 +210,8 @@ mod tests {
             "\"me@example.com\" = \"\"",
             "\"me@example.com\" = 3",
             "\"me@example.com\" = \"a\\nb\"",
+            "\"me@example.com\" = \"a\\u2028b\"",
+            "\"me@example.com\" = \"a\\u202eb\"",
             &format!("\"me@example.com\" = \"{}\"", "x".repeat(33)),
         ] {
             let errors = config::parse(&format!("[ops.accounts]\n{bad}\n")).unwrap_err();

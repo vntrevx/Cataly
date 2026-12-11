@@ -10,10 +10,10 @@
   `[ops.accounts]` entry (keyed by its email or OMP's account ID), else the part of the email OMP
   reports before the `@`, else `#` and its place in OMP's list. A name follows its account when
   OMP lists the accounts in another order. A provider with one account shows as before. Quota
-  events gain an `account_name` field, which their default wording uses in place of the ordinal.
-  `quota.login_expired` names the account too when the provider has another one. 0.2.15 and
-  earlier refuse a config with `[ops.accounts]` (an unknown setting) and a template that names
-  `account_name`.
+  events gain `account_name` and `provider_account` fields; the default wording names the
+  provider as `provider_account`, so `quota.login_expired` names the dropped login's account too.
+  0.2.15 and earlier refuse a config with `[ops.accounts]` (an unknown setting) and a template
+  that names either field.
 
 ## 0.2.15 (2026-12-11)
 
