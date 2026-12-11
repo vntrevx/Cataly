@@ -8,6 +8,8 @@
     clippy::panic,
     clippy::indexing_slicing
 )]
+// The Tern stand-in creates Unix PTYs and process groups.
+#![cfg(unix)]
 
 mod support;
 

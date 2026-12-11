@@ -396,8 +396,9 @@ pub(super) async fn tick(t: &mut Tick<'_>, h: &Health) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::config::file::toml_string;
     use crate::jobs::owner::tests::live_tick;
-    use crate::jobs::tests::ctx_with;
+    use crate::jobs::tests::{command_settings, ctx_with, fixture_shell};
 
     #[tokio::test]
     async fn command_staleness_uses_the_last_good_live_run() {
@@ -416,11 +417,12 @@ mod tests {
             ("stale_error", old, false, Some("error: time limit"), "warn"),
             ("nonzero", old, false, Some("failed"), "ok"),
         ];
+        let command = command_settings(&fixture_shell("exit 0", "exit 0"));
         let mut cfg = String::new();
         for (name, ..) in cases {
             writeln!(
                 cfg,
-                "[jobs.{name}]\nkind = \"probe\"\nevery = \"1h\"\nargv = [\"true\"]\ncwd = \"/\""
+                "[jobs.{name}]\nkind = \"probe\"\nevery = \"1h\"\n{command}"
             )
             .unwrap();
         }
@@ -577,8 +579,8 @@ mod tests {
         let dir = crate::sys::fs::tests::scratch("health");
         let note = dir.join("note.md");
         let cfg = format!(
-            "[jobs.h]\nkind = \"health\"\nfiles = [{{ path = \"{}\", max_age = \"1h\" }}]\n[health]\nignore = [\"omp\", \"bridge\"]\n",
-            note.display()
+            "[jobs.h]\nkind = \"health\"\nfiles = [{{ path = {}, max_age = \"1h\" }}]\n[health]\nignore = [\"omp\", \"bridge\"]\n",
+            toml_string(note.to_str().unwrap())
         );
         let (ctx, _stop, _dir) = ctx_with(&cfg, "health-ctx");
         assert!(
@@ -612,11 +614,11 @@ mod tests {
         let note = dir.join("note.md");
         let other = dir.join("other.md");
         let cfg = format!(
-            "[jobs.h]\nkind = \"health\"\nfiles = [{{ path = \"{n}\", max_age = \"1h\" }}, \
-             {{ path = \"{n}\", max_age = \"1h\" }}, {{ path = \"{o}\" }}]\n\
+            "[jobs.h]\nkind = \"health\"\nfiles = [{{ path = {n}, max_age = \"1h\" }}, \
+             {{ path = {n}, max_age = \"1h\" }}, {{ path = {o} }}]\n\
              [health]\nignore = [\"omp\", \"bridge\"]\n",
-            n = note.display(),
-            o = other.display()
+            n = toml_string(note.to_str().unwrap()),
+            o = toml_string(other.to_str().unwrap())
         );
         let (ctx, _stop, _dir) = ctx_with(&cfg, "health-dup-ctx");
         let label = format!("file.{}", note.display());
@@ -636,14 +638,14 @@ mod tests {
         assert_eq!(live_tick(&ctx, "h").await, ["health.cleared"]);
         assert!(live_tick(&ctx, "h").await.is_empty(), "cleared once");
         let events = ctx.store.read(|r| r.events_after(0, 10)).await.unwrap();
-        let fields: Vec<String> = events
+        let fields: Vec<serde_json::Value> = events
             .iter()
-            .map(|e| e.fields.clone().unwrap_or_default())
+            .map(|e| serde_json::from_str(e.fields.as_deref().unwrap()).unwrap())
             .collect();
         for path in [&note, &other] {
-            let check = format!(r#""check":"file.{}""#, path.display());
+            let check = format!("file.{}", path.display());
             assert_eq!(
-                fields.iter().filter(|f| f.contains(&check)).count(),
+                fields.iter().filter(|f| f["check"] == check).count(),
                 if path == &note { 2 } else { 1 },
                 "{fields:?}"
             );
@@ -663,7 +665,8 @@ mod tests {
             .unwrap()
             .set_modified(std::time::SystemTime::now() - std::time::Duration::from_hours(2))
             .unwrap();
-        let row = |age: &str| format!("{{ path = \"{}\", max_age = \"{age}\" }}", note.display());
+        let path = toml_string(note.to_str().unwrap());
+        let row = |age: &str| format!("{{ path = {path}, max_age = \"{age}\" }}");
         let label = format!("file.{}", note.display());
         let cases = [
             format!(

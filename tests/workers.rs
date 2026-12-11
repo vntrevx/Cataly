@@ -7,6 +7,9 @@
 //! honours the `authorized_keys` line exactly as sshd applies a forced command, so the real
 //! `cataly worker serve` speaks the real stream to the real hub.
 
+// The fake sshd, fake OMP and Tern fixtures here are Unix processes. Native Windows tests
+// exercise the same worker stream and its real private pipe in `worker::link::tests`.
+#![cfg(unix)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

@@ -9,8 +9,12 @@
     clippy::indexing_slicing
 )]
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -28,6 +32,8 @@ pub mod slack;
 pub mod telegram;
 #[path = "../../src/sys/tree.rs"]
 pub mod tree;
+#[cfg(windows)]
+mod windows;
 
 pub const BIN: &str = env!("CARGO_BIN_EXE_cataly");
 
@@ -66,15 +72,19 @@ pub fn output_of(cmd: &mut Command) -> Output {
 pub const ADMISSION: &str = "\n[jobs.test-admission]\nkind = \"pressure\"\nenabled = false\n\
     min_free_memory = 0\nmin_free_disk_gb = 0\n";
 
-/// A fresh path `/tmp/<prefix>-<pid>-<n>`, short because socket paths have a 103-byte limit on
-/// macOS. Whatever an earlier process of the same PID left there is removed.
+/// A fresh path `<temp>/<prefix>-<pid>-<n>`; `/tmp` keeps it under macOS's socket path limit.
+/// Whatever an earlier process of the same PID left there is removed.
 pub fn unique_root(prefix: &str) -> PathBuf {
     static N: AtomicU32 = AtomicU32::new(0);
-    let root = PathBuf::from(format!(
-        "/tmp/{prefix}-{}-{}",
+    let name = format!(
+        "{prefix}-{}-{}",
         std::process::id(),
         N.fetch_add(1, Ordering::Relaxed)
-    ));
+    );
+    #[cfg(unix)]
+    let root = Path::new("/tmp").join(name);
+    #[cfg(windows)]
+    let root = std::env::temp_dir().join(name);
     tree::make_writable_and_remove(&root).unwrap();
     root
 }
@@ -84,14 +94,26 @@ pub struct TempRoot(PathBuf);
 
 impl TempRoot {
     pub fn new(prefix: &str) -> Self {
-        use std::os::unix::fs::DirBuilderExt as _;
         let root = unique_root(prefix);
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&root)
-            .unwrap();
+        create_private_dir(&root);
         Self(root)
     }
+}
+
+/// Creates a sandbox directory as the current user, with owner-only access.
+pub fn create_private_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
+    }
+    #[cfg(windows)]
+    windows::create_private_dir(path);
+}
+
+/// A quoted path suitable for a TOML config, including native Windows separators.
+pub fn toml_path(path: &Path) -> String {
+    serde_json::to_string(path.to_str().unwrap()).unwrap()
 }
 
 impl std::ops::Deref for TempRoot {
@@ -125,6 +147,16 @@ impl TestHub {
 
     pub fn new(config: &str) -> Self {
         let root = unique_root("cy");
+        #[cfg(windows)]
+        {
+            create_private_dir(&root);
+            for dir in [
+                "config", "state", "run", "local", "roaming", "data", "cache", "temp",
+            ] {
+                create_private_dir(&root.join(dir));
+            }
+            create_private_dir(&root.join("config/cataly"));
+        }
         for dir in ["home", "config/cataly", "state", "run"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
@@ -138,7 +170,7 @@ impl TestHub {
     }
 
     pub fn config_path(&self) -> PathBuf {
-        self.root.join("config/cataly/config.toml")
+        self.root.join("config").join("cataly").join("config.toml")
     }
 
     pub fn socket(&self) -> PathBuf {
@@ -149,17 +181,12 @@ impl TestHub {
         self.root.join("state/cataly")
     }
 
-    /// Writes the config file with mode 0600, replacing it. Unless the test names its own
+    /// Replaces the owner-only config file. Unless the test names its own
     /// pressure job, keep the default disabled pressure fixture.
     pub fn write_config(&self, text: &str) {
         let path = self.config_path();
         let _ = std::fs::remove_file(&path);
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .unwrap();
+        let mut f = private_new(&path);
         f.write_all(Self::sandbox_config(text).as_bytes()).unwrap();
     }
 
@@ -179,7 +206,7 @@ impl TestHub {
     }
 
     /// `program` with the sandbox's environment.
-    fn sandboxed(&self, program: &str) -> Command {
+    pub fn sandboxed(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut cmd = Command::new(program);
         cmd.env_clear()
             .env("PATH", path_without_omp())
@@ -187,51 +214,75 @@ impl TestHub {
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("XDG_RUNTIME_DIR", self.root.join("run"));
+        #[cfg(windows)]
+        windows::sandbox_env(&mut cmd, &self.root);
         for (key, value) in &self.env {
             cmd.env(key, value);
         }
         cmd
     }
 
-    /// Links this binary's bridge into the sandbox's OMP agent directory, as an install does: the
-    /// file `cataly extension` prints, under `<root>/bridge`, linked from `extensions/cataly.ts`.
-    /// Returns the link.
+    /// Installs this binary's bridge at the sandbox's `extensions/cataly.ts`, using a Unix
+    /// symlink or a protected Windows file, as the native installs do. Returns its path.
     pub fn link_bridge(&self) -> PathBuf {
-        let printed = self.command(&["extension"]).output().unwrap();
-        assert!(printed.status.success(), "{printed:?}");
-        let file = self.root.join("bridge/cataly.ts");
-        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-        std::fs::write(&file, &printed.stdout).unwrap();
         let agent = self
             .env
             .iter()
             .find(|(k, _)| k == "PI_CODING_AGENT_DIR")
             .map_or_else(|| self.root.join("home/.omp/agent"), |(_, v)| v.clone());
         let link = agent.join("extensions/cataly.ts");
-        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        let extensions = link.parent().unwrap();
+        #[cfg(unix)]
+        std::fs::create_dir_all(extensions).unwrap();
+        #[cfg(windows)]
+        if !extensions.exists() {
+            std::fs::create_dir_all(&agent).unwrap();
+            create_private_dir(extensions);
+        }
+        let printed = self.command(&["extension"]).output().unwrap();
+        assert!(printed.status.success(), "{printed:?}");
+        #[cfg(unix)]
+        let file = {
+            let file = self.root.join("bridge/cataly.ts");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, &printed.stdout).unwrap();
+            file
+        };
         // An installed link (`cataly install` made it) is the real thing; it stays. A link left
         // dangling by an earlier hub of the same agent directory, whose root is gone, is replaced.
         if std::fs::metadata(&link).is_err() {
             let _ = std::fs::remove_file(&link);
+            #[cfg(unix)]
             std::os::unix::fs::symlink(&file, &link).unwrap();
+            #[cfg(windows)]
+            private_new(&link).write_all(&printed.stdout).unwrap();
         }
         link
     }
 
-    /// Starts the hub process after linking the bridge into the sandbox's OMP agent directory
-    /// (DESIGN 12.2 C19: sessions start only with the link in place). A killed test runs no `Drop`,
-    /// so the hub is started by a shell that leaves a poller behind and execs it (same PID): the
-    /// poller sends the hub TERM once this test process is gone, and ends with the hub.
+    /// Starts the hub after installing its bridge in the sandbox's OMP agent directory. On Unix
+    /// a shell poller sends TERM if the test process dies without running `Drop`.
     pub fn spawn_hub(&self) -> Child {
         self.spawn_hub_as(BIN)
     }
 
     fn spawn_hub_as(&self, binary: &str) -> Child {
         self.link_bridge();
-        let watch = "t=$PPID h=$$; (while kill -0 $t && kill -0 $h; do sleep 1; done; kill -TERM $h) \
+        #[cfg(unix)]
+        let mut command = {
+            let watch = "t=$PPID h=$$; (while kill -0 $t && kill -0 $h; do sleep 1; done; kill -TERM $h) \
                      >/dev/null 2>&1 & exec \"$0\" \"$@\"";
-        self.sandboxed("/bin/sh")
-            .args(["-c", watch, binary, "hub"])
+            let mut command = self.sandboxed("/bin/sh");
+            command.args(["-c", watch, binary, "hub"]);
+            command
+        };
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = self.sandboxed(binary);
+            command.arg("hub");
+            command
+        };
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -286,6 +337,7 @@ impl TestHub {
         serde_json::from_slice(&out.stdout).unwrap()
     }
 
+    #[cfg(unix)]
     pub fn try_request(&self, line: &str) -> Option<String> {
         let mut stream = UnixStream::connect(self.socket()).ok()?;
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
@@ -296,6 +348,11 @@ impl TestHub {
         Some(reply)
     }
 
+    #[cfg(windows)]
+    pub fn try_request(&self, line: &str) -> Option<String> {
+        windows::request(self, line, Duration::from_secs(5))
+    }
+
     /// One raw request line, one parsed reply.
     pub fn request(&self, line: &str) -> serde_json::Value {
         serde_json::from_str(&self.try_request(line).expect("no reply")).unwrap()
@@ -304,27 +361,34 @@ impl TestHub {
     /// Calls the owner protocol, including operations that wait for a session to start. A hub that
     /// closes the connection without a reply (a crash point fired) is an error, as the CLI reports it.
     pub fn call(&self, method: &str, params: Value) -> Result<Value, String> {
-        let mut stream = UnixStream::connect(self.socket()).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(240)))
-            .unwrap();
-        stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
         let mut request = json!({"v": 1, "id": 1, "method": method});
         request["params"] = params;
-        writeln!(stream, "{request}").unwrap();
-        let mut line = String::new();
-        match BufReader::new(stream).read_line(&mut line) {
-            Ok(0) => return Err("the hub closed the connection without a reply".into()),
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
-                return Err(format!(
-                    "the hub closed the connection without a reply: {e}"
-                ));
+        #[cfg(unix)]
+        let line = {
+            let mut stream = UnixStream::connect(self.socket()).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(240)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            writeln!(stream, "{request}").unwrap();
+            let mut line = String::new();
+            match BufReader::new(stream).read_line(&mut line) {
+                Ok(0) => return Err("the hub closed the connection without a reply".into()),
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {
+                    return Err(format!(
+                        "the hub closed the connection without a reply: {e}"
+                    ));
+                }
+                Err(e) => panic!("no reply from the hub: {e}"),
             }
-            Err(e) => panic!("no reply from the hub: {e}"),
-        }
+            line
+        };
+        #[cfg(windows)]
+        let line = windows::request(self, &request.to_string(), Duration::from_secs(240))
+            .ok_or("the hub closed the connection without a reply")?;
         let response: Value = serde_json::from_str(&line).unwrap();
         match response.get("ok") {
             Some(value) => Ok(value.clone()),
@@ -332,6 +396,7 @@ impl TestHub {
         }
     }
 
+    #[cfg(unix)]
     pub fn signal(&self, sig: &str) {
         let status = Command::new("kill")
             .args([sig, &self.pid().to_string()])
@@ -340,16 +405,32 @@ impl TestHub {
         assert!(status.success());
     }
 
-    /// Sends TERM and waits for the exit status.
+    /// Requests a graceful stop and waits for the exit status.
     pub fn stop(&mut self) -> std::process::ExitStatus {
+        #[cfg(unix)]
         self.signal("-TERM");
+        #[cfg(windows)]
+        self.request_stop();
         self.wait_exit(Duration::from_secs(20))
     }
 
-    /// Kills the hub with SIGKILL: no clean-up runs.
+    /// Forcibly kills the hub: no clean-up runs.
     pub fn crash(&mut self) {
+        #[cfg(unix)]
         self.signal("-KILL");
+        #[cfg(windows)]
+        self.child.as_mut().unwrap().kill().unwrap();
         self.wait_exit(Duration::from_secs(5));
+    }
+
+    #[cfg(windows)]
+    pub fn request_stop(&self) {
+        let result = self.until(Duration::from_secs(20), || {
+            let reply = self.try_request(r#"{"v":1,"id":1,"method":"hub.stop","params":{}}"#)?;
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            (reply.get("ok").is_some() || reply["err"]["code"] != "busy").then_some(reply)
+        });
+        assert_eq!(result, json!({"v": 1, "id": 1, "ok": {}}));
     }
 
     pub fn wait_exit(&mut self, limit: Duration) -> std::process::ExitStatus {
@@ -419,6 +500,7 @@ impl TestHub {
     /// Copies `tests/support/fake-<name>` to `<root>/bin/<name>` with its data directory
     /// `<root>/bin/<name>-data`, which holds only `owner`: this test process's PID, which work a fake
     /// leaves running (the Tern stand-in's blocks) must not outlive. Returns the executable's path.
+    #[cfg(unix)]
     pub fn install_fake(&self, name: &str) -> PathBuf {
         let source = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/support")
@@ -452,17 +534,13 @@ impl TestHub {
     /// Writes an owner-only file (a token file, for example).
     pub fn private_file(&self, name: &str, text: &str) -> PathBuf {
         let path = self.root.join(name);
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-            .unwrap();
+        let mut f = private_new(&path);
         f.write_all(text.as_bytes()).unwrap();
         path
     }
 
     /// The CLI with `args`, started by a shell that sets `umask` first.
+    #[cfg(unix)]
     pub fn umask_command(&self, umask: &str, args: &[&str]) -> Command {
         let mut cmd = self.sandboxed("/bin/sh");
         cmd.arg("-c")
@@ -475,6 +553,7 @@ impl TestHub {
     /// Runs the CLI with `args` and `umask 0002` on a pseudo-terminal, as the owner does. Each step
     /// waits for its text in the output since the previous step, then runs its action, whose
     /// answer (if any) is typed. Returns the exit status and everything the terminal showed.
+    #[cfg(unix)]
     pub fn pty(
         &self,
         args: &[&str],
@@ -558,6 +637,7 @@ impl TestHub {
 
     /// The process groups the Tern stand-in recorded for its blocks: each wrapper's and its
     /// program's.
+    #[cfg(unix)]
     fn block_groups(&self) -> Vec<u32> {
         let Ok(entries) = std::fs::read_dir(self.root.join("bin/tern-data")) else {
             return Vec::new();
@@ -576,6 +656,7 @@ impl TestHub {
     }
 
     /// Every process whose command line names this sandbox, as `PID command line`.
+    #[cfg(unix)]
     fn sandbox_processes(&self) -> Vec<(u32, String)> {
         let mark = format!("{}/", self.root.display());
         let Ok(out) = Command::new("ps").args(["-A", "-o", "pid=,args="]).output() else {
@@ -595,6 +676,7 @@ impl TestHub {
     /// Ends the Tern stand-in's blocks (TERM to each recorded process group, KILL after 5 s); then
     /// whatever still runs with this sandbox on its command line 2 s later is killed, waited for
     /// (the sandbox is removed next) and returned.
+    #[cfg(unix)]
     fn end_blocks(&self) -> Vec<String> {
         let groups = self.block_groups();
         let signal = |sig: &str| {
@@ -639,14 +721,14 @@ impl TestHub {
     }
 }
 
-/// Stops a still-running hub with TERM first so it closes its OMP children (a KILL would orphan them
-/// with the sandbox as their home), then KILL after 10 s; ends the Tern stand-in's blocks, which
-/// outlive a hub as Tern's do; then removes the whole sandbox, including any OMP agent directory
-/// under it. Runs on test failure too, and then first prints the end of the hub log, so a failure on
-/// CI shows what the hub did. A process still running with the sandbox on its command line fails the
-/// test (it is killed first).
+/// Stops the hub gracefully to let it close its OMP children, and releases the entire sandbox.
+/// Unix also ends the Tern stand-in's blocks and fails on stray processes. On failure the hub log
+/// is printed before cleanup.
 impl Drop for TestHub {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        windows::end_hub(self);
+        #[cfg(unix)]
         if let Some(mut child) = self.child.take() {
             let _ = Command::new("kill")
                 .args(["-TERM", &child.id().to_string()])
@@ -658,6 +740,7 @@ impl Drop for TestHub {
             let _ = child.kill();
             let _ = child.wait();
         }
+        #[cfg(unix)]
         let left = self.end_blocks();
         if std::thread::panicking() {
             let log =
@@ -713,6 +796,7 @@ impl Drop for TestHub {
             }
         }
         tree::release(&self.root);
+        #[cfg(unix)]
         if !left.is_empty() {
             let text = format!("left running after the hub was dropped (killed): {left:?}");
             if std::thread::panicking() {
@@ -765,13 +849,56 @@ fn plain_screen(raw: &str) -> String {
 /// path in `[omp] path`.
 pub fn path_without_omp() -> std::ffi::OsString {
     let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::join_paths(std::env::split_paths(&path).filter(|dir| !dir.join("omp").exists()))
-        .unwrap_or_default()
+    #[cfg(unix)]
+    let names = ["omp"];
+    #[cfg(windows)]
+    let names = ["omp.exe", "omp.cmd", "omp.bat"];
+    std::env::join_paths(
+        std::env::split_paths(&path)
+            .filter(|dir| !names.iter().any(|name| dir.join(name).exists())),
+    )
+    .unwrap_or_default()
 }
 
 /// What every suite that runs stock OMP starts from (`contract_*.rs`).
 pub mod contract {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, ExitStatus};
+
+    #[cfg(unix)]
+    pub type StockChild = std::process::Child;
+    #[cfg(windows)]
+    pub type StockChild = Box<dyn process_wrap::std::ChildWrapper>;
+
+    /// Attach the native fixture to an owned Windows job before it can start descendants.
+    pub fn spawn_stock(command: Command) -> std::io::Result<StockChild> {
+        #[cfg(unix)]
+        {
+            let mut command = command;
+            command.spawn()
+        }
+        #[cfg(windows)]
+        {
+            use process_wrap::std::{CommandWrap, JobObject, KillOnDrop};
+            CommandWrap::from(command)
+                .wrap(KillOnDrop)
+                .wrap(JobObject)
+                .spawn()
+        }
+    }
+
+    pub fn stock_status(child: &mut StockChild) -> std::io::Result<Option<ExitStatus>> {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(status));
+        }
+        #[cfg(windows)]
+        if child.inner_mut().try_wait()?.is_some() {
+            // A standalone fixture is finished when OMP exits; optional helpers may outlive
+            // their parent. Kill only this fixture's descendants and wait for all job handles.
+            child.start_kill()?;
+        }
+        Ok(None)
+    }
 
     /// Whether the suite runs: only with `CATALY_CONTRACT_OMP=1`, and it says so when it does not.
     pub fn enabled() -> bool {
@@ -782,16 +909,48 @@ pub mod contract {
         on
     }
 
-    /// The stock OMP under test: `CATALY_CONTRACT_OMP_PATH`, else the first `omp` on PATH.
+    /// The stock OMP under test: pinned by `CATALY_CONTRACT_OMP_PATH` (required on Windows).
     pub fn installed_omp() -> PathBuf {
         if let Some(path) = std::env::var_os("CATALY_CONTRACT_OMP_PATH") {
-            return PathBuf::from(path);
+            let path = PathBuf::from(path);
+            #[cfg(windows)]
+            assert!(
+                path.is_absolute()
+                    && path.is_file()
+                    && path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
+                "CATALY_CONTRACT_OMP_PATH must select an absolute stock executable: {path:?}"
+            );
+            return path;
         }
-        let path = std::env::var_os("PATH").expect("PATH");
-        std::env::split_paths(&path)
-            .map(|dir| dir.join("omp"))
-            .find(|p| p.is_file())
-            .expect("omp on PATH")
+        #[cfg(windows)]
+        panic!("CATALY_CONTRACT_OMP_PATH must pin the stock Windows executable");
+        #[cfg(unix)]
+        {
+            let path = std::env::var_os("PATH").expect("PATH");
+            std::env::split_paths(&path)
+                .map(|dir| dir.join("omp"))
+                .find(|p| p.is_file())
+                .expect("omp on PATH")
+        }
+    }
+
+    /// Starts stock OMP without provider credentials, but keeps Windows' required OS variables.
+    pub fn stock_command(root: &Path) -> Command {
+        let mut command = Command::new(installed_omp());
+        command.env_clear();
+        #[cfg(windows)]
+        {
+            for name in ["local", "roaming", "temp"] {
+                std::fs::create_dir_all(root.join(name)).unwrap();
+            }
+            super::windows::sandbox_env(&mut command, root);
+            command.env("CATALY_BRIDGE_EXE", super::BIN);
+        }
+        #[cfg(unix)]
+        let _ = root;
+        command
     }
 }
 
@@ -799,16 +958,32 @@ pub mod contract {
 pub type Step<'a> = (&'a str, Box<dyn FnMut() -> Option<String> + 'a>);
 /// A probe job section.
 pub fn probe(name: &str, argv: &str, extra: &str) -> String {
+    #[cfg(unix)]
+    let cwd = PathBuf::from("/");
+    #[cfg(windows)]
+    let cwd = std::env::current_dir().unwrap();
     format!(
-        "[jobs.{name}]\nkind = \"probe\"\nevery = \"1h\"\nargv = {argv}\ncwd = \"/\"\n{extra}\n"
+        "[jobs.{name}]\nkind = \"probe\"\nevery = \"1h\"\nargv = {argv}\ncwd = {}\n{extra}\n",
+        toml_path(&cwd)
     )
 }
+
+#[cfg(unix)]
+fn private_new(path: &Path) -> std::fs::File {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true).mode(0o600);
+    opts.open(path).unwrap()
+}
+
+#[cfg(windows)]
+use windows::private_new;
 
 pub fn exists(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
 /// The lead's side of the bridge, as its OMP extension speaks it, for calls of its tool.
+#[cfg(unix)]
 pub struct LeadBridge {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
@@ -816,6 +991,7 @@ pub struct LeadBridge {
     next: u64,
 }
 
+#[cfg(unix)]
 impl LeadBridge {
     /// Connects as the live lead with the reconnect key its fake bridge got (that bridge's own
     /// hello used the launch token); also returns the hello answer.

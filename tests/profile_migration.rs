@@ -1,6 +1,8 @@
 //! The upgraded hub imports the old profile before its lead can read instructions.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
+// This fixture captures the prompt through a POSIX wrapper around fake OMP.
+#![cfg(unix)]
 
 mod support;
 

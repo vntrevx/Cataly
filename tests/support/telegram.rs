@@ -114,8 +114,8 @@ impl FakeTelegram {
     /// The `[telegram]` section for this fake: owner 7, group -100 with topic 5.
     pub fn config(&self, token_file: &std::path::Path) -> String {
         format!(
-            "[telegram]\ntoken_file = \"{}\"\napi_base = \"{}\"\nowner = 7\ngroup = -100\ntopic = 5\n",
-            token_file.display(),
+            "[telegram]\ntoken_file = {}\napi_base = \"{}\"\nowner = 7\ngroup = -100\ntopic = 5\n",
+            super::toml_path(token_file),
             self.base()
         )
     }

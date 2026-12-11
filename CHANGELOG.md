@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.2.15 (2026-12-11)
+
+### Added
+
+- Native Windows 11 x64 builds, using stock headless OMP without WSL. Use the graphical setup
+  executable, signed PowerShell bootstrap or npm. Native setup adds the command to the user PATH.
+  An opt-in user sign-in entry starts the hub. Tern sessions and
+  isolated empty worker workspaces remain Unix-only.
+- GitHub-hosted Windows CI verifies the native binary, signed installs and stock OMP. The release
+  includes a Windows x64 executable and its dependency notices.
+
 ### Changes
 
 - A second work session opened from an owner message that already has a work session's thread

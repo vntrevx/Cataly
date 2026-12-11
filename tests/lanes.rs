@@ -8,6 +8,8 @@
     clippy::panic,
     clippy::indexing_slicing
 )]
+// These lane scenarios use the POSIX fake OMP engine and Unix bridge/PTY fixtures.
+#![cfg(unix)]
 
 mod support;
 
@@ -1577,7 +1579,15 @@ fn waiting_lane_gets_the_answer(config: &str) {
             .filter(|e| e["text"].as_str().unwrap().contains("다시 이어 갑니다"))
             .count()
     };
-    assert_eq!(resumed(), 1);
+    // OMP can update its transcript before Cataly finishes persisting the resume notice.
+    let expect_resumed = |count| {
+        let observed = hub.until(WAIT, || {
+            let seen = resumed();
+            (seen >= count).then_some(seen)
+        });
+        assert_eq!(observed, count);
+    };
+    expect_resumed(1);
     // The lead's message does the same.
     set_goal_in_a_turn("paused");
     lane(
@@ -1590,7 +1600,7 @@ fn waiting_lane_gets_the_answer(config: &str) {
         session_file().contains("the owner picked A").then_some(())
     });
     assert_eq!(goal(&hub, &rec["session_id"]), "active");
-    assert_eq!(resumed(), 2);
+    expect_resumed(2);
     // A goal blocked by its budget is not the lane's to lift: the message waits and the lead
     // hears why.
     set_goal_in_a_turn("budget-limited");
@@ -3209,13 +3219,18 @@ fn restart_follow_up_to_origin(explicit: Option<&str>) {
     assert_eq!(resumed["session"], *session);
     let event = restart_event_after(&hub, &first);
     assert_eq!(event["urgent"], false, "the follow-up is the only wake");
-    let (file, transcript) = lead_received(&hub, follow_up);
+    let marker = "[restart follow-up]";
+    let (file, transcript) = lead_received(&hub, marker);
     let prompt = transcript
         .lines()
-        .find(|line| line.contains(follow_up))
+        .find(|line| line.contains(marker))
         .unwrap();
     assert!(prompt.contains(&reference), "{prompt}");
-    assert_eq!(prompt.matches(follow_up).count(), 1);
+    assert_eq!(
+        prompt.matches(&format!("Follow-up: {follow_up}")).count(),
+        1,
+        "{prompt}"
+    );
     let after = record(&hub, "parked");
     assert_eq!(after["live"], false, "{after}");
     assert_eq!(after["state"], parked["state"], "{after}");
@@ -3233,7 +3248,8 @@ fn restart_follow_up_to_origin(explicit: Option<&str>) {
     };
     recover_lost_restart_result_receipt(&fake, &mut hub, bridge, session, source, answer(&result));
     let transcript = std::fs::read_to_string(file).unwrap();
-    assert_eq!(transcript.matches(follow_up).count(), 1, "{transcript}");
+    // Later service boots can independently ask for a work status check.
+    assert_eq!(transcript.matches(marker).count(), 1, "{transcript}");
     let replies: Vec<Value> = fake
         .bot_messages(CH)
         .into_iter()

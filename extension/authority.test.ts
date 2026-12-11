@@ -61,7 +61,7 @@ test("a subagent of an accepted session whose hub gives no verdict runs no shell
 	expect(sent.length).toBe(0);
 });
 
-test("the bridge connects only through the user's own private socket directory", async () => {
+test.skipIf(process.platform === "win32")("the bridge connects only through the user's own private socket directory", async () => {
 	const root = mkdtempSync(join(tmpdir(), "cataly-bridge-"));
 	try {
 		const uid = process.getuid?.() ?? -1;
@@ -91,7 +91,7 @@ test("the bridge connects only through the user's own private socket directory",
 	}
 });
 
-test("a character the hub's bytes split across two socket reads arrives whole", async () => {
+test.skipIf(process.platform === "win32")("a character the hub's bytes split across two socket reads arrives whole", async () => {
 	const root = mkdtempSync(join(tmpdir(), "cataly-bridge-"));
 	try {
 		const dir = join(root, "run");

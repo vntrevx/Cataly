@@ -98,16 +98,37 @@ pub(crate) fn resolve(setting: &str) -> Option<PathBuf> {
 pub(crate) fn resolve_with_path(setting: &str, path: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
     let candidate = Path::new(setting);
     if candidate.is_absolute() {
-        return candidate.is_file().then(|| candidate.to_path_buf());
+        return configured_file(candidate);
     }
-    std::env::split_paths(path?)
-        .map(|dir| dir.join(setting))
-        .find(|p| is_executable(p))
+    std::env::split_paths(path?).find_map(|dir| path_executable(&dir.join(setting)))
 }
 
-fn is_executable(path: &Path) -> bool {
+#[cfg(unix)]
+fn configured_file(path: &Path) -> Option<PathBuf> {
+    path.is_file().then(|| path.to_path_buf())
+}
+
+#[cfg(unix)]
+fn path_executable(path: &Path) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    std::fs::metadata(path)
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .then(|| path.to_path_buf())
+}
+
+#[cfg(windows)]
+fn configured_file(path: &Path) -> Option<PathBuf> {
+    path_executable(path)
+}
+
+#[cfg(windows)]
+fn path_executable(path: &Path) -> Option<PathBuf> {
+    let exe = match path.extension().and_then(std::ffi::OsStr::to_str) {
+        None => path.with_extension("exe"),
+        Some(ext) if ext.eq_ignore_ascii_case("exe") => path.to_path_buf(),
+        _ => return None,
+    };
+    exe.is_file().then_some(exe)
 }
 
 /// What identifies the executable on disk.
@@ -249,10 +270,20 @@ mod tests {
     #[test]
     fn resolves_absolute_paths_and_names_on_path() {
         assert!(resolve("/nonexistent/omp").is_none());
+        #[cfg(unix)]
         assert!(resolve("sh").is_some());
+        #[cfg(windows)]
+        {
+            let dir = crate::sys::fs::tests::scratch("omp-exe");
+            let omp = dir.join("omp.exe");
+            std::fs::File::create(&omp).unwrap();
+            assert_eq!(resolve_with_path("omp", Some(dir.as_os_str())), Some(omp));
+            assert!(resolve_with_path("omp.cmd", Some(dir.as_os_str())).is_none());
+        }
         assert!(resolve("cataly-no-such-tool").is_none());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn launched_omp_child_keeps_absolute_xdg_homes() {
         use crate::sys::command::{KILL_GRACE, Output, Spec, run};

@@ -443,15 +443,29 @@ fn start_run(ctx: &Arc<Ctx>, job: &Arc<Job>, scheduled_ms: i64, consume: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::file::toml_string;
     use crate::jobs::cron::parse;
     use crate::jobs::tests::ctx_with;
 
+    #[cfg(unix)]
+    const SUCCESS: &[&str] = &["true"];
+    #[cfg(windows)]
+    const SUCCESS: &[&str] = &["cmd.exe", "/d", "/c", "exit /b 0"];
+
+    fn command(cwd: &std::path::Path, args: &[&str]) -> String {
+        let args: Vec<_> = args.iter().map(|arg| toml_string(arg)).collect();
+        format!(
+            "argv = [{}]\ncwd = {}\n",
+            args.join(", "),
+            toml_string(&cwd.to_string_lossy())
+        )
+    }
+
     #[tokio::test]
     async fn interval_run_is_not_requeued_by_refresh_or_reload() {
+        let cmd = command(&std::env::current_dir().unwrap(), SUCCESS);
         for kind in ["probe", "items"] {
-            let cfg = format!(
-                "[jobs.p]\nkind = \"{kind}\"\nevery = \"1h\"\nargv = [\"true\"]\ncwd = \"/\"\n"
-            );
+            let cfg = format!("[jobs.p]\nkind = \"{kind}\"\nevery = \"1h\"\n{cmd}");
             let (ctx, _stop, _dir) = ctx_with(&cfg, "sched-refresh");
             // Keep the scheduled run in flight until refresh and reload have both completed.
             let slots = ctx
@@ -528,13 +542,17 @@ mod tests {
     #[tokio::test]
     async fn owner_commit_is_the_crash_boundary() {
         use crate::jobs::tests::ctx_in;
+        #[cfg(unix)]
         use std::os::unix::process::ExitStatusExt;
         let config = |dir: &std::path::Path| {
-            format!(
-                "[jobs.mail]\nkind = \"items\"\ncwd = \"{}\"\n\
-                 argv = [\"sh\", \"-c\", \"echo run >> runs; exit 1\"]\n",
-                dir.display()
-            )
+            #[cfg(unix)]
+            let cmd = command(dir, &["sh", "-c", "echo run >> runs; exit 1"]);
+            #[cfg(windows)]
+            let cmd = command(
+                dir,
+                &["cmd.exe", "/d", "/c", "echo run >> runs & exit /b 1"],
+            );
+            format!("[jobs.mail]\nkind = \"items\"\n{cmd}")
         };
         if let Ok(dir) = std::env::var("CATALY_OWNER_CRASH_DIR") {
             let dir = std::path::PathBuf::from(dir);
@@ -559,7 +577,10 @@ mod tests {
                 .env("CATALY_FAULT", fault)
                 .status()
                 .unwrap();
+            #[cfg(unix)]
             assert_eq!(status.signal(), Some(6), "the fault aborted the child");
+            #[cfg(windows)]
+            assert!(!status.success(), "the fault aborted the child");
             let runs = || {
                 std::fs::read_to_string(dir.join("runs"))
                     .unwrap()
@@ -567,8 +588,12 @@ mod tests {
                     .count()
             };
             assert_eq!(runs(), 1, "the child completed the command");
-            let (store, _writer) =
-                crate::store::Store::open(&dir.join("cataly.db"), &dir.join("backup")).unwrap();
+            let (store, _writer) = crate::store::Store::open_in_scratch(
+                &dir,
+                &dir.join("cataly.db"),
+                &dir.join("backup"),
+            )
+            .unwrap();
             let (ctx, _stop) = ctx_in(store, &dir, &config(&dir));
             let committed = fault == "after_owner_commit";
             let (memory, events, row) = ctx
@@ -604,8 +629,9 @@ mod tests {
     /// Reschedules of a job with a far due time leave no pile of superseded heap entries.
     #[tokio::test]
     async fn superseded_due_times_are_dropped() {
-        let cfg = "[jobs.m]\nkind = \"cron\"\ncron = \"0 3 1 * *\"\nzone = \"UTC\"\nargv = [\"true\"]\ncwd = \"/\"\n";
-        let (ctx, _stop, _dir) = ctx_with(cfg, "sched-heap");
+        let cmd = command(&std::env::current_dir().unwrap(), SUCCESS);
+        let cfg = format!("[jobs.m]\nkind = \"cron\"\ncron = \"0 3 1 * *\"\nzone = \"UTC\"\n{cmd}");
+        let (ctx, _stop, _dir) = ctx_with(&cfg, "sched-heap");
         let job = Arc::clone(&ctx.config.borrow().jobs["m"]);
         let mut sched = Sched::default();
         for n in 0..1000 {
@@ -705,8 +731,13 @@ mod tests {
     #[tokio::test]
     async fn one_shot_is_consumed_before_it_runs() {
         let at = Timestamp::from_millisecond(now_ms() + 200).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        #[cfg(unix)]
+        let cmd = command(&cwd, &["sh", "-c", "sleep 0.5"]);
+        #[cfg(windows)]
+        let cmd = command(&cwd, &["ping.exe", "-n", "2", "127.0.0.1"]);
         let cfg = format!(
-            "[jobs.o]\nkind = \"once\"\nat = \"{}\"\nargv = [\"sh\", \"-c\", \"sleep 0.5\"]\ncwd = \"/\"\n",
+            "[jobs.o]\nkind = \"once\"\nat = \"{}\"\n{cmd}",
             at.strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
         );
         let (ctx, stop, _dir) = ctx_with(&cfg, "sched-once");
@@ -736,9 +767,8 @@ mod tests {
 
     #[tokio::test]
     async fn consumed_one_shot_stays_consumed_across_edits() {
-        let job = |name: &str, trigger: &str| {
-            format!("[jobs.{name}]\n{trigger}\nargv = [\"true\"]\ncwd = \"/\"\n")
-        };
+        let cmd = command(&std::env::current_dir().unwrap(), SUCCESS);
+        let job = |name: &str, trigger: &str| format!("[jobs.{name}]\n{trigger}\n{cmd}");
         let missed = "kind = \"once\"\nat = \"2020-01-01T00:00:00Z\"";
         let pending = "kind = \"once\"\nat = \"2030-01-01T00:00:00Z\"";
         let edited = "kind = \"once\"\nat = \"2031-01-01T00:00:00Z\"";
@@ -800,9 +830,17 @@ mod tests {
 
     #[tokio::test]
     async fn late_one_shot_is_skipped_and_probe_runs_at_creation() {
-        let cfg = "[jobs.o]\nkind = \"once\"\nat = \"2020-01-01T00:00:00Z\"\nargv = [\"true\"]\ncwd = \"/\"\n\
-                   [jobs.p]\nkind = \"probe\"\nevery = \"1h\"\nargv = [\"echo\", \"x\"]\ncwd = \"/\"\n";
-        let (ctx, stop, _dir) = ctx_with(cfg, "sched-late");
+        let cwd = std::env::current_dir().unwrap();
+        let once = command(&cwd, SUCCESS);
+        #[cfg(unix)]
+        let probe = command(&cwd, &["echo", "x"]);
+        #[cfg(windows)]
+        let probe = command(&cwd, &["cmd.exe", "/d", "/c", "echo x"]);
+        let cfg = format!(
+            "[jobs.o]\nkind = \"once\"\nat = \"2020-01-01T00:00:00Z\"\n{once}\
+             [jobs.p]\nkind = \"probe\"\nevery = \"1h\"\n{probe}"
+        );
+        let (ctx, stop, _dir) = ctx_with(&cfg, "sched-late");
         let before = now_ms();
         let task = tokio::spawn(scheduler(Arc::clone(&ctx)));
         let mut kinds = Vec::new();

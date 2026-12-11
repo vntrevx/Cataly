@@ -4,6 +4,10 @@ import { expect, spyOn, test } from "bun:test";
 import { bridge, type Bridge, type Deps, socketPath, type Wire } from "./cataly";
 import { ctxOf, fakePi, laneCtx, laneHub } from "./fakes";
 
+// Switches with a saved branch use OMP's real journal reader even with a fake hub. Load it
+// before any test starts so the cold dependency load on Windows isn't part of a test deadline.
+await import("@oh-my-pi/pi-coding-agent/session/session-context");
+
 /** A fake hub: answers hello with `role`, tools with an echo, stop with a reminder. */
 function fakeHub(role: string, sent: any[], connects: { n: number }): Deps["connect"] {
 	return async (_path, onLine, _onClose): Promise<Wire> => {
@@ -528,17 +532,22 @@ test("the offline event budget counts UTF-8 bytes and replays the newest suffix"
 });
 
 test("the socket path follows the hub's rule", () => {
-	const path = (env: Deps["env"]) => socketPath({ env, connect: fakeHub("x", [], { n: 0 }), uid: () => 7 });
-	const fallback = "/tmp/cataly-7/hub.sock";
-	expect(path({})).toBe(fallback);
-	expect(path({ XDG_RUNTIME_DIR: "relative" })).toBe(fallback);
-	expect(path({ CATALY_SOCKET: "relative", XDG_RUNTIME_DIR: "/run/user/1/" })).toBe("/run/user/1/cataly/hub.sock");
-	expect(path({ CATALY_SOCKET: "/explicit.sock", XDG_RUNTIME_DIR: "/run" })).toBe("/explicit.sock");
-	const max = process.platform === "darwin" ? 103 : 107;
-	const prefix = "/한";
-	const dir = prefix + "a".repeat(max - Buffer.byteLength(`${prefix}/cataly/hub.sock`));
-	expect(path({ XDG_RUNTIME_DIR: dir })).toBe(`${dir}/cataly/hub.sock`);
-	expect(path({ XDG_RUNTIME_DIR: dir + "a" })).toBe(fallback);
+	const path = (env: Deps["env"], platform: NodeJS.Platform) =>
+		socketPath({ env, connect: fakeHub("x", [], { n: 0 }), uid: () => 7 }, platform);
+	for (const platform of ["linux", "darwin"] as const) {
+		const fallback = "/tmp/cataly-7/hub.sock";
+		expect(path({}, platform)).toBe(fallback);
+		expect(path({ XDG_RUNTIME_DIR: "relative" }, platform)).toBe(fallback);
+		expect(path({ CATALY_SOCKET: "relative", XDG_RUNTIME_DIR: "/run/user/1/" }, platform)).toBe("/run/user/1/cataly/hub.sock");
+		expect(path({ CATALY_SOCKET: "/explicit.sock", XDG_RUNTIME_DIR: "/run" }, platform)).toBe("/explicit.sock");
+		const max = platform === "darwin" ? 103 : 107;
+		const prefix = "/한";
+		const dir = prefix + "a".repeat(max - Buffer.byteLength(`${prefix}/cataly/hub.sock`));
+		expect(path({ XDG_RUNTIME_DIR: dir }, platform)).toBe(`${dir}/cataly/hub.sock`);
+		expect(path({ XDG_RUNTIME_DIR: dir + "a" }, platform)).toBe(fallback);
+	}
+	expect(path({ XDG_RUNTIME_DIR: "C:\\ignored" }, "win32")).toBe("");
+	expect(path({ CATALY_SOCKET: "C:\\한글\\hub.sock" }, "win32")).toBe("C:\\한글\\hub.sock");
 });
 
 test("a lane gets its tool, its shell veto fails closed, and the model barrier allows only the pin or the announced fallback", async () => {

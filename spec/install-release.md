@@ -9,12 +9,19 @@ How the product reaches a user's machine and stays current. Three audiences:
 - The **owner** installs the product once, checks for and installs new versions, and rolls back a bad one.
 - The **maintainer** cuts a release from a tagged commit and publishes it on GitHub.
 - **CI** proves, for every change and every release, that the product builds the same bytes twice, works against
-  the OMP releases it claims to support, and installs, updates and rolls back cleanly on both release targets.
+  the OMP releases it claims to support, and installs, updates and rolls back cleanly on its release targets.
 
 The new product is one Rust binary (the daemon and its command line) plus one small TypeScript extension file that
-OMP loads. A release therefore carries two files per target, not a source tree. Release targets are linux-x64 and
-darwin-arm64 only. There is no patched OMP, no bundled script runtime and no dependency cache: OMP is installed and
+OMP loads. A release therefore carries a binary per target and a shared extension, not a source tree.
+Release targets are linux-x64, linux-arm64, darwin-arm64, darwin-x64 and windows-x64. There is no patched OMP,
+no bundled script runtime and no dependency cache: OMP is installed and
 updated by the owner with OMP's own tools.
+
+On Windows the native setup wizard embeds `install.ps1`, which also works on its own for scripts.
+It verifies the same signed manifest before invoking `cataly.exe install`; the default adds
+the installed command directory to the user PATH. The installer switches a write-through `current` record instead of using
+symlinks and reconciles the private bridge file on recovery. The optional user sign-in entry
+starts the hub but does not supervise it.
 
 Installing never starts anything. It does not start the daemon, write configuration, enable a service, touch OMP's
 configuration or executable, or contact a messenger. Configuration writing belongs to the setup capability in the

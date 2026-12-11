@@ -9,6 +9,7 @@
 
 mod support;
 
+#[cfg(unix)]
 #[path = "hub/bridge.rs"]
 mod bridge;
 
@@ -16,7 +17,9 @@ use std::io::{BufRead, BufReader};
 use std::process::Stdio;
 use std::time::Duration;
 
-use support::{TestHub, exists, probe};
+#[cfg(unix)]
+use support::exists;
+use support::{TestHub, probe};
 
 #[test]
 fn second_hub_names_the_first_and_stale_socket_is_replaced() {
@@ -26,24 +29,39 @@ fn second_hub_names_the_first_and_stale_socket_is_replaced() {
     let second = hub.cli(&["hub"]);
     assert_eq!(second.status.code(), Some(4));
     let err = String::from_utf8_lossy(&second.stderr);
+    #[cfg(unix)]
     assert!(
         err.contains(&format!("already running (pid {first}")),
         "{err}"
     );
+    #[cfg(windows)]
+    assert!(err.contains("already running (another process"), "{err}");
     assert_eq!(
         hub.json(&["status", "--json"])["pid"],
         first,
         "the first hub keeps serving"
     );
 
-    // A killed hub leaves its socket file behind; the next start replaces it.
+    // A killed hub releases its endpoint; on Unix the next start also replaces the stale file.
     hub.crash();
+    #[cfg(unix)]
     assert!(exists(&hub.socket()));
+    #[cfg(windows)]
+    assert!(
+        hub.try_request(r#"{"v":1,"id":1,"method":"status"}"#)
+            .is_none()
+    );
     hub.start();
     assert_ne!(hub.pid(), first);
     assert_eq!(hub.json(&["status", "--json"])["pid"], hub.pid());
     assert!(hub.stop().success());
+    #[cfg(unix)]
     assert!(!exists(&hub.socket()), "a clean stop removes the socket");
+    #[cfg(windows)]
+    assert!(
+        hub.try_request(r#"{"v":1,"id":1,"method":"status"}"#)
+            .is_none()
+    );
 }
 
 #[test]
@@ -66,6 +84,13 @@ fn protocol_version_mismatch_and_unknown_method() {
     let reply = hub.request(r#"{"v":1,"id":7,"method":"status","future_field":true}"#);
     assert_eq!(reply["id"], 7, "unknown fields are ignored");
     assert!(reply["ok"]["pid"].is_number());
+    #[cfg(unix)]
+    oversized_request_is_refused(&hub);
+    hub.stop();
+}
+
+#[cfg(unix)]
+fn oversized_request_is_refused(hub: &TestHub) {
     // An oversized line gets an error reply and the connection is closed.
     let big = format!(
         "{{\"v\":1,\"id\":8,\"method\":\"status\",\"pad\":\"{}\"}}\n",
@@ -85,7 +110,6 @@ fn protocol_version_mismatch_and_unknown_method() {
     let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
     assert_eq!(reply["err"]["code"], "bad_request");
     sender.join().unwrap();
-    hub.stop();
 }
 
 #[test]
@@ -210,7 +234,11 @@ fn cli_help_only_advertises_the_canonical_spellings() {
 
 #[test]
 fn invalid_config_is_refused_with_its_path_and_the_previous_stays() {
-    let good = probe("watch", r#"["echo", "up"]"#, "");
+    #[cfg(unix)]
+    let argv = r#"["echo", "up"]"#;
+    #[cfg(windows)]
+    let argv = r#"["bun", "-e", "console.log('up')"]"#;
+    let good = probe("watch", argv, "");
     let mut hub = TestHub::new(&good);
     hub.start();
     let cases = [
@@ -304,19 +332,33 @@ fn config_check_reads_a_given_file() {
             .contains(&format!("{file_arg}: file does not exist"))
     );
 
-    std::fs::write(&file, "[jobs.x]\nkind = \"cron\"\ncron = \"0 9 * * mon\"\nzone = \"Europe/Berlin\"\nargv = [\"true\"]\ncwd = \"/\"\n").unwrap();
-    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+    #[cfg(unix)]
+    let cwd = serde_json::json!("/");
+    #[cfg(windows)]
+    let cwd = support::toml_path(&hub.root);
+    hub.private_file(
+        "candidate.toml",
+        &format!(
+            "[jobs.x]\nkind = \"cron\"\ncron = \"0 9 * * mon\"\nzone = \"Europe/Berlin\"\nargv = [\"true\"]\ncwd = {cwd}\n"
+        ),
+    );
     let v = hub.json(&["config", "check", "--file", file_arg, "--json"]);
     assert_eq!(
         (v["valid"].as_bool(), v["jobs"].as_u64()),
         (Some(true), Some(1))
     );
-    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
-    let loose = hub.cli(&["config", "check", "--file", file_arg]);
-    assert_eq!(loose.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&loose.stderr).contains("group or other users have access"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
 
-    std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let loose = hub.cli(&["config", "check", "--file", file_arg]);
+        assert_eq!(loose.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&loose.stderr).contains("group or other users have access")
+        );
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     std::fs::write(&file, "[hub]\nlog_level = \"loud\"\n").unwrap();
     let invalid = hub.cli(&["config", "check", "--file", file_arg, "--json"]);
     assert_eq!(invalid.status.code(), Some(1));
@@ -332,7 +374,10 @@ fn config_check_reads_a_given_file() {
 /// in, that voice stays off (plan §5 release rules).
 #[test]
 fn a_real_0_2_6_config_still_passes_config_check() {
-    let hub = TestHub::new(include_str!("support/config-0.2.6.toml"));
+    let config = include_str!("support/config-0.2.6.toml");
+    #[cfg(windows)]
+    let config = &config.replace("/home/owner", "C:/Users/owner");
+    let hub = TestHub::new(config);
     let check = hub.json(&["config", "check", "--json"]);
     assert_eq!(
         (check["valid"].as_bool(), check["jobs"].as_u64()),
@@ -360,7 +405,11 @@ fn a_real_0_2_6_config_still_passes_config_check() {
 
 #[test]
 fn events_since_and_follow() {
-    let mut hub = TestHub::new(&probe("p", r#"["echo", "hello"]"#, ""));
+    #[cfg(unix)]
+    let argv = r#"["echo", "hello"]"#;
+    #[cfg(windows)]
+    let argv = r#"["bun", "-e", "process.stdout.write('hello\\n')"]"#;
+    let mut hub = TestHub::new(&probe("p", argv, ""));
     hub.start();
     // The primed probe fires once, and recovery emits its own startup event. Wait for both
     // before following, so the dry run below is the first new event. The primed run appends its
@@ -449,6 +498,7 @@ fn events_since_and_follow() {
 }
 
 #[test]
+#[cfg(unix)]
 fn events_follow_since_empty_history_preserves_racing_live_events() {
     use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt;
@@ -532,6 +582,7 @@ fn events_follow_since_empty_history_preserves_racing_live_events() {
 }
 
 #[test]
+#[cfg(unix)]
 fn events_prints_byte_limit_continuation_without_changing_json_lines() {
     use std::io::Write as _;
     use std::os::unix::fs::PermissionsExt;
@@ -601,6 +652,7 @@ fn events_prints_byte_limit_continuation_without_changing_json_lines() {
 }
 
 #[test]
+#[cfg(unix)]
 fn owner_only_files_and_directories() {
     use std::os::unix::fs::PermissionsExt;
     let mut hub = TestHub::new("");
@@ -686,12 +738,16 @@ fn setup_sets_the_chat_model_and_cwd() {
             .clone()
     };
     assert_eq!(model(&preview)["value"], "-");
+    #[cfg(unix)]
+    let cwd = "/srv/work";
+    #[cfg(windows)]
+    let cwd = hub.root.to_str().unwrap();
     let args = [
         "setup",
         "--model",
         "anthropic/claude-opus-5-5",
         "--cwd",
-        "/srv/work",
+        cwd,
         "--backup",
         "off",
         "--json",
@@ -710,7 +766,7 @@ fn setup_sets_the_chat_model_and_cwd() {
         config["cataly"]["model"].as_str(),
         Some("anthropic/claude-opus-5-5")
     );
-    assert_eq!(config["cataly"]["cwd"].as_str(), Some("/srv/work"));
+    assert_eq!(config["cataly"]["cwd"].as_str(), Some(cwd));
     let check = hub.cli(&["config", "check"]);
     assert!(
         check.status.success(),

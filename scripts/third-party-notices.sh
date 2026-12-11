@@ -40,8 +40,9 @@ crates="$(printf '%s' "$meta" | jq -r '
 	walk_ids($ws; {}) as $reached
 	| .packages[]
 	| select($reached[.id] and ((.id as $i | $ws | index($i)) | not))
-	| [.name, .version, (.license // "see licence files"), (.manifest_path | sub("/Cargo.toml$"; ""))]
-	| @tsv' | sort -t "$(printf '\t')" -k1,1 -k2,2V)"
+	| [.name, .version, (.license // "see licence files"),
+	   (.manifest_path | gsub("\\\\"; "/") | sub("/Cargo.toml$"; ""))]
+	| @tsv' | awk '{ sub(/\r$/, ""); print }' | sort -t "$(printf '\t')" -k1,1 -k2,2V)"
 
 tmp="$(mktemp "${out}.XXXXXX")"
 trap 'rm -f "$tmp"' EXIT

@@ -301,11 +301,10 @@ impl Headless {
                     return Err(StartError::Refused(error.to_string()));
                 }
             };
-        // Its shell and tools act in this session's role on the control socket (DESIGN 8).
-        if let Some(pid) = child.pid() {
-            self.links.adopt(pid, &spec.handle, spec.role);
-        }
-        if let Err(detail) = ownership.spawned(child.pid()).await {
+        if let Err(detail) = self
+            .register_local_process(&ownership, child.pid(), &spec)
+            .await
+        {
             return Err(local_cleanup::finish(
                 child,
                 &ownership,
@@ -355,6 +354,29 @@ impl Headless {
             .map(|p| p.path);
         let settings = self.settings(deadline, cancel, Some(ownership), package);
         Session::bind(rpc, rx, Proc::Child(Box::new(child)), spec, settings).await
+    }
+
+    /// A hosted process and its descendants remain in their session's role on the control pipe.
+    async fn register_local_process(
+        &self,
+        ownership: &super::lead::ownership::Ownership,
+        pid: Option<u32>,
+        spec: &StartSpec,
+    ) -> Result<(), String> {
+        #[cfg(unix)]
+        if let Some(pid) = pid {
+            self.links.adopt(pid, &spec.handle, spec.role);
+        }
+        ownership.spawned(pid).await?;
+        #[cfg(windows)]
+        {
+            let (pid, birth) = ownership
+                .born()
+                .ok_or("OMP process identity could not be verified")?;
+            self.links
+                .adopt_instance(pid, Some(birth), &spec.handle, spec.role);
+        }
+        Ok(())
     }
 
     /// The same start on a worker (design 2.1): its own OMP, spawned over the worker stream for the
@@ -549,11 +571,12 @@ impl Headless {
                 .await
                 .map_err(refused)?;
         }
-        let root = PathBuf::from(&link.hello.root);
         // The overlay and instructions go to the worker root's `settings`, under the same names.
         let there = |local: &Path| {
-            root.join("settings")
-                .join(local.file_name().unwrap_or_default())
+            link.root_path(&[
+                std::ffi::OsStr::new("settings"),
+                local.file_name().unwrap_or_default(),
+            ])
         };
         let role = spec.tool_role();
         let overlay = crate::omp::launch::overlay_path(&self.state, role);
@@ -580,21 +603,11 @@ impl Headless {
         }
         let target = match &spec.target {
             Target::Fresh(dir) => {
-                let remote = root
-                    .join("sessions")
-                    .join(dir.file_name().unwrap_or_default());
-                // The transcript check refuses a folder open to the group, so the folder (and a
-                // missing `sessions` above it) is made owner-only whatever the worker's umask is.
-                let mkdir = [
-                    "sh".to_string(),
-                    "-c".into(),
-                    "umask 077 && exec mkdir -p -- \"$1\"".into(),
-                    "sh".into(),
-                    remote.display().to_string(),
-                ];
-                link.exec(&mkdir, None, &[], Duration::from_secs(10))
-                    .await
-                    .map_err(refused)?;
+                let remote = link.root_path(&[
+                    std::ffi::OsStr::new("sessions"),
+                    dir.file_name().unwrap_or_default(),
+                ]);
+                link.create_session_dir(&remote).await.map_err(refused)?;
                 Target::Fresh(remote)
             }
             Target::Resume(file) => match crate::worker::split_remote(file) {
@@ -1797,6 +1810,7 @@ impl Inner {
                 let (how, detail) = match (step, exit) {
                     (Step::Input, Exit::Code(0)) => (how.to_string(), detail),
                     (Step::Input, exit) => ("exited".into(), Some(format!("{exit:?}"))),
+                    #[cfg(unix)]
                     (Step::Term, exit) => ("term".into(), Some(format!("needed TERM ({exit:?})"))),
                     (Step::Kill, exit) => ("kill".into(), Some(format!("needed KILL ({exit:?})"))),
                 };
@@ -2718,6 +2732,7 @@ mod tests {
 
     /// A remote session's OMP counts as ended only by the worker's acknowledgement of its reap; a
     /// disconnect before it stays unknown, and is not taken for a timeout needing KILL.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_remote_stop_is_proven_only_by_the_workers_acknowledgement() {
         use crate::worker::attempt::{AttemptState, Reaped};

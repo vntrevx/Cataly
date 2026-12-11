@@ -18,6 +18,8 @@
     clippy::cast_precision_loss,
     clippy::print_stdout
 )]
+// The soak workload uses POSIX fake OMP/gh and a Unix bridge stream.
+#![cfg(unix)]
 
 mod support;
 

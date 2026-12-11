@@ -50,6 +50,9 @@ pub struct FakeModel {
     arrivals: Arc<Mutex<Vec<Instant>>>,
 }
 
+/// An optional turn script sees the latest user text and wire request and can choose a tool call.
+type ToolScript = Arc<dyn Fn(&str, &Value) -> Option<(&'static str, Value)> + Send + Sync>;
+
 /// Holds the `held` model's first response until the test releases it.
 #[derive(Default)]
 pub struct ModelHold {
@@ -85,6 +88,16 @@ impl FakeModel {
     }
 
     pub fn start_with_hold(hold: Option<Arc<ModelHold>>) -> Self {
+        Self::serve(hold, None)
+    }
+
+    pub fn start_with_tools(
+        script: impl Fn(&str, &Value) -> Option<(&'static str, Value)> + Send + Sync + 'static,
+    ) -> Self {
+        Self::serve(None, Some(Arc::new(script)))
+    }
+
+    fn serve(hold: Option<Arc<ModelHold>>, script: Option<ToolScript>) -> Self {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -109,9 +122,11 @@ impl FakeModel {
                     };
                     let records = records.clone();
                     let hold = hold.clone();
+                    let script = script.clone();
                     tokio::spawn(async move {
-                        let service =
-                            service_fn(move |req| answer(req, records.clone(), hold.clone()));
+                        let service = service_fn(move |req| {
+                            answer(req, records.clone(), hold.clone(), script.clone())
+                        });
                         let _ = hyper::server::conn::http1::Builder::new()
                             .serve_connection(TokioIo::new(stream), service)
                             .await;
@@ -228,6 +243,7 @@ async fn answer(
     req: Request<Incoming>,
     (seen, bodies, arrivals): Records,
     hold: Option<Arc<ModelHold>>,
+    script: Option<ToolScript>,
 ) -> Result<Response<ChannelBody>, Infallible> {
     let arrived = Instant::now();
     // OMP's model discovery (`GET`, sent during these sessions by OMP 19.4.2) is no model request:
@@ -280,12 +296,7 @@ async fn answer(
         }
         let role = json!({"role": "assistant", "content": ""});
         let _ = tx.send(chunk(&model, &role, None)).await;
-        if let Some((name, args)) = text
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("CALL "))
-            .and_then(|rest| rest.split_once(' '))
-            .filter(|_| !after_tool)
-        {
+        if let Some((name, args)) = named_tool(&text, &body, after_tool, script) {
             let id = format!("call_named_{number}");
             let call = json!({"tool_calls": [{"index": 0, "id": id, "type": "function",
                 "function": {"name": name, "arguments": args}}]});
@@ -327,4 +338,20 @@ async fn answer(
         .header("content-type", "text/event-stream")
         .body(ChannelBody(rx))
         .unwrap())
+}
+
+fn named_tool(
+    text: &str,
+    body: &Value,
+    after_tool: bool,
+    script: Option<ToolScript>,
+) -> Option<(String, String)> {
+    if let Some((name, args)) = script.and_then(|script| script(text, body)) {
+        return Some((name.to_owned(), args.to_string()));
+    }
+    text.lines()
+        .find_map(|line| line.trim().strip_prefix("CALL "))
+        .and_then(|rest| rest.split_once(' '))
+        .filter(|_| !after_tool)
+        .map(|(name, args)| (name.to_owned(), args.to_owned()))
 }

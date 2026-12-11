@@ -384,8 +384,13 @@ mod tests {
     use super::*;
     use crate::store::tests::{event, open_temp};
 
+    fn notice_list(notice: &str, label: &str) -> Vec<String> {
+        let json = notice.lines().find_map(|line| line.strip_prefix(label));
+        serde_json::from_str(json.unwrap()).unwrap()
+    }
+
     /// Read the exact attachment selection from the notice, not a path reconstructed by the
-    /// test. Give the child its own HOME so no parallel test sees a changed environment.
+    /// test. Give the child its own home so no parallel test sees a changed environment.
     #[tokio::test]
     async fn held_report_file_can_be_selected_from_a_home_directory() {
         use crate::lanes::attach;
@@ -399,6 +404,7 @@ mod tests {
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", NAME, "--nocapture"])
                 .env("HOME", &home)
+                .env("USERPROFILE", &home)
                 .env(HOME_FIXTURE, &home)
                 .output()
                 .unwrap();
@@ -440,16 +446,15 @@ mod tests {
         e.body = Some("worker report".into());
         let files = report_files(&store, &e).await.unwrap();
         let notice = text_of(&e, std::path::Path::new("cataly"), files.as_ref());
-        assert!(notice.contains("~/work/review notes.txt"), "{notice}");
+        let listed = notice_list(&notice, "Report attachments (local paths): ");
+        let sep = std::path::MAIN_SEPARATOR;
+        assert!(
+            listed.contains(&format!("~{sep}work{sep}review notes.txt")),
+            "{notice}"
+        );
         assert!(!notice.contains("old.txt") && !notice.contains("other lane.txt"));
         assert!(!notice.contains("Owner request for this work:"));
-        let refs: Vec<String> = serde_json::from_str(
-            notice
-                .lines()
-                .find_map(|l| l.strip_prefix("To attach with op answer: "))
-                .unwrap(),
-        )
-        .unwrap();
+        let refs = notice_list(&notice, "To attach with op answer: ");
         let selected = &refs[1..];
         let paths = attach::check_answer(&store, selected, None, roots)
             .await
@@ -477,18 +482,28 @@ mod tests {
                 .contains("secret-shaped")
         );
         // A folder on the reported path replaced by a link, even into an allowed folder.
+        #[cfg(unix)]
+        assert_attachment_symlink_refused(&store, selected, &root).await;
+        e.fields = Some(r#"{"thread":"cataly","turn":"ended"}"#.into());
+        assert!(report_files(&store, &e).await.unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    async fn assert_attachment_symlink_refused(
+        store: &crate::store::Store,
+        selected: &[String],
+        root: &std::path::Path,
+    ) {
         let elsewhere = root.with_file_name("elsewhere");
         std::fs::create_dir(&elsewhere).unwrap();
         std::fs::write(elsewhere.join("review notes.txt"), b"other bytes").unwrap();
-        std::fs::rename(&root, root.with_file_name("work-before")).unwrap();
-        std::os::unix::fs::symlink(&elsewhere, &root).unwrap();
-        let both = [root.clone(), elsewhere];
-        let err = attach::check_answer(&store, selected, None, &both)
+        std::fs::rename(root, root.with_file_name("work-before")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root).unwrap();
+        let both = [root.to_path_buf(), elsewhere];
+        let err = crate::lanes::attach::check_answer(store, selected, None, &both)
             .await
             .unwrap_err();
         assert!(err.contains("no longer at the path"), "{err}");
-        e.fields = Some(r#"{"thread":"cataly","turn":"ended"}"#.into());
-        assert!(report_files(&store, &e).await.unwrap().is_none());
     }
 
     #[tokio::test]

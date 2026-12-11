@@ -48,9 +48,14 @@ use crate::sys::latency::Latency;
 use crate::sys::now_ms;
 
 /// Shown when the terminal runtime is configured but Tern is not installed (HOST req. 92).
+#[cfg(unix)]
 pub(crate) const INSTALL_HINT: &str = "the tern runtime is configured but the Tern executable was not \
 found; install Tern and put `tern` on PATH, or set [sessions] tern to its absolute path, or set \
 [sessions] runtime = \"headless\"";
+/// Windows cannot launch Tern's Unix terminal command.
+#[cfg(windows)]
+pub(crate) const INSTALL_HINT: &str =
+    "the Tern runtime is not supported on Windows; set [sessions] runtime = \"headless\"";
 /// A block's launch token is visible in the process list, so it is good for 60 s (DESIGN 4.3).
 const TOKEN_LIFE_MS: i64 = 60_000;
 /// `tern new` itself.
@@ -1781,4 +1786,5 @@ impl Control for Session {
 }
 
 #[cfg(test)]
+#[cfg(unix)]
 mod tests;

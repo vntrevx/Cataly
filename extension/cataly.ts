@@ -5,6 +5,7 @@
 // A Tern session also takes commands, fences switches and offers forms. The hub decides.
 
 import { Buffer } from "node:buffer";
+import { spawn } from "node:child_process";
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type {
@@ -48,32 +49,57 @@ export interface Deps {
 	uid(): number;
 }
 
-/** Bun's Unix socket client, line-framed; only in the user's own private socket directory (DESIGN 8). */
-export async function unixConnect(path: string, onLine: (line: string) => void, onClose: () => void): Promise<Wire> {
-	if (!privateDir(dirname(path), process.getuid?.() ?? -1)) throw new Error("the hub socket's directory is not private");
+/** The same bounded UTF-8 framing for a Unix socket or a Windows native pipe helper. */
+function lineReader(onLine: (line: string) => void, close: () => void): (chunk: Uint8Array) => void {
 	let buf = "";
 	const utf8 = new TextDecoder(); // streaming: a character split across chunks is kept until its last byte
-	let closed = false;
-	const end = () => void (closed || ((closed = true), onClose()));
-	const data = (s: { end(): void }, chunk: Uint8Array) => {
+	return chunk => {
 		buf += utf8.decode(chunk, { stream: true });
-		if (buf.length > LINE_MAX * 2) return void ((buf = ""), s.end());
+		if (buf.length > LINE_MAX * 2) return close();
 		for (let at = buf.indexOf("\n"); at >= 0; at = buf.indexOf("\n")) {
 			const line = buf.slice(0, at);
 			buf = buf.slice(at + 1);
 			if (line.trim()) onLine(line);
 		}
 	};
-	const sock = await withTimeout(Bun.connect({ unix: path, socket: { data, close: end, error: end } }), CONNECT_MS);
-	if (!sock) throw new Error("the hub did not accept a connection within 1 s");
+}
+
+export async function unixConnect(path: string, onLine: (line: string) => void, onClose: () => void): Promise<Wire> {
+	if (!privateDir(dirname(path), process.getuid?.() ?? -1)) throw new Error("the hub socket's directory is not private");
+	let closed = false;
+	const end = () => void (closed || ((closed = true), onClose()));
+	const read = lineReader(onLine, () => { end(); void pending.then(s => s.end(), () => undefined); });
+	const pending = Bun.connect({ unix: path, socket: { data: (_s, chunk) => read(chunk), close: end, error: end } });
+	const sock = await withTimeout(pending, CONNECT_MS);
+	if (!sock || closed) { closed = true; void pending.then(s => s.end(), () => undefined); throw new Error("the hub did not accept a connection within 1 s"); }
 	return { write: line => void (closed || sock.write(line)), close: () => (sock.end(), end()) };
 }
 
+/** An absolute helper opens the local pipe and authenticates it before the launch token is sent. */
+async function windowsConnect(path: string, onLine: (line: string) => void, onClose: () => void): Promise<Wire> {
+	const exe = process.env.CATALY_BRIDGE_EXE ?? join(process.env.LOCALAPPDATA ?? "", "Cataly", "bin", "cataly.exe");
+	if (!/^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+\\)/.test(exe)) throw new Error("Cataly bridge helper is not absolute");
+	const child = spawn(exe, ["--internal-bridge-pipe", path], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+	const ready = Promise.withResolvers<boolean>();
+	let open = false, closed = false;
+	const end = () => { if (!closed) { closed = true; child.kill(); ready.resolve(false); onClose(); } };
+	const read = lineReader(onLine, end);
+	child.stdout.on("data", (chunk: Buffer) => {
+		if (open) return read(chunk);
+		if (chunk[0] !== 10) return end();
+		open = true; ready.resolve(true); read(chunk.subarray(1));
+	});
+	child.once("error", end).once("close", end);
+	child.stdin.once("error", end);
+	if (!await withTimeout(ready.promise, CONNECT_MS) || closed) { end(); throw new Error("the hub pipe was not verified"); }
+	return { write: line => void (!closed && child.stdin.write(line)), close: end };
+}
+
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | undefined> {
-	const { promise, resolve } = Promise.withResolvers<T | undefined>();
-	const timer = setTimeout(() => resolve(undefined), ms);
-	p.then(resolve, () => resolve(undefined)).finally(() => clearTimeout(timer));
-	return promise;
+	return new Promise(resolve => {
+		const timer = setTimeout(resolve, ms);
+		p.then(resolve, () => resolve(undefined)).finally(() => clearTimeout(timer));
+	});
 }
 
 /** The user's own directory, mode 0700 or stricter, not a symlink: no other user can stand in for the hub. */
@@ -83,11 +109,12 @@ export function privateDir(dir: string, uid: number): boolean {
 }
 
 /** The hub socket: the launch's `CATALY_SOCKET`, else the per-user default (EXT-33). */
-export function socketPath(deps: Deps): string {
+export function socketPath(deps: Deps, platform = process.platform): string {
 	const { CATALY_SOCKET: given, XDG_RUNTIME_DIR: run } = deps.env;
+	if (platform === "win32") return given ?? ""; // The native helper resolves its default.
 	if (given?.startsWith("/") && /[^/]/.test(given)) return given;
 	const candidate = run?.startsWith("/") ? `${run}${run.endsWith("/") ? "" : "/"}cataly/hub.sock` : undefined;
-	if (candidate && Buffer.byteLength(candidate) <= (process.platform === "darwin" ? 103 : 107)) return candidate;
+	if (candidate && Buffer.byteLength(candidate) <= (platform === "darwin" ? 103 : 107)) return candidate;
 	return `/tmp/cataly-${deps.uid()}/hub.sock`;
 }
 
@@ -136,27 +163,21 @@ export class Bridge {
 	wired = false; role = "none"; key: string | undefined; toolsActive: Promise<unknown> = Promise.resolve();
 	guidance = ""; session = ""; ctx!: Ctx;
 	// The connection, its numbering, its offline buffer and its reconnect state (EXT req. 13-15).
-	wire: Wire | undefined;
-	connecting = false; shutting = false;
+	wire: Wire | undefined; connecting = false; shutting = false;
 	next = 1; seq = 0;
 	pending = new Map<number, (v: Json | undefined, refused?: boolean) => void>();
-	queue: string[] = [];
-	queued = 0; dropped = 0;
+	queue: string[] = []; queued = 0; dropped = 0;
 	lastRx = 0; attempt = 0;
 	warned = false; lastAnswer = false; shell = false; fallbackTo = "";
 	jobs = new Set<string>(); pin: string | undefined;
 	// Terminal sessions (DESIGN 4.3): change mark, commands applying, order, delivery outcomes, open forms.
-	tern = false;
-	changing = 0; applying = 0;
-	chain = Promise.resolve();
+	tern = false; changing = 0; applying = 0; chain = Promise.resolve();
 	delivered = new Map<string, { key: string; out: Json }>();
 	forms = new Map<string, (answer: unknown) => void>();
 	token: string | undefined; parent = "";
-	private sessionFile = "";
-	private reportedCapabilities: string | undefined;
+	private sessionFile = ""; private reportedCapabilities: string | undefined;
 	private helloId: string | undefined; // Private to this bridge, never inherited with the launch token.
-	private registered = new Set<string>();
-	private activeBridgeTools = new Set<string>();
+	private registered = new Set<string>(); private activeBridgeTools = new Set<string>();
 	private switchTo: Json | undefined;
 	private thinkingStart: string | undefined;
 	private thinkingJournal: { launch?: boolean; saved_auto?: boolean; changed_auto?: boolean } = {};
@@ -177,8 +198,7 @@ export class Bridge {
 		if (this.wired && this.role !== "none") {
 			const switched = id !== this.session || file !== this.sessionFile;
 			if (switched || transition?.reason === "resume") await this.anchorThinking(ctx, transition?.reason);
-			this.ctx = ctx;
-			this.changing = 0;
+			this.ctx = ctx; this.changing = 0;
 			if (!switched) return;
 			this.jobs.clear(); this.fallbackTo = ""; this.lastAnswer = false;
 			this.session = id; this.sessionFile = file;
@@ -199,8 +219,7 @@ export class Bridge {
 			if (!this.parent) return;
 			this.pi.on("tool_call", (e, c) => this.veto(e, c));
 		} else if (!this.token && !marked(ctx)) return;
-		this.ctx = ctx;
-		this.session = id; this.sessionFile = file;
+		this.ctx = ctx; this.session = id; this.sessionFile = file;
 		if (!sub && ctx.mode === "rpc" && this.deps.env.CATALY_MANAGED_SUPERKIT === "on") {
 			this.keywordEnabled = await keywordSettings(ctx);
 		}
@@ -208,9 +227,7 @@ export class Bridge {
 		await this.connect();
 	}
 
-	file(): string {
-		return String(this.ctx?.sessionManager?.getSessionFile?.() ?? "");
-	}
+	file(): string { return String(this.ctx?.sessionManager?.getSessionFile?.() ?? ""); }
 
 	/** Stock restores the branch's mode. The hub supplies any launch override from its start specification. */
 	private async anchorThinking(ctx: Ctx, reason: unknown): Promise<void> {
@@ -274,8 +291,7 @@ export class Bridge {
 		this.apply(answer);
 		if (this.role === "none") return void (this.connecting = false);
 		owners.set(String(this.ctx.agent?.id), this.parent || this.session);
-		if (!this.wired) this.wire_up();
-		else this.resend();
+		if (!this.wired) this.wire_up(); else this.resend();
 		this.reportedCapabilities = undefined; // A new connection needs its own snapshot, including after a hub restart.
 		this.capabilities();
 		this.status(answer.status as string | undefined);
@@ -299,9 +315,8 @@ export class Bridge {
 			this.queue = []; this.queued = 0; this.dropped = 0;
 			this.wire?.close(); this.wire = undefined;
 			this.status(undefined);
-		} else if (!this.parent && this.ctx && !marked(this.ctx)) {
+		} else if (!this.parent && this.ctx && !marked(this.ctx))
 			safe(() => this.pi.appendEntry(MARKER, { v: PROTOCOL }));
-		}
 	}
 
 	/** Reconnect: snapshot first, then what was buffered, then how much was lost (EXT req. 13-14). */
@@ -314,8 +329,7 @@ export class Bridge {
 	}
 
 	retry(): void {
-		this.wire?.close();
-		this.connecting = false;
+		this.wire?.close(); this.connecting = false;
 		if (this.shutting) return;
 		if (!this.warned) {
 			this.warned = true;
@@ -350,13 +364,9 @@ export class Bridge {
 		if (typeof status === "string") this.status(status);
 	}
 
-	line(method: string, params: Json, id = 0): string {
-		return `${JSON.stringify({ v: 1, id, method, params })}\n`;
-	}
+	line(method: string, params: Json, id = 0): string { return `${JSON.stringify({ v: 1, id, method, params })}\n`; }
 
-	send(method: string, params: Json): void {
-		this.wire?.write(this.line(method, params));
-	}
+	send(method: string, params: Json): void { this.wire?.write(this.line(method, params)); }
 
 	/** One event, numbered; buffered while disconnected, oldest dropped first (EXT req. 13). */
 	event(kind: string, fields: Json = {}): void {
@@ -389,9 +399,7 @@ export class Bridge {
 		else this.ctx?.setTimeout?.(guarded, ms) ?? setTimeout(guarded, ms);
 	}
 
-	status(text: string | undefined): void {
-		safe(() => this.ctx?.ui?.setStatus?.("cataly", text || undefined));
-	}
+	status(text: string | undefined): void { safe(() => this.ctx?.ui?.setStatus?.("cataly", text || undefined)); }
 
 	/** Public provenance identifies live integrations; the existing heartbeat also catches delayed MCP registration. */
 	private capabilities(heartbeat = false): void {
@@ -399,9 +407,7 @@ export class Bridge {
 		if (heartbeat && Date.now() - this.lastRx > SILENT_MS) return this.wire.close();
 		const active = new Set(this.pi.getActiveTools());
 		const nonstock = [...new Set(this.pi.getAllTools()
-			.filter(tool => active.has(tool.name) && tool.sourceInfo.source !== "builtin"
-				&& !this.registered.has(tool.name))
-			.map(tool => tool.name))].sort();
+			.filter(t => active.has(t.name) && t.sourceInfo.source !== "builtin" && !this.registered.has(t.name)).map(t => t.name))].sort();
 		const line = this.line("bridge.capabilities", { session: this.session, nonstock });
 		if (line !== this.reportedCapabilities) {
 			this.wire.write(line);
@@ -492,16 +498,13 @@ export class Bridge {
 		for (const kind of ["tool_approval_requested", "tool_approval_resolved", "plan_review_requested", "plan_review_resolved"]) forward(kind, dialog);
 	}
 
-	main(ctx: Ctx): boolean {
-		return this.role !== "none" && ctx?.agent?.kind !== "sub";
-	}
+	main(ctx: Ctx): boolean { return this.role !== "none" && ctx?.agent?.kind !== "sub"; }
 
 	async transition(kind: string, reason: string | undefined, ctx: Ctx): Promise<void> {
 		if (!this.main(ctx)) return;
 		await this.consider(ctx, { reason: kind });
 		if (!this.main(ctx)) return;
-		this.changing = 0;
-		this.jobs.clear();
+		this.changing = 0; this.jobs.clear();
 		this.event(kind, { file: this.file(), reason });
 		this.capabilities();
 	}
@@ -602,8 +605,7 @@ export class Bridge {
 			.catch(() => undefined)
 			.then(answer => ({ by: "the terminal", answer }));
 		const won = await Promise.race([here, remote]);
-		this.forms.delete(call);
-		local.abort();
+		this.forms.delete(call); local.abort();
 		this.event("form_closed", { call, by: won.by });
 		return { block: true, reason: won.answer === undefined ? "The user dismissed the question."
 			: `The user answered (at ${won.by}): ${JSON.stringify(won.answer)}` };
@@ -724,5 +726,5 @@ export function bridge(pi: ExtensionAPI, deps: Deps): Bridge {
 }
 
 export default function cataly(pi: ExtensionAPI): void {
-	bridge(pi, { env: process.env, connect: unixConnect, uid: () => process.getuid?.() ?? 0 });
+	bridge(pi, { env: process.env, connect: process.platform === "win32" ? windowsConnect : unixConnect, uid: () => process.getuid?.() ?? 0 });
 }

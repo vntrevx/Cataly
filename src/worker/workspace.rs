@@ -31,7 +31,6 @@ mod image;
 pub(super) use image::Image;
 
 #[cfg(target_os = "linux")]
-#[derive(Clone)]
 pub(super) struct Image;
 
 // Linux runs its own executable, so this stub needs nothing captured; the methods keep the
@@ -56,7 +55,6 @@ impl Image {
 pub(crate) const EXEC_ARG: &str = "__worker-workspace-exec";
 pub(super) const EXEC_ENV: &str = "CATALY_WORKER_WORKSPACE_EXEC";
 pub(super) const CHILD_ENV_PREFIX: &str = "CATALY_WORKER_WORKSPACE_ENV_";
-pub(super) const EXEC_ERROR_PREFIX: &str = "worker workspace launch: ";
 // Two filesystem paths (including JSON escaping), a lane key, and a token.
 const EXEC_METADATA_MAX: usize = 64 * 1024;
 const FAILURE_ENV: &str = "CATALY_WORKER_WORKSPACE_FAILURE";
@@ -178,7 +176,7 @@ fn exec_child(mut argv: impl Iterator<Item = OsString>) -> Result<Infallible, St
         .map_err(|_| "invalid worker workspace launch data")?;
     launch
         .exec(argv)
-        .map_err(|error| format!("{EXEC_ERROR_PREFIX}{error}"))
+        .map_err(|error| format!("{}{error}", super::WORKSPACE_EXEC_ERROR))
 }
 
 impl Launch {

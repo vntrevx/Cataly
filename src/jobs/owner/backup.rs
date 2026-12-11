@@ -104,6 +104,8 @@ impl Git<'_, '_> {
         line.extend(args.iter().map(|a| (*a).to_string()));
         let index = self.index.as_ref().map(|p| p.display().to_string());
         let mut env = vec![("GIT_TERMINAL_PROMPT", "0"), ("GIT_OPTIONAL_LOCKS", "0")];
+        #[cfg(test)]
+        env.extend(tests::GIT_CONFIG_ENV);
         if let Some(index) = &index {
             env.push(("GIT_INDEX_FILE", index.as_str()));
         }
@@ -529,6 +531,7 @@ fn apply(t: &mut Tick<'_>, found: Found) {
 
 #[cfg(test)]
 mod tests {
+    use crate::config::file::toml_string;
     use crate::jobs::owner::tests::live_tick;
     use crate::jobs::tests::ctx_with;
     use std::path::Path;
@@ -536,6 +539,16 @@ mod tests {
 
     use super::{Place, place, private, valid_repo};
     use serde_json::json;
+
+    // Fixture setup and backup ticks both ignore host settings such as core.autocrlf and
+    // URL rewrites without changing Git's environment in the running test process.
+    pub(super) const GIT_CONFIG_ENV: [(&str, &str); 2] = [
+        (
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        ),
+        ("GIT_CONFIG_NOSYSTEM", "1"),
+    ];
 
     #[test]
     fn config_copy_distinguishes_a_missing_source_from_a_failed_read() {
@@ -605,6 +618,7 @@ mod tests {
             .arg("-C")
             .arg(dir)
             .args(args)
+            .envs(GIT_CONFIG_ENV)
             .output()
             .unwrap();
         assert!(
@@ -613,6 +627,13 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn backup_config(work: &Path, extra: &str) -> String {
+        let dir = toml_string(work.to_str().unwrap());
+        format!(
+            "[jobs.bk]\nkind = \"backup\"\ndir = {dir}\nname = \"Backup\"\nemail = \"b@example.org\"\n{extra}"
+        )
     }
 
     /// A bare remote and a work tree whose `origin` is that remote.
@@ -661,10 +682,7 @@ mod tests {
     async fn unchanged_tick_pushes_without_upstream_or_pending_memory() {
         let root = crate::sys::fs::tests::scratch("backup-unpushed");
         let (remote, work) = repos(&root);
-        let cfg = format!(
-            "[jobs.bk]\nkind = \"backup\"\ndir = \"{}\"\nname = \"Backup\"\nemail = \"b@example.org\"\n",
-            work.display()
-        );
+        let cfg = backup_config(&work, "");
         let (ctx, _stop, _dir) = ctx_with(&cfg, "backup-unpushed-ctx");
         std::fs::write(work.join("notes.md"), "first backup\n").unwrap();
         assert_eq!(live_tick(&ctx, "bk").await, Vec::<String>::new());
@@ -732,10 +750,7 @@ mod tests {
     async fn unchanged_tick_in_a_new_empty_repository_pushes_nothing() {
         let root = crate::sys::fs::tests::scratch("backup-unborn");
         let (remote, work) = repos(&root);
-        let cfg = format!(
-            "[jobs.bk]\nkind = \"backup\"\ndir = \"{}\"\nname = \"Backup\"\nemail = \"b@example.org\"\n",
-            work.display()
-        );
+        let cfg = backup_config(&work, "");
         let (ctx, _stop, _dir) = ctx_with(&cfg, "backup-unborn-ctx");
         assert_eq!(live_tick(&ctx, "bk").await, Vec::<String>::new());
         assert_eq!(git(&remote, &["for-each-ref"]), "");
@@ -745,10 +760,7 @@ mod tests {
     async fn unchanged_tick_skips_ancestor_but_not_diverged_head() {
         let root = crate::sys::fs::tests::scratch("backup-ancestor");
         let (remote, work) = repos(&root);
-        let cfg = format!(
-            "[jobs.bk]\nkind = \"backup\"\ndir = \"{}\"\nname = \"Backup\"\nemail = \"b@example.org\"\n",
-            work.display()
-        );
+        let cfg = backup_config(&work, "");
         let (ctx, _stop, _dir) = ctx_with(&cfg, "backup-ancestor-ctx");
         std::fs::write(work.join("notes.md"), "first backup\n").unwrap();
         assert_eq!(live_tick(&ctx, "bk").await, Vec::<String>::new());
@@ -783,10 +795,7 @@ mod tests {
         commit(&work, "first backup");
         git(&work, &["push", "-q", "-u", "origin", "main"]);
         git(&work, &["push", "-q", "vault", "HEAD:refs/heads/backup"]);
-        let cfg = format!(
-            "[jobs.bk]\nkind = \"backup\"\ndir = \"{}\"\nname = \"Backup\"\nemail = \"b@example.org\"\nremote = \"vault\"\nbranch = \"backup\"\n",
-            work.display()
-        );
+        let cfg = backup_config(&work, "remote = \"vault\"\nbranch = \"backup\"\n");
         let (ctx, _stop, _dir) = ctx_with(&cfg, "backup-target-ctx");
 
         // Upstream already has this commit, but the configured backup does not.
@@ -822,10 +831,20 @@ mod tests {
     async fn home_backup_stops_tracking_logs_without_removing_local_files() {
         let root = crate::sys::fs::tests::scratch("backup-home-logs");
         let (remote, work) = repos(&root);
-        let cfg = format!(
-            "[jobs.bk]\nkind = \"backup\"\ndir = \"{}\"\nname = \"Backup\"\nemail = \"b@example.org\"\n\
-             include_cataly = true\npatterns = [\"LOCAL-ONLY\"]\n",
-            work.display()
+        // Use the supported local file transport for the home backup's visibility check.
+        let path = remote.to_str().unwrap().replace('%', "%25");
+        let path = if cfg!(windows) {
+            path.replace('\\', "/")
+        } else {
+            path
+        };
+        git(
+            &work,
+            &["remote", "set-url", "origin", &format!("file://{path}")],
+        );
+        let cfg = backup_config(
+            &work,
+            "include_cataly = true\npatterns = [\"LOCAL-ONLY\"]\n",
         );
         let (ctx, _stop, _dir) = ctx_with(&cfg, "backup-home-logs-ctx");
         let logs = work.join("logs");
@@ -870,10 +889,7 @@ mod tests {
     async fn refuses_tokens_and_big_files_then_commits_and_pushes_without_force() {
         let root = crate::sys::fs::tests::scratch("backup");
         let (remote, work) = repos(&root);
-        let cfg = format!(
-            "[jobs.bk]\nkind = \"backup\"\ndir = \"{}\"\nname = \"Backup\"\nemail = \"b@example.org\"\npatterns = [\"PRIVATE-[0-9]{{4}}\"]\n",
-            work.display()
-        );
+        let cfg = backup_config(&work, "patterns = [\"PRIVATE-[0-9]{4}\"]\n");
         let (ctx, _stop, _dir) = ctx_with(&cfg, "backup-ctx");
         std::fs::write(work.join("notes.md"), "plain notes\n").unwrap();
         let token = format!("ghp_{}", "Ab3".repeat(12));

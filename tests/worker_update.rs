@@ -4,14 +4,21 @@
 
 mod support;
 
+#[cfg(unix)]
 use std::io::{BufRead as _, BufReader, Write as _};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::net::UnixListener;
+#[cfg(unix)]
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(unix)]
+use serde_json::json;
 use support::TestHub;
 
+#[cfg(unix)]
 fn assert_update_reply(reply: Value, code: i32, text: &str) {
     let hub = TestHub::new("");
     let socket = hub.socket();
@@ -53,6 +60,7 @@ fn assert_update_reply(reply: Value, code: i32, text: &str) {
 }
 
 #[test]
+#[cfg(unix)]
 fn worker_update_exit_status_matches_in_text_and_json() {
     let failed = json!(["bad", {"at_ms": 1, "result": "failed", "reason": "held: no network"}]);
     let updated =
@@ -82,4 +90,25 @@ fn worker_update_exit_status_matches_in_text_and_json() {
         0,
         "this hub is not a published release build\n",
     );
+}
+
+#[test]
+#[cfg(windows)]
+fn worker_update_uses_the_native_owner_connection() {
+    let mut hub = TestHub::new("");
+    hub.start();
+    let machine = hub.cli(&["worker", "update", "--json"]);
+    let plain = hub.cli(&["worker", "update"]);
+    assert!(machine.status.success(), "{machine:?}");
+    assert!(plain.status.success(), "{plain:?}");
+    assert!(machine.stderr.is_empty() && plain.stderr.is_empty());
+    let reply: Value = serde_json::from_slice(&machine.stdout).unwrap();
+    if let Some(note) = reply["skipped"].as_str() {
+        assert!(note.contains("not a published release build"), "{note}");
+        assert_eq!(plain.stdout, format!("{note}\n").as_bytes());
+    } else {
+        assert_eq!(reply, serde_json::json!({"done": true, "results": []}));
+        assert_eq!(plain.stdout, b"");
+    }
+    assert!(hub.stop().success());
 }

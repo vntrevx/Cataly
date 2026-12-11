@@ -16,19 +16,23 @@
 mod support;
 
 use std::collections::BTreeSet;
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+#[cfg(unix)]
+use support::BIN;
 use support::contract::{enabled, installed_omp};
 use support::model::{FakeModel, ModelHold, models_yml};
+#[cfg(unix)]
 use support::release::{
     V1, bump, command_link, hub_version, installed_hub, release, run, stop_hub, text,
     trust_test_key, variant,
 };
-use support::{BIN, TestHub};
+use support::{TestHub, toml_path};
 
 const WAIT: Duration = Duration::from_secs(90);
 
@@ -63,13 +67,13 @@ impl Lanes {
         std::fs::write(agent.join("models.yml"), models_yml(model.port, ids)).unwrap();
         let mut hub = hub;
         hub.env.push(("PI_CODING_AGENT_DIR".into(), agent));
-        let extra = extra.replace("{work}", &work.display().to_string());
+        let quoted_work = toml_path(&work);
+        let extra = extra.replace("\"{work}\"", &quoted_work);
         hub.write_config(&format!(
-            "[omp]\npath = \"{}\"\n[sessions]\nextra_flags = [\"--no-skills\", \"--no-rules\", \
-             \"--no-context-files\"]\n[lanes]\nmodel = \"fake/primary\"\ncwd = \"{}\"\nobjection = \"2s\"\n\
+            "[omp]\npath = {}\n[sessions]\nextra_flags = [\"--no-skills\", \"--no-rules\", \
+             \"--no-context-files\"]\n[lanes]\nmodel = \"fake/primary\"\ncwd = {quoted_work}\nobjection = \"2s\"\n\
              {lanes}[lanes.shell]\ndeny = [\"echo cataly-denied.*\"]\n{extra}",
-            installed_omp().display(),
-            work.display()
+            toml_path(&installed_omp())
         ));
         // The bridge linked into the sandbox's agent directory, as an install does.
         hub.link_bridge();
@@ -79,9 +83,9 @@ impl Lanes {
     fn start(&mut self) {
         self.hub.start();
         self.hub.until(WAIT, || {
-            self.hub.json(&["status", "--json"])["omp"]
-                .is_object()
-                .then_some(())
+            let status = self.hub.json(&["status", "--json"]);
+            let probe = &status["omp"];
+            (probe.is_object() && probe["error"].is_null()).then_some(())
         });
     }
 
@@ -130,14 +134,21 @@ fn stage_superkit(cache: &Path, hub: &TestHub) {
     let digest = active["digest"].as_str().unwrap();
     let source = cache.join(digest);
     let target = hub.state().join("superkit");
+    #[cfg(unix)]
     std::fs::DirBuilder::new()
         .mode(0o700)
         .recursive(true)
         .create(target.join(digest))
         .unwrap();
+    #[cfg(windows)]
+    {
+        support::create_private_dir(&target);
+        support::create_private_dir(&target.join(digest));
+    }
     for file in ["package.zip", "LICENSE"] {
         std::fs::copy(source.join(file), target.join(digest).join(file)).unwrap();
     }
+    #[cfg(unix)]
     assert!(
         std::process::Command::new("unzip")
             .args(["-q", "-d"])
@@ -147,6 +158,11 @@ fn stage_superkit(cache: &Path, hub: &TestHub) {
             .unwrap()
             .success()
     );
+    #[cfg(windows)]
+    zip::ZipArchive::new(std::fs::File::open(source.join("package.zip")).unwrap())
+        .unwrap()
+        .extract(target.join(digest))
+        .unwrap();
     std::fs::copy(cache.join("active.json"), target.join("active.json")).unwrap();
 }
 
@@ -770,6 +786,7 @@ fn hub_restart_brings_three_stock_lanes_back() {
 }
 
 /// The newest request body the fake model received whose text contains `marker`, as JSON text.
+#[cfg(unix)]
 fn body_with(model: &FakeModel, marker: &str) -> Option<String> {
     model
         .bodies()
@@ -783,6 +800,7 @@ fn body_with(model: &FakeModel, marker: &str) -> Option<String> {
 /// running lane on their exact session files with its goal still active, keeps the owner-held lane
 /// down with its identity (no reopen intent), carries each earlier turn into the next prompt, and
 /// the CLI says which sessions came back.
+#[cfg(unix)] // uses the Unix versioned-install/runtime-link test fixture
 #[test]
 fn update_resumes_the_lead_and_lanes_with_their_history() {
     if !enabled() {

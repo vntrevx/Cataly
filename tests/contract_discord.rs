@@ -15,10 +15,10 @@ mod support;
 use std::time::Duration;
 
 use serde_json::Value;
-use support::TestHub;
 use support::contract::{enabled, installed_omp};
 use support::discord::{FakeDiscord, Gw};
 use support::model::{FakeModel, models_yml};
+use support::{TestHub, toml_path};
 
 const OWNER: &str = "400000000000000001";
 const OTHER: &str = "400000000000000002";
@@ -42,10 +42,10 @@ fn hub(fake: &FakeDiscord, model: &FakeModel, discord_extra: &str) -> TestHub {
     let token = hub.private_file("token", "fake-token");
     fake.channel(CH, 0, None);
     hub.write_config(&format!(
-        "[omp]\npath = \"{}\"\n[sessions]\nextra_flags = [\"--no-skills\", \"--no-rules\", \"--no-context-files\"]\n\
-         [lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n{}{discord_extra}",
-        installed_omp().display(),
-        work.display(),
+        "[omp]\npath = {}\n[sessions]\nextra_flags = [\"--no-skills\", \"--no-rules\", \"--no-context-files\"]\n\
+         [lead]\nmodel = \"fake/primary\"\ncwd = {}\n{}{discord_extra}",
+        toml_path(&installed_omp()),
+        toml_path(&work),
         fake.config(&token, OWNER, &[CH])
     ));
     hub
@@ -168,6 +168,7 @@ fn discord_requests_against_stock_omp() {
 /// sends to the provider after each panel submission, including a valid tag on the same model.
 #[test]
 fn model_picker_requires_an_exact_catalog_id_in_stock_omp() {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
     if !enabled() {
@@ -190,6 +191,7 @@ fn model_picker_requires_an_exact_catalog_id_in_stock_omp() {
     )
     .unwrap();
     let path = hub.config_path();
+    #[cfg(unix)]
     std::fs::set_permissions(
         path.parent().unwrap(),
         std::fs::Permissions::from_mode(0o700),
@@ -308,6 +310,7 @@ fn ask_tool_answered_from_discord() {
 /// Measurement (DESIGN 2.3): hub RSS with Discord connected, the lead attached and every owner job
 /// kind live (`github` and `pr` on the fake `gh`, `quota` on stock OMP, `backup` on a local tree,
 /// `health`, `items`, `pressure`), idle 10 s after one answered request.
+#[cfg(unix)] // observes the shell gh stand-in used by the PR job
 #[test]
 fn rss_with_discord_lead_and_owner_jobs() {
     if !enabled() {

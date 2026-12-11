@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -79,6 +79,9 @@ pub(crate) struct Streams {
     cwd: PathBuf,
     files: PathBuf,
     running: Mutex<HashMap<String, State>>,
+    /// A replacement can take the slot immediately, but not the stderr file until its old
+    /// reader closes. Keep no owner for a name once all its attempt tasks are gone.
+    stderr_owners: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
     /// Held by every start, stop and resume across its check, its store write and its change of
     /// `running`: a name and a slot are taken or given back together with the job's row, so
     /// concurrent starts never pass `JOBS_MAX` and a stop's removal never lands after a new start.
@@ -144,6 +147,7 @@ impl Streams {
             cwd,
             files,
             running: Mutex::new(HashMap::new()),
+            stderr_owners: Mutex::new(HashMap::new()),
             registry: tokio::sync::RwLock::new(()),
             shutdown,
         })
@@ -151,6 +155,20 @@ impl Streams {
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, State>> {
         self.running.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn stderr_owner(&self, name: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut owners = self
+            .stderr_owners
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        owners.retain(|_, owner| owner.strong_count() != 0);
+        if let Some(owner) = owners.get(name).and_then(Weak::upgrade) {
+            return owner;
+        }
+        let owner = Arc::default();
+        owners.insert(name.to_owned(), Arc::downgrade(&owner));
+        owner
     }
 
     /// Starts the stream jobs kept in the store (WS-04: the hub restores its own jobs). An ended job
@@ -301,6 +319,12 @@ impl Streams {
         }
     }
 
+    fn owns(&self, spec: &Spec) -> bool {
+        self.lock()
+            .get(&spec.name)
+            .is_some_and(|s| s.run == spec.run)
+    }
+
     async fn emit(&self, kind: EventKind, spec: &Spec, urgent: bool, value: &str) {
         self.record(spec, Self::event(kind, spec, urgent, value))
             .await;
@@ -321,11 +345,7 @@ impl Streams {
         // A read of stdout can already contain several lines when stop takes the name away.
         // Check the run under the registry guard and keep it through the durable append.
         let _registry = self.registry.read().await;
-        if self
-            .lock()
-            .get(&spec.name)
-            .is_none_or(|s| s.run != spec.run)
-        {
+        if !self.owns(spec) {
             if let Some(path) = emit.body_path {
                 let _ = std::fs::remove_file(path);
             }
@@ -367,6 +387,9 @@ impl Streams {
 
     /// Runs the command until it is stopped or its restarts are used up (WS req. 73).
     async fn run(self: Arc<Self>, mut spec: Spec, mut stopped: watch::Receiver<bool>) {
+        if self.stopping(&stopped) || !self.owns(&spec) {
+            return;
+        }
         let Ok(filter) = regex::RegexBuilder::new(&spec.filter)
             .size_limit(1 << 20)
             .build()
@@ -378,19 +401,27 @@ impl Streams {
             .join("streams")
             .join(format!("{}.err", spec.name));
         let _ = crate::sys::fs::ensure_private_dir(&self.files.join("streams"));
+        let stderr_owner = self.stderr_owner(&spec.name);
         let mut attempt = spec.used;
         let backoff = Backoff::new(Duration::from_secs(spec.delay_s), Duration::from_secs(3600));
         loop {
-            let ended = match command::attach(
-                &spec.argv,
-                Some(&self.cwd),
-                &[],
-                Some(&stderr),
-                STDERR_CAP,
-            ) {
+            let stderr_guard = tokio::select! {
+                guard = stderr_owner.lock() => guard,
+                _ = stopped.changed() => return,
+            };
+            let child = {
+                // A stopped start cannot open or replace its successor's diagnostic file.
+                let _registry = self.registry.read().await;
+                if self.stopping(&stopped) || !self.owns(&spec) {
+                    return;
+                }
+                command::attach(&spec.argv, Some(&self.cwd), &[], Some(&stderr), STDERR_CAP)
+            };
+            let ended = match child {
                 Ok(child) => self.watch_output(&spec, &filter, child, &mut stopped).await,
                 Err(e) => Some(format!("not started: {e}")),
             };
+            drop(stderr_guard);
             let Some(exit) = ended else {
                 return;
             };
@@ -588,6 +619,8 @@ impl Line {
             let path = self
                 .dir
                 .join(format!("{}-{}.txt", self.name, crate::sys::unique_stem()));
+            #[cfg(windows)]
+            let path = path.with_extension("part");
             let file = crate::sys::fs::create_private(&path)
                 .map(|file| (file, path))
                 .map_err(|e| e.to_string());
@@ -606,17 +639,27 @@ impl Line {
         };
         let len = spill.len;
         let saved = spill.file.and_then(|(file, path)| {
-            let synced = file
-                .sync_all()
-                .map_err(|e| format!("sync file: {e}"))
-                .and_then(|()| {
-                    crate::sys::fs::sync_dir(&self.dir).map_err(|e| format!("sync directory: {e}"))
-                });
-            if let Err(e) = synced {
+            let synced = file.sync_all().map_err(|e| format!("sync file: {e}"));
+            drop(file);
+            let saved = synced.and_then(|()| {
+                #[cfg(unix)]
+                {
+                    crate::sys::fs::sync_dir(&self.dir)
+                        .map(|()| path.clone())
+                        .map_err(|e| format!("sync directory: {e}"))
+                }
+                #[cfg(windows)]
+                {
+                    let final_path = path.with_extension("txt");
+                    atomicwrites::move_atomic(&path, &final_path)
+                        .map(|()| final_path)
+                        .map_err(|e| format!("publish spill: {e}"))
+                }
+            });
+            if saved.is_err() {
                 let _ = std::fs::remove_file(&path);
-                return Err(e);
             }
-            Ok(path)
+            saved
         });
         match saved {
             Ok(path) if len > SPILL_MAX => Ended::Saved(
@@ -634,10 +677,12 @@ impl Line {
     /// Drops a line cut short by a stop, with its unfinished file.
     fn discard(&mut self) {
         if let Some(Spill {
-            file: Ok((_, path)),
+            file: Ok((file, path)),
             ..
         }) = self.spill.take()
         {
+            // Windows' private file handle does not share delete.
+            drop(file);
             let _ = std::fs::remove_file(path);
         }
     }
@@ -648,15 +693,17 @@ impl Spill {
         use std::io::Write as _;
         let room = SPILL_MAX.saturating_sub(self.len);
         self.len += part.len();
-        let Ok((file, path)) = &mut self.file else {
+        let Ok((file, _)) = &mut self.file else {
             return;
         };
         let Some(kept) = part.get(..part.len().min(room)) else {
             return;
         };
-        if let Err(e) = file.write_all(kept) {
-            let _ = std::fs::remove_file(&*path);
-            self.file = Err(e.to_string());
+        if let Err(e) = file.write_all(kept)
+            && let Ok((file, path)) = std::mem::replace(&mut self.file, Err(e.to_string()))
+        {
+            drop(file);
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -732,7 +779,7 @@ mod tests {
     }
 
     #[test]
-    fn a_spill_directory_sync_failure_is_reported() {
+    fn a_spill_publication_failure_is_reported() {
         let dir = crate::sys::fs::tests::scratch("streams-dir-sync");
         let mut line = Line::new(dir.to_path_buf(), "sync");
         let len = LINE_MAX + 1;
@@ -746,18 +793,34 @@ mod tests {
             .unwrap()
             .1
             .clone();
-        // The file can be synced, but opening this path for the directory sync fails.
-        line.dir = dir.join("missing");
+        #[cfg(unix)]
+        let operation = {
+            // The file can be synced, but the directory sync cannot open this path.
+            line.dir = dir.join("missing");
+            "sync directory:"
+        };
+        #[cfg(windows)]
+        let final_path = path.with_extension("txt");
+        #[cfg(windows)]
+        let operation = {
+            crate::sys::fs::write_atomic(&final_path, b"already published").unwrap();
+            "publish spill:"
+        };
         let Ended::Saved(note, None) = line.finish() else {
             panic!("the oversized line needs a note")
         };
         assert!(
             note.starts_with(&format!(
-                "a line of {len} bytes that could not be saved: sync directory:"
+                "a line of {len} bytes that could not be saved: {operation}"
             )),
             "{note}"
         );
-        assert!(!path.exists(), "an unsynced file must not be left behind");
+        assert!(
+            !path.exists(),
+            "an unpublished file must not be left behind"
+        );
+        #[cfg(windows)]
+        assert_eq!(std::fs::read(final_path).unwrap(), b"already published");
     }
 
     #[tokio::test]
@@ -829,22 +892,15 @@ mod tests {
             watch::channel(false).1,
         );
         crate::sys::fs::ensure_private_dir(&files.join("streams")).unwrap();
-        let gate = dir.join("gate");
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(&gate)
-                .status()
-                .unwrap()
-                .success()
-        );
-        // 200 KiB without a line end, then the line stays open until the test opens the gate.
+        // 200 KiB without a line end, then the line stays open until the test closes stdin.
         let spec = spec_of(&json!({
             "name": "long",
-            "argv": ["sh", "-c", "head -c 204800 /dev/zero | tr '\\0' x; cat \"$0\"", gate],
+            "argv": ["sh", "-c", "head -c 204800 /dev/zero | tr '\\0' x; cat >/dev/null; printf 'tail\\r\\n'"],
         }))
         .unwrap();
         let filter = regex::Regex::new(&spec.filter).unwrap();
-        let child = command::attach(&spec.argv, Some(&dir), &[], None, 0).unwrap();
+        let mut child = command::attach(&spec.argv, Some(&dir), &[], None, 0).unwrap();
+        let gate = child.take_stdin().unwrap();
         let mut stop_rx = streams.register(&spec);
         let reader = Arc::clone(&streams);
         let watching = tokio::spawn(async move {
@@ -876,11 +932,7 @@ mod tests {
             "no event before the line ends"
         );
 
-        let opened = gate.clone();
-        tokio::task::spawn_blocking(move || std::fs::write(opened, b"tail\r\n"))
-            .await
-            .unwrap()
-            .unwrap();
+        drop(gate);
         assert_eq!(watching.await.unwrap().as_deref(), Some("status 0"));
         let events = events(&ctx).await;
         assert_eq!(events.len(), 1, "{events:?}");
@@ -888,11 +940,17 @@ mod tests {
             events[0].text.contains("a line of 204804 bytes, saved"),
             "{events:?}"
         );
+        let published = saved.with_extension("txt");
+        #[cfg(windows)]
+        {
+            assert_eq!(saved.extension().unwrap(), "part");
+            assert!(!saved.exists(), "the staging path must be moved");
+        }
         assert_eq!(
             events[0].body_path.as_deref(),
-            Some(saved.display().to_string().as_str())
+            Some(published.display().to_string().as_str())
         );
-        assert_eq!(std::fs::metadata(&saved).unwrap().len(), 204_804);
+        assert_eq!(std::fs::metadata(&published).unwrap().len(), 204_804);
     }
 
     /// WS req. 73: an exhausted job stays ended when the hub starts again.
@@ -992,7 +1050,7 @@ mod tests {
         let spec = spec_of(&json!({"name": "term", "argv": ["sh", "-c", "exit 1"], "restarts": 0}))
             .unwrap();
         save(&ctx, &spec).await;
-        let (_job_stop, stopped) = watch::channel(false);
+        let stopped = streams.register(&spec);
         Arc::clone(&streams).run(spec, stopped).await;
         let kept = kept_specs(&ctx).await;
         assert_eq!(kept.len(), 1);
@@ -1040,15 +1098,20 @@ mod tests {
     #[tokio::test]
     async fn a_stopped_start_does_not_touch_the_new_job() {
         let (ctx, _stop, dir) = crate::jobs::tests::ctx_with("", "streams-late-exit");
+        let files = dir.join("files");
+        let stderr = files.join("streams").join("same.err");
         let streams = Streams::new(
             crate::jobs::tests::jobs_of(&ctx),
             ctx.store.clone(),
             dir.to_path_buf(),
-            dir.join("files"),
+            files,
             watch::channel(false).1,
         );
         streams
-            .start(&json!({"name": "same", "argv": ["sleep", "1000"]}))
+            .start(&json!({
+                "name": "same",
+                "argv": ["sh", "-c", "printf 'current\\n'; exec sleep 1000"],
+            }))
             .await
             .unwrap();
         let old = spec_of(&json!({"name": "same", "argv": ["sh", "-c", "exit 1"], "restarts": 0}))
@@ -1060,8 +1123,37 @@ mod tests {
             list.starts_with("- same: running, 0 restart(s), last exit none"),
             "{list}"
         );
-        let events = ctx.store.read(|r| r.events_after(0, 10)).await.unwrap();
-        assert!(events.is_empty(), "{events:?}");
+        let events = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let events = ctx.store.read(|r| r.events_after(0, 10)).await.unwrap();
+                if !events.is_empty() {
+                    break events;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(events[0].text.contains("current"), "{events:?}");
+
+        // Restart the same name while the stopped task may still have the stderr file open.
+        streams.stop("same").await.unwrap();
+        streams
+            .start(&json!({
+                "name": "same",
+                "argv": ["sh", "-c", "printf replacement >&2"],
+                "restarts": 0,
+            }))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !std::fs::read(&stderr).is_ok_and(|bytes| bytes == b"replacement") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
         streams.stop("same").await.unwrap();
     }
 

@@ -3,6 +3,7 @@
 //! of every configured worker with its state, as `status` and the panel show it.
 
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -55,22 +56,36 @@ pub(crate) use update::{Outcome, Pass, UPDATE_WAIT, Update, hub_tag};
 
 /// The `ssh` argument vector (design 2.2): no config file, only this key and this pin, no agent, no
 /// forwarding, batch mode, keepalives; the command asked for is the marker.
-pub(crate) fn ssh_argv(key: &Path, known_hosts: &Path, dest: &Destination) -> Vec<String> {
-    let mut argv: Vec<String> = vec![
-        "ssh".into(),
-        "-F".into(),
-        "none".into(),
-        "-T".into(),
-        "-i".into(),
-        key.display().to_string(),
-        "-p".into(),
-        dest.port.to_string(),
-    ];
+pub(crate) fn ssh_argv(
+    key: &Path,
+    known_hosts: &Path,
+    dest: &Destination,
+) -> Result<Vec<String>, String> {
+    let key = ssh_literal_path(key)?;
+    let pins = ssh_literal_path(known_hosts)?;
+    let mut argv: Vec<String> = vec!["ssh".into(), "-F".into(), "none".into(), "-T".into()];
+    // `-i` first stats its literal argument, before OpenSSH later expands it. Configure an
+    // identity with percent escapes as an option instead, which only reads the expanded path.
+    if key.contains('%') {
+        argv.extend([
+            "-o".into(),
+            format!("IdentityFile={}", ssh_option_path(key)),
+        ]);
+    } else {
+        argv.extend(["-i".into(), key.to_string()]);
+    }
+    argv.extend(["-p".into(), dest.port.to_string()]);
     for option in [
+        // An inaccessible command-line identity must not enable default identities.
+        "IdentityFile=none".to_string(),
         "IdentitiesOnly=yes".to_string(),
         "IdentityAgent=none".into(),
-        format!("UserKnownHostsFile={}", known_hosts.display()),
-        "GlobalKnownHostsFile=/dev/null".into(),
+        format!("UserKnownHostsFile={}", ssh_option_path(pins)),
+        if cfg!(windows) {
+            "GlobalKnownHostsFile=none".into()
+        } else {
+            "GlobalKnownHostsFile=/dev/null".into()
+        },
         "StrictHostKeyChecking=yes".into(),
         "CheckHostIP=no".into(),
         "UpdateHostKeys=no".into(),
@@ -86,7 +101,28 @@ pub(crate) fn ssh_argv(key: &Path, known_hosts: &Path, dest: &Destination) -> Ve
     argv.push("--".into());
     argv.push(dest.target());
     argv.push(super::MARKER.into());
-    argv
+    Ok(argv)
+}
+
+fn ssh_literal_path(path: &Path) -> Result<&str, String> {
+    let path = path.to_str().ok_or("the worker SSH path is not UTF-8")?;
+    // OpenSSH also performs `${...}` expansion after parsing the option. There is no
+    // literal escape for it, so such names must not be allowed to select another pin file.
+    if path.contains("${") || path.contains(['\n', '\r', '\0']) {
+        return Err("the worker SSH path contains OpenSSH expansion or line breaks".into());
+    }
+    Ok(path)
+}
+
+/// OpenSSH tokenizes `-o` values as config text, even though we pass a single argv element. Quote
+/// a path containing delimiters, protect backslashes, and escape its literal percent signs.
+fn ssh_option_path(path: &str) -> String {
+    let path = path.replace('%', "%%");
+    if path.contains(['\\', '"', '\'', '#']) || path.contains(char::is_whitespace) {
+        format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        path
+    }
 }
 
 /// Why a connection did not come up.
@@ -556,7 +592,8 @@ impl Link {
     pub(crate) async fn connect(
         target: &Target,
     ) -> Result<(Arc<Self>, mpsc::Receiver<Accepted>), ConnectError> {
-        let argv = ssh_argv(&target.key, &target.known_hosts, &target.dest);
+        let argv = ssh_argv(&target.key, &target.known_hosts, &target.dest)
+            .map_err(ConnectError::Unreachable)?;
         if let Some(dir) = target.stderr.parent() {
             crate::sys::fs::ensure_private_dir(dir)
                 .map_err(|e| ConnectError::Unreachable(e.to_string()))?;
@@ -719,6 +756,63 @@ impl Link {
         self.exec_at(argv, cwd, env, timeout, None).await
     }
 
+    /// Join worker-owned path components using the worker's path syntax.
+    pub(crate) fn root_path(&self, components: &[&OsStr]) -> PathBuf {
+        if components.is_empty() {
+            return self.hello.root.as_str().into();
+        }
+        let windows = self.hello.os == "windows";
+        let separator = if windows { "\\" } else { "/" };
+        let mut path = std::ffi::OsString::from(self.hello.root.trim_end_matches(separator));
+        for component in components {
+            path.push(separator);
+            if windows && let Some(component) = component.to_str() {
+                // A normalized Git origin supplies multiple components separated by `/`.
+                // Verbatim Windows drive paths require `\` even inside such a suffix.
+                path.push(component.replace('/', "\\"));
+            } else {
+                path.push(component);
+            }
+        }
+        path.into()
+    }
+
+    /// Check absoluteness in the worker's path dialect, not the hub's.
+    pub(crate) fn path_is_absolute(&self, path: &str) -> bool {
+        super::worker_absolute(path, &self.hello.os)
+    }
+
+    /// Create the private directory where the worker's OMP writes a fresh session. Existing Unix
+    /// workers use their original command, including those that predate this RPC.
+    pub(crate) async fn create_session_dir(&self, path: &Path) -> Result<(), String> {
+        let path = path.to_str().ok_or("worker session path is not UTF-8")?;
+        if self.hello.os == "windows" {
+            return self
+                .call(
+                    method::MKDIR_SESSION,
+                    json!({ "path": path }),
+                    Duration::from_secs(10),
+                )
+                .await
+                .map(|_| ());
+        }
+        let argv = [
+            "sh",
+            "-c",
+            "umask 077 && exec mkdir -p -- \"$1\"",
+            "sh",
+            path,
+        ];
+        self.exec(
+            &argv.map(str::to_string),
+            None,
+            &[],
+            Duration::from_secs(10),
+        )
+        .await
+        .map(|_| ())
+    }
+
     pub(crate) async fn verify_workspace(
         &self,
         identity: &super::WorkspaceIdentity,
@@ -758,7 +852,7 @@ impl Link {
             if let Some(error) = stderr
                 .trim()
                 .strip_prefix("cataly: ")
-                .and_then(|text| text.strip_prefix(super::workspace::EXEC_ERROR_PREFIX))
+                .and_then(|text| text.strip_prefix(super::WORKSPACE_EXEC_ERROR))
             {
                 return Err(error.into());
             }
@@ -821,10 +915,7 @@ impl Link {
             .path
             .file_name()
             .ok_or("missing Superkit directory name")?;
-        let expected = Path::new(&self.hello.root)
-            .join("superkit")
-            .join(&package.id)
-            .join(name);
+        let expected = self.root_path(&[OsStr::new("superkit"), OsStr::new(&package.id), name]);
         let installed = self
             .call(
                 method::SUPERKIT_PREPARE,
@@ -832,10 +923,10 @@ impl Link {
                 Duration::from_secs(20),
             )
             .await?;
-        if expected.is_absolute()
-            && installed.get("path").and_then(Value::as_str).map(Path::new)
-                == Some(expected.as_path())
-        {
+        let matches = expected.to_str().is_some_and(|expected| {
+            installed.get("path").and_then(Value::as_str) == Some(expected)
+        });
+        if self.path_is_absolute(&self.hello.root) && matches {
             Ok(expected)
         } else {
             Err("the worker did not return its managed Superkit path".into())
@@ -2068,14 +2159,20 @@ pub(crate) mod tests {
             Path::new("/c/secrets/worker-box"),
             Path::new("/c/known_hosts"),
             &dest,
-        );
+        )
+        .unwrap();
         let line = argv.join(" ");
         assert!(line.starts_with("ssh -F none -T -i /c/secrets/worker-box -p 2222 "));
         for option in [
+            "IdentityFile=none",
             "IdentitiesOnly=yes",
             "IdentityAgent=none",
             "UserKnownHostsFile=/c/known_hosts",
-            "GlobalKnownHostsFile=/dev/null",
+            if cfg!(windows) {
+                "GlobalKnownHostsFile=none"
+            } else {
+                "GlobalKnownHostsFile=/dev/null"
+            },
             "StrictHostKeyChecking=yes",
             "CheckHostIP=no",
             "UpdateHostKeys=no",
@@ -2089,6 +2186,34 @@ pub(crate) mod tests {
         }
         assert!(line.ends_with("-- dev@100.101.102.103 cataly-worker-v1"));
         assert!(!line.contains("ProxyJump") && !line.contains("ControlMaster"));
+    }
+
+    #[test]
+    fn the_ssh_command_keeps_a_pin_path_with_spaces_and_percent_in_one_option() {
+        let dest = Destination::parse("dev@box").unwrap();
+        let argv = ssh_argv(
+            Path::new(r"C:\Cataly Data\100% pinned\key"),
+            Path::new(r"C:\Cataly Data\100% pinned\known_hosts"),
+            &dest,
+        )
+        .unwrap();
+        for option in [
+            r#"IdentityFile="C:\\Cataly Data\\100%% pinned\\key""#,
+            r#"UserKnownHostsFile="C:\\Cataly Data\\100%% pinned\\known_hosts""#,
+        ] {
+            assert!(
+                argv.windows(2)
+                    .any(|pair| matches!(pair, [flag, value] if flag == "-o" && value == option))
+            );
+        }
+        assert!(
+            ssh_argv(
+                Path::new(r"C:\Cataly Data\key"),
+                Path::new(r"C:\${USERPROFILE}\known_hosts"),
+                &dest,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2371,6 +2496,34 @@ pub(crate) mod tests {
         )
     }
 
+    #[tokio::test]
+    async fn remote_worker_roots_and_git_paths_use_the_workers_own_separators() {
+        let (mut link, _worker) = unanswered();
+        for (os, root, expected) in [
+            (
+                "linux",
+                "/worker",
+                "/worker/repos/example.com/owner/repo.git",
+            ),
+            (
+                "windows",
+                r"\\?\D:\worker",
+                r"\\?\D:\worker\repos\example.com\owner\repo.git",
+            ),
+        ] {
+            let hello = &mut Arc::get_mut(&mut link).unwrap().hello;
+            hello.os = os.into();
+            hello.root = root.into();
+            assert!(link.path_is_absolute(root));
+            assert_eq!(
+                link.root_path(&["repos".as_ref(), "example.com/owner/repo.git".as_ref()])
+                    .to_str(),
+                Some(expected)
+            );
+        }
+        link.mux.close();
+    }
+
     #[tokio::test(start_paused = true)]
     async fn cancelled_requests_release_the_link() {
         let (link, _worker) = unanswered();
@@ -2451,6 +2604,7 @@ pub(crate) mod tests {
 
     /// The real `serve` in this process over an in-memory stream, with `/bin/sh` as its OMP, and
     /// the hub's link to it.
+    #[cfg(unix)]
     pub(crate) fn served(root: &Path) -> (Arc<Link>, tokio::task::JoinHandle<u8>) {
         served_with(
             root,
@@ -2463,6 +2617,7 @@ pub(crate) mod tests {
     }
 
     /// [`served`], the hub's link holding `hello` as the worker's answer.
+    #[cfg(unix)]
     pub(crate) fn served_with(
         root: &Path,
         hello: Hello,
@@ -2499,6 +2654,221 @@ pub(crate) mod tests {
         (link, serving)
     }
 
+    #[cfg(windows)]
+    const WORKER_INPUT_FIXTURE: &str = "worker::link::tests::worker_input_fixture";
+    #[cfg(windows)]
+    const WORKER_INPUT_MODE: &str = "CATALY_TEST_WORKER_INPUT";
+
+    #[cfg(windows)]
+    #[test]
+    fn worker_input_fixture() {
+        use std::io::{Read as _, Write as _};
+
+        if std::env::var_os(WORKER_INPUT_MODE).is_none() {
+            return;
+        }
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input).unwrap();
+        assert_eq!(input, "owned worker input");
+        let mut stdout = std::io::stdout().lock();
+        stdout.write_all(b"\ninput ended\n").unwrap();
+        stdout.flush().unwrap();
+        std::thread::sleep(Duration::from_secs(20));
+    }
+
+    #[cfg(windows)]
+    fn windows_worker(
+        root: &Path,
+    ) -> (
+        Arc<Link>,
+        tokio::task::JoinHandle<u8>,
+        mpsc::Receiver<Accepted>,
+    ) {
+        let bridge_exe = std::env::current_exe().unwrap();
+        let worker = Arc::new(super::super::serve::Worker {
+            hub: "123456".into(),
+            root: root.to_path_buf(),
+            socket: root.join("w.sock"),
+            omp: bridge_exe.to_str().unwrap().to_owned(),
+            path: None,
+            attempts: super::super::attempt::Attempts::new(root),
+            children: Mutex::new(HashMap::new()),
+            bridge_exe,
+        });
+        crate::sys::fs::ensure_private_dir(worker.attempts.dir()).unwrap();
+        crate::sys::fs::ensure_private_dir(&root.join("logs")).unwrap();
+        let (hub_end, worker_end) = tokio::io::duplex(256 * 1024);
+        let (wr, ww) = tokio::io::split(worker_end);
+        let serving = tokio::spawn(super::super::serve::serve(
+            worker,
+            wr,
+            ww,
+            Timing::STANDARD,
+            std::future::pending(),
+        ));
+        let (hr, hw) = tokio::io::split(hub_end);
+        let (mux, control, accepted) = Mux::start(hr, hw, Timing::STANDARD);
+        let hello = Hello {
+            protocol: PROTOCOL,
+            bridge: crate::hub::bridge::PROTOCOL,
+            root: root.display().to_string(),
+            os: "windows".into(),
+            ..Hello::default()
+        };
+        (
+            Link::assemble("box", hello, mux, Client::start(control), None),
+            serving,
+            accepted,
+        )
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_worker_bridge_drains_on_same_root_takeover() {
+        use tokio::io::AsyncReadExt as _;
+
+        let dir = crate::sys::fs::tests::scratch("worker-pipe");
+        let root = dir.canonicalize().unwrap();
+        let (first, serving, mut channels) = windows_worker(&root);
+        let path = root.join("w.sock");
+        tokio::time::timeout(Duration::from_secs(15), async {
+            first.call(method::STATUS, json!({}), STATUS).await.unwrap();
+            let mut client = crate::sys::pipe::connect(&path).await.unwrap();
+            let mut bridge = channels.recv().await.unwrap();
+            assert_eq!(bridge.header, json!({"kind": "bridge"}));
+            client.write_all(b"query").await.unwrap();
+            let mut query = [0; 5];
+            bridge.stream.read_exact(&mut query).await.unwrap();
+            assert_eq!(&query, b"query");
+            bridge.stream.write_all(b"answer").await.unwrap();
+            let mut answer = [0; 6];
+            client.read_exact(&mut answer).await.unwrap();
+            assert_eq!(&answer, b"answer");
+
+            let (next, next_serve, mut next_channels) = windows_worker(&root);
+            assert_eq!(serving.await.unwrap(), crate::cli::exit::OK);
+            first.mux.closed().await;
+            next.call(method::STATUS, json!({}), STATUS).await.unwrap();
+            let _new_client = crate::sys::pipe::connect(&path).await.unwrap();
+            assert_eq!(
+                next_channels.recv().await.unwrap().header,
+                json!({"kind": "bridge"})
+            );
+            next.mux.close();
+            assert_eq!(next_serve.await.unwrap(), crate::cli::exit::OK);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_worker_refuses_unverified_workspaces_and_reaps_an_owned_kill() {
+        use tokio::io::AsyncBufReadExt as _;
+
+        let dir = crate::sys::fs::tests::scratch("worker-windows-attempt");
+        let root = dir.canonicalize().unwrap();
+        let (link, serving, mut channels) = windows_worker(&root);
+        let router = Arc::clone(&link);
+        tokio::spawn(async move {
+            while let Some(channel) = channels.recv().await {
+                drop(router.accept(channel));
+            }
+        });
+        let hello = link
+            .call(method::HELLO, json!({}), Duration::from_secs(12))
+            .await
+            .unwrap();
+        assert_eq!(hello["empty_workspace"], false);
+        let identity = json!({"key": "lane", "token": "0123456789abcdef0123456789abcdef"});
+        let refusal = link
+            .call(method::WORKSPACE, json!({"identity_only": true}), STATUS)
+            .await
+            .unwrap_err();
+        assert!(
+            refusal.contains("verified directory-handle launch"),
+            "{refusal}"
+        );
+        let refusal = link
+            .call(
+                method::SPAWN,
+                json!({"argv": ["omp"], "attempt": "refused", "workspace": identity}),
+                STATUS,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            refusal.contains("verified directory-handle launch"),
+            "{refusal}"
+        );
+        assert!(!root.join("attempts/refused.json").exists());
+
+        let session_dir = link.root_path(&[OsStr::new("sessions"), OsStr::new("lane")]);
+        link.create_session_dir(&session_dir).await.unwrap();
+        crate::sys::fs::check_private_dir(&session_dir).unwrap();
+        let outside = root.join("not-sessions");
+        assert!(link.create_session_dir(&outside).await.is_err());
+        assert!(!outside.exists());
+
+        let argv = ["omp", "--exact", WORKER_INPUT_FIXTURE, "--nocapture"].map(str::to_string);
+        let mut attempt = link
+            .spawn(
+                &argv,
+                root.to_str().unwrap(),
+                &[(WORKER_INPUT_MODE.into(), "1".into())],
+                "owned",
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(link.signal(attempt.channel + 1, "KILL").await.is_err());
+        assert!(
+            link.signal(attempt.channel, "TERM")
+                .await
+                .unwrap_err()
+                .contains("TERM is unavailable")
+        );
+        let states = link.attempts(&["owned"]).await.unwrap();
+        assert!(matches!(states["owned"], AttemptState::Running { .. }));
+        // KILL must continue to work after the channel ended input and reaping has begun.
+        attempt
+            .stream
+            .write_all(b"owned worker input")
+            .await
+            .unwrap();
+        attempt.stream.shutdown().await.unwrap();
+        let mut lines = BufReader::new(&mut attempt.stream).lines();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            // Skip the test harness banner; the fixture writes this line only after EOF.
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line == "input ended" {
+                    return;
+                }
+            }
+            panic!("worker output ended without acknowledging input");
+        })
+        .await
+        .unwrap();
+        link.signal(attempt.channel, "KILL").await.unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), attempt.exit.wait())
+            .await
+            .unwrap();
+        assert!(
+            matches!(
+                ended,
+                AttemptState::Reaped {
+                    exit: super::super::attempt::Reaped::Code(1),
+                    ..
+                }
+            ),
+            "{ended:?}"
+        );
+        assert_eq!(link.attempts(&["owned"]).await.unwrap()["owned"], ended);
+        link.mux.close();
+        assert_eq!(serving.await.unwrap(), crate::cli::exit::OK);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_compatible_old_worker_needs_no_superkit_preparation() {
         let (link, _peer) = unanswered();
@@ -2518,6 +2888,7 @@ pub(crate) mod tests {
         link.mux.close();
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn worker_refuses_a_seed_pin_with_the_wrong_digest() {
         let root = crate::sys::fs::tests::scratch("worker-superkit");
@@ -2549,6 +2920,7 @@ pub(crate) mod tests {
 
     /// Each attempt is acknowledged once its OMP is reaped, with its exit code or signal; a drop
     /// before the acknowledgement is unknown until the reconnected worker answers for the token.
+    #[cfg(unix)]
     #[tokio::test]
     async fn attempts_are_acknowledged_once_reaped_and_reconciled_after_a_drop() {
         use crate::host::lead::Lease;
@@ -2629,6 +3001,7 @@ pub(crate) mod tests {
 
     /// A check reads the worker's figures over the real `serve`, rounded as the host's own, without
     /// counting as use of the connection: it neither holds it nor keeps it from closing when idle.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_check_reads_status_without_using_the_link() {
         let root = crate::sys::fs::tests::scratch("worker-check");

@@ -983,10 +983,20 @@ implementation). Reused modules meet sections 9 and 10.3 and have the same tests
 
 ### 11.1 Single binary
 
-One executable per target: `linux-x64`, `linux-arm64`, `darwin-arm64` and `darwin-x64` (the release
-workflow builds static musl binaries for Linux). One extension file, the same for all. Release assets: one
-binary per target, `cataly.ts`, `install.sh`, `SHA256SUMS`, `SHA256SUMS.sig` (IR-02, plus 11.4). Windows
-is not a target: there is no service manager or OMP build path for it in this design.
+One executable per target: `linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64` and `windows-x64`
+(static musl on Linux, native MSVC on Windows). One extension file, the same for all.
+Release assets include the target binaries, `cataly.ts`, `install.sh`, `install.ps1`, the native
+Windows setup wizard, `SHA256SUMS` and `SHA256SUMS.sig` (IR-02, plus 11.4). Windows uses stock OMP headless, with an optional
+sign-in startup entry rather than a supervisor, and runs on GitHub-hosted `windows-latest`.
+
+On Windows, `%LOCALAPPDATA%\Cataly` contains `bin\cataly.exe`, `versions\<v>` and the atomic
+`current` version record. The stable executable selects the verified version. Activation
+reconciles an owner-only `cataly.ts` copy in OMP's extension folder. Configuration, secrets,
+state and runtime live separately under `%LOCALAPPDATA%\CatalyData`, so uninstall can retain
+them. The owner-only local named pipe uses the same line protocol as the Unix socket; the
+native helper checks the pipe's live ACL before it forwards the extension's launch token.
+Windows job objects own hosted process trees. Tern and isolated empty worker workspaces
+remain Unix-specific.
 
 ### 11.2 Where files live (same rule on Linux and macOS)
 
@@ -1089,7 +1099,7 @@ rest on the registry's own integrity check, not on the release signature (11.4).
   is green on the tag commit, each target builds twice on its native runner and the two binaries must be identical
   (reproducible build: pinned toolchain, `--locked`, remapped paths, `SOURCE_DATE_EPOCH`, one codegen unit).
   A successful `ci` run on that exact commit that ran every job the release's own `ci` call would run (targets,
-  `cargo deny`, build and both contract jobs on all four targets; a push to `main` or a dispatch with `os` =
+  `cargo deny`, build and both contract jobs on all five targets; a push to `main` or a dispatch with `os` =
   `all`) is reused and linked from the run; otherwise the full CI runs. Each build job uploads its binary and
   notices as the artifact `binary-<target>` and reports the final binary's SHA-256 as the check-run annotation
   `sha256 cataly-<version>-<target>`. For a stable macOS privacy identity, configure `CATALY_MACOS_TEAM_ID`
@@ -1098,9 +1108,9 @@ rest on the registry's own integrity check, not on the release signature (11.4).
   `dev.cataly.hub` after the reproducibility comparison and before calculating the digest. Without those
   settings, the workflow warns that the executable does not have a stable privacy identity. It does not publish.
 - The release key stays on the owner's machine (`~/.config/cataly-release`); the public key is compiled into
-  the binary and printed in `install.sh`. `scripts/publish.sh <version> [--prerelease] [--dry-run]
+  the binary and pinned in the bootstrap installers. `scripts/publish.sh <version> [--prerelease] [--dry-run]
   [--notes <file>]`, run in a clean checkout of the tag, requires the tag's release run to have succeeded on
-  that commit, downloads the four artifacts and checks each against its reported digest, signs them with
+  that commit, downloads the five artifacts and checks the binaries and Windows setup wizard against their reported digests, signs them with
   `scripts/release.sh`, installs the folder with `install.sh` into an empty home and upgrades the newest
   earlier stable release to it (each under `env -i` with temporary `HOME` and `XDG_*`), creates or continues the
   draft, uploads only missing assets (never replacing one, never adding to a published release), reads every
@@ -1110,9 +1120,14 @@ rest on the registry's own integrity check, not on the release signature (11.4).
 - `install.sh` (POSIX sh, curl, sha256sum or shasum) checks hashes, then runs the downloaded binary's
   `cataly install --from <dir>`, which re-checks hashes, verifies the signature with the compiled-in key, checks
   the executable format and the candidate's `version --json`, and only then switches.
+- The Windows `windows-x64-setup.exe` wizard runs the bundled `install.ps1` without asking the
+  user to open a shell. That bootstrap pins the release key, verifies the manifest and payload,
+  and calls the same native installer as the command line. Installation registers only its bin
+  directory on the user PATH and preserves pre-existing entries. The setup executable's digest is
+  included in the signed release manifest; this is distinct from Windows Authenticode.
 - From then on every update is verified by the running, already-trusted binary, so only the very first download
   rests on HTTPS alone.
-- `scripts/release.sh <version> --add <target>=<binary>` (all four targets) only signs: clean tree, Cargo
+- `scripts/release.sh <version> --setup <windows-setup-exe> --add <target>=<binary>` (all five targets) only signs: clean tree, Cargo
   version, the key pair in `~/.config/cataly-release` matching `install.sh`. Each binary must show its target's
   executable format (`file`) and hold the build stamp of this version, commit and key; the linux-x64 binary also
   reports them in `version --json` and writes the extension. The notices beside each binary must be those of its

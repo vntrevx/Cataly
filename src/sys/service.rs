@@ -27,30 +27,50 @@
 //! stopping mark, then ends its sessions, worker links, job runs and stream jobs itself. What is
 //! left once it exits gets KILL. With systemd's default the whole control group got TERM at once,
 //! so a child could die before the hub knew it was stopping and its exit read as its own.
+//!
+//! Windows opts in to current-user sign-in startup instead. That registration starts the
+//! installed command with private environment settings, and does not supervise the daemon.
 
 use std::collections::HashSet;
+#[cfg(unix)]
 use std::ffi::OsString;
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use super::command::{KILL_GRACE, Output, Spec, run};
+#[cfg(unix)]
 use super::install::Layout;
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::{STARTUP_ARG, disable, enable, refresh, restart, start_registered};
+
 /// systemd unit name and launchd label.
+#[cfg(unix)]
 const UNIT: &str = "cataly.service";
+#[cfg(unix)]
 const LABEL: &str = "dev.cataly.hub";
+#[cfg(unix)]
 const MANAGER_TIMEOUT: Duration = Duration::from_secs(15);
 /// What the service manager's command line needs to reach this user's manager: systemd's user
 /// instance is found through these, and `systemctl --user` fails without them ("Failed to connect
 /// to bus"). Passed to the manager calls only, never to any other child.
+#[cfg(unix)]
 const SESSION_ENV: [&str; 2] = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
 /// Folders always on the service's PATH, after the tools' own.
+#[cfg(unix)]
 const BASE_PATH: [&str; 5] = ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 /// The largest environment file read back.
 const ENV_FILE_MAX: u64 = 64 * 1024;
 
 /// The service definition file for this user.
+#[cfg(unix)]
 pub(crate) fn file() -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
@@ -77,29 +97,39 @@ pub(crate) struct Unit<'a> {
     pub(crate) path: &'a str,
     /// The owner-only environment file with the provider keys.
     pub(crate) env_file: &'a Path,
+    #[cfg(windows)]
+    pub(crate) credentials: &'a [String],
 }
 
 /// The PATH for the service: the given tool folders in order, then [`BASE_PATH`], each once. A
 /// folder that cannot stand in a PATH (holding `:`, a quote, a backslash or a control character) is
 /// left out.
 pub(crate) fn path_line<'a>(dirs: impl IntoIterator<Item = &'a Path>) -> String {
-    let mut seen = HashSet::new();
-    let mut parts = Vec::new();
-    let fixed = BASE_PATH.iter().map(Path::new);
-    for dir in dirs.into_iter().chain(fixed) {
-        let Some(text) = dir.to_str() else { continue };
-        let unusable = |c: char| matches!(c, ':' | '"' | '\\') || c.is_control();
-        if text.is_empty() || text.contains(unusable) || !seen.insert(text.to_string()) {
-            continue;
-        }
-        parts.push(text.to_string());
+    #[cfg(windows)]
+    {
+        windows::path_line(dirs)
     }
-    parts.join(":")
+    #[cfg(unix)]
+    {
+        let mut seen = HashSet::new();
+        let mut parts = Vec::new();
+        let fixed = BASE_PATH.iter().map(Path::new);
+        for dir in dirs.into_iter().chain(fixed) {
+            let Some(text) = dir.to_str() else { continue };
+            let unusable = |c: char| matches!(c, ':' | '"' | '\\') || c.is_control();
+            if text.is_empty() || text.contains(unusable) || !seen.insert(text.to_string()) {
+                continue;
+            }
+            parts.push(text.to_string());
+        }
+        parts.join(":")
+    }
 }
 
 /// A value for a systemd unit line: `%` doubled so no specifier is expanded. A `quoted` value sits
 /// in double quotes, where systemd also expands C escapes, so its quotes, backslashes and control
 /// characters are escaped too.
+#[cfg(unix)]
 fn systemd_escape(text: &str, quoted: bool) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -122,6 +152,7 @@ fn systemd_escape(text: &str, quoted: bool) -> String {
 }
 
 /// Text for a property list string.
+#[cfg(unix)]
 fn xml_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
@@ -137,10 +168,12 @@ fn xml_escape(text: &str) -> String {
 }
 
 /// The unit or agent text for `unit`.
+#[cfg(unix)]
 pub(crate) fn definition(unit: &Unit<'_>) -> Result<String, String> {
     definition_with_env(unit, cfg!(target_os = "macos"), |k| std::env::var_os(k))
 }
 
+#[cfg(unix)]
 fn definition_with_env(
     unit: &Unit<'_>,
     macos: bool,
@@ -262,11 +295,17 @@ pub(crate) fn env_file(
             missing,
         });
     }
+    #[cfg(unix)]
     let mut text = String::from(
         "# Provider keys for the Cataly service: one NAME=value line each, no quotes or spaces.\n\
          # The systemd unit reads this file (EnvironmentFile=); the launchd agent reads it with /bin/sh\n\
          # before it starts the hub. Only the names in [sessions] credentials reach OMP.\n\
          # Keep it mode 600. Restart the service after a change.\n",
+    );
+    #[cfg(windows)]
+    let mut text = String::from(
+        "# Provider keys for Cataly at Windows sign-in: one NAME=value line each, no quotes or spaces.\n\
+         # Keep this file private. Only names in [sessions] credentials are read.\n",
     );
     let mut missing = Vec::new();
     for name in credentials {
@@ -285,11 +324,13 @@ pub(crate) fn env_file(
 }
 
 /// The service manager's command line and the session variables it needs.
+#[cfg(unix)]
 pub(crate) struct Manager {
     program: String,
     env: Vec<(&'static str, String)>,
 }
 
+#[cfg(unix)]
 impl Manager {
     /// `systemctl` or `launchctl`, with this process's [`SESSION_ENV`] values.
     pub(crate) fn of_session() -> Self {
@@ -355,11 +396,13 @@ impl Manager {
     }
 }
 
+#[cfg(unix)]
 fn gui_domain() -> String {
     format!("gui/{}", super::own_uid())
 }
 
 /// Writes the definition, enables and starts it, and records that Cataly created it.
+#[cfg(unix)]
 pub(crate) async fn enable(layout: &Layout, unit: &Unit<'_>) -> Result<PathBuf, String> {
     let path = file()?;
     install(
@@ -373,6 +416,7 @@ pub(crate) async fn enable(layout: &Layout, unit: &Unit<'_>) -> Result<PathBuf, 
 }
 
 /// [`enable`] at an explicit file, marker and manager.
+#[cfg(unix)]
 async fn install(
     path: &Path,
     marker: &Path,
@@ -397,6 +441,7 @@ async fn install(
     }
 }
 
+#[cfg(unix)]
 fn write_definition(path: &Path, unit: &Unit<'_>) -> Result<(), String> {
     let text = definition(unit)?;
     let dir = path.parent().ok_or("the service file has no folder")?;
@@ -406,6 +451,7 @@ fn write_definition(path: &Path, unit: &Unit<'_>) -> Result<(), String> {
 
 /// Rewrites the service Cataly created with `unit` and has the manager read it again, so the next
 /// start runs this version's definition (update and rollback). `None` when Cataly created none.
+#[cfg(unix)]
 pub(crate) async fn refresh(layout: &Layout, unit: &Unit<'_>) -> Result<Option<PathBuf>, String> {
     let path = file()?;
     let marker = layout.service_marker();
@@ -414,6 +460,7 @@ pub(crate) async fn refresh(layout: &Layout, unit: &Unit<'_>) -> Result<Option<P
 }
 
 /// [`refresh`] at an explicit file, marker and manager; `false` when there is no marker.
+#[cfg(unix)]
 async fn rewrite(
     path: &Path,
     marker: &Path,
@@ -437,6 +484,7 @@ async fn rewrite(
 /// launchd reads a plist only when it is bootstrapped, so the job is booted out first (the hub is
 /// stopped at this point). When the new plist is not bootstrapped, the previous one goes back and
 /// is bootstrapped again, so a refresh does not end with the job removed.
+#[cfg(unix)]
 async fn replace_agent(path: &Path, unit: &Unit<'_>, manager: &Manager) -> Result<(), String> {
     let previous = match std::fs::read(path) {
         Ok(bytes) => Some(bytes),
@@ -475,6 +523,7 @@ async fn replace_agent(path: &Path, unit: &Unit<'_>, manager: &Manager) -> Resul
 }
 
 /// Stops, disables and removes the service Cataly created; anything else is left alone.
+#[cfg(unix)]
 pub(crate) async fn disable(layout: &Layout) -> Result<Option<PathBuf>, String> {
     if !layout.service_marker().exists() {
         return Ok(None);
@@ -497,10 +546,12 @@ pub(crate) async fn disable(layout: &Layout) -> Result<Option<PathBuf>, String> 
 }
 
 /// Starts the hub through the service Cataly created (used by the restart option).
+#[cfg(unix)]
 pub(crate) async fn start() -> Result<(), String> {
     start_with(&Manager::of_session()).await
 }
 
+#[cfg(unix)]
 async fn start_with(manager: &Manager) -> Result<(), String> {
     if cfg!(target_os = "macos") {
         let target = format!("{}/{LABEL}", gui_domain());
@@ -513,12 +564,14 @@ async fn start_with(manager: &Manager) -> Result<(), String> {
 /// Has the service manager that runs this hub restart it (the owner's `hub.restart`) as it
 /// restarts any service: TERM, which the hub takes as its orderly stop, then a start as [`start`]
 /// does. `None` when no service manager runs this hub.
+#[cfg(unix)]
 pub(crate) async fn restart() -> Option<Result<(), String>> {
     let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
     restart_with(&Manager::of_session(), |k| std::env::var(k).ok(), &cgroup).await
 }
 
 /// [`restart`] with an explicit manager, environment and `/proc/self/cgroup` text.
+#[cfg(unix)]
 async fn restart_with(
     manager: &Manager,
     env: impl Fn(&str) -> Option<String>,
@@ -548,6 +601,7 @@ async fn restart_with(
 
 /// The service unit in a `/proc/<pid>/cgroup` text: the last part of the unified (`0::`) or
 /// systemd (`name=systemd`) hierarchy's path, when that is a `.service`.
+#[cfg(unix)]
 fn own_unit(cgroup: &str) -> Option<&str> {
     cgroup.lines().find_map(|line| {
         let mut parts = line.splitn(3, ':');
@@ -561,6 +615,7 @@ fn own_unit(cgroup: &str) -> Option<&str> {
 }
 
 #[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::super::fs::tests::{make_executable, scratch};
     use super::*;

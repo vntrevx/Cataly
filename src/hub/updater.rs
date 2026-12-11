@@ -128,7 +128,11 @@ impl Ended {
 
 /// Runs the update to its end and says how it ended; reached only while this hub still runs.
 async fn run(word: &Word, log: &Path, service: bool) -> Ended {
-    let exe = match crate::sys::install::running_exe() {
+    #[cfg(unix)]
+    let executable = crate::sys::install::running_exe();
+    #[cfg(windows)]
+    let executable = crate::sys::install::restart_exe();
+    let exe = match executable {
         Ok(exe) => exe,
         Err(e) => return Ended::NotStarted(e),
     };
@@ -235,8 +239,11 @@ async fn plain(exe: &Path, log: &Path, env: &[(&str, OsString)]) -> Result<i32, 
         .stdin(Stdio::null())
         .stdout(open()?)
         .stderr(open()?)
-        .process_group(0)
         .kill_on_drop(false);
+    #[cfg(unix)]
+    c.process_group(0);
+    #[cfg(windows)]
+    c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let mut child = c.spawn().map_err(|e| Ended::NotStarted(e.to_string()))?;
     match tokio::time::timeout(UPDATE_WAIT, child.wait()).await {
         Ok(Ok(status)) => status

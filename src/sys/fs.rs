@@ -1,13 +1,29 @@
 //! Owner-only files and directories, and the one atomic owner-only file write (DESIGN 7.2, HOST-37).
 
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::ErrorClass;
+
+#[cfg(windows)]
+#[path = "fs_windows.rs"]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::local_path as windows_local_path;
+#[cfg(windows)]
+pub(crate) use windows::{
+    canonical_private_directory, check_owner_handle, check_private_dir, check_private_handle,
+    check_transcript_handle, claim_private_dir, create_private, create_private_dir,
+    ensure_private_dir, lock_file, open_append_private, open_checked_private, open_checked_sidecar,
+    owner_sid, pin_private_storage, set_owner_only, windows_no_reparse, windows_transcript_path,
+};
 
 /// A file-system operation failed or found a file that is not safely the owner's.
 #[derive(Debug)]
@@ -68,6 +84,7 @@ pub(crate) fn canonical_file(file: &Path) -> io::Result<PathBuf> {
 /// Creates `path` (and missing parents) and checks that the final directory is the owner's, not a
 /// symlink and has mode 0700 or stricter. Every folder created here gets mode 0700 whatever the
 /// umask says.
+#[cfg(unix)]
 pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), FsError> {
     create_private_dirs(path)?;
     check_private_dir(path)
@@ -77,6 +94,7 @@ pub(crate) fn ensure_private_dir(path: &Path) -> Result<(), FsError> {
 /// folders): an existing one that is the owner's real directory but open to group or others (an
 /// earlier run under a loose umask made it so) is tightened to 0700 instead of refused. Returns
 /// whether it was tightened.
+#[cfg(unix)]
 pub(crate) fn claim_private_dir(path: &Path) -> Result<bool, FsError> {
     create_private_dirs(path)?;
     let meta = fs::symlink_metadata(path).map_err(|e| FsError::io(path, e))?;
@@ -93,6 +111,7 @@ pub(crate) fn claim_private_dir(path: &Path) -> Result<bool, FsError> {
 }
 
 /// Creates the missing folders of `path`, each with mode 0700 regardless of the umask.
+#[cfg(unix)]
 fn create_private_dirs(path: &Path) -> Result<(), FsError> {
     let mut missing = Vec::new();
     let mut at = Some(path);
@@ -118,6 +137,7 @@ fn create_private_dirs(path: &Path) -> Result<(), FsError> {
 
 /// Checks that an existing directory is the owner's, not a symlink and has mode 0700 or stricter: the
 /// hub's own, and what a client requires of the socket's directory before it connects (DESIGN 8).
+#[cfg(unix)]
 pub(crate) fn check_private_dir(path: &Path) -> Result<(), FsError> {
     let meta = fs::symlink_metadata(path).map_err(|e| FsError::io(path, e))?;
     check_owner_only(path, &meta)?;
@@ -131,6 +151,7 @@ pub(crate) fn check_private_dir(path: &Path) -> Result<(), FsError> {
 }
 
 /// Checks that an existing file is a regular file of the owner with one link and mode 0600 or stricter.
+#[cfg(unix)]
 pub(crate) fn check_private_file(path: &Path, meta: &fs::Metadata) -> Result<(), FsError> {
     check_owner_only(path, meta)?;
     if !meta.is_file() {
@@ -148,6 +169,7 @@ pub(crate) fn check_private_file(path: &Path, meta: &fs::Metadata) -> Result<(),
     Ok(())
 }
 
+#[cfg(unix)]
 fn check_owner_only(path: &Path, meta: &fs::Metadata) -> Result<(), FsError> {
     let refuse = |reason| {
         Err(FsError::NotPrivate {
@@ -167,8 +189,8 @@ fn check_owner_only(path: &Path, meta: &fs::Metadata) -> Result<(), FsError> {
     Ok(())
 }
 
-/// Reads an owner-only file of at most `limit` bytes. A missing file is `Ok(None)`.
-pub(crate) fn read_private(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, FsError> {
+#[cfg(unix)]
+fn open_checked_private(path: &Path) -> Result<Option<(File, u64)>, FsError> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(nofollow())
@@ -189,13 +211,37 @@ pub(crate) fn read_private(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, F
     };
     let meta = file.metadata().map_err(|e| FsError::io(path, e))?;
     check_private_file(path, &meta)?;
-    if meta.len() > limit {
+    Ok(Some((file, meta.len())))
+}
+
+/// Reads an owner-only file of at most `limit` bytes. A missing file is `Ok(None)`.
+pub(crate) fn read_private(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, FsError> {
+    let opened = open_checked_private(path)?;
+    #[cfg(windows)]
+    let opened = opened
+        .map(|file| {
+            let len = file.metadata().map_err(|e| FsError::io(path, e))?.len();
+            Ok::<_, FsError>((file, len))
+        })
+        .transpose()?;
+    opened
+        .map(|(file, len)| read_bounded(path, file, len, limit))
+        .transpose()
+}
+
+pub(crate) fn read_bounded(
+    path: &Path,
+    file: File,
+    len: u64,
+    limit: u64,
+) -> Result<Vec<u8>, FsError> {
+    if len > limit {
         return Err(FsError::TooLarge {
             path: path.to_path_buf(),
             limit,
         });
     }
-    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    let mut bytes = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
     file.take(limit.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| FsError::io(path, e))?;
@@ -205,10 +251,11 @@ pub(crate) fn read_private(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, F
             limit,
         });
     }
-    Ok(Some(bytes))
+    Ok(bytes)
 }
 
 /// Creates a new owner-only file; fails if it exists.
+#[cfg(unix)]
 pub(crate) fn create_private(path: &Path) -> Result<File, FsError> {
     OpenOptions::new()
         .write(true)
@@ -220,6 +267,7 @@ pub(crate) fn create_private(path: &Path) -> Result<File, FsError> {
 }
 
 /// Opens an owner-only file for appending, creating it with mode 0600 when missing.
+#[cfg(unix)]
 pub(crate) fn open_append_private(path: &Path) -> Result<File, FsError> {
     let file = OpenOptions::new()
         .read(true)
@@ -234,20 +282,23 @@ pub(crate) fn open_append_private(path: &Path) -> Result<File, FsError> {
     Ok(file)
 }
 
-/// Replaces `path` atomically with `bytes`: unique temporary file (0600) in the same directory, write,
-/// fsync, rename over the target, fsync the directory.
+/// Replaces `path` atomically with `bytes`: write and flush a private temporary file, then publish it
+/// on the same filesystem and flush the change.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
     publish(path, bytes, true)
 }
 
-/// Creates `path` atomically with `bytes` like [`write_atomic`], but fails when `path` exists: the
-/// finished temporary file is hard-linked into place, which never overwrites.
+/// Creates `path` atomically with `bytes` like [`write_atomic`], but fails when `path` exists.
 pub(crate) fn create_atomic(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
     publish(path, bytes, false)
 }
 
 fn publish(path: &Path, bytes: &[u8], replace: bool) -> Result<(), FsError> {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+    #[cfg(windows)]
+    let (absolute, _parents) = windows::publication_path(path, replace)?;
+    #[cfg(windows)]
+    let path = absolute.as_path();
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -260,17 +311,24 @@ fn publish(path: &Path, bytes: &[u8], replace: bool) -> Result<(), FsError> {
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
+    let file = create_private(&tmp)?;
     let result = (|| {
-        let mut file = create_private(&tmp)?;
+        let mut file = file;
         file.write_all(bytes).map_err(|e| FsError::io(&tmp, e))?;
         file.sync_all().map_err(|e| FsError::io(&tmp, e))?;
-        if replace {
-            fs::rename(&tmp, path).map_err(|e| FsError::io(path, e))?;
-        } else {
-            fs::hard_link(&tmp, path).map_err(|e| FsError::io(path, e))?;
-            fs::remove_file(&tmp).map_err(|e| FsError::io(&tmp, e))?;
+        drop(file);
+        #[cfg(windows)]
+        return windows::publish_move(&tmp, path, replace).map_err(|e| FsError::io(path, e));
+        #[cfg(unix)]
+        {
+            if replace {
+                fs::rename(&tmp, path).map_err(|e| FsError::io(path, e))?;
+            } else {
+                fs::hard_link(&tmp, path).map_err(|e| FsError::io(path, e))?;
+                fs::remove_file(&tmp).map_err(|e| FsError::io(&tmp, e))?;
+            }
+            sync_dir(dir)
         }
-        sync_dir(dir)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
@@ -279,6 +337,7 @@ fn publish(path: &Path, bytes: &[u8], replace: bool) -> Result<(), FsError> {
 }
 
 /// Flushes a directory's entries to disk.
+#[cfg(unix)]
 pub(crate) fn sync_dir(dir: &Path) -> Result<(), FsError> {
     File::open(dir)
         .and_then(|d| d.sync_all())
@@ -286,10 +345,12 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<(), FsError> {
 }
 
 /// Sets mode 0600 on a path this process just created (used for the socket).
+#[cfg(unix)]
 pub(crate) fn set_owner_only(path: &Path) -> Result<(), FsError> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|e| FsError::io(path, e))
 }
 
+#[cfg(unix)]
 fn nofollow() -> i32 {
     rustix::fs::OFlags::NOFOLLOW.bits().cast_signed()
 }
@@ -297,29 +358,38 @@ fn nofollow() -> i32 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    #[cfg(windows)]
+    pub(crate) use super::windows::tests::grant_world_read;
 
     /// A unique, owner-only scratch directory under the system temp folder, removed with everything
-    /// in it when the guard drops (also when a test fails: unwinding runs the drop). See
+    /// in it when its last guard drops (also when a test fails: unwinding runs the drop). See
     /// `sys::tree::release`.
+    #[derive(Clone, Debug)]
+    pub(crate) struct Scratch(Arc<ScratchDir>);
+
     #[derive(Debug)]
-    pub(crate) struct Scratch(PathBuf);
+    struct ScratchDir {
+        path: PathBuf,
+    }
 
     impl std::ops::Deref for Scratch {
         type Target = Path;
         fn deref(&self) -> &Path {
-            &self.0
+            &self.0.path
         }
     }
 
     impl AsRef<Path> for Scratch {
         fn as_ref(&self) -> &Path {
-            &self.0
+            self
         }
     }
 
-    impl Drop for Scratch {
+    impl Drop for ScratchDir {
         fn drop(&mut self) {
-            crate::sys::tree::release(&self.0);
+            crate::sys::tree::release(&self.path);
         }
     }
 
@@ -332,13 +402,14 @@ pub(crate) mod tests {
         ));
         let _ = fs::remove_dir_all(&dir);
         ensure_private_dir(&dir).unwrap();
-        Scratch(dir)
+        Scratch(Arc::new(ScratchDir { path: dir }))
     }
 
     /// Marks a test script executable by its owner only. The file this process wrote can still be
     /// open for writing in a child another test thread forked and has not yet exec'd, and running
     /// it then fails with "Text file busy"; so `cp`, a child of its own, writes the file that is
     /// kept, which this process never opens for writing.
+    #[cfg(unix)]
     pub(crate) fn make_executable(path: &Path) {
         let copy = path.with_extension("executable");
         let copied = std::process::Command::new("cp")
@@ -353,6 +424,7 @@ pub(crate) mod tests {
 
     /// An installed version folder is read-only; the scratch directory holding one still goes,
     /// also when the test holding it fails.
+    #[cfg(unix)]
     #[test]
     fn scratch_goes_with_read_only_folders_also_on_a_panic() {
         let install = |dir: &Path| {
@@ -401,8 +473,8 @@ pub(crate) mod tests {
         let path = dir.join("a.txt");
         write_atomic(&path, b"one").unwrap();
         write_atomic(&path, b"two").unwrap();
-        let meta = fs::metadata(&path).unwrap();
-        assert_eq!(meta.mode() & 0o777, 0o600);
+        #[cfg(unix)]
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
         assert_eq!(read_private(&path, 16).unwrap().unwrap(), b"two");
         assert_eq!(
             fs::read_dir(&dir).unwrap().count(),
@@ -411,6 +483,7 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn loose_modes_symlinks_and_size_are_refused() {
         let dir = scratch("fs-refuse");
@@ -440,6 +513,7 @@ pub(crate) mod tests {
         assert!(ensure_private_dir(&open).is_err());
     }
 
+    #[cfg(unix)]
     #[test]
     fn own_folders_are_created_and_tightened_to_0700() {
         let dir = scratch("fs-claim");

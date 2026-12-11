@@ -9,8 +9,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, File};
+use std::fs::{self, File, Metadata};
 use std::io::{BufRead as _, BufReader, Read as _, Seek as _, SeekFrom};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -79,6 +80,7 @@ impl From<std::io::Error> for TranscriptError {
     }
 }
 
+#[cfg(unix)]
 impl From<rustix::io::Errno> for TranscriptError {
     fn from(e: rustix::io::Errno) -> Self {
         Self::Io(e.to_string())
@@ -435,6 +437,7 @@ fn saved_model(entries: &HashMap<String, BranchEntry>, leaf: Option<&str>) -> Op
 }
 
 /// Opens read-only without following a final symlink and without blocking on a FIFO.
+#[cfg(unix)]
 fn read_only(path: &Path) -> Result<File> {
     use rustix::fs::{Mode, OFlags};
     let fd = rustix::fs::open(
@@ -443,6 +446,121 @@ fn read_only(path: &Path) -> Result<File> {
         Mode::empty(),
     )?;
     Ok(File::from(fd))
+}
+
+#[cfg(windows)]
+fn read_only(path: &Path) -> Result<File> {
+    let file = open_windows_object(path, false)?;
+    if !file.metadata()?.is_file() {
+        return Err(TranscriptError::Verification(VerificationCheck::FileSafety));
+    }
+    Ok(file)
+}
+
+#[cfg(windows)]
+fn pinned_path(path: &Path) -> Result<(PathBuf, Vec<File>)> {
+    crate::sys::fs::windows_transcript_path(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::PermissionDenied && e.raw_os_error().is_none() {
+            TranscriptError::Verification(VerificationCheck::Path)
+        } else {
+            e.into()
+        }
+    })
+}
+
+#[cfg(windows)]
+fn open_windows_object(path: &Path, directory: bool) -> Result<File> {
+    let (path, _parents) = pinned_path(path)?;
+    open_pinned_object(&path, directory, false)
+}
+
+#[cfg(windows)]
+fn open_pinned_object(path: &Path, directory: bool, pin_name: bool) -> Result<File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use winsafe::co::{FILE_ATTRIBUTE, FILE_FLAG, FILE_SHARE};
+
+    let mut flags = FILE_FLAG::OPEN_REPARSE_POINT;
+    if directory {
+        flags |= FILE_FLAG::BACKUP_SEMANTICS;
+    }
+    let mut options = File::options();
+    options.read(true).custom_flags(flags.raw());
+    if pin_name {
+        // Only the short name verification needs to keep the leaf from being replaced.
+        // Longer transcript reads allow OMP to rename the file with its writer open.
+        options.share_mode((FILE_SHARE::READ | FILE_SHARE::WRITE).raw());
+    }
+    let file = options.open(path)?;
+    let information = winapi_util::file::information(&file)?;
+    if information.file_attributes() & u64::from(FILE_ATTRIBUTE::REPARSE_POINT.raw()) != 0
+        || !winapi_util::file::typ(&file)?.is_disk()
+    {
+        return Err(TranscriptError::Verification(if directory {
+            VerificationCheck::DirectorySafety
+        } else {
+            VerificationCheck::FileSafety
+        }));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+type FileIdentity = (u64, u64);
+#[cfg(windows)]
+type FileIdentity = (u64, u64, u64);
+
+#[cfg(unix)]
+fn file_identity(info: &Metadata) -> FileIdentity {
+    (info.dev(), info.ino())
+}
+
+#[cfg(windows)]
+fn file_identity(file: &File) -> Result<FileIdentity> {
+    let id = winapi_util::file::information(file)?;
+    // Retaining a creation time also invalidates the cache if the filesystem recycles an index.
+    let created = id.creation_time().filter(|_| id.file_index() != 0);
+    created
+        .map(|created| (id.volume_serial_number(), id.file_index(), created))
+        .ok_or(TranscriptError::Verification(VerificationCheck::FileSafety))
+}
+
+#[cfg(unix)]
+type WriteMask = u32;
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+struct WriteMask;
+
+#[cfg(unix)]
+const MOVE_WRITE_MASK: WriteMask = 0o002;
+#[cfg(windows)]
+const MOVE_WRITE_MASK: WriteMask = WriteMask;
+
+#[cfg(unix)]
+fn safe_file(_file: &File, info: &Metadata, write_mask: WriteMask, single_link: bool) -> bool {
+    info.is_file()
+        && info.uid() == rustix::process::getuid().as_raw()
+        && (!single_link || info.nlink() == 1)
+        && info.mode() & write_mask == 0
+}
+
+#[cfg(windows)]
+fn safe_file(file: &File, info: &Metadata, _write_mask: WriteMask, single_link: bool) -> bool {
+    info.is_file()
+        && (!single_link
+            || winapi_util::file::information(file).is_ok_and(|i| i.number_of_links() == 1))
+        && crate::sys::fs::check_transcript_handle(file).is_ok()
+}
+
+#[cfg(unix)]
+fn owned_single_link(_file: &File, info: &Metadata) -> bool {
+    info.is_file() && info.nlink() == 1 && info.uid() == rustix::process::getuid().as_raw()
+}
+
+#[cfg(windows)]
+fn owned_single_link(file: &File, info: &Metadata) -> bool {
+    info.is_file()
+        && winapi_util::file::information(file).is_ok_and(|i| i.number_of_links() == 1)
+        && crate::sys::fs::check_owner_handle(file).is_ok()
 }
 
 /// The first `session` entry, skipping only leading `title` entries in the first `limit` bytes.
@@ -472,21 +590,47 @@ fn real(path: &Path) -> Result<PathBuf> {
     Ok(fs::canonicalize(path)?)
 }
 
+#[cfg(windows)]
+fn real_windows_object(path: &Path, directory: bool) -> Result<PathBuf> {
+    let (path, _parents) = pinned_path(path)?;
+    let file = open_pinned_object(&path, directory, true)?;
+    let meta = file.metadata()?;
+    if (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
+        return Err(TranscriptError::Verification(VerificationCheck::Path));
+    }
+    real(&path)
+}
+
+#[cfg(unix)]
+fn previous_file(path: &Path) -> Option<PathBuf> {
+    crate::sys::fs::canonical_file(path).ok()
+}
+
+#[cfg(windows)]
+fn previous_file(path: &Path) -> Option<PathBuf> {
+    let (path, _parents) = pinned_path(path).ok()?;
+    match fs::symlink_metadata(&path) {
+        Ok(_) => real_windows_object(&path, false).ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            crate::sys::fs::canonical_file(&path).ok()
+        }
+        Err(_) => None,
+    }
+}
+
 /// A canonical alias or OMP moveTo's header trace identifies the same transcript, not a copy.
 /// The old file may be gone; its existing parent still resolves directory aliases.
 pub(crate) fn moved_from(path: &Path, session: &str, previous: &Path) -> Result<bool> {
-    let canonical = crate::sys::fs::canonical_file(previous).ok();
+    let canonical = previous_file(previous);
     let previous = canonical.as_deref().unwrap_or(previous);
     if path == previous {
+        #[cfg(windows)]
+        let _ = read_only(path)?;
         return Ok(true);
     }
     let mut file = read_only(path)?;
     let info = file.metadata()?;
-    if !info.is_file()
-        || info.uid() != rustix::process::getuid().as_raw()
-        || info.nlink() != 1
-        || info.mode() & 0o002 != 0
-    {
+    if !safe_file(&file, &info, MOVE_WRITE_MASK, true) {
         return Err(TranscriptError::Verification(VerificationCheck::FileSafety));
     }
     if info.len() > FILE_LIMIT {
@@ -509,7 +653,7 @@ pub(crate) fn moved_from(path: &Path, session: &str, previous: &Path) -> Result<
                 .any(|old| {
                     old == previous
                         || (old.is_absolute()
-                            && crate::sys::fs::canonical_file(old).is_ok_and(|old| old == previous))
+                            && previous_file(old).is_some_and(|old| old == previous))
                 })
         }))
 }
@@ -536,6 +680,9 @@ pub(crate) async fn verify_move(
             .map(PathBuf::from));
     }
     tokio::task::spawn_blocking(move || {
+        #[cfg(windows)]
+        let path = real_windows_object(&path, false)?;
+        #[cfg(unix)]
         let path = real(&path)?;
         Ok(moved_from(&path, &session, &previous)?.then_some(path))
     })
@@ -592,38 +739,25 @@ fn exact_header(
             VerificationCheck::FileNameIdentity,
         ));
     }
+    #[cfg(unix)]
     let file = real(path)?;
+    #[cfg(unix)]
     let root = real(root)?;
-    if file != path || !strictly_inside(&root, &file) {
+    #[cfg(windows)]
+    let file = real_windows_object(path, false)?;
+    #[cfg(windows)]
+    let root = real_windows_object(root, true)?;
+    // Windows canonicalization can add the verbatim prefix to an ordinary absolute path.
+    // There, the no-reparse walk above guards the traversal instead of a spelling comparison.
+    if (cfg!(unix) && file != path) || !strictly_inside(&root, &file) {
         return Err(TranscriptError::Verification(
             VerificationCheck::CanonicalLocation,
         ));
     }
-    let uid = rustix::process::getuid().as_raw();
-    let parent = root.parent().map(fs::metadata).transpose()?;
-    // OMP sometimes writes group-writable files beneath its mode-0700 agent directory.
-    let write_mask =
-        if parent.is_some_and(|p| p.is_dir() && p.uid() == uid && p.mode().trailing_zeros() >= 6) {
-            0o002
-        } else {
-            0o022
-        };
-    let mut dir = file.parent().map(Path::to_path_buf);
-    while let Some(at) = dir {
-        let info = fs::metadata(&at)?;
-        if !info.is_dir() || info.uid() != uid || info.mode() & write_mask != 0 {
-            return Err(TranscriptError::Verification(
-                VerificationCheck::DirectorySafety,
-            ));
-        }
-        if at == root {
-            break;
-        }
-        dir = at.parent().map(Path::to_path_buf);
-    }
+    let write_mask = check_session_dirs(&root, &file)?;
     let mut handle = read_only(&file)?;
     let info = handle.metadata()?;
-    if !info.is_file() || info.uid() != uid || info.nlink() != 1 || info.mode() & write_mask != 0 {
+    if !safe_file(&handle, &info, write_mask, true) {
         return Err(TranscriptError::Verification(VerificationCheck::FileSafety));
     }
     if limit.is_some_and(|limit| info.len() > limit) {
@@ -638,13 +772,13 @@ fn exact_header(
             VerificationCheck::WorkingDirectory,
         ));
     };
+    #[cfg(unix)]
     let recorded = real(recorded)?;
+    #[cfg(windows)]
+    let recorded = real_windows_object(recorded, true)?;
     let allowed = match folder {
-        Folder::Exactly(cwd) => recorded == *cwd,
-        Folder::Recorded(default) => {
-            recorded == *default
-                || fs::metadata(&recorded).is_ok_and(|m| m.is_dir() && m.uid() == uid)
-        }
+        Folder::Exactly(cwd) => same_cwd(&recorded, cwd),
+        Folder::Recorded(default) => same_cwd(&recorded, default) || owns_dir(&recorded),
     };
     if head.get("id").and_then(Value::as_str) != Some(session) {
         return Err(TranscriptError::Verification(
@@ -660,12 +794,78 @@ fn exact_header(
     handle.seek(SeekFrom::Start(0))?;
     Ok((handle, recorded, info.len()))
 }
+
+#[cfg(unix)]
+fn same_cwd(recorded: &Path, expected: &Path) -> bool {
+    recorded == expected
+}
+
+#[cfg(windows)]
+fn same_cwd(recorded: &Path, expected: &Path) -> bool {
+    expected.is_absolute()
+        && real_windows_object(expected, true).is_ok_and(|expected| expected == recorded)
+}
+
+#[cfg(unix)]
+fn owns_dir(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_dir() && m.uid() == rustix::process::getuid().as_raw())
+}
+
+#[cfg(windows)]
+fn owns_dir(path: &Path) -> bool {
+    open_windows_object(path, true).is_ok_and(|dir| {
+        dir.metadata().is_ok_and(|m| m.is_dir()) && crate::sys::fs::check_owner_handle(&dir).is_ok()
+    })
+}
+
+#[cfg(unix)]
+fn check_session_dirs(root: &Path, file: &Path) -> Result<WriteMask> {
+    let uid = rustix::process::getuid().as_raw();
+    let parent = root.parent().map(fs::metadata).transpose()?;
+    // OMP sometimes writes group-writable files beneath its mode-0700 agent directory.
+    let write_mask =
+        if parent.is_some_and(|p| p.is_dir() && p.uid() == uid && p.mode().trailing_zeros() >= 6) {
+            0o002
+        } else {
+            0o022
+        };
+    for at in file
+        .ancestors()
+        .skip(1)
+        .take_while(|at| at.starts_with(root))
+    {
+        let info = fs::metadata(at)?;
+        if !info.is_dir() || info.uid() != uid || info.mode() & write_mask != 0 {
+            return Err(TranscriptError::Verification(
+                VerificationCheck::DirectorySafety,
+            ));
+        }
+    }
+    Ok(write_mask)
+}
+
+#[cfg(windows)]
+fn check_session_dirs(root: &Path, file: &Path) -> Result<WriteMask> {
+    for at in file
+        .ancestors()
+        .skip(1)
+        .take_while(|at| at.starts_with(root))
+    {
+        let dir = open_windows_object(at, true)?;
+        if !dir.metadata()?.is_dir() || crate::sys::fs::check_transcript_handle(&dir).is_err() {
+            return Err(TranscriptError::Verification(
+                VerificationCheck::DirectorySafety,
+            ));
+        }
+    }
+    Ok(WriteMask)
+}
+
 /// Generated sibling headers can redirect OMP's target; every such sibling must be readable.
-fn check_siblings(file: &Path, session: &str, write_mask: u32) -> Result<()> {
+fn check_siblings(file: &Path, session: &str, write_mask: WriteMask) -> Result<()> {
     let dir = file.parent().ok_or(TranscriptError::Verification(
         VerificationCheck::CanonicalLocation,
     ))?;
-    let uid = rustix::process::getuid().as_raw();
     for sibling in fs::read_dir(dir)? {
         let sibling = sibling?;
         let name = sibling.file_name();
@@ -675,7 +875,7 @@ fn check_siblings(file: &Path, session: &str, write_mask: u32) -> Result<()> {
         }
         let mut other = read_only(&sibling.path())?;
         let entry = other.metadata()?;
-        if !entry.is_file() || entry.uid() != uid || entry.mode() & write_mask != 0 {
+        if !safe_file(&other, &entry, write_mask, false) {
             return Err(TranscriptError::Verification(
                 VerificationCheck::SiblingSafety,
             ));
@@ -1112,7 +1312,7 @@ fn said_line(line: &[u8], offset: u64) -> Option<Said> {
 /// replaced or shortened file discards all of it. No text is cached.
 #[derive(Debug, Default)]
 pub(crate) struct ReplyOffsets {
-    identity: Option<(u64, u64)>,
+    identity: Option<FileIdentity>,
     length: u64,
     tags: HashMap<String, ReplyPosition>,
     spoken: Option<Spoken>,
@@ -1216,7 +1416,10 @@ fn message_entries(
     if info.len() > FILE_LIMIT {
         return Err(TranscriptError::TooLarge);
     }
-    let identity = (info.dev(), info.ino());
+    #[cfg(unix)]
+    let identity = file_identity(&info);
+    #[cfg(windows)]
+    let identity = file_identity(&file)?;
     if offsets.identity != Some(identity) || info.len() < offsets.length {
         offsets.tags.clear();
         offsets.spoken = None;
@@ -1799,7 +2002,7 @@ const SPEND_FILE_MAX: u64 = 64 * 1024 * 1024;
 /// it through [`SpendTree`].
 #[derive(Debug, Default)]
 struct Spend {
-    identity: Option<(u64, u64)>,
+    identity: Option<FileIdentity>,
     offset: u64,
     /// Billed calls by record ID: tokens and cost, to tell a repeat from a conflict.
     calls: HashMap<String, (u64, u64)>,
@@ -1818,22 +2021,24 @@ impl Spend {
     }
 
     fn step(&mut self, path: &Path, since_ms: i64) -> std::result::Result<(), String> {
-        let meta = fs::symlink_metadata(path).map_err(|e| format!("unreadable: {e}"))?;
-        if !meta.is_file() || meta.nlink() != 1 || meta.uid() != rustix::process::getuid().as_raw()
-        {
+        let mut file = read_only(path).map_err(|e| format!("unreadable: {e}"))?;
+        let meta = file.metadata().map_err(|e| format!("unreadable: {e}"))?;
+        if !owned_single_link(&file, &meta) {
             return Err("not a regular single-link file of this user".into());
         }
         if meta.len() > SPEND_FILE_MAX {
             return Err("larger than 64 MiB".into());
         }
-        let identity = (meta.dev(), meta.ino());
+        #[cfg(unix)]
+        let identity = file_identity(&meta);
+        #[cfg(windows)]
+        let identity = file_identity(&file).map_err(|e| format!("unreadable: {e}"))?;
         if self.identity != Some(identity) || meta.len() < self.offset {
             *self = Self {
                 identity: Some(identity),
                 ..Self::default()
             };
         }
-        let mut file = File::open(path).map_err(|e| format!("unreadable: {e}"))?;
         file.seek(SeekFrom::Start(self.offset))
             .map_err(|e| format!("unreadable: {e}"))?;
         let mut reader = BufReader::new(file.take(meta.len() - self.offset));
@@ -1962,6 +2167,21 @@ fn children(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> std::result::Re
             return Err(format!("{}: over {TREE_DIR_MAX} entries", dir.display()));
         }
         let entry = entry.map_err(|e| format!("{}: unreadable: {e}", dir.display()))?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            use winsafe::co::FILE_ATTRIBUTE;
+
+            if entry
+                .metadata()
+                .map_err(|e| format!("{}: unreadable: {e}", entry.path().display()))?
+                .file_attributes()
+                & FILE_ATTRIBUTE::REPARSE_POINT.raw()
+                != 0
+            {
+                continue;
+            }
+        }
         let kind = entry
             .file_type()
             .map_err(|e| format!("{}: unreadable: {e}", dir.display()))?;
@@ -2720,6 +2940,7 @@ mod tests {
     /// default is now `<home>`, OMP's per-session folder (with a subagent transcript) and lock file next
     /// to the file, mode 0664 under 0700 parents. The lead resumes in its recorded folder; a lane
     /// still needs its exact folder; a foreign recorded folder and a redirecting sibling still refuse.
+    #[cfg(unix)]
     #[test]
     fn a_session_resumes_in_its_recorded_folder_beside_omps_session_folder() {
         use std::os::unix::fs::PermissionsExt;
@@ -2813,6 +3034,75 @@ mod tests {
             None,
             "a sibling continuing the session redirects the resume"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn exact_resume_checks_native_paths_and_rejects_hard_links_and_redirects() {
+        use std::io::Write as _;
+
+        let base = crate::sys::fs::tests::scratch("windows-transcript");
+        let work = base.join("work folder");
+        let root = base.join("sessions");
+        crate::sys::fs::ensure_private_dir(&work).unwrap();
+        crate::sys::fs::ensure_private_dir(&root).unwrap();
+        let id = "01a21383-7906-7055-a149-9cb73150b636";
+        let file = root.join(format!("2026-11-25T16-21-53-030Z_{id}.jsonl"));
+        let session = serde_json::json!({
+            "type": "session",
+            "id": id,
+            "cwd": work,
+        });
+        writeln!(crate::sys::fs::create_private(&file).unwrap(), "{session}").unwrap();
+
+        let folder = Folder::Exactly(work.clone());
+        assert_eq!(
+            exact(&file, &root, id, &folder).unwrap().unwrap().cwd,
+            fs::canonicalize(&work).unwrap()
+        );
+        let canonical_file = fs::canonicalize(&file).unwrap();
+        assert!(
+            exact(&canonical_file, &root, id, &folder)
+                .unwrap()
+                .is_some()
+        );
+
+        let another = base.join("hard-link.jsonl");
+        fs::hard_link(&file, &another).unwrap();
+        assert!(exact(&file, &root, id, &folder).unwrap().is_none());
+        fs::remove_file(another).unwrap();
+
+        let sibling =
+            root.join("2026-11-25T17-00-00-000Z_0b9e7c1a-1111-4222-8333-444455556666.jsonl");
+        let continuation = serde_json::json!({"type":"session","continuationOf":id});
+        writeln!(
+            crate::sys::fs::create_private(&sibling).unwrap(),
+            "{continuation}"
+        )
+        .unwrap();
+        assert!(matches!(
+            exact_checked(&file, &root, id, &folder),
+            Err(TranscriptError::Verification(
+                VerificationCheck::Continuation
+            ))
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn transcript_reader_does_not_open_devices_or_alternate_streams() {
+        let dir = crate::sys::fs::tests::scratch("windows-transcript-path");
+        let ads = dir.join("session.jsonl:alternate");
+        for path in [
+            ads.as_path(),
+            Path::new(r"\\.\pipe\cataly-test"),
+            Path::new(r"\\localhost\pipe\cataly-test"),
+        ] {
+            assert!(matches!(
+                read_only(path),
+                Err(TranscriptError::Verification(VerificationCheck::Path))
+            ));
+        }
     }
 
     #[test]

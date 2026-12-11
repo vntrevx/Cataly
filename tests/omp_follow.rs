@@ -3,6 +3,7 @@
 //! TESTED or for a run that is not a nightly or dispatch on main, and an open pull request or issue
 //! for the same release updated instead of duplicated. Nothing contacts GitHub or changes a file.
 
+#![cfg(unix)] // The follow workflow itself runs on Ubuntu.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -21,7 +22,13 @@ use support::TempRoot;
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 const RUN_URL: &str = "https://github.com/o/r/actions/runs/7";
-const ALL: [&str; 4] = ["linux-x64", "linux-arm64", "darwin-arm64", "darwin-x64"];
+const ALL: [&str; 5] = [
+    "linux-x64",
+    "linux-arm64",
+    "darwin-arm64",
+    "darwin-x64",
+    "windows-x64",
+];
 
 /// A failed contract job's log as GitHub serves it: a byte-order mark, timestamps, CRLF.
 const FAILED_LOG: &str = "\u{feff}2026-11-30T03:20:00.0000000Z ##[group]Run cargo test --locked --release --no-fail-fast --test 'contract*' -- --nocapture\r
@@ -81,7 +88,7 @@ impl Fake {
 
     /// Ci run 7 of `event` on `branch`, whose `targets` job resolved `tag` as the latest OMP: one
     /// `contract against latest OMP` job per (target, conclusion), each `contract against OMP` job
-    /// of the four targets with `minimum`.
+    /// of the five targets with `minimum`.
     fn ci_run(&self, event: &str, branch: &str, tag: &str, latest: &[(&str, &str)], minimum: &str) {
         self.answer(
             "repos/o/r/actions/runs/7",
@@ -215,7 +222,7 @@ fn a_newer_release_passing_on_every_target_raises_tested() {
     let (action, version, body) = fake.decide();
     assert_eq!((action.as_str(), version.as_str()), ("bump", "99.0.0"));
     assert!(body.starts_with(&format!(
-        "Cataly's contract suite passed against stock OMP v99.0.0 on all four targets in the \
+        "Cataly's contract suite passed against stock OMP v99.0.0 on all five targets in the \
          nightly ci run on main (commit 0123456789ab): {RUN_URL}\n"
     )));
     for (n, target) in (100..).zip(ALL) {
@@ -315,6 +322,27 @@ fn an_open_pull_request_is_updated_not_duplicated() {
 }
 
 #[test]
+fn a_windows_contract_failure_names_the_test_binary() {
+    let fake = Fake::new();
+    let mut latest = passing("success");
+    latest.last_mut().unwrap().1 = "failure";
+    fake.ci_run("schedule", "main", "v99.0.0", &latest, "success");
+    fake.answer(
+        "repos/o/r/actions/jobs/104/logs",
+        &FAILED_LOG.replace("Running tests/", "Running tests\\"),
+    );
+    let (action, _, body) = fake.decide();
+    assert_eq!(action, "report");
+    assert!(body.contains("Failed on: windows-x64."), "{body}");
+    assert!(
+        body.contains(
+            "- `contract_hosted_optional::public_stock_catalog_has_no_unclassified_optional_name`"
+        ),
+        "{body}"
+    );
+}
+
+#[test]
 fn a_newer_release_failing_on_a_target_opens_one_issue() {
     let fake = Fake::new();
     let latest = [
@@ -322,6 +350,7 @@ fn a_newer_release_failing_on_a_target_opens_one_issue() {
         ("linux-arm64", "success"),
         ("darwin-arm64", "success"),
         ("darwin-x64", "cancelled"),
+        ("windows-x64", "success"),
     ];
     fake.ci_run("workflow_dispatch", "main", "v99.0.0", &latest, "success");
     let (action, version, body) = fake.decide();
@@ -331,7 +360,8 @@ fn a_newer_release_failing_on_a_target_opens_one_issue() {
             "Cataly's contract suite failed against stock OMP v99.0.0 in the manually dispatched \
              ci run on main (commit 0123456789ab): {RUN_URL}\n"
         ),
-        "Failed on: linux-x64. Passed on: linux-arm64 darwin-arm64. Did not finish: darwin-x64.\n"
+        "Failed on: linux-x64. Passed on: linux-arm64 darwin-arm64 windows-x64. \
+         Did not finish: darwin-x64.\n"
             .into(),
         "the failures below are new in v99.0.0.\n".into(),
         format!("### linux-x64\n\n[Job log]({RUN_URL}/job/100). Failed steps: Contract tests.\n"),
@@ -410,11 +440,26 @@ fn a_failing_minimum_says_main_may_be_broken() {
     assert_eq!(action, "report");
     assert!(
         body.contains(
-            "also failed on: linux-x64 linux-arm64 darwin-arm64 darwin-x64, so main may be broken by itself."
+            "also failed on: linux-x64 linux-arm64 darwin-arm64 darwin-x64 windows-x64, \
+             so main may be broken by itself."
         ),
         "{body}"
     );
-    assert_eq!(body.matches("### ").count(), 4, "{body}");
+    let headings: Vec<_> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("### "))
+        .collect();
+    assert_eq!(
+        headings,
+        [
+            "linux-x64",
+            "linux-arm64",
+            "darwin-arm64",
+            "darwin-x64",
+            "windows-x64"
+        ],
+        "{body}"
+    );
 }
 
 #[test]
@@ -441,14 +486,15 @@ fn nothing_for_a_tested_release_or_another_run() {
         assert_eq!(fake.decide().0, "none");
         assert_eq!(fake.calls(), "api repos/o/r/actions/runs/7\n");
     }
-    // A run that covered two targets, or where one was cancelled, raises nothing.
+    // An old four-target run without Windows, or a new run with a cancellation, raises nothing.
     for latest in [
-        vec![("linux-x64", "success"), ("linux-arm64", "success")],
+        ALL[..4].iter().map(|t| (*t, "success")).collect(),
         vec![
             ("linux-x64", "success"),
             ("linux-arm64", "success"),
             ("darwin-arm64", "cancelled"),
             ("darwin-x64", "success"),
+            ("windows-x64", "success"),
         ],
     ] {
         let fake = Fake::new();

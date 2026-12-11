@@ -4,6 +4,7 @@
 //! `cataly update` upgrades it through a fake npm or Bun with the ordered hub stop and restart.
 //! Everything runs in a temporary home and package prefix.
 
+#![cfg(any(unix, all(windows, target_arch = "x86_64")))]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -13,21 +14,30 @@
 
 mod support;
 
+#[cfg(unix)]
 use std::io::{BufRead, BufReader};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+use support::BIN;
+#[cfg(unix)]
 use support::github::FakeGithub;
+#[cfg(unix)]
 use support::release::{
     V1, bump, copy_tree, hub_version, release, stop_hub, target, text, trust_test_key, variant,
     with_env,
 };
-use support::{BIN, TestHub, path_without_omp};
+#[cfg(unix)]
+use support::{TestHub, path_without_omp};
 
 #[test]
+#[cfg(unix)]
 fn npm_readme_keeps_fragments_and_resolves_relative_paths() {
     let root = support::TempRoot::new("cy-readme");
     let source = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -96,21 +106,28 @@ fn npm_readme_keeps_fragments_and_resolves_relative_paths() {
     );
 }
 
+#[cfg(unix)]
 fn executable(path: &Path, body: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, body).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-/// A global npm prefix holding the launcher and, unless `platform` is false, a platform package
-/// whose `cataly` is `binary_script`. Returns the launcher.
-fn launcher_prefix(root: &Path, binary_script: &str, platform: bool) -> PathBuf {
+/// A global npm prefix holding the launcher with no platform package installed yet.
+fn launcher_files(root: &Path) -> (PathBuf, PathBuf) {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("npm/cataly");
     let package = root.join("lib/node_modules/cataly");
     std::fs::create_dir_all(package.join("bin")).unwrap();
     std::fs::copy(repo.join("package.json"), package.join("package.json")).unwrap();
     let launcher = package.join("bin/cataly.js");
     std::fs::copy(repo.join("bin/cataly.js"), &launcher).unwrap();
+    (package, launcher)
+}
+
+/// Installs the POSIX process/signal fixture as the platform package when requested.
+#[cfg(unix)]
+fn launcher_prefix(root: &Path, binary_script: &str, platform: bool) -> PathBuf {
+    let (package, launcher) = launcher_files(root);
     if platform {
         let dir = package.join(format!("node_modules/cataly-{}", target()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -134,6 +151,7 @@ fn launch(runtime: &str, launcher: &Path, args: &[&str]) -> Output {
 }
 
 /// A preload that holds the launcher for a second right after it starts the binary.
+#[cfg(unix)]
 const SLOW_SPAWN: &str = "const cp = require(\"node:child_process\");\n\
     const spawn = cp.spawn;\n\
     cp.spawn = (...args) => {\n\
@@ -145,6 +163,7 @@ const SLOW_SPAWN: &str = "const cp = require(\"node:child_process\");\n\
 /// Starts the launcher with the binary's `wait` (with `preload` loaded first), sends the launcher
 /// a TERM once the binary is ready, and checks that the binary got it and its status is the
 /// launcher's. A TERM that ends the launcher instead fails within 20 s, the binary killed.
+#[cfg(unix)]
 fn term_reaches_the_binary(runtime: &str, launcher: &Path, preload: Option<&Path>) {
     let mut command = Command::new(runtime);
     if let Some(preload) = preload {
@@ -204,6 +223,7 @@ fn term_reaches_the_binary(runtime: &str, launcher: &Path, preload: Option<&Path
 }
 
 #[test]
+#[cfg(unix)]
 fn the_launcher_runs_the_platform_binary_under_node_and_bun() {
     let root = support::TempRoot::new("cy-launch");
     let script = "#!/bin/sh\nprintf 'args:%s|' \"$@\"\necho\necho to-stderr >&2\n\
@@ -250,7 +270,40 @@ fn the_launcher_runs_the_platform_binary_under_node_and_bun() {
     }
 }
 
+#[test]
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn the_launcher_runs_the_windows_exe_under_node_and_bun() {
+    let root = support::TempRoot::new("cy-launch");
+    let (package, launcher) = launcher_files(&root.join("with"));
+    let (_, missing) = launcher_files(&root.join("without"));
+    let platform = package.join("node_modules/cataly-windows-x64");
+    std::fs::create_dir_all(&platform).unwrap();
+    std::fs::write(
+        platform.join("package.json"),
+        r#"{"name":"cataly-windows-x64","version":"0.0.0"}"#,
+    )
+    .unwrap();
+    let exe = platform.join("cataly.exe");
+    std::fs::copy(BIN, &exe).unwrap();
+    for runtime in ["node", "bun"] {
+        for (args, code) in [(&["version", "--json"][..], 0), (&["not a command"][..], 2)] {
+            let direct = Command::new(&exe).args(args).output().unwrap();
+            let out = launch(runtime, &launcher, args);
+            assert_eq!(out.status.code(), Some(code), "{runtime}: {out:?}");
+            assert_eq!(out.stdout, direct.stdout, "{runtime}");
+            assert_eq!(out.stderr, direct.stderr, "{runtime}");
+        }
+        let out = launch(runtime, &missing, &["version"]);
+        assert_eq!(out.status.code(), Some(1), "{runtime}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("cataly-windows-x64 is not installed"),
+            "{runtime}: {out:?}"
+        );
+    }
+}
+
 /// The sandbox's PATH with the fake tools in `<root>/bin` first.
+#[cfg(unix)]
 fn fake_path(hub: &TestHub) -> PathBuf {
     let mut path = std::ffi::OsString::from(hub.root.join("bin"));
     path.push(":");
@@ -259,6 +312,7 @@ fn fake_path(hub: &TestHub) -> PathBuf {
 }
 
 /// This build of Cataly in a package folder, with its extension, as npm or Bun leaves it.
+#[cfg(unix)]
 fn place_package(dir: &Path) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
     let binary = dir.join("cataly");
@@ -281,6 +335,7 @@ fn place_package(dir: &Path) -> PathBuf {
 /// A fake package manager at `<root>/bin/<name>`: it logs its arguments and its `BUN_INSTALL`,
 /// refuses anything but `expect <spec>` while `<root>/fail` exists or for an unknown version, and
 /// otherwise puts the build of that version into `dir`, as a global install would.
+#[cfg(unix)]
 fn fake_manager(hub: &TestHub, name: &str, expect: &str, dir: &Path, builds: &[(&str, &Path)]) {
     let cases = builds.iter().fold(String::new(), |mut s, (v, path)| {
         use std::fmt::Write as _;
@@ -300,6 +355,7 @@ fn fake_manager(hub: &TestHub, name: &str, expect: &str, dir: &Path, builds: &[(
     executable(&hub.root.join("bin").join(name), &script);
 }
 
+#[cfg(unix)]
 fn run_with(hub: &TestHub, program: &Path, args: &[&str]) -> Output {
     with_env(hub, program)
         .env("PATH", fake_path(hub))
@@ -308,6 +364,7 @@ fn run_with(hub: &TestHub, program: &Path, args: &[&str]) -> Output {
         .unwrap()
 }
 
+#[cfg(unix)]
 fn extension_link(hub: &TestHub) -> PathBuf {
     hub.root.join("home/.omp/agent/extensions/cataly.ts")
 }
@@ -316,6 +373,7 @@ fn extension_link(hub: &TestHub) -> PathBuf {
 /// npm install the release's version into the same prefix, starts the new binary from the same
 /// path and waits for it to answer with the new version.
 #[test]
+#[cfg(unix)]
 fn an_npm_install_updates_through_npm_and_restarts_the_hub() {
     let v2 = bump(V1, 1);
     let github = FakeGithub::start();
@@ -398,6 +456,7 @@ fn an_npm_install_updates_through_npm_and_restarts_the_hub() {
 /// `BUN_INSTALL`. Rollback is refused with the command to use, the service runs the binary from
 /// the package folder, and uninstall removes the extension link and names `bun remove`.
 #[test]
+#[cfg(unix)]
 fn a_bun_install_updates_through_bun() {
     let v2 = bump(V1, 1);
     let github = FakeGithub::start();

@@ -10,29 +10,40 @@
 )]
 
 mod support;
+#[cfg(unix)]
 #[path = "ops/work_progress.rs"]
 mod work_progress;
 
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use support::TestHub;
-use support::discord::{APP, FakeDiscord, GUILD, Gw, Seen, dm_channel};
+#[cfg(unix)]
+use support::discord::{APP, Gw};
+use support::discord::{FakeDiscord, GUILD, Seen, dm_channel};
+#[cfg(unix)]
 use support::panel_models::{
-    ModelPanel, apply_manual, assert_private, callback, choice_result, component, original_path,
-    submission_result, target_binding, target_selection, working_reply,
+    ModelPanel, apply_manual, choice_result, component, original_path, submission_result,
+    target_binding, target_selection, working_reply,
 };
+use support::panel_models::{assert_private, callback};
 
 const OWNER: &str = "400000000000000001";
 const OTHER: &str = "400000000000000002";
 const CH: &str = "600000000000000001";
 const OPS: &str = "600000000000000002";
 const OTHER_GUILD: &str = "500000000000000098";
+#[cfg(unix)]
 const LANE: &str = "model-lane";
+#[cfg(unix)]
 const PRIMARY: &str = "fake/primary";
+#[cfg(unix)]
 const RECOMMENDED: &str = "fake/second:high";
+#[cfg(unix)]
 const LITERAL: &str = "ollama/qwen:14b";
+#[cfg(unix)]
 const LEAD_IDLE: &str = r#"'idle_sleep' = "0s" # Keep the lead running."#;
 const WAIT: Duration = Duration::from_secs(30);
 /// The message flag of a Components V2 message.
@@ -40,19 +51,24 @@ const COMPONENTS_V2: u64 = 1 << 15;
 
 fn hub(fake: &FakeDiscord, language: &str) -> TestHub {
     let hub = TestHub::new("");
-    let omp = hub.install_fake("omp");
+    #[cfg(unix)]
+    let omp = format!(
+        "[omp]\npath = {}\n",
+        support::toml_path(&hub.install_fake("omp"))
+    );
+    #[cfg(windows)]
+    let omp = "";
     let token = hub.private_file("token", "fake-token");
     fake.channel(CH, 0, None);
     fake.channel(OPS, 0, None);
-    let probe = support::probe(
-        "ping",
-        r#"["printf", "pong"]"#,
-        "destinations = [\"cataly-ops\"]\n",
-    );
+    #[cfg(unix)]
+    let argv = r#"["printf", "pong"]"#;
+    #[cfg(windows)]
+    let argv = r#"["bun", "-e", "process.stdout.write('pong')"]"#;
+    let probe = support::probe("ping", argv, "destinations = [\"cataly-ops\"]\n");
     hub.write_config(&format!(
-        "[hub]\nlanguage = \"{language}\"\n[omp]\npath = \"{}\"\n{}guild = \"{GUILD}\"\n\
+        "[hub]\nlanguage = \"{language}\"\n{omp}{}guild = \"{GUILD}\"\n\
          [destinations.cataly-ops]\nkind = \"discord\"\nchannel = \"{OPS}\"\n\n{probe}",
-        omp.display(),
         fake.config(&token, OWNER, &[CH])
     ));
     hub
@@ -67,6 +83,7 @@ fn panel(fake: &FakeDiscord) -> Seen {
 }
 
 /// `n` workers in the hub's config, behind a fake `ssh` that reaches none of them.
+#[cfg(unix)]
 fn with_workers(hub: &mut TestHub, n: usize) {
     hub.install_fake("ssh");
     let path = std::env::join_paths(
@@ -85,6 +102,7 @@ fn with_workers(hub: &mut TestHub, n: usize) {
 }
 
 /// The custom IDs of the panel's section buttons, top to bottom.
+#[cfg(unix)]
 fn accessories(created: &Seen) -> Vec<&str> {
     created.body["components"][0]["components"]
         .as_array()
@@ -111,6 +129,7 @@ fn pinned(fake: &FakeDiscord) -> String {
 }
 
 /// The interaction answers so far.
+#[cfg(unix)]
 fn answers(fake: &FakeDiscord) -> Vec<Value> {
     fake.calls("POST", "/callback")
         .into_iter()
@@ -258,9 +277,9 @@ fn png(tag: &str) -> Vec<u8> {
 fn with_images(hub: &TestHub, banner: &std::path::Path, thumbnail: &std::path::Path) {
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
     hub.write_config(&format!(
-        "{config}[ops]\nbanner = \"{}\"\nthumbnail = \"{}\"\n",
-        banner.display(),
-        thumbnail.display()
+        "{config}[ops]\nbanner = {}\nthumbnail = {}\n",
+        support::toml_path(banner),
+        support::toml_path(thumbnail)
     ));
 }
 
@@ -443,6 +462,7 @@ fn a_reload_applies_a_new_banner() {
     assert!(hub.stop().success());
 }
 
+#[cfg(unix)]
 fn model_hub(fake: &FakeDiscord) -> TestHub {
     let mut hub = hub(fake, "en");
     for fixture in ["rpc", "turns"] {
@@ -477,6 +497,7 @@ fn model_hub(fake: &FakeDiscord) -> TestHub {
     hub
 }
 
+#[cfg(unix)]
 fn live_model_panel(hub: &TestHub, fake: &FakeDiscord) -> String {
     hub.until(WAIT, || {
         let lead = hub.json(&["chat", "status", "--json"]);
@@ -501,6 +522,7 @@ fn panel_message(fake: &FakeDiscord, channel: &str) -> String {
     })
 }
 
+#[cfg(unix)]
 fn stored_lane(hub: &TestHub) -> Value {
     let db = rusqlite::Connection::open_with_flags(
         hub.state().join("cataly.db"),
@@ -515,21 +537,25 @@ fn stored_lane(hub: &TestHub) -> Value {
     serde_json::from_str(&record).unwrap()
 }
 
+#[cfg(unix)]
 fn applied(fake: &FakeDiscord, picker: &Value, answer: &Seen, model: &str) -> Value {
     let result = submission_result(fake, picker, answer);
     assert_applied(&result, model);
     result
 }
 
+#[cfg(unix)]
 fn assert_applied(result: &Value, model: &str) {
     let text = result["content"].as_str().unwrap();
     assert!(text.contains(&format!("now uses {model}.")), "{result}");
 }
 
+#[cfg(unix)]
 fn lead_session(hub: &TestHub) -> Value {
     hub.json(&["chat", "status", "--json"])["session"].clone()
 }
 
+#[cfg(unix)]
 fn assert_same_session(before: &Value, after: &Value) {
     for field in ["handle", "session_id"] {
         assert!(before[field].is_string(), "missing {field} in {before}");
@@ -537,6 +563,7 @@ fn assert_same_session(before: &Value, after: &Value) {
     }
 }
 
+#[cfg(unix)]
 fn select_suggested_model(picker: &Value, selector: &str) -> Value {
     let option = picker["options"]
         .as_array()
@@ -547,6 +574,7 @@ fn select_suggested_model(picker: &Value, selector: &str) -> Value {
     json!({"component_type": 3, "custom_id": picker["custom_id"], "values": [option["value"]]})
 }
 
+#[cfg(unix)]
 fn assert_bare_lead_settings(before: &str, saved: &str, model: &str) {
     let mut expected: toml::Value = toml::from_str(before).unwrap();
     let lead = expected.get_mut("lead").unwrap().as_table_mut().unwrap();
@@ -561,6 +589,7 @@ fn assert_bare_lead_settings(before: &str, saved: &str, model: &str) {
 }
 
 #[test]
+#[cfg(unix)]
 fn models_picker_changes_only_the_lead_and_persists_the_selection() {
     let fake = FakeDiscord::start();
     let mut hub = model_hub(&fake);
@@ -660,6 +689,7 @@ fn models_picker_changes_only_the_lead_and_persists_the_selection() {
 }
 
 #[test]
+#[cfg(unix)]
 fn models_modal_pins_the_lane_and_refuses_a_pre_restart_submission() {
     let fake = FakeDiscord::start();
     let mut hub = model_hub(&fake);
@@ -722,6 +752,7 @@ fn models_modal_pins_the_lane_and_refuses_a_pre_restart_submission() {
     assert!(hub.stop().success());
 }
 
+#[cfg(unix)]
 fn model_interaction(
     fake: &FakeDiscord,
     (id, token): (&str, &str),
@@ -742,6 +773,7 @@ fn model_interaction(
 }
 
 #[test]
+#[cfg(unix)]
 fn models_apply_marks_a_lost_acknowledgement_without_mutating() {
     let fake = FakeDiscord::start();
     let mut hub = model_hub(&fake);
@@ -772,6 +804,7 @@ fn models_apply_marks_a_lost_acknowledgement_without_mutating() {
 }
 
 #[test]
+#[cfg(unix)]
 fn models_apply_refuses_an_owner_revoked_during_acknowledgement() {
     let fake = FakeDiscord::start();
     let mut hub = model_hub(&fake);
@@ -904,6 +937,7 @@ fn assert_private_text(body: &Value, text: &str) {
 }
 
 #[test]
+#[cfg(unix)]
 fn models_overlapping_target_choices_keep_their_own_private_messages() {
     let fake = FakeDiscord::start();
     let mut hub = model_hub(&fake);
@@ -938,6 +972,7 @@ fn models_overlapping_target_choices_keep_their_own_private_messages() {
 }
 
 #[test]
+#[cfg(unix)]
 fn models_apply_retries_the_same_private_result_after_discords_delay() {
     let fake = FakeDiscord::start();
     let mut hub = model_hub(&fake);
@@ -1029,6 +1064,7 @@ fn a_panel_created_before_a_crash_is_found_and_edited_without_a_duplicate() {
 }
 
 #[test]
+#[cfg(unix)]
 fn stopping_from_the_work_list_keeps_the_conversation_and_rejects_old_buttons() {
     let fake = FakeDiscord::start();
     let mut hub = model_hub(&fake);
@@ -1096,6 +1132,7 @@ fn stopping_from_the_work_list_keeps_the_conversation_and_rejects_old_buttons() 
 }
 
 #[test]
+#[cfg(unix)]
 fn a_stop_press_rechecks_the_owner_after_its_acknowledgement() {
     let fake = FakeDiscord::start();
     let mut hub = model_hub(&fake);
@@ -1138,6 +1175,7 @@ fn a_stop_press_rechecks_the_owner_after_its_acknowledgement() {
 /// The first panel already shows the lead, the lanes and every worker when the hub wires them only
 /// once the panel task waits for them, as on a loaded host.
 #[test]
+#[cfg(unix)]
 fn the_first_panel_shows_the_people_the_hub_wires_late() {
     let fake = FakeDiscord::start();
     let mut hub = hub(&fake, "en");
@@ -1167,6 +1205,7 @@ fn the_first_panel_shows_the_people_the_hub_wires_late() {
 /// Each shown worker has its own details button, the rest one select. Only the owner's press or
 /// choice is answered, from what the hub knows; the owner's also starts the worker's check.
 #[test]
+#[cfg(unix)]
 fn worker_details_answer_the_owner_only() {
     let fake = FakeDiscord::start();
     let mut hub = hub(&fake, "ko");
@@ -1249,6 +1288,7 @@ fn worker_details_answer_the_owner_only() {
 /// While the lead runs on a fallback, the panel's lead line names the configured model, then the
 /// fallback and why.
 #[test]
+#[cfg(unix)]
 fn the_panel_names_the_lead_fallback_and_why() {
     let fake = FakeDiscord::start();
     let mut hub = hub(&fake, "ko");

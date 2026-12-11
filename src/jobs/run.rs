@@ -569,9 +569,10 @@ fn kind_of(run: &RunRecord) -> &'static str {
 mod tests {
     use std::future::{Future, poll_fn};
     use std::task::Poll;
+    use std::time::Duration;
 
     use super::*;
-    use crate::jobs::tests::{ctx_in, ctx_with, probe_config};
+    use crate::jobs::tests::{command_settings, ctx_in, ctx_with, fixture_shell, probe_config};
     use crate::store::Reads;
 
     fn memory() -> Memory {
@@ -673,6 +674,7 @@ mod tests {
     /// timed run is judged when it holds a slot, not when it was queued (WS req. 56).
     #[tokio::test]
     async fn timed_runs_recheck_lateness_after_waiting_for_a_slot() {
+        let command = command_settings(&fixture_shell("true", "exit 0"));
         for dry in [false, true] {
             for (trigger, consume) in [
                 ("kind = \"once\"\nat = \"2030-01-01T00:00:00Z\"", true),
@@ -681,9 +683,7 @@ mod tests {
                     false,
                 ),
             ] {
-                let cfg = format!(
-                    "[jobs.t]\n{trigger}\nargv = [\"true\"]\ncwd = \"/\"\ndry_run = {dry}\n"
-                );
+                let cfg = format!("[jobs.t]\n{trigger}\n{command}dry_run = {dry}\n");
                 let (ctx, _stop, _dir) = ctx_with(&cfg, "run-slot-late");
                 let job = ctx.config().jobs.get("t").cloned().unwrap();
                 let due = now_ms() - LATE_MS;
@@ -744,11 +744,15 @@ mod tests {
     /// A manual run has no scheduled occurrence, so waiting for a slot never makes it late.
     #[tokio::test]
     async fn manual_timed_runs_wait_for_a_slot_without_being_skipped() {
+        let command = command_settings(&fixture_shell(
+            "echo ran",
+            "[Console]::Write('ran' + [char]10)",
+        ));
         for trigger in [
             "kind = \"once\"\nat = \"2030-01-01T00:00:00Z\"",
             "kind = \"cron\"\ncron = \"* * * * *\"\nzone = \"UTC\"",
         ] {
-            let cfg = format!("[jobs.t]\n{trigger}\nargv = [\"echo\", \"ran\"]\ncwd = \"/\"\n");
+            let cfg = format!("[jobs.t]\n{trigger}\n{command}");
             let (ctx, _stop, _dir) = ctx_with(&cfg, "run-manual-slot");
             let job = ctx.config().jobs.get("t").cloned().unwrap();
             let before = ctx
@@ -802,8 +806,12 @@ mod tests {
 
     #[tokio::test]
     async fn timed_run_reports_output_and_failure() {
-        let cfg = "[jobs.t]\nkind = \"once\"\nat = \"2030-01-01T00:00:00Z\"\nargv = [\"sh\", \"-c\", \"echo hello; exit 3\"]\ncwd = \"/\"\n";
-        let (ctx, _stop, _dir) = ctx_with(cfg, "run-timed");
+        let command = command_settings(&fixture_shell(
+            "echo hello; exit 3",
+            "[Console]::Write('hello' + [char]10); exit 3",
+        ));
+        let cfg = format!("[jobs.t]\nkind = \"once\"\nat = \"2030-01-01T00:00:00Z\"\n{command}");
+        let (ctx, _stop, _dir) = ctx_with(&cfg, "run-timed");
         let job = ctx.config().jobs.get("t").cloned().unwrap();
         let events = execute(
             &ctx,
@@ -830,11 +838,9 @@ mod tests {
 
     #[tokio::test]
     async fn probe_timeout_is_an_error_and_success_output_is_deleted() {
+        let slow = fixture_shell("sleep 5", "Start-Sleep -Seconds 5");
         let (ctx, _stop, _dir) = ctx_with(
-            &probe_config(
-                r#"["sh", "-c", "sleep 5"]"#,
-                "timeout = \"1s\"\nskip_identical = true\n",
-            ),
+            &probe_config(&slow, "timeout = \"1s\"\nskip_identical = true\n"),
             "run-probe",
         );
         let job = ctx.config().jobs.get("p").cloned().unwrap();
@@ -848,11 +854,16 @@ mod tests {
         assert_eq!(events[0].kind, "probe.error");
         assert!(events[0].text.ends_with("probe error: time limit"));
         // Same job with a quick command: first success fires (recovery note first), second is identical.
+        let Work::Command { cwd, .. } = &job.work else {
+            panic!("expected a command probe");
+        };
         let quick = Arc::new(Job {
             work: Work::Command {
-                argv: vec!["echo".into(), "same".into()],
-                cwd: "/".into(),
+                argv: fixture_shell("echo same", "[Console]::Write('same' + [char]10)"),
+                cwd: cwd.clone(),
             },
+            // The one-second deadline is for the timeout case, not PowerShell startup.
+            timeout: Duration::from_secs(30),
             ..(*job).clone()
         });
         let kinds: Vec<String> = execute(&ctx, req(&quick))
@@ -861,7 +872,12 @@ mod tests {
             .into_iter()
             .map(|e| e.kind)
             .collect();
-        assert_eq!(kinds, ["probe.recovered", "probe.fired"]);
+        assert_eq!(
+            kinds,
+            ["probe.recovered", "probe.fired"],
+            "runs: {:?}",
+            ctx.store.read(Reads::last_runs).await.unwrap()
+        );
         assert_eq!(execute(&ctx, req(&quick)).await.unwrap(), []);
         let last = ctx.store.read(Reads::last_runs).await.unwrap().remove(0);
         assert!(!last.kept);
@@ -880,7 +896,8 @@ mod tests {
             let dir = std::path::PathBuf::from(dir);
             let (store, _writer) =
                 crate::store::Store::open(&dir.join("cataly.db"), &dir.join("backup")).unwrap();
-            let (ctx, _stop) = ctx_in(store, &dir, &probe_config(r#"["echo", "up"]"#, ""));
+            let argv = fixture_shell("echo up", "[Console]::Write('up' + [char]10)");
+            let (ctx, _stop) = ctx_in(store, &dir, &probe_config(&argv, ""));
             let job = ctx.config().jobs.get("p").cloned().unwrap();
             let _ = execute(
                 &ctx,
@@ -913,7 +930,8 @@ mod tests {
             .unwrap();
         assert!(!status.success(), "the child must die at the fault point");
         let (store, _writer) =
-            crate::store::Store::open(&dir.join("cataly.db"), &dir.join("backup")).unwrap();
+            crate::store::Store::open_in_scratch(&dir, &dir.join("cataly.db"), &dir.join("backup"))
+                .unwrap();
         let before = store.read(|r| r.events_after(0, 10)).await.unwrap();
         assert_eq!(
             before.len(),
@@ -922,7 +940,8 @@ mod tests {
         );
         let memory = store.read(|r| r.memory("p", false)).await.unwrap();
         assert_eq!(memory, [], "state was not committed");
-        let (ctx, _stop) = ctx_in(store, &dir, &probe_config(r#"["echo", "up"]"#, ""));
+        let argv = fixture_shell("echo up", "[Console]::Write('up' + [char]10)");
+        let (ctx, _stop) = ctx_in(store, &dir, &probe_config(&argv, ""));
         recover(&ctx).await.unwrap();
         let after = ctx.store.read(|r| r.events_after(0, 10)).await.unwrap();
         let kinds: Vec<&str> = after.iter().map(|e| e.kind.as_str()).collect();

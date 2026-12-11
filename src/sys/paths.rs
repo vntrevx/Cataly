@@ -7,15 +7,15 @@ use std::path::{Path, PathBuf};
 /// Longest socket path the platform accepts, in bytes without the terminating NUL.
 #[cfg(target_os = "macos")]
 const SOCKET_PATH_MAX: usize = 103;
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 const SOCKET_PATH_MAX: usize = 107;
 
 /// Every path the hub and the command line use.
 #[derive(Debug, Clone)]
 pub(crate) struct Paths {
-    /// `$XDG_CONFIG_HOME/cataly/config.toml` or `~/.config/cataly/config.toml`.
+    /// `$XDG_CONFIG_HOME/cataly/config.toml`, with a platform-local default.
     pub(crate) config_file: PathBuf,
-    /// `$XDG_STATE_HOME/cataly` or `~/.local/state/cataly`.
+    /// `$XDG_STATE_HOME/cataly`, with a platform-local default.
     pub(crate) state_dir: PathBuf,
     /// `<state>/logs`: the hub log and the event log.
     pub(crate) logs_dir: PathBuf,
@@ -25,20 +25,26 @@ pub(crate) struct Paths {
     pub(crate) backup_dir: PathBuf,
     /// The directory holding the control socket.
     pub(crate) runtime_dir: PathBuf,
-    /// `<runtime>/hub.sock`.
+    /// `<runtime>/hub.sock` (the address marker used to derive the Windows pipe name).
     pub(crate) socket: PathBuf,
 }
 
 /// The environment does not allow a usable layout.
 #[derive(Debug)]
 pub(crate) enum PathError {
+    #[cfg(unix)]
     NoHome,
+    #[cfg(windows)]
+    NoLocalAppData,
 }
 
 impl fmt::Display for PathError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(unix)]
             Self::NoHome => f.write_str("HOME is not set to an absolute path"),
+            #[cfg(windows)]
+            Self::NoLocalAppData => f.write_str("LOCALAPPDATA is not set to an absolute path"),
         }
     }
 }
@@ -46,32 +52,67 @@ impl fmt::Display for PathError {
 impl Paths {
     /// Resolves the layout from the process environment.
     pub(crate) fn from_env() -> Result<Self, PathError> {
-        Self::resolve(|key| std::env::var_os(key), super::own_uid())
+        #[cfg(unix)]
+        let uid = super::own_uid();
+        #[cfg(windows)]
+        let uid = 0;
+        Self::resolve(|key| std::env::var_os(key), uid)
     }
 
     /// Resolves the layout from an environment lookup; XDG values that are not absolute are ignored,
     /// as the XDG base directory rules require.
     pub(crate) fn resolve(
         get: impl Fn(&str) -> Option<OsString>,
-        uid: u32,
+        #[cfg(unix)] uid: u32,
+        #[cfg(windows)] _uid: u32,
     ) -> Result<Self, PathError> {
         let absolute = |key: &str| get(key).map(PathBuf::from).filter(|p| p.is_absolute());
-        let home = absolute("HOME").ok_or(PathError::NoHome)?;
-        let config_file = absolute("XDG_CONFIG_HOME")
-            .unwrap_or_else(|| home.join(".config"))
-            .join("cataly")
-            .join("config.toml");
-        let state_dir = absolute("XDG_STATE_HOME")
-            .unwrap_or_else(|| home.join(".local").join("state"))
-            .join("cataly");
-        let runtime_dir = absolute("XDG_RUNTIME_DIR")
-            .map(|dir| dir.join("cataly"))
-            .filter(|dir| socket_fits(dir))
-            .unwrap_or_else(|| PathBuf::from(format!("/tmp/cataly-{uid}")));
+        let socket_override = absolute("CATALY_SOCKET");
+        #[cfg(unix)]
+        let (config_file, state_dir, runtime_dir) = {
+            let home = absolute("HOME").ok_or(PathError::NoHome)?;
+            let config_file = absolute("XDG_CONFIG_HOME")
+                .unwrap_or_else(|| home.join(".config"))
+                .join("cataly")
+                .join("config.toml");
+            let state_dir = absolute("XDG_STATE_HOME")
+                .unwrap_or_else(|| home.join(".local").join("state"))
+                .join("cataly");
+            let runtime_dir = absolute("XDG_RUNTIME_DIR")
+                .map(|dir| dir.join("cataly"))
+                .filter(|dir| socket_fits(dir))
+                .unwrap_or_else(|| PathBuf::from(format!("/tmp/cataly-{uid}")));
+            (config_file, state_dir, runtime_dir)
+        };
+        #[cfg(windows)]
+        let (config_file, state_dir, runtime_dir) = {
+            // The installer's `%LOCALAPPDATA%\Cataly` is disposable program storage.
+            let default = || {
+                absolute("LOCALAPPDATA")
+                    .map(|base| base.join("CatalyData"))
+                    .ok_or(PathError::NoLocalAppData)
+            };
+            let config_dir = match absolute("XDG_CONFIG_HOME") {
+                Some(base) => base.join("cataly"),
+                None => default()?,
+            };
+            let state_dir = match absolute("XDG_STATE_HOME") {
+                Some(base) => base.join("cataly"),
+                None => default()?.join("state"),
+            };
+            let runtime_dir = match absolute("XDG_RUNTIME_DIR") {
+                Some(base) => base.join("cataly"),
+                None => match socket_override.as_deref().and_then(Path::parent) {
+                    Some(dir) => dir.to_path_buf(),
+                    None => default()?.join("runtime"),
+                },
+            };
+            (config_dir.join("config.toml"), state_dir, runtime_dir)
+        };
         let mut paths = Self::layout(config_file, state_dir, runtime_dir);
         // A process inside a session the hub started uses the hub's exact socket (DESIGN 8): the
         // hub's own runtime variables are not passed on to its children.
-        if let Some(socket) = absolute("CATALY_SOCKET")
+        if let Some(socket) = socket_override
             && let Some(dir) = socket.parent()
         {
             paths.runtime_dir = dir.to_path_buf();
@@ -86,7 +127,10 @@ impl Paths {
     /// from its real location, and on macOS the temporary directories (`/tmp`, `/var/folders`) sit
     /// behind a symlink into `/private`.
     pub(crate) fn real_state(&self) -> std::io::Result<Self> {
+        #[cfg(unix)]
         let state_dir = std::fs::canonicalize(&self.state_dir)?;
+        #[cfg(windows)]
+        let state_dir = super::fs::canonical_private_directory(&self.state_dir)?;
         let mut real = Self::layout(
             self.config_file.clone(),
             state_dir,
@@ -129,11 +173,12 @@ impl Paths {
     }
 }
 
+#[cfg(unix)]
 fn socket_fits(dir: &Path) -> bool {
     dir.join("hub.sock").as_os_str().len() <= SOCKET_PATH_MAX
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
@@ -230,5 +275,54 @@ mod tests {
         assert_eq!(r.logs_dir, real.join("cataly/logs"));
         assert_eq!(r.db_file(), real.join("cataly/cataly.db"));
         assert_eq!((r.config_file, r.socket), (p.config_file, p.socket));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_defaults_keep_program_and_owner_data_separate() {
+        let paths = Paths::resolve(
+            |name| (name == "LOCALAPPDATA").then(|| OsString::from(r"C:\Users\o\AppData\Local")),
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            paths.config_file,
+            Path::new(r"C:\Users\o\AppData\Local\CatalyData\config.toml")
+        );
+        assert_eq!(
+            paths.db_file(),
+            Path::new(r"C:\Users\o\AppData\Local\CatalyData\state\cataly.db")
+        );
+        assert_eq!(
+            paths.socket,
+            Path::new(r"C:\Users\o\AppData\Local\CatalyData\runtime\hub.sock")
+        );
+    }
+
+    #[test]
+    fn windows_honors_absolute_xdg_and_exact_session_address_marker() {
+        let paths = Paths::resolve(
+            |name| match name {
+                "XDG_CONFIG_HOME" => Some(r"D:\config".into()),
+                "XDG_STATE_HOME" => Some("relative".into()),
+                "XDG_RUNTIME_DIR" => Some(r"D:\runtime".into()),
+                "LOCALAPPDATA" => Some(r"C:\local".into()),
+                "CATALY_SOCKET" => Some(r"D:\session\hub.sock".into()),
+                _ => None,
+            },
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            paths.config_file,
+            Path::new(r"D:\config\cataly\config.toml")
+        );
+        assert_eq!(paths.state_dir, Path::new(r"C:\local\CatalyData\state"));
+        assert_eq!(paths.runtime_dir, Path::new(r"D:\session"));
+        assert_eq!(paths.socket, Path::new(r"D:\session\hub.sock"));
     }
 }

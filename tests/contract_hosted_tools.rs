@@ -168,6 +168,7 @@ fn headless_profile(commands: bool) {
     assert!(host.hub.stop().success());
 }
 
+#[cfg(unix)]
 fn tern_profile(commands: bool) {
     let settings = if commands {
         ""
@@ -186,6 +187,7 @@ fn tern_profile(commands: bool) {
 fn stock_default_profile_witnesses_every_hosted_role() {
     if enabled() {
         headless_profile(true);
+        #[cfg(unix)]
         tern_profile(true);
     }
 }
@@ -194,6 +196,7 @@ fn stock_default_profile_witnesses_every_hosted_role() {
 fn stock_direct_profile_witnesses_every_hosted_role() {
     if enabled() {
         headless_profile(false);
+        #[cfg(unix)]
         tern_profile(false);
     }
 }

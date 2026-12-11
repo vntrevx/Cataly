@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/voice"]
+members = [".", "crates/voice", "crates/windows-setup"]
 resolver = "3"
 
 [workspace.package]
@@ -24,7 +24,7 @@ print_stdout = "deny"
 
 [package]
 name = "cataly"
-version = "0.2.14"
+version = "0.2.15"
 description = "Cataly hub, CLI and job engine"
 edition.workspace = true
 rust-version.workspace = true
@@ -57,7 +57,6 @@ jiff = { version = "0.2.46", default-features = false, features = ["std", "tz-sy
 regex = { version = "1.13", default-features = false, features = ["std", "unicode-perl", "unicode-case"] }
 ring = { version = "0.17.14", default-features = false }
 rusqlite = { version = "0.41.1", default-features = false, features = ["bundled", "backup", "cache"] }
-rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process", "termios"] }
 serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }
 serde_json = { version = "1.0.154", default-features = false, features = ["std"] }
 # `io-std`: worker mode speaks its stream on stdin and stdout (docs/design/workers.md 2.2).
@@ -75,6 +74,24 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2
 [target.'cfg(target_os = "macos")'.dependencies]
 sysctl = { version = "0.7.1", default-features = false }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process", "termios"] }
+
+[target.'cfg(windows)'.dependencies]
+# Windows does not provide a Unix zoneinfo tree for IANA schedules and voice hours.
+jiff = { version = "0.2.46", default-features = false, features = ["tz-system", "tzdb-bundle-always"] }
+# Owner-only named pipes with kernel-reported process IDs, without application FFI.
+interprocess = { version = "2.4.11", default-features = false, features = ["tokio"] }
+widestring = { version = "1.2.1", default-features = false, features = ["std"] }
+# Owner-only file/directory creation, handle ACL and SID checks, and atomic UTF-16 renames.
+atomicwrites = { version = "0.4.4", default-features = false }
+hol-cigar-windows-ipc = { version = "0.9.4", default-features = false }
+win-security-identifier = { version = "0.2.0", default-features = false, features = ["std"] }
+winapi-util = { version = "0.1.11", default-features = false }
+windows-permissions = { version = "0.2.4", default-features = false }
+winsafe = { version = "=0.0.29", default-features = false, features = ["advapi", "psapi"] }
+process-wrap = { version = "11.1.0", default-features = false, features = ["tokio1", "job-object", "kill-on-drop"] }
+
 [dev-dependencies]
 # Dev-only paused time for startup-deadline tests; resolver 3 excludes it from product builds.
 tokio = { version = "1.54.1", default-features = false, features = ["test-util"] }
@@ -84,9 +101,15 @@ hyper = { version = "1.12", default-features = false, features = ["server", "htt
 audiopus = { version = "0.3.0-rc.0", default-features = false, features = ["coder"] }
 audiopus_sys = { version = "0.2.2", default-features = false, features = ["static"] }
 str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto"] }
+
+[target.'cfg(unix)'.dev-dependencies]
 # The setup tests run `cataly setup` under a pseudo-terminal, as the owner does (the product's own
 # rustix, with its pty feature for tests only).
 rustix = { version = "1.1.6", default-features = false, features = ["std", "pty"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# Direct stock OMP contract fixtures own all subprocesses just like the hub.
+process-wrap = { version = "11.1.0", default-features = false, features = ["std"] }
 
 [profile.release]
 panic = "unwind"

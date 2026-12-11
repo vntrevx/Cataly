@@ -13,9 +13,11 @@ use super::record::{GoalIdle, Record, State};
 use super::{Lanes, Posted};
 use crate::config::Language;
 use crate::host::dialogs::GoalStatus;
+use crate::host::startup::STARTUP_BUDGET;
 use crate::host::{Control, Runtime};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
+use crate::omp::probe::Report;
 use crate::params as p;
 pub(crate) use crate::store::lanes::HELD_FOR_CATALY;
 use crate::store::lanes::{LaneDone, LaneWrite, ReportRow};
@@ -34,6 +36,25 @@ const HOLD_RETRIES: [Duration; 3] = [
     Duration::from_secs(2),
     Duration::from_secs(4),
 ];
+
+/// Startup recovery runs once. Give an installed, potentially usable OMP the normal start budget
+/// to complete a scheduled retry, but report a missing or unsupported executable immediately.
+async fn wait_for_recovery_probe(mut probes: watch::Receiver<Option<Arc<Report>>>) {
+    if probes.wait_for(Option::is_some).await.is_err() {
+        return;
+    }
+    let _ = tokio::time::timeout(
+        STARTUP_BUDGET,
+        probes.wait_for(|latest| {
+            latest.as_ref().is_some_and(|probe| {
+                probe.retry.is_none()
+                    || probe.path.is_none()
+                    || (probe.version.is_some() && !probe.meets_minimum)
+            })
+        }),
+    )
+    .await;
+}
 
 impl<R: Runtime> Lanes<R> {
     /// Stores a lane's message, then tells the lead and posts it to the thread. In a thread that is
@@ -343,14 +364,11 @@ impl<R: Runtime> Lanes<R> {
         mut stop: watch::Receiver<bool>,
         restart_notice: super::RestartNotice,
     ) -> Result<(), String> {
-        // Restarts need the OMP probe (DESIGN 3.4); wait for it as the lead does.
-        let mut probed = self.env.omp.report_changes();
-        while self.env.omp.report().is_none() {
-            tokio::select! {
-                _ = probed.changed() => {}
-                () = tokio::time::sleep(Duration::from_secs(30)) => {}
-                _ = stop.changed() => return Ok(()),
-            }
+        // Restarts need a viable probe (DESIGN 3.4), not the first report of a scheduled retry.
+        tokio::select! {
+            biased;
+            _ = stop.wait_for(|stopped| *stopped) => return Ok(()),
+            () = wait_for_recovery_probe(self.env.omp.report_changes()) => {}
         }
         self.recover(restart_notice).await;
         // A worker that connects or drops wakes the sweep: a lost lane reattaches, a queued one
@@ -600,9 +618,67 @@ async fn worker_change(rx: &mut Option<watch::Receiver<u64>>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{GOAL_IDLE_MS, GoalIdle, goal_idle_step};
+    use super::{GOAL_IDLE_MS, GoalIdle, STARTUP_BUDGET, goal_idle_step, wait_for_recovery_probe};
+    use crate::omp::probe::{Retry, probe};
+    use std::sync::Arc;
+    use std::task::{Context, Waker};
+    use tokio::sync::watch;
 
     const START: i64 = 1_000_000;
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_waits_for_a_scheduled_retry_to_succeed() {
+        let (reports, probe_rx) = watch::channel(None);
+        let mut wait = std::pin::pin!(wait_for_recovery_probe(probe_rx));
+        assert!(
+            wait.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        let mut report = probe(None, None).await;
+        report.path = Some("test-omp".into());
+        report.version = Some(report.minimum.clone());
+        report.meets_minimum = true;
+        report.error = Some("the first probe did not exit".into());
+        report.retry = Some(Retry {
+            attempt: 2,
+            after_s: 5,
+            at_ms: 0,
+        });
+        reports.send_replace(Some(Arc::new(report.clone())));
+        assert!(
+            wait.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        report.error = None;
+        report.retry = None;
+        reports.send_replace(Some(Arc::new(report)));
+        wait.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recovery_does_not_wait_indefinitely_for_an_unusable_omp() {
+        let mut report = probe(None, None).await;
+        report.retry = Some(Retry {
+            attempt: 2,
+            after_s: 5,
+            at_ms: 0,
+        });
+        let (reports, probe_rx) = watch::channel(Some(Arc::new(report.clone())));
+        let start = tokio::time::Instant::now();
+        wait_for_recovery_probe(probe_rx).await;
+        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+        report.path = Some("test-omp".into());
+        report.version = Some("0.0.1".into());
+        reports.send_replace(Some(Arc::new(report.clone())));
+        wait_for_recovery_probe(reports.subscribe()).await;
+        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+        report.version = None;
+        reports.send_replace(Some(Arc::new(report)));
+        wait_for_recovery_probe(reports.subscribe()).await;
+        assert_eq!(start.elapsed(), STARTUP_BUDGET);
+    }
 
     fn stretch(since: i64, told: bool) -> GoalIdle {
         GoalIdle { since, told }

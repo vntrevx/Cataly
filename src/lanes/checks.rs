@@ -338,6 +338,22 @@ mod tests {
 
     use crate::sys::fs::tests::scratch;
 
+    fn script(unix: &str, windows: &str) -> Vec<String> {
+        if cfg!(windows) {
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                windows,
+            ]
+            .map(str::to_string)
+            .to_vec()
+        } else {
+            ["/bin/sh", "-c", unix].map(str::to_string).to_vec()
+        }
+    }
+
     /// A known value that starts a link in a check's detail is masked once the thread text has cut
     /// the link's query, so the query does not show either.
     #[test]
@@ -391,17 +407,28 @@ mod tests {
     async fn commands_prove_the_observed_exit_and_stdout_in_the_lane_directory() {
         let dir = scratch("proof-cwd");
         std::fs::write(dir.join("proof.txt"), "ready").unwrap();
+        let read_proof = if cfg!(windows) {
+            // The shell's built-in reads the relative path without loading PowerShell modules.
+            ["cmd.exe", "/D", "/C", "type proof.txt & exit /B 7"]
+                .map(str::to_string)
+                .to_vec()
+        } else {
+            ["/bin/sh", "-c", "cat proof.txt; exit 7"]
+                .map(str::to_string)
+                .to_vec()
+        };
         let signals = parse(&json!([
-            {"kind": "command", "argv": ["/bin/sh", "-c", "cat proof.txt; exit 7"], "expected_exit": 7, "pattern": "^ready$"},
-            {"kind": "command", "argv": ["/bin/sh", "-c", "printf ready; exit 7"], "pattern": "^ready$"},
-            {"kind": "command", "argv": ["/bin/sh", "-c", "printf ready"], "pattern": "^not ready$"},
+            {"kind": "command", "argv": read_proof, "expected_exit": 7, "pattern": "^ready$"},
+            {"kind": "command", "argv": script("printf ready; exit 7", "[Console]::Write('ready'); exit 7"), "pattern": "^ready$"},
+            {"kind": "command", "argv": script("printf ready", "[Console]::Write('ready')"), "pattern": "^not ready$"},
             {"kind": "owner", "text": "Review the screenshot"}
         ]))
         .unwrap();
         let out = run_all(&signals, &Place::Local, &dir, None).await;
         assert_eq!(
             out.iter().map(|o| (o.pass, o.owner)).collect::<Vec<_>>(),
-            [(true, false), (false, false), (false, false), (false, true)]
+            [(true, false), (false, false), (false, false), (false, true)],
+            "{out:?}"
         );
         assert!(out[0].detail.contains("ready"));
         assert!(out[1].detail.contains("exit 7, expected 0"));
@@ -413,11 +440,10 @@ mod tests {
     async fn command_failures_prefer_stderr_without_changing_stdout_checks() {
         let dir = scratch("proof-stderr");
         let signals = parse(&json!([
-            {"kind": "command", "argv": ["/bin/sh", "-c", "printf progress; printf error >&2; exit 7"]},
-            {"kind": "command", "argv": ["/bin/sh", "-c", "printf progress; printf error >&2; kill -TERM $$"]},
-            {"kind": "command", "argv": ["/bin/sh", "-c", "printf progress; printf error >&2; exec sleep 10"], "timeout": 1},
-            {"kind": "command", "argv": ["/bin/sh", "-c", "printf progress; printf warning >&2"], "pattern": "^ready$"},
-            {"kind": "command", "argv": ["/bin/sh", "-c", "printf progress; printf warning >&2; exit 7"], "expected_exit": 7}
+            {"kind": "command", "argv": script("printf progress; printf error >&2; exit 7", "[Console]::Write('progress'); [Console]::Error.Write('error'); exit 7")},
+            {"kind": "command", "argv": script("printf progress; printf error >&2; exec sleep 10", "[Console]::Write('progress'); [Console]::Error.Write('error'); Start-Sleep -Seconds 30"), "timeout": 3},
+            {"kind": "command", "argv": script("printf progress; printf warning >&2", "[Console]::Write('progress'); [Console]::Error.Write('warning')"), "pattern": "^ready$"},
+            {"kind": "command", "argv": script("printf progress; printf warning >&2; exit 7", "[Console]::Write('progress'); [Console]::Error.Write('warning'); exit 7"), "expected_exit": 7}
         ]))
         .unwrap();
         let out = run_all(&signals, &Place::Local, &dir, None).await;
@@ -427,12 +453,24 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 (false, "exit 7, expected 0: error"),
-                (false, "ended by signal 15: error"),
-                (false, "no answer within 1 s: error"),
+                (false, "no answer within 3 s: error"),
                 (false, "output does not match: progress"),
                 (true, "exit 7: progress"),
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn command_signal_diagnostics_prefer_stderr() {
+        let dir = scratch("proof-signal");
+        let signals = parse(&json!([
+            {"kind": "command", "argv": ["/bin/sh", "-c", "printf progress; printf error >&2; kill -TERM $$"]}
+        ]))
+        .unwrap();
+        let out = run_all(&signals, &Place::Local, &dir, None).await;
+        assert!(!out[0].pass);
+        assert_eq!(out[0].detail, "ended by signal 15: error");
     }
 
     #[tokio::test]
@@ -440,10 +478,10 @@ mod tests {
         let dir = scratch("proof-incomplete");
         let oversized = OUTPUT_CAP + 1;
         let signals = parse(&json!([
-            {"kind": "command", "argv": ["/bin/sh", "-c", format!("head -c {oversized} /dev/zero; printf error >&2; exit 7")]},
-            {"kind": "command", "argv": ["/bin/sh", "-c", format!("head -c {oversized} /dev/zero; printf warning >&2")], "pattern": "^ready$"},
-            {"kind": "command", "argv": ["/bin/sh", "-c", format!("printf progress; head -c {oversized} /dev/zero >&2; exit 7")]},
-            {"kind": "command", "argv": ["/bin/sh", "-c", format!("head -c {oversized} /dev/zero >&2; exit 7")]}
+            {"kind": "command", "argv": script(&format!("head -c {oversized} /dev/zero; printf error >&2; exit 7"), &format!("[Console]::Write('x' * {oversized}); [Console]::Error.Write('error'); exit 7"))},
+            {"kind": "command", "argv": script(&format!("head -c {oversized} /dev/zero; printf warning >&2"), &format!("[Console]::Write('x' * {oversized}); [Console]::Error.Write('warning')")), "pattern": "^ready$"},
+            {"kind": "command", "argv": script(&format!("printf progress; head -c {oversized} /dev/zero >&2; exit 7"), &format!("[Console]::Write('progress'); [Console]::Error.Write('x' * {oversized}); exit 7"))},
+            {"kind": "command", "argv": script(&format!("head -c {oversized} /dev/zero >&2; exit 7"), &format!("[Console]::Error.Write('x' * {oversized}); exit 7"))}
         ]))
         .unwrap();
         let out = run_all(&signals, &Place::Local, &dir, None).await;
@@ -466,9 +504,9 @@ mod tests {
         let token = format!("ghp_{}", "x".repeat(100));
         let line = format!("{} {token} {}", "a".repeat(72), "z".repeat(160));
         let signals = parse(&json!([
-            {"kind": "command", "argv": ["/bin/sh", "-c", "printf '%s' \"$1\"; exit 1", "sh", line]},
-            {"kind": "command", "argv": ["/bin/sh", "-c", "printf '%s' \"$1\" >&2; exit 1", "sh", line]},
-            {"kind": "command", "argv": ["/bin/sh", "-c", "printf waiting; exec sleep 10"], "timeout": 1},
+            {"kind": "command", "argv": script(&format!("printf '%s' '{line}'; exit 1"), &format!("[Console]::Write('{line}'); exit 1"))},
+            {"kind": "command", "argv": script(&format!("printf '%s' '{line}' >&2; exit 1"), &format!("[Console]::Error.Write('{line}'); exit 1"))},
+            {"kind": "command", "argv": script("printf waiting; exec sleep 10", "[Console]::Write('waiting'); Start-Sleep -Seconds 30"), "timeout": 3},
             {"kind": "command", "argv": [dir.join(token)]}
         ]))
         .unwrap();
@@ -478,7 +516,7 @@ mod tests {
             assert!(item.detail.contains("[masked] z"), "{item:?}");
             assert_eq!(item.detail.chars().count(), DETAIL);
         }
-        assert!(!out[2].pass && out[2].detail.contains("within 1 s: waiting"));
+        assert!(!out[2].pass && out[2].detail.contains("within 3 s: waiting"));
         assert!(!out[3].pass && !out[3].detail.contains("ghp_"));
     }
 }

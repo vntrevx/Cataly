@@ -4,6 +4,7 @@
 //! reads the file back, so a hand edit made meanwhile is never clobbered.
 
 use std::fmt::Write as _;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
@@ -18,7 +19,12 @@ pub(crate) use lead_model::{
 };
 
 /// Device, inode, mode, owner, group, size and the modification and change times.
+#[cfg(unix)]
 type Identity = (u64, u64, u32, u32, u32, u64, i64, i64, i64, i64);
+
+/// Volume serial, file index, attributes, size, creation time and last-write time.
+#[cfg(windows)]
+type Identity = (u64, u64, u32, u64, u64, u64);
 
 /// What identifies the file: any change of it means someone else wrote meanwhile.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +48,7 @@ fn check_size(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(unix)]
 pub(crate) fn snapshot(path: &Path) -> Result<Snapshot, String> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
@@ -70,6 +77,38 @@ pub(crate) fn snapshot(path: &Path) -> Result<Snapshot, String> {
             meta.mtime_nsec(),
             meta.ctime(),
             meta.ctime_nsec(),
+        )),
+        bytes: Some(bytes),
+    })
+}
+
+#[cfg(windows)]
+pub(crate) fn snapshot(path: &Path) -> Result<Snapshot, String> {
+    use std::os::windows::fs::MetadataExt;
+
+    // Validate and read the same opened object. An ACL check on the path followed by fs::read
+    // would not prove that the bytes or identity came from the object that passed inspection.
+    let Some(file) = crate::sys::fs::open_checked_private(path)
+        .map_err(|e| format!("{e}; nothing is written to it"))?
+    else {
+        return Ok(Snapshot {
+            identity: None,
+            bytes: None,
+        });
+    };
+    let io = |e| format!("{}: {e}", path.display());
+    let info = winapi_util::file::information(&file).map_err(io)?;
+    let meta = file.metadata().map_err(io)?;
+    let bytes = crate::sys::fs::read_bounded(path, file, info.file_size(), FILE_MAX)
+        .map_err(|e| e.to_string())?;
+    Ok(Snapshot {
+        identity: Some((
+            info.volume_serial_number(),
+            info.file_index(),
+            meta.file_attributes(),
+            info.file_size(),
+            meta.creation_time(),
+            meta.last_write_time(),
         )),
         bytes: Some(bytes),
     })
@@ -650,15 +689,41 @@ mod tests {
 
     #[test]
     fn snapshot_refuses_a_group_readable_file_like_the_hub() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt as _;
         let dir = crate::sys::fs::tests::scratch("setup-perm");
         let path = dir.join("config.toml");
-        assert!(std::fs::write(&path, "[hub]\n").is_ok());
+        write_atomic(&path, b"[hub]\n").unwrap();
+        #[cfg(unix)]
         assert!(std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).is_ok());
+        #[cfg(windows)]
+        crate::sys::fs::tests::grant_world_read(&path);
         let err = snapshot(&path).err().unwrap_or_default();
+        #[cfg(unix)]
         assert!(err.contains("chmod go="), "{err}");
+        #[cfg(windows)]
+        assert!(err.contains("DACL"), "{err}");
         assert!(read_private(&path, FILE_MAX).is_err());
+        #[cfg(unix)]
         assert!(std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).is_ok());
+        #[cfg(windows)]
+        crate::sys::fs::set_owner_only(&path).unwrap();
         assert!(snapshot(&path).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_byte_identical_replacement_is_still_a_different_snapshot() {
+        let dir = crate::sys::fs::tests::scratch("setup-win-identity");
+        let path = dir.join("config.toml");
+        write_atomic(&path, b"[hub]\n").unwrap();
+        let before = snapshot(&path).unwrap();
+        write_atomic(&path, b"[hub]\n").unwrap();
+        assert!(
+            check_unchanged(&path, &before)
+                .unwrap_err()
+                .contains("changed meanwhile")
+        );
+        assert_eq!(read_private(&path, FILE_MAX).unwrap().unwrap(), b"[hub]\n");
     }
 }

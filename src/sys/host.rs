@@ -1,9 +1,10 @@
-//! Host readers: memory, load, disk and the hub's own resident memory, for Linux and macOS
-//! (HOST req. 101). macOS memory and load are read in process through `sysctl`; only the status
-//! page's own-RSS figure runs one bounded `ps` call.
+//! Host readers (HOST req. 101): memory, disk and the hub's own resident memory on Linux, macOS
+//! and Windows, and load averages where the OS supplies them. macOS memory and load are read in
+//! process through `sysctl`; only the status page's own-RSS figure runs one bounded `ps` call.
 //! Container headroom reads cgroups, so it and its parsers exist on Linux only.
 
 use std::fmt;
+#[cfg(unix)]
 use std::path::Path;
 use std::time::Duration;
 
@@ -59,6 +60,7 @@ impl fmt::Display for HostError {
 const HELPER_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Space on the file system that holds `path`.
+#[cfg(unix)]
 pub(crate) fn disk(path: &Path) -> Result<Disk, HostError> {
     let s = rustix::fs::statvfs(path).map_err(|e| HostError::Read(e.to_string()))?;
     let unit = if s.f_frsize > 0 {
@@ -72,6 +74,7 @@ pub(crate) fn disk(path: &Path) -> Result<Disk, HostError> {
     })
 }
 
+#[cfg(unix)]
 fn cores() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
 }
@@ -427,6 +430,11 @@ mod platform {
     }
 }
 
+#[cfg(windows)]
+#[path = "host_windows.rs"]
+mod platform;
+#[cfg(windows)]
+pub(crate) use platform::disk;
 pub(crate) use platform::{load, memory, self_anon, self_rss};
 
 #[cfg(test)]
@@ -563,6 +571,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn live_readers_answer() {
         let m = memory().await.unwrap();

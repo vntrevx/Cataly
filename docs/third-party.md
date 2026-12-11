@@ -13,7 +13,7 @@ repository. Allowed by `DESIGN.md` 10.2.
 | ring | 0.17 | Apache-2.0 AND ISC | https://crates.io/crates/ring | none beyond defaults off: SHA-256 (condition-job output, config and receipt digests); `rand::SystemRandom` (the operating system's secure generator) for the secure tokens of the session host: single-use launch tokens (`CATALY_LAUNCH`), session handles and delivery IDs (`host::random_hex`) |
 | toml | 0.9 | MIT OR Apache-2.0 | https://crates.io/crates/toml | `std`, `parse`, `serde`: reading the config (no writer) |
 | toml_parser | 1.1.6 | MIT OR Apache-2.0 | https://crates.io/crates/toml_parser | `std` provides source spans so every change of the lead's model (setup, `model.set`, the ops panel) updates `[lead]` while preserving comments and surrounding TOML. |
-| jiff | 0.2 | Unlicense OR MIT | https://crates.io/crates/jiff | `std`, `tzdb-zoneinfo`: IANA zones from the system zoneinfo, DST gaps and folds; `tz-system`: the machine's own zone (`/etc/localtime`, or `TZ`) for the owner's local day and local times (no extra crate on Linux or macOS) |
+| jiff | 0.2 | Unlicense OR MIT | https://crates.io/crates/jiff | `std`, `tzdb-zoneinfo`: IANA zones, DST gaps and folds; `tz-system`: the machine's own zone for the owner's local day and local times. On Windows only, `tzdb-bundle-always` includes `jiff-tzdb` (Unlicense OR MIT) because Windows does not ship a Unix zoneinfo tree. |
 | rustix | 1.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://crates.io/crates/rustix | `std`, `fs`, `process`, `termios`: `statvfs`, `getuid`, `kill(SIGTERM)` to own children, `O_NOFOLLOW`, echo off for the hidden token prompt |
 | hyper | 1.13 | MIT | https://crates.io/crates/hyper | `client`, `http1`: the HTTP/1.1 client under `relay::http`. Replaces reqwest by the measurement `DESIGN.md` 10.2 asked for (`docs/measurements.md`). |
 | hyper-util | 0.1 | MIT | https://crates.io/crates/hyper-util | `tokio`: the tokio I/O adapter for hyper; no pool or legacy client |
@@ -26,6 +26,15 @@ repository. Allowed by `DESIGN.md` 10.2.
 | unicode-width | 0.2 | MIT OR Apache-2.0 | https://crates.io/crates/unicode-width | defaults off: display width for table rendering in `relay::text` (DISC-OUT req. 43) |
 | zip | 9.9 | MIT | https://crates.io/crates/zip | defaults off; `deflate-flate2-zlib-rs` reads the Superkit publisher's stored/deflated ZIP members and lets Cataly cap bytes actually written. Brings flate2 (MIT OR Apache-2.0), zlib-rs (Zlib), and crc32fast (MIT OR Apache-2.0); no system unzip or native zlib. |
 | sysctl | 0.7 | MIT | https://crates.io/crates/sysctl | macOS only, defaults off: host memory, memory level (`kern.memorystatus_level`) and load average read in process. Brings byteorder (Unlicense OR MIT), enum-as-inner and heck (MIT OR Apache-2.0); its thiserror, bitflags and libc are already in the tree |
+| interprocess | 2.4.11 | 0BSD OR Apache-2.0 | https://crates.io/crates/interprocess | Windows `tokio`: private overlapped named-pipe listener, with kernel peer PID |
+| widestring | 1.2.1 | MIT OR Apache-2.0 | https://crates.io/crates/widestring | Windows `std`: UTF-16 security descriptor input for the pipe |
+| atomicwrites | 0.4.4 | MIT | https://crates.io/crates/atomicwrites | Windows: write-through, UTF-16 file replacement and no-replace moves |
+| hol-cigar-windows-ipc | 0.9.4 | Apache-2.0 | https://crates.io/crates/hol-cigar-windows-ipc | Windows: create directories with the token user's private ACL at creation |
+| win-security-identifier | 0.2.0 | MIT OR Apache-2.0 | https://crates.io/crates/win-security-identifier | Windows `std`: read the process token's user SID |
+| winapi-util | 0.1.11 | Unlicense OR MIT | https://crates.io/crates/winapi-util | Windows: native volume and file identities |
+| windows-permissions | 0.2.4 | MIT | https://crates.io/crates/windows-permissions | Windows: examine the security descriptor of an opened handle and set protected file ACLs |
+| winsafe | 0.0.29 | MIT | https://crates.io/crates/winsafe | Windows `advapi`, `psapi` and their `kernel`: registry, console, process and host metrics |
+| process-wrap | 11.1.0 | Apache-2.0 OR MIT | https://crates.io/crates/process-wrap | Windows `tokio1`, `job-object`, `kill-on-drop`: start hosted children in a lifetime-owned job before they can spawn descendants |
 
 Transitive crates come only through these (for example `libsqlite3-sys`, `cc` at build time, `mio`,
 `bytes`, `pin-project-lite`, `winnow`, `serde_spanned`, `itoa`, `memchr`, `http`, `http-body`, `httparse`,
@@ -81,7 +90,7 @@ binary (normal dependencies, not build scripts, proc macros or dev-dependencies)
 licence, and the licence and notice files the crate ships. It needs cargo and jq. The release
 workflow's build job runs it once per target with that target's Rust triple and ships the file
 beside the binary as `THIRD-PARTY-NOTICES-<target>.txt` (`linux-x64`, `linux-arm64`, `darwin-arm64`,
-`darwin-x64`) in the artifact `binary-<target>`. `scripts/release.sh` takes each file from beside its
+`darwin-x64`, `windows-x64`) in the artifact `binary-<target>`. `scripts/release.sh` takes each file from beside its
 binary, checks that it names that target's triple, and adds `LICENSE`. Both are listed in
 `SHA256SUMS` like every other asset, and each npm package `cataly-<target>` carries its target's file
 as `THIRD-PARTY-NOTICES.txt`.

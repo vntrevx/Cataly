@@ -840,14 +840,17 @@ pub(crate) mod tests {
                 other => panic!("{other:?}"),
             }
         }
-        let closed = Base::parse("http://127.0.0.1:1").unwrap();
+        // Keep an ephemeral port bound but not listening. A refused loopback connection can
+        // take longer than FAST's deadline on Windows, so let the connect deadline fire first.
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let closed = Base::parse(&format!("http://{}", socket.local_addr().unwrap())).unwrap();
         let policy = Policy {
+            attempt: CONNECT_TIMEOUT + FAST.attempt,
             attempts: 1,
             ..FAST
         };
-        assert!(matches!(
-            call(&closed, &req(Kind::Once), policy, |_| {}).await,
-            Outcome::Failed(_)
-        ));
+        let outcome = call(&closed, &req(Kind::Once), policy, |_| {}).await;
+        assert!(matches!(outcome, Outcome::Failed(_)), "{outcome:?}");
     }
 }

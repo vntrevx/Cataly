@@ -57,8 +57,39 @@ const RUN_TIMEOUT: Duration = Duration::from_mins(24 * 60 + 2);
 
 /// Entry point of the binary.
 pub(crate) fn main() -> ExitCode {
+    #[cfg(windows)]
+    if let Some(status) = crate::sys::install::dispatch_windows_entrypoint() {
+        return status;
+    }
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
+    #[cfg(windows)]
+    if first.as_deref() == Some(OsStr::new("--internal-bridge-pipe")) {
+        let path = match args.next().as_deref() {
+            Some(path) if Path::new(path).is_absolute() => Path::new(path).to_path_buf(),
+            Some(path) if path.is_empty() => match Paths::from_env() {
+                Ok(paths) => paths.socket,
+                Err(e) => return ExitCode::from(fail(exit::FAILED, &e.to_string())),
+            },
+            _ => return ExitCode::from(fail(exit::USAGE, "an absolute control path is required")),
+        };
+        if args.next().is_some() {
+            return ExitCode::from(exit::USAGE);
+        }
+        let run = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .and_then(|rt| {
+                let result = rt.block_on(crate::sys::pipe::bridge(&path));
+                rt.shutdown_background();
+                result
+            });
+        return match run {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => ExitCode::from(fail(exit::FAILED, &e.to_string())),
+        };
+    }
+    #[cfg(unix)]
     if first.as_deref() == Some(OsStr::new(crate::worker::WORKSPACE_EXEC_ARG)) {
         let error = crate::worker::run_workspace_child(args);
         return ExitCode::from(fail(exit::FAILED, &error));

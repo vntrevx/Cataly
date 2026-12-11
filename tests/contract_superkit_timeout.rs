@@ -1,6 +1,7 @@
 //! A hung managed-extension probe must not prevent a stock OMP session from binding.
 //! Runs with `CATALY_CONTRACT_OMP=1` (`CATALY_CONTRACT_OMP_PATH` selects the executable).
 
+#![cfg(unix)] // the timing probe wraps stock OMP with a shell and Unix process signals
 #![allow(clippy::unwrap_used)]
 
 mod support;
@@ -44,6 +45,14 @@ fn stage_opted_in_package(hub: &mut TestHub) {
     .unwrap();
     for name in ["package.zip", "LICENSE"] {
         fs::write(dir.join(name), "").unwrap();
+    }
+    for path in [
+        package.join("index.ts"),
+        package.join("package.json"),
+        dir.join("package.zip"),
+        dir.join("LICENSE"),
+    ] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
     }
     let record = json!({"tag": "v0.5.5", "commit": "a".repeat(40), "digest": digest});
     for path in [dir.join("provenance.json"), root.join("active.json")] {

@@ -1,11 +1,11 @@
 //! Negative controls change only disposable harness configuration, never production code.
-use std::process::{Child, Command, Stdio};
+use std::process::Stdio;
 
 use serde_json::{Value, json};
 
 use crate::hosted_harness::{Hosted, WAIT};
 use crate::policy::{self, Role};
-use crate::support::contract::installed_omp;
+use crate::support::contract::{StockChild, spawn_stock, stock_command, stock_status};
 use crate::support::path_without_omp;
 
 pub(crate) const UNKNOWN: &str = "unclassified_stock_fixture";
@@ -46,7 +46,7 @@ pub(crate) enum Control {
     DenyRemoved,
 }
 
-struct Running(Child);
+struct Running(StockChild);
 impl Drop for Running {
     fn drop(&mut self) {
         if self.0.try_wait().unwrap().is_none() {
@@ -109,9 +109,8 @@ impl Hosted {
     pub(crate) fn stock_result(&self, args: &[&str]) -> Result<String, String> {
         let stdout = self.hub.root.join("stock.stdout");
         let stderr = self.hub.root.join("stock.stderr");
-        let mut command = Command::new(installed_omp());
+        let mut command = stock_command(&self.hub.root);
         command
-            .env_clear()
             .env("PATH", path_without_omp())
             .env("HOME", self.hub.root.join("home"))
             .env("XDG_CONFIG_HOME", self.hub.root.join("config"))
@@ -122,8 +121,10 @@ impl Hosted {
             .stdin(Stdio::null())
             .stdout(std::fs::File::create(&stdout).unwrap())
             .stderr(std::fs::File::create(&stderr).unwrap());
-        let mut running = Running(command.spawn().unwrap());
-        let status = self.hub.until(WAIT, || running.0.try_wait().unwrap());
+        let mut running = Running(spawn_stock(command).unwrap());
+        let status = self
+            .hub
+            .until(WAIT, || stock_status(&mut running.0).unwrap());
         let stdout = std::fs::read_to_string(stdout).unwrap();
         if status.success() {
             Ok(stdout)

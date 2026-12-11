@@ -4,14 +4,14 @@
 #
 #   sh scripts/publish.sh <version> [--prerelease] [--dry-run] [--notes <file>]
 #
-#   1. The release workflow run for the tag v<version> must have succeeded on this commit. Its four
-#      artifacts binary-<target> are downloaded and each binary must have the SHA-256 its build job
-#      reported: the check-run annotation "sha256 cataly-<version>-<target>" of the job
-#      "build twice (<target>)", read through the GitHub API.
+#   1. The release workflow run for the tag v<version> must have succeeded on this commit. Its five
+#      artifacts binary-<target> are downloaded and each binary and the Windows Setup must match
+#      the "sha256 <asset name>" check-run annotation of the job "build twice (<target>)",
+#      read through the GitHub API.
 #   2. scripts/release.sh signs them into release-local/v<version>, next to the repository. An
-#      existing folder from an earlier run is kept and checked instead: install.sh as in this
+#      existing folder from an earlier run is kept and checked instead: both installers as in this
 #      checkout, every file listed in SHA256SUMS with its hash, the signature against the key in
-#      install.sh, each binary with its reported SHA-256.
+#      install.sh, each executable with its reported SHA-256.
 #   3. Two installs, each under `env -i` with its own temporary HOME and XDG_* folders: install.sh
 #      from the folder, then `cataly status --install`; and the newest earlier stable release, its
 #      hub started and stopped with a minimal config, `cataly update --from` the folder, the hub
@@ -44,7 +44,7 @@ say() {
 }
 
 repo_slug=vntrevx/Cataly
-targets="linux-x64 linux-arm64 darwin-arm64 darwin-x64"
+targets="linux-x64 linux-arm64 darwin-arm64 darwin-x64 windows-x64"
 usage="usage: sh scripts/publish.sh <version> [--prerelease] [--dry-run] [--notes <file>]"
 [ $# -ge 1 ] || fail "$usage"
 version=$1
@@ -71,6 +71,7 @@ case "$version" in
 *-*) [ "$pre" = true ] || fail "$version is a prerelease version; pass --prerelease" ;;
 esac
 tag="v$version"
+setup="cataly-windows-x64-setup.exe"
 dist=latest
 [ "$pre" = false ] || dist=next
 
@@ -89,6 +90,7 @@ tagged=$(git rev-parse -q --verify "refs/tags/$tag^{commit}") || fail "there is 
 [ "$tagged" = "$commit" ] || fail "HEAD is $commit, not $tag ($tagged); run git checkout $tag"
 key=$(sed -n 's/^RELEASE_KEY="\([0-9a-f]\{64\}\)"$/\1/p' install.sh)
 [ -n "$key" ] || fail "install.sh holds no release key"
+grep -Fxq "\$ReleaseKey = '$key'" install.ps1 || fail "install.ps1 does not hold the same release key as install.sh"
 gh auth status >/dev/null 2>&1 || fail "gh is not logged in; run gh auth login"
 npm whoami >/dev/null 2>&1 || fail "npm is not logged in; run npm login"
 
@@ -154,6 +156,14 @@ digest() {
 	echo " $digests" | sed "s/.* $1=\([0-9a-f]*\).*/\1/"
 }
 
+# annotated_digest <file>: return this build job's single SHA-256 for <file>.
+annotated_digest() {
+	hash=$(raw "$annotations" | jq -r --arg t "sha256 $1" '[.[] | select(.title == $t) | .message] | if length == 1 then .[0] else empty end')
+	echo "$hash" | grep -Eq '^[0-9a-f]{64}$' ||
+		fail "the $target build job of $run_url reported no single SHA-256 of $1"
+	echo "$hash"
+}
+
 # raw <text>: <text> as is. dash's echo expands backslash escapes, which breaks JSON from the API
 # (a "\n" in a commit message becomes a raw newline that jq refuses).
 raw() {
@@ -177,10 +187,13 @@ for target in $targets; do
 	job=$(raw "$jobs" | jq -r --arg n "build twice ($target)" '[.jobs[] | select(.name == $n and .conclusion == "success") | .id] | first // empty')
 	[ -n "$job" ] || fail "the release run $run_url has no successful job 'build twice ($target)'"
 	annotations=$(gh api "repos/$repo_slug/check-runs/$job/annotations") || fail "the annotations of the $target build job could not be read"
-	hash=$(raw "$annotations" | jq -r --arg t "sha256 cataly-$version-$target" '[.[] | select(.title == $t) | .message] | if length == 1 then .[0] else empty end')
-	echo "$hash" | grep -Eq '^[0-9a-f]{64}$' || fail "the $target build job of $run_url reported no single SHA-256 of cataly-$version-$target"
+	hash=$(annotated_digest "cataly-$version-$target")
 	digests="$digests $target=$hash"
 	say "  $target: $hash"
+	if [ "$target" = windows-x64 ]; then
+		setup_digest=$(annotated_digest "$setup")
+		say "  $setup: $setup_digest"
+	fi
 done
 say "  run $run_url"
 
@@ -199,9 +212,15 @@ else
 			fail "cataly-$version-$target from $run_url has SHA-256 $got; its build job reported $(digest "$target")"
 		set -- "$@" --add "$target=$binary"
 	done
-	sh scripts/release.sh "$version" "$@"
+	[ -f "$work/windows-x64/$setup" ] || fail "the artifact binary-windows-x64 holds no $setup"
+	got=$(sha256 "$work/windows-x64/$setup")
+	[ "$got" = "$setup_digest" ] ||
+		fail "$setup from $run_url has SHA-256 $got; its build job reported $setup_digest"
+	sh scripts/release.sh "$version" "$@" --setup "$work/windows-x64/$setup"
 fi
-cmp -s install.sh "$out/install.sh" || fail "$out/install.sh differs from this checkout's install.sh"
+for installer in install.sh install.ps1; do
+	cmp -s "$installer" "$out/$installer" || fail "$out/$installer differs from this checkout's $installer"
+done
 for file in SHA256SUMS SHA256SUMS.sig; do
 	[ -f "$out/$file" ] || fail "$out lacks $file"
 done
@@ -214,6 +233,8 @@ for target in $targets; do
 	[ "$(sha256 "$out/cataly-$version-$target")" = "$(digest "$target")" ] ||
 		fail "$out/cataly-$version-$target is not the binary the $target build job reported"
 done
+[ -f "$out/$setup" ] && [ "$(sha256 "$out/$setup")" = "$setup_digest" ] ||
+	fail "$out/$setup is not the Setup executable the windows-x64 build job reported"
 say "  signed by $key; every file matches"
 
 # A sandbox for one install: its own HOME and XDG_* folders, nothing else from this environment

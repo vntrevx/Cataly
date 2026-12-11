@@ -35,7 +35,7 @@ mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use hosted_harness::{Hosted, WAIT};
 use hosted_surface::{Purpose, Surface};
@@ -115,6 +115,7 @@ fn hosted(runtime: &str, fallback: bool) -> Hosted {
 
 /// Replaces the Tern stand-in with a terminal whose tabs inherit the hostile variables. The red
 /// control also drops the hub's pins from the block's command line, as a hub without them would.
+#[cfg(unix)]
 fn hostile_terminal(host: &Hosted, drop_pins: bool) {
     let bin = host.hub.root.join("bin");
     std::fs::rename(bin.join("tern"), bin.join("tern-stand-in")).unwrap();
@@ -299,7 +300,7 @@ fn pinned_settings(state: &Path, schema: &Map<String, Value>) -> BTreeMap<String
 /// Names that relocate the profile, select the runtime or are process plumbing are left alone; they
 /// change which settings are read, not one setting's value.
 fn candidates(exe: &Path) -> BTreeSet<String> {
-    const PLUMBING: [&str; 20] = [
+    const PLUMBING: &[&str] = &[
         "PATH",
         "HOME",
         "USER",
@@ -320,6 +321,19 @@ fn candidates(exe: &Path) -> BTreeSet<String> {
         "PI_CONFIG_FILES",
         "OMP_PROFILE",
         "PI_PROFILE",
+        // Bun's Windows home and OS environment, not OMP setting overrides.
+        "USERPROFILE",
+        "HOMEDRIVE",
+        "HOMEPATH",
+        "APPDATA",
+        "LOCALAPPDATA",
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
     ];
     // Each prefix belongs to a reader other than OMP's settings resolver, and setting every such
     // name to a probe value ("0", "yes", ...) would change or break the probe process itself rather
@@ -386,8 +400,7 @@ fn overridden_by(
     for sub in ["home", "agent", "work"] {
         std::fs::create_dir_all(dir.join(sub)).unwrap();
     }
-    let out = Command::new(installed_omp())
-        .env_clear()
+    let out = support::contract::stock_command(dir)
         .envs(names.iter().map(|n| (n.as_str(), probe)))
         .env("PATH", path_without_omp())
         .env("HOME", dir.join("home"))
@@ -464,8 +477,7 @@ fn stock_bindings(host: &Hosted) -> BTreeSet<(String, String)> {
         for sub in ["home", "agent", "work"] {
             std::fs::create_dir_all(dir.join(sub)).unwrap();
         }
-        let out = Command::new(installed_omp())
-            .env_clear()
+        let out = support::contract::stock_command(&dir)
             .env("PATH", path_without_omp())
             .env("HOME", dir.join("home"))
             .env("PI_CODING_AGENT_DIR", dir.join("agent"))
@@ -570,6 +582,7 @@ fn headless_lead_and_lane_keep_pins_against_listed_and_dotenv_variables() {
     assert!(host.hub.stop().success());
 }
 
+#[cfg(unix)]
 #[test]
 fn tern_lead_and_lane_keep_pins_against_inherited_and_dotenv_variables() {
     if !enabled() {
@@ -584,6 +597,7 @@ fn tern_lead_and_lane_keep_pins_against_inherited_and_dotenv_variables() {
     assert!(host.hub.stop().success());
 }
 
+#[cfg(unix)]
 #[test]
 fn tern_without_the_pins_fails_the_contract() {
     if !enabled() {

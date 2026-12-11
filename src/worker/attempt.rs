@@ -319,7 +319,7 @@ fn ended(error: &std::io::Error) -> Result<Option<String>, String> {
 }
 
 /// A process's identity: its start time as `ps` reports it, `None` once it no longer exists.
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 pub(crate) async fn birth(pid: u32) -> Result<Option<String>, String> {
     use crate::sys::command::{self, Output, Spec};
     use std::time::Duration;
@@ -354,6 +354,9 @@ pub(crate) async fn birth(pid: u32) -> Result<Option<String>, String> {
         }
     }
 }
+
+#[cfg(windows)]
+pub(crate) use crate::sys::ancestry::birth;
 
 #[cfg(test)]
 mod tests {
@@ -427,7 +430,16 @@ mod tests {
             attempts.begin("first", None).is_err(),
             "a token is used once"
         );
+        #[cfg(unix)]
         let argv = ["sh".into(), "-c".into(), "read line".into()];
+        #[cfg(windows)]
+        let argv = [
+            "powershell.exe".into(),
+            "-NoProfile".into(),
+            "-NonInteractive".into(),
+            "-Command".into(),
+            "$null = [Console]::In.ReadLine()".into(),
+        ];
         let child = command::attach(&argv, Some(&dir), &[], None, 4096).unwrap();
         first.spawned(child.pid()).await.unwrap();
         assert_eq!(

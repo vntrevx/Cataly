@@ -1,5 +1,5 @@
-//! Service-manager notification over `NOTIFY_SOCKET` (systemd `Type=notify`, `WatchdogSec`), using a
-//! plain Unix datagram.
+//! Systemd notification over `NOTIFY_SOCKET` (`Type=notify`, `WatchdogSec`), using a plain Unix
+//! datagram. Windows does not use this protocol; its stall detector stays in charge of liveness.
 
 use std::os::unix::net::{SocketAddr, UnixDatagram};
 use std::time::Duration;
@@ -8,7 +8,7 @@ use std::time::Duration;
 const WATCHDOG_PING: Duration = Duration::from_secs(10);
 
 /// Sends state lines to the service manager when one asked for them; otherwise does nothing.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct Notifier {
     target: Option<(UnixDatagram, SocketAddr)>,
     watchdog: Option<Duration>,
@@ -79,12 +79,12 @@ fn abstract_address(name: &str) -> Option<SocketAddr> {
     SocketAddr::from_abstract_name(name.as_bytes()).ok()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn abstract_address(_name: &str) -> Option<SocketAddr> {
     None
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::sys::fs::tests::scratch;

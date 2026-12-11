@@ -1,13 +1,17 @@
 //! Removing a directory tree whose folders may be read-only. Integration tests include this file
 //! (`tests/support`), so their sandboxes go the way the program folder and unit scratch dirs do.
 
-use std::fs::{self, Permissions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::Permissions;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 /// Removes a tree whose folders may be read-only (an installed version folder is 0555, which
 /// `remove_dir_all` alone cannot empty). An absent path is already removed.
 pub(crate) fn make_writable_and_remove(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
     fn unlock(path: &Path) {
         if let Ok(meta) = fs::symlink_metadata(path)
             && meta.is_dir()
@@ -20,7 +24,11 @@ pub(crate) fn make_writable_and_remove(path: &Path) -> Result<(), String> {
             }
         }
     }
+    #[cfg(unix)]
     unlock(path);
+    // On Windows, std opens children relative to their directory handles without traversing
+    // reparse points, and its NTFS disposition ignores read-only attributes. Avoid a path-based
+    // permissions walk that could touch a junction's target instead.
     match fs::remove_dir_all(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

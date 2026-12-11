@@ -11,10 +11,13 @@ pub(crate) mod host;
 pub(crate) mod install;
 pub(crate) mod latency;
 pub(crate) mod lock;
+#[cfg(unix)]
 pub(crate) mod notify;
 pub(crate) mod package;
 pub(crate) mod paths;
 pub(crate) mod peer;
+#[cfg(windows)]
+pub(crate) mod pipe;
 pub(crate) mod release;
 pub(crate) mod secrets;
 pub(crate) mod service;
@@ -72,6 +75,7 @@ impl fmt::Display for ErrorClass {
 }
 
 /// The real user ID of this process.
+#[cfg(unix)]
 pub(crate) fn own_uid() -> u32 {
     rustix::process::getuid().as_raw()
 }

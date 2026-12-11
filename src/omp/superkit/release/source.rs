@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
@@ -14,7 +15,6 @@ use super::{get, json, package};
 
 const UI_UX_GITLINK: &str = "upstream/skills/ui-ux-pro-max";
 const UI_UX_PUBLIC: &str = "https://raw.githubusercontent.com/nextlevelbuilder/ui-ux-pro-max-skill";
-const FRONTEND_REFS: &str = "skills/frontend/references/";
 const GENERATED_SCRIPT_MAX: u64 = 1024 * 1024;
 
 #[derive(Deserialize)]
@@ -62,7 +62,7 @@ fn verify_script(root: &Path, name: &str, blob: &[u8]) -> Result<(), String> {
     // Reproduce only the publisher's bytecode-suppression insertion, never run its code.
     let generated =
         sibling_import.replace(source, "import sys\nsys.dont_write_bytecode = True\n$0");
-    let bytes = fs::read(root.join(name)).map_err(|e| e.to_string())?;
+    let bytes = package::read_runtime(&root.join(name))?;
     if bytes != generated.as_bytes() {
         return Err(format!(
             "Superkit generated script differs from its pinned source: {name}"
@@ -113,6 +113,8 @@ fn verify_tree<'a>(
     let mut scripts = Vec::new();
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
+        #[cfg(windows)]
+        crate::sys::fs::check_private_dir(&dir).map_err(|e| e.to_string())?;
         for file in fs::read_dir(dir).map_err(|e| e.to_string())? {
             let file = file.map_err(|e| e.to_string())?;
             let path = file.path();
@@ -126,13 +128,17 @@ fn verify_tree<'a>(
                 .ok()
                 .and_then(Path::to_str)
                 .ok_or("invalid Superkit runtime member path")?;
+            #[cfg(windows)]
+            let member = name.replace('\\', "/");
+            #[cfg(windows)]
+            let name = member.as_str();
             if !kind.is_file() {
                 return Err(format!(
                     "Superkit runtime member is not a regular file: {name}"
                 ));
             }
             if let Some(expected) = tracked.remove(name) {
-                let bytes = fs::read(&path).map_err(|e| e.to_string())?;
+                let bytes = package::read_runtime(&path)?;
                 if blob_id(&bytes) != expected {
                     return Err(format!(
                         "Superkit runtime member differs from its pinned commit: {name}"
@@ -140,18 +146,23 @@ fn verify_tree<'a>(
                 }
             } else if generated_script(name) {
                 scripts.push(name.to_owned());
-            } else if !generated_data(name)
-                || file
+            } else {
+                #[cfg(unix)]
+                let executable = file
                     .metadata()
                     .map_err(|e| e.to_string())?
                     .permissions()
                     .mode()
                     & 0o111
-                    != 0
-            {
-                return Err(format!(
-                    "Superkit runtime member has no pinned source: {name}"
-                ));
+                    != 0;
+                // The extractor checks the original ZIP member mode on Windows.
+                #[cfg(windows)]
+                let executable = false;
+                if !package::generated_data(name) || executable {
+                    return Err(format!(
+                        "Superkit runtime member has no pinned source: {name}"
+                    ));
+                }
             }
         }
     }
@@ -181,38 +192,19 @@ fn generated_script(name: &str) -> bool {
     )
 }
 
-// These generated references are not tracked upstream. Their integrity rests on the official
-// release asset digest; only the publisher's documented data/reference layout is admitted here.
-fn generated_data(name: &str) -> bool {
-    let Some(relative) = name.strip_prefix(FRONTEND_REFS) else {
-        return false;
-    };
-    let parts = relative.split('/').collect::<Vec<_>>();
-    match parts.as_slice() {
-        ["design", doc]
-        | ["designpowers", "vendor", "agents", doc]
-        | ["ui-ux-db", "references", doc] => {
-            Path::new(doc).extension().is_some_and(|ext| ext == "md")
-        }
-        ["designpowers", "vendor", "skills", _, "reference.md"]
-        | ["designpowers", "vendor", "LICENSE"] => true,
-        ["ui-ux-db", "data", csv] | ["ui-ux-db", "data", "stacks", csv] => {
-            Path::new(csv).extension().is_some_and(|ext| ext == "csv")
-        }
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::fs::{create_atomic, ensure_private_dir};
 
     #[test]
     fn tracked_runtime_changes_and_unexpected_code_are_rejected() {
         let root = crate::sys::fs::tests::scratch("superkit-source");
         let manifest = br#"{"name":"omp-superkit"}"#;
-        fs::write(root.join("package.json"), manifest).unwrap();
-        fs::write(root.join("index.ts"), b"export default 42;").unwrap();
+        create_atomic(&root.join("package.json"), manifest).unwrap();
+        create_atomic(&root.join("index.ts"), b"export default 42;").unwrap();
+        ensure_private_dir(&root.join("src")).unwrap();
+        create_atomic(&root.join("src/nested.ts"), b"export {};").unwrap();
         let tree = Tree {
             sha: "a".repeat(40),
             truncated: false,
@@ -227,11 +219,16 @@ mod tests {
                     mode: "100644".into(),
                     sha: "a4012bff06c1b01c6a1d2ae36b5755568df7cc62".into(),
                 },
+                Entry {
+                    path: "src/nested.ts".into(),
+                    mode: "100644".into(),
+                    sha: blob_id(b"export {};"),
+                },
             ],
         };
         let docs = root.join("skills/frontend/references/design");
-        fs::create_dir_all(&docs).unwrap();
-        fs::write(docs.join("sample.md"), "# Sample design\n").unwrap();
+        ensure_private_dir(&docs).unwrap();
+        create_atomic(&docs.join("sample.md"), b"# Sample design\n").unwrap();
         assert!(verify_tree(&root, &tree.sha, &tree).is_ok());
 
         fs::write(root.join("index.ts"), b"export default 99;").unwrap();
@@ -254,8 +251,8 @@ mod tests {
         let root = crate::sys::fs::tests::scratch("superkit-source-python");
         let name = "search.py";
         let source = b"from core import search\n";
-        fs::write(
-            root.join(name),
+        create_atomic(
+            &root.join(name),
             b"import sys\nsys.dont_write_bytecode = True\nfrom core import search\n",
         )
         .unwrap();

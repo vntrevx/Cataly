@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use super::command::{KILL_GRACE, Output, Spec, run};
-use super::install::{BINARY, EXTENSION};
+use super::install::BINARY;
+#[cfg(unix)]
+use super::install::EXTENSION;
 use super::release::TARGET;
 
 /// The npm name of the package carrying the binary and the extension.
@@ -87,7 +89,10 @@ impl Manager {
         match self {
             Self::Npm { prefix } => (
                 vec![
-                    executable("npm", prefix.join("bin/npm")),
+                    executable(
+                        "npm",
+                        prefix.join(if cfg!(windows) { "npm.cmd" } else { "bin/npm" }),
+                    ),
                     "install".into(),
                     "--global".into(),
                     "--prefix".into(),
@@ -98,7 +103,14 @@ impl Manager {
             ),
             Self::Bun { home } => (
                 vec![
-                    executable("bun", home.join("bin/bun")),
+                    executable(
+                        "bun",
+                        home.join(if cfg!(windows) {
+                            "bin/bun.exe"
+                        } else {
+                            "bin/bun"
+                        }),
+                    ),
                     "add".into(),
                     "--global".into(),
                     spec,
@@ -181,6 +193,7 @@ impl Package {
         self.dir.join(BINARY)
     }
 
+    #[cfg(unix)]
     pub(crate) fn extension(&self) -> PathBuf {
         self.dir.join(EXTENSION)
     }
@@ -189,16 +202,30 @@ impl Package {
     /// it is a link that does not hold this binary's bridge (a removed or older install), left
     /// alone when it already does. Anything that is not a link is not Cataly's and is refused.
     pub(crate) fn link_extension(&self) -> Result<(), String> {
-        link_extension_at(&crate::omp::extension::link()?, &self.extension())
+        #[cfg(windows)]
+        {
+            windows_extension(self, false)
+        }
+        #[cfg(unix)]
+        {
+            link_extension_at(&crate::omp::extension::link()?, &self.extension())
+        }
     }
 
     /// Removes OMP's extension link when it points at this package.
     pub(crate) fn unlink_extension(&self) -> Result<(), String> {
-        let link = crate::omp::extension::link()?;
-        if std::fs::read_link(&link).ok().as_deref() == Some(self.extension().as_path()) {
-            std::fs::remove_file(&link).map_err(|e| format!("{}: {e}", link.display()))?;
+        #[cfg(windows)]
+        {
+            windows_extension(self, true)
         }
-        Ok(())
+        #[cfg(unix)]
+        {
+            let link = crate::omp::extension::link()?;
+            if std::fs::read_link(&link).ok().as_deref() == Some(self.extension().as_path()) {
+                std::fs::remove_file(&link).map_err(|e| format!("{}: {e}", link.display()))?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -216,20 +243,43 @@ fn manager(modules: &Path) -> Option<Manager> {
             home: install.parent()?.to_path_buf(),
         });
     }
+    #[cfg(windows)]
+    {
+        let prefix = if named(up, NAME) {
+            up.parent().filter(|o| named(o, "node_modules"))?.parent()?
+        } else {
+            up
+        };
+        // A local npm dependency has the same node_modules spelling. Only known global
+        // prefixes get npm-global guidance; everything else is managed by its caller.
+        let configured = std::env::var_os("NPM_CONFIG_PREFIX").map(PathBuf::from);
+        let standard = std::env::var_os("APPDATA").map(|dir| PathBuf::from(dir).join("npm"));
+        let is_global = [configured, standard]
+            .into_iter()
+            .flatten()
+            .any(|path| std::fs::canonicalize(path).ok().as_deref() == Some(prefix));
+        is_global.then(|| Manager::Npm {
+            prefix: prefix.to_path_buf(),
+        })
+    }
     // npm: hoisted into `<prefix>/lib/node_modules`, or nested under the `cataly` package there.
-    let lib = if named(up, "lib") {
-        up
-    } else if named(up, NAME) {
-        let outer = up.parent().filter(|o| named(o, "node_modules"))?;
-        outer.parent().filter(|l| named(l, "lib"))?
-    } else {
-        return None;
-    };
-    Some(Manager::Npm {
-        prefix: lib.parent()?.to_path_buf(),
-    })
+    #[cfg(unix)]
+    {
+        let lib = if named(up, "lib") {
+            up
+        } else if named(up, NAME) {
+            let outer = up.parent().filter(|o| named(o, "node_modules"))?;
+            outer.parent().filter(|l| named(l, "lib"))?
+        } else {
+            return None;
+        };
+        Some(Manager::Npm {
+            prefix: lib.parent()?.to_path_buf(),
+        })
+    }
 }
 
+#[cfg(unix)]
 fn link_extension_at(link: &Path, target: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(link) {
         Ok(meta) if !meta.file_type().is_symlink() => {
@@ -249,7 +299,71 @@ fn link_extension_at(link: &Path, target: &Path) -> Result<(), String> {
     std::fs::rename(&part, link).map_err(|e| format!("{}: {e}", link.display()))
 }
 
-#[cfg(test)]
+#[cfg(windows)]
+fn windows_extension(package: &Package, remove: bool) -> Result<(), String> {
+    use crate::sys::fs::{create_atomic, read_private, write_atomic};
+    use crate::sys::release::EXTENSION_MAX;
+
+    let layout = super::install::Layout::from_env(None)?;
+    let paths = crate::sys::paths::Paths::from_env().map_err(|e| e.to_string())?;
+    let config_dir = paths
+        .config_file
+        .parent()
+        .ok_or("the config has no folder")?;
+    let receipt = config_dir.join("package-extension.json");
+    let link = std::path::absolute(&layout.extension).map_err(|e| e.to_string())?;
+    let saved: Option<(PathBuf, PathBuf, String)> = read_private(&receipt, 64 * 1024)
+        .map_err(|e| e.to_string())?
+        .map(|bytes| serde_json::from_slice(&bytes))
+        .transpose()
+        .map_err(|e| format!("{}: {e}", receipt.display()))?;
+    let known = saved
+        .as_ref()
+        .filter(|(dir, path, _)| *dir == package.dir && *path == link)
+        .map(|(_, _, hash)| hash.as_str());
+
+    let digest =
+        |bytes: &[u8]| super::hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref());
+    let existing = read_private(&link, EXTENSION_MAX)
+        .map_err(|e| e.to_string())?
+        .as_deref()
+        .map(digest);
+    if remove {
+        if existing.is_some() && existing.as_deref() == known {
+            std::fs::remove_file(&link).map_err(|e| format!("{}: {e}", link.display()))?;
+        }
+        if known.is_some() {
+            std::fs::remove_file(&receipt).map_err(|e| format!("{}: {e}", receipt.display()))?;
+        }
+        return Ok(());
+    }
+    let bytes = crate::omp::extension::file().as_bytes();
+    let hash = digest(bytes);
+    if existing
+        .as_ref()
+        .is_some_and(|h| known.is_none() || (Some(h.as_str()) != known && h != &hash))
+    {
+        return Err(format!(
+            "{} exists and is not Cataly's package extension; move it away first",
+            link.display()
+        ));
+    }
+    crate::sys::fs::ensure_private_dir(config_dir).map_err(|e| e.to_string())?;
+    crate::omp::extension::prepare_windows_parent(&link)?;
+    let next = serde_json::to_vec(&(&package.dir, &link, &hash)).map_err(|e| e.to_string())?;
+    if existing.is_none() {
+        write_atomic(&receipt, &next).map_err(|e| e.to_string())?;
+        create_atomic(&link, bytes).map_err(|e| e.to_string())?;
+    } else {
+        if existing.as_deref() != Some(hash.as_str()) {
+            write_atomic(&link, bytes).map_err(|e| e.to_string())?;
+        }
+        write_atomic(&receipt, &next).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::sys::fs::tests::scratch;

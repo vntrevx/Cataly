@@ -116,6 +116,15 @@ impl Ownership {
         self.save(&evidence)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn born(&self) -> Option<(u32, String)> {
+        let evidence = self
+            .evidence
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some((evidence.pid?, evidence.birth.clone()?))
+    }
+
     pub(crate) fn identify(
         &self,
         session: Option<&str>,

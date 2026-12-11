@@ -3,6 +3,8 @@
 //! jobs again, a third main failure opens the issue or updates the open one, a passing main run
 //! closes it, and a main run still going or cancelled changes nothing. Nothing contacts GitHub.
 
+// This target exercises the POSIX ci-watch.sh and its shell-based gh fixture.
+#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod support;

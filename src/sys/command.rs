@@ -1,6 +1,7 @@
 //! The one bounded subprocess runner (DESIGN 6.2, 9.4; WS req. 59-60): argument vector only, no shell,
 //! stdin closed, empty environment plus a short pass-through list, a time limit, an output cap, and
-//! TERM then KILL after a grace period. Signals only ever go to the runner's own unreaped child.
+//! platform-specific termination. Unix signals only its own unreaped child; Windows bounds the
+//! owned process tree with a Job Object.
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -14,16 +15,44 @@ use std::time::Duration;
 
 use ring::digest;
 use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+#[cfg(unix)]
+use tokio::process::Child;
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout};
+
+#[cfg(windows)]
+type Child = Box<dyn process_wrap::tokio::ChildWrapper>;
 
 use super::ErrorClass;
 use super::fs::{FsError, create_private};
 
 /// Environment variables a child inherits from the hub; everything else starts empty.
+#[cfg(unix)]
 pub(crate) const PASS_ENV: [&str; 8] = [
     "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TMPDIR", "TZ",
+];
+/// The Windows equivalents are needed by, e.g., Bun and OpenSSH for their user state and temp files.
+#[cfg(windows)]
+pub(crate) const PASS_ENV: [&str; 18] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+    "TZ",
+    "SystemRoot",
+    "SystemDrive",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "TEMP",
+    "TMP",
+    "USERNAME",
 ];
 /// How long a child's pipes may stay open after it exited (a detached grandchild may hold them).
 const PIPE_DRAIN: Duration = Duration::from_secs(2);
@@ -138,13 +167,13 @@ pub(crate) fn spawn(spec: &Spec<'_>) -> Result<Running, CommandError> {
     let (out_sink, err_sink) = sinks(spec)?;
     let (mut cmd, program) = command(spec.argv, spec.cwd, spec.env)?;
     cmd.stdin(Stdio::null());
-    let mut child = cmd.spawn().map_err(|source| CommandError::Spawn {
-        program: program.to_string(),
-        source,
-    })?;
+    let Spawned {
+        child,
+        stdout,
+        stderr,
+        ..
+    } = spawn_child(cmd, program)?;
     let pid = child.id();
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
     Ok(Running {
         pid,
         deadline: Instant::now() + spec.timeout,
@@ -183,6 +212,49 @@ fn command<'a>(
     Ok((cmd, program))
 }
 
+struct Spawned {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: Option<ChildStdout>,
+    stderr: Option<ChildStderr>,
+}
+
+#[cfg(unix)]
+fn spawn_child(mut cmd: Command, program: &str) -> Result<Spawned, CommandError> {
+    let mut child = cmd.spawn().map_err(|source| CommandError::Spawn {
+        program: program.to_string(),
+        source,
+    })?;
+    Ok(Spawned {
+        stdin: child.stdin.take(),
+        stdout: child.stdout.take(),
+        stderr: child.stderr.take(),
+        child,
+    })
+}
+
+#[cfg(windows)]
+fn spawn_child(cmd: Command, program: &str) -> Result<Spawned, CommandError> {
+    use process_wrap::tokio::{CommandWrap, JobObject, KillOnDrop};
+
+    // The wrapper creates the child suspended, assigns it by handle to a fresh job, then
+    // resumes it. A child cannot create descendants before it belongs to the job.
+    let mut child = CommandWrap::from(cmd)
+        .wrap(KillOnDrop)
+        .wrap(JobObject)
+        .spawn()
+        .map_err(|source| CommandError::Spawn {
+            program: program.to_string(),
+            source,
+        })?;
+    Ok(Spawned {
+        stdin: child.stdin().take(),
+        stdout: child.stdout().take(),
+        stderr: child.stderr().take(),
+        child,
+    })
+}
+
 /// Spawns and waits in one call, with no cancellation.
 pub(crate) async fn run(spec: &Spec<'_>) -> Result<Finished, CommandError> {
     Ok(spawn(spec)?.wait(None).await)
@@ -195,6 +267,25 @@ pub(crate) struct Attached {
     stdin: Option<ChildStdin>,
     stdout: Option<ChildStdout>,
     stderr: tokio::task::JoinHandle<Sink>,
+    #[cfg(windows)]
+    job: Arc<process_wrap::tokio::JobObjectHandle>,
+}
+
+/// A worker channel's right to terminate a Windows job while its attached child is owned.
+/// It never keeps a job running when the owner (including a close future) is dropped.
+#[cfg(windows)]
+#[derive(Clone)]
+pub(crate) struct KillHandle(std::sync::Weak<process_wrap::tokio::JobObjectHandle>);
+
+#[cfg(windows)]
+impl KillHandle {
+    pub(crate) fn start_kill(&self) -> std::io::Result<()> {
+        let job = self
+            .0
+            .upgrade()
+            .ok_or_else(|| std::io::Error::other("the owning command has closed"))?;
+        job.terminate(1)
+    }
 }
 
 /// Starts an attached child. An existing `stderr_file` is replaced.
@@ -223,25 +314,43 @@ pub(crate) fn attach(
     };
     let (mut cmd, program) = command(argv, cwd, env)?;
     cmd.stdin(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|source| CommandError::Spawn {
-        program: program.to_string(),
-        source,
-    })?;
-    let stderr = child.stderr.take();
+    let Spawned {
+        child,
+        stdin,
+        stdout,
+        stderr,
+    } = spawn_child(cmd, program)?;
+    #[cfg(windows)]
+    let job = {
+        use process_wrap::tokio::JobObjectChild;
+
+        let wrapped = child.as_ref() as &dyn std::any::Any;
+        let wrapped =
+            wrapped
+                .downcast_ref::<JobObjectChild>()
+                .ok_or_else(|| CommandError::Spawn {
+                    program: program.to_string(),
+                    source: std::io::Error::other("Windows child wrapper did not return its job"),
+                })?;
+        Arc::new(wrapped.job_handle().clone())
+    };
     Ok(Attached {
-        stdin: child.stdin.take(),
-        stdout: child.stdout.take(),
+        stdin,
+        stdout,
         stderr: tokio::spawn(pump(stderr, sink)),
         child,
+        #[cfg(windows)]
+        job,
     })
 }
 
-/// Which step ended an attached child (DESIGN 4.2: end of input, then TERM, then KILL).
+/// Which step ended an attached child (DESIGN 4.2: end of input, then termination).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Step {
     /// It exited within the wait after its input closed.
     Input,
     /// It needed TERM.
+    #[cfg(unix)]
     Term,
     /// It needed KILL, or could not be reaped.
     Kill,
@@ -261,9 +370,15 @@ impl Attached {
         self.child.id()
     }
 
-    /// Closes stdin (the child's signal to finish), waits up to `wait`, then sends TERM and KILL after
-    /// `grace` (DESIGN 4.2). The caller keeps reading stdout meanwhile, so a full pipe cannot block
-    /// the exit.
+    /// The same owned job can be terminated while this attachment is performing a graceful close.
+    #[cfg(windows)]
+    pub(crate) fn kill_handle(&self) -> KillHandle {
+        KillHandle(Arc::downgrade(&self.job))
+    }
+
+    /// Closes stdin (the child's signal to finish), waits up to `wait`, then terminates it.
+    /// Unix uses TERM then KILL after `grace`; Windows kills the owned job and waits up to `grace`.
+    /// The caller keeps reading stdout meanwhile, so a full pipe cannot block the exit.
     pub(crate) async fn close(mut self, wait: Duration, grace: Duration) -> (Exit, Step) {
         drop(self.stdin.take());
         drop(self.stdout.take());
@@ -288,7 +403,7 @@ impl Running {
         self.pid
     }
 
-    /// Waits for the child; on the time limit or cancellation sends TERM, then KILL after the grace.
+    /// Waits for the child; on the time limit or cancellation terminates it.
     pub(crate) async fn wait(mut self, cancel: Option<watch::Receiver<bool>>) -> Finished {
         let ended = tokio::select! {
             status = self.child.wait() => Ended::Exited(status.ok()),
@@ -347,6 +462,7 @@ async fn cancelled(cancel: Option<watch::Receiver<bool>>) {
     }
 }
 
+#[cfg(unix)]
 async fn terminate(child: &mut Child, grace: Duration) -> (Option<ExitStatus>, Step) {
     // `id()` is `None` once the child was reaped, so a reused PID is never signalled.
     if let Some(pid) = child
@@ -366,6 +482,17 @@ async fn terminate(child: &mut Child, grace: Duration) -> (Option<ExitStatus>, S
     )
 }
 
+#[cfg(windows)]
+async fn terminate(child: &mut Child, grace: Duration) -> (Option<ExitStatus>, Step) {
+    // Windows has no per-process TERM. Kill the owned job, not a PID or a console group.
+    let _ = child.start_kill();
+    (
+        timeout(grace, child.wait()).await.ok().and_then(Result::ok),
+        Step::Kill,
+    )
+}
+
+#[cfg(unix)]
 fn exit_of(status: ExitStatus) -> Exit {
     use std::os::unix::process::ExitStatusExt;
     match (status.code(), status.signal()) {
@@ -374,6 +501,16 @@ fn exit_of(status: ExitStatus) -> Exit {
         (None, None) => Exit::Unknown,
     }
 }
+
+#[cfg(windows)]
+fn exit_of(status: ExitStatus) -> Exit {
+    status.code().map_or(Exit::Unknown, Exit::Code)
+}
+
+#[cfg(test)]
+#[cfg(windows)]
+#[path = "command_windows_tests.rs"]
+mod windows_tests;
 
 async fn join_sink(
     handle: &mut tokio::task::JoinHandle<Sink>,
@@ -526,7 +663,7 @@ async fn pump<R: AsyncRead + Unpin>(reader: Option<R>, mut sink: Sink) -> Sink {
     sink
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::sys::fs::tests::scratch;

@@ -485,12 +485,14 @@ pub(crate) mod tests {
     }"#;
 
     /// Moves the reader's newest answer `ms` into the past, as if that much time went by.
+    #[cfg(unix)]
     pub(crate) fn age(reader: &Reader, ms: i64) {
         if let Some(s) = reader.last.lock().unwrap().as_mut() {
             s.fetched_ms -= ms;
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn failed_refresh_uses_newest_last_good_answer() {
         use std::future::{Future, poll_fn};

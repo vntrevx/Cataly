@@ -1,8 +1,9 @@
 //! Contract test against the installed stock OMP (PATCH-12 probe cases; milestone 1 acceptance check
 //! 12). It runs only with `CATALY_CONTRACT_OMP=1`; `CATALY_CONTRACT_OMP_PATH` selects the executable,
-//! else `omp` on `PATH`. OMP runs in an isolated home and agent directory whose `models.yml` names
+//! else `omp` on `PATH` on Unix. OMP runs in an isolated home and agent directory whose `models.yml` names
 //! one loopback model, because OMP will not start without a model; the probe sends no prompt, so
-//! that model is never called. Only `--version`, an rpc-ui exchange and `session lease` run.
+//! that model is never called in the probe. A separate Windows case drives the stock extension
+//! through owner-authorized restarts, with entirely loopback model and relay fixtures.
 
 #![allow(
     clippy::unwrap_used,
@@ -17,6 +18,10 @@ use std::time::Duration;
 
 use support::TestHub;
 use support::contract::installed_omp;
+
+#[cfg(windows)]
+#[path = "support/stock_windows.rs"]
+mod stock_windows;
 
 /// One loopback model on a port nothing serves: OMP needs a model to start, the probe never calls it.
 const MODELS: &str = "providers:
@@ -43,11 +48,16 @@ fn probe_against_the_installed_omp() {
     std::fs::create_dir_all(&agent_dir).unwrap();
     std::fs::write(agent_dir.join("models.yml"), MODELS).unwrap();
     hub.env.push(("PI_CODING_AGENT_DIR".into(), agent_dir));
-    hub.write_config(&format!("[omp]\npath = \"{}\"\n", omp.display()));
+    hub.write_config(&format!(
+        "[update]\ncheck = false\n[omp]\npath = {}\n",
+        support::toml_path(&omp)
+    ));
     hub.start();
     let status = hub.until(Duration::from_secs(60), || {
         let s = hub.json(&["status", "--json"]);
-        s["omp"].is_object().then_some(s)
+        // A startup failure with a scheduled retry is not the final negotiation result.
+        (s["omp"].is_object() && (s["omp"]["error"].is_null() || s["omp"]["retry"].is_null()))
+            .then_some(s)
     });
     let report = &status["omp"];
     eprintln!("omp probe report: {report}");
@@ -102,20 +112,20 @@ fn the_bridge_link_is_found_in_omps_agent_directory() {
             "PI_CODING_AGENT_DIR" => (name, hub.root.join(value)),
             _ => (name, value.into()),
         });
-        let mut asked = std::process::Command::new(&omp);
-        asked
-            .args(["config", "path"])
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap())
-            .env("HOME", hub.root.join("home"));
         if let Some((name, value)) = &placed {
             hub.env.push(((*name).into(), value.clone()));
-            asked.env(name, value);
         }
-        let asked = asked.output().unwrap();
+        let asked = hub
+            .sandboxed(&omp)
+            .args(["config", "path"])
+            .output()
+            .unwrap();
         assert!(asked.status.success(), "{placed:?}: {asked:?}");
         let agent = std::path::PathBuf::from(String::from_utf8(asked.stdout).unwrap().trim());
-        hub.write_config(&format!("[omp]\npath = \"{}\"\n", omp.display()));
+        hub.write_config(&format!(
+            "[update]\ncheck = false\n[omp]\npath = {}\n",
+            support::toml_path(&omp)
+        ));
         hub.start();
         // The link `start` made is moved to where OMP reads extensions, when that is elsewhere.
         let made = hub.link_bridge();

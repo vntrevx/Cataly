@@ -50,11 +50,12 @@ git config core.hooksPath .githooks
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on every pull request, every push to `main`, nightly and on a
-manual dispatch, on the four release targets: `linux-x64` (`ubuntu-latest`), `linux-arm64`
-(`ubuntu-24.04-arm`), `darwin-arm64` (`macos-latest`) and `darwin-x64` (`macos-15-intel`). A
-pull request runs the two Linux targets only, unless it has the label `macos` when the run's
-`targets` job runs: add the label, then re-run all jobs. A dispatch takes `os` = `linux`,
-`macos` or `all` (the default) to pick the Linux or macOS rows.
+manual dispatch, on the five release targets: `linux-x64` (`ubuntu-latest`), `linux-arm64`
+(`ubuntu-24.04-arm`), `darwin-arm64` (`macos-latest`), `darwin-x64` (`macos-15-intel`) and
+`windows-x64` (`windows-latest`). A pull request runs Linux by default; add `windows` or `macos`
+to also test that platform, or `ci:all` to test all five targets. Labels are read by the
+`targets` job: after changing them, re-run all jobs. A dispatch takes `os` = `linux`, `macos`,
+`windows` or `all` (the default).
 Every job sets up through `.github/actions/setup`: the toolchain from `rust-toolchain.toml`, the
 Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `extension/bun.lock`.
 
@@ -66,7 +67,7 @@ Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `ex
 - `release build (<target>)`: both release builds, binary size and idle memory, beside `build`.
 - `cargo deny`: advisories, bans, licences and sources (cargo-deny 0.22.1, checked against its
   published SHA-256), then `scripts/dependency-count.sh`: the packages the default and the voice
-  release build depend on (proc macros included) on each of the four release targets, each equal
+  release build depend on (proc macros included) on each of the five release targets, each equal
   to its line in `scripts/dependency-ceilings`. A pull request that changes a count sets it there,
   and one that adds a dependency says why.
 - `contract against OMP (<target>)`: every `contract*` test against stock OMP 19.1.1, the
@@ -76,17 +77,19 @@ Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `ex
   manual dispatches and release calls, and verify the executable against the release's
   `SHA256SUMS.txt` before running it. The release workflow requires a green run of this CI
   workflow on the tagged commit before it builds.
-- `release smoke (<target>)`, on pushes to `main` and dispatches only: the release binary built
-  with a throwaway key, installed by `install.sh` from a signed local folder into an empty home,
+- `release smoke (<target>)`, on pushes to `main` and dispatches, plus Windows on pull requests: the release binary built
+  with a throwaway key and installed from a signed local folder via the platform installer,
   then `cataly version` and `cataly health`.
 
 A newer push to a pull request or to `main` cancels the older run's checks, so on `main` only the
 newest commit is tested to the end; a release runs the full CI on its tagged commit when that
 commit has no green run. Closing or merging a pull request cancels its running checks. On macOS
 the tests' waits for something to happen are three times as long (`CATALY_TEST_PATIENCE`, read
-by `tests/support`); what they check is the same on every target. Debug and test builds keep line
+by `tests/support`); Windows runs native executable, named pipe and stock OMP tests, not POSIX
+shell and terminal fixtures. Debug and test builds keep line
 tables only (`CARGO_PROFILE_DEV_DEBUG=line-tables-only`): panics keep their file and line, at
-half the build size. Windows is not a target.
+half the build size. The Windows x64 target always uses GitHub-hosted `windows-latest` and
+`x86_64-pc-windows-msvc`; don't register a personal Windows PC as a runner.
 
 With the repository variable `CUE_RUNNER` set to `on`, `targets`, `cargo deny` and the two
 `linux-x64` build jobs run on the owner's self-hosted runners (labels `self-hosted`, `linux`,
@@ -137,7 +140,7 @@ main run that passes closes it, so it never needs a pull request.
 `TESTED` in `src/omp/mod.rs` is the one place that names the newest OMP the contract suite passed
 on; `cataly health` uses it for its "untested above" note. For a release newer than `TESTED`:
 
-- passed on all four targets: the pull request "Mark OMP vX.Y.Z as tested" from the branch
+- passed on all five targets: the pull request "Mark OMP vX.Y.Z as tested" from the branch
   `omp/tested` raises `TESTED`, and closes the open issue for that release when it merges. It is
   opened with `GITHUB_TOKEN`, so CI does not run on it by itself; its body links the contract run
   as the evidence. Close and reopen it to run CI.

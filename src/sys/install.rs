@@ -22,29 +22,53 @@
 //! A Cataly installed by npm or Bun has no version folders; the package manager owns its files
 //! (`sys::package`), and its binary's path already stays the same across versions. The root then
 //! holds only the lock, the silenced version and the service marker.
+//!
+//! On Windows a stable `bin/cataly.exe` facade dispatches the active version's own executable.
+//! The Windows module publishes the private version pointer atomically and recovers its OMP
+//! extension after an interrupted switch, without symlink privileges or replacing a live image.
 
+#[cfg(unix)]
 use std::ffi::OsStr;
-use std::fs::{self, DirBuilder, Permissions};
+use std::fs;
+#[cfg(unix)]
+use std::fs::DirBuilder;
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::fs::{sync_dir, write_atomic};
+#[cfg(unix)]
+use super::fs::sync_dir;
+use super::fs::write_atomic;
 use super::package::Package;
 use super::release::{
     self, BINARY_MAX, EXTENSION_MAX, SIGNATURE, SIGNATURE_MAX, SUMS, SUMS_MAX, Sums, TARGET,
 };
 use super::tree::make_writable_and_remove;
 
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+mod windows_path;
+#[cfg(windows)]
+pub(crate) use windows::{dispatch_windows_entrypoint, ensure_windows_runtime_active, restart_exe};
+#[cfg(windows)]
+pub(crate) use windows_path::register_user_path;
+
 /// The two files of a version folder.
+#[cfg(unix)]
 pub(crate) const BINARY: &str = "cataly";
+#[cfg(windows)]
+pub(crate) const BINARY: &str = "cataly.exe";
 pub(crate) const EXTENSION: &str = "cataly.ts";
 
 /// The folder of the runtime, under the program folder.
+#[cfg(unix)]
 const RUNTIME_DIR: &str = "runtime";
 /// How Linux names the executable of a process whose file was replaced or removed.
+#[cfg(unix)]
 const REPLACED: &str = " (deleted)";
 
 /// Where everything lives.
@@ -76,11 +100,13 @@ pub(crate) fn command_path() -> Result<PathBuf, String> {
 /// `<path> (deleted)` once something is renamed over it; when `<path>` is a runtime, a switch put
 /// the active version there, and that path is given.
 pub(crate) fn running_exe() -> Result<PathBuf, String> {
-    std::env::current_exe()
-        .map(live)
-        .map_err(|e| format!("this binary's path: {e}"))
+    let exe = std::env::current_exe().map_err(|e| format!("this binary's path: {e}"))?;
+    #[cfg(unix)]
+    let exe = live(exe);
+    Ok(exe)
 }
 
+#[cfg(unix)]
 fn live(exe: PathBuf) -> PathBuf {
     if exe.exists() {
         return exe;
@@ -97,6 +123,7 @@ fn live(exe: PathBuf) -> PathBuf {
 
 /// The program folder of `exe` when it is that folder's runtime (`<root>/runtime/cataly` beside a
 /// `current` link into `versions`).
+#[cfg(unix)]
 fn runtime_root(exe: &Path) -> Option<PathBuf> {
     let dir = exe.parent()?;
     if exe.file_name()? != BINARY || dir.file_name()? != RUNTIME_DIR {
@@ -111,6 +138,7 @@ fn runtime_root(exe: &Path) -> Option<PathBuf> {
 
 impl Layout {
     /// The layout for this user; an absolute `prefix` replaces the program folder (IR req. 13).
+    #[cfg(unix)]
     pub(crate) fn from_env(prefix: Option<&Path>) -> Result<Self, String> {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -133,6 +161,11 @@ impl Layout {
         })
     }
 
+    #[cfg(windows)]
+    pub(crate) fn from_env(prefix: Option<&Path>) -> Result<Self, String> {
+        windows::layout(prefix)
+    }
+
     /// The layout of the running binary when it runs from a version folder or a runtime (so an
     /// installed binary acts on its own program folder whatever the environment says), else the
     /// default, with the package the binary runs from when an npm or Bun install put it there.
@@ -140,6 +173,7 @@ impl Layout {
     /// another spelling (on macOS `/tmp` and `/var/folders` sit behind a symlink into `/private`),
     /// the default spelling is kept, since the links were written with it.
     pub(crate) fn of_running() -> Result<Self, String> {
+        #[cfg(unix)]
         let exe = running_exe()
             .ok()
             .and_then(|exe| fs::canonicalize(exe).ok())
@@ -150,6 +184,8 @@ impl Layout {
                 }
                 runtime_root(&exe)
             });
+        #[cfg(windows)]
+        let exe = windows::running_root();
         let default = Self::from_env(None)?;
         match exe {
             Some(root) if fs::canonicalize(&default.root).ok().as_ref() != Some(&root) => {
@@ -194,8 +230,19 @@ impl Layout {
 
     /// The copy of the active version's binary the hub runs from.
     pub(crate) fn runtime(&self) -> PathBuf {
-        self.root.join(RUNTIME_DIR).join(BINARY)
+        #[cfg(unix)]
+        {
+            self.root.join(RUNTIME_DIR).join(BINARY)
+        }
+        #[cfg(windows)]
+        {
+            self.current_version().map_or_else(
+                || self.command.clone(),
+                |v| self.version_dir(&v).join(BINARY),
+            )
+        }
     }
+    #[cfg(unix)]
     fn runtime_dir(&self) -> PathBuf {
         self.root.join(RUNTIME_DIR)
     }
@@ -230,18 +277,27 @@ impl Layout {
         self.root.join("service")
     }
     /// Where the command link must point.
+    #[cfg(unix)]
     pub(crate) fn command_target(&self) -> PathBuf {
         self.current().join(BINARY)
     }
+    #[cfg(unix)]
     pub(crate) fn extension_target(&self) -> PathBuf {
         self.current().join(EXTENSION)
     }
 
     /// The version the `current` link names, if it names one.
     pub(crate) fn current_version(&self) -> Option<String> {
-        let target = fs::read_link(self.current()).ok()?;
-        let name = target.file_name()?.to_str()?.to_string();
-        (target == Path::new("versions").join(&name)).then_some(name)
+        #[cfg(unix)]
+        {
+            let target = fs::read_link(self.current()).ok()?;
+            let name = target.file_name()?.to_str()?.to_string();
+            (target == Path::new("versions").join(&name)).then_some(name)
+        }
+        #[cfg(windows)]
+        {
+            windows::current(self).ok().flatten()
+        }
     }
 
     /// Every record, by version.
@@ -252,7 +308,14 @@ impl Layout {
         dir.filter_map(Result::ok)
             .filter_map(|e| {
                 let bytes = super::fs::read_private(&e.path(), 64 * 1024).ok()??;
-                serde_json::from_slice::<Record>(&bytes).ok()
+                let record = serde_json::from_slice::<Record>(&bytes).ok()?;
+                #[cfg(windows)]
+                if release::Version::parse(&record.version).is_none()
+                    || e.path() != self.record_file(&record.version)
+                {
+                    return None;
+                }
+                Some(record)
             })
             .collect()
     }
@@ -286,6 +349,7 @@ pub(crate) struct Record {
 }
 
 /// Creates `dir` (and missing parents) with `mode` on the last component when absent.
+#[cfg(unix)]
 fn ensure_dir(dir: &Path, mode: u32) -> Result<(), String> {
     if dir.is_dir() {
         return Ok(());
@@ -300,13 +364,21 @@ fn ensure_dir(dir: &Path, mode: u32) -> Result<(), String> {
     }
 }
 
+#[cfg(windows)]
+fn ensure_dir(dir: &Path, _mode: u32) -> Result<(), String> {
+    super::fs::ensure_private_dir(dir).map_err(|e| e.to_string())
+}
+
 /// Creates the program folder (0700) when absent and checks it is a real folder owned by the user
 /// and not group- or world-writable (IR req. 15).
 pub(crate) fn prepare_root(layout: &Layout) -> Result<(), String> {
     ensure_dir(&layout.root, 0o700)?;
-    check_root(&layout.root)
+    #[cfg(unix)]
+    check_root(&layout.root)?;
+    Ok(())
 }
 
+#[cfg(unix)]
 fn check_root(root: &Path) -> Result<(), String> {
     let meta = fs::symlink_metadata(root).map_err(|e| format!("{}: {e}", root.display()))?;
     if !meta.is_dir() || meta.uid() != super::own_uid() || meta.mode() & 0o022 != 0 {
@@ -339,12 +411,16 @@ fn copy_hashed(src: &Path, dst: &Path, cap: u64) -> Result<String, String> {
     let mut input = fs::File::open(src)
         .map_err(|e| format!("{}: {e}", src.display()))?
         .take(cap + 1);
-    let mut out = fs::OpenOptions::new()
+    #[cfg(unix)]
+    let out = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(dst)
-        .map_err(|e| format!("{}: {e}", dst.display()))?;
+        .map_err(|e| format!("{}: {e}", dst.display()));
+    #[cfg(windows)]
+    let out = super::fs::create_private(dst).map_err(|e| e.to_string());
+    let mut out = out?;
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buf = vec![0u8; 64 * 1024];
     let mut total = 0u64;
@@ -389,6 +465,8 @@ impl Staged {
 
 /// Deletes leftover staging folders; call while holding the lock (IR req. 24).
 pub(crate) fn clear_staging(layout: &Layout) -> Result<(), String> {
+    #[cfg(windows)]
+    windows::claim_native_root(layout)?;
     let staging = layout.staging();
     if staging.exists() {
         make_writable_and_remove(&staging)?;
@@ -402,10 +480,13 @@ pub(crate) fn fresh_staging(layout: &Layout, tag: &str) -> Result<PathBuf, Strin
     let dir = layout
         .staging()
         .join(format!("{tag}-{}-{}", std::process::id(), super::now_ms()));
+    #[cfg(unix)]
     DirBuilder::new()
         .mode(0o700)
         .create(&dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?;
+    #[cfg(windows)]
+    super::fs::create_private_dir(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }
 
@@ -438,7 +519,8 @@ pub(crate) async fn stage(layout: &Layout, from: &Path, source: &str) -> Result<
         }
         let head = read_head(&dir.join(BINARY))?;
         release::check_format(&head)?;
-        fs::set_permissions(dir.join(BINARY), Permissions::from_mode(0o500))
+        #[cfg(unix)]
+        fs::set_permissions(dir.join(BINARY), fs::Permissions::from_mode(0o500))
             .map_err(|e| e.to_string())?;
         let report = release::candidate_report(&dir.join(BINARY)).await?;
         if report.version != version || report.target != TARGET {
@@ -469,9 +551,10 @@ pub(crate) async fn stage(layout: &Layout, from: &Path, source: &str) -> Result<
 }
 
 fn read_head(path: &Path) -> Result<Vec<u8>, String> {
-    let mut head = Vec::with_capacity(64);
+    let cap = release::FORMAT_HEAD_MAX;
+    let mut head = Vec::with_capacity(cap);
     fs::File::open(path)
-        .and_then(|f| f.take(64).read_to_end(&mut head))
+        .and_then(|f| f.take(cap as u64).read_to_end(&mut head))
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(head)
 }
@@ -484,7 +567,11 @@ pub(crate) fn verify_files(layout: &Layout, record: &Record) -> Result<(), Strin
         (EXTENSION, &record.extension_sha256, EXTENSION_MAX),
     ] {
         let path = dir.join(name);
+        #[cfg(unix)]
         let got = release::sha256_file(&path, cap)?;
+        #[cfg(windows)]
+        let got = windows::hash_if_present(&path, cap)?
+            .ok_or_else(|| format!("{} is missing", path.display()))?;
         if &got != want {
             return Err(format!("{} does not match its record", path.display()));
         }
@@ -494,6 +581,7 @@ pub(crate) fn verify_files(layout: &Layout, record: &Record) -> Result<(), Strin
 
 /// The command and extension links are absent or already point into this program folder
 /// (IR req. 21). Checked before anything changes.
+#[cfg(unix)]
 pub(crate) fn check_links(layout: &Layout) -> Result<(), String> {
     for (link, target) in [
         (&layout.command, layout.command_target()),
@@ -515,8 +603,14 @@ pub(crate) fn check_links(layout: &Layout) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
+pub(crate) use windows::{
+    check_links, create_links, preflight_extension, remove_all, sync_runtime,
+};
+
 /// Creates the links that are missing (first install). The extension folder is created 0700 when
 /// absent, and nothing else of OMP's (IR req. 16-17).
+#[cfg(unix)]
 pub(crate) fn create_links(layout: &Layout) -> Result<(), String> {
     check_links(layout)?;
     for (link, target, mode) in [
@@ -560,14 +654,23 @@ pub(crate) fn place(layout: &Layout, staged: Staged) -> Result<Record, String> {
         }
     }
     ensure_dir(&layout.versions(), 0o700)?;
-    fs::set_permissions(staged.dir.join(BINARY), Permissions::from_mode(0o555))
-        .and_then(|()| {
-            fs::set_permissions(staged.dir.join(EXTENSION), Permissions::from_mode(0o444))
-        })
-        .map_err(|e| e.to_string())?;
-    fs::rename(&staged.dir, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-    fs::set_permissions(&dest, Permissions::from_mode(0o555)).map_err(|e| e.to_string())?;
-    sync_dir(&layout.versions()).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        fs::set_permissions(staged.dir.join(BINARY), fs::Permissions::from_mode(0o555))
+            .and_then(|()| {
+                fs::set_permissions(
+                    staged.dir.join(EXTENSION),
+                    fs::Permissions::from_mode(0o444),
+                )
+            })
+            .map_err(|e| e.to_string())?;
+        fs::rename(&staged.dir, &dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o555)).map_err(|e| e.to_string())?;
+        sync_dir(&layout.versions()).map_err(|e| e.to_string())?;
+    }
+    #[cfg(windows)]
+    atomicwrites::move_atomic(&staged.dir, &dest)
+        .map_err(|e| format!("{}: {e}", dest.display()))?;
     layout.write_record(&record)?;
     Ok(record)
 }
@@ -578,6 +681,7 @@ pub(crate) fn place(layout: &Layout, staged: Staged) -> Result<Record, String> {
 /// is refused with nothing changed; once the link has moved, the runtime follows it even when the
 /// flush fails. A crash between the two renames leaves the runtime behind `current`: a hub started
 /// from it catches up first ([`runtime_behind`]), and `status --install` repairs it.
+#[cfg(unix)]
 pub(crate) fn switch(layout: &Layout, version: &str) -> Result<(), String> {
     let runtime = stage_runtime(layout, version)?;
     let drop_runtime = || {
@@ -603,6 +707,9 @@ pub(crate) fn switch(layout: &Layout, version: &str) -> Result<(), String> {
     flushed.and(placed)
 }
 
+#[cfg(windows)]
+pub(crate) use windows::{runtime_behind, switch};
+
 /// Set on the hub a stale runtime handed over to, naming the version it was brought to.
 pub(crate) const RUNTIME_SYNCED: &str = "CATALY_RUNTIME_SYNCED";
 
@@ -619,6 +726,7 @@ pub(crate) struct Behind {
 /// the runtime), the runtime is brought to it and returned to run in place of this image, so a hub
 /// never runs behind the command and extension `current` serves. A hand-over refused by a
 /// concurrent installer or a damaged version must not start an inconsistent hub.
+#[cfg(unix)]
 pub(crate) fn runtime_behind() -> Result<Option<Behind>, String> {
     let Some(exe) = running_exe().ok().and_then(|e| fs::canonicalize(e).ok()) else {
         return Ok(None);
@@ -635,6 +743,7 @@ pub(crate) fn runtime_behind() -> Result<Option<Behind>, String> {
 }
 
 /// [`runtime_behind`] for the runtime of `layout` running version `own`.
+#[cfg(unix)]
 fn behind(layout: &Layout, own: &str, synced: Option<&OsStr>) -> Result<Option<Behind>, String> {
     let Some(version) = layout.current_version() else {
         return Ok(None);
@@ -670,6 +779,7 @@ fn behind(layout: &Layout, own: &str, synced: Option<&OsStr>) -> Result<Option<B
 
 /// Makes the runtime the active version's binary when it is not (a switch made by a Cataly from
 /// before the runtime, a damaged copy). Returns whether it changed. A package install has none.
+#[cfg(unix)]
 pub(crate) fn sync_runtime(layout: &Layout) -> Result<bool, String> {
     if layout.package.is_some() {
         return Ok(false);
@@ -684,6 +794,7 @@ pub(crate) fn sync_runtime(layout: &Layout) -> Result<bool, String> {
 /// A staging folder holding a read-only copy of `version`'s binary, checked against its record
 /// while written; `None` when the runtime already holds that binary. A copy a crash left behind
 /// goes with the staging folder.
+#[cfg(unix)]
 fn stage_runtime(layout: &Layout, version: &str) -> Result<Option<PathBuf>, String> {
     let record = layout
         .record(version)
@@ -705,7 +816,7 @@ fn stage_runtime(layout: &Layout, version: &str) -> Result<Option<PathBuf>, Stri
         if got != record.binary_sha256 {
             return Err(format!("{} does not match its record", source.display()));
         }
-        fs::set_permissions(&copy, Permissions::from_mode(0o555))
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o555))
             .map_err(|e| format!("{}: {e}", copy.display()))
     });
     match made {
@@ -718,6 +829,7 @@ fn stage_runtime(layout: &Layout, version: &str) -> Result<Option<PathBuf>, Stri
 }
 
 /// Renames the staged copy over the runtime: a process running the old file keeps it.
+#[cfg(unix)]
 fn place_runtime(layout: &Layout, folder: &Path) -> Result<(), String> {
     let dir = layout.runtime_dir();
     let runtime = layout.runtime();
@@ -774,6 +886,11 @@ pub(crate) fn retain(layout: &Layout) -> Result<(), String> {
         if r.role == "kept" {
             let dir = layout.version_dir(&r.version);
             if dir.exists() {
+                #[cfg(windows)]
+                if !windows::remove_kept(&dir)? {
+                    continue;
+                }
+                #[cfg(unix)]
                 make_writable_and_remove(&dir)?;
             }
             let _ = fs::remove_file(layout.record_file(&r.version));
@@ -817,7 +934,12 @@ pub(crate) fn inspect(layout: &Layout) -> (Vec<String>, Vec<Problem>) {
         problems.push(Problem {
             path: layout.current().display().to_string(),
             what: "no version is active".into(),
-            repair: "install with install.sh or `cataly install --from <folder>`".into(),
+            repair: if cfg!(windows) {
+                "install with install.ps1 or `cataly install --from <folder>`"
+            } else {
+                "install with install.sh or `cataly install --from <folder>`"
+            }
+            .into(),
         });
         return (repaired, problems);
     };
@@ -833,12 +955,19 @@ pub(crate) fn inspect(layout: &Layout) -> (Vec<String>, Vec<Problem>) {
         None => problems.push(Problem {
             path: layout.record_file(&current).display().to_string(),
             what: format!("version {current} has no record"),
-            repair: "reinstall through install.sh".into(),
+            repair: if cfg!(windows) {
+                "reinstall through install.ps1"
+            } else {
+                "reinstall through install.sh"
+            }
+            .into(),
         }),
         Some(r) => match verify_files(layout, &r) {
             Err(e) => {
                 let repair = if role(layout, "previous").is_some() {
                     "`cataly rollback`, then `cataly update`"
+                } else if cfg!(windows) {
+                    "reinstall through install.ps1"
                 } else {
                     "reinstall through install.sh"
                 };
@@ -849,7 +978,12 @@ pub(crate) fn inspect(layout: &Layout) -> (Vec<String>, Vec<Problem>) {
                 });
             }
             Ok(()) => match sync_runtime(layout) {
-                Ok(true) => repaired.push(format!("{} -> {current}", layout.runtime().display())),
+                Ok(true) => {
+                    #[cfg(windows)]
+                    repaired.push(format!("entrypoints restored for {current}"));
+                    #[cfg(unix)]
+                    repaired.push(format!("{} -> {current}", layout.runtime().display()));
+                }
                 Ok(false) => {}
                 Err(e) => problems.push(Problem {
                     path: layout.runtime().display().to_string(),
@@ -859,6 +993,7 @@ pub(crate) fn inspect(layout: &Layout) -> (Vec<String>, Vec<Problem>) {
             },
         },
     }
+    #[cfg(unix)]
     for (link, target) in [
         (&layout.command, layout.command_target()),
         (&layout.extension, layout.extension_target()),
@@ -870,6 +1005,14 @@ pub(crate) fn inspect(layout: &Layout) -> (Vec<String>, Vec<Problem>) {
                 repair: format!("ln -sfn {} {}", target.display(), link.display()),
             });
         }
+    }
+    #[cfg(windows)]
+    if let Err(e) = check_links(layout) {
+        problems.push(Problem {
+            path: layout.root.display().to_string(),
+            what: e,
+            repair: "check startup and OMP extension paths before reinstalling".into(),
+        });
     }
     (repaired, problems)
 }
@@ -941,6 +1084,7 @@ pub(crate) fn store_copies(backup_dir: &Path) -> Vec<(i64, PathBuf)> {
 
 /// Removes the command link and the extension link when they are Cataly's, then the program folder
 /// (IR req. 35). Configuration, state, sessions and OMP are never touched.
+#[cfg(unix)]
 pub(crate) fn remove_all(layout: &Layout) -> Result<(), String> {
     for (link, target) in [
         (&layout.command, layout.command_target()),
@@ -958,7 +1102,10 @@ pub(crate) fn remove_all(layout: &Layout) -> Result<(), String> {
 mod floor_tests;
 
 #[cfg(test)]
+#[cfg(unix)]
 mod tests {
+    use std::fs::Permissions;
+
     use super::*;
     use crate::sys::fs::tests::scratch;
 

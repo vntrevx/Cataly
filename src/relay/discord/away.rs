@@ -263,8 +263,13 @@ mod tests {
         assert!(text.contains("GitHub: 0"), "{text}");
         assert_eq!((rooms, events), (0, Some(0)));
         writer.join().unwrap().unwrap();
-        let (store, writer) = Store::open(&dir.join("cataly.db"), &dir.join("backup")).unwrap();
-        std::fs::rename(dir.join("cataly.db"), dir.join("offline.db")).unwrap();
+        let db = dir.join("cataly.db");
+        let (store, writer) = Store::open_in_scratch(&dir, &db, &dir.join("backup")).unwrap();
+        // An unreadable event log is not an empty one. Do not replace the open, pinned database.
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch("DROP TABLE events")
+            .unwrap();
         let (text, _, events) = build(store, None, &config, 0).await;
         assert!(text.contains("Event log: could not be read"), "{text}");
         assert!(!text.contains("GitHub: 0"), "{text}");

@@ -58,8 +58,9 @@ pub(crate) fn browser_fixture(host: &Hosted, ready: bool) -> PathBuf {
     if ready {
         std::fs::write(&gate, "ready").unwrap();
     }
+    let executable = format!("node{}", std::env::consts::EXE_SUFFIX);
     let node = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
-        .map(|dir| dir.join("node"))
+        .map(|dir| dir.join(&executable))
         .find(|path| path.is_file())
         .expect("Node is installed on the contract runner");
     std::fs::write(

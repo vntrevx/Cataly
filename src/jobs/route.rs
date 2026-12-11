@@ -369,8 +369,15 @@ async fn run_command(argv: &[String], event: &EventRecord) -> Result<(), Undeliv
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jobs::tests::ctx_with;
+    use crate::config::file::string_list;
+    use crate::jobs::tests::{ctx_with, fixture_shell};
     use crate::store::tests::event;
+
+    // A cold shell can take seconds to launch on a loaded Windows runner. Observe the result
+    // within the real delivery and kill budgets plus the time to record the result.
+    const DELIVERY_SETTLE: Duration = DESTINATION_TIMEOUT
+        .saturating_add(KILL_GRACE)
+        .saturating_add(Duration::from_secs(3));
 
     #[tokio::test]
     async fn full_pages_drain_without_another_event() {
@@ -519,55 +526,106 @@ mod tests {
 
     #[tokio::test]
     async fn command_destination_records_delivery_outcomes() {
-        let cfg = "[destinations.sink]\nkind = \"command\"\nargv = [\"sh\", \"-c\", \"printf %s \\\"$CATALY_EVENT\\\" > \\\"$0.out\\\"\", \"PLACEHOLDER\"]\n\
-                   [destinations.broken]\nkind = \"command\"\nargv = [\"sh\", \"-c\", \"echo nope >&2; exit 4\"]\n";
-        let (_c, _s, dir) = ctx_with("", "route-tmp");
-        let target = dir.join("delivered");
-        let cfg = cfg.replace("PLACEHOLDER", target.to_str().unwrap());
+        let dir = crate::sys::fs::tests::scratch("route-tmp");
+        let target = dir.join("delivered.out");
+        let path = target.to_str().unwrap();
+        let mut sink = fixture_shell(
+            r#"printf %s "$CATALY_EVENT" > "$0""#,
+            &format!(
+                "[IO.File]::WriteAllText('{}', $env:CATALY_EVENT)",
+                path.replace('\'', "''")
+            ),
+        );
+        if cfg!(unix) {
+            sink.push(path.into());
+        }
+        let broken = fixture_shell(
+            "echo nope >&2; exit 4",
+            "[Console]::Error.WriteLine('nope'); exit 4",
+        );
+        let cfg = format!(
+            "[destinations.sink]\nkind = \"command\"\nargv = {}\n\
+             [destinations.broken]\nkind = \"command\"\nargv = {}\n",
+            string_list(&sink),
+            string_list(&broken),
+        );
         let (ctx, stop, _dir) = ctx_with(&cfg, "route");
         ctx.stream
             .append(vec![event("j", "run.done", &["sink", "broken", "gone"])])
             .await
             .unwrap();
         let task = tokio::spawn(router(Arc::clone(&ctx)));
-        let mut states = Vec::new();
-        for _ in 0..200 {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            states = ctx.store.read(|r| r.deliveries(1)).await.unwrap();
-            if states
-                .iter()
-                .all(|(_, s, _)| s != "waiting" && s != "attempting")
-            {
-                break;
+        let states = timeout(DELIVERY_SETTLE, async {
+            loop {
+                let states = ctx.store.read(|r| r.deliveries(1)).await.unwrap();
+                if states.len() == 3
+                    && states
+                        .iter()
+                        .all(|(_, s, _)| s != "waiting" && s != "attempting")
+                {
+                    break states;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        }
+        })
+        .await
+        .expect("command deliveries did not settle");
         let by = |d: &str| states.iter().find(|(n, _, _)| n == d).cloned().unwrap();
         assert_eq!(by("sink").1, "sent");
         assert_eq!(by("broken").1, "failed");
         assert!(by("broken").2.unwrap().contains("nope"));
         assert_eq!(by("gone").1, "failed");
         let delivered: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("delivered.out")).unwrap())
-                .unwrap();
+            serde_json::from_str(&std::fs::read_to_string(target).unwrap()).unwrap();
         assert_eq!(delivered["kind"], "run.done");
         stop.send(true).unwrap();
         task.await.unwrap().unwrap();
     }
 
+    fn write_fanout_fixture(name: &str) {
+        let event = std::env::var("CATALY_EVENT").expect("the delivery must provide its event");
+        let record: EventRecord = serde_json::from_str(&event).unwrap();
+        assert!(matches!(
+            record.job.as_str(),
+            "first-job" | "second-job" | "solo-job"
+        ));
+        let path = Path::new(&record.text).join(format!("{name}-{}", record.job));
+        std::fs::write(path, event).unwrap();
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture for command fanout"]
+    fn fanout_left_child() {
+        write_fanout_fixture("left");
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture for command fanout"]
+    fn fanout_right_child() {
+        write_fanout_fixture("right");
+    }
+
     #[tokio::test]
     async fn command_fanout_delivers_the_body_of_each_event() {
         let output = crate::sys::fs::tests::scratch("route-fanout-output");
-        let script = r#"case "$CATALY_EVENT" in *first-job*) job=first-job;; *second-job*) job=second-job;; *solo-job*) job=solo-job;; *) exit 4;; esac; printf %s "$CATALY_EVENT" > "$1/$0-$job""#;
+        let dir = output.to_str().unwrap();
+        // A real subprocess still receives the environment and writes its own output. Reuse
+        // the test executable instead of cold-starting five concurrent PowerShell interpreters.
+        let executable = std::env::current_exe().unwrap();
+        let argv = |name: &str| {
+            string_list(&[
+                executable.to_str().unwrap().into(),
+                "--exact".into(),
+                format!("jobs::route::tests::fanout_{name}_child"),
+                "--ignored".into(),
+                "--nocapture".into(),
+            ])
+        };
         let cfg = format!(
-            r#"
-[destinations.left]
-kind = "command"
-argv = ["sh", "-c", '{script}', "left", "{dir}"]
-[destinations.right]
-kind = "command"
-argv = ["sh", "-c", '{script}', "right", "{dir}"]
-"#,
-            dir = output.display(),
+            "[destinations.left]\nkind = \"command\"\nargv = {}\n\
+             [destinations.right]\nkind = \"command\"\nargv = {}\n",
+            argv("left"),
+            argv("right"),
         );
         let (ctx, _stop, _dir) = ctx_with(&cfg, "route-fanout");
         let mut first = event("first-job", "run.done", &["left", "right"]);
@@ -576,17 +634,17 @@ argv = ["sh", "-c", '{script}', "right", "{dir}"]
         second.body = Some("second output\n".into());
         let mut solo = event("solo-job", "run.done", &["left"]);
         solo.body = Some("solo output\n".into());
+        for entry in [&mut first, &mut second, &mut solo] {
+            entry.text = dir.into();
+        }
         let records = ctx.stream.append(vec![first, second, solo]).await.unwrap();
         let slots = u32::try_from(ctx.destination_slots.available_permits()).unwrap();
         deliver_waiting(&ctx).await.unwrap();
         // A receipt is stored before its task releases the slot.
-        let _slots = timeout(
-            Duration::from_secs(4),
-            ctx.destination_slots.acquire_many(slots),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let _slots = timeout(DELIVERY_SETTLE, ctx.destination_slots.acquire_many(slots))
+            .await
+            .expect("the fanout attempts did not release their slots")
+            .unwrap();
         for record in records {
             let names: &[&str] = if record.job == "solo-job" {
                 &["left"]
@@ -599,7 +657,9 @@ argv = ["sh", "-c", '{script}', "right", "{dir}"]
             for &name in names {
                 assert!(
                     rows.iter()
-                        .any(|(d, state, _)| d == name && state == "sent")
+                        .any(|(d, state, _)| d == name && state == "sent"),
+                    "{} to {name}: {rows:?}",
+                    record.job
                 );
                 let delivered: serde_json::Value = serde_json::from_str(
                     &std::fs::read_to_string(output.join(format!("{name}-{}", record.job)))

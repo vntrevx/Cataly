@@ -6,7 +6,9 @@ default linux-x64 98
 default linux-arm64 98
 default darwin-arm64 102
 default darwin-x64 102
+default windows-x64 141
 voice linux-x64 264
 voice linux-arm64 263
 voice darwin-arm64 267
 voice darwin-x64 268
+voice windows-x64 301

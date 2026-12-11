@@ -1,8 +1,13 @@
 //! Install a verified archive without replacing any directory a running OMP may read.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
+#[cfg(windows)]
+use std::io::SeekFrom;
 use std::io::{self, Read, Seek};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -24,6 +29,7 @@ const UNPACKED_MAX: u64 = 64 * 1024 * 1024;
 const ENTRIES_MAX: usize = 4096;
 const POINTER_MAX: u64 = 4096;
 const IO_CAP: u64 = 2 * 1024 * 1024;
+const FRONTEND_REFS: &str = "skills/frontend/references/";
 
 #[derive(Debug)]
 pub(crate) struct Package {
@@ -68,8 +74,21 @@ fn installed(root: &Path, id: &str) -> Result<Option<Package>, String> {
     let path = dir.join("omp-superkit");
     let archive = dir.join("package.zip");
     let license = dir.join("LICENSE");
+    #[cfg(unix)]
     if !path.join("index.ts").is_file() || !archive.is_file() || !license.is_file() {
         return Err("managed Superkit cache is incomplete".into());
+    }
+    #[cfg(windows)]
+    {
+        check_private_dir(&path).map_err(|e| e.to_string())?;
+        for member in [path.join("index.ts"), archive, license] {
+            if crate::sys::fs::open_checked_private(&member)
+                .map_err(|e| e.to_string())?
+                .is_none()
+            {
+                return Err("managed Superkit cache is incomplete".into());
+            }
+        }
     }
     Ok(Some(Package {
         tag: manifest(&path)?,
@@ -124,14 +143,18 @@ struct Stage(PathBuf);
 
 impl Stage {
     fn new(root: &Path) -> Result<Self, String> {
+        #[cfg(unix)]
         use std::os::unix::fs::DirBuilderExt as _;
 
         ensure_private_dir(root).map_err(|e| e.to_string())?;
         let path = root.join(format!(".stage-{}", crate::host::random_hex(16)));
+        #[cfg(unix)]
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&path)
             .map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        crate::sys::fs::create_private_dir(&path).map_err(|e| e.to_string())?;
         Ok(Self(path))
     }
 }
@@ -217,22 +240,37 @@ fn extract_zip(root: &Path, input: impl Read + Seek, limit: u64) -> Result<(), S
             .ok_or_else(|| format!("unsafe or duplicate Superkit ZIP member: {name}"))?;
         let path = root.join(canonical);
         if directory && matches!(kind, 0 | 0o040_000) && member.size() == 0 {
-            fs::create_dir_all(path).map_err(|e| e.to_string())?;
+            member_dir(&path)?;
             continue;
         }
         if directory || !matches!(kind, 0 | 0o100_000) {
             return Err(format!("unsafe or duplicate Superkit ZIP member: {name}"));
         }
+        // Windows has no Unix execute bit to inspect after extraction. Check the original
+        // member mode instead, before the source verifier trusts the generated data layout.
+        #[cfg(windows)]
+        if mode & 0o111 != 0
+            && canonical
+                .strip_prefix("omp-superkit/")
+                .is_some_and(generated_data)
+        {
+            return Err(format!(
+                "Superkit runtime member has no pinned source: {name}"
+            ));
+        }
         let parent = path
             .parent()
             .ok_or("missing Superkit ZIP member directory")?;
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        member_dir(parent)?;
+        #[cfg(unix)]
         let mut output = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600 | (mode & 0o100))
             .open(&path)
             .map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        let mut output = crate::sys::fs::create_private(&path).map_err(|e| e.to_string())?;
         let written =
             io::copy(&mut (&mut member).take(remaining), &mut output).map_err(|e| e.to_string())?;
         remaining -= written;
@@ -253,14 +291,70 @@ fn extract_zip(root: &Path, input: impl Read + Seek, limit: u64) -> Result<(), S
     Ok(())
 }
 
+fn member_dir(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(path).map_err(|e| e.to_string())
+    }
+    #[cfg(windows)]
+    ensure_private_dir(path).map_err(|e| e.to_string())
+}
+
 fn member_path(name: &str) -> Option<&str> {
     let canonical = name.strip_suffix('/').unwrap_or(name);
     (name.starts_with("omp-superkit/")
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"/-._".contains(&b))
-        && !canonical.split('/').any(|p| matches!(p, "" | "." | "..")))
+        && canonical.split('/').all(member_component))
     .then_some(canonical)
+}
+
+fn member_component(part: &str) -> bool {
+    if matches!(part, "" | "." | "..") {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        // Win32 aliases these names even when a file has an extension.
+        let base = part
+            .split('.')
+            .next()
+            .unwrap_or_default()
+            .to_ascii_uppercase();
+        if part.ends_with('.')
+            || matches!(base.as_str(), "NUL" | "CON" | "PRN" | "AUX")
+            || base
+                .strip_prefix("COM")
+                .or_else(|| base.strip_prefix("LPT"))
+                .is_some_and(|n| n.len() == 1 && n.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// These generated references are not tracked upstream. Their integrity rests on the official
+// release asset digest; only the publisher's documented data/reference layout is admitted here.
+pub(super) fn generated_data(name: &str) -> bool {
+    let Some(relative) = name.strip_prefix(FRONTEND_REFS) else {
+        return false;
+    };
+    let parts = relative.split('/').collect::<Vec<_>>();
+    match parts.as_slice() {
+        ["design", doc]
+        | ["designpowers", "vendor", "agents", doc]
+        | ["ui-ux-db", "references", doc] => {
+            Path::new(doc).extension().is_some_and(|ext| ext == "md")
+        }
+        ["designpowers", "vendor", "skills", _, "reference.md"]
+        | ["designpowers", "vendor", "LICENSE"] => true,
+        ["ui-ux-db", "data", csv] | ["ui-ux-db", "data", "stacks", csv] => {
+            Path::new(csv).extension().is_some_and(|ext| ext == "csv")
+        }
+        _ => false,
+    }
 }
 
 fn manifest(path: &Path) -> Result<String, String> {
@@ -274,7 +368,7 @@ fn manifest(path: &Path) -> Result<String, String> {
     struct Entries {
         extensions: Vec<String>,
     }
-    let bytes = fs::read(path.join("package.json")).map_err(|e| e.to_string())?;
+    let bytes = read_runtime(&path.join("package.json"))?;
     let package: Manifest = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     if package.name != "omp-superkit" || package.omp.extensions != ["./index.ts"] {
         return Err("unexpected Superkit package name or OMP entry point".into());
@@ -283,6 +377,12 @@ fn manifest(path: &Path) -> Result<String, String> {
     version(&tag)
         .map(|_| tag)
         .ok_or_else(|| "invalid Superkit package version".into())
+}
+
+pub(super) fn read_runtime(path: &Path) -> Result<Vec<u8>, String> {
+    read_private(path, UNPACKED_MAX)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("missing Superkit runtime member: {}", path.display()))
 }
 
 async fn probe(
@@ -300,6 +400,8 @@ async fn probe(
     let agent = format!("{home}/agent");
     let mut env = vec![
         ("HOME", home),
+        #[cfg(windows)]
+        ("USERPROFILE", home),
         ("PI_CODING_AGENT_DIR", &agent),
         ("XDG_CONFIG_HOME", home),
         ("XDG_STATE_HOME", home),
@@ -353,7 +455,7 @@ fn prove_inventory(stdout: &[u8]) -> Result<(), String> {
 // Probe receipts are separate from the immutable revision, and identify the OMP executable
 // that actually ran. Different hub and worker OMP versions need separate proofs.
 fn receipt(root: &Path, id: &str, omp: &Path) -> Result<Option<PathBuf>, String> {
-    use std::io::Read as _;
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt as _;
 
     let mut file = fs::File::open(omp).map_err(|e| format!("OMP executable: {e}"))?;
@@ -367,12 +469,14 @@ fn receipt(root: &Path, id: &str, omp: &Path) -> Result<Option<PathBuf>, String>
     file.read_exact(&mut magic)
         .map_err(|e| format!("OMP executable: {e}"))?;
     // A script or other launcher can select a different OMP without changing its own file.
+    #[cfg(unix)]
     if !matches!(
         &magic,
         b"\x7fELF" | b"\xcf\xfa\xed\xfe" | b"\xfe\xed\xfa\xcf"
     ) {
         return Ok(None);
     }
+    #[cfg(unix)]
     let identity = format!(
         "{}:{}:{}:{}:{}",
         omp.display(),
@@ -381,6 +485,33 @@ fn receipt(root: &Path, id: &str, omp: &Path) -> Result<Option<PathBuf>, String>
         meta.mtime(),
         meta.mtime_nsec()
     );
+    #[cfg(windows)]
+    let identity = {
+        if !magic.starts_with(b"MZ") {
+            return Ok(None);
+        }
+        // A DOS header is not enough: require a PE image, not a text or command launcher.
+        let mut offset = [0; 4];
+        file.seek(SeekFrom::Start(0x3c))
+            .and_then(|_| file.read_exact(&mut offset))
+            .and_then(|()| file.seek(SeekFrom::Start(u64::from(u32::from_le_bytes(offset)))))
+            .and_then(|_| file.read_exact(&mut magic))
+            .map_err(|e| format!("OMP executable: {e}"))?;
+        if magic != *b"PE\0\0" {
+            return Ok(None);
+        }
+        let identity =
+            winapi_util::file::information(&file).map_err(|e| format!("OMP executable: {e}"))?;
+        format!(
+            "{}:{}:{}:{:?}:{:?}:{}",
+            omp.display(),
+            identity.volume_serial_number(),
+            identity.file_index(),
+            identity.creation_time(),
+            identity.last_write_time(),
+            meta.len(),
+        )
+    };
     Ok(Some(verified_path(root, id)?.join(format!(
         "probe-{}",
         sha256_hex(identity.as_bytes())
@@ -444,15 +575,14 @@ pub(super) async fn install(
     }
     verify(&path).await?;
     let notice = path.join("LICENSE");
-    match fs::read(&notice) {
-        Ok(bytes) if bytes == license => {}
-        Ok(_) => {
+    match read_private(&notice, LICENSE_MAX).map_err(|e| e.to_string())? {
+        Some(bytes) if bytes == license => {}
+        Some(_) => {
             return Err("the packaged Superkit licence disagrees with the pinned commit".into());
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        None => {
             create_atomic(&notice, license).map_err(|e| e.to_string())?;
         }
-        Err(e) => return Err(e.to_string()),
     }
     probe(&path, &stage.0, omp, omp_path, None).await?;
     fs::remove_dir_all(stage.0.join("probe")).map_err(|e| e.to_string())?;
@@ -515,15 +645,15 @@ mod tests {
         let dir = root.join(&revision.digest);
         let package = dir.join("omp-superkit");
         ensure_private_dir(&dir).unwrap();
-        fs::create_dir(&package).unwrap();
-        fs::write(package.join("index.ts"), b"").unwrap();
-        fs::write(
-            package.join("package.json"),
+        member_dir(&package).unwrap();
+        create_atomic(&package.join("index.ts"), b"").unwrap();
+        create_atomic(
+            &package.join("package.json"),
             br#"{"name":"omp-superkit","version":"0.5.5","omp":{"extensions":["./index.ts"]}}"#,
         )
         .unwrap();
-        fs::write(dir.join("package.zip"), b"").unwrap();
-        fs::write(dir.join("LICENSE"), b"").unwrap();
+        create_atomic(&dir.join("package.zip"), b"").unwrap();
+        create_atomic(&dir.join("LICENSE"), b"").unwrap();
         let record = serde_json::to_vec(&revision).unwrap();
         create_atomic(&root.join("active.json"), &record).unwrap();
         assert!(
@@ -598,5 +728,32 @@ mod tests {
             fs::read(limited.join("omp-superkit/package.json")).unwrap(),
             b"manif"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_extraction_refuses_device_aliases_and_executable_generated_data() {
+        // The published archive carries Unix modes; zip's Windows writer defaults to DOS metadata.
+        let options = zip::write::SimpleFileOptions::default().system(zip::System::Unix);
+        for (member, mode, expected) in [
+            ("omp-superkit/nuL.txt", 0o644, "unsafe or duplicate"),
+            ("omp-superkit/docs./readme.md", 0o644, "unsafe or duplicate"),
+            (
+                "omp-superkit/skills/frontend/references/design/sample.md",
+                0o755,
+                "has no pinned source",
+            ),
+        ] {
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            zip.start_file("omp-superkit/index.ts", options).unwrap();
+            zip.write_all(b"index").unwrap();
+            zip.start_file(member, options.unix_permissions(mode))
+                .unwrap();
+            zip.write_all(b"sample").unwrap();
+            let input = zip.finish().unwrap();
+            let root = crate::sys::fs::tests::scratch("superkit-windows-paths");
+            let err = extract_zip(&root, input, UNPACKED_MAX).unwrap_err();
+            assert!(err.contains(expected), "{member}: {err}");
+        }
     }
 }

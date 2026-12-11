@@ -31,8 +31,8 @@ fn owner_reads_live_subagents_from_stock_omp() {
         &sandbox,
         "fake/primary",
         &format!(
-            "[work]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
-            work.display()
+            "[work]\nmodel = \"fake/primary\"\ncwd = {}\n",
+            crate::support::toml_path(&work)
         ),
     );
     hub.start();
@@ -99,4 +99,8 @@ fn owner_reads_live_subagents_from_stock_omp() {
         (hub.json(&["status", "work", "roster", "--json"])[0]["agent"] == "idle").then_some(())
     });
     assert_eq!(hub.json(&query), json!([]), "roster after the turn settled");
+    assert!(
+        hub.stop().success(),
+        "the hub must close its lane and subagent resources before the sandbox is removed"
+    );
 }

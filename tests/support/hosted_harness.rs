@@ -3,9 +3,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::support::TestHub;
 use crate::support::contract::installed_omp;
 use crate::support::model::{FakeModel, models_yml};
+use crate::support::{TestHub, toml_path};
 
 pub(crate) const WAIT: Duration = Duration::from_secs(120);
 pub(crate) const OBSERVER: &str = r"
@@ -44,20 +44,22 @@ impl Hosted {
         )
         .unwrap();
         std::fs::write(agent.join("extensions/witness.ts"), OBSERVER).unwrap();
-        let tern = hub.install_fake("tern");
+        #[cfg(unix)]
+        let tern = format!("tern = {}\n", toml_path(&hub.install_fake("tern")));
+        #[cfg(windows)]
+        let tern = "";
         hub.env.push(("PI_CODING_AGENT_DIR".into(), agent));
         // The hosted-tool contracts prove the hidden surface, so eval is `deny` here; its default
         // `on` and the `ask` setting are proved by `contract_session` and `contract_lanes`.
         hub.write_config(&format!(
-            "[omp]\npath = \"{}\"\n[sessions]\nruntime = \"{runtime}\"\ntern = \"{}\"\n\
+            "[omp]\npath = {}\n[sessions]\nruntime = \"{runtime}\"\n{tern}\
              extra_flags = [\"--no-skills\", \"--no-rules\", \"--no-context-files\"]\n\
-             [lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\neval = \"deny\"\n\
-             [lanes]\nmodel = \"fake/primary\"\ncwd = \"{}\"\nobjection = \"2s\"\neval = \"deny\"\n\
+             [lead]\nmodel = \"fake/primary\"\ncwd = {}\neval = \"deny\"\n\
+             [lanes]\nmodel = \"fake/primary\"\ncwd = {}\nobjection = \"2s\"\neval = \"deny\"\n\
              [lanes.shell]\ndeny = [\"echo cataly-denied.*\"]\n",
-            installed_omp().display(),
-            tern.display(),
-            work.display(),
-            work.display(),
+            toml_path(&installed_omp()),
+            toml_path(&work),
+            toml_path(&work),
         ));
         Self { hub, model }
     }

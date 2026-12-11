@@ -240,7 +240,7 @@ mod tests {
     /// and with a health job to tell it the job emits nothing.
     #[tokio::test]
     async fn low_memory_and_disk_are_kept_with_a_margin() {
-        let (ctx, _stop, _dir) = ctx_with("[jobs.host]\nkind = \"pressure\"\n", "pressure-ctx");
+        let (ctx, _stop, dir) = ctx_with("[jobs.host]\nkind = \"pressure\"\n", "pressure-ctx");
         let job = ctx.config().jobs.get("host").cloned().unwrap();
         let mut t = tick_of(&ctx, &job);
         let at = |t: &mut Tick<'_>, memory: f64, disk: f64| {
@@ -264,8 +264,11 @@ mod tests {
         assert_eq!(at(&mut t, memory_clear, disk_clear), None);
         assert_eq!(at(&mut t, 13.0, 31.0), None, "above the lines is not low");
         assert!(t.emits.is_empty());
-        let live = sample(Path::new("/")).await;
-        assert!(live.load_percent.is_some() && live.disk_free_gb.is_some());
+        let live = sample(&dir).await;
+        assert!(live.disk_free_gb.is_some());
+        assert!(live.memory_free_percent.is_some());
+        // Windows reports physical memory and disk space, but has no Unix load average.
+        assert_eq!(live.load_percent.is_some(), !cfg!(windows));
     }
 
     /// Without an enabled health job the pressure job tells a low host once, with its cause, and

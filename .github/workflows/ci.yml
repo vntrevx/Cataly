@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       os:
-        description: "Runners: linux (x64 and arm64), macos (arm64 and x64) or all"
+        description: "Runners: linux (x64 and arm64), macos (arm64 and x64), windows (x64) or all"
         type: choice
-        options: [all, linux, macos]
+        options: [all, linux, macos, windows]
         default: all
   # The release workflow runs the full CI on the tagged commit unless a green full run on that
   # commit already exists (IR req. 42).
@@ -22,6 +22,11 @@ on:
 
 permissions:
   contents: read
+
+# Git Bash keeps Cargo argv and shell scripts consistent on every hosted runner.
+defaults:
+  run:
+    shell: bash
 
 # One run per event and pull request (or ref). A newer push to a pull request or to main cancels
 # the older run's checks; on main only the newest commit is tested to the end (a release runs the
@@ -55,12 +60,12 @@ env:
 # runners (one fat-LTO codegen unit and hub timing on a shared 8-CPU machine), and they kept the
 # build jobs waiting for a free cue runner.
 #
-# Pull requests run the Linux targets only, unless the pull request has the label `macos` when
-# `targets` runs: add the label, then re-run all jobs (a re-run reads the labels again). Pushes to
-# main, the nightly, dispatches and releases run every target.
+# Pull requests run Linux by default, plus `macos` and/or `windows` if labeled. `ci:all` enables
+# every platform for changes such as releases. After applying a label, rerun all jobs to pick it
+# up. Pushes to main, the nightly and release calls still run all platforms.
 jobs:
-  # The release targets this run covers: every target, or with a manual dispatch the Linux or the
-  # macOS ones. `patience` stretches the tests' waits (CATALY_TEST_PATIENCE) on the slower macOS
+  # The release targets this run covers: every target, or with a manual dispatch one family.
+  # `patience` stretches the tests' waits (CATALY_TEST_PATIENCE) on the slower macOS
   # runners; what a test checks is the same everywhere. `max_voice_bytes`, `max_bytes` and
   # `max_idle_kb` are the release binary sizes (with and without voice) and the idle hub's resident
   # memory the release build job allows. Sizes: about 2 % above the figures CI printed once the
@@ -83,7 +88,7 @@ jobs:
   targets:
     name: targets
     if: (github.repository == 'vntrevx/Cataly' || vars.FORK_CI == 'on') && github.event.action != 'closed'
-    # A pull request's labels (`macos`), read when the job runs.
+    # A pull request's platform labels, read when the job runs.
     permissions:
       contents: read
       pull-requests: read
@@ -96,6 +101,7 @@ jobs:
       matrix: ${{ steps.pick.outputs.matrix }}
       build_matrix: ${{ steps.pick.outputs.build_matrix }}
       contract_matrix: ${{ steps.pick.outputs.contract_matrix }}
+      smoke_matrix: ${{ steps.pick.outputs.smoke_matrix }}
       linux_runner: ${{ steps.pick.outputs.linux_runner }}
     steps:
       - id: pick
@@ -108,20 +114,26 @@ jobs:
           PR: ${{ github.event.pull_request.number }}
         run: |
           set -euo pipefail
+          macos=false
+          windows=false
           # Read at run time, not from the event, so that a re-run sees the labels as they are then.
           if [ "$EVENT" = pull_request ] && [ "$OS" = all ]; then
-            if gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[].name' | grep -qx macos; then
-              echo "pull request #$PR has the label macos: every target runs"
+            labels=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[].name')
+            if grep -qx 'ci:all' <<< "$labels"; then
+              echo "pull request #$PR labeled ci:all: every target runs"
             else
-              OS=linux
-              echo "pull request #$PR without the label macos: the Linux targets only"
+              OS=pr
+              if grep -qx macos <<< "$labels"; then macos=true; fi
+              if grep -qx windows <<< "$labels"; then windows=true; fi
+              echo "pull request #$PR targets: Linux, macOS=$macos, Windows=$windows"
             fi
           fi
           all='[
             {"target": "linux-x64", "family": "linux", "os": "ubuntu-latest", "patience": 1, "test_jobs": "", "format": "ELF 64-bit LSB.*x86-64", "max_voice_bytes": 21990000, "max_bytes": 13120000, "max_idle_kb": 17720, "max_idle_anon_kb": 4700},
             {"target": "linux-arm64", "family": "linux", "os": "ubuntu-24.04-arm", "patience": 1, "test_jobs": "", "format": "ELF 64-bit LSB.*ARM aarch64", "max_voice_bytes": 17940000, "max_bytes": 11260000, "max_idle_kb": 15900, "max_idle_anon_kb": 5200},
             {"target": "darwin-arm64", "family": "macos", "os": "macos-latest", "patience": 3, "test_jobs": "1", "format": "Mach-O 64-bit.*arm64", "max_voice_bytes": 16770000, "max_bytes": 10130000, "max_idle_kb": 11300, "max_idle_anon_kb": 0},
-            {"target": "darwin-x64", "family": "macos", "os": "macos-15-intel", "patience": 3, "test_jobs": "1", "format": "Mach-O 64-bit.*x86_64", "max_voice_bytes": 20440000, "max_bytes": 11840000, "max_idle_kb": 7930, "max_idle_anon_kb": 0}
+            {"target": "darwin-x64", "family": "macos", "os": "macos-15-intel", "patience": 3, "test_jobs": "1", "format": "Mach-O 64-bit.*x86_64", "max_voice_bytes": 20440000, "max_bytes": 11840000, "max_idle_kb": 7930, "max_idle_anon_kb": 0},
+            {"target": "windows-x64", "family": "windows", "os": "windows-latest", "patience": 3, "test_jobs": "1", "exe": ".exe"}
           ]'
           linux_runner=$(jq -nc --argjson cue "$CUE" 'if $cue then ["self-hosted", "linux", "x64", "cue"] else "ubuntu-latest" end')
           echo "linux_runner=$linux_runner" >> "$GITHUB_OUTPUT"
@@ -130,9 +142,15 @@ jobs:
           # that pass on GitHub's runners can run out there (a Discord approval press, a hub's exit).
           # One target at a time (before) took a test step 24-28 minutes; three at once with all
           # three runners busy took 7.5-8.5 minutes and passed twice in a row.
-          matrix=$(echo "$all" | jq -c --arg os "$OS" '{include: [.[] | select($os == "all" or .family == $os) | . + {runs_on: .os}]}')
+          matrix=$(echo "$all" | jq -c --arg os "$OS" --argjson macos "$macos" --argjson windows "$windows" '{include: [.[] |
+            select($os == "all" or .family == $os or ($os == "pr" and
+              (.family == "linux" or (.family == "macos" and $macos) or (.family == "windows" and $windows)))) |
+            . + {runs_on: .os}]}')
           echo "$matrix"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          smoke_matrix=$(echo "$matrix" | jq -c --arg event "$EVENT" \
+            '{include: [.include[] | select($event != "pull_request" or .family == "windows")]}')
+          echo "smoke_matrix=$smoke_matrix" >> "$GITHUB_OUTPUT"
           build_matrix=$(echo "$matrix" | jq -c --argjson cue "$CUE" --argjson linux "$linux_runner" '{include: [.include[] |
             if .target == "linux-x64" and $cue then . + {runs_on: $linux, test_jobs: "3", patience: 2} else . end |
             . + {voice: false}, . + {voice: true}]}')
@@ -178,7 +196,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked $FEATURES --all-targets -- -D warnings
       - name: Test
+        if: runner.os != 'Windows'
         run: sh scripts/ci-test.sh $FEATURES
+      - name: Test (native Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --locked --no-fail-fast $FEATURES
       # The later steps run even when an earlier one failed, so one run shows every failure.
       - name: Bridge dependencies (Bun, OMP's types for the type check)
         if: ${{ !cancelled() && !matrix.voice }}
@@ -214,14 +236,20 @@ jobs:
       - name: Release build (voice)
         run: cargo build --locked --release --features voice
       - name: Binary size (voice)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           n=$(wc -c < target/release/cataly | tr -d ' ')
           echo "release binary bytes with voice: $n (limit ${{ matrix.max_voice_bytes }})"
           [ "$n" -le ${{ matrix.max_voice_bytes }} ] || { echo "::error::the voice binary grew past its limit"; exit 1; }
+      - name: Report Windows voice binary size
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Write-Output "release binary bytes with voice $((Get-Item target/release/cataly.exe).Length)"
       - name: Release build
         run: cargo build --locked --release
       - name: Binary size and idle memory
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
@@ -247,6 +275,10 @@ jobs:
           wait "$P"
           [ "$kb" -le ${{ matrix.max_idle_kb }} ] || { echo "::error::the idle hub's memory grew past its limit"; exit 1; }
           [ -z "$anon" ] || [ "$anon" -le ${{ matrix.max_idle_anon_kb }} ] || { echo "::error::the idle hub's own data grew past its limit"; exit 1; }
+      - name: Windows release runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/windows-smoke.ps1 -Binary ./target/release/cataly.exe
 
   # cargo-deny 0.22.1, the release cargo-deny-action v2.1.4 ran in its container, checked against
   # its published SHA-256; a plain binary, so the cue runners need no Docker.
@@ -302,19 +334,22 @@ jobs:
           TAG: ${{ matrix.omp }}
         run: |
           set -euo pipefail
-          asset="omp-${{ matrix.target }}"
+          asset="omp-${{ matrix.target }}${{ matrix.exe }}"
           dir="$RUNNER_TEMP/omp"
+          if [ "$RUNNER_OS" = Windows ]; then dir="$(cygpath -u "$dir")"; fi
           mkdir -p "$dir"
           echo "OMP release: $TAG"
           gh release download "$TAG" --repo can1357/oh-my-pi --dir "$dir" \
             --pattern "$asset" --pattern SHA256SUMS.txt
           cd "$dir"
-          grep -E " \*?$asset\$" SHA256SUMS.txt > expected.txt
-          test -s expected.txt
+          # Match the exact stock asset name and require one digest. Normalize CRLF for sha256sum.
+          awk -v asset="$asset" '{ sub(/\r$/, ""); if ($2 == asset || $2 == "*" asset) print }' SHA256SUMS.txt > expected.txt
+          test "$(wc -l < expected.txt)" -eq 1
           if command -v sha256sum > /dev/null; then sha256sum -c expected.txt; else shasum -a 256 -c expected.txt; fi
           chmod 755 "$asset"
           "./$asset" --version
-          echo "CATALY_CONTRACT_OMP_PATH=$dir/$asset" >> "$GITHUB_ENV"
+          if [ "$RUNNER_OS" = Windows ]; then dir="$(pwd -W)"; fi
+          printf 'CATALY_CONTRACT_OMP_PATH=%s/%s\n' "$dir" "$asset" >> "$GITHUB_ENV"
       # Every contract binary (`contract*`), in release as they are run by hand; one failing binary
       # does not hide the others.
       - name: Contract tests
@@ -331,17 +366,18 @@ jobs:
           cargo test --locked --test contract_session -- --nocapture --exact
           lead_sleeps_and_wakes_against_stock_omp
 
-  # The release binary as a user gets it, on pushes to main and manual dispatches only: built with a
+  # The release binary as a user gets it, on Windows PRs and on all targets on pushes to main,
+  # dispatches and release calls: built with a
   # throwaway release key made in the job, its assets listed in a SHA256SUMS signed with that key,
-  # installed by install.sh from that folder into an empty home (the binary checks the signature with
+  # installed by install.sh or Windows Setup from that folder into an empty home (Cataly verifies with
   # the key compiled into it), then `cataly version` and, against its own hub, `cataly health`.
   smoke:
     name: release smoke (${{ matrix.target }})
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
     needs: targets
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.targets.outputs.smoke_matrix) }}
     runs-on: ${{ matrix.runs_on }}
     timeout-minutes: 60
     steps:
@@ -351,6 +387,7 @@ jobs:
           target: ${{ matrix.target }}
           bun: "false"
       - name: Release build with a throwaway key, signed assets, install.sh, version and health
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
@@ -393,3 +430,7 @@ jobs:
           jq -e '.checks | length > 0' "$W/health.json"
           kill -TERM "$P"
           wait "$P"
+      - name: Windows release build with a throwaway key, signed Setup and runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/windows-smoke.ps1 -SignedInstall

@@ -11,7 +11,6 @@ use tokio::sync::Mutex;
 use super::random_token;
 use crate::sys::fs as private;
 
-#[derive(Clone)]
 pub(in crate::worker) struct Image(Result<Arc<Mutex<Captured>>, String>);
 
 struct Captured {

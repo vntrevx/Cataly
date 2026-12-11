@@ -2,10 +2,11 @@ name: release
 
 # Releases come only from here (DESIGN 11.4; IR req. 41-48): a pushed tag v<version> whose commit is
 # on main. The full CI must be green on the tagged commit: a successful ci run on that commit that ran
-# every job on all four targets (a push to main, or a dispatch with os = all) is reused and linked,
+# every job on all five targets (a push to main, or a dispatch with os = all) is reused and linked,
 # otherwise the full CI runs here. Then each target builds twice on its native runner, the two
 # binaries must be identical, and the job uploads the binary and its notices as the artifact
 # binary-<target> and reports its SHA-256 as the annotation "sha256 cataly-<version>-<target>".
+# The Windows artifact also contains the native graphical Setup and reports its digest separately.
 # macOS builds may be code-signed after the reproducibility check. The owner keeps the separate
 # checksum signing key on his machine and runs `sh scripts/publish.sh <version>`, which checks
 # this run and those digests, signs with scripts/release.sh, and publishes the release and npm packages.
@@ -53,12 +54,14 @@ jobs:
           git fetch origin main
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main || { echo "the tagged commit is not on main"; exit 1; }
           echo "$RELEASE_KEY" | grep -Eq '^[0-9a-f]{64}$' || { echo "repository variable CATALY_RELEASE_KEY is not 64 hex digits"; exit 1; }
+          grep -Fxq "RELEASE_KEY=\"$RELEASE_KEY\"" install.sh
+          grep -Fxq "\$ReleaseKey = '$RELEASE_KEY'" install.ps1
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   # A successful ci run on the tagged commit from a push to main, the nightly or a dispatch is
-  # reused when it ran every job this workflow's own ci call runs, on all four targets: targets,
-  # cargo deny, build, build with voice, release build and both contract jobs. A nightly skips the
-  # three build jobs and cargo deny, and a dispatch for linux or macos alone lacks two targets, so
+  # reused when it ran targets, cargo deny, both builds, release build and both contract jobs
+  # on all five targets, plus signed release smoke. A nightly skips builds and cargo deny,
+  # and a dispatch for just one OS family lacks the other targets, so
   # neither counts.
   # Without such a run the full CI runs here.
   reuse:
@@ -78,8 +81,8 @@ jobs:
         run: |
           set -euo pipefail
           api="repos/$GITHUB_REPOSITORY/actions"
-          required=$(jq -nc '["targets", "cargo deny"] + (["linux-x64", "linux-arm64", "darwin-arm64", "darwin-x64"]
-            | map("build (\(.))", "build with voice (\(.))", "release build (\(.))", "contract against OMP (\(.))", "contract against latest OMP (\(.))"))')
+          required=$(jq -nc '["targets", "cargo deny"] + (["linux-x64", "linux-arm64", "darwin-arm64", "darwin-x64", "windows-x64"]
+            | map("build (\(.))", "build with voice (\(.))", "release build (\(.))", "contract against OMP (\(.))", "contract against latest OMP (\(.))", "release smoke (\(.))"))')
           gh api "$api/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=100" --jq '.workflow_runs[]
             | select(.conclusion == "success" and .head_sha == "'"$GITHUB_SHA"'"
               and ((.event == "push" and .head_branch == "main") or .event == "schedule" or .event == "workflow_dispatch"))
@@ -135,6 +138,10 @@ jobs:
             os: macos-15-intel
             triple: x86_64-apple-darwin
             format: "Mach-O 64-bit.*x86_64"
+          - target: windows-x64
+            os: windows-latest
+            triple: x86_64-pc-windows-msvc
+            exe: ".exe"
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     outputs:
@@ -142,6 +149,8 @@ jobs:
       linux-arm64: ${{ steps.hash.outputs.linux-arm64 }}
       darwin-arm64: ${{ steps.hash.outputs.darwin-arm64 }}
       darwin-x64: ${{ steps.hash.outputs.darwin-x64 }}
+      windows-x64: ${{ steps.hash.outputs.windows-x64 }}
+      windows-setup: ${{ steps.hash.outputs.windows-setup }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Toolchain (rust-toolchain.toml) and target
@@ -150,6 +159,9 @@ jobs:
           rustup show active-toolchain || rustup toolchain install
           rustup target add ${{ matrix.triple }}
           case "${{ matrix.target }}" in linux-*) sudo apt-get install -y musl-tools ;; esac
+          if [ "$RUNNER_OS" = Windows ]; then
+            rustc -vV | tr -d '\r' | grep -qx 'host: x86_64-pc-windows-msvc'
+          fi
       - name: Two builds in two fresh folders, compared byte for byte (IR req. 43-44)
         shell: bash
         env:
@@ -158,21 +170,40 @@ jobs:
           set -euo pipefail
           export CATALY_COMMIT="$GITHUB_SHA"
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
           CARGO_HOME_REMAP="$(cd ~ && pwd)/.cargo"
-          export SOURCE_DATE_EPOCH CARGO_HOME_REMAP
           rustc_sysroot=$(rustc --print sysroot)
+          exe="${{ matrix.exe }}"
+          if [ "$RUNNER_OS" = Windows ]; then
+            RUNNER_TEMP=$(cygpath -u "$RUNNER_TEMP")
+            CARGO_HOME_REMAP="$(cd "${CARGO_HOME:-$HOME/.cargo}" && pwd -W)"
+          fi
           for n in 1 2; do
             dir="$RUNNER_TEMP/build-$n"
             rm -rf "$dir"
             mkdir -p "$dir"
             git archive HEAD | tar -x -C "$dir"
             ( cd "$dir"
-              RUSTFLAGS="--remap-path-prefix=$dir=/cataly --remap-path-prefix=$CARGO_HOME_REMAP=/cargo --remap-path-prefix=$rustc_sysroot=/rustc" \
-                CARGO_TARGET_DIR="$dir/target" \
-                cargo build --locked --release --features voice --target ${{ matrix.triple }} --config 'profile.release.incremental=false' )
-            cp "$dir/target/${{ matrix.triple }}/release/cataly" "$RUNNER_TEMP/cataly-$n"
+              export CARGO_TARGET_DIR="$dir/target"
+              if [ "$RUNNER_OS" = Windows ]; then
+                root=$(pwd -W)
+                export CARGO_TARGET_DIR="$root/target"
+                # Preserve each complete path as a single arg; remap both Windows spellings.
+                map_path() { printf '%s\x1f' "--remap-path-prefix=${1//\\//}=$2" \
+                  "--remap-path-prefix=${1//\//\\}=$2"; }
+                CARGO_ENCODED_RUSTFLAGS=$(map_path "$root" /cataly
+                  map_path "$CARGO_HOME_REMAP" /cargo
+                  map_path "$rustc_sysroot" /rustc
+                  printf '%s\x1f%s' '-C' 'link-arg=/Brepro')
+                export CARGO_ENCODED_RUSTFLAGS
+              else
+                export RUSTFLAGS="--remap-path-prefix=$dir=/cataly --remap-path-prefix=$CARGO_HOME_REMAP=/cargo --remap-path-prefix=$rustc_sysroot=/rustc"
+              fi
+              cargo build --locked --release --features voice --target ${{ matrix.triple }} \
+                --config 'profile.release.incremental=false' )
+            cp "$dir/target/${{ matrix.triple }}/release/cataly$exe" "$RUNNER_TEMP/cataly-$n$exe"
           done
-          cmp "$RUNNER_TEMP/cataly-1" "$RUNNER_TEMP/cataly-2"
+          cmp "$RUNNER_TEMP/cataly-1$exe" "$RUNNER_TEMP/cataly-2$exe"
           echo "reproducible: two builds are identical"
       - name: Sign the macOS executable for a stable privacy identity
         if: runner.os == 'macOS'
@@ -183,6 +214,7 @@ jobs:
           CATALY_MACOS_CERTIFICATE_PASSWORD: ${{ secrets.CATALY_MACOS_CERTIFICATE_PASSWORD }}
         run: bash scripts/macos-code-sign.sh "$RUNNER_TEMP/cataly-1"
       - name: Executable format and version report (IR req. 23, 44)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
@@ -194,6 +226,22 @@ jobs:
           echo "binary bytes (${{ matrix.target }}): $(wc -c < "$b" | tr -d ' ')"
           mkdir -p out
           cp "$b" "out/cataly-${{ needs.gate.outputs.version }}-${{ matrix.target }}"
+      - name: Windows executable, runtime and version report (IR req. 23, 44)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: |
+          $binary = Join-Path $env:RUNNER_TEMP 'cataly-1.exe'
+          ./scripts/windows-smoke.ps1 -Binary $binary -Version $env:VERSION -Commit $env:GITHUB_SHA
+          New-Item -ItemType Directory -Path out | Out-Null
+          Copy-Item -LiteralPath $binary -Destination "out/cataly-${env:VERSION}-windows-x64"
+      - name: Build the tagged per-user Windows Setup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.gate.outputs.version }}
+        run: ./scripts/build-windows-setup.ps1 -Tag "v$env:VERSION" -OutputDirectory out
       # The notices list the crates linked for this target (docs/third-party.md); the script takes the
       # Rust target triple. Each target ships its own file beside its binary.
       - name: Third-party notices
@@ -202,14 +250,23 @@ jobs:
       # The digest scripts/publish.sh checks the downloaded artifact against: a check-run annotation of
       # this job, which the GitHub API serves (GET /repos/{owner}/{repo}/check-runs/{job id}/annotations).
       - id: hash
-        name: SHA-256 of the binary
+        name: SHA-256 of the release executables
         shell: bash
         run: |
           set -euo pipefail
+          sha256() {
+            if command -v sha256sum > /dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
+          }
           name="cataly-${{ needs.gate.outputs.version }}-${{ matrix.target }}"
-          if command -v sha256sum > /dev/null; then h=$(sha256sum "out/$name" | cut -d' ' -f1); else h=$(shasum -a 256 "out/$name" | cut -d' ' -f1); fi
+          h=$(sha256 "out/$name")
           echo "::notice title=sha256 $name::$h"
           echo "${{ matrix.target }}=$h" >> "$GITHUB_OUTPUT"
+          if [ "$RUNNER_OS" = Windows ]; then
+            setup="cataly-windows-x64-setup.exe"
+            h=$(sha256 "out/$setup")
+            echo "::notice title=sha256 $setup::$h"
+            echo "windows-setup=$h" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: binary-${{ matrix.target }}
@@ -233,19 +290,23 @@ jobs:
           LINUX_ARM64: ${{ needs.build.outputs.linux-arm64 }}
           DARWIN_ARM64: ${{ needs.build.outputs.darwin-arm64 }}
           DARWIN_X64: ${{ needs.build.outputs.darwin-x64 }}
+          WINDOWS_X64: ${{ needs.build.outputs.windows-x64 }}
+          WINDOWS_SETUP: ${{ needs.build.outputs.windows-setup }}
         run: |
           set -euo pipefail
           next="sh scripts/publish.sh $V"
           case "$V" in *-*) next="$next --prerelease" ;; esac
           {
-            echo "### Cataly $V: four verified binaries"
+            echo "### Cataly $V: five verified binaries and Windows Setup"
             echo
-            echo "| target | SHA-256 of cataly-$V-<target> |"
+            echo "| asset | SHA-256 |"
             echo "| --- | --- |"
-            echo "| linux-x64 | \`$LINUX_X64\` |"
-            echo "| linux-arm64 | \`$LINUX_ARM64\` |"
-            echo "| darwin-arm64 | \`$DARWIN_ARM64\` |"
-            echo "| darwin-x64 | \`$DARWIN_X64\` |"
+            echo "| cataly-$V-linux-x64 | \`$LINUX_X64\` |"
+            echo "| cataly-$V-linux-arm64 | \`$LINUX_ARM64\` |"
+            echo "| cataly-$V-darwin-arm64 | \`$DARWIN_ARM64\` |"
+            echo "| cataly-$V-darwin-x64 | \`$DARWIN_X64\` |"
+            echo "| cataly-$V-windows-x64 | \`$WINDOWS_X64\` |"
+            echo "| cataly-windows-x64-setup.exe | \`$WINDOWS_SETUP\` |"
             echo
             echo "Next, on the owner's machine in a clean checkout of v$V: \`$next\`"
           } >> "$GITHUB_STEP_SUMMARY"

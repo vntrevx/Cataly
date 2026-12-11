@@ -1,15 +1,16 @@
 #!/bin/sh
-# Signs the release assets of one Cataly version on this Linux x64 host. The four binaries are the
+# Signs the release assets of one Cataly version on this Linux x64 host. The five binaries are the
 # release workflow's verified builds (artifacts binary-<target>; scripts/publish.sh downloads them
 # and runs this):
 #
 #   sh scripts/release.sh <version> --add linux-x64=<binary> --add linux-arm64=<binary> \
-#     --add darwin-arm64=<binary> --add darwin-x64=<binary>
+#     --add darwin-arm64=<binary> --add darwin-x64=<binary> --add windows-x64=<binary> \
+#     --setup <windows-setup-exe>
 #
 # It refuses a working tree with uncommitted changes and a <version> other than Cargo.toml's, and
-# needs all four targets. Each binary is checked: `file` reports its target's executable format,
+# needs all five targets. Each binary is checked: `file` reports its target's executable format,
 # and its bytes hold the build stamp `cataly-build:<version>:<commit>:<key>` with this release's
-# version, this commit (HEAD) and the key in install.sh, so it was built from this commit with this
+# version, this commit (HEAD) and the key in the installers, so it was built from this commit with this
 # key. The linux-x64 binary also runs here: its version report must name this version, commit and
 # target, and it writes the extension. Beside each binary lies THIRD-PARTY-NOTICES-<target>.txt,
 # written by the same build job for that target's Rust triple. Into release-local/v<version>, next
@@ -17,7 +18,8 @@
 #
 #   cataly-<version>-<target>                 the binary of every target
 #   cataly-<version>.ts                       the OMP extension (`cataly extension`), one for all
-#   install.sh                                the installer, which must already hold the release key
+#   install.sh, install.ps1                   the bootstraps, which must already hold the release key
+#   cataly-windows-x64-setup.exe              the graphical launcher from binary-windows-x64
 #   LICENSE, THIRD-PARTY-NOTICES-<target>.txt the notices of every target
 #   cataly-<version>.tgz, cataly-<target>-<version>.tgz   the npm and Bun packages (npm pack)
 #   SHA256SUMS                                every file above
@@ -35,8 +37,8 @@ fail() {
 	exit 1
 }
 
-targets="linux-x64 linux-arm64 darwin-arm64 darwin-x64"
-usage="usage: sh scripts/release.sh <version> --add <target>=<binary> (once for each of $targets)"
+targets="linux-x64 linux-arm64 darwin-arm64 darwin-x64 windows-x64"
+usage="usage: sh scripts/release.sh <version> --add <target>=<binary> (once for each of $targets) --setup <windows-setup-exe>"
 [ $# -ge 1 ] || fail "$usage"
 version=$1
 shift
@@ -46,10 +48,20 @@ keys="$HOME/.config/cataly-release"
 
 # The binaries as space-separated "<target>=<absolute path>" words.
 added=""
+setup=""
 while [ $# -gt 0 ]; do
-	if [ "$1" != --add ] || [ $# -lt 2 ]; then
-		fail "$usage"
-	fi
+	[ $# -ge 2 ] || fail "$usage"
+	case "$1" in
+	--setup)
+		[ -z "$setup" ] || fail "--setup is given twice"
+		[ -f "$2" ] || fail "$2 is not a file"
+		setup=$2
+		shift 2
+		continue
+		;;
+	--add) ;;
+	*) fail "$usage" ;;
+	esac
 	target=${2%%=*}
 	path=${2#*=}
 	if [ "$target" = "$2" ] || [ -z "$path" ]; then
@@ -70,6 +82,7 @@ while [ $# -gt 0 ]; do
 	added="$added $target=$path"
 	shift 2
 done
+[ -n "$setup" ] || fail "no Windows Setup executable; $usage"
 for target in $targets; do
 	case " $added" in
 	*" $target="*) ;;
@@ -93,8 +106,9 @@ echo "$key" | grep -Eq '^[0-9a-f]{64}$' || fail "$keys/release.pub is not 64 low
 # The private key must be the one the binary will trust.
 pem_key=$(openssl pkey -in "$keys/release.pem" -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n')
 [ "$pem_key" = "$key" ] || fail "release.pem does not belong to release.pub"
-# install.sh is read straight from the repository's main branch, so it must hold this key already.
+# Bootstrap scripts carry their trust root; both must already hold this key.
 grep -q "^RELEASE_KEY=\"$key\"\$" install.sh || fail "install.sh does not hold the key in $keys/release.pub"
+grep -Fxq "\$ReleaseKey = '$key'" install.ps1 || fail "install.ps1 does not hold the key in $keys/release.pub"
 commit=$(git rev-parse HEAD)
 
 # check <target> <binary>: the format of <target>, the build stamp of this version, commit and key
@@ -106,6 +120,7 @@ check() {
 	linux-arm64) format="ELF 64-bit LSB.*ARM aarch64" triple=aarch64-unknown-linux-musl ;;
 	darwin-arm64) format="Mach-O 64-bit.*arm64" triple=aarch64-apple-darwin ;;
 	darwin-x64) format="Mach-O 64-bit.*x86_64" triple=x86_64-apple-darwin ;;
+	windows-x64) format="PE32\+ executable.*x86-64" triple=x86_64-pc-windows-msvc ;;
 	esac
 	file -b "$2" | grep -Eq "$format" || fail "$2 is not a $1 executable: $(file -b "$2")"
 	stamp="cataly-build:$version:$commit:$key"
@@ -119,6 +134,8 @@ check() {
 for pair in $added; do
 	check "${pair%%=*}" "${pair#*=}"
 done
+file -b "$setup" | grep -Eq 'PE32\+ executable .*[(]GUI[)].*x86-64' ||
+	fail "$setup is not a graphical Windows x64 executable: $(file -b "$setup")"
 
 out="$(dirname "$repo")/release-local/v$version"
 [ ! -e "$out" ] || fail "$out exists; remove it to sign $version again"
@@ -145,7 +162,8 @@ report=$("$bin" version --json) || fail "the linux-x64 binary gave no version re
 [ "$(echo "$report" | jq -r .commit)" = "$commit" ] || fail "the linux-x64 binary does not name commit $commit"
 [ "$(echo "$report" | jq -r .target)" = linux-x64 ] || fail "the linux-x64 binary reports another target"
 "$bin" extension >"$part/cataly-$version.ts" || fail "the linux-x64 binary wrote no extension"
-cp install.sh "$part/"
+cp install.sh install.ps1 "$part/"
+cp "$setup" "$part/cataly-windows-x64-setup.exe"
 cp LICENSE "$part/"
 # shellcheck disable=SC2086 # one word per target; release paths hold no white space
 sh scripts/npm-pack.sh "$version" "$part" $packs

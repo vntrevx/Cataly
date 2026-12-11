@@ -5,7 +5,6 @@
 //! the update applies once it is idle, or on its next connection. Each worker updates once at a
 //! time; its result is kept in its record.
 
-use std::path::Path;
 use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
@@ -419,12 +418,17 @@ fn applied(from: &str, to: &str, now: &str) -> Option<Outcome> {
 async fn install(link: &Link, tag: &str) -> Result<(), Outcome> {
     let command = match &link.hello.command {
         Some(command) => command.clone(),
+        None if link.hello.os == "windows" => return Err(manual_update(tag)),
         None => standard_command(link, tag).await?,
     };
-    if Path::new(&command)
-        .components()
-        .any(|c| c.as_os_str() == "node_modules")
-    {
+    let package = if link.hello.os == "windows" {
+        command
+            .split(['/', '\\'])
+            .any(|c| c.eq_ignore_ascii_case("node_modules"))
+    } else {
+        command.split('/').any(|c| c == "node_modules")
+    };
+    if package {
         return Err(Outcome::Package);
     }
     let argv = [
@@ -462,10 +466,14 @@ async fn standard_command(link: &Link, tag: &str) -> Result<String, Outcome> {
         Ok(done) if done.success() && !done.stdout.is_empty() => {
             Ok(String::from_utf8_lossy(&done.stdout).into_owned())
         }
-        Ok(_) => Err(Outcome::Manual {
-            command: format!("cataly update --tag {tag}"),
-        }),
+        Ok(_) => Err(manual_update(tag)),
         Err(reason) => Err(Outcome::Failed { reason }),
+    }
+}
+
+fn manual_update(tag: &str) -> Outcome {
+    Outcome::Manual {
+        command: format!("cataly update --tag {tag}"),
     }
 }
 
@@ -486,13 +494,19 @@ fn said(done: &Finished) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
+    #[cfg(unix)]
+    use std::path::Path;
 
+    #[cfg(unix)]
     use super::super::tests::served_with;
     use super::*;
+    #[cfg(unix)]
     use crate::worker::Hello;
 
     /// A link to an in-process worker whose `hello` names `command` and a layout environment.
+    #[cfg(unix)]
     fn worker(root: &Path, command: &str) -> Arc<Link> {
         let env = [
             ("HOME", root.join("home")),
@@ -514,6 +528,7 @@ mod tests {
 
     /// A stand-in for the worker's `cataly` that records its arguments and environment beside
     /// itself, then runs `tail`.
+    #[cfg(unix)]
     fn fake(path: &Path, tail: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
@@ -529,6 +544,7 @@ mod tests {
 
     /// The worker's own `cataly update` runs for the hub's tag without a restart, with the HOME
     /// and XDG folders worker mode reported; its failure is said in its last line.
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_named_cataly_updates_with_the_workers_layout() {
         let root = crate::sys::fs::tests::scratch("worker-update");
@@ -563,6 +579,7 @@ mod tests {
     }
 
     /// An npm or Bun install is left to its package manager: nothing runs on the worker.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_package_install_is_not_run() {
         let root = crate::sys::fs::tests::scratch("worker-update-package");

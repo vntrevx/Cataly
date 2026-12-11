@@ -468,6 +468,12 @@ fn prepare_worker(paths: &Paths) -> Result<Vec<String>, Failure> {
     crate::sys::fs::write_atomic(&wf, worker_file.render().as_bytes())
         .map_err(|e| Failure::Refused(e.to_string()))?;
     let mut problems = Vec::new();
+    #[cfg(windows)]
+    problems.push(
+        "Windows worker enrolment uses the default OpenSSH command shell and the nonadministrator \
+         account's .ssh/authorized_keys; confirm both on the worker before connecting"
+            .to_string(),
+    );
     if omp.is_none() {
         problems.push(
             "omp is not on PATH; install OMP and log in, then run worker init again".to_string(),
@@ -527,15 +533,17 @@ async fn init(p: &Parsed, paths: &Paths) -> Result<(), Failure> {
     )
     .map_err(|e| Failure::Refused(e.to_string()))?;
     let problems = prepare_worker(paths)?;
-    let host_key_file = p.value("--host-key-file").map_or_else(
-        || PathBuf::from("/etc/ssh/ssh_host_ed25519_key.pub"),
-        PathBuf::from,
-    );
+    let host_key_file = p
+        .value("--host-key-file")
+        .map_or_else(default_host_key, PathBuf::from);
     let fingerprint = std::fs::read_to_string(&host_key_file)
         .ok()
         .and_then(|t| enrol::ed25519_key(&t))
         .and_then(|b| enrol::fingerprint(&b));
+    #[cfg(unix)]
     let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
+    #[cfg(windows)]
+    let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
     let host = this_host().await;
     let add = fingerprint
         .as_ref()
@@ -581,9 +589,27 @@ async fn init(p: &Parsed, paths: &Paths) -> Result<(), Failure> {
     Ok(())
 }
 
-/// This machine's name as `uname -n` prints it.
+#[cfg(unix)]
+fn default_host_key() -> PathBuf {
+    PathBuf::from("/etc/ssh/ssh_host_ed25519_key.pub")
+}
+
+#[cfg(windows)]
+fn default_host_key() -> PathBuf {
+    std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join("ssh")
+        .join("ssh_host_ed25519_key.pub")
+}
+
+/// This machine's name as the system utility prints it.
 async fn this_host() -> String {
+    #[cfg(unix)]
     let argv = ["uname".to_string(), "-n".to_string()];
+    #[cfg(windows)]
+    let argv = ["hostname".to_string()];
     let done = crate::sys::command::run(&crate::sys::command::Spec {
         argv: &argv,
         cwd: None,

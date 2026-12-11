@@ -10,45 +10,52 @@
 mod support;
 
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use support::TestHub;
 
 const WAIT: Duration = Duration::from_secs(40);
 
-/// A hub with the fake OMP, the fake `gh` on PATH and lane settings; `extra` adds config lines.
+/// A hub with lane settings; Unix also supplies the fake OMP and `gh` used by the queue tests.
 fn coord_hub(extra: &str) -> (TestHub, PathBuf) {
+    #[cfg(unix)]
     let mut hub = TestHub::new("");
-    let omp = hub.install_fake("omp");
-    hub.install_fake("gh");
-    for f in ["rpc", "turns"] {
-        hub.fixture("omp", f, Some(""));
-    }
-    let bin = hub.root.join("bin");
-    let mut path = bin.into_os_string();
-    path.push(":");
-    path.push(support::path_without_omp());
-    hub.env.push(("PATH".into(), PathBuf::from(path)));
+    #[cfg(windows)]
+    let hub = TestHub::new("");
+    #[cfg(unix)]
+    let omp = {
+        let omp = hub.install_fake("omp");
+        hub.install_fake("gh");
+        for f in ["rpc", "turns"] {
+            hub.fixture("omp", f, Some(""));
+        }
+        let bin = hub.root.join("bin");
+        let mut path = bin.into_os_string();
+        path.push(":");
+        path.push(support::path_without_omp());
+        hub.env.push(("PATH".into(), PathBuf::from(path)));
+        format!("[omp]\npath = {}\n", support::toml_path(&omp))
+    };
+    #[cfg(windows)]
+    let omp = "";
     let work = hub.root.join("work");
     std::fs::create_dir_all(&work).unwrap();
     hub.write_config(&format!(
-        "[omp]\npath = \"{}\"\n[lanes]\nmodel = \"fake/primary\"\ncwd = \"{}\"\nobjection = \"2s\"\n{extra}",
-        omp.display(),
-        work.display()
+        "{omp}[lanes]\nmodel = \"fake/primary\"\ncwd = {}\nobjection = \"2s\"\n{extra}",
+        support::toml_path(&work)
     ));
     (hub, work)
 }
 
-fn start(hub: &mut TestHub) -> Instant {
-    let at = Instant::now();
+fn start(hub: &mut TestHub) {
     hub.start();
+    #[cfg(unix)]
     hub.until(WAIT, || {
         hub.json(&["status", "--json"])["omp"]
             .is_object()
             .then_some(())
     });
-    at
 }
 
 fn open_params(key: &str) -> Value {

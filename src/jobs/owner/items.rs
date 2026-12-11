@@ -77,17 +77,26 @@ pub(super) async fn tick(t: &mut Tick<'_>, items: &Items) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use crate::jobs::owner::tests::live_tick;
-    use crate::jobs::tests::ctx_with;
+    use crate::jobs::tests::{command_settings, ctx_with, fixture_shell};
 
     #[tokio::test]
     async fn new_items_are_reported_once_after_the_baseline() {
         let dir = crate::sys::fs::tests::scratch("items");
-        let list = dir.join("list");
+        let list = dir.join("item list's rows.txt");
         std::fs::write(&list, "1\tHello\n2\tOld news\n").unwrap();
-        let cfg = format!(
-            "[jobs.mail]\nkind = \"items\"\nargv = [\"cat\", \"{}\"]\n",
-            list.display()
+        let path = list.to_str().unwrap();
+        let mut argv = fixture_shell(
+            r#"exec cat "$0""#,
+            &format!(
+                "[Console]::Write([IO.File]::ReadAllText('{}'))",
+                path.replace('\'', "''")
+            ),
         );
+        if cfg!(unix) {
+            argv.push(path.into());
+        }
+        let command = command_settings(&argv);
+        let cfg = format!("[jobs.mail]\nkind = \"items\"\n{command}");
         let (ctx, _stop, _dir) = ctx_with(&cfg, "items-ctx");
         assert!(
             live_tick(&ctx, "mail").await.is_empty(),

@@ -166,14 +166,12 @@ mod tests {
     fn the_panel_images_are_optional_paths() {
         assert_eq!(config::parse("").unwrap().ops.banner, None);
         assert_eq!(config::parse("").unwrap().ops.thumbnail, None);
-        let c = config::parse(
-            "[ops]\nbanner = \"/srv/skin/banner.png\"\nthumbnail = \"~/skin/thumb.jpg\"\n",
-        )
+        let banner = format!("{}/srv/skin/banner.png", config::tests::PATH_PREFIX);
+        let c = config::parse(&format!(
+            "[ops]\nbanner = \"{banner}\"\nthumbnail = \"~/skin/thumb.jpg\"\n",
+        ))
         .unwrap();
-        assert_eq!(
-            c.ops.banner.as_deref(),
-            Some(Path::new("/srv/skin/banner.png"))
-        );
+        assert_eq!(c.ops.banner.as_deref(), Some(Path::new(&banner)));
         assert_eq!(
             c.ops.thumbnail.as_deref(),
             Some(Path::new("~/skin/thumb.jpg"))

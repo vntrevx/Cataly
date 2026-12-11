@@ -281,6 +281,7 @@ mod tests {
 
     #[test]
     fn instructions_insertion_preserves_inline_and_dotted_lead_settings() {
+        let prompt = format!("{}/prompt.md", config::tests::PATH_PREFIX);
         for (before, expected) in [
             (
                 "'lead' = { autostart = false, 'model' = 'fake/a' } # main\n",
@@ -295,12 +296,12 @@ mod tests {
                 "\u{feff}\t'lead' . instructions = \"/prompt.md\"\r\n\t'lead' . 'model' = 'fake/a' # main\r\nlead.autostart = false\r\n",
             ),
         ] {
-            let saved = add_lead_instructions(before, "/prompt.md").unwrap();
-            assert_eq!(saved, expected);
+            let saved = add_lead_instructions(before, &prompt).unwrap();
+            assert_eq!(saved, expected.replace("/prompt.md", &prompt));
             let lead = config::parse(&saved).unwrap().lead.unwrap();
             assert_eq!(
                 lead.instructions.as_deref(),
-                Some(std::path::Path::new("/prompt.md"))
+                Some(std::path::Path::new(&prompt))
             );
             assert_eq!(lead.model, "fake/a");
             assert!(!lead.autostart);
@@ -311,34 +312,36 @@ mod tests {
     #[test]
     fn a_missing_model_is_saved_in_the_effective_table() {
         let dir = crate::sys::fs::tests::scratch("save-model-section");
+        let work = dir.join("work");
         for (i, (text, section)) in [
             ("[hub]\nlog_level = \"info\"\n", "cataly"),
             (
-                "[jobs.once]\nkind = 'once'\nat = '2030-01-01T09:00:00Z'\nargv = ['/bin/true']\ncwd = '/'\n\
+                "[jobs.once]\nkind = 'once'\nat = '2030-01-01T09:00:00Z'\nargv = ['/bin/true']\ncwd = '{prefix}/'\n\
                  [jobs.once.templates]\n'run.done' = '''configuration example\n[cataly]\nend of example'''\n",
                 "cataly",
             ),
             ("[\"lead\"] # main\r\n", "lead"),
-            ("[lead] # main\ncwd = \"/old\"\n", "lead"),
-            ("lead.cwd = \"/old\"\n", "lead"),
+            ("[lead] # main\ncwd = \"{prefix}/old\"\n", "lead"),
+            ("lead.cwd = \"{prefix}/old\"\n", "lead"),
             ("cataly = {} # main", "cataly"),
         ]
         .into_iter()
         .enumerate()
         {
             let path = dir.join(format!("config-{i}.toml"));
-            let saved = config::file::edit(&path, text, |current| {
+            let text = text.replace("{prefix}", config::tests::PATH_PREFIX);
+            let saved = config::file::edit(&path, &text, |current| {
                 let model = set_lead_model(current, "fake/a", Thinking::Set("low"))?;
-                set_cataly_cwd(&model, "/work")
+                set_cataly_cwd(&model, work.to_str().unwrap())
             })
             .unwrap();
             let lead = config::load(&path).unwrap().lead.unwrap();
             assert_eq!(lead.model, "fake/a");
             assert_eq!(lead.thinking.as_deref(), Some("low"));
-            assert_eq!(lead.cwd.as_deref(), Some(std::path::Path::new("/work")));
+            assert_eq!(lead.cwd.as_deref(), Some(work.as_path()));
             let raw: toml::Table = toml::from_str(&saved).unwrap();
             assert!(raw.contains_key(section), "{saved}");
-            let original: toml::Table = toml::from_str(text).unwrap();
+            let original: toml::Table = toml::from_str(&text).unwrap();
             assert_eq!(raw.get("jobs"), original.get("jobs"));
         }
     }

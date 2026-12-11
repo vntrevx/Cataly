@@ -118,8 +118,8 @@ impl FakeSlack {
     /// The `[slack]` section for this fake (app role, the owner only).
     pub fn config(&self, token_file: &std::path::Path) -> String {
         format!(
-            "[slack]\ntoken_file = \"{}\"\napi_base = \"{}\"\nowner = \"{OWNER}\"\n",
-            token_file.display(),
+            "[slack]\ntoken_file = {}\napi_base = \"{}\"\nowner = \"{OWNER}\"\n",
+            super::toml_path(token_file),
             self.base()
         )
     }

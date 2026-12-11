@@ -1,7 +1,10 @@
 //! The CLI side of the control socket: one connection, one request, bounded waits.
 
 use std::fmt;
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::io::ErrorKind;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
@@ -62,7 +65,10 @@ pub(crate) fn launch_token() -> Option<String> {
 }
 
 pub(crate) struct Client {
+    #[cfg(unix)]
     reader: BufReader<UnixStream>,
+    #[cfg(windows)]
+    wire: WindowsClient,
     next_id: u64,
     launch: Option<String>,
 }
@@ -70,15 +76,19 @@ pub(crate) struct Client {
 impl Client {
     pub(crate) fn connect(path: &Path) -> Result<Self, ClientError> {
         check_socket(path)?;
-        let stream = UnixStream::connect(path).map_err(|e| match e.kind() {
-            ErrorKind::NotFound | ErrorKind::ConnectionRefused => ClientError::NoHub,
-            _ => ClientError::Io(e),
-        })?;
-        stream
-            .set_write_timeout(Some(CONNECT_TIMEOUT))
-            .map_err(closed_or_io)?;
+        #[cfg(unix)]
+        let reader = {
+            let stream = UnixStream::connect(path).map_err(connect_error)?;
+            stream
+                .set_write_timeout(Some(CONNECT_TIMEOUT))
+                .map_err(closed_or_io)?;
+            BufReader::new(stream)
+        };
         Ok(Self {
-            reader: BufReader::new(stream),
+            #[cfg(unix)]
+            reader,
+            #[cfg(windows)]
+            wire: WindowsClient::connect(path).map_err(connect_error)?,
             next_id: 1,
             launch: launch_token(),
         })
@@ -97,34 +107,31 @@ impl Client {
         let mut line =
             serde_json::to_string(&request).map_err(|e| ClientError::Protocol(e.to_string()))?;
         line.push('\n');
+        #[cfg(unix)]
         self.reader
             .get_mut()
             .write_all(line.as_bytes())
             .map_err(closed_or_io)?;
+        #[cfg(windows)]
+        self.wire.send(&line).map_err(closed_or_io)?;
         Ok(id)
     }
 
     /// Reads one response line; `None` at end of stream. `timeout: None` waits without a bound (only
     /// for following events, which the owner ends).
     fn receive(&mut self, timeout: Option<Duration>) -> Result<Option<Response>, ClientError> {
-        if let Err(e) = self.reader.get_ref().set_read_timeout(timeout) {
-            // macOS refuses socket options with EINVAL once the hub has closed its end. The read
-            // below still returns what the hub sent before closing, then the end of the stream.
-            if rustix::io::Errno::from_io_error(&e) != Some(rustix::io::Errno::INVAL) {
-                return Err(closed_or_io(e));
-            }
-        }
         let mut line = Vec::new();
         let limit = u64::try_from(MAX_LINE).unwrap_or(u64::MAX) + 1;
-        let read = (&mut self.reader)
-            .take(limit)
-            .read_until(b'\n', &mut line)
-            .map_err(|e| match e.kind() {
-                ErrorKind::WouldBlock | ErrorKind::TimedOut => {
-                    ClientError::Protocol("no answer from the hub in time".into())
-                }
-                _ => closed_or_io(e),
-            })?;
+        #[cfg(unix)]
+        let read = self.read_line(timeout, limit, &mut line);
+        #[cfg(windows)]
+        let read = self.wire.read_line(timeout, limit, &mut line);
+        let read = read.map_err(|e| match e.kind() {
+            ErrorKind::WouldBlock | ErrorKind::TimedOut => {
+                ClientError::Protocol("no answer from the hub in time".into())
+            }
+            _ => closed_or_io(e),
+        })?;
         if read == 0 {
             return Ok(None);
         }
@@ -138,6 +145,23 @@ impl Client {
             )));
         }
         Ok(Some(response))
+    }
+
+    #[cfg(unix)]
+    fn read_line(
+        &mut self,
+        timeout: Option<Duration>,
+        limit: u64,
+        line: &mut Vec<u8>,
+    ) -> std::io::Result<usize> {
+        if let Err(e) = self.reader.get_ref().set_read_timeout(timeout) {
+            // macOS refuses socket options with EINVAL once the hub has closed its end. The read
+            // below still returns what the hub sent before closing, then the end of the stream.
+            if rustix::io::Errno::from_io_error(&e) != Some(rustix::io::Errno::INVAL) {
+                return Err(e);
+            }
+        }
+        (&mut self.reader).take(limit).read_until(b'\n', line)
     }
 
     /// One request, one reply.
@@ -182,12 +206,21 @@ impl Client {
     }
 }
 
+fn connect_error(e: std::io::Error) -> ClientError {
+    match e.kind() {
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused => ClientError::NoHub,
+        _ => ClientError::Io(e),
+    }
+}
+
 /// A socket error that means the hub ended the connection is [`ClientError::Closed`], the same on
 /// every platform: Linux reports it as EPIPE or ECONNRESET, while macOS can also report a write,
 /// a shutdown or a socket option on a connection its peer closed as EINVAL or ENOTCONN. Every other
 /// error, and any error std made itself rather than the socket, stays [`ClientError::Io`].
 fn closed_or_io(e: std::io::Error) -> ClientError {
+    #[cfg(unix)]
     use rustix::io::Errno;
+    #[cfg(unix)]
     let closed = Errno::from_io_error(&e).is_some_and(|errno| {
         [
             Errno::PIPE,
@@ -198,6 +231,11 @@ fn closed_or_io(e: std::io::Error) -> ClientError {
         ]
         .contains(&errno)
     });
+    #[cfg(windows)]
+    let closed = matches!(
+        e.kind(),
+        ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+    ) || matches!(e.raw_os_error(), Some(232 | 233));
     if closed {
         ClientError::Closed
     } else {
@@ -205,7 +243,100 @@ fn closed_or_io(e: std::io::Error) -> ClientError {
     }
 }
 
+#[cfg(windows)]
+struct WindowsClient {
+    reader: tokio::io::BufReader<crate::sys::pipe::Client>,
+    runtime: Option<tokio::runtime::Runtime>,
+}
+
+#[cfg(windows)]
+impl WindowsClient {
+    fn connect(path: &Path) -> std::io::Result<Self> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let pipe = windows_block_on(&runtime, async {
+            tokio::time::timeout(CONNECT_TIMEOUT, crate::sys::pipe::connect(path)).await?
+        });
+        match pipe {
+            Ok(pipe) => Ok(Self {
+                reader: tokio::io::BufReader::new(pipe),
+                runtime: Some(runtime),
+            }),
+            Err(e) => {
+                runtime.shutdown_background();
+                Err(e)
+            }
+        }
+    }
+
+    fn send(&mut self, line: &str) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt as _;
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("no control runtime"))?;
+        windows_block_on(runtime, async {
+            tokio::time::timeout(
+                CONNECT_TIMEOUT,
+                self.reader.get_mut().write_all(line.as_bytes()),
+            )
+            .await?
+        })
+    }
+
+    fn read_line(
+        &mut self,
+        timeout: Option<Duration>,
+        limit: u64,
+        line: &mut Vec<u8>,
+    ) -> std::io::Result<usize> {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+        let runtime = self
+            .runtime
+            .as_ref()
+            .ok_or_else(|| std::io::Error::other("no control runtime"))?;
+        windows_block_on(runtime, async {
+            let mut bounded = (&mut self.reader).take(limit);
+            let read = bounded.read_until(b'\n', line);
+            if let Some(timeout) = timeout {
+                tokio::time::timeout(timeout, read).await?
+            } else {
+                read.await
+            }
+        })
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsClient {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
+        }
+    }
+}
+
+/// A synchronous CLI call can also be made from the installer runtime. Do not nest runtimes.
+#[cfg(windows)]
+fn windows_block_on<T: Send>(
+    runtime: &tokio::runtime::Runtime,
+    work: impl Future<Output = std::io::Result<T>> + Send,
+) -> std::io::Result<T> {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return runtime.block_on(work);
+    }
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("cataly-control-client".into())
+            .spawn_scoped(scope, || runtime.block_on(work))?
+            .join()
+            .map_err(|_| std::io::Error::other("control client stopped"))?
+    })
+}
+
 #[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use std::os::unix::fs::PermissionsExt as _;
 
