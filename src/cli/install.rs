@@ -841,6 +841,10 @@ async fn start_and_wait(l: &Layout, paths: &Paths, version: &str, say: Say) -> R
                 .map_err(|e| say.hub_not_started(&e.to_string()))?;
         }
     }
+    wait_for_started_hub(paths, version, say).await
+}
+
+async fn wait_for_started_hub(paths: &Paths, version: &str, say: Say) -> Result<(), String> {
     let deadline = Instant::now() + START_WAIT;
     while Instant::now() < deadline {
         if hub_version(paths).as_deref() == Some(version) {
@@ -849,6 +853,39 @@ async fn start_and_wait(l: &Layout, paths: &Paths, version: &str, say: Say) -> R
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     Err(say.no_hub_reported(version, START_WAIT.as_secs()))
+}
+
+/// Do not give the detached hub any of the long-lived wizard's private stdio handles.
+#[cfg(windows)]
+fn spawn_onboarding_hub(layout: &Layout) -> Result<(), String> {
+    layout_ops::sync_runtime(layout)?;
+    let (binary, arg) = if layout.service_marker().exists() {
+        // The facade reads the registered startup environment. Start it without the wizard's
+        // handles, so its child cannot inherit them either.
+        (layout.command.clone(), crate::sys::service::STARTUP_ARG)
+    } else {
+        (layout.hub_command(), "hub")
+    };
+    let binary = binary
+        .to_str()
+        .ok_or("The installed path is not Unicode.")?;
+    // Specify null stdio as well as disabling handle inheritance: with default stdio, a
+    // redirected parent can still supply the child's standard handles.
+    let mut startup = winsafe::STARTUPINFO::default();
+    startup.dwFlags = winsafe::co::STARTF::USESTDHANDLES;
+    winsafe::CreateProcess(
+        Some(binary),
+        Some(&format!("\"{binary}\" {arg}")),
+        None,
+        None,
+        false,
+        winsafe::co::CREATE::NO_WINDOW,
+        &[],
+        None,
+        &mut startup,
+    )
+    .map(drop)
+    .map_err(|err| err.to_string())
 }
 
 /// Starts the installed wizard's hub now without opting into sign-in startup.
@@ -863,7 +900,9 @@ pub(super) async fn start_onboarding_hub(
         Err(ClientError::NoHub) => {
             let layout = Layout::of_running()?;
             let version = layout.current_version().ok_or("Cataly is not installed")?;
-            start_and_wait(&layout, paths, &version, Say(language)).await?;
+            let say = Say(language);
+            spawn_onboarding_hub(&layout).map_err(|err| say.hub_not_started(&err))?;
+            wait_for_started_hub(paths, &version, say).await?;
             Client::connect(&paths.socket).map_err(|err| err.to_string())?
         }
         Err(err) => return Err(err.to_string()),

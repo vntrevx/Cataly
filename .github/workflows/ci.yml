@@ -198,12 +198,14 @@ jobs:
       - name: Test
         if: runner.os != 'Windows'
         run: sh scripts/ci-test.sh $FEATURES
+      - name: Test signed Windows onboarding and the Setup protocol
+        if: ${{ runner.os == 'Windows' && !matrix.voice }}
+        run: |
+          cargo test --locked --test windows_install
+          cargo test --locked -p cataly-windows-setup
       - name: Test (native Windows)
         if: runner.os == 'Windows'
         run: cargo test --locked --no-fail-fast $FEATURES
-      - name: Test the Windows Setup protocol
-        if: ${{ runner.os == 'Windows' && !matrix.voice }}
-        run: cargo test --locked -p cataly-windows-setup
       # The later steps run even when an earlier one failed, so one run shows every failure.
       - name: Bridge dependencies (Bun, OMP's types for the type check)
         if: ${{ !cancelled() && !matrix.voice }}

@@ -120,10 +120,11 @@ fn run_wizard(hub: &TestHub, runtime: &Path, stop_at_invite: bool) -> Vec<String
     let mut input = child.stdin.take();
     let output = BufReader::new(child.stdout.take().unwrap());
     let mut error = child.stderr.take().unwrap();
+    let (error_tx, error_rx) = std::sync::mpsc::sync_channel(1);
     let diagnostics = std::thread::spawn(move || {
         let mut text = String::new();
         error.read_to_string(&mut text).unwrap();
-        text
+        let _ = error_tx.send(text);
     });
     let (tx, rx) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
@@ -157,24 +158,35 @@ fn run_wizard(hub: &TestHub, runtime: &Path, stop_at_invite: bool) -> Vec<String
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break true,
         }
     };
-    if timed_out {
+    let stderr = if timed_out {
+        None
+    } else {
+        error_rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .ok()
+    };
+    if stderr.is_none() {
         let _ = child.kill();
+        let _ = child.wait();
     }
-    let status = child.wait().unwrap();
-    let diagnostics = diagnostics.join().unwrap();
-    reader.join().unwrap();
     assert!(
-        !timed_out && status.success() != stop_at_invite,
-        "{status}: {diagnostics}\n{}",
+        stderr.is_some(),
+        "setup did not release its output pipes on exit:\n{}",
         lines.join("\n")
     );
-    assert!(!diagnostics.contains(TEST_BOT_TOKEN));
+    let stderr = stderr.unwrap();
+    let status = child.wait().unwrap();
+    diagnostics.join().unwrap();
+    reader.join().unwrap();
+    assert!(
+        status.success() != stop_at_invite,
+        "{status}: {stderr}\n{}",
+        lines.join("\n")
+    );
+    assert!(!stderr.contains(TEST_BOT_TOKEN));
     assert!(lines.iter().all(|line| !line.contains(TEST_BOT_TOKEN)));
     if stop_at_invite {
-        assert!(
-            diagnostics.contains("Discord setup was stopped."),
-            "{diagnostics}"
-        );
+        assert!(stderr.contains("Discord setup was stopped."), "{stderr}");
     }
     lines
 }
