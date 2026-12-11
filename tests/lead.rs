@@ -238,6 +238,42 @@ fn a_lead_started_in_the_home_folder_resumes_there_and_only_a_fresh_one_moves() 
     assert!(hub.stop().success());
 }
 
+#[test]
+fn an_unavailable_new_lead_folder_does_not_block_resume() {
+    let mut hub = TestHub::new("");
+    let omp = hub.install_fake("omp");
+    hub.fixture("omp", "rpc", Some(""));
+    let config = format!(
+        "[omp]\npath = \"{}\"\n[cataly]\nmodel = \"fake/primary\"\n",
+        omp.display()
+    );
+    hub.write_config(&config);
+    hub.start();
+    let first = live(&hub, &Value::Null);
+    let folder = recorded_folder(&first["session"]);
+    assert!(hub.stop().success());
+
+    let missing = hub.root.join("unavailable");
+    hub.write_config(&format!("{config}cwd = \"{}\"\n", missing.display()));
+    hub.start();
+    let resumed = live(&hub, &Value::Null);
+    for field in ["session_id", "session_file"] {
+        assert_eq!(resumed["session"][field], first["session"][field]);
+    }
+    assert_eq!(recorded_folder(&resumed["session"]), folder);
+
+    assert_eq!(hub.json(&["chat", "stop", "--json"])["phase"], "stopped");
+    let fresh = hub.cli(&["chat", "start", "--fresh"]);
+    assert!(!fresh.status.success(), "{fresh:?}");
+    let reason = format!("lead cwd: {}", missing.display());
+    assert!(
+        String::from_utf8_lossy(&fresh.stderr).contains(&reason),
+        "{fresh:?}"
+    );
+    assert!(!missing.exists());
+    assert!(hub.stop().success());
+}
+
 /// Closing stdout does not prove OMP is done persisting its transcript. After stdin closes it
 /// still gets the normal graceful exit window before the lead resumes the conversation.
 #[test]
