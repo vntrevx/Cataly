@@ -67,83 +67,78 @@ pub(crate) async fn birth(pid: u32) -> Result<Option<String>, String> {
         .map_err(|e| format!("process identity task: {e}"))?
 }
 
-fn parent_pids() -> Option<HashMap<u32, u32>> {
-    let mut snapshot =
-        HPROCESSLIST::CreateToolhelp32Snapshot(co::TH32CS::SNAPPROCESS, None).ok()?;
+fn parent_pids() -> Result<HashMap<u32, u32>, String> {
+    let mut snapshot = HPROCESSLIST::CreateToolhelp32Snapshot(co::TH32CS::SNAPPROCESS, None)
+        .map_err(|err| format!("CreateToolhelp32Snapshot: {err}"))?;
     let mut parents = HashMap::new();
     for (n, entry) in snapshot.iter_processes().enumerate() {
         if n == MAX_PROCESSES {
-            return None;
+            return Err("Toolhelp process table exceeds its limit".into());
         }
-        let entry = entry.ok()?;
+        let entry = entry.map_err(|err| format!("read Toolhelp process entry {n}: {err}"))?;
         parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
     }
-    Some(parents)
+    Ok(parents)
 }
 
 pub(super) fn snapshot(pid: u32) -> Chain {
+    let mut chain = Chain::default();
+    chain.issue = inspect_chain(pid, &mut chain).err();
+    chain
+}
+
+fn inspect_chain(pid: u32, chain: &mut Chain) -> Result<(), String> {
     // Hold the handle while reading the process table, then check that the process remained
     // alive across the snapshot. An exited peer is not replaced by another process of that PID.
-    let Some(peer) = open(pid).ok().flatten() else {
-        return Chain::default();
-    };
+    let peer = open(pid)?.ok_or_else(|| format!("peer process {pid} is absent"))?;
     let parents = parent_pids();
-    let Ok(mut child_birth) = created(&peer) else {
-        return Chain::default();
-    };
-    if !live(&peer).unwrap_or_default() {
-        return Chain::default();
+    let mut child_birth = created(&peer).map_err(|err| format!("peer process {pid}: {err}"))?;
+    if !live(&peer).map_err(|err| format!("peer process {pid}: {err}"))? {
+        return Err(format!("peer process {pid} exited during the snapshot"));
     }
-    let mut chain = Chain {
-        pids: vec![pid],
-        births: HashMap::from([(pid, instance(child_birth))]),
-        ..Chain::default()
-    };
-    let Some(parents) = parents else {
-        return chain;
-    };
+    chain.pids.push(pid);
+    chain.births.insert(pid, instance(child_birth));
+    let parents = parents?;
     let mut at = pid;
     // Keep every observed process object alive until observations are done.
     let mut handles = vec![peer];
     while chain.pids.len() < MAX_DEPTH {
-        let Some(&parent) = parents.get(&at) else {
-            break;
-        };
+        let parent = *parents
+            .get(&at)
+            .ok_or_else(|| format!("process {at} is absent from the Toolhelp table"))?;
         if parent == 0 {
             chain.complete = true;
             chain.end = ChainEnd::Root;
-            break;
+            return Ok(());
         }
         if chain.pids.contains(&parent) {
-            break;
+            return Err(format!("process {at} repeats ancestor PID {parent}"));
         }
-        let process = match open(parent) {
-            Ok(Some(process)) => process,
-            Ok(None) => {
-                chain.end = ChainEnd::DeadParent;
-                break;
-            }
-            Err(_) => break,
+        let Some(process) = open(parent)? else {
+            chain.end = ChainEnd::DeadParent;
+            return Ok(());
         };
-        let Ok(parent_birth) = created(&process) else {
-            break;
-        };
+        let parent_birth =
+            created(&process).map_err(|err| format!("parent process {parent}: {err}"))?;
         if parent_birth > child_birth {
             chain.end = ChainEnd::ReusedParent;
-            break;
+            return Ok(());
         }
-        match live(&process) {
-            Ok(true) => {}
-            Ok(false) => {
-                chain.end = ChainEnd::DeadParent;
-                break;
-            }
-            Err(_) => break,
+        if !live(&process).map_err(|err| format!("parent process {parent}: {err}"))? {
+            chain.end = ChainEnd::DeadParent;
+            return Ok(());
         }
         // A timestamp tie cannot distinguish a reused PID. A live parent relationship must come
         // from the same snapshot as the peer, not a later process or a second snapshot.
-        if parent_birth == child_birth || !parents.contains_key(&parent) {
-            break;
+        if parent_birth == child_birth {
+            return Err(format!(
+                "processes {at} and {parent} have equal creation times"
+            ));
+        }
+        if !parents.contains_key(&parent) {
+            return Err(format!(
+                "live parent {parent} is absent from the Toolhelp table"
+            ));
         }
         chain.pids.push(parent);
         chain.births.insert(parent, instance(parent_birth));
@@ -151,7 +146,7 @@ pub(super) fn snapshot(pid: u32) -> Chain {
         child_birth = parent_birth;
         at = parent;
     }
-    chain
+    Err(format!("ancestry walk reached its limit at process {at}"))
 }
 
 #[cfg(test)]
@@ -198,7 +193,13 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_pid_does_not_establish_complete_ancestry() {
-        assert_eq!(super::super::chain(0).await, Chain::default());
+        let chain = super::super::chain(0).await;
+        assert_eq!(chain.end, ChainEnd::Unverified);
+        assert!(chain.pids.is_empty() && !chain.complete);
+        assert_eq!(
+            chain.issue.as_deref(),
+            Some("zero is not a process identity")
+        );
         assert!(birth(0).await.is_err());
     }
 }

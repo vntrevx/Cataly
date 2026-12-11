@@ -25,6 +25,8 @@ pub(crate) struct Chain {
     #[cfg(windows)]
     pub(crate) end: ChainEnd,
     #[cfg(windows)]
+    pub(crate) issue: Option<String>,
+    #[cfg(windows)]
     births: std::collections::HashMap<u32, String>,
 }
 
@@ -147,7 +149,10 @@ async fn chain_now(pid: u32) -> Chain {
 async fn chain_now(pid: u32) -> Chain {
     tokio::task::spawn_blocking(move || windows::snapshot(pid))
         .await
-        .unwrap_or_default()
+        .unwrap_or_else(|err| Chain {
+            issue: Some(format!("ancestry task failed: {err}")),
+            ..Chain::default()
+        })
 }
 
 /// The parent chain of `pid`, bounded in depth and time; a walk that does not finish in time is
@@ -158,6 +163,8 @@ pub(crate) async fn chain(pid: u32) -> Chain {
         .unwrap_or_else(|_| Chain {
             #[cfg(unix)]
             pids: vec![pid],
+            #[cfg(windows)]
+            issue: Some("ancestry walk timed out".into()),
             ..Chain::default()
         })
 }

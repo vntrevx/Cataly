@@ -39,7 +39,11 @@ fn stock_omp_cost_warning_reaches_the_work_thread_without_stopping_work() {
     ));
     hub.start();
     hub.until(CASE, || {
-        (hub.json(&["status", "--json"])["omp"].is_object()
+        let status = hub.json(&["status", "--json"]);
+        let probe = &status["omp"];
+        // A failed probe is reported as an object too, while its next attempt is scheduled.
+        (probe.is_object()
+            && probe["error"].is_null()
             && hub.json(&["status", "discord", "--json"])["healthy"] == true)
             .then_some(())
     });

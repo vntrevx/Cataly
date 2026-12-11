@@ -182,6 +182,14 @@ impl Placement {
             Some((_, None)) => Some(Authority::Unplaced),
             #[cfg(windows)]
             None if chain.end == crate::sys::ancestry::ChainEnd::Unverified => {
+                log::warn(
+                    "owner authority unverified on the Windows control pipe",
+                    &[
+                        ("pid", &pid),
+                        ("verified_hops", &chain.pids.len()),
+                        ("reason", &chain.issue.as_deref().unwrap_or("not reported")),
+                    ],
+                );
                 Some(Authority::Unplaced)
             }
             None => None,
