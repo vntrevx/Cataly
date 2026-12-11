@@ -961,7 +961,7 @@ mod tests {
     /// second message gives the final result, with what is kept and how to go on.
     #[tokio::test(start_paused = true)]
     async fn an_update_says_recovering_and_then_the_final_result() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, Ordering};
         let (ctx, _stop, _dir) = crate::jobs::tests::ctx_with(
             &format!("{DISCORD}[update]\ncheck = false\n"),
             "update-recovering",
@@ -979,11 +979,11 @@ mod tests {
             })
             .await
             .unwrap();
-        let polls = Arc::new(AtomicUsize::new(0));
-        let seen = Arc::clone(&polls);
-        // Recovering for 200 polls of 500 ms, past the one-minute wait; then held.
+        let first_notice_seen = Arc::new(AtomicBool::new(false));
+        let lead = Arc::clone(&first_notice_seen);
+        // Keep recovering until the first notice is persisted. The lead then settles held.
         let view: ResumedView = Arc::new(move || {
-            let held = seen.fetch_add(1, Ordering::SeqCst) >= 200;
+            let held = lead.load(Ordering::Relaxed);
             Some(Resumed {
                 lead_start: Some(LeadStart::NotRunning),
                 lead_reason: Some(if held {
@@ -1005,14 +1005,20 @@ mod tests {
             view,
             stop_rx,
         ));
-        let mut events = Vec::new();
-        for _ in 0..2000 {
-            events = ctx.store.read(|r| r.events_after(0, 100)).await.unwrap();
-            if events.iter().any(|e| e.kind == "update.sessions") {
-                break;
+        // The paused clock may advance thousands of times during a real SQLite write.
+        let give_up = std::time::Instant::now() + Duration::from_secs(30);
+        let events = loop {
+            let events = ctx.store.read(|r| r.events_after(0, 100)).await.unwrap();
+            if events.iter().any(|e| e.kind == "update.sessions")
+                || std::time::Instant::now() >= give_up
+            {
+                break events;
+            }
+            if events.iter().any(|e| e.kind == "update.done") {
+                first_notice_seen.store(true, Ordering::Relaxed);
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
-        }
+        };
         stop_tx.send(true).unwrap();
         task.await.unwrap().unwrap();
         let done = events.iter().find(|e| e.kind == "update.done").unwrap();
@@ -1044,7 +1050,6 @@ mod tests {
             "no raw reason: {}",
             last.text
         );
-        assert!(polls.load(Ordering::SeqCst) > 200);
     }
 
     #[tokio::test(start_paused = true)]
