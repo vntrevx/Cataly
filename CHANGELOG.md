@@ -2,13 +2,6 @@
 
 ## Unreleased
 
-### Fixes
-
-- macOS releases use a stable Developer ID signing identity and are notarized. The native hub
-  runs from one path even when started with `cataly hub`. The first update from an ad-hoc build
-  or a version-specific executable path can require granting Accessibility and Screen Recording
-  again in System Settings. Later updates keep the identity when the signing team and path stay
-  the same. One previous version is retained for rollback; obsolete version folders are removed.
 ## 0.2.16 (2026-12-11)
 
 ### Fixes
@@ -19,6 +12,11 @@
 - Discord invites include the permissions needed for panel artwork and embedded alerts. If
   posting is refused, Cataly tells the owner which channel permissions to check.
 - Lead wake-time statistics include messages sent by the background delivery loop.
+- macOS releases use a stable Developer ID signing identity and are notarized. The native hub
+  runs from one path even when started with `cataly hub`. The first update from an ad-hoc build
+  or a version-specific executable path can require granting Accessibility and Screen Recording
+  again in System Settings. Later updates keep the identity when the signing team and path stay
+  the same. One previous version is retained for rollback; obsolete version folders are removed.
 
 ## 0.2.15 (2026-12-11)
 
