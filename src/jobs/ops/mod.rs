@@ -37,6 +37,7 @@ use crate::lanes::BoxFut;
 use crate::lanes::board::{self, Board, EVERY_MS, Post};
 use crate::lanes::docs::{self, BOARD};
 use crate::log;
+use crate::omp::usage::Usage;
 use crate::proto::JobView;
 use crate::relay::discord::{Rest, Snowflake, Upload, nonce};
 use crate::store::{EventRecord, Reads, Store};
@@ -918,7 +919,9 @@ async fn gather(
         .as_ref()
         .filter(|_| read.stale)
         .map(|s| s.fetched_ms);
-    let limits = read.snapshot.map(|s| worst_per_provider(&s.usage.limits));
+    let limits = read
+        .snapshot
+        .map(|s| worst_per_account(&s.usage, &config.ops.accounts));
     let unanswered = match ctx.store.read(Reads::owed_reply_count).await {
         Ok(count) => Some(count),
         Err(e) => {
@@ -955,21 +958,31 @@ async fn gather(
     }
 }
 
-fn limit_of(l: &crate::omp::usage::Limit) -> Limit {
-    Limit {
-        provider: l.provider.clone(),
-        label: l.label.clone(),
-        percent: l.used_percent,
-        reset_ms: l.reset_ms,
-    }
+/// Every limit of a usage answer, each with its account's name where its provider has several.
+fn limits_of(usage: &Usage, aliases: &BTreeMap<String, String>) -> Vec<Limit> {
+    let names = usage.account_names(aliases);
+    usage
+        .limits
+        .iter()
+        .map(|l| Limit {
+            provider: l.provider.clone(),
+            account: names.of(l).map(str::to_string),
+            label: l.label.clone(),
+            percent: l.used_percent,
+            reset_ms: l.reset_ms,
+        })
+        .collect()
 }
 
-/// One line per provider: its most used limit.
-fn worst_per_provider(limits: &[crate::omp::usage::Limit]) -> Vec<Limit> {
+/// One line per account: its most used limit. A provider with one account keeps one line, shown
+/// by the provider's name alone.
+fn worst_per_account(usage: &Usage, aliases: &BTreeMap<String, String>) -> Vec<Limit> {
     let mut out: Vec<Limit> = Vec::new();
-    for l in limits {
-        let line = limit_of(l);
-        match out.iter_mut().find(|o| o.provider == line.provider) {
+    for line in limits_of(usage, aliases) {
+        match out
+            .iter_mut()
+            .find(|o| o.provider == line.provider && o.account == line.account)
+        {
             Some(o) if o.percent.unwrap_or(-1.0) < line.percent.unwrap_or(-1.0) => *o = line,
             Some(_) => {}
             None => out.push(line),
@@ -1092,7 +1105,7 @@ impl Jobs {
                 let snapshot = ctx.omp.usage.last();
                 let limits: Option<Vec<Limit>> = snapshot
                     .as_ref()
-                    .map(|s| s.usage.limits.iter().map(limit_of).collect());
+                    .map(|s| limits_of(&s.usage, &config.ops.accounts));
                 render::usage_table(limits.as_deref(), snapshot.map(|s| s.fetched_ms), lang)
             }
             render::MUTE => {

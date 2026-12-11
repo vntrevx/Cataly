@@ -11,7 +11,7 @@ use super::Tick;
 use crate::config::owner::Quota;
 use crate::jobs::duration_ms;
 use crate::jobs::event::{Emit, EventKind, Severity};
-use crate::omp::usage::{ExpiredLogin, Limit, periodic_age_ms};
+use crate::omp::usage::{AccountNames, ExpiredLogin, Limit, periodic_age_ms};
 
 /// The band of a used share: the highest level reached, 0 below all.
 fn band(percent: f64, levels: &[u8]) -> u8 {
@@ -61,15 +61,16 @@ pub(super) async fn tick(t: &mut Tick<'_>, q: &Quota) -> Result<(), String> {
         .await;
     match (read.error, read.snapshot) {
         (None, Some(snapshot)) => {
+            let names = snapshot.usage.account_names(&t.ctx.config().ops.accounts);
             for l in snapshot
                 .usage
                 .limits
                 .iter()
                 .filter(|l| q.providers.is_empty() || q.providers.contains(&l.provider))
             {
-                bands(t, q, l);
+                bands(t, q, l, &names);
             }
-            logins(t, q, &snapshot.usage.expired_logins);
+            logins(t, q, &snapshot.usage.expired_logins, &names);
         }
         // Unavailable data keeps the last bands.
         (error, _) => t.soft_failure = Some(error.unwrap_or_else(|| "no usage data".into())),
@@ -77,11 +78,15 @@ pub(super) async fn tick(t: &mut Tick<'_>, q: &Quota) -> Result<(), String> {
     Ok(())
 }
 
-fn bands(t: &mut Tick<'_>, q: &Quota, l: &Limit) {
+fn bands(t: &mut Tick<'_>, q: &Quota, l: &Limit, names: &AccountNames) {
     let Some(percent) = l.used_percent else {
         return;
     };
     let key = l.key();
+    // The ops panel's name for the account where its provider has several, else its ordinal.
+    let account_name = names
+        .of(l)
+        .map_or_else(|| l.account.to_string(), str::to_string);
     let now_band = band(percent, &q.levels);
     let before: u8 = t
         .memory
@@ -105,6 +110,7 @@ fn bands(t: &mut Tick<'_>, q: &Quota, l: &Limit) {
                     .with("limit", &l.id)
                     .with("provider", &l.provider)
                     .with("account", l.account)
+                    .with("account_name", &account_name)
                     .with("percent", shown)
                     .with("window", duration_text(window))
                     .with("reset_in", duration_text(reset - t.now))
@@ -125,6 +131,7 @@ fn bands(t: &mut Tick<'_>, q: &Quota, l: &Limit) {
                 .with("limit", &l.id)
                 .with("provider", &l.provider)
                 .with("account", l.account)
+                .with("account_name", &account_name)
                 .with("percent", shown)
                 .with("window", window)
                 .with("reset_in", reset_in),
@@ -135,6 +142,7 @@ fn bands(t: &mut Tick<'_>, q: &Quota, l: &Limit) {
                 .with("limit", &l.id)
                 .with("provider", &l.provider)
                 .with("account", l.account)
+                .with("account_name", &account_name)
                 .with("percent", shown),
         );
     }
@@ -162,7 +170,7 @@ fn new_window(told: Option<&str>, reset: i64, window_ms: i64) -> bool {
 
 /// One warning for each login OMP dropped: it is listed now and was not at the tick before. A login
 /// OMP no longer lists is working again or gone, so a later loss of it warns again.
-fn logins(t: &mut Tick<'_>, q: &Quota, expired: &[ExpiredLogin]) {
+fn logins(t: &mut Tick<'_>, q: &Quota, expired: &[ExpiredLogin], names: &AccountNames) {
     const LOGIN: &str = "login";
     let now: Vec<(String, &ExpiredLogin)> = expired
         .iter()
@@ -185,6 +193,7 @@ fn logins(t: &mut Tick<'_>, q: &Quota, expired: &[ExpiredLogin]) {
         t.emit(
             Emit::new(EventKind::QuotaLoginExpired, Severity::Warning, true, &key)
                 .with("provider", &login.provider)
+                .with("account_name", names.of_login(login).unwrap_or_default())
                 .with("since", since),
         );
     }

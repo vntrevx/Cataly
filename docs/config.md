@@ -1088,6 +1088,7 @@ lines; the panel words them, in `[hub] language`, and the event log keeps them a
 | `alerts.backup` | boolean | `true` | | Post when a backup is refused (`backup.refused`). |
 | `alerts.github` | boolean | `true` | | Post GitHub news: `github.pr`, `github.notification`, `pr.feedback`, `pr.check_failed`, `pr.merged`. |
 | `alerts.mail` | boolean | `true` | | Post new items of an `items` job, such as a mail watch (`items.new`). |
+| `accounts` | table of strings | `{}` | keys: an account's email (any letter case) or OMP's account ID; values: 1–32 characters on one line | A name for an account, shown beside its provider where the provider has more than one account. |
 
 **The panel** is one Discord [Components V2](https://discord.com/developers/docs/components/reference)
 message: created once with its banner, pinned when the bot may pin (the Pin Messages or
@@ -1114,8 +1115,9 @@ top it shows:
   work sessions), as numbers only (load and memory rounded to 5 %); a host low on memory or disk is told
   by its alert, not by the panel's colour;
 - 👥 Cataly and work sessions: Cataly's state and model, work sessions running and waiting, workers, and the number of unanswered messages;
-- 🔋 usage: one line per provider, by the name OMP reports, with its most used limit, a bar, the
-  per cent and the reset time, and the 📊 details button beside it;
+- 🔋 usage: one line per account, by the provider name OMP reports, with its most used limit, a
+  bar, the per cent and the reset time, and the 📊 details button beside it (see
+  [accounts](#accounts-of-one-provider) for a provider with several);
 - 🛠️ jobs: all fine, or which jobs need attention;
 - 📮 recent: the last three events routed here (busy and ready changes left out), with relative
   times;
@@ -1171,6 +1173,23 @@ The files are looked at on each pass of the panel (at least every 30 seconds) an
 one changed on disk (another file, length or modification time), so an image replaced on disk
 reaches the panel already posted, with its attachment uploaded again, within a minute; a
 configuration change reaches it at the next pass after `cataly config reload` or a restart.
+
+<a id="accounts-of-one-provider"></a>**Accounts of one provider.** When OMP reports more than one
+account of a provider (two Claude subscriptions, say), each account gets its own usage line, and
+the details, the amber reason and the quota alerts name it in brackets: `anthropic (private2)`. A
+provider with one account shows its name alone. The name is, in this order: the account's
+`accounts` entry, matched by its email or by OMP's account ID; else the part of its email before
+the `@` (the whole email when two accounts of the provider share that part); else `#` and its
+place in OMP's list, for an account OMP gives no email. A name follows its account when OMP lists
+the accounts in another order; only the `#` fallback depends on that order. The same name given
+to two accounts keeps their place beside it (`private #1`, `private #2`). `omp usage --json`
+shows each account's `metadata.email` and `metadata.accountId`.
+
+```toml
+[ops.accounts]
+"me.private@example.com" = "private"
+"me.private2@example.com" = "private2"
+```
 
 **Alerts** are small embeds with the thumbnail, each kind at most once an hour and none while
 muted. One whose condition clears (`host.cleared`, `backup.clean`, the job working again) is
@@ -1383,10 +1402,15 @@ ops panel show every limit.
 `cataly config check` warns about it; delete the line. The hub no longer removes it at start
 (it did from 0.2.4 to 0.2.9, keeping `config.toml.before-0.2.4`).
 
-Events: `quota.level` (`limit`, `provider`, `account`, `percent`, `window`, `reset_in`),
-`quota.recovered` (`limit`, `provider`, `account`, `percent`), `quota.login_expired` (`provider`,
-`since`), `quota.pace` (`limit`, `provider`, `account`, `percent`, `window`, `reset_in`,
-`runs_out_in`).
+Events: `quota.level` (`limit`, `provider`, `account`, `account_name`, `percent`, `window`,
+`reset_in`), `quota.recovered` (`limit`, `provider`, `account`, `account_name`, `percent`),
+`quota.login_expired` (`provider`, `account_name`, `since`), `quota.pace` (`limit`, `provider`,
+`account`, `account_name`, `percent`, `window`, `reset_in`, `runs_out_in`). `account` is the
+account's place among the provider's accounts in OMP's list (1 for a provider with one).
+`account_name` is the name the ops panel gives the account where its provider has
+[several](#accounts-of-one-provider), and `account` otherwise; the default wording uses it. For
+`quota.login_expired` it is the dropped login's name from `[ops.accounts]`, else the part before
+the `@` of the email OMP lists for it, where the provider has another account; otherwise empty.
 
 `quota.pace` comes once in a limit's window when, at the average rate of the window so far, the
 limit is used up before the window resets: it says how much is used, how long until the reset
@@ -1398,7 +1422,8 @@ alerts tell the rest.
 `quota.login_expired` comes once for each login OMP dropped by itself, as `omp usage` lists it: an
 OAuth login whose refresh failed or that the provider revoked, with no working login of the same
 account. Sessions on that account fail until someone signs in again with `omp login`. The event
-names the provider and how long ago OMP dropped the login, never the account. A login lost again
+names the provider and how long ago OMP dropped the login, and the account by its name where the
+provider has another account (`account_name` above). A login lost again
 after it came back is reported again. `providers` limits this as it limits the levels.
 
 #### `backup`: commit and push a folder

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Changes
+
+- The ops panel tells apart several accounts of one provider, such as two Claude subscriptions.
+  Each account gets its own usage line, and the usage details, the amber reason and the quota
+  alerts name it beside the provider: `anthropic (private2)`. The name is the account's
+  `[ops.accounts]` entry (keyed by its email or OMP's account ID), else the part of the email OMP
+  reports before the `@`, else `#` and its place in OMP's list. A name follows its account when
+  OMP lists the accounts in another order. A provider with one account shows as before. Quota
+  events gain an `account_name` field, which their default wording uses in place of the ordinal.
+  `quota.login_expired` names the account too when the provider has another one. 0.2.15 and
+  earlier refuse a config with `[ops.accounts]` (an unknown setting) and a template that names
+  `account_name`.
+
 ## 0.2.15 (2026-12-11)
 
 ### Added

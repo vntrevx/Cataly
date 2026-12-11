@@ -446,6 +446,69 @@ fn quota_warns_once_when_a_limit_runs_out_before_its_reset() {
     assert!(hub.stop().success());
 }
 
+/// Two accounts of one provider: an alert names its account by its `[ops.accounts]` name, else by
+/// the email before the `@`, also when OMP lists the accounts the other way round; one account of
+/// another provider keeps its ordinal.
+#[test]
+#[cfg(unix)]
+fn quota_alerts_name_the_account_of_a_provider_with_several() {
+    let mut hub = owner_jobs_hub(|_| {
+        "[jobs.q]\nkind = \"quota\"\nlevels = [90]\nenabled = false\n\n\
+         [ops.accounts]\n\"Me.Second@example.com\" = \"second\"\n"
+            .to_string()
+    });
+    let later = now_ms() + 3_600_000;
+    // (provider, email, per cent used of its one limit)
+    let reports = |all: &[(&str, &str, u32)]| {
+        let reports: Vec<Value> = all
+            .iter()
+            .map(|(provider, email, used)| {
+                json!({ "provider": provider, "fetchedAt": now_ms(),
+                        "metadata": { "email": email, "accountId": format!("id-{email}") },
+                        "limits": [{ "id": "five", "label": "5h", "resetsAt": later,
+                                     "amount": { "used": used, "limit": 100, "unit": "percent" } }] })
+            })
+            .collect();
+        json!({ "generatedAt": now_ms(), "reports": reports, "accountsWithoutUsage": [],
+                "disabledCredentials": [], "capacity": {} })
+        .to_string()
+    };
+    let calm = [
+        ("acme", "me.first@example.com", 10),
+        ("acme", "me.second@example.com", 10),
+        ("solo", "me@example.com", 10),
+    ];
+    hub.fixture("omp", "usage.json", Some(&reports(&calm)));
+    hub.start();
+    assert_eq!(hub.tick("q"), Vec::<String>::new(), "baseline");
+    // OMP now lists the second account first; the acme accounts and solo all pass 90 %.
+    hub.fixture(
+        "omp",
+        "usage.json",
+        Some(&reports(&[
+            ("acme", "me.second@example.com", 95),
+            ("acme", "me.first@example.com", 95),
+            ("solo", "me@example.com", 95),
+        ])),
+    );
+    let events = hub.run_job("q");
+    let mut texts: Vec<&str> = events
+        .iter()
+        .map(|e| e["text"].as_str().unwrap().split(':').next().unwrap())
+        .collect();
+    texts.sort_unstable();
+    assert_eq!(
+        texts,
+        [
+            "quota acme account me.first five",
+            "quota acme account second five",
+            "quota solo account 1 five",
+        ],
+        "{events:?}"
+    );
+    assert!(hub.stop().success());
+}
+
 /// A login OMP dropped warns once while OMP lists it, and again when it is lost again after it
 /// came back; a login of a provider the job does not watch never warns.
 #[test]

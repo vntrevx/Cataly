@@ -1029,7 +1029,7 @@ const OMP_19_2_1: &str = r#"{"generatedAt":1795660240551,"reports":[
 #[test]
 fn the_live_omp_usage_renders_named_providers_and_green() {
     let usage = crate::omp::usage::parse_usage(OMP_19_2_1.as_bytes()).unwrap();
-    let limits = worst_per_provider(&usage.limits);
+    let limits = worst_per_account(&usage, &BTreeMap::new());
     let shown: Vec<(&str, Option<f64>)> = limits
         .iter()
         .map(|l| (l.provider.as_str(), l.percent))
@@ -1082,6 +1082,136 @@ fn the_live_omp_usage_renders_named_providers_and_green() {
         }
         assert!(!text.contains("unknown"), "{text}");
     }
+}
+
+/// omp 18.15.0 on the owner's hub: one `openai-codex` account and three `anthropic` accounts, each
+/// report with the account's email and ID in `metadata` (addresses replaced).
+const OMP_18_15_ACCOUNTS: &str = r#"{"generatedAt":1796955175119,"reports":[
+  {"provider":"openai-codex","limits":[{"id":"openai-codex:primary","label":"7 days",
+    "window":{"durationMs":604800000,"resetsAt":1797271199000},"amount":{"used":75,"limit":100,"unit":"percent"}}],
+    "metadata":{"email":"solo.codex@example.com","accountId":"c-1","planType":"pro"}},
+  {"provider":"anthropic","limits":[
+    {"id":"anthropic:5h","label":"Claude 5 Hour","amount":{"used":0,"limit":100,"unit":"percent"}},
+    {"id":"anthropic:7d","label":"Claude 7 Day","window":{"durationMs":604800000,"resetsAt":1797271199972},"amount":{"used":73,"limit":100,"unit":"percent"}}],
+    "metadata":{"email":"owner.private@example.com","accountId":"a-1","orgName":"Org"}},
+  {"provider":"anthropic","limits":[
+    {"id":"anthropic:5h","label":"Claude 5 Hour","amount":{"used":0,"limit":100,"unit":"percent"}},
+    {"id":"anthropic:7d","label":"Claude 7 Day","window":{"durationMs":604800000,"resetsAt":1797271199972},"amount":{"used":100,"limit":100,"unit":"percent"}}],
+    "metadata":{"email":"owner.private2@example.com","accountId":"a-2","orgName":"Org"}},
+  {"provider":"anthropic","limits":[
+    {"id":"anthropic:5h","label":"Claude 5 Hour","amount":{"used":51,"limit":100,"unit":"percent"}}],
+    "metadata":{"email":"owner@lab.example.org","accountId":"a-3","orgName":"Lab"}}],
+  "accountsWithoutUsage":[],"disabledCredentials":[],"capacity":{}}"#;
+
+/// Several accounts of one provider each get a line on the panel and in the usage table, named by
+/// their alias, else the email before the `@`; a provider with one account shows as before. The
+/// names reach the panel as written: secret masking leaves an email alone.
+#[test]
+fn accounts_of_one_provider_are_told_apart_on_the_panel() {
+    let usage = crate::omp::usage::parse_usage(OMP_18_15_ACCOUNTS.as_bytes()).unwrap();
+    let aliases: BTreeMap<String, String> = [("owner.private2@example.com", "private2")]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let worst = worst_per_account(&usage, &aliases);
+    let shown: Vec<(&str, Option<&str>, Option<f64>)> = worst
+        .iter()
+        .map(|l| (l.provider.as_str(), l.account.as_deref(), l.percent))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("openai-codex", None, Some(75.0)),
+            ("anthropic", Some("owner.private"), Some(73.0)),
+            ("anthropic", Some("private2"), Some(100.0)),
+            ("anthropic", Some("owner"), Some(51.0)),
+        ]
+    );
+    let mut p = render::tests::sample();
+    p.limits = Some(worst);
+    let panel = render::panel(&p, Language::Korean, "0.2.15").to_string();
+    for want in [
+        "**openai-codex** `▰▰▰▰▰▰▱▱` 75%",
+        "**anthropic** (owner.private) `▰▰▰▰▰▰▱▱` 73%",
+        "**anthropic** (private2) `▰▰▰▰▰▰▰▰` 100%",
+        "**anthropic** (owner) `▰▰▰▰▱▱▱▱` 51%",
+    ] {
+        assert!(panel.contains(want), "{want} in {panel}");
+    }
+    assert!(!panel.contains("openai-codex** ("), "{panel}");
+    let table = render::usage_table(
+        Some(&limits_of(&usage, &aliases)),
+        Some(1),
+        Language::English,
+    )
+    .to_string();
+    for want in [
+        "**openai-codex** · 7 days",
+        "**anthropic** (owner.private) · Claude 5 Hour",
+        "**anthropic** (private2) · Claude 7 Day",
+        "**anthropic** (owner) · Claude 5 Hour",
+    ] {
+        assert!(table.contains(want), "{want} in {table}");
+    }
+    // Without an alias the whole local part shows; masking changes neither text.
+    let plain = render::usage_table(
+        Some(&limits_of(&usage, &BTreeMap::new())),
+        Some(1),
+        Language::English,
+    )
+    .to_string();
+    assert!(
+        plain.contains("**anthropic** (owner.private2) · Claude 7 Day"),
+        "{plain}"
+    );
+    for text in [&panel, &table, &plain] {
+        assert_eq!(crate::sys::secrets::mask(text), text.as_str());
+    }
+}
+
+/// A quota alert names the account where its provider has several, and only there.
+#[test]
+fn quota_alerts_name_the_account_of_a_provider_with_several() {
+    let recent = |kind: &str, fields: &str| Recent {
+        at_ms: 1,
+        kind: kind.into(),
+        job: "quota".into(),
+        fields: Some(fields.into()),
+        text: String::new(),
+    };
+    let named = r#"{"provider":"anthropic","account":"2","account_name":"private2","percent":"85","runs_out_in":"1h"}"#;
+    let single = r#"{"provider":"openai-codex","account":"1","account_name":"1","percent":"85"}"#;
+    let older = r#"{"provider":"anthropic","account":"1","percent":"85"}"#;
+    assert_eq!(
+        render::line(&recent("quota.level", named), Language::Korean),
+        "🔋 anthropic (private2) 사용량 85%"
+    );
+    assert_eq!(
+        render::line(&recent("quota.pace", named), Language::English),
+        "🔋 anthropic (private2) usage at 85%, runs out in 1h at this rate"
+    );
+    assert_eq!(
+        render::line(&recent("quota.recovered", named), Language::English),
+        "🔋 anthropic (private2) usage back to 85%"
+    );
+    assert_eq!(
+        render::line(&recent("quota.level", single), Language::English),
+        "🔋 openai-codex usage at 85%"
+    );
+    assert_eq!(
+        render::line(&recent("quota.level", older), Language::English),
+        "🔋 anthropic usage at 85%"
+    );
+    let login = r#"{"provider":"anthropic","account_name":"private","since":"5m"}"#;
+    assert!(
+        render::line(&recent("quota.login_expired", login), Language::English)
+            .starts_with("🔑 anthropic (private) login expired")
+    );
+    let login = r#"{"provider":"anthropic","account_name":"","since":"5m"}"#;
+    assert!(
+        render::line(&recent("quota.login_expired", login), Language::English)
+            .starts_with("🔑 anthropic login expired")
+    );
 }
 
 #[test]

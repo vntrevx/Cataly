@@ -78,10 +78,12 @@ pub(crate) struct Host {
     pub(crate) sessions: usize,
 }
 
-/// One provider's worst limit, or one limit in the usage table.
+/// One account's worst limit, or one limit in the usage table.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Limit {
     pub(crate) provider: String,
+    /// The account's name, when its provider has more than one account.
+    pub(crate) account: Option<String>,
     pub(crate) label: String,
     pub(crate) percent: Option<f64>,
     pub(crate) reset_ms: Option<i64>,
@@ -558,7 +560,7 @@ impl Panel {
                     let p = l
                         .percent
                         .map_or_else(|| "?".to_string(), |p| percent(p, 1.0));
-                    format!("{} {} {p}", plain(&l.provider), t(lang, "한도", "limit"))
+                    format!("{} {} {p}", limit_name(l), t(lang, "한도", "limit"))
                 }
                 Reason::Erring(jobs) => {
                     format!("{} ({})", t(lang, "작업 오류", "job error"), names(jobs))
@@ -638,8 +640,19 @@ pub(crate) fn job_detail(failures: i64, error: Option<&str>, lang: Language) -> 
     out
 }
 
+/// The provider by the name OMP reports, with the account's name beside it when there is one.
+fn limit_name(l: &Limit) -> String {
+    match &l.account {
+        Some(account) => format!("{} ({})", plain(&l.provider), plain(account)),
+        None => plain(&l.provider),
+    }
+}
+
 fn limit_line(l: &Limit, lang: Language, label: bool) -> String {
-    let mut line = format!("**{}**", plain(&l.provider));
+    let mut line = match &l.account {
+        Some(account) => format!("**{}** ({})", plain(&l.provider), plain(account)),
+        None => format!("**{}**", plain(&l.provider)),
+    };
     if label && !l.label.is_empty() {
         let _ = write!(line, " · {}", plain(&l.label));
     }
@@ -1347,6 +1360,17 @@ fn get(r: &Recent, name: &str) -> String {
     plain(&field(r.fields.as_deref(), name).unwrap_or_default())
 }
 
+/// A quota event's provider, with its account's name beside it when the provider has several:
+/// `account_name` is then set and is not the bare ordinal `account`.
+fn quota_provider(r: &Recent) -> String {
+    let (provider, name) = (get(r, "provider"), get(r, "account_name"));
+    if name.is_empty() || name == get(r, "account") {
+        provider
+    } else {
+        format!("{provider} ({name})")
+    }
+}
+
 /// The short line of an event: the alert title for alert kinds, a few words for the rest, the
 /// event's own text for kinds without words here.
 #[allow(clippy::too_many_lines)]
@@ -1368,28 +1392,28 @@ pub(crate) fn line(r: &Recent, lang: Language) -> String {
         }
         "host.cleared" => t(lang, "✅ 서버 여유 돌아옴", "✅ Host has room again").into(),
         "quota.level" => {
-            let (p, pc) = (get(r, "provider"), get(r, "percent"));
+            let (p, pc) = (quota_provider(r), get(r, "percent"));
             pick(
                 format!("🔋 {p} 사용량 {pc}%"),
                 format!("🔋 {p} usage at {pc}%"),
             )
         }
         "quota.pace" => {
-            let (p, pc, left) = (get(r, "provider"), get(r, "percent"), get(r, "runs_out_in"));
+            let (p, pc, left) = (quota_provider(r), get(r, "percent"), get(r, "runs_out_in"));
             pick(
                 format!("🔋 {p} 사용량 {pc}%, 이 속도면 {left} 뒤 소진"),
                 format!("🔋 {p} usage at {pc}%, runs out in {left} at this rate"),
             )
         }
         "quota.login_expired" => {
-            let p = get(r, "provider");
+            let p = quota_provider(r);
             pick(
                 format!("🔑 {p} 로그인이 만료됐어요. `omp login`으로 다시 로그인해 주세요"),
                 format!("🔑 {p} login expired. Sign in again with `omp login`"),
             )
         }
         "quota.recovered" => {
-            let (p, pc) = (get(r, "provider"), get(r, "percent"));
+            let (p, pc) = (quota_provider(r), get(r, "percent"));
             pick(
                 format!("🔋 {p} 사용량 {pc}%로 내려감"),
                 format!("🔋 {p} usage back to {pc}%"),
@@ -1527,12 +1551,14 @@ pub(crate) mod tests {
             limits: Some(vec![
                 Limit {
                     provider: "anthropic".into(),
+                    account: None,
                     label: "5h".into(),
                     percent: Some(64.0),
                     reset_ms: Some(1_800_000_000_000),
                 },
                 Limit {
                     provider: "openai-codex".into(),
+                    account: None,
                     label: "weekly".into(),
                     percent: Some(97.0),
                     reset_ms: None,
@@ -2133,6 +2159,7 @@ pub(crate) mod tests {
             (0..40)
                 .map(|i| Limit {
                     provider: format!("provider-{i}-{}", "x".repeat(200)),
+                    account: Some("z".repeat(32)),
                     label: "y".repeat(300),
                     percent: Some(50.0),
                     reset_ms: Some(1_800_000_000_000),
