@@ -102,6 +102,7 @@ jobs:
       build_matrix: ${{ steps.pick.outputs.build_matrix }}
       contract_matrix: ${{ steps.pick.outputs.contract_matrix }}
       smoke_matrix: ${{ steps.pick.outputs.smoke_matrix }}
+      has_smoke: ${{ steps.pick.outputs.has_smoke }}
       linux_runner: ${{ steps.pick.outputs.linux_runner }}
     steps:
       - id: pick
@@ -151,6 +152,7 @@ jobs:
           smoke_matrix=$(echo "$matrix" | jq -c --arg event "$EVENT" \
             '{include: [.include[] | select($event != "pull_request" or .family == "windows")]}')
           echo "smoke_matrix=$smoke_matrix" >> "$GITHUB_OUTPUT"
+          echo "has_smoke=$(jq -r '.include | length > 0' <<< "$smoke_matrix")" >> "$GITHUB_OUTPUT"
           build_matrix=$(echo "$matrix" | jq -c --argjson cue "$CUE" --argjson linux "$linux_runner" '{include: [.include[] |
             if .target == "linux-x64" and $cue then . + {runs_on: $linux, test_jobs: "3", patience: 2} else . end |
             . + {voice: false}, . + {voice: true}]}')
@@ -378,7 +380,9 @@ jobs:
   # the key compiled into it), then `cataly version` and, against its own hub, `cataly health`.
   smoke:
     name: release smoke (${{ matrix.target }})
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
+    if: >-
+      needs.targets.outputs.has_smoke == 'true' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request')
     needs: targets
     strategy:
       fail-fast: false
