@@ -4,6 +4,10 @@ import { expect, spyOn, test } from "bun:test";
 import { bridge, type Bridge, type Deps, socketPath, type Wire } from "./cataly";
 import { ctxOf, fakePi, laneCtx, laneHub } from "./fakes";
 
+// Switches with a saved branch use OMP's real journal reader even with a fake hub. Load it
+// before any test starts so the cold dependency load on Windows isn't part of a test deadline.
+await import("@oh-my-pi/pi-coding-agent/session/session-context");
+
 /** A fake hub: answers hello with `role`, tools with an echo, stop with a reminder. */
 function fakeHub(role: string, sent: any[], connects: { n: number }): Deps["connect"] {
 	return async (_path, onLine, _onClose): Promise<Wire> => {

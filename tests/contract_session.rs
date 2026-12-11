@@ -523,8 +523,14 @@ fn lead_end_to_end_and_resume() {
         let out = hub.cli(&["chat", "send", &format!("hello {n}"), "--json"]);
         assert!(out.status.success(), "{out:?}");
         let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+        // The immediate receipt can precede the write to OMP. In that case it must
+        // identify a durable inbox entry; every wake still has to be confirmed below.
         assert!(
-            ["sent", "delivered"].contains(&receipt["state"].as_str().unwrap()),
+            match receipt["state"].as_str() {
+                Some("sent" | "delivered") => true,
+                Some("waiting") => receipt["inbox_id"].as_u64().is_some_and(|id| id > 0),
+                _ => false,
+            },
             "{receipt}"
         );
     }
