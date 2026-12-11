@@ -11,9 +11,9 @@
   reports before the `@`, else `#` and its place in OMP's list. A name follows its account when
   OMP lists the accounts in another order. A provider with one account shows as before. Quota
   events gain `account_name` and `provider_account` fields; the default wording names the
-  provider as `provider_account`. `quota.login_expired` names the dropped login's account where
-  that tells it apart: by its reported account's name, or by its own alias or email when OMP no
-  longer reports that account beside another.
+  provider as `provider_account`. `quota.login_expired` names the dropped login by its own alias
+  or email where that tells it apart: beside several reported accounts, or beside one it is not
+  of.
   0.2.15 and earlier refuse a config with `[ops.accounts]` (an unknown setting) and a template
   that names either field.
 
