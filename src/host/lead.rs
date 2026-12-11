@@ -20,7 +20,7 @@ pub(crate) mod ownership;
 mod rollover;
 mod sleep;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
@@ -50,6 +50,8 @@ use crate::sys::now_ms;
 
 /// How often the inbox is checked while a written batch waits for its entry.
 const CONFIRM_TICK: Duration = Duration::from_secs(5);
+/// Bound for unsampled in-process wakes; timestamps are telemetry, not delivery state.
+const WAKE_TIMESTAMPS: usize = 1_000;
 /// The sweep that retries anything left (COORD req. 16).
 const SWEEP: Duration = Duration::from_mins(5);
 /// How often an automatic start that is waiting looks again.
@@ -589,6 +591,8 @@ pub(crate) struct Lead<R: Runtime> {
     shutting_down: AtomicBool,
     /// Internal `deliver` call to the prompt line written (DESIGN 2.3 wake, hub part).
     pub(crate) wake_latency: Latency,
+    /// Admission times keyed by inbox row, including writes made by a later background flush.
+    wake_started: Mutex<BTreeMap<i64, Instant>>,
     /// Prompt line written to the entry found in the session file.
     pub(crate) confirm_latency: Latency,
     /// Every event of the current session, for the relays (answers, typing, questions).
@@ -628,6 +632,7 @@ impl<R: Runtime> Lead<R> {
             closing: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             wake_latency: Latency::default(),
+            wake_started: Mutex::default(),
             confirm_latency: Latency::default(),
             followers: broadcast::channel(256).0,
             turn_started: Mutex::new(None),
@@ -769,7 +774,7 @@ impl<R: Runtime> Lead<R> {
                     }
                 }
                 self.rollover_if_idle().await;
-                let _ = self.flush(None).await;
+                let _ = self.flush().await;
             }
             self.sleep_if_idle().await;
             // A batch that found the lead between states (a turn just ending) goes when the lead
@@ -1911,7 +1916,7 @@ impl<R: Runtime> Lead<R> {
     }
 
     /// Resolves written batches and sends what may go (one flush at a time).
-    async fn flush(&self, called: Option<Instant>) -> Result<(), String> {
+    async fn flush(&self) -> Result<(), String> {
         let _one = self.flushing.lock().await;
         let session = self.current();
         if self.rollover_due(session.as_deref()) {
@@ -1925,16 +1930,21 @@ impl<R: Runtime> Lead<R> {
             .flush(session.as_deref(), blocked)
             .await
             .map_err(|e| e.to_string())?;
-        self.report(notes, called).await;
+        self.report(notes).await;
         Ok(())
     }
 
     /// Records what a flush or a delivery found.
-    async fn report(&self, notes: Vec<Note>, called: Option<Instant>) {
+    async fn report(&self, notes: Vec<Note>) {
         for note in notes {
             match note {
-                Note::Sent { written } => {
-                    if let (Some(called), Some(written)) = (called, written) {
+                Note::Sent { written, inbox } => {
+                    let mut starts = self
+                        .wake_started
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let first = inbox.into_iter().filter_map(|id| starts.remove(&id)).min();
+                    if let (Some(called), Some(written)) = (first, written) {
                         self.wake_latency
                             .record(written.saturating_duration_since(called));
                     }
@@ -2038,16 +2048,16 @@ impl<R: Runtime> Lead<R> {
             let blocked = session
                 .as_ref()
                 .is_some_and(|s| s.snapshot().quota_blocked.is_some());
-            let (receipt, stored) = if self.rollover_due(session.as_deref()) {
-                self.mailbox.admit(&request).await?
+            let (receipt, stored, notes) = if self.rollover_due(session.as_deref()) {
+                let (receipt, stored) = self.mailbox.admit(&request).await?;
+                (receipt, stored, Vec::new())
             } else {
-                let (receipt, stored, notes) = self
-                    .mailbox
+                self.mailbox
                     .deliver_as(&request, session.as_deref(), blocked, live)
-                    .await?;
-                self.report(notes, Some(called)).await;
-                (receipt, stored)
+                    .await?
             };
+            self.track_wake(stored, &request, called);
+            self.report(notes).await;
             (receipt, stored)
         };
         let Some(id) = stored else {
@@ -2055,6 +2065,19 @@ impl<R: Runtime> Lead<R> {
         };
         self.wake.notify_one();
         Ok(self.mailbox.receipt(request.request_id, id).await)
+    }
+
+    fn track_wake(&self, stored: Option<i64>, request: &Message, called: Instant) {
+        if let Some(id) = stored.filter(|_| request.owner || request.urgent) {
+            let mut starts = self
+                .wake_started
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            starts.insert(id, called);
+            if starts.len() > WAKE_TIMESTAMPS {
+                starts.pop_first();
+            }
+        }
     }
 
     /// Has the lead's loop deliver what its inbox holds now, as after a message stored for it
