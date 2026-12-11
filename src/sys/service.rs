@@ -118,15 +118,21 @@ pub(crate) fn path_line<'a>(dirs: impl IntoIterator<Item = &'a Path>) -> String 
         let mut parts = Vec::new();
         let fixed = BASE_PATH.iter().map(Path::new);
         for dir in dirs.into_iter().chain(fixed) {
-            let Some(text) = dir.to_str() else { continue };
-            let unusable = |c: char| matches!(c, ':' | '"' | '\\') || c.is_control();
-            if text.is_empty() || text.contains(unusable) || !seen.insert(text.to_string()) {
-                continue;
+            if let Some(text) = path_part(dir)
+                && seen.insert(text)
+            {
+                parts.push(text);
             }
-            parts.push(text.to_string());
         }
         parts.join(":")
     }
+}
+
+#[cfg(unix)]
+fn path_part(dir: &Path) -> Option<&str> {
+    let text = dir.to_str()?;
+    let unusable = |c: char| matches!(c, ':' | '"' | '\\') || c.is_control();
+    (!text.is_empty() && !text.contains(unusable)).then_some(text)
 }
 
 /// A value for a systemd unit line: `%` doubled so no specifier is expanded. A `quoted` value sits
@@ -154,10 +160,9 @@ fn systemd_escape(text: &str, quoted: bool) -> String {
     out
 }
 
-/// Text for an XML 1.0 property list string. Preserve carriage returns across XML normalization.
+/// Append text for an XML 1.0 property list string, preserving carriage returns.
 #[cfg(unix)]
-fn xml_escape(text: &str, field: &str) -> Result<String, String> {
-    let mut out = String::with_capacity(text.len());
+fn xml_text(out: &mut String, text: &str, field: &str) -> Result<(), String> {
     for c in text.chars() {
         match c {
             '&' => out.push_str("&amp;"),
@@ -175,7 +180,7 @@ fn xml_escape(text: &str, field: &str) -> Result<String, String> {
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// The unit or agent text for `unit`.
@@ -200,24 +205,23 @@ fn service_bun(
     system_dirs: &[&Path],
 ) -> Result<PathBuf, String> {
     // A self-update inherits the old agent's PATH, which may predate the Bun installation.
-    let user_dir = home
-        .filter(|home| home.is_absolute())
-        .map(|home| home.join(".bun/bin"));
-    let bun = crate::omp::resolve_with_path("bun", path)
-        .or_else(|| {
-            user_dir
-                .as_deref()
-                .into_iter()
-                .chain(system_dirs.iter().copied())
-                .find_map(|dir| {
-                    let path = std::env::join_paths([dir]).ok()?;
-                    crate::omp::resolve_with_path("bun", Some(&path))
-                })
-        })
-        .ok_or(concat!(
-            "Bun is required for the macOS service; install Bun, or run ",
-            "`cataly service refresh` from a terminal with Bun on PATH"
-        ))?;
+    let bun = if let Some(bun) = crate::omp::resolve_with_path("bun", path) {
+        bun
+    } else {
+        let user_dir = home
+            .filter(|home| home.is_absolute())
+            .map(|home| home.join(".bun/bin"));
+        let dirs = user_dir
+            .as_deref()
+            .into_iter()
+            .chain(system_dirs.iter().copied());
+        dirs.filter(|dir| !dir.as_os_str().as_encoded_bytes().contains(&b':'))
+            .find_map(|dir| crate::omp::resolve_with_path("bun", Some(dir.as_os_str())))
+            .ok_or(concat!(
+                "Bun is required for the macOS service; install Bun, or run ",
+                "`cataly service refresh` from a terminal with Bun on PATH"
+            ))?
+    };
     std::path::absolute(&bun).map_err(|e| format!("Bun path: {e}"))
 }
 
@@ -248,34 +252,44 @@ fn definition_with_env(
             .map_err(|_| format!("{name} is not valid UTF-8; user service paths must be UTF-8"))
     });
     if let Some(bun) = bun {
-        let dirs: Vec<_> = std::env::split_paths(unit.path).collect();
-        let launch_path = path_line(dirs.iter().map(PathBuf::as_path).chain(bun.parent()));
-        let bun = xml_escape(
-            bun.to_str().ok_or("the Bun path is not valid UTF-8")?,
-            "Bun path",
-        )?;
-        let exe = xml_escape(&unit.command.display().to_string(), "Cataly path")?;
-        let env_file = xml_escape(
-            &unit.env_file.display().to_string(),
-            "Service environment file path",
-        )?;
-        let path = xml_escape(&launch_path, "PATH")?;
-        let script = xml_escape(BUN_LAUNCHER, "Bun launcher")?;
         let mut text = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
 <plist version=\"1.0\">\n<dict>\n\
   <key>Label</key><string>{LABEL}</string>\n\
-  <key>ProgramArguments</key><array><string>{bun}</string><string>--no-env-file</string><string>--eval</string><string>{script}</string><string>--</string><string>{env_file}</string><string>{exe}</string></array>\n\
-  <key>EnvironmentVariables</key><dict><key>PATH</key><string>{path}</string>"
+  <key>ProgramArguments</key><array><string>"
         );
+        xml_text(
+            &mut text,
+            bun.to_str().ok_or("the Bun path is not valid UTF-8")?,
+            "Bun path",
+        )?;
+        text.push_str("</string><string>--no-env-file</string><string>--eval</string><string>");
+        xml_text(&mut text, BUN_LAUNCHER, "Bun launcher")?;
+        text.push_str("</string><string>--</string><string>");
+        xml_text(
+            &mut text,
+            &unit.env_file.to_string_lossy(),
+            "Service environment file path",
+        )?;
+        text.push_str("</string><string>");
+        xml_text(&mut text, &unit.command.to_string_lossy(), "Cataly path")?;
+        text.push_str(
+            "</string></array>\n  <key>EnvironmentVariables</key><dict><key>PATH</key><string>",
+        );
+        xml_text(&mut text, unit.path, "PATH")?;
+        if let Some(dir) = bun.parent().and_then(path_part)
+            && !unit.path.split(':').any(|entry| entry == dir)
+        {
+            text.push(':');
+            xml_text(&mut text, dir, "Bun directory")?;
+        }
+        text.push_str("</string>");
         for entry in xdg {
             let (name, value) = entry?;
-            let _ = write!(
-                text,
-                "<key>{name}</key><string>{}</string>",
-                xml_escape(&value, name)?
-            );
+            let _ = write!(text, "<key>{name}</key><string>");
+            xml_text(&mut text, &value, name)?;
+            text.push_str("</string>");
         }
         text.push_str(
             "</dict>\n\
@@ -876,7 +890,7 @@ mod tests {
         let text = definition_with_env(&unit, Some(&user_bun), |_| None).unwrap();
         assert!(text.contains(&format!("<array><string>{}</string>", user_bun.display())));
         assert!(text.contains(&format!(
-            "<key>PATH</key><string>{path}:{}:",
+            "<key>PATH</key><string>{path}:{}</string>",
             user_tools.display()
         )));
     }
