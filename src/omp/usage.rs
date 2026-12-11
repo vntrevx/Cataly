@@ -61,13 +61,13 @@ impl Identity {
         }
     }
 
-    /// Whether two descriptions are of one account: the same account ID when both have one (one
-    /// email can have two accounts, such as a personal plan and a team's), else the same email
-    /// compared in lower case.
-    fn same(&self, other: &Self) -> bool {
-        match (&self.id, &other.id, &self.email, &other.email) {
-            (Some(a), Some(b), _, _) => a == b,
-            (_, _, Some(a), Some(b)) => same_email(a, b),
+    /// Whether two descriptions are known to be of two accounts: other account IDs when both have
+    /// one (one email can have two accounts, such as a personal plan and a team's), else other
+    /// emails (compared in lower case) when both have one. What cannot be compared is not known.
+    fn other(&self, o: &Self) -> bool {
+        match (&self.id, &o.id, &self.email, &o.email) {
+            (Some(a), Some(b), _, _) => a != b,
+            (_, _, Some(a), Some(b)) => !same_email(a, b),
             _ => false,
         }
     }
@@ -175,7 +175,8 @@ impl Usage {
     ///
     /// A dropped login is named from what OMP lists for it alone, the same way (its alias by email
     /// or account ID, else its email), and never marked: where its provider has several reported
-    /// accounts, or one that it is not of (another account ID, or without IDs another email). A
+    /// accounts, or one it is known not to be of (another account ID, or without both IDs another
+    /// email). A
     /// login without an email or alias, or of a provider with no report, has no name.
     pub(crate) fn account_names(&self, aliases: &BTreeMap<String, String>) -> AccountNames {
         let mut names = AccountNames::default();
@@ -209,8 +210,8 @@ impl Usage {
                     .iter()
                     .filter(|l| l.provider == provider)
                 {
-                    if let (false, Some(name)) =
-                        (one.identity.same(&l.identity), name_of(&l.identity))
+                    if let (true, Some(name)) =
+                        (one.identity.other(&l.identity), name_of(&l.identity))
                     {
                         names.logins.push(((provider.to_string(), l.id), name));
                     }
@@ -257,7 +258,8 @@ impl Usage {
     }
 }
 
-/// The names [`Usage::account_names`] gives the accounts of providers with more than one.
+/// The names [`Usage::account_names`] gives: the accounts of providers with more than one, and
+/// the dropped logins it can tell apart.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct AccountNames {
     accounts: Vec<((String, usize), String)>,
@@ -1044,6 +1046,12 @@ pub(crate) mod tests {
             named(&one),
             [None, None, some("private"), some("old"), None]
         );
+        // A report with an ID alone and a row with an email alone cannot be compared: no name.
+        let mut unknown = accounts(&[("anthropic", None, "a-1")]);
+        unknown
+            .expired_logins
+            .push(dropped(1, Some("old@example.com"), None));
+        assert_eq!(named(&unknown), [None]);
         // Beside several, every row with an alias or email is named, unmarked, whatever names
         // the reported accounts got; an email whose part before the `@` a reported account
         // shares is shown whole.

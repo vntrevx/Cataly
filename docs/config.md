@@ -1187,10 +1187,10 @@ email. A name follows its account when OMP lists the accounts in another order. 
 meet get the account's place beside them (`private #1`, `private #2`); those marks and the `#`
 fallback do depend on OMP's order. A login OMP dropped (`quota.login_expired`) is named from what
 OMP lists for it alone, the same way (its `accounts` entry by email or account ID, else its email)
-but never marked: where the provider has several reported accounts, or one that the login is not
-of (another account ID, or without IDs another email), such as the other of two subscriptions
-whose report OMP no longer lists. A login without an email or entry, or of a provider OMP reports
-no account for, has no name.
+but never marked: where the provider has several reported accounts, or one that the login is
+known not to be of (another account ID where both have one, else another email where both have
+one), such as the other of two subscriptions whose report OMP no longer lists. A login without an
+email or entry, or of a provider OMP reports no account for, has no name.
 The panel shows at most six usage lines and counts the rest. `omp usage --json` shows each
 account's `metadata.email` and `metadata.accountId`.
 
