@@ -162,6 +162,11 @@ impl RestError {
         self.status == Some(404) && self.code == Some(UNKNOWN_CHANNEL)
     }
 
+    /// An archived thread refused the change: it takes it once opened again.
+    pub(crate) fn archived(&self) -> bool {
+        self.code == Some(ARCHIVED_THREAD)
+    }
+
     /// A definite refusal of the channel itself: no access (403), unknown channel, or an archived
     /// thread the bot may not reopen.
     pub(crate) fn closed(&self) -> bool {
@@ -1145,6 +1150,19 @@ impl Rest {
             Method::DELETE,
             &format!("/channels/{channel}/messages/{message}"),
             None,
+            Kind::Idempotent,
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Opens an archived thread again, so its messages can be edited or deleted.
+    pub(crate) async fn unarchive(&self, thread: Snowflake) -> Result<(), RestError> {
+        self.call(
+            "PATCH channels",
+            Method::PATCH,
+            &format!("/channels/{thread}"),
+            Some(json!({ "archived": false })),
             Kind::Idempotent,
         )
         .await

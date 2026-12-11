@@ -251,14 +251,23 @@ impl FakeDiscord {
         self.state.lock().unwrap().hold_thread_starts = on;
     }
 
-    /// In `channel`, an edit of a message not in its history (deleted, as by [`Self::remove`])
-    /// answers Unknown Message, as Discord does.
+    /// In `channel`, as Discord does: an edit of a message not in its history (deleted, as by
+    /// [`Self::remove`]) answers Unknown Message, and an edit or a deletion is refused while the
+    /// channel is denied ([`Self::deny`]) or an archived thread ([`Self::archive`]).
     pub fn strict_edits(&self, channel: &str) {
         self.state
             .lock()
             .unwrap()
             .strict_edits
             .insert(channel.into());
+    }
+
+    /// Archives a thread, as Discord does after its inactivity period; a message sent there opens
+    /// it again.
+    pub fn archive(&self, thread: &str) {
+        if let Some(c) = self.state.lock().unwrap().channels.get_mut(thread) {
+            c["thread_metadata"] = json!({ "archived": true });
+        }
     }
 
     /// Sets `locked` on a thread started with [`Self::start_thread`], as Discord shows it.
@@ -1318,6 +1327,9 @@ fn v2_invalid(m: &Value) -> bool {
 
 /// A message deletion; an unknown message is a 404 (Unknown Message), as on Discord.
 fn delete_message(s: &mut State, id: &str, mid: &str) -> Response<Full<Bytes>> {
+    if let Some(refused) = strict_refusal(s, id) {
+        return refused;
+    }
     let list = s.history.entry(id.to_string()).or_default();
     let before = list.len();
     list.retain(|m| m["id"] != mid);
@@ -1330,6 +1342,9 @@ fn delete_message(s: &mut State, id: &str, mid: &str) -> Response<Full<Bytes>> {
 /// A message edit: its content, components, embeds and attachments. The Components V2 flag can be
 /// set but never removed, and a V2 message must have its content and embeds emptied.
 fn edit_message(s: &mut State, id: &str, mid: &str, body: &Value) -> Response<Full<Bytes>> {
+    if let Some(refused) = strict_refusal(s, id) {
+        return refused;
+    }
     if let Some(m) = s
         .history
         .get_mut(id)
@@ -1344,6 +1359,31 @@ fn edit_message(s: &mut State, id: &str, mid: &str, body: &Value) -> Response<Fu
         return reply(404, &json!({"message": "Unknown Message", "code": 10008}));
     }
     reply(200, &json!({ "id": mid, "channel_id": id }))
+}
+
+/// In a channel with [`FakeDiscord::strict_edits`], what Discord answers an edit or a deletion of
+/// a message: a refusal while the bot may not reach the channel ([`FakeDiscord::deny`]), or while
+/// it is an archived thread.
+fn strict_refusal(s: &State, id: &str) -> Option<Response<Full<Bytes>>> {
+    if !s.strict_edits.contains(id) {
+        return None;
+    }
+    if let Some(code) = s.denied.get(id) {
+        return Some(reply(
+            403,
+            &json!({ "message": "Missing Access", "code": code }),
+        ));
+    }
+    let archived = s
+        .channels
+        .get(id)
+        .is_some_and(|c| c["thread_metadata"]["archived"] == true);
+    archived.then(|| {
+        reply(
+            400,
+            &json!({ "message": "Thread is archived", "code": 50083 }),
+        )
+    })
 }
 
 fn patched_message(message: &Value, body: &Value) -> Value {

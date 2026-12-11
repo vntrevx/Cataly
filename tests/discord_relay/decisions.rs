@@ -3,24 +3,64 @@
 
 use serde_json::{Value, json};
 
-use super::support::discord::{BOT, GUILD};
-use super::{CH, FakeDiscord, LeadBridge, OWNER, TestHub, WAIT, ready, relay_hub, wait_handed};
+use super::support::discord::GUILD;
+use super::{CH, FakeDiscord, LeadBridge, OWNER, TestHub, WAIT, ready, relay_hub};
 
 const BOARD: &str = "600000000000000077";
+/// A thread for the board, under a channel the hub does not watch.
+const BOARD_PARENT: &str = "600000000000000078";
+const BOARD_THREAD: &str = "600000000000000079";
 const ASKED: &str = "800000000000000501";
 
-fn board_hub(fake: &FakeDiscord, on: bool) -> TestHub {
+/// A Discord ID made now, as a message the owner writes now has: the board tells his answers by it.
+fn fresh_id(after: u64) -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let ms = u64::try_from(now).unwrap() - 1_420_070_400_000;
+    (ms << 22) + after
+}
+
+fn board_config(destination: Option<&str>) -> String {
+    let mut out = format!(
+        "[outgoing]\nplaceholder_words = [\"TODO\"]\n\
+         [destinations.decisions]\nkind = \"discord\"\nchannel = \"{}\"\n",
+        destination.unwrap_or(BOARD)
+    );
+    if destination.is_some() {
+        out.push_str("[decisions]\ndestination = \"decisions\"\n");
+    }
+    out
+}
+
+fn board_hub(fake: &FakeDiscord, destination: Option<&str>) -> TestHub {
     fake.channel(BOARD, 0, None);
-    fake.strict_edits(BOARD);
-    let extra = if on {
-        format!(
-            "[destinations.decisions]\nkind = \"discord\"\nchannel = \"{BOARD}\"\n\
-             [decisions]\ndestination = \"decisions\"\n"
-        )
-    } else {
-        String::new()
-    };
-    relay_hub(fake, &[], &extra)
+    fake.channel(BOARD_PARENT, 0, None);
+    fake.thread(BOARD_THREAD, BOARD_PARENT);
+    for room in [BOARD, BOARD_THREAD] {
+        fake.strict_edits(room);
+    }
+    relay_hub(fake, &[], &board_config(destination))
+}
+
+/// Points the board elsewhere (or turns it off) and applies the config.
+fn reload(hub: &TestHub, destination: Option<&str>) {
+    let file = hub.config_path();
+    let text = std::fs::read_to_string(&file).unwrap();
+    let start = text.find("[outgoing]").unwrap();
+    let end = text[start..]
+        .find("[jobs.")
+        .map_or(text.len(), |i| start + i);
+    let next = format!(
+        "{}{}\n{}",
+        &text[..start],
+        board_config(destination),
+        &text[end..]
+    );
+    hub.write_config(&next);
+    let out = hub.cli(&["config", "reload"]);
+    assert!(out.status.success(), "{out:?}");
 }
 
 fn open(lead: &mut LeadBridge, key: &str, title: &str, summary: &str) -> (String, bool) {
@@ -33,15 +73,25 @@ fn open(lead: &mut LeadBridge, key: &str, title: &str, summary: &str) -> (String
     }))
 }
 
+fn open_ok(lead: &mut LeadBridge, key: &str, title: &str, summary: &str) -> String {
+    let (said, error) = open(lead, key, title, summary);
+    assert!(!error, "{said}");
+    said
+}
+
 fn op(lead: &mut LeadBridge, input: &Value) -> String {
     let (said, error) = lead.tool(input);
     assert!(!error, "{said}");
     said
 }
 
-/// The board's messages by the bot, oldest first: (ID, content).
-fn shown(fake: &FakeDiscord) -> Vec<(String, String)> {
-    fake.bot_messages(BOARD)
+fn list(lead: &mut LeadBridge) -> String {
+    op(lead, &json!({ "op": "decisions" }))
+}
+
+/// The bot's messages in `room`, oldest first: (ID, content).
+fn shown(fake: &FakeDiscord, room: &str) -> Vec<(String, String)> {
+    fake.bot_messages(room)
         .iter()
         .map(|m| {
             (
@@ -56,26 +106,36 @@ fn link() -> String {
     format!("https://discord.com/channels/{GUILD}/{CH}/{ASKED}")
 }
 
+fn told(hub: &TestHub) -> Vec<Value> {
+    hub.events()
+        .into_iter()
+        .filter(|e| e["kind"] == "decision.replied")
+        .collect()
+}
+
 /// Without `[decisions]` nothing is posted and the ops refuse with how to turn it on.
 #[test]
 fn without_the_board_nothing_changes() {
     let fake = FakeDiscord::start();
-    let mut hub = board_hub(&fake, false);
+    let mut hub = board_hub(&fake, None);
     hub.start();
     ready(&hub);
     let (mut lead, _) = LeadBridge::connect(&hub);
     let (said, error) = open(&mut lead, "db", "Pick a database", "SQLite or Postgres");
-    assert!(error && said.contains("[decisions] destination"), "{said}");
-    let listed = op(&mut lead, &json!({ "op": "decisions" }));
+    assert!(
+        error && said.contains("[decisions] destination") && said.contains("nothing was kept"),
+        "{said}"
+    );
+    let listed = list(&mut lead);
     assert!(
         listed.contains("board is off") && listed.contains("no open decisions"),
         "{listed}"
     );
     let (said, error) = lead.tool(&json!({ "op": "decision.close", "key": "db" }));
     assert!(error && said.contains("no open decision db"), "{said}");
-    assert!(fake.creates().is_empty(), "{:?}", fake.creates());
-    assert!(fake.calls("DELETE", "/messages/").is_empty());
-    assert!(hub.events().iter().all(|e| e["kind"] != "decision.replied"));
+    assert_eq!(fake.creates().len(), 0);
+    assert_eq!(fake.calls("DELETE", "/messages/").len(), 0);
+    assert_eq!(told(&hub), Vec::<Value>::new());
     assert!(hub.stop().success());
 }
 
@@ -84,17 +144,22 @@ fn without_the_board_nothing_changes() {
 #[test]
 fn each_decision_is_one_message_kept_across_restarts() {
     let fake = FakeDiscord::start();
-    let mut hub = board_hub(&fake, true);
+    let mut hub = board_hub(&fake, Some(BOARD));
     hub.start();
     ready(&hub);
     let (mut lead, _) = LeadBridge::connect(&hub);
-    let said = open_ok(&mut lead, "db", "Pick a database", "SQLite or Postgres");
+    let said = open_ok(
+        &mut lead,
+        "db",
+        "Pick a database",
+        "SQLite or Postgres\nfor one host",
+    );
     assert!(said.contains("decision db opened"), "{said}");
-    let posts = shown(&fake);
+    let posts = shown(&fake, BOARD);
     assert_eq!(posts.len(), 1, "{posts:?}");
     let (db, body) = posts[0].clone();
     let head = format!(
-        "⏳ **Pick a database**\nSQLite or Postgres\n→ {}\n-# db · <t:",
+        "⏳ **Pick a database**\nSQLite or Postgres\nfor one host\n→ {}\n-# db · <t:",
         link()
     );
     assert!(
@@ -104,6 +169,11 @@ fn each_decision_is_one_message_kept_across_restarts() {
     let create = &fake.calls("POST", &format!("/channels/{BOARD}/messages"))[0];
     assert_eq!(create.body["allowed_mentions"]["parse"], json!([]));
 
+    // `[outgoing]` applies; a refused change keeps the message as it was.
+    let (said, error) = open(&mut lead, "db", "Pick a database", "TODO later");
+    assert!(error && said.contains("placeholder word"), "{said}");
+    assert_eq!(shown(&fake, BOARD)[0].1, body);
+
     // The same key edits the same message; another key is another message.
     let said = open_ok(
         &mut lead,
@@ -112,7 +182,7 @@ fn each_decision_is_one_message_kept_across_restarts() {
         "Postgres, @everyone agrees",
     );
     assert!(said.contains("decision db updated"), "{said}");
-    let posts = shown(&fake);
+    let posts = shown(&fake, BOARD);
     assert_eq!(posts.len(), 1, "{posts:?}");
     assert_eq!(posts[0].0, db);
     assert!(
@@ -123,7 +193,7 @@ fn each_decision_is_one_message_kept_across_restarts() {
     );
     assert_eq!(fake.calls("PATCH", &format!("/messages/{db}")).len(), 1);
     open_ok(&mut lead, "name", "Name the service", "Two candidates");
-    let posts = shown(&fake);
+    let posts = shown(&fake, BOARD);
     assert_eq!(posts.len(), 2, "{posts:?}");
     let name = posts[1].0.clone();
 
@@ -133,7 +203,7 @@ fn each_decision_is_one_message_kept_across_restarts() {
     hub.start();
     ready(&hub);
     let (mut lead, _) = LeadBridge::connect(&hub);
-    let listed = op(&mut lead, &json!({ "op": "decisions" }));
+    let listed = list(&mut lead);
     let lines: Vec<&str> = listed.lines().collect();
     assert_eq!(lines.len(), 2, "{listed}");
     assert!(
@@ -154,7 +224,7 @@ fn each_decision_is_one_message_kept_across_restarts() {
             .len(),
         1
     );
-    let posts = shown(&fake);
+    let posts = shown(&fake, BOARD);
     assert_eq!(posts.len(), 1, "{posts:?}");
     assert_eq!(posts[0].0, name);
     let (said, error) = lead.tool(&json!({ "op": "decision.close", "key": "db" }));
@@ -168,7 +238,7 @@ fn each_decision_is_one_message_kept_across_restarts() {
         "Name the service",
         "Three candidates now",
     );
-    let posts = shown(&fake);
+    let posts = shown(&fake, BOARD);
     assert_eq!(posts.len(), 1, "{posts:?}");
     assert_ne!(posts[0].0, name, "a new message");
     assert!(posts[0].1.contains("Three candidates now"), "{posts:?}");
@@ -177,98 +247,203 @@ fn each_decision_is_one_message_kept_across_restarts() {
     fake.remove(BOARD, &posts[0].0);
     let said = op(&mut lead, &json!({ "op": "decision.close", "key": "name" }));
     assert!(said.contains("decision name closed"), "{said}");
-    let listed = op(&mut lead, &json!({ "op": "decisions" }));
-    assert_eq!(listed, "no open decisions");
-    assert_eq!(shown(&fake), Vec::new());
+    assert_eq!(list(&mut lead), "no open decisions");
+    assert_eq!(shown(&fake, BOARD), Vec::new());
     assert!(hub.stop().success());
 }
 
-fn open_ok(lead: &mut LeadBridge, key: &str, title: &str, summary: &str) -> String {
-    let (said, error) = open(lead, key, title, summary);
-    assert!(!error, "{said}");
-    said
-}
-
-/// A create whose outcome is unknown is found in the room's history before any other create: the
-/// decision ends up with one message.
+/// A create whose outcome is unknown stays in doubt until the room's history is read, and is then
+/// found there: the decision ends up with one message, edited, never a second one.
 #[test]
 fn a_post_in_doubt_is_found_again_not_posted_twice() {
     let fake = FakeDiscord::start();
-    let mut hub = board_hub(&fake, true);
+    let mut hub = board_hub(&fake, Some(BOARD));
     hub.start();
     ready(&hub);
     let (mut lead, _) = LeadBridge::connect(&hub);
     // Every attempt of the create posts it and then fails: the hub cannot tell.
     fake.script_in(BOARD, &[500, 500, 500, 500]);
+    let history = fake.hold_history(BOARD);
     let (said, error) = open(&mut lead, "db", "Pick a database", "SQLite or Postgres");
     assert!(error && said.contains("may have been posted"), "{said}");
-    let listed = op(&mut lead, &json!({ "op": "decisions" }));
+    let listed = list(&mut lead);
     assert!(listed.contains("in doubt"), "{listed}");
-    hub.until(WAIT, || {
-        let listed = op(&mut lead, &json!({ "op": "decisions" }));
-        (!listed.contains("in doubt") && !listed.contains("not posted")).then_some(())
-    });
-    let posts = shown(&fake);
+    let posts = shown(&fake, BOARD);
     assert_eq!(posts.len(), 1, "{posts:?}");
-    assert!(posts[0].1.contains("-# db · "), "{posts:?}");
-    let reads = fake.calls("GET", &format!("/channels/{BOARD}/messages"));
-    assert!(!reads.is_empty(), "the history was read");
+    drop(history);
+    hub.until(WAIT, || {
+        let listed = list(&mut lead);
+        (!listed.contains("in doubt") && !listed.contains("not ")).then_some(())
+    });
+    assert_eq!(shown(&fake, BOARD).len(), 1, "{:?}", shown(&fake, BOARD));
+    assert_eq!(
+        fake.calls("PATCH", &format!("/messages/{}", posts[0].0))
+            .len(),
+        1,
+        "the message found is the one kept"
+    );
     let said = op(&mut lead, &json!({ "op": "decision.close", "key": "db" }));
     assert!(said.contains("closed"), "{said}");
-    assert_eq!(shown(&fake), Vec::new());
+    assert_eq!(shown(&fake, BOARD), Vec::new());
     assert!(hub.stop().success());
 }
 
-/// The owner writing where a decision was asked marks its message and tells Cataly once; the
-/// decision stays open until Cataly closes it, and opening it again watches again.
+/// A history the bot may not read leaves a post in doubt as it is: nothing is posted again, and
+/// closing it forgets it, telling that its message could not be reached.
+#[test]
+fn an_unreadable_history_never_counts_as_absence() {
+    let fake = FakeDiscord::start();
+    let mut hub = board_hub(&fake, Some(BOARD));
+    hub.start();
+    ready(&hub);
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    fake.script_in(BOARD, &[500, 500, 500, 500]);
+    fake.deny(BOARD, 50_013);
+    let (said, error) = open(&mut lead, "db", "Pick a database", "SQLite or Postgres");
+    assert!(error && said.contains("may have been posted"), "{said}");
+    let listed = hub.until(WAIT, || {
+        let listed = list(&mut lead);
+        listed.contains("last try: HTTP 403").then_some(listed)
+    });
+    assert!(listed.contains("in doubt"), "{listed}");
+    let creates = fake.calls("POST", &format!("/channels/{BOARD}/messages"));
+    assert_eq!(creates.len(), 4, "the one create's attempts only");
+    let said = op(&mut lead, &json!({ "op": "decision.close", "key": "db" }));
+    assert!(
+        said.contains("decision db closed") && said.contains("could not be reached"),
+        "{said}"
+    );
+    assert_eq!(fake.calls("DELETE", "/messages/").len(), 0);
+    assert_eq!(shown(&fake, BOARD).len(), 1);
+    assert!(hub.stop().success());
+}
+
+/// The owner writing where a decision was asked marks its message and tells Cataly once, naming the
+/// room he wrote in; it stays open until Cataly closes it, and opening it again watches again.
 #[test]
 fn the_owner_writing_where_it_was_asked_marks_it_and_tells_cataly() {
     let fake = FakeDiscord::start();
-    let mut hub = board_hub(&fake, true);
+    // The thread started from the linked message takes its ID.
+    fake.thread(ASKED, CH);
+    let mut hub = board_hub(&fake, Some(BOARD));
     hub.start();
     ready(&hub);
     let (mut lead, _) = LeadBridge::connect(&hub);
     open_ok(&mut lead, "db", "Pick a database", "SQLite or Postgres");
-    assert!(!shown(&fake)[0].1.contains('💬'));
+    assert!(!shown(&fake, BOARD)[0].1.contains('💬'));
     fake.say(FakeDiscord::message(
-        CH,
-        800_000_000_000_000_502,
+        ASKED,
+        fresh_id(1),
         OWNER,
         "Postgres, please",
     ));
-    wait_handed(&hub, "800000000000000502");
     let marked = hub.until(WAIT, || {
-        let posts = shown(&fake);
-        posts
+        shown(&fake, BOARD)
             .first()
             .filter(|(_, body)| body.contains("\n💬 질문한 곳에 새 글 <t:"))
             .cloned()
     });
     assert!(marked.1.ends_with("부터 대기"), "{marked:?}");
-    let told: Vec<Value> = hub
-        .events()
-        .into_iter()
-        .filter(|e| e["kind"] == "decision.replied")
-        .collect();
-    assert_eq!(told.len(), 1, "{told:?}");
-    assert_eq!(told[0]["urgent"], false);
-    let text = told[0]["text"].as_str().unwrap();
+    let events = told(&hub);
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0]["urgent"], false);
+    let text = events[0]["text"].as_str().unwrap();
     assert!(
-        text.contains(&format!("the owner wrote in discord:{CH}"))
+        text.contains(&format!("the owner wrote in discord:{ASKED} "))
             && text.contains("decision db (Pick a database)")
             && text.contains("decision.close"),
         "{text}"
     );
-    let listed = op(&mut lead, &json!({ "op": "decisions" }));
+    let listed = list(&mut lead);
     assert!(listed.contains("the owner wrote there at"), "{listed}");
-    // Opened again: asked again, so the mark goes until he writes again.
+
+    // Opened again: asked again, so the mark goes until he writes again, here in the room.
     open_ok(
         &mut lead,
         "db",
         "Pick a database",
         "Still SQLite or Postgres",
     );
-    assert!(!shown(&fake)[0].1.contains('💬'), "{:?}", shown(&fake));
-    assert_eq!(fake.bot_messages(BOARD)[0]["author"]["id"], BOT);
+    assert!(
+        !shown(&fake, BOARD)[0].1.contains('💬'),
+        "{:?}",
+        shown(&fake, BOARD)
+    );
+    fake.say(FakeDiscord::message(CH, fresh_id(2), OWNER, "Postgres"));
+    let events = hub.until(WAIT, || {
+        let events = told(&hub);
+        (events.len() == 2).then_some(events)
+    });
+    let text = events[1]["text"].as_str().unwrap();
+    assert!(
+        text.contains(&format!("the owner wrote in discord:{CH} ")),
+        "{text}"
+    );
+    hub.until(WAIT, || {
+        shown(&fake, BOARD)[0].1.contains('💬').then_some(())
+    });
+    assert!(hub.stop().success());
+}
+
+/// A board in a thread Discord archived is opened again to edit its message; a board moved to
+/// another room takes its messages along; a board turned off leaves its decisions as they are.
+#[test]
+fn the_board_follows_its_room_and_rests_while_off() {
+    let fake = FakeDiscord::start();
+    let mut hub = board_hub(&fake, Some(BOARD_THREAD));
+    hub.start();
+    ready(&hub);
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    open_ok(&mut lead, "db", "Pick a database", "SQLite or Postgres");
+    let posts = shown(&fake, BOARD_THREAD);
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    let first = posts[0].0.clone();
+
+    fake.archive(BOARD_THREAD);
+    open_ok(
+        &mut lead,
+        "db",
+        "Pick a database",
+        "Postgres for several hosts",
+    );
+    let thread = format!("/channels/{BOARD_THREAD}");
+    let reopened: Vec<_> = fake
+        .calls("PATCH", &thread)
+        .into_iter()
+        .filter(|c| c.path == thread)
+        .collect();
+    assert_eq!(reopened.len(), 1, "{reopened:?}");
+    assert_eq!(reopened[0].body["archived"], false);
+    let posts = shown(&fake, BOARD_THREAD);
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert_eq!(posts[0].0, first);
+    assert!(
+        posts[0].1.contains("Postgres for several hosts"),
+        "{posts:?}"
+    );
+
+    reload(&hub, Some(BOARD));
+    open_ok(&mut lead, "db", "Pick a database", "Postgres, decided soon");
+    assert_eq!(shown(&fake, BOARD_THREAD), Vec::new());
+    let posts = shown(&fake, BOARD);
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    assert!(posts[0].1.contains("Postgres, decided soon"), "{posts:?}");
+
+    reload(&hub, None);
+    let (said, error) = lead.tool(&json!({ "op": "decision.close", "key": "db" }));
+    assert!(
+        error && said.contains("board is off") && said.contains("left as they are"),
+        "{said}"
+    );
+    let listed = list(&mut lead);
+    assert!(
+        listed.contains("board is off") && listed.contains("- db: Pick a database"),
+        "{listed}"
+    );
+    assert_eq!(shown(&fake, BOARD).len(), 1);
+    assert_eq!(
+        fake.calls("DELETE", &format!("/channels/{BOARD}/")).len(),
+        0
+    );
     assert!(hub.stop().success());
 }

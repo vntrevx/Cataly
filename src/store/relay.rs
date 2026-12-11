@@ -1539,28 +1539,30 @@ impl Reads {
         )
     }
 
-    /// When the owner first wrote in one of `rooms` after `since_ms`, whoever his message was handed
-    /// to (Cataly or a work session): the decisions board marks a decision asked there answered.
-    pub(crate) fn owner_wrote_since(
+    /// The owner's messages in one of `rooms` handed on after `since_ms`, to Cataly or a work
+    /// session, as `(room, message)`; his stop words and Superkit commands are left out. A message
+    /// handed on late may have been written earlier: the decisions board tells by its ID.
+    pub(crate) fn owner_messages_since(
         &self,
         relay: &str,
         rooms: &[String],
         since_ms: i64,
-    ) -> rusqlite::Result<Option<i64>> {
-        let mut first: Option<i64> = None;
+    ) -> rusqlite::Result<Vec<(String, String)>> {
+        let mut statement = self.0.prepare_cached(
+            "SELECT room, message FROM handoffs WHERE relay = ?1 AND room = ?2 \
+             AND created_ms > ?3 AND target NOT IN (?4, ?5)",
+        )?;
+        let mut out = Vec::new();
         for room in rooms {
-            let at: Option<i64> = self.0.query_row(
-                "SELECT MIN(created_ms) FROM handoffs WHERE relay = ?1 AND room = ?2 \
-                 AND created_ms > ?3",
-                params![relay, room, since_ms],
-                |r| r.get(0),
+            let rows = statement.query_map(
+                params![relay, room, since_ms, STOP_TARGET, SUPERKIT_TARGET],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            first = match (first, at) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (a, b) => a.or(b),
-            };
+            for row in rows {
+                out.push(row?);
+            }
         }
-        Ok(first)
+        Ok(out)
     }
 
     /// Original transcripts of recently delivered requests, restricted to proven retired leads.

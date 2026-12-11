@@ -1215,9 +1215,9 @@ destination = "decisions"
 ```
 
 Cataly's tool keeps it, as its guidance says: when Cataly asks you something only you can decide,
-it opens a decision in the same turn (`decision.open`: a key, a title, a short summary and the
-message it links), and it closes it (`decision.close`) in the turn you decide. Each decision is
-one message:
+it opens a decision in the same turn (`decision.open`: a key, a title, a summary of a line or
+two and the message it links), and it closes it (`decision.close`) in the turn you decide. Each
+decision is one message:
 
 ```text
 ⏳ **Which database for the new service**
@@ -1228,24 +1228,37 @@ SQLite is enough for one host; Postgres if it will run on several.
 
 The last line shows its key and how long it has waited (as Discord shows a time, in your zone; in
 English with `[hub] language = "en"`). The link goes to the message the decision links, built by
-the hub. Mentions in a decision never ping. Opening a decision again under its key edits the same
-message; closing it deletes the message. Cataly's `decisions` op lists the open ones.
+the hub from that message's room (`@me` for a direct message). Mentions in a decision never ping,
+secrets in its title and summary are masked as in answers, a key that reads as a secret is
+refused, and `[outgoing]` checks apply. Opening a decision again under its key edits the same
+message; closing it deletes the message. Cataly's `decisions` op lists the open ones, with why a
+message is not up to date when it is not.
 
 The hub never closes a decision itself. When you write in the room where a decision was asked
 (the room of its linked message, or the room Cataly names, and the thread started from that
-message) after it was opened, the message gets a line `💬 질문한 곳에 새 글 <time>` (`💬 the owner
-wrote there`) and Cataly is told once with a quiet `[event decision.replied]`; whether your words
-settle it is Cataly's call. It is checked every 15 seconds.
+message) after it was opened or last changed, the message gets a line `💬 질문한 곳에 새 글
+<time>` (`💬 the owner wrote there`) and Cataly is told once with a quiet `[event
+decision.replied]` naming the room you wrote in; whether your words settle it is Cataly's call.
+What counts is when you wrote, from the message's Discord ID, so a message written before the
+question and handed on later is not taken for an answer; stop words and Superkit commands are not
+answers. It is checked every 15 seconds.
 
 Open decisions are kept in the store (coordination documents of kind `decision`), so they stay
 across hub restarts and updates. The store is the record, not the room: a message you delete by
-hand comes back at the decision's next change, and closing a decision whose message is gone
-just forgets it. A message that could not be posted or edited is tried again within a minute or
-two. After a post whose outcome is unknown, the hub looks for it among the bot's last 100
-messages in the room before posting again; a history it cannot read is never taken for absence.
-Changing `destination` moves each open decision's message to the new room at its next change. At
-most 50 decisions are open at once; a title is cut to 100 characters and a summary takes at most
-1000.
+hand comes back at the decision's next change, and closing a decision whose message is gone just
+forgets it. A message that could not be posted or edited is tried again a minute later. After a
+post whose outcome is unknown, the hub looks for it among the bot's messages in the room (by the
+key on their last line), reading the history back to when it was sent, up to 2000 messages,
+before posting again; a history it cannot read, or not that far back, is never taken for absence.
+A board in a thread Discord archived is opened again to edit or delete its messages. Changing
+`destination` moves each open decision's message to the new room at its next change. When the
+room is gone or the bot may no longer reach it, closing a decision forgets it and says its
+message, if still there, is left for you to delete. At most 50 decisions are open at once; a
+title is cut to 100 characters and a summary takes at most 1000, with room kept for the answer
+line.
+
+With the board off (`destination` removed or `""`), kept decisions are left as they are: not
+watched, changed or deleted, and `decision.close` refuses; turning it on again picks them up.
 
 With the board on, the ops panel's 👥 line shows the open decisions beside the unanswered
 messages (`결정 대기 2`, `Open decisions 2`).
