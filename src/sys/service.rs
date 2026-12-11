@@ -154,9 +154,9 @@ fn systemd_escape(text: &str, quoted: bool) -> String {
     out
 }
 
-/// Text for a property list string.
+/// Text for an XML 1.0 property list string. Preserve carriage returns across XML normalization.
 #[cfg(unix)]
-fn xml_escape(text: &str) -> String {
+fn xml_escape(text: &str, field: &str) -> Result<String, String> {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
@@ -164,17 +164,29 @@ fn xml_escape(text: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
-            c => out.push(c),
+            '\r' => out.push_str("&#13;"),
+            '\t' | '\n' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'.. => {
+                out.push(c);
+            }
+            _ => {
+                return Err(format!(
+                    "{field} contains a character not allowed in a launchd plist"
+                ));
+            }
         }
     }
-    out
+    Ok(out)
 }
 
 /// The unit or agent text for `unit`.
 #[cfg(unix)]
 pub(crate) fn definition(unit: &Unit<'_>) -> Result<String, String> {
     let bun = if cfg!(target_os = "macos") {
-        Some(service_bun(std::env::var_os("PATH").as_deref())?)
+        Some(service_bun(
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os("HOME").as_deref().map(Path::new),
+            &[Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")],
+        )?)
     } else {
         None
     };
@@ -182,9 +194,30 @@ pub(crate) fn definition(unit: &Unit<'_>) -> Result<String, String> {
 }
 
 #[cfg(unix)]
-fn service_bun(path: Option<&std::ffi::OsStr>) -> Result<PathBuf, String> {
+fn service_bun(
+    path: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+    system_dirs: &[&Path],
+) -> Result<PathBuf, String> {
+    // A self-update inherits the old agent's PATH, which may predate the Bun installation.
+    let user_dir = home
+        .filter(|home| home.is_absolute())
+        .map(|home| home.join(".bun/bin"));
     let bun = crate::omp::resolve_with_path("bun", path)
-        .ok_or("Bun is required for the macOS service; install it and put it on PATH")?;
+        .or_else(|| {
+            user_dir
+                .as_deref()
+                .into_iter()
+                .chain(system_dirs.iter().copied())
+                .find_map(|dir| {
+                    let path = std::env::join_paths([dir]).ok()?;
+                    crate::omp::resolve_with_path("bun", Some(&path))
+                })
+        })
+        .ok_or(concat!(
+            "Bun is required for the macOS service; install Bun, or run ",
+            "`cataly service refresh` from a terminal with Bun on PATH"
+        ))?;
     std::path::absolute(&bun).map_err(|e| format!("Bun path: {e}"))
 }
 
@@ -215,11 +248,19 @@ fn definition_with_env(
             .map_err(|_| format!("{name} is not valid UTF-8; user service paths must be UTF-8"))
     });
     if let Some(bun) = bun {
-        let bun = xml_escape(bun.to_str().ok_or("the Bun path is not valid UTF-8")?);
-        let exe = xml_escape(&unit.command.display().to_string());
-        let env_file = xml_escape(&unit.env_file.display().to_string());
-        let path = xml_escape(unit.path);
-        let script = xml_escape(BUN_LAUNCHER);
+        let dirs: Vec<_> = std::env::split_paths(unit.path).collect();
+        let launch_path = path_line(dirs.iter().map(PathBuf::as_path).chain(bun.parent()));
+        let bun = xml_escape(
+            bun.to_str().ok_or("the Bun path is not valid UTF-8")?,
+            "Bun path",
+        )?;
+        let exe = xml_escape(&unit.command.display().to_string(), "Cataly path")?;
+        let env_file = xml_escape(
+            &unit.env_file.display().to_string(),
+            "Service environment file path",
+        )?;
+        let path = xml_escape(&launch_path, "PATH")?;
+        let script = xml_escape(BUN_LAUNCHER, "Bun launcher")?;
         let mut text = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -233,7 +274,7 @@ fn definition_with_env(
             let _ = write!(
                 text,
                 "<key>{name}</key><string>{}</string>",
-                xml_escape(&value)
+                xml_escape(&value, name)?
             );
         }
         text.push_str(
@@ -662,16 +703,15 @@ mod tests {
     fn definition_restarts_after_failure_with_path_and_keys() {
         let line = path_line([Path::new("/h/.bun/bin"), Path::new("/opt/homebrew/bin")]);
         let env_file = Path::new("/h/.config/cataly/secrets/service.env");
-        let text = definition(&unit(&line, env_file)).unwrap();
+        let bun = cfg!(target_os = "macos").then(|| Path::new("/h/.bun/bin/bun"));
+        let text = definition_with_env(&unit(&line, env_file), bun, |_| None).unwrap();
         if cfg!(target_os = "macos") {
             assert!(text.contains(
                 "<string>/h/.config/cataly/secrets/service.env</string><string>/h/.local/bin/cataly</string></array>"
             ));
-            let bun = service_bun(std::env::var_os("PATH").as_deref()).unwrap();
-            assert!(text.contains(&format!(
-                "<key>ProgramArguments</key><array><string>{}</string><string>--no-env-file</string>",
-                xml_escape(bun.to_str().unwrap())
-            )));
+            assert!(text.contains(
+                "<key>ProgramArguments</key><array><string>/h/.bun/bin/bun</string><string>--no-env-file</string>"
+            ));
             assert!(text.contains(
                 "<key>PATH</key><string>/h/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>"
             ));
@@ -795,10 +835,59 @@ mod tests {
     }
 
     #[test]
-    fn the_macos_service_requires_bun_on_path() {
+    fn the_macos_service_requires_an_executable_bun() {
         let dir = scratch("service-no-bun");
-        let error = service_bun(Some(dir.as_os_str())).unwrap_err();
+        let user_bin = dir.join(".bun/bin");
+        std::fs::create_dir_all(&user_bin).unwrap();
+        std::fs::write(user_bin.join("bun"), b"not executable").unwrap();
+        let error = service_bun(None, Some(&dir), &[]).unwrap_err();
         assert!(error.contains("Bun is required"), "{error}");
+    }
+
+    #[test]
+    fn launchd_finds_bun_installed_after_the_old_agent() {
+        let dir = scratch("service-legacy-path");
+        let user_bin = dir.join(".bun/bin");
+        let homebrew_bin = dir.join("homebrew/bin");
+        let legacy_bin = dir.join("old path");
+        for bin in [&user_bin, &homebrew_bin, &legacy_bin] {
+            std::fs::create_dir_all(bin).unwrap();
+        }
+        let legacy_path = Some(legacy_bin.as_os_str());
+        let homebrew = &[homebrew_bin.as_path()];
+        let homebrew_bun = homebrew_bin.join("bun");
+        let user_bun = user_bin.join("bun");
+        let path_bun = legacy_bin.join("bun");
+        for (candidate, home) in [
+            (&homebrew_bun, Path::new("relative")),
+            (&user_bun, &*dir),
+            (&path_bun, &*dir),
+        ] {
+            std::fs::write(candidate, b"").unwrap();
+            make_executable(candidate);
+            assert_eq!(
+                service_bun(legacy_path, Some(home), homebrew).unwrap(),
+                *candidate
+            );
+        }
+
+        let path = legacy_bin.to_str().unwrap();
+        let unit = unit(path, Path::new("/h/service.env"));
+        let text = definition_with_env(&unit, Some(&user_bun), |_| None).unwrap();
+        let user_bin = user_bin.to_str().unwrap();
+        assert!(text.contains(&format!("<array><string>{user_bin}/bun</string>")));
+        assert!(text.contains(&format!("<key>PATH</key><string>{path}:{user_bin}:")));
+    }
+
+    #[test]
+    fn launchd_refuses_bun_paths_that_would_make_an_invalid_plist() {
+        let unit = unit("/bin", Path::new("/h/service.env"));
+        for bun in ["/h/invalid\u{1}/bun", "/h/invalid\u{ffff}/bun"] {
+            let error = definition_with_env(&unit, Some(Path::new(bun)), |_| None).unwrap_err();
+            assert!(error.starts_with("Bun path"), "{error}");
+        }
+        let text = definition_with_env(&unit, Some(Path::new("/h/a\rb/bun")), |_| None).unwrap();
+        assert!(text.contains("<array><string>/h/a&#13;b/bun</string>"));
     }
 
     #[cfg(target_os = "macos")]

@@ -161,7 +161,8 @@ bun add --global cataly
 signature, and puts `cataly` in `~/.local/bin`. npm and Bun install the same
 binary from the `cataly` package.
 
-**macOS:** The optional [login service](docs/config.md#cataly-service-enable) requires Bun on `PATH`.
+**macOS:** The optional [login service](docs/config.md#cataly-service-enable) requires Bun, installed
+in its default location, through Homebrew, or on `PATH`.
 If a headless session needs Accessibility or Screen Recording, macOS checks Bun's permissions.
 You can run `cataly hub` in your terminal without installing the service.
 

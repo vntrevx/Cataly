@@ -230,9 +230,10 @@ an agent only when it is bootstrapped. When launchd refuses the rewritten agent,
 previous one back, bootstraps it and fails with launchd's message; if that one is refused too, the
 message says the service is not loaded and gives the `launchctl bootstrap` command that loads it.
 
-On macOS, install Bun and put it on `PATH` before enabling or refreshing the service. The launchd
-agent starts Bun at the absolute path found then. Bun runs the installed Cataly binary and brings
-its exit status back to launchd. If you move Bun, run `cataly service refresh` to record its new path.
+On macOS, install Bun before enabling or refreshing the service. Cataly looks on `PATH`, then in
+`~/.bun/bin` and the standard Homebrew locations. The launchd agent starts Bun at the absolute path
+found then. Bun runs the installed Cataly binary and brings its exit status back to launchd. If you
+move Bun to a custom location, run `cataly service refresh` from a terminal with Bun on `PATH`.
 
 macOS checks Bun's permissions when a headless OMP launched by this service uses Accessibility or
 Screen Recording. If macOS asks for either permission, grant it to Bun in System Settings only if
