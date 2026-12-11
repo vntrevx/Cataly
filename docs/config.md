@@ -1088,7 +1088,7 @@ lines; the panel words them, in `[hub] language`, and the event log keeps them a
 | `alerts.backup` | boolean | `true` | | Post when a backup is refused (`backup.refused`). |
 | `alerts.github` | boolean | `true` | | Post GitHub news: `github.pr`, `github.notification`, `pr.feedback`, `pr.check_failed`, `pr.merged`. |
 | `alerts.mail` | boolean | `true` | | Post new items of an `items` job, such as a mail watch (`items.new`). |
-| `accounts` | table of strings | `{}` | keys: an account's email (any letter case) or OMP's account ID; values: 1–32 characters on one line | A name for an account, shown beside its provider where the provider has more than one account. |
+| `accounts` | table of strings | `{}` | keys: an account's email (compared in lower case) or OMP's account ID; values: 1–32 characters on one line | A name for an account, shown beside its provider where the provider has more than one account. |
 
 **The panel** is one Discord [Components V2](https://discord.com/developers/docs/components/reference)
 message: created once with its banner, pinned when the bot may pin (the Pin Messages or
@@ -1186,10 +1186,11 @@ provider shares that part); else `#` and its place in OMP's list, for an account
 email. A name follows its account when OMP lists the accounts in another order. Names that still
 meet get the account's place beside them (`private #1`, `private #2`); those marks and the `#`
 fallback do depend on OMP's order. A login OMP dropped (`quota.login_expired`) of a reported
-account takes that account's name; logins are matched to accounts by account ID, or by email when
-one side has no ID. Dropped logins of an account OMP no longer reports (the other of two
-subscriptions, say) are named from its `accounts` entry or email when the provider has another
-account, reported or dropped; one with neither has no name.
+account takes that account's name. A login is of the account its account ID names; one without an
+ID, or whose ID names none, is of the one account with its email and no other ID, and a login
+that could be of two accounts has no name. Dropped logins of an account OMP no longer reports (the
+other of two subscriptions, say) are named from its `accounts` entry or email when the provider
+has another account, reported or dropped; one with neither has no name.
 The panel shows at most six usage lines and counts the rest. `omp usage --json` shows each
 account's `metadata.email` and `metadata.accountId`.
 

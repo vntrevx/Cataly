@@ -61,18 +61,7 @@ impl Identity {
         }
     }
 
-    /// Whether two descriptions are of one account: the same account ID when both have one (OMP
-    /// tells accounts apart by it, and one email can have two, such as a personal plan and a
-    /// team's), else the same email in any letter case.
-    fn same(&self, other: &Self) -> bool {
-        match (&self.id, &other.id, &self.email, &other.email) {
-            (Some(a), Some(b), _, _) => a == b,
-            (_, _, Some(a), Some(b)) => same_email(a, b),
-            _ => false,
-        }
-    }
-
-    /// The `[ops.accounts]` name set for this account: by its email (in any letter case) first,
+    /// The `[ops.accounts]` name set for this account: by its email (compared in lower case) first,
     /// then by OMP's account identifier.
     fn alias<'a>(&self, aliases: &'a BTreeMap<String, String>) -> Option<&'a str> {
         let email = self
@@ -202,32 +191,12 @@ impl Usage {
                 .iter()
                 .filter(|a| a.provider == provider)
                 .collect();
-            // Each dropped login: the reported account it is of, when exactly one is, else the
-            // group of dropped logins of its own account.
-            let mut of_reported: Vec<(&ExpiredLogin, &Account)> = Vec::new();
-            let mut unreported: Vec<Vec<&ExpiredLogin>> = Vec::new();
-            for l in self
-                .expired_logins
-                .iter()
-                .filter(|l| l.provider == provider)
-            {
-                let owners: Vec<&&Account> = reported
+            let (of_reported, unreported) = dropped_accounts(
+                &reported,
+                self.expired_logins
                     .iter()
-                    .filter(|a| a.identity.same(&l.identity))
-                    .collect();
-                match owners.as_slice() {
-                    [owner] => of_reported.push((l, owner)),
-                    [] => match unreported
-                        .iter_mut()
-                        .find(|group| group.iter().any(|g| g.identity.same(&l.identity)))
-                    {
-                        Some(group) => group.push(l),
-                        None => unreported.push(vec![l]),
-                    },
-                    // One email on two reported accounts and no ID to choose: no name.
-                    _ => {}
-                }
-            }
+                    .filter(|l| l.provider == provider),
+            );
             if reported.len() + unreported.len() < 2 {
                 continue;
             }
@@ -237,8 +206,7 @@ impl Usage {
                 .chain(
                     unreported
                         .iter()
-                        .filter_map(|group| group.first())
-                        .map(|l| (Member::Login(l.id), &l.identity)),
+                        .filter_map(|(who, group)| Some((Member::Login(group.first()?.id), who))),
                 )
                 .collect();
             let shown = member_names(&members, aliases);
@@ -252,7 +220,7 @@ impl Usage {
                         }
                     }
                     Member::Login(_) => {
-                        let group = groups.next().into_iter().flatten();
+                        let group = groups.next().into_iter().flat_map(|(_, group)| group);
                         if let Some(name) = name {
                             for l in group {
                                 names
@@ -272,6 +240,79 @@ impl Usage {
         }
         names
     }
+}
+
+/// One provider's dropped logins, sorted: those of exactly one reported account, with it; and
+/// the rest by account, each account with what its logins tell of it (an ID, an email). A login
+/// is of the account its account ID names; one without an ID, or whose ID names none, is of the
+/// one account with its email and no other ID. A login that could be of more than one account is
+/// in neither list.
+#[allow(clippy::type_complexity)]
+fn dropped_accounts<'a>(
+    reported: &[&'a Account],
+    logins: impl Iterator<Item = &'a ExpiredLogin>,
+) -> (
+    Vec<(&'a ExpiredLogin, &'a Account)>,
+    Vec<(Identity, Vec<&'a ExpiredLogin>)>,
+) {
+    // Whether `who` (an account, or what a group knows of one) may be the account of `l`.
+    fn fits(who: &Identity, l: &Identity) -> Option<bool> {
+        match (&who.id, &l.id) {
+            (Some(a), Some(b)) if a == b => Some(true),
+            (Some(_), Some(_)) => None,
+            _ => matches!((&who.email, &l.email), (Some(a), Some(b)) if same_email(a, b))
+                .then_some(false),
+        }
+    }
+    // The one candidate an exact ID names, else the one an email names; `Err` when several.
+    fn pick<T>(candidates: Vec<(T, bool)>) -> Result<Option<T>, ()> {
+        let (by_id, by_email): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|(_, id)| *id);
+        let mut one = if by_id.is_empty() { by_email } else { by_id };
+        match one.len() {
+            0 => Ok(None),
+            1 => Ok(one.pop().map(|(c, _)| c)),
+            _ => Err(()),
+        }
+    }
+    let mut of_reported = Vec::new();
+    let mut unreported: Vec<(Identity, Vec<&ExpiredLogin>)> = Vec::new();
+    // Logins with an ID first, so a login without one meets every account an ID makes.
+    let mut logins: Vec<&ExpiredLogin> = logins.collect();
+    logins.sort_by_key(|l| l.identity.id.is_none());
+    for l in logins {
+        let owner = pick(
+            reported
+                .iter()
+                .filter_map(|a| fits(&a.identity, &l.identity).map(|id| (*a, id)))
+                .collect(),
+        );
+        match owner {
+            Ok(Some(account)) => of_reported.push((l, account)),
+            Err(()) => {}
+            Ok(None) => {
+                let group = pick(
+                    unreported
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, (who, _))| fits(who, &l.identity).map(|id| (i, id)))
+                        .collect(),
+                );
+                match group {
+                    Ok(Some(i)) => {
+                        if let Some((who, group)) = unreported.get_mut(i) {
+                            if who.email.is_none() {
+                                who.email.clone_from(&l.identity.email);
+                            }
+                            group.push(l);
+                        }
+                    }
+                    Ok(None) => unreported.push((l.identity.clone(), vec![l])),
+                    Err(()) => {}
+                }
+            }
+        }
+    }
+    (of_reported, unreported)
 }
 
 /// The names of one provider's accounts and dropped logins, as [`Usage::account_names`] says.
@@ -943,7 +984,7 @@ pub(crate) mod tests {
                 ("anthropic#3/anthropic:5h".into(), some("owner")),
             ]
         );
-        // An alias by email (any letter case) or by account ID wins; one for a single account
+        // An alias by email (compared in lower case) or by account ID wins; one for a single account
         // shows nothing.
         let aliases = [
             ("Owner.Private@example.com", "private"),
@@ -1024,8 +1065,8 @@ pub(crate) mod tests {
             shown,
             [some("work #1 #1"), some("work #2"), some("work #1 #3")]
         );
-        // An email alias wins over an account ID alias of the same account; any letter case of
-        // the email matches, beyond ASCII too.
+        // An email alias wins over an account ID alias of the same account; the email is compared
+        // in lower case, beyond ASCII too.
         assert_eq!(
             names(&usage, &[("a-1", "by id"), ("A@example.com", "by email")])[0].1,
             some("by email")
@@ -1157,6 +1198,68 @@ pub(crate) mod tests {
             });
             let names = usage.account_names(&aliases);
             assert_eq!(names.of_login(&usage.expired_logins[0]), Some("team"));
+        }
+        // Of two reports with one email, only one has an ID: a login with that ID is its account.
+        let mut half = parse_usage(
+            br#"{"reports":[
+              {"provider":"anthropic","limits":[],"metadata":{"email":"me@example.com","accountId":"A"}},
+              {"provider":"anthropic","limits":[],"metadata":{"email":"me@example.com"}}]}"#,
+        )
+        .unwrap();
+        half.expired_logins.push(ExpiredLogin {
+            identity: Identity {
+                email: Some("me@example.com".into()),
+                id: Some("A".into()),
+            },
+            ..dropped("")
+        });
+        let ids = BTreeMap::from([("A".to_string(), "personal".to_string())]);
+        assert_eq!(
+            half.account_names(&ids).of_login(&half.expired_logins[0]),
+            Some("personal")
+        );
+        // Unreported rows of one email: IDs A and B are two accounts, and a row without an ID
+        // could be either, so it has no name; in either order.
+        let aliases = BTreeMap::from([
+            ("A".to_string(), "personal".to_string()),
+            ("B".to_string(), "work".to_string()),
+        ]);
+        let row = |id: u64, account: Option<&str>| ExpiredLogin {
+            id,
+            identity: Identity {
+                email: Some("same@example.com".into()),
+                id: account.map(str::to_string),
+            },
+            ..dropped("")
+        };
+        for rows in [
+            [row(1, Some("A")), row(2, None), row(3, Some("B"))],
+            [row(3, Some("B")), row(2, None), row(1, Some("A"))],
+        ] {
+            let mut usage = accounts(&[("anthropic", Some("me@example.com"), "a-1")]);
+            usage.expired_logins.extend(rows);
+            let names = usage.account_names(&aliases);
+            let by_id = |id: u64| {
+                let l = usage.expired_logins.iter().find(|l| l.id == id).unwrap();
+                names.of_login(l).map(str::to_string)
+            };
+            assert_eq!(
+                [by_id(1), by_id(2), by_id(3)],
+                [Some("personal".into()), None, Some("work".into())]
+            );
+        }
+        // Rows of one account, one with the ID an alias names: both take the alias, in either
+        // order.
+        for rows in [
+            [row(1, None), row(2, Some("B"))],
+            [row(2, Some("B")), row(1, None)],
+        ] {
+            let mut usage = accounts(&[("anthropic", Some("me@example.com"), "a-1")]);
+            usage.expired_logins.extend(rows);
+            let names = usage.account_names(&aliases);
+            for l in &usage.expired_logins {
+                assert_eq!(names.of_login(l), Some("work"), "{l:?}");
+            }
         }
         // Two dropped rows of one unreported account share its name, unmarked.
         let mut rows = accounts(&[("anthropic", Some("me@example.com"), "a-1")]);
