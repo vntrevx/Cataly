@@ -563,9 +563,14 @@ export class Bridge {
 			this.pi.setThinkingLevel(c.thinking as Parameters<ExtensionAPI["setThinkingLevel"]>[0]);
 			return this.liveModelFacts(ctx);
 		}
-		if (c.op === "goal") {
+		if (c.op === "goal" || c.op === "resume_paused_goal") {
 			if (!ctx?.sessionModes) return { refused: "goal control needs OMP's TUI session modes" };
-			const done = await ctx.sessionModes.set({ mode: "goal", action: c.action, objective: c.objective } as Parameters<typeof ctx.sessionModes.set>[0]);
+			const guarded = c.op === "resume_paused_goal";
+			if (guarded && (c.session !== ctx.sessionManager.getSessionId() || c.file !== this.file()
+				|| !idle || asyncPending(ctx) || ctx.sessionModes.getState().goal?.status !== "paused")) {
+				return { refused: "the selected Tern goal is no longer idle and paused" };
+			}
+			const done = await ctx.sessionModes.set({ mode: "goal", action: guarded ? "resume" : c.action, objective: c.objective } as Parameters<typeof ctx.sessionModes.set>[0]);
 			return done?.ok === false ? { refused: `${done.code}: ${done.message}` } : this.facts(ctx);
 		}
 		return { refused: `unknown command ${c.op}` };

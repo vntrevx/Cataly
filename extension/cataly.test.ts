@@ -727,6 +727,34 @@ test("a terminal session takes deliveries, steer, interrupt, model, goal and shu
 	expect(sent.findLast(m => m.params?.kind === "message_end").params).toMatchObject({ delivery: "d1", file: "/s/s1.jsonl" });
 });
 
+test("guarded Tern resume only reaches OMP for the selected idle paused conversation", async () => {
+	const pi = fakePi();
+	const sent: any[] = [];
+	const hub: { push?: (cmd: unknown) => void } = {};
+	const state = { idle: true, aborts: 0, shutdowns: 0, goal: "paused" };
+	const ctx = ternCtx(pi, state);
+	const set = spyOn(ctx.sessionModes, "set");
+	bridge(pi, { env: { CATALY_LAUNCH: "t" }, connect: ternHub(sent, hub), uid: () => 1 });
+	await pi.emit("session_start", {}, ctx);
+	const resume = async (n: number, file = "/s/s1.jsonl", session = "s1") => {
+		hub.push?.({ n, op: "resume_paused_goal", session, file });
+		await settle();
+		return replies(sent).find(reply => reply.n === n);
+	};
+	expect(await resume(1, "/s/other.jsonl")).toHaveProperty("refused");
+	expect(await resume(2, "/s/s1.jsonl", "other")).toHaveProperty("refused");
+	state.idle = false;
+	expect(await resume(3)).toHaveProperty("refused");
+	state.idle = true;
+	state.goal = "budget-limited";
+	expect(await resume(4)).toHaveProperty("refused");
+	expect(set).toHaveBeenCalledTimes(0);
+	state.goal = "paused";
+	expect(await resume(5)).toMatchObject({ goal: { status: "active" } });
+	expect(set).toHaveBeenCalledTimes(1);
+	expect(set).toHaveBeenCalledWith({ mode: "goal", action: "resume", objective: undefined });
+});
+
 test("the state answer says whether OMP still runs or owes delivery of background work", async () => {
 	const pi: any = fakePi();
 	const sent: any[] = [];

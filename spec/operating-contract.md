@@ -194,8 +194,11 @@ Verdict count: KEEP 67, SIMPLIFY 21, DROP 5.
 28. A paused objective resumes only on an owner resume event. Reminders, watch wakes, queued messages, recovery after
     a crash and reading saved notes never clear a hold. A headless lane that paused its own goal to wait for an
     answer may resume for the owner's or lead's answer only under lane-lifecycle 47. Tern pause provenance is
-    unknown, so its goal stays paused with an alert explaining explicit terminal resume or `lane.pause` then
-    `lane.resume`. Owner-paused or held lanes without a pending reopen intent stay down after a hub restart;
+    unknown, so an idle paused Tern goal requires explicit terminal resume or the owner's
+    native `/work-resume` command in its unique watched work thread (lane-lifecycle 47).
+    Ordinary messages, status requests and form answers never resume a Tern goal. Tern workers
+    who need an answer can use OMP's ask form, mirrored to the same thread, without pausing their
+    goal or granting approvals. Owner-paused or held lanes without a pending reopen intent stay down after a hub restart;
     an explicit reopen continues only its recorded episode, run, note and step.
 29. A pause or halt from the owner makes the lead call the daemon's pause within that turn. If he names no session,
     every session working on that subject is paused and the reply lists them. The daemon confirms the goal is

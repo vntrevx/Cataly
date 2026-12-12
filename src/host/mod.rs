@@ -605,6 +605,13 @@ pub(crate) trait Control: Send + Sync + 'static {
         op: &str,
         objective: Option<&str>,
     ) -> impl Future<Output = Result<Goal, String>> + Send;
+    /// Resumes only the selected, still-idle paused Tern conversation.
+    fn resume_paused_goal(
+        &self,
+        _target: &Snapshot,
+    ) -> impl Future<Output = Result<Goal, String>> + Send {
+        std::future::ready(Err("this control needs a live Tern session".into()))
+    }
     fn answer(
         &self,
         session_id: &str,

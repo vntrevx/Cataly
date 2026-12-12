@@ -254,8 +254,13 @@ and operation. Without that word the original guards hold.
     (not a daemon notice or reminder) is delivered to a running, rejected or claimed headless lane whose goal is
     paused, the daemon may resume the goal only if no reopen intent or in-doubt input remains. A budget-blocked
     goal is never resumed this way. Tern cannot prove who paused a goal and never automatically resumes it for
-    an answer. While a paused or blocked goal keeps messages out, the lead is told once with the reason and,
-    for Tern, how to resume explicitly in the terminal or with `lane.pause` followed by `lane.resume`.
+    an answer. While a paused or blocked goal keeps messages out, the lead is told once with the reason.
+    The owner can explicitly resume an idle paused Tern goal in its terminal or with the native
+    `/work-resume` command in its watched Discord thread. The command must come from the owner,
+    be acknowledged once by Discord, and select exactly one open lane and its same live Tern
+    conversation; it changes no lane hold, reopen, close, approval or budget state. Tern workers
+    who need an answer should use OMP's mirrored ask form in the same work thread instead of
+    pausing the goal; the form grants no approvals.
 
 ### Long-term suspension and giving up (LANE-19)
 

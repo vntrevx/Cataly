@@ -9,7 +9,7 @@ use super::proof::{Standing, owner_items};
 use super::record::{Intent, Record, State, Watch};
 use crate::host::dialogs::GoalStatus;
 use crate::host::inbox::LEAD;
-use crate::host::{Control, Runtime, SessionEvent, Status};
+use crate::host::{Control, Runtime, SessionEvent, Snapshot, Status};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::store::host::InboxRow;
 use crate::store::lanes::Revision;
@@ -193,6 +193,84 @@ pub(super) fn answers(row: &InboxRow) -> bool {
 }
 
 impl<R: Runtime> Lanes<R> {
+    /// Resolves the exact thread before the interaction is acknowledged. Capture the live
+    /// conversation, not just the lane key: a reopen or Tern switch can change its target.
+    pub(crate) async fn paused_thread_target(
+        &self,
+        room: &str,
+        sent_ms: i64,
+    ) -> Result<(String, Arc<Snapshot>), String> {
+        let key = self
+            .owner("discord", room)
+            .await?
+            .ok_or("this Discord thread has no open work session")??;
+        let (_, snap) = self.paused_thread_session(&key, room).await?;
+        if snap.started_ms > sent_ms {
+            return Err("the live work session started after this command was sent".into());
+        }
+        Ok((key, snap))
+    }
+
+    async fn paused_thread_session(
+        &self,
+        key: &str,
+        room: &str,
+    ) -> Result<(Arc<R::Session>, Arc<Snapshot>), String> {
+        let (rec, _, session) = self.control_session(key, None).await?;
+        let snap = session.snapshot();
+        if rec.thread.as_deref() != Some(format!("discord:{room}").as_str())
+            || rec.runtime != crate::config::session::RuntimeKind::Tern
+            || !matches!(rec.state, State::Running | State::Rejected | State::Claimed)
+            || rec.intent.is_some()
+            || rec.pending_reopen.is_some()
+            || rec.handle.as_deref() != Some(snap.handle.as_str())
+            || rec.session_id.is_none()
+            || rec.session_id != snap.session_id
+            || rec.session_file.is_none()
+            || rec.session_file != snap.session_file
+        {
+            return Err("this thread has no eligible live Tern work session".into());
+        }
+        if !snap.fresh
+            || snap.status != Status::Idle
+            || snap.input_blocked
+            || snap.quota_blocked.is_some()
+            || snap.background_pending
+            || !snap
+                .goal
+                .as_ref()
+                .is_some_and(|g| g.status == GoalStatus::Paused)
+        {
+            return Err("this Tern goal is not idle and paused".into());
+        }
+        Ok((session, snap))
+    }
+
+    /// Runs after Discord has taken the interaction. Serialize against lane transitions and
+    /// new lane registrations while rechecking the selection and changing the goal.
+    pub(crate) async fn resume_paused_thread(
+        &self,
+        room: &str,
+        key: &str,
+        target: &Snapshot,
+    ) -> Result<(), String> {
+        let _turn = self.turn(key).await?;
+        let reservations = self.worktree_use.write().await;
+        if self.owner("discord", room).await?.transpose()?.as_deref() != Some(key) {
+            return Err("the Discord thread's work session changed".into());
+        }
+        let (session, _) = self.paused_thread_session(key, room).await?;
+        // Unlike goal_to's lifecycle transition, this one-use owner control never retries a
+        // possibly applied mutation or accepts a different goal state.
+        let goal = session.resume_paused_goal(target).await?;
+        if goal.status != GoalStatus::Active {
+            return Err(format!("the goal reads back {:?}", goal.status).to_lowercase());
+        }
+        drop(reservations);
+        self.flush_inbox(key, &session, true).await;
+        Ok(())
+    }
+
     pub(super) async fn resume_locked(
         &self,
         mut rec: Record,

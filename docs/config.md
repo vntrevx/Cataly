@@ -346,6 +346,14 @@ usable by hosted code. See [the safety limits](../DESIGN.md#92-accidental-spend-
 | `tern` | string | `"tern"` | non-blank; absolute path or name on `PATH` | The Tern executable, used for sessions on this machine when `runtime = "tern"`. |
 | `tern_session` | string | none (the session shown) | any non-blank name | The Tern session new blocks open in. |
 
+For a live Tern work session with an idle, paused goal, the owner can run the native Discord
+`/work-resume` command in that session's watched work thread, or resume at the terminal. There
+must be exactly one open work session associated with the thread. Ordinary messages (including
+typing `/work-resume` as text), status requests and form answers do not resume a Tern goal. The
+command does not continue held work, reopen work, release a budget stop or grant approvals.
+Tern workers who need an answer should use OMP's ask form, mirrored to the same work thread;
+asking does not pause the goal or grant approvals.
+
 ```toml
 [sessions]
 cap = 6

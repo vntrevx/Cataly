@@ -657,24 +657,17 @@ impl Rest {
     }
 
     /// Registers this one command by name without replacing any other app commands.
-    async fn register_superkit(&self, application: Snowflake) -> Result<(), RestError> {
+    async fn register_command(
+        &self,
+        application: Snowflake,
+        command: Value,
+    ) -> Result<(), RestError> {
         let path = format!("/applications/{application}/commands");
         self.call(
             "POST applications/commands",
             Method::POST,
             &path,
-            Some(json!({
-                "type": 1,
-                "name": "superkit",
-                "description": "Change Superkit for new Cataly-hosted sessions",
-                "contexts": [0, 1],
-                "options": [{
-                    "type": 3,
-                    "name": "setting",
-                    "description": "Turn Superkit on or off",
-                    "choices": [{"name": "on", "value": "on"}, {"name": "off", "value": "off"}]
-                }]
-            })),
+            Some(command),
             Kind::Idempotent,
         )
         .await

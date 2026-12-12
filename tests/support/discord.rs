@@ -1349,20 +1349,28 @@ fn remember_interaction(s: &mut State, raw: &Value) {
         else {
             return;
         };
-        s.interactions.insert(
-            token.into(),
-            Interaction {
+        s.interactions
+            .entry(token.into())
+            .or_insert_with(|| Interaction {
                 id: id.into(),
                 application: application.into(),
                 channel: channel.into(),
                 source: source.into(),
                 original: None,
-            },
-        );
+            });
     }
 }
 
 fn callback(s: &mut State, id: &str, token: &str, body: &Value) -> Response<Full<Bytes>> {
+    if s.interactions
+        .values()
+        .any(|i| i.id == id && i.original.is_some())
+    {
+        return reply(
+            400,
+            &json!({"code": 40060, "message": "Interaction has already been acknowledged"}),
+        );
+    }
     let status = s.callbacks.pop_front().unwrap_or(204);
     if (200..300).contains(&status)
         && let Some(interaction) = s.interactions.get_mut(token).filter(|i| i.id == id)
