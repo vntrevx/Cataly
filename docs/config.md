@@ -379,6 +379,12 @@ the workspace. You can also ask the lead directly, for example, “Turn off Supe
 “카탈리 슈퍼킷 꺼 줘.” Only the configured owner can change the setting, even on a relay that
 admits messages from other members.
 
+The hub verifies that the owner's original, standalone message requests the specific setting
+for Cataly, is recent and belongs to the current conversation. It accepts `슈퍼킷`, `슈퍼키트`,
+`수퍼킷`, and `수퍼키트` in Korean requests. A question, mention, negation, or quote is not
+permission to change the setting. For requests mixed with other topics, use `/superkit on`
+or `/superkit off` to confirm the change explicitly.
+
 Managed Superkit is off until the owner enables it. Upgrading an unchanged installation does
 not contact GitHub for Superkit or load a cached copy. An explicit on or off choice survives
 upgrades and restarts. Changes take effect the next time Cataly starts

@@ -82,6 +82,8 @@ pub(crate) fn definition(name: &str) -> Value {
     superkit.set (enabled: true or false, message: the owner's own standalone request for that setting, \
     e.g. \"Please turn off Superkit for Cataly\" or \"카탈리 슈퍼킷 켜 줘\"; no target argument): sets managed \
     Superkit for future Cataly-hosted OMP starts, once per owner message; leaves running sessions alone. \
+    On an ambiguous or compound request, explain the intended change and ask the owner to confirm \
+    with /superkit on or /superkit off. \
     secret.show (text, message: the owner's message asking to see it unmasked; it goes to him alone by direct \
     message). Work sessions: \
     work.open (key, title, origin: the owner's message the work comes from (his words as you received them start the \

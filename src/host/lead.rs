@@ -311,12 +311,11 @@ impl Chosen {
     }
 }
 
-/// A new session's folder: `[cataly] cwd` (already real), else Cataly's own folder in the home
-/// folder ([`default_lead_cwd`]), made owner-only the first time a session starts in it. Never the
-/// hub's own folder.
-fn new_session_folder(set: Option<PathBuf>) -> Result<PathBuf, String> {
+/// A new session's folder: `[cataly] cwd`, else Cataly's own owner-only folder in the home folder.
+/// A resume uses the verified transcript's folder and does not need the configured one.
+fn new_session_folder(set: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(set) = set {
-        return Ok(set);
+        return std::fs::canonicalize(set).map_err(|e| format!("lead cwd: {}: {e}", set.display()));
     }
     let folder = default_lead_cwd().ok_or("no working directory: set [lead] cwd")?;
     #[cfg(windows)]
@@ -1006,13 +1005,6 @@ impl<R: Runtime> Lead<R> {
             return Err("no [lead] section in the config".into());
         };
         let exe = self.admission(&config)?;
-        // `[cataly] cwd` must be a real folder for any start; the default folder is made only when a
-        // new session starts in it (`target`), so a resume in its recorded folder never creates it.
-        let set = settings
-            .cwd
-            .as_deref()
-            .map(|cwd| std::fs::canonicalize(cwd).map_err(|e| format!("lead cwd: {e}")))
-            .transpose()?;
         let Chosen {
             target,
             expected,
@@ -1020,7 +1012,7 @@ impl<R: Runtime> Lead<R> {
             cwd,
             how,
             runtime,
-        } = self.target(&settings, fresh, owner, set, again).await?;
+        } = self.target(&settings, fresh, owner, again).await?;
         self.overlay(&config)?;
         // Last before the attempt: a refusal above never spends the recovery episode.
         let recovery_deadline = if let Some(id) = &expected {
@@ -1141,7 +1133,6 @@ impl<R: Runtime> Lead<R> {
         settings: &crate::config::session::LeadSettings,
         fresh: bool,
         owner: bool,
-        set: Option<PathBuf>,
         again: Option<(&str, &Path)>,
     ) -> Result<Chosen, String> {
         let selected = self.resolve(settings.session_id.clone()).await?;
@@ -1194,7 +1185,11 @@ impl<R: Runtime> Lead<R> {
             }
             Plan::Fresh(how, reason) => {
                 log::info("lead starts fresh", &[("reason", &reason)]);
-                Ok(Chosen::fresh(dir, new_session_folder(set)?, how))
+                Ok(Chosen::fresh(
+                    dir,
+                    new_session_folder(settings.cwd.as_deref())?,
+                    how,
+                ))
             }
             Plan::Resume {
                 handle,
