@@ -193,6 +193,22 @@ fn run_wizard(hub: &TestHub, runtime: &Path, stop_at_invite: bool) -> Vec<String
     lines
 }
 
+// Setup detaches the installed hub. Its lock is dropped before Windows unmaps
+// the executable, so wait on the process itself before removing the installation.
+fn stop_installed_hub(hub: &TestHub) {
+    use winsafe::{HPROCESS, co};
+
+    let status = hub.json(&["status", "--json"]);
+    let pid = u32::try_from(status["pid"].as_u64().unwrap()).unwrap();
+    let process = HPROCESS::OpenProcess(co::PROCESS::SYNCHRONIZE, false, pid).unwrap();
+    hub.request_stop();
+    assert_eq!(
+        process.WaitForSingleObject(Some(30_000)).unwrap(),
+        co::WAIT::OBJECT_0,
+        "the installed hub did not exit after accepting its graceful stop"
+    );
+}
+
 #[test]
 fn native_onboarding_saves_the_token_starts_the_hub_and_confirms_the_real_panel() {
     const OPS: &str = "500000000000000011";
@@ -244,6 +260,7 @@ fn native_onboarding_saves_the_token_starts_the_hub_and_confirms_the_real_panel(
     let status = hub.call("status", serde_json::json!({})).unwrap();
     assert_eq!(status["config_digest"], support::release::sha256(&saved));
     assert!(!hub.root.join("local/Cataly/service").exists());
+    stop_installed_hub(&hub);
 }
 
 #[test]
@@ -304,6 +321,7 @@ fn native_onboarding_finds_stock_omp_outside_path_and_answers_in_the_home_channe
             .any(|m| m["message_reference"]["message_id"] == id && m["content"] == "ok")
             .then_some(())
     });
+    stop_installed_hub(&hub);
 }
 
 #[test]
