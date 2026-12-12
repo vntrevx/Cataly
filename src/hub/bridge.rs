@@ -1178,7 +1178,7 @@ mod tests {
             relay: "discord".into(),
             room: "c".into(),
             source: source.into(),
-            parts: vec![("n".into(), "text".into())],
+            parts: vec![("n".into(), "text".into(), false)],
             to: None,
             files: None,
         };
@@ -1342,7 +1342,7 @@ mod tests {
                 relay: "discord".into(),
                 room: "restart".into(),
                 source: "201~restart".into(),
-                parts: vec![("n".into(), "text".into())],
+                parts: vec![("n".into(), "text".into(), false)],
                 to: None,
                 files: None,
             })

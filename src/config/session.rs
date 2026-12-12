@@ -205,7 +205,14 @@ pub(crate) struct LeadSettings {
     /// Owner messages that stop the current turn of the room's session instead of reaching it,
     /// lowercased; empty (the default) turns the stop off.
     pub(crate) stop_words: Vec<String>,
+    /// Whether the Jev model decides which follow-ups an answer promises (`relay::promise`), with
+    /// [`PROMISE_JEV_KEY`] listed in `[sessions] credentials`; `false` (the default): the rules
+    /// alone, with no model call.
+    pub(crate) promise_jev: bool,
 }
+
+/// The environment variable holding the System One API key `[cataly] promise_jev` uses.
+pub(crate) const PROMISE_JEV_KEY: &str = "TYPESAFE_API_KEY";
 
 /// `[cataly] stop_words`: at most this many, each at most this many characters.
 const STOP_WORDS_MAX: usize = 16;
@@ -498,6 +505,7 @@ fn lead_section(
     let lane_threads = lane_threads(errors, &mut l, warnings);
     let eval = eval(errors, &mut l);
     let stop_words = stop_words(errors, &mut l);
+    let promise_jev = l.bool(errors, "promise_jev").unwrap_or(false);
     l.finish(errors);
     let model = model.filter(|m| model_selector(m))?;
     Some(LeadSettings {
@@ -513,6 +521,7 @@ fn lead_section(
         lane_threads,
         eval,
         stop_words,
+        promise_jev,
     })
 }
 
@@ -773,6 +782,26 @@ mod tests {
             let errors = lead(bad).unwrap_err();
             assert!(
                 errors.iter().any(|e| e.path == "cataly.stop_words"),
+                "{bad}: {errors:?}"
+            );
+        }
+    }
+
+    /// Jev is off by default and set only as a boolean; whether its key may be read is decided
+    /// where it is used, so a missing credential never refuses the file.
+    #[test]
+    fn promise_jev_is_an_off_by_default_boolean() {
+        let jev = |extra: &str| {
+            crate::config::parse(&format!("[cataly]\nmodel = \"p/m\"\n{extra}"))
+                .map(|c| c.lead.unwrap().promise_jev)
+        };
+        assert!(!jev("").unwrap());
+        assert!(!jev("promise_jev = false").unwrap());
+        assert!(jev("promise_jev = true").unwrap());
+        for bad in ["promise_jev = \"yes\"", "promise_jev = 1"] {
+            let errors = jev(bad).unwrap_err();
+            assert!(
+                errors.iter().any(|e| e.path == "cataly.promise_jev"),
                 "{bad}: {errors:?}"
             );
         }

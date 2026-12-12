@@ -669,6 +669,12 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         let (timers, stop) = (Arc::clone(&timers), shutdown_rx.clone());
         supervisor.spawn("timers", move || Arc::clone(&timers).run(stop.clone()));
     }
+    {
+        let (store, jobs, stop) = (store.clone(), jobs.clone(), shutdown_rx.clone());
+        supervisor.spawn("promises", move || {
+            crate::relay::promise::run(store.clone(), jobs.clone(), stop.clone())
+        });
+    }
     let decisions = decisions::Decisions::new(jobs.clone(), store.clone());
     {
         let (decisions, stop) = (Arc::clone(&decisions), shutdown_rx.clone());

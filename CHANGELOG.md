@@ -4,6 +4,8 @@
 
 ### Changes
 
+- `timer.cancel` requires either a confirmed follow-up in the original room since the timer
+  was set or an explicit reason to cancel a timer linked to an owner message.
 - The ops panel tells apart several accounts of one provider, such as two Claude subscriptions.
   Each account gets its own usage line, and the usage details, the amber reason and the quota
   alerts name it beside the provider: `anthropic (private2)`. The name is the account's
@@ -19,6 +21,10 @@
 
 ### Added
 
+- Cataly watches promised follow-ups by time, delay, repeat interval or work completion. A
+  missed follow-up wakes Cataly with `promise.due`. Replies stay in the room where the promise
+  was made, even if the room stops accepting posts. Rules run locally in Korean and English
+  by default. Optional `[cataly] promise_jev` shares masked candidate sentences with TypeSafe.
 - A decisions board, `[decisions] destination`: a Discord room where Cataly keeps one message per
   decision the owner still has to make (title, short summary, a link to the message it was asked
   about, how long it has waited) and deletes it once he has decided. Cataly's tool gains

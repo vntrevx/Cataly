@@ -440,6 +440,7 @@ has no chat session to answer messages.
 | `answers` | string | `"final"` | `final`, `tool` | How Cataly answers your messages. `final`: the hub posts the final message from the turn your message started and the text of later turns after it. `tool`: Cataly posts no turn text by itself; each message handed to Cataly says to answer it with its tool (`cataly` op `answer`), which posts it the same way (split, into the thread started from your message), settles the owed reply and can add follow-ups. Unanswered messages still bring reminders. A change applies from your next message: a message already handed keeps the way it was handed with, so the turn text of one handed with `tool` is never posted, also after a change back to `final`. Either way, a turn started only by notices (a work session report or alert, a watched job's line) answers none of your messages, and its text is not posted: Cataly tells you with its tool, in the room the matter belongs to. |
 | `eval` | string | `"on"` | `on`, `ask`, `deny` | Cataly's OMP `eval` tool (browser and computer use). `on`: offered, and it asks only when your OMP approval settings ask. `ask`: offered, and every cell waits for your approval. `deny`: hidden and refused. Applies after a hub restart. See [`[sessions]`](#sessions) for what each sets and the risk. |
 | `stop_words` | list of strings | `[]` (off) | at most 16, each 1–32 characters on one line; matched whole, ignoring case and surrounding blanks | A message of yours that is exactly one of these, with no file, stops the turn under way instead of reaching anyone: in a work session's thread that work session's, elsewhere Cataly's. It is not handed on, it is taken once however often the messenger delivers it, and a reply says what was stopped or that nothing was running. It stops only a turn that was already running when you sent it (one waiting on a question or approval included), and only when it reaches Cataly less than a minute after you sent it, also when it comes late over a lost connection; a turn that started after you sent it (after a restart, for one), or a stop that comes over a minute late, stops nothing, and the reply asks you to send it again. A session in a terminal (`runtime = "tern"`) is not stopped this way; stop it at its terminal. Nothing else is stripped: on Telegram `/stop@your_bot` is not `/stop`. Stopping keeps the conversation; it ends only the turn under way. |
+| `promise_jev` | boolean | `false` | | Use Jev to decide which time, delay, repeat, or work condition in an answer is a promise. See [promise classification](#promise-classification). |
 
 Memory normally follows [`[sessions]`](#sessions). `worker_memory = true` selects a different store
 for Cataly chat, in `cataly-worker-memory/` under the OMP agent directory where the bridge is
@@ -498,6 +499,29 @@ Starting and resuming Cataly. These limits are fixed, not settings:
   and confirm only those found in their original transcript. The shell's administrative commands
   stay restricted. `relay.recover` can reopen one room held for a legacy uncertainty or
   transcript search failure, without replaying its message; it releases no other hold.
+
+### Promise classification
+
+By default Cataly reads its posted answers with local rules in Korean and English. Set
+`[cataly] promise_jev = true`, include `TYPESAFE_API_KEY` in `[sessions] credentials`, and set
+that environment variable for the hub to opt in to the [TypeSafe System One API]. The API call can
+incur charges. Cataly sends at most 20 masked candidate sentences of up to 200 characters each,
+and asks whether each time, period, or work condition in them is a follow-up promise. It sends no
+files, conversation history, or separate metadata identifying the owner or work session.
+The request includes the posting time and UTC offset, computed schedule cues, and the candidate
+sentences themselves, not just the times. Cataly masks known secrets, Basic and Bearer header
+values and URL credentials such as `scheme://user:pass@host`. Masking does not anonymize prose:
+names, project details or other private text in those sentences may still be sent. Leave this
+option off unless you want to share that text with TypeSafe. Other lines stay local. Cataly
+computes the schedule from the answer. If Jev is off, unavailable, or returns an invalid result,
+Cataly uses the local rules. The rules also cover candidates outside those limits. The rules do
+not reconsider a valid "no" from Jev, so a model that answers "no" to every candidate it reads
+creates no watch for those sentences while the setting stays on. These checks
+do not delay the answer. After creating one or more
+watches, Cataly posts one short confirmation in the actual room of that answer. If a send has an
+uncertain outcome, Cataly does not send the confirmation again.
+
+[TypeSafe System One API]: https://docs.typesafe.ai/api/system-one
 
 ## `[fallback]` (moving to OMP)
 
