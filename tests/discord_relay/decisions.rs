@@ -159,6 +159,19 @@ fn only_post(fake: &FakeDiscord, room: &str) -> (String, String) {
     posts.into_iter().next().unwrap()
 }
 
+fn assert_no_message_deletes(fake: &FakeDiscord) {
+    let mut deletes = fake.calls("DELETE", "/messages/");
+    // Completing an owner message can delete its seen reaction. Only the DELETE that ends
+    // at a message ID deletes the message itself.
+    deletes.retain(|request| {
+        request
+            .path
+            .rsplit_once("/messages/")
+            .is_some_and(|(_, id)| id.parse::<u64>().is_ok())
+    });
+    assert_eq!(deletes.len(), 0, "message deletes: {deletes:?}");
+}
+
 fn link() -> String {
     format!("https://discord.com/channels/{GUILD}/{CH}/{ASKED}")
 }
@@ -191,7 +204,7 @@ fn without_the_board_nothing_changes() {
     let (said, error) = lead.tool(&json!({ "op": "decision.close", "key": "db" }));
     assert!(error && said.contains("no open decision db"), "{said}");
     assert_eq!(fake.creates().len(), 0);
-    assert_eq!(fake.calls("DELETE", "/messages/").len(), 0);
+    assert_no_message_deletes(&fake);
     assert_eq!(told(&hub), Vec::<Value>::new());
     assert!(hub.stop().success());
 }
@@ -531,7 +544,7 @@ fn an_unreadable_history_never_counts_as_absence() {
         said.contains("decision db closed") && said.contains("could not be reached"),
         "{said}"
     );
-    assert_eq!(fake.calls("DELETE", "/messages/").len(), 0);
+    assert_no_message_deletes(&fake);
     assert_eq!(list(&mut lead), "no open decisions");
     assert!(hub.stop().success());
 }
@@ -775,7 +788,7 @@ fn a_post_in_doubt_is_held_after_the_bot_account_changes() {
         said.contains("decision db closed") && said.contains("could not be reached"),
         "{said}"
     );
-    assert_eq!(fake.calls("DELETE", "/messages/").len(), 0);
+    assert_no_message_deletes(&fake);
     assert_eq!(fake.calls("POST", &history).len(), creates);
     assert!(hub.stop().success());
 }
