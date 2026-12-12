@@ -97,6 +97,8 @@ pub(crate) struct Hub {
     pub(crate) voice: Arc<voice::Voice<Hosted>>,
     /// The one owner-bound op waiting to end the hub (an update, a hub restart).
     ending: owner::Ending,
+    /// Do not start another saved reset while OMP is still handling one.
+    reset_in_progress: tokio::sync::Mutex<()>,
     setup_completion: setup_completion::Completion,
 }
 
@@ -723,6 +725,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         #[cfg(feature = "voice")]
         voice: relays.voice,
         ending: owner::Ending::default(),
+        reset_in_progress: tokio::sync::Mutex::new(()),
         setup_completion: setup_completion::Completion::default(),
     });
     hub.setup_completion().await;

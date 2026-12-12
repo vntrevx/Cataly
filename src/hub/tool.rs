@@ -70,7 +70,8 @@ const DESCRIPTION: &str = "Cataly's records and watches. op is one of: answer (m
     message), persona.set (name?: a name his message says, text?: whole sentences or whole lines of personality copied word for word from his message, not a fragment; at least one; message), \
     avatar.set (message: his message with one JPEG, PNG or GIF image attached; you name no address), \
     worker.add (host, name?, host_key?, repo?, work?, tailscale?, message), omp.reset (reset?: without it \
-    lists the saved resets; with it spends that one, once per owner message, only when the owner named it; message). \
+    lists saved resets; use a listed provider/numeric ID only for an account the owner explicitly included. \
+    Respect exclusions, ask about ambiguous names and spend sequentially, once per account per message). \
     superkit.set (enabled: true or false, message: the owner's own standalone request for that setting, \
     e.g. \"Please turn off Superkit for Cataly\" or \"카탈리 슈퍼킷 켜 줘\"; no target argument): sets managed \
     Superkit for future Cataly-hosted OMP starts, once per owner message; leaves running sessions alone. \
