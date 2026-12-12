@@ -1117,8 +1117,7 @@ top it shows:
 - 🖥️ host: load bar and per cent, free memory and disk, and live sessions (Cataly and the
   work sessions), as numbers only (load and memory rounded to 5 %); a host low on memory or disk is told
   by its alert, not by the panel's colour;
-- 👥 Cataly and work sessions: Cataly's state and model, work sessions running and waiting, workers, and the number of unanswered messages (and of open decisions, with the
-  [decisions board](#decisions) on);
+- 👥 Cataly and work sessions: Cataly's state and model, work sessions running and waiting, workers, and the number of unanswered messages;
 - 🔋 usage: one line per provider, by the name OMP reports, with its most used limit, a bar, the
   per cent and the reset time, and the 📊 details button beside it;
 - 🛠️ jobs: all fine, or which jobs need attention;
