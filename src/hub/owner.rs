@@ -147,13 +147,6 @@ async fn original_word_at(store: &Store, named: &str) -> Result<(Word, i64), Str
             "{named} holds no words of the owner's own (a forward or attachment is data)."
         ));
     }
-    // Slack removes this bot's leading address from control text before storing it.
-    // A remaining address names someone else, including in an existing hand-off.
-    if relay == "slack" && text.trim_start().starts_with("<@") {
-        return Err(format!(
-            "{named} is addressed to another Slack user, not Cataly."
-        ));
-    }
     Ok((
         Word {
             relay,
@@ -287,11 +280,22 @@ pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<Strin
     Ok(done)
 }
 
-/// Apply the lead's interpretation of an original owner request, as with other owner-bound ops.
-/// The store still checks freshness, the current conversation, and one use per request.
+/// Change the global setting only when the authenticated message itself requests that value.
 async fn superkit(hub: &Hub, input: &Value) -> Result<String, String> {
     let args = p::parse::<SuperkitInput>(input).map_err(|e| format!("superkit.set: {e}"))?;
     let (word, sent_ms) = original_word_at(&hub.store, args.message.trim()).await?;
+    // The relay removes Cataly's leading address before storing Slack control text.
+    if word.relay == "slack" && word.text.trim_start().starts_with("<@") {
+        return Err("the cited message is addressed to another Slack user, not Cataly".into());
+    }
+    if superkit_intent(&word.text) != Some(args.enabled) {
+        return Err(
+            "the cited owner message must directly ask for that Superkit setting for Cataly. \
+             Use a standalone request such as “Turn off Superkit for Cataly” or \
+             “카탈리 슈퍼킷 켜 줘”, or use /superkit on or /superkit off."
+                .into(),
+        );
+    }
     let source = crate::store::lead::SuperkitSource {
         relay: word.relay.clone(),
         room: word.room.clone(),
@@ -312,6 +316,71 @@ async fn superkit(hub: &Hub, input: &Value) -> Result<String, String> {
     };
     record(hub, "superkit.set", &word, &done, false).await;
     Ok(done)
+}
+
+/// Match a short, standalone request, not an instruction embedded in a quote, negation, or
+/// longer message. The bound also keeps a truncated owner word from becoming a valid request.
+fn superkit_intent(text: &str) -> Option<bool> {
+    let trimmed = text.trim();
+    if trimmed.contains(['\n', '\r']) || text.chars().count() > 120 {
+        return None;
+    }
+    let text = trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    let text = text.trim_end_matches(['.', '!', '。', '！']);
+    let text = ["can you ", "could you ", "would you "]
+        .into_iter()
+        .find_map(|prefix| text.strip_prefix(prefix))
+        .map_or(text, |request| request.trim_end_matches('?'));
+    let text = text.strip_prefix("please ").unwrap_or(text);
+    let text = text.strip_suffix(" please").unwrap_or(text);
+    let request = [
+        " for all cataly-hosted omp launches",
+        " for cataly-hosted omp",
+        " for cataly",
+        " in cataly",
+    ]
+    .into_iter()
+    .find_map(|scope| text.strip_suffix(scope))
+    .unwrap_or(text);
+    match request {
+        "enable superkit" | "turn on superkit" | "turn superkit on" => Some(true),
+        "disable superkit" | "turn off superkit" | "turn superkit off" => Some(false),
+        _ => superkit_korean(text),
+    }
+}
+
+fn superkit_korean(text: &str) -> Option<bool> {
+    let text = text.replace(' ', "");
+    let text = [
+        "카탈리에서",
+        "cataly에서",
+        "카탈리의",
+        "cataly의",
+        "카탈리",
+        "cataly",
+    ]
+    .into_iter()
+    .find_map(|scope| text.strip_prefix(scope))
+    .unwrap_or(&text);
+    let request = ["슈퍼키트", "슈퍼킷", "수퍼키트", "수퍼킷", "superkit"]
+        .into_iter()
+        .find_map(|name| text.strip_prefix(name))?;
+    match request
+        .strip_prefix(['을', '를', '은', '는'])
+        .unwrap_or(request)
+    {
+        "켜" | "켜줘" | "켜주세요" | "활성화해줘" | "활성화해주세요" => {
+            Some(true)
+        }
+        "꺼" | "꺼줘" | "꺼주세요" | "비활성화해줘" | "비활성화해주세요" => {
+            Some(false)
+        }
+        _ => None,
+    }
 }
 
 /// `pr.follow` and `pr.unfollow` without the owner's word (owner decision of 2026-12-07): following
@@ -774,6 +843,51 @@ mod tests {
         ] {
             assert_eq!(cited(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn superkit_intent_requires_a_standalone_request_for_cataly() {
+        for (text, enabled) in [
+            ("Please turn Superkit off for Cataly.", false),
+            (
+                "Could you please enable Superkit for Cataly-hosted OMP?",
+                true,
+            ),
+            ("Disable Superkit", false),
+            ("슈퍼킷 꺼 줘", false),
+            ("카탈리에서 슈퍼킷을 켜 주세요!", true),
+            ("Cataly Superkit 비활성화해 주세요", false),
+            ("수퍼킷 켜", true),
+            ("수퍼킷 꺼 줘.", false),
+            ("카탈리에서 수퍼키트를 켜 주세요!", true),
+            ("Cataly 수퍼키트 비활성화해 주세요", false),
+        ] {
+            assert_eq!(superkit_intent(text), Some(enabled), "{text}");
+        }
+        for text in [
+            "Do not turn off Superkit",
+            "Turn off Superkit for my standalone OMP",
+            "Turn off Superkit for Cataly, only on this lane",
+            "Does Cataly turn off Superkit?",
+            "Turn off Superkit for Cataly?",
+            "> Please turn off Superkit for Cataly",
+            "\"Turn off Superkit for Cataly\"",
+            "Enable Superkit\nDon't apply this yet.",
+            "슈퍼킷 끄지 마",
+            "다른 OMP에서 슈퍼킷 꺼 줘",
+            "> 수퍼킷 켜",
+            "\"수퍼키트 켜\"",
+            "수퍼킷 켜?",
+            "수퍼킷 켜지 마",
+            "수퍼키트 끄지 마",
+            "다른 OMP에서 수퍼킷 켜 줘",
+            "수퍼킷 켜 줘\n아직 적용하지 마",
+        ] {
+            assert_eq!(superkit_intent(text), None, "{text}");
+        }
+        // A truncated stored owner word must not authorize a change, even with a valid prefix.
+        let truncated = format!("{:500}", "Enable Superkit");
+        assert_eq!(superkit_intent(&truncated), None);
     }
 
     /// Plan §7: the owner's own message works; a forward, a lane's message, an unknown (a
