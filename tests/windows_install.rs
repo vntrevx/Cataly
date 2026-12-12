@@ -135,6 +135,8 @@ fn run_wizard(hub: &TestHub, runtime: &Path, stop_at_invite: bool) -> Vec<String
                 None
             } else if line.starts_with("\x1eS ") {
                 Some(TEST_BOT_TOKEN)
+            } else if line.starts_with("\x1eP Chat model:") {
+                Some("1")
             } else if line.starts_with("\x1eP Apply these changes?") {
                 Some("yes")
             } else {
@@ -191,6 +193,22 @@ fn run_wizard(hub: &TestHub, runtime: &Path, stop_at_invite: bool) -> Vec<String
     lines
 }
 
+// Setup detaches the installed hub. Its lock is dropped before Windows unmaps
+// the executable, so wait on the process itself before removing the installation.
+fn stop_installed_hub(hub: &TestHub) {
+    use winsafe::{HPROCESS, co};
+
+    let status = hub.json(&["status", "--json"]);
+    let pid = u32::try_from(status["pid"].as_u64().unwrap()).unwrap();
+    let process = HPROCESS::OpenProcess(co::PROCESS::SYNCHRONIZE, false, pid).unwrap();
+    hub.request_stop();
+    assert_eq!(
+        process.WaitForSingleObject(Some(30_000)).unwrap(),
+        co::WAIT::OBJECT_0,
+        "the installed hub did not exit after accepting its graceful stop"
+    );
+}
+
 #[test]
 fn native_onboarding_saves_the_token_starts_the_hub_and_confirms_the_real_panel() {
     const OPS: &str = "500000000000000011";
@@ -208,6 +226,12 @@ fn native_onboarding_saves_the_token_starts_the_hub_and_confirms_the_real_panel(
     let first = run_wizard(&hub, &runtime, false);
     assert!(first.iter().any(|line| line.starts_with("\x1eS ")));
     assert!(first.iter().any(|line| line.starts_with("\x1eP Apply")));
+    assert!(
+        first
+            .iter()
+            .any(|line| line.starts_with("\x1eN Chat unavailable: OMP was not found")),
+        "{first:?}"
+    );
     let posts = fake.bot_messages(OPS);
     let panel = posts
         .iter()
@@ -236,6 +260,68 @@ fn native_onboarding_saves_the_token_starts_the_hub_and_confirms_the_real_panel(
     let status = hub.call("status", serde_json::json!({})).unwrap();
     assert_eq!(status["config_digest"], support::release::sha256(&saved));
     assert!(!hub.root.join("local/Cataly/service").exists());
+    stop_installed_hub(&hub);
+}
+
+#[test]
+fn native_onboarding_finds_stock_omp_outside_path_and_answers_in_the_home_channel() {
+    use support::contract::{enabled, installed_omp};
+    use support::discord::APP_OWNER;
+    use support::model::{FakeModel, models_yml};
+
+    const HOME: &str = "500000000000000010";
+    if !enabled() {
+        return;
+    }
+    let fake = FakeDiscord::start();
+    fake.set_token(TEST_BOT_TOKEN);
+    fake.join(GUILD, "Onboarding test server");
+    fake.named(HOME, "cataly", 0, GUILD);
+    fake.named("500000000000000011", "cataly-ops", 0, GUILD);
+    fake.forum("500000000000000013", "cataly-work", &[]);
+    let hub = TestHub::new(&format!(
+        "[update]\ncheck = false\n[discord]\napi_base = \"{}\"\n",
+        fake.base()
+    ));
+    let runtime = install_for_wizard(&hub);
+    let model = FakeModel::start();
+    let agent = hub.root.join("home/.omp/agent");
+    std::fs::write(
+        agent.join("models.yml"),
+        models_yml(model.port, &["primary"]),
+    )
+    .unwrap();
+    std::fs::write(agent.join("config.yml"), "startup:\n  setupWizard: false\n").unwrap();
+    let dir = hub.root.join("local/omp");
+    std::fs::create_dir(&dir).unwrap();
+    let exe = dir.join("omp.exe");
+    std::fs::copy(installed_omp(), &exe).unwrap();
+    let lines = run_wizard(&hub, &runtime, false);
+    assert!(lines.iter().any(|s| s == "1. fake/primary"), "{lines:?}");
+    assert!(
+        lines.iter().any(|s| s.starts_with("\x1eP Chat model:")),
+        "{lines:?}"
+    );
+    let saved: toml::Table = std::fs::read_to_string(hub.config_path())
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(Path::new(saved["omp"]["path"].as_str().unwrap()), exe);
+    assert_eq!(saved["cataly"]["model"].as_str(), Some("fake/primary"));
+    let wait = Duration::from_secs(60);
+    hub.until(wait, || {
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
+    });
+    let id = 910_000_000_000_000_001;
+    fake.say(FakeDiscord::message(HOME, id, APP_OWNER, "hello"));
+    let id = id.to_string();
+    fake.wait(wait, |f| {
+        f.bot_messages(HOME)
+            .iter()
+            .any(|m| m["message_reference"]["message_id"] == id && m["content"] == "ok")
+            .then_some(())
+    });
+    stop_installed_hub(&hub);
 }
 
 #[test]

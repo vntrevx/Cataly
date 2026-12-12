@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.17 (2026-12-13)
+
 ### Changes
 
 - `timer.cancel` requires either a confirmed follow-up in the original room since the timer
@@ -21,6 +23,10 @@
 
 ### Added
 
+- Hosted sessions follow the existing OMP memory settings by default. Set `[sessions] memory_backend`
+  to select Mnemopi or turn memory off. Idle SSH workers can transfer verified project facts
+  to a separate chat memory bank when both sides opt in and their Git origins match an explicit
+  `memory_repos` entry. A lost save reply never causes a second write.
 - Cataly watches promised follow-ups by time, delay, repeat interval or work completion. A
   missed follow-up wakes Cataly with `promise.due`. Replies stay in the room where the promise
   was made, even if the room stops accepting posts. Rules run locally in Korean and English
@@ -35,10 +41,18 @@
   `decision.replied` event. The ops panel shows the open count while the board is on. Discord
   only; off by default. 0.2.16 and earlier refuse a config with `[decisions]`: remove it before
   rolling back.
+
 ### Fixes
 
 - New headless work sessions save the first request without waiting for a model reply.
   Previously, a missing first reply could leave no session file to reopen.
+- Windows Setup offers a numbered list of OMP chat models when no default is set, finds
+  the official per-user OMP installation even before PATH refreshes, and distinguishes the
+  status panel from chat. Reopen Setup and choose Connect Discord to configure an existing
+  panel-only install. A running hub picks up the new model and answers waiting messages.
+- Resume a chat in its recorded folder even when the configured new-session folder is missing.
+- As a release-specific exception, 0.2.17 is not Developer ID signed or Apple notarized.
+  macOS may ask for renewed approval or privacy permissions.
 - Accept `수퍼킷` and `수퍼키트` in standalone Superkit requests. The owner's words must
   still ask for the exact setting, and Slack messages addressed to someone else cannot authorize
   a change.

@@ -143,7 +143,7 @@ command name for all six commands; `get_state` fields including `model`, `sessio
 | `--mode rpc-ui`, `--approval-mode always-ask`, `--config <overlay>`, `--model provider/id`, `--thinking`, `--session-dir`, `--resume=<path>`, `--append-system-prompt`, `--tools`, `--max-cost`, `--no-session`, `--no-extensions`, `--no-skills`, `--no-rules`, `--no-context-files`, `--no-tools`, `--offline`, `--profile`, `-e` | Launch (section 4), probe, tests | help (rpc-ui, approval-mode, no-* and offline also live) |
 | `omp usage --json` | Quota job, limits view | help (JSON schema unverified: parsed defensively, unknown shape = "unavailable") |
 | `omp session lease --json -- <ids>` → `{held, unknown}` | Crash recovery (HOST-28) | help, docs; rpc `get_session_lease` live |
-| `omp usage reset` | Never run by the hub; recognizable submitted commands are refused by the shell veto (9.2), not sandboxed | help |
+| `omp usage reset` | Only through the owner-bound `omp.reset` op. The shell veto refuses recognizable submitted commands (9.2), not a sandbox | help |
 | rpc `ready`, `negotiate_protocol`, `rpc_chunk` reassembly, 1 MiB frame cap | Transport | live (chunk rules docs) |
 | rpc `get_state` (`model`, `thinkingLevel`, `sessionId`, `sessionFile`, `isStreaming`, `isCompacting`, `queuedMessageCount`, `isSettled`, `hasPendingAsyncWork`, `goal`, `usageLimit`) | Status, identity, readback | live (`sessionFile`, `usageLimit` docs) |
 | rpc `prompt` with `streamingBehavior`, `follow_up`, `steer`, `abort` | Delivery, interrupt | docs |
@@ -252,6 +252,9 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
   same pinned release directly and probe it using their own OMP before passing it to their child. A missing or incompatible
   package never stops a session from starting. Cataly's role skills accompany the hosted session even
   when the managed extension is off.
+- Chat and ordinary work keep OMP's profile and project memory settings unless the owner
+  explicitly selects `mnemopi` or `off` through `[sessions] memory_backend`. The selector
+  overlays only `memory.backend`; look-only work always disables it.
 - Overlay file (written once per hub run, mode 0600): `ask.timeout: 0`; `goal.continuationModes` including
   `rpc`; all five saved-reset keys `no`; `retry.modelFallback: true` and `retry.fallbackRevertPolicy:
   cooldown-expiry` (both OMP's defaults, pinned so an owner config cannot silently differ); `retry.fallbackOn`
@@ -625,7 +628,7 @@ inviting the bot.
 - **The owner's word** is `hub::owner::word`: the op's `message` must name an owner message the relay
   admitted and handed to Cataly with words of his own. A non-owner's message, `[data]`, a replied-to or
   forwarded message, an attachment alone, a work session's thread message, a tool result, a page or memory is not
-  one. `owner::once` makes an act single-use per owner message where repeating it would spend or disrupt.
+  one. The store admits a disruptive act once per owner message and a reset once per account in that message.
   Timeouts, silence and recommendations never authorise (OPC-05, OPC-09, OPC-51).
 - Owner-bound ops on the `cataly` tool: `update.install`, `hub.restart`, `chat.restart`, `config.reload`,
   `job.enable`/`job.disable`, `work.stop`, `voice.restart`, `voice.reply`,
@@ -633,8 +636,8 @@ inviting the bot.
   `[cataly] instructions` file; the name must be a word of his message and the text whole sentences or whole lines of it, verbatim, shown back to him after saving), `avatar.set` (the
   bot's avatar and the application icon from the one image attached to the owner's own message: the hub
   reads the message from Discord and downloads the image only from Discord's CDN, every redirect checked,
-  under one deadline), `worker.add` (with optional `work` capacity), `omp.reset` (spends a reset only
-  when the owner names it, once), and `secret.show` (text unmasked, to the owner alone by Discord
+  under one deadline), `worker.add` (with optional `work` capacity), `omp.reset` (one reset per
+  account the owner requests), and `secret.show` (text unmasked, to the owner alone by Discord
   direct message). `pr.follow`/`pr.unfollow` need no `message` (owner decision of 2026-12-07):
   following a PR only reads it and reports to the owner, and unfollowing undoes it.
 - Work session overrides with `message` use the same `word` and `once`: `work.open` past the session or
@@ -671,8 +674,13 @@ not establish a hard no-spend guarantee:
   `codexResets.autoRedeemWeekly`, `claudeResets.autoRedeem5h`, `claudeResets.autoRedeemWeekly` and
   `claudeResets.autoRedeemFable`. This stops only OMP's automatic redemption in the configured session.
   An explicit CLI/API request with usable credentials need not consult those settings. The hub runs
-  `omp usage reset` only for Cataly's `omp.reset` on the owner's word naming that reset, once per owner
-  message; the bridge refuses recognizable submitted reset commands from every session as a non-overridable
+  `omp usage reset` only for Cataly's `omp.reset`. The lead matches the owner's explicit choices to
+  listed accounts, honors exclusions and asks about ambiguous names. The hub admits one attempt per
+  canonical provider and numeric credential ID per message, one account at a time. Listing spends
+  nothing. Before starting OMP it records the target and the old message key together in `once_ids`.
+  A companion marker distinguishes these writes from older spends with no known target. Those block
+  every account, as does a rollback to a message-only reader. A failed attempt stays claimed.
+  The bridge refuses recognizable submitted reset commands from every session as a non-overridable
   shell rule (OJ-13, OJ requirement 38), not as containment of other execution paths.
 - Spend-offer dialogs (built-in phrases plus owner phrases) are answered with cancel within 1 s, never with
   "no" or a remembered choice; a dialog that stays is cancelled again, the session is fenced, and the owner is
@@ -948,7 +956,8 @@ older extension still executes its tool. Version-1 CLI wire method and status-ar
 The owner's own actions, such as a restart, a config reload, jobs on or off, a followed PR, voice, the
 model, a worker or a reset he names, are `cataly` ops bound to his message. `hub::owner` requires an
 authenticated hand-off to Cataly in the owner's own words; the op then uses the same dispatcher method
-or CLI command with the owner's authority. A restart or reset runs once per owner message. A hub restart
+or CLI command with the owner's authority. A restart runs once per owner message, a reset once per
+named account in that message (9.2). A hub restart
 restarts the service that runs the hub (`systemctl --user restart`, `launchctl kickstart -k`; in place with
 no service), even while work sessions run, once Cataly's reply is posted. `hub.restart` records one
 owner-requested check or report in `follow_up`, or a read-only check of existing work when it is omitted.
@@ -1163,7 +1172,7 @@ From `docs/decisions.md`. These rows record the original design decisions; see t
 | 4 | Windows | No Windows build or CI; Telegram on Windows dropped | A5 |
 | 5 | Lane goals | Lanes use OMP goals over rpc `goal` (verified present in 19.1.1, against HOST req. 65) | C2 |
 | 6 | Helper session | The lead is the only standing session | C5, part of A26 |
-| 7 | Model fallback | On: overlay pins `retry.modelFallback: true` and `cooldown-expiry` revert; chains from the owner's config; resets, credits and overage refused in code, except a reset the owner names, spent once per his message through the lead's `omp.reset` (plan §7); model job reports instead of repairing (4.2, 6.1, 9.2) | A1 |
+| 7 | Model fallback | On: overlay pins `retry.modelFallback: true` and `cooldown-expiry` revert; chains from the owner's config; resets, credits and overage refused in code, except one reset per account the owner requests in a message through the lead's `omp.reset` (plan §7); model job reports instead of repairing (4.2, 6.1, 9.2) | A1 |
 | 8 | Stuck OMP exit | End input, 15 s, SIGTERM, 5 s, SIGKILL, own children only (4.2) | A4 |
 | 9 | Hub restart | Running lanes resume their exact session only after writer-exit and free-lease checks. Explicit reopen continues its persisted episode, run, note and step. Owner-paused or held lanes without that intent stay down; no kickoff or reopen note is replayed (OPC-34). | A7 |
 | 10 | Slack senders | Allowlist, default the owner only | part of A20 |

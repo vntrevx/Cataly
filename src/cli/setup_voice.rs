@@ -24,6 +24,7 @@ use super::setup_discord::Discord;
 use super::{Failure, setup_discord};
 use crate::config;
 use crate::config::file::{remove_voice_setting, set_voice_setting, toml_string};
+use crate::config::voice::{API_ONLY, CODEX_VOICE};
 use crate::relay::discord::Snowflake;
 use crate::sys::paths::Paths;
 
@@ -86,12 +87,13 @@ pub(super) fn decide(
         && planned.discord.channels.is_empty()
         && !in_file(&text, SECTION, "enabled");
     if flag.is_none() && first_discord {
-        if p.value("--voice-key-file").is_none()
+        if provider(p, &text)? != "codex"
+            && p.value("--voice-key-file").is_none()
             && !in_file(&text, SECTION, "key_file")
             && matches!(default_key(paths).try_exists(), Ok(false))
         {
             // Tuning is not a request to enable voice, but invalid tuning must still fail.
-            let gemini = provider(p, &text)?;
+            let gemini = provider(p, &text)? == "gemini";
             let _ = caps(p)?;
             if p.value("--voice-channel").is_some()
                 && let Some(d) = discord
@@ -167,7 +169,7 @@ pub(super) fn decide(
             } else {
                 items.push(Item::new(
                     "voice",
-                    "off: `--voice on` adds Discord voice calls, paid on your OpenAI or Gemini key",
+                    "off: `--voice on` adds Discord voice calls using an API key or Codex login",
                     false,
                 ));
             }
@@ -186,7 +188,14 @@ fn turn_on(
     items: &mut Vec<Item>,
     fill: bool,
 ) -> Result<(String, Option<Pending>), Failure> {
-    let gemini = provider(p, &text)?;
+    let selected = provider(p, &text)?;
+    let gemini = selected == "gemini";
+    let codex = selected == "codex";
+    if codex && (p.value("--voice-key-file").is_some() || p.value("--voice-cap-usd").is_some()) {
+        return Err(Failure::Usage(
+            "--voice-key-file and --voice-cap-usd are for API voice providers only".into(),
+        ));
+    }
     // A switch whenever the flag names another provider than the file's (absent means OpenAI);
     // a value voice would refuse is replaced too.
     let configured = table(&text).get("provider").cloned();
@@ -196,14 +205,19 @@ fn turn_on(
             .map_or(Some("openai"), toml::Value::as_str)
             != Some(wanted)
     });
-    let starting = starting(gemini)?;
+    let old_codex = configured.as_ref().and_then(toml::Value::as_str) == Some("codex");
+    let starting = starting_provider(selected)?;
     let Some(d) = discord else {
         return Err(Failure::Refused(
             "voice calls take place in Discord; set Discord up first (`cataly setup`)".into(),
         ));
     };
     let before = text.clone();
-    let key = key_file(p, paths, &text, fill, gemini)?;
+    let key = if codex {
+        None
+    } else {
+        key_file(p, paths, &text, fill || old_codex, gemini)?
+    };
     if fill && !enabled(&text) {
         text = set_voice_setting(&text, "enabled", "true").map_err(Failure::Refused)?;
     }
@@ -232,20 +246,8 @@ fn turn_on(
         }
         Channel::Create(name) => Some(name),
     };
-    if switching {
-        text = switched(text, gemini, &starting).map_err(Failure::Refused)?;
-    }
-    if fill {
-        for (k, v) in starting {
-            if !in_file(&text, SECTION, k) {
-                text = set_voice_setting(&text, k, &v).map_err(Failure::Refused)?;
-            }
-        }
-        if !in_file(&text, SECTION, "zone") {
-            text = set_voice_setting(&text, "zone", &toml_string(&zone()))
-                .map_err(Failure::Refused)?;
-        }
-    }
+    text = apply_provider_defaults(text, selected, switching, old_codex, fill, starting)
+        .map_err(Failure::Refused)?;
     // The caps the flags name replace whatever the file says.
     let (minutes, usd) = caps(p)?;
     if let Some(minutes) = minutes {
@@ -275,6 +277,37 @@ fn turn_on(
             text_channel,
         }),
     ))
+}
+
+fn apply_provider_defaults(
+    mut text: String,
+    selected: &str,
+    switching: bool,
+    old_codex: bool,
+    fill: bool,
+    starting: Vec<(&'static str, String)>,
+) -> Result<String, String> {
+    if switching {
+        text = if selected == "codex" {
+            switched_to_codex(text)
+        } else {
+            if old_codex {
+                text = remove_voice_setting(&text, "transport")?;
+            }
+            switched(text, selected == "gemini", &starting)
+        }?;
+    }
+    if fill {
+        for (k, v) in starting {
+            if !in_file(&text, SECTION, k) {
+                text = set_voice_setting(&text, k, &v)?;
+            }
+        }
+        if !in_file(&text, SECTION, "zone") {
+            text = set_voice_setting(&text, "zone", &toml_string(&zone()))?;
+        }
+    }
+    Ok(text)
 }
 
 /// The two summary lines of voice that is on.
@@ -307,7 +340,10 @@ fn describe(
             .map_or_else(|| format!("#{}", setup_discord::LEAD), |h| format!("#{h}"))
     };
     let gemini = gemini_in(text);
-    let models = if gemini {
+    let codex = v.get("provider").and_then(toml::Value::as_str) == Some("codex");
+    let models = if codex {
+        "Codex subscription".into()
+    } else if gemini {
         format!(
             "gemini, models {} / {}",
             shown("speech_model"),
@@ -330,6 +366,14 @@ fn describe(
         change,
     ));
     let minutes = shown("daily_minutes");
+    if codex {
+        items.push(Item::new(
+            "voice access",
+            format!("requires `codex login` with a ChatGPT account on this host; no API key; capped at {minutes} minutes a day"),
+            cost_change,
+        ));
+        return;
+    }
     let usd = shown("spending_cap_usd");
     let key = v
         .get("key_file")
@@ -350,14 +394,18 @@ fn describe(
     ));
 }
 
-/// Whether the run is for Gemini: `--voice-provider`, else what the file says.
-fn provider(p: &Parsed, text: &str) -> Result<bool, Failure> {
-    match p.value("--voice-provider") {
-        None => Ok(gemini_in(text)),
-        Some("openai") => Ok(false),
-        Some("gemini") => Ok(true),
+/// Which provider the run selects: `--voice-provider`, else what the file says.
+fn provider(p: &Parsed, text: &str) -> Result<&'static str, Failure> {
+    let settings = table(text);
+    match p
+        .value("--voice-provider")
+        .or_else(|| settings.get("provider").and_then(toml::Value::as_str))
+    {
+        None | Some("openai") => Ok("openai"),
+        Some("gemini") => Ok("gemini"),
+        Some("codex") => Ok("codex"),
         Some(_) => Err(Failure::Usage(
-            "--voice-provider: expected openai or gemini".into(),
+            "--voice-provider: expected openai, gemini or codex".into(),
         )),
     }
 }
@@ -412,6 +460,14 @@ fn switched(
         text = set_voice_setting(&text, k, v)?;
     }
     Ok(text)
+}
+
+fn switched_to_codex(mut text: String) -> Result<String, String> {
+    for key in API_ONLY.iter().chain(&["transport"]) {
+        text = remove_voice_setting(&text, key)?;
+    }
+    text = set_voice_setting(&text, "provider", &toml_string("codex"))?;
+    set_voice_setting(&text, "voice", &toml_string(CODEX_VOICE))
 }
 
 /// After the owner's yes and once the Discord channels are settled: creates the voice channel if
@@ -660,9 +716,62 @@ fn starting(_gemini: bool) -> Result<Vec<(&'static str, String)>, Failure> {
     ))
 }
 
+fn starting_provider(selected: &str) -> Result<Vec<(&'static str, String)>, Failure> {
+    #[cfg(feature = "voice")]
+    if selected == "codex" {
+        let minutes = cataly_voice::settings::defaults::DAILY_CAP.as_secs() / 60;
+        return Ok(vec![
+            ("provider", toml_string("codex")),
+            ("voice", toml_string(CODEX_VOICE)),
+            ("daily_minutes", minutes.to_string()),
+        ]);
+    }
+    starting(selected == "gemini")
+}
+
 #[cfg(all(test, feature = "voice"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_to_codex_keeps_the_channels_and_minutes_but_drops_api_settings() {
+        let text = r#"
+[discord]
+guild = "100000000000000001"
+owner = "100000000000000002"
+channels = ["100000000000000004"]
+[voice]
+enabled = true
+provider = "gemini"
+voice_channel = "100000000000000003"
+text_channel = "100000000000000004"
+voice = "Kore"
+transport = "websocket"
+spending_cap_usd = 2.0
+speech_model = "gemini"
+key_file = "/private/api-key"
+daily_minutes = 21
+preferences = "brief"
+[voice.live_prices]
+text_input = 0.5
+"#;
+        let switched = switched_to_codex(text.into()).unwrap();
+        assert!(
+            API_ONLY
+                .iter()
+                .all(|key| !table(&switched).contains_key(*key))
+        );
+        let cfg = config::parse(&switched).unwrap();
+        let config::voice::VoiceConfig::On(on) = cfg.voice else {
+            panic!("switched config must be usable");
+        };
+        assert_eq!(on.settings.provider, cataly_voice::Provider::Codex);
+        assert_eq!(on.settings.voice, "cove");
+        assert_eq!(on.settings.text_channel, 100_000_000_000_000_004);
+        assert_eq!(on.settings.daily_cap.as_secs(), 1_260);
+        assert_eq!(on.settings.preferences, "brief");
+        assert!(on.key_file.is_none());
+    }
 
     /// A switch replaces a key whether `[voice]` sets it or its own table does, replaces a
     /// provider value voice refuses, and leaves valid TOML with the caps and other sections kept.

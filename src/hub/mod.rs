@@ -10,6 +10,7 @@ pub(crate) mod decisions;
 pub(crate) mod dispatch;
 #[cfg(test)]
 mod maintenance_tests;
+mod memory;
 pub(crate) mod owner;
 mod persona;
 mod phone;
@@ -88,6 +89,7 @@ pub(crate) struct Hub {
     pub(crate) telegram: Arc<crate::relay::intake::Shared>,
     pub(crate) slack: Arc<crate::relay::intake::Shared>,
     links: Arc<crate::host::bridge::Links>,
+    memory: Arc<tokio::sync::Semaphore>,
     workers: Arc<crate::worker::link::Workers>,
     streams: Arc<streams::Streams>,
     timers: Arc<timers::Timers>,
@@ -97,6 +99,8 @@ pub(crate) struct Hub {
     pub(crate) voice: Arc<voice::Voice<Hosted>>,
     /// The one owner-bound op waiting to end the hub (an update, a hub restart).
     ending: owner::Ending,
+    /// Do not start another saved reset while OMP is still handling one.
+    reset_in_progress: tokio::sync::Mutex<()>,
     setup_completion: setup_completion::Completion,
 }
 
@@ -721,6 +725,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         telegram: relays.telegram,
         slack: relays.slack,
         links,
+        memory: Arc::new(tokio::sync::Semaphore::new(1)),
         workers,
         streams: Arc::clone(&streams),
         timers,
@@ -729,6 +734,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         #[cfg(feature = "voice")]
         voice: relays.voice,
         ending: owner::Ending::default(),
+        reset_in_progress: tokio::sync::Mutex::new(()),
         setup_completion: setup_completion::Completion::default(),
     });
     hub.setup_completion().await;
@@ -974,6 +980,7 @@ fn voice_task(
             config: config.clone(),
             rest: Arc::new(move || rest_jobs.ctx().discord(&rest_config.borrow())),
             ops: ops_tx,
+            codex_call: None,
         },
     );
     let tap = voice.tap(ops);
