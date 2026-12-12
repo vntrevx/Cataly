@@ -161,9 +161,10 @@ bun add --global cataly
 signature, and puts `cataly` in `~/.local/bin`. npm and Bun install the same
 binary from the `cataly` package.
 
-**macOS:** On your first update from an ad-hoc build to a Developer ID-signed release,
-reapprove any permissions Cataly uses in **System Settings → Privacy & Security**. Subsequent
-updates keep the same privacy identity as long as you keep the same installation path.
+**macOS:** The optional [login service](docs/config.md#cataly-service-enable) requires Bun, installed
+in its default location, through Homebrew, or on `PATH`.
+If a headless session needs Accessibility or Screen Recording, macOS checks Bun's permissions.
+You can run `cataly hub` in your terminal without installing the service.
 
 **Windows:** [Download Cataly Setup](https://github.com/vntrevx/Cataly/releases/latest/download/cataly-windows-x64-setup.exe), double-click it,
 and choose **Install**, then **Connect Discord**. The wizard helps you connect your bot, starts

@@ -14,8 +14,19 @@
   `decision.replied` event. The ops panel shows the open count while the board is on. Discord
   only; off by default. 0.2.16 and earlier refuse a config with `[decisions]`: remove it before
   rolling back.
+### Fixes
+
+- Accept `수퍼킷` and `수퍼키트` in standalone Superkit requests. The owner's words must
+  still ask for the exact setting, and Slack messages addressed to someone else cannot authorize
+  a change.
 
 ## 0.2.16 (2026-12-11)
+
+### Changes
+
+- The macOS login service requires Bun and starts Cataly through it. macOS checks Bun's
+  Accessibility and Screen Recording permissions for headless OMP rather than Cataly's.
+  Run `cataly service refresh` to switch an existing service to Bun (#716).
 
 ### Fixes
 
@@ -25,11 +36,10 @@
 - Discord invites include the permissions needed for panel artwork and embedded alerts. If
   posting is refused, Cataly tells the owner which channel permissions to check.
 - Lead wake-time statistics include messages sent by the background delivery loop.
-- macOS releases use a stable Developer ID signing identity and are notarized. The native hub
-  runs from one path even when started with `cataly hub`. The first update from an ad-hoc build
-  or a version-specific executable path can require granting Accessibility and Screen Recording
-  again in System Settings. Later updates keep the identity when the signing team and path stay
-  the same. One previous version is retained for rollback; obsolete version folders are removed.
+- The macOS hub runs from a stable path even when started with `cataly hub`. One previous
+  version is retained for rollback; obsolete version folders are removed. As a one-time
+  exception, 0.2.16 is not Developer ID signed or Apple notarized. macOS may show a security
+  warning or ask for Accessibility and Screen Recording permissions again.
 
 ## 0.2.15 (2026-12-11)
 
@@ -53,6 +63,9 @@
 
 ### Fixes
 
+- A work session whose goal is waiting for an answer no longer gives up on resuming just
+  because another session change briefly keeps it from reading the goal. The goal is checked
+  again before retrying, so an already active or budget-blocked goal is not resumed.
 - Discord voice waits one second between failed connection attempts. A ready call still gets an
   immediate reconnect, and leaving the voice channel cancels any waiting retry (#697).
 - A health file listed twice, in one health job or across two, is one check: it takes one strike per

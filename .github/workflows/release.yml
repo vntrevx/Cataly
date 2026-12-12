@@ -1,13 +1,14 @@
 name: release
 
 # Releases come only from here (DESIGN 11.4; IR req. 41-48): a pushed tag v<version> whose commit is
-# on main. The full CI must be green on the tagged commit: a successful ci run on that commit that ran
-# every job on all five targets (a push to main, or a dispatch with os = all) is reused and linked,
-# otherwise the full CI runs here. Then each target builds twice on its native runner, the two
+# on main. A successful ci run covering all five targets on that exact commit must already exist
+# (a push to main or a dispatch with os = all); this workflow links it and never starts another CI.
+# Then each target builds twice on its native runner, the two
 # binaries must be identical, and the job uploads the binary and its notices as the artifact
 # binary-<target> and reports its SHA-256 as the annotation "sha256 cataly-<version>-<target>".
 # The Windows artifact also contains the native graphical Setup and reports its digest separately.
 # macOS builds must be Developer ID signed and notarized after the reproducibility check.
+# The signing script permits a one-time exception for v0.2.16 without Apple credentials.
 # The owner keeps the separate checksum signing key on his machine and runs
 # `sh scripts/publish.sh <version>`, which checks
 # this run and those digests, signs with scripts/release.sh, and publishes the release and npm packages.
@@ -35,10 +36,13 @@ env:
 # every job here waits on `gate`.
 jobs:
   gate:
-    name: tag and ancestry
+    name: tag, ancestry and green CI
     if: github.repository == 'vntrevx/Cataly' || vars.FORK_CI == 'on'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
     outputs:
       version: ${{ steps.check.outputs.version }}
     steps:
@@ -61,66 +65,15 @@ jobs:
           grep -Fxq "\$ReleaseKey = '$RELEASE_KEY'" install.ps1
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-  # A successful ci run on the tagged commit from a push to main, the nightly or a dispatch is
-  # reused when it ran targets, cargo deny, both builds, release build and both contract jobs
-  # on all five targets, plus signed release smoke. A nightly skips builds and cargo deny,
-  # and a dispatch for just one OS family lacks the other targets, so
-  # neither counts.
-  # Without such a run the full CI runs here.
-  reuse:
-    name: green ci on the tagged commit
-    needs: gate
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      actions: read
-    outputs:
-      run: ${{ steps.find.outputs.run }}
-    steps:
-      - id: find
+      - name: Require green full CI on the tagged commit
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          api="repos/$GITHUB_REPOSITORY/actions"
-          required=$(jq -nc '["targets", "cargo deny"] + (["linux-x64", "linux-arm64", "darwin-arm64", "darwin-x64", "windows-x64"]
-            | map("build (\(.))", "build with voice (\(.))", "release build (\(.))", "contract against OMP (\(.))", "contract against latest OMP (\(.))", "release smoke (\(.))"))')
-          gh api "$api/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&status=success&per_page=100" --jq '.workflow_runs[]
-            | select(.conclusion == "success" and .head_sha == "'"$GITHUB_SHA"'"
-              and ((.event == "push" and .head_branch == "main") or .event == "schedule" or .event == "workflow_dispatch"))
-            | "\(.id) \(.html_url)"' > "$RUNNER_TEMP/runs.txt"
-          while read -r id url; do
-            missing=$(gh api "$api/runs/$id/jobs?per_page=100" | jq -r --argjson required "$required" \
-              '$required - [.jobs[] | select(.conclusion == "success") | .name] | join(", ")')
-            if [ -z "$missing" ]; then
-              echo "reusing the green ci run $url on $GITHUB_SHA"
-              echo "::notice title=ci reused::$url"
-              echo "CI: reused the green run $url on \`$GITHUB_SHA\`." >> "$GITHUB_STEP_SUMMARY"
-              echo "run=$url" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-            echo "ci run $url does not count; it lacks a successful $missing"
-          done < "$RUNNER_TEMP/runs.txt"
-          echo "no green full ci run on $GITHUB_SHA: the full CI runs now"
+        run: bash scripts/release-ci.sh
 
-  ci:
-    needs: reuse
-    if: needs.reuse.outputs.run == ''
-    # ci.yml's `targets` reads pull request labels; a called workflow gets no more than this.
-    permissions:
-      contents: read
-      pull-requests: read
-    uses: ./.github/workflows/ci.yml
-
-  # A job whose needs include a skipped job is skipped unless its condition says otherwise, so this
-  # one states it in full: the gate passed, and ci passed here or was skipped for a reused green run.
   build:
     name: build twice (${{ matrix.target }})
-    needs: [gate, reuse, ci]
-    if: >-
-      !cancelled() && needs.gate.result == 'success' && needs.reuse.result == 'success' &&
-      (needs.ci.result == 'success' || (needs.ci.result == 'skipped' && needs.reuse.outputs.run != ''))
+    needs: gate
     strategy:
       fail-fast: true
       matrix:
@@ -279,8 +232,6 @@ jobs:
           path: out/
           if-no-files-found: error
 
-  # The implicit success() also looks at ci, skipped when a green run was reused; the build result
-  # alone decides.
   summary:
     name: summary
     needs: [gate, build]

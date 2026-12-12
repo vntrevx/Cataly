@@ -88,4 +88,8 @@ fn stock_omp_cost_warning_reaches_the_work_thread_without_stopping_work() {
             .then_some(())
     });
     assert_eq!(warnings().len(), 1, "OMP already deduplicates its warning");
+    assert!(
+        hub.stop().success(),
+        "the hub must close its live OMP lane before the sandbox is removed"
+    );
 }

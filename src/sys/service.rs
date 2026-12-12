@@ -10,8 +10,9 @@
 //! keys listed in `[sessions] credentials`. Absolute non-UTF-8 homes are refused. On Linux a
 //! shell-only `XDG_CONFIG_HOME` remains unsupported: the shell and user manager must agree on the
 //! config home so the manager can find the unit.
-//! systemd reads that file itself (`EnvironmentFile=`); launchd has no such key, so the agent runs
-//! `/bin/sh`, which reads the file and replaces itself with the hub (`exec`, same process).
+//! systemd reads that file itself (`EnvironmentFile=`). On macOS launchd starts Bun, which keeps its
+//! process identity while the hub runs. Its child shell reads the file and replaces itself with the
+//! hub. Bun forwards signals and returns the hub's exit status to launchd.
 //!
 //! On Linux the unit also sets three of glibc's malloc settings for the hub. One arena
 //! (`MALLOC_ARENA_MAX`): with one arena per thread the hub's freed memory stayed in a dozen arenas
@@ -23,9 +24,9 @@
 //! are, ignores all three. Children never see them: their environment is built from an allow-list
 //! (`sys::command`).
 //!
-//! A stop sends TERM to the hub alone (`KillMode=mixed`, as launchd does): the hub sets its own
-//! stopping mark, then ends its sessions, worker links, job runs and stream jobs itself. What is
-//! left once it exits gets KILL. With systemd's default the whole control group got TERM at once,
+//! A stop sends TERM to the hub alone (systemd uses `KillMode=mixed`; on macOS Bun forwards TERM).
+//! The hub sets its stopping mark, then ends its sessions, worker links, job runs and stream jobs.
+//! The manager kills what remains. With systemd's default the whole control group got TERM at once,
 //! so a child could die before the hub knew it was stopping and its exit read as its own.
 //!
 //! Windows opts in to current-user sign-in startup instead. That registration starts the
@@ -117,15 +118,21 @@ pub(crate) fn path_line<'a>(dirs: impl IntoIterator<Item = &'a Path>) -> String 
         let mut parts = Vec::new();
         let fixed = BASE_PATH.iter().map(Path::new);
         for dir in dirs.into_iter().chain(fixed) {
-            let Some(text) = dir.to_str() else { continue };
-            let unusable = |c: char| matches!(c, ':' | '"' | '\\') || c.is_control();
-            if text.is_empty() || text.contains(unusable) || !seen.insert(text.to_string()) {
-                continue;
+            if let Some(text) = path_part(dir)
+                && seen.insert(text)
+            {
+                parts.push(text);
             }
-            parts.push(text.to_string());
         }
         parts.join(":")
     }
+}
+
+#[cfg(unix)]
+fn path_part(dir: &Path) -> Option<&str> {
+    let text = dir.to_str()?;
+    let unusable = |c: char| matches!(c, ':' | '"' | '\\') || c.is_control();
+    (!text.is_empty() && !text.contains(unusable)).then_some(text)
 }
 
 /// A value for a systemd unit line: `%` doubled so no specifier is expanded. A `quoted` value sits
@@ -153,32 +160,89 @@ fn systemd_escape(text: &str, quoted: bool) -> String {
     out
 }
 
-/// Text for a property list string.
+/// Append text for an XML 1.0 property list string, preserving carriage returns.
 #[cfg(unix)]
-fn xml_escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn xml_text(out: &mut String, text: &str, field: &str) -> Result<(), String> {
     for c in text.chars() {
         match c {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
-            c => out.push(c),
+            '\r' => out.push_str("&#13;"),
+            '\t' | '\n' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'.. => {
+                out.push(c);
+            }
+            _ => {
+                return Err(format!(
+                    "{field} contains a character not allowed in a launchd plist"
+                ));
+            }
         }
     }
-    out
+    Ok(())
 }
 
 /// The unit or agent text for `unit`.
 #[cfg(unix)]
 pub(crate) fn definition(unit: &Unit<'_>) -> Result<String, String> {
-    definition_with_env(unit, cfg!(target_os = "macos"), |k| std::env::var_os(k))
+    let bun = if cfg!(target_os = "macos") {
+        Some(service_bun(
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os("HOME").as_deref().map(Path::new),
+            &[Path::new("/opt/homebrew/bin"), Path::new("/usr/local/bin")],
+        )?)
+    } else {
+        None
+    };
+    definition_with_env(unit, bun.as_deref(), |k| std::env::var_os(k))
 }
+
+#[cfg(unix)]
+fn service_bun(
+    path: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+    system_dirs: &[&Path],
+) -> Result<PathBuf, String> {
+    // A self-update inherits the old agent's PATH, which may predate the Bun installation.
+    let bun = if let Some(bun) = crate::omp::resolve_with_path("bun", path) {
+        bun
+    } else {
+        let user_dir = home
+            .filter(|home| home.is_absolute())
+            .map(|home| home.join(".bun/bin"));
+        let dirs = user_dir
+            .as_deref()
+            .into_iter()
+            .chain(system_dirs.iter().copied());
+        dirs.filter(|dir| !dir.as_os_str().as_encoded_bytes().contains(&b':'))
+            .find_map(|dir| crate::omp::resolve_with_path("bun", Some(dir.as_os_str())))
+            .ok_or(concat!(
+                "Bun is required for the macOS service; install Bun, or run ",
+                "`cataly service refresh` from a terminal with Bun on PATH"
+            ))?
+    };
+    std::path::absolute(&bun).map_err(|e| format!("Bun path: {e}"))
+}
+
+/// Keep Bun alive as the launchd job so macOS attributes headless OMP's privacy checks to Bun.
+#[cfg(unix)]
+const BUN_LAUNCHER: &str = r#"
+const [, envFile, command] = process.argv;
+const hub = Bun.spawn([
+    "/bin/sh", "-c", 'set -a; if [ -f "$0" ]; then . "$0"; fi; set +a; exec "$1" hub',
+    envFile, command,
+], { stdin: "inherit", stdout: "inherit", stderr: "inherit" });
+for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) {
+    process.on(signal, () => { if (hub.exitCode === null && hub.signalCode === null) hub.kill(signal); });
+}
+process.exit(await hub.exited);
+"#;
 
 #[cfg(unix)]
 fn definition_with_env(
     unit: &Unit<'_>,
-    macos: bool,
+    bun: Option<&Path>,
     lookup: impl Fn(&str) -> Option<OsString>,
 ) -> Result<String, String> {
     let xdg = super::xdg_homes(lookup).map(|(name, value)| {
@@ -187,28 +251,45 @@ fn definition_with_env(
             .map(|value| (name, value))
             .map_err(|_| format!("{name} is not valid UTF-8; user service paths must be UTF-8"))
     });
-    if macos {
-        let exe = xml_escape(&unit.command.display().to_string());
-        let env_file = xml_escape(&unit.env_file.display().to_string());
-        let path = xml_escape(unit.path);
-        // `$0` is the environment file and `$1` the command: no value is ever parsed as shell text.
-        let script = "set -a; if [ -f \"$0\" ]; then . \"$0\"; fi; set +a; exec \"$1\" hub";
-        let script = xml_escape(script);
+    if let Some(bun) = bun {
         let mut text = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
 <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
 <plist version=\"1.0\">\n<dict>\n\
   <key>Label</key><string>{LABEL}</string>\n\
-  <key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>{script}</string><string>{env_file}</string><string>{exe}</string></array>\n\
-  <key>EnvironmentVariables</key><dict><key>PATH</key><string>{path}</string>"
+  <key>ProgramArguments</key><array><string>"
         );
+        xml_text(
+            &mut text,
+            bun.to_str().ok_or("the Bun path is not valid UTF-8")?,
+            "Bun path",
+        )?;
+        text.push_str("</string><string>--no-env-file</string><string>--eval</string><string>");
+        xml_text(&mut text, BUN_LAUNCHER, "Bun launcher")?;
+        text.push_str("</string><string>--</string><string>");
+        xml_text(
+            &mut text,
+            &unit.env_file.to_string_lossy(),
+            "Service environment file path",
+        )?;
+        text.push_str("</string><string>");
+        xml_text(&mut text, &unit.command.to_string_lossy(), "Cataly path")?;
+        text.push_str(
+            "</string></array>\n  <key>EnvironmentVariables</key><dict><key>PATH</key><string>",
+        );
+        xml_text(&mut text, unit.path, "PATH")?;
+        if let Some(dir) = bun.parent().and_then(path_part)
+            && !unit.path.split(':').any(|entry| entry == dir)
+        {
+            text.push(':');
+            xml_text(&mut text, dir, "Bun directory")?;
+        }
+        text.push_str("</string>");
         for entry in xdg {
             let (name, value) = entry?;
-            let _ = write!(
-                text,
-                "<key>{name}</key><string>{}</string>",
-                xml_escape(&value)
-            );
+            let _ = write!(text, "<key>{name}</key><string>");
+            xml_text(&mut text, &value, name)?;
+            text.push_str("</string>");
         }
         text.push_str(
             "</dict>\n\
@@ -622,6 +703,8 @@ mod tests {
     use super::super::fs::tests::{make_executable, scratch};
     use super::*;
 
+    const TEST_BUN: &str = "/h/My tools/a&b/bun";
+
     fn unit<'a>(path: &'a str, env_file: &'a Path) -> Unit<'a> {
         Unit {
             command: Path::new("/h/.local/bin/cataly"),
@@ -634,13 +717,15 @@ mod tests {
     fn definition_restarts_after_failure_with_path_and_keys() {
         let line = path_line([Path::new("/h/.bun/bin"), Path::new("/opt/homebrew/bin")]);
         let env_file = Path::new("/h/.config/cataly/secrets/service.env");
-        let text = definition(&unit(&line, env_file)).unwrap();
+        let bun = cfg!(target_os = "macos").then(|| Path::new("/h/.bun/bin/bun"));
+        let text = definition_with_env(&unit(&line, env_file), bun, |_| None).unwrap();
         if cfg!(target_os = "macos") {
             assert!(text.contains(
                 "<string>/h/.config/cataly/secrets/service.env</string><string>/h/.local/bin/cataly</string></array>"
             ));
-            assert!(text.contains("<string>/bin/sh</string><string>-c</string>"));
-            assert!(text.contains("exec &quot;$1&quot; hub"));
+            assert!(text.contains(
+                "<key>ProgramArguments</key><array><string>/h/.bun/bin/bun</string><string>--no-env-file</string>"
+            ));
             assert!(text.contains(
                 "<key>PATH</key><string>/h/.bun/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>"
             ));
@@ -690,11 +775,15 @@ mod tests {
             ("XDG_RUNTIME_DIR", "/run/user/1000"),
             ("SECRET", "do-not-copy"),
         ];
-        let text = definition_with_env(&unit("/bin", Path::new("/h/service.env")), macos, |name| {
-            vars.iter()
-                .find(|(k, _)| *k == name)
-                .map(|(_, v)| (*v).into())
-        })
+        let text = definition_with_env(
+            &unit("/bin", Path::new("/h/service.env")),
+            macos.then(|| Path::new(TEST_BUN)),
+            |name| {
+                vars.iter()
+                    .find(|(k, _)| *k == name)
+                    .map(|(_, v)| (*v).into())
+            },
+        )
         .unwrap();
         for (name, value) in &vars[..3] {
             let expected = if macos {
@@ -712,11 +801,12 @@ mod tests {
     fn definition_ignores_unset_empty_and_relative_xdg_homes() {
         for macos in [false, true] {
             for value in [None, Some(""), Some("relative"), Some("~/config")] {
-                let text =
-                    definition_with_env(&unit("/bin", Path::new("/h/service.env")), macos, |_| {
-                        value.map(OsString::from)
-                    })
-                    .unwrap();
+                let text = definition_with_env(
+                    &unit("/bin", Path::new("/h/service.env")),
+                    macos.then(|| Path::new(TEST_BUN)),
+                    |_| value.map(OsString::from),
+                )
+                .unwrap();
                 assert!(!text.contains("XDG_"), "{text}");
             }
         }
@@ -729,7 +819,7 @@ mod tests {
         let unit = unit("/bin", Path::new("/h/service.env"));
         for macos in [false, true] {
             for name in ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME"] {
-                let error = definition_with_env(&unit, macos, |key| {
+                let error = definition_with_env(&unit, macos.then(|| Path::new(TEST_BUN)), |key| {
                     (key == name).then(|| OsString::from_vec(b"/h/invalid-\xff".to_vec()))
                 })
                 .unwrap_err();
@@ -743,15 +833,151 @@ mod tests {
         let unit = unit("/bin", Path::new("/h/service.env"));
         let lookup =
             |name: &str| (name == "XDG_STATE_HOME").then(|| "/h/100%/a&b<\"q\">\\x\n\t".into());
-        let systemd = definition_with_env(&unit, false, lookup).unwrap();
+        let systemd = definition_with_env(&unit, None, lookup).unwrap();
         assert!(
             systemd.contains("Environment=\"XDG_STATE_HOME=/h/100%%/a&b<\\\"q\\\">\\\\x\\n\\t\"\n"),
             "{systemd}"
         );
-        let launchd = definition_with_env(&unit, true, lookup).unwrap();
+        let launchd = definition_with_env(&unit, Some(Path::new(TEST_BUN)), lookup).unwrap();
+        assert!(
+            launchd.contains("<string>/h/My tools/a&amp;b/bun</string>"),
+            "{launchd}"
+        );
         assert!(launchd.contains(
             "<key>XDG_STATE_HOME</key><string>/h/100%/a&amp;b&lt;&quot;q&quot;&gt;\\x\n\t</string>"
         ), "{launchd}");
+    }
+
+    #[test]
+    fn the_macos_service_requires_an_executable_bun() {
+        let dir = scratch("service-no-bun");
+        let user_bin = dir.join(".bun/bin");
+        std::fs::create_dir_all(&user_bin).unwrap();
+        std::fs::write(user_bin.join("bun"), b"not executable").unwrap();
+        let error = service_bun(None, Some(&dir), &[]).unwrap_err();
+        assert!(error.contains("Bun is required"), "{error}");
+    }
+
+    #[test]
+    fn launchd_finds_bun_installed_after_the_old_agent() {
+        let dir = scratch("service-legacy-path");
+        let user_tools = dir.join(".bun/bin");
+        let brew_tools = dir.join("homebrew/bin");
+        let original_tools = dir.join("old path");
+        for tools in [&user_tools, &brew_tools, &original_tools] {
+            std::fs::create_dir_all(tools).unwrap();
+        }
+        let legacy_path = Some(original_tools.as_os_str());
+        let homebrew = &[brew_tools.as_path()];
+        let homebrew_bun = brew_tools.join("bun");
+        let user_bun = user_tools.join("bun");
+        let path_bun = original_tools.join("bun");
+        for (candidate, home) in [
+            (&homebrew_bun, Path::new("relative")),
+            (&user_bun, &*dir),
+            (&path_bun, &*dir),
+        ] {
+            std::fs::write(candidate, b"").unwrap();
+            make_executable(candidate);
+            assert_eq!(
+                service_bun(legacy_path, Some(home), homebrew).unwrap(),
+                *candidate
+            );
+        }
+
+        let path = original_tools.to_str().unwrap();
+        let unit = unit(path, Path::new("/h/service.env"));
+        let text = definition_with_env(&unit, Some(&user_bun), |_| None).unwrap();
+        assert!(text.contains(&format!("<array><string>{}</string>", user_bun.display())));
+        assert!(text.contains(&format!(
+            "<key>PATH</key><string>{path}:{}</string>",
+            user_tools.display()
+        )));
+    }
+
+    #[test]
+    fn launchd_refuses_bun_paths_that_would_make_an_invalid_plist() {
+        let unit = unit("/bin", Path::new("/h/service.env"));
+        for bun in ["/h/invalid\u{1}/bun", "/h/invalid\u{ffff}/bun"] {
+            let error = definition_with_env(&unit, Some(Path::new(bun)), |_| None).unwrap_err();
+            assert!(error.starts_with("Bun path"), "{error}");
+        }
+        let text = definition_with_env(&unit, Some(Path::new("/h/a\rb/bun")), |_| None).unwrap();
+        assert!(text.contains("<array><string>/h/a&#13;b/bun</string>"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_launchd_command_passes_credentials_signals_and_exit_status() {
+        use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+        let dir = scratch("service-bun");
+        let command = dir.join("hub & service");
+        let env_file = dir.join("private keys");
+        let plist = dir.join("service.plist");
+        std::fs::write(&env_file, "PROBE_KEY='two words'\n").unwrap();
+        std::fs::write(dir.join(".env"), "UNEXPECTED=read\n").unwrap();
+        std::fs::write(
+            &command,
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$1:$PROBE_KEY:${UNEXPECTED-unset}\"\n\
+             if [ -z \"$WAIT\" ]; then exit 42; fi\n\
+             trap 'echo reloaded' HUP\n\
+             trap 'echo stopped; exit 0' TERM\n\
+             echo listening\n\
+             tries=0\n\
+             while [ \"$tries\" -lt 60 ]; do\n\
+               /bin/sleep 0.1\n\
+               tries=$((tries + 1))\n\
+             done\n\
+             exit 1\n",
+        )
+        .unwrap();
+        make_executable(&command);
+        let unit = Unit {
+            command: &command,
+            path: "/usr/bin:/bin",
+            env_file: &env_file,
+        };
+        std::fs::write(&plist, definition(&unit).unwrap()).unwrap();
+        let args = std::process::Command::new("/usr/bin/plutil")
+            .args(["-extract", "ProgramArguments", "json", "-o", "-"])
+            .arg(plist)
+            .output()
+            .unwrap();
+        assert!(args.status.success(), "{args:?}");
+        let args: Vec<String> = serde_json::from_slice(&args.stdout).unwrap();
+        let (bun, args) = args.split_first().unwrap();
+        let mut launch = tokio::process::Command::new(bun);
+        launch
+            .args(args)
+            .current_dir(&*dir)
+            .env_clear()
+            .stdout(std::process::Stdio::piped())
+            .kill_on_drop(true);
+
+        let failed = launch.output().await.unwrap();
+        assert_eq!(failed.status.code(), Some(42));
+        assert_eq!(failed.stdout, b"hub:two words:unset\n");
+
+        let mut child = launch.env("WAIT", "1").spawn().unwrap();
+        let pid =
+            rustix::process::Pid::from_raw(i32::try_from(child.id().unwrap()).unwrap()).unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert_eq!(
+                lines.next_line().await.unwrap().unwrap(),
+                "hub:two words:unset"
+            );
+            assert_eq!(lines.next_line().await.unwrap().unwrap(), "listening");
+            rustix::process::kill_process(pid, rustix::process::Signal::HUP).unwrap();
+            assert_eq!(lines.next_line().await.unwrap().unwrap(), "reloaded");
+            rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+            assert_eq!(lines.next_line().await.unwrap().unwrap(), "stopped");
+            assert!(child.wait().await.unwrap().success());
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

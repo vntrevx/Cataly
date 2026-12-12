@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use winsafe::{HPROCESS, co};
@@ -6,7 +6,7 @@ use winsafe::{HPROCESS, co};
 use crate::support::contract::{enabled, installed_omp};
 use crate::support::discord::FakeDiscord;
 use crate::support::model::{FakeModel, models_yml};
-use crate::support::{TestHub, create_private_dir, toml_path};
+use crate::support::{TestHub, create_private_dir, patience, toml_path};
 
 const OWNER: &str = "400000000000000001";
 const ROOM: &str = "600000000000000001";
@@ -85,14 +85,30 @@ fn assert_same_conversation(before: &Value, after: &Value) {
     assert_ne!(before["session"]["pid"], after["session"]["pid"], "{after}");
 }
 
-fn exact_reply(discord: &FakeDiscord, request: u64, text: &str) {
+fn exact_reply(discord: &FakeDiscord, model: &FakeModel, request: u64, text: &str) {
     let request = request.to_string();
-    discord.wait(WAIT, |fake| {
-        fake.bot_messages(ROOM).into_iter().find(|message| {
+    let deadline = Instant::now() + patience(WAIT);
+    loop {
+        let posted = discord.bot_messages(ROOM);
+        if posted.iter().any(|message| {
             message["message_reference"]["message_id"] == request.as_str()
                 && message["content"] == text
-        })
-    });
+        }) {
+            return;
+        }
+        if Instant::now() >= deadline {
+            let turns: Vec<_> = model
+                .bodies()
+                .into_iter()
+                .filter_map(|body| body["messages"].as_array()?.last().cloned())
+                .map(|last| (last["role"].clone(), last["content"].clone()))
+                .collect();
+            panic!(
+                "missing linked reply to {request}: {text:?}; posts: {posted:?}; loopback model turns: {turns:?}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn windows_hub(omp: &std::path::Path, model: &FakeModel, discord: &FakeDiscord) -> TestHub {
@@ -163,13 +179,13 @@ fn stock_headless_bridge_and_owner_restarts() {
     });
 
     discord.say(FakeDiscord::message(ROOM, LEAD_REQUEST, OWNER, LEAD_PROMPT));
-    exact_reply(&discord, LEAD_REQUEST, LEAD_ACK);
+    exact_reply(&discord, &model, LEAD_REQUEST, LEAD_ACK);
     let second = ready_lead(&hub, Some(&first));
     assert_same_conversation(&first, &second);
     assert_eq!(hub.json(&["status", "--json"])["pid"], before["pid"]);
 
     discord.say(FakeDiscord::message(ROOM, HUB_REQUEST, OWNER, HUB_PROMPT));
-    exact_reply(&discord, HUB_REQUEST, HUB_ACK);
+    exact_reply(&discord, &model, HUB_REQUEST, HUB_ACK);
     assert!(
         hub.wait_exit(WAIT).success(),
         "original hub did not exit cleanly"
@@ -187,7 +203,7 @@ fn stock_headless_bridge_and_owner_restarts() {
     assert_ne!(restarted["started_ms"], before["started_ms"], "{restarted}");
     assert_eq!(restarted["version"], before["version"], "{restarted}");
     assert!(restarted["config_error"].is_null(), "{restarted}");
-    exact_reply(&discord, HUB_REQUEST, HEALTHY);
+    exact_reply(&discord, &model, HUB_REQUEST, HEALTHY);
     let third = ready_lead(&hub, Some(&second));
     assert_same_conversation(&first, &third);
     let health: Value = serde_json::from_slice(&hub.cli(&["health", "--json"]).stdout).unwrap();

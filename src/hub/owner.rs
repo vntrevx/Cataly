@@ -284,18 +284,23 @@ pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<Strin
 async fn superkit(hub: &Hub, input: &Value) -> Result<String, String> {
     let args = p::parse::<SuperkitInput>(input).map_err(|e| format!("superkit.set: {e}"))?;
     let (word, sent_ms) = original_word_at(&hub.store, args.message.trim()).await?;
+    // The relay removes Cataly's leading address before storing Slack control text.
+    if word.relay == "slack" && word.text.trim_start().starts_with("<@") {
+        return Err("the cited message is addressed to another Slack user, not Cataly".into());
+    }
+    if superkit_intent(&word.text) != Some(args.enabled) {
+        return Err(
+            "the cited owner message must directly ask for that Superkit setting for Cataly. \
+             Use a standalone request such as “Turn off Superkit for Cataly” or \
+             “카탈리 슈퍼킷 켜 줘”, or use /superkit on or /superkit off."
+                .into(),
+        );
+    }
     let source = crate::store::lead::SuperkitSource {
         relay: word.relay.clone(),
         room: word.room.clone(),
         message: word.message.clone(),
     };
-    if superkit_intent(&word.text) != Some(args.enabled) {
-        return Err(
-            "the cited owner message must directly ask for that Superkit setting for Cataly. \
-             Use a standalone request such as “Turn off Superkit for Cataly” or “카탈리 슈퍼킷 켜 줘”."
-                .into(),
-        );
-    }
     let done = crate::omp::superkit::set(
         &hub.store,
         args.enabled,
@@ -361,7 +366,7 @@ fn superkit_korean(text: &str) -> Option<bool> {
     .into_iter()
     .find_map(|scope| text.strip_prefix(scope))
     .unwrap_or(&text);
-    let request = ["슈퍼키트", "슈퍼킷", "superkit"]
+    let request = ["슈퍼키트", "슈퍼킷", "수퍼키트", "수퍼킷", "superkit"]
         .into_iter()
         .find_map(|name| text.strip_prefix(name))?;
     match request
@@ -852,6 +857,10 @@ mod tests {
             ("슈퍼킷 꺼 줘", false),
             ("카탈리에서 슈퍼킷을 켜 주세요!", true),
             ("Cataly Superkit 비활성화해 주세요", false),
+            ("수퍼킷 켜", true),
+            ("수퍼킷 꺼 줘.", false),
+            ("카탈리에서 수퍼키트를 켜 주세요!", true),
+            ("Cataly 수퍼키트 비활성화해 주세요", false),
         ] {
             assert_eq!(superkit_intent(text), Some(enabled), "{text}");
         }
@@ -866,11 +875,17 @@ mod tests {
             "Enable Superkit\nDon't apply this yet.",
             "슈퍼킷 끄지 마",
             "다른 OMP에서 슈퍼킷 꺼 줘",
+            "> 수퍼킷 켜",
+            "\"수퍼키트 켜\"",
+            "수퍼킷 켜?",
+            "수퍼킷 켜지 마",
+            "수퍼키트 끄지 마",
+            "다른 OMP에서 수퍼킷 켜 줘",
+            "수퍼킷 켜 줘\n아직 적용하지 마",
         ] {
             assert_eq!(superkit_intent(text), None, "{text}");
         }
-        // The stored owner word holds only the first 500 UTF-16 units. An otherwise
-        // valid prefix padded out to that boundary must not authorize anything.
+        // A truncated stored owner word must not authorize a change, even with a valid prefix.
         let truncated = format!("{:500}", "Enable Superkit");
         assert_eq!(superkit_intent(&truncated), None);
     }

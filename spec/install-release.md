@@ -65,7 +65,7 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 | IR-31 | Reproducible native build: pinned compiler, no user build settings, path remapping, fixed timestamps, two independent builds compared byte for byte, executable format checked | maintainer | KEEP | Core supply-chain proof. |
 | IR-32 | macOS binary built on a macOS runner, handed to the Linux publisher with its digest, re-checked there | maintainer | KEEP | Each target builds natively; the digest binds the hand-over. |
 | IR-33 | Deterministic source archive plus a filter that keeps secrets and private folders out of it | maintainer | DROP | No source is shipped in a release. |
-| IR-34 | Publish gate: tag resolves to the commit, commit is on main, the separate CI workflow passed for that exact commit and app, first release must be a prerelease | maintainer | SIMPLIFY | The release workflow runs the full CI itself on the tag commit; only the main-ancestry check remains. |
+| IR-34 | Publish gate: tag resolves to the commit, commit is on main, the separate CI workflow passed for that exact commit and app, first release must be a prerelease | maintainer | SIMPLIFY | Require main ancestry and reuse a green full CI on the exact tag commit; no release-only CI run. |
 | IR-35 | Draft-then-publish with an on-disk intent record, markers in the release body, read-back of every asset and no replay of ambiguous writes | maintainer | SIMPLIFY | GitHub's own release state is the record; read before every write, never overwrite. |
 | IR-36 | Main CI: lint, format, type check, a per-file line cap, dead-code scan, three TypeScript test suites | maintainer | SIMPLIFY | Rust checks plus the extension's checks; one suite per language. |
 | IR-37 | CI that prepares the patched OMP and runs its tests | maintainer | DROP | No patch. |
@@ -207,17 +207,19 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 
 40. An explicit command writes a systemd user unit (Linux) or a launchd agent in `~/Library/LaunchAgents` (macOS)
     that runs the daemon from a stable regular file verified against the active version (or directly from the
-    npm/Bun platform package), restarting on failure with a 5 s delay, and enables it. A matching command
-    disables and removes it. Install and update never enable or disable it. Restarting after an update is the
-    owner's choice or the restart option's job.
+    npm/Bun platform package), restarting on failure with a 5 s delay, and enables it. The macOS agent starts Bun
+    at the absolute path found on `PATH`; Bun starts the daemon, forwards its signals and reports its exit status.
+    A matching command disables and removes it. Install and update never enable or disable it. Restarting after
+    an update is the owner's choice or the restart option's job.
 
 ### G. Building and publishing a release (IR-30 to IR-35)
 
 41. A release is produced only by the release workflow, started by pushing a version tag. The tag must equal `v`
     plus the package version, and the tagged commit must be reachable from main; otherwise the workflow stops before
     building.
-42. The workflow first runs the complete CI (section H) on the tagged commit, on both targets. Publishing depends on
-    all of it passing; no result from another workflow run is consulted.
+42. The workflow requires an existing successful CI run on the exact tagged commit and checks that every
+    required job passed on all five release targets. If none qualifies, it stops before building;
+    it does not start another CI run.
 43. Each target is built on a native runner of that target (Ubuntu x64, macOS arm64) from a clean checkout of the
     commit: pinned compiler version from the repository, locked dependencies, no user or runner build configuration,
     build paths remapped to a fixed prefix, fixed timestamp, incremental compilation off, single codegen unit.
@@ -266,7 +268,7 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 
 - GitHub REST API: latest release, release by tag, release assets (anonymous reads for installs and checks);
   create release (draft), upload asset with exact `Content-Length`, update release (publish) for the publisher.
-- GitHub Actions: tag-push trigger, scheduled trigger, `workflow_call` for reusing CI, job outputs, artifacts,
+- GitHub Actions: tag-push trigger, scheduled trigger, CI run and job lookup, job outputs, artifacts,
   `ubuntu` x64 and `macos` arm64 hosted runners, pinned actions.
 - OMP: `omp --version` output `omp/X.Y.Z`; official release assets per platform (for example `omp-linux-x64`) with
   a published `SHA256SUMS.txt`; per-user extension folder `~/.omp/agent/extensions/`; `-e`, `--no-extensions`,

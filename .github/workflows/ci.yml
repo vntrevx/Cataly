@@ -16,9 +16,6 @@ on:
         type: choice
         options: [all, linux, macos, windows]
         default: all
-  # The release workflow runs the full CI on the tagged commit unless a green full run on that
-  # commit already exists (IR req. 42).
-  workflow_call:
 
 permissions:
   contents: read
@@ -29,8 +26,7 @@ defaults:
     shell: bash
 
 # One run per event and pull request (or ref). A newer push to a pull request or to main cancels
-# the older run's checks; on main only the newest commit is tested to the end (a release runs the
-# full CI on its tagged commit when that commit has no green run). Closing or merging a pull
+# the older run's checks; on main only the newest commit is tested to the end. Closing or merging a pull
 # request cancels its running checks too: the group names the pull request's number, since the
 # `closed` event of a merged pull request has the base branch as its `github.ref`.
 concurrency:
@@ -53,8 +49,8 @@ env:
 # The owner's self-hosted runners (labels self-hosted, linux, x64 and cue) take `targets`, `cargo
 # deny` and the two linux-x64 build jobs while the repository variable CUE_RUNNER is `on`, and then
 # only for this repository's own code in this workflow's own runs: a push, or a pull request from one
-# of its branches. A fork's pull request, and this CI when release.yml calls it, always run on
-# GitHub's runners. The condition is written once, in `targets`' runs-on; the other jobs follow where
+# of its branches. A fork's pull request always runs on GitHub's runners.
+# The condition is written once, in `targets`' runs-on; the other jobs follow where
 # `targets` ran. The linux-x64 release build, release smoke and contract jobs run on ubuntu-latest
 # even then: on cue they took 13.7, 8 and 19-22 minutes against 5.3, 4 and 10-11 on GitHub's
 # runners (one fat-LTO codegen unit and hub timing on a shared 8-CPU machine), and they kept the
@@ -317,8 +313,7 @@ jobs:
         if: success() || failure()
         run: sh scripts/dependency-count.sh
 
-  # Every contract binary against both minimum and latest stock OMP on every event, including
-  # workflow_call: release.yml requires a green full CI on the tagged commit before building.
+  # Every contract binary against both minimum and latest stock OMP on every event.
   contract:
     name: contract against ${{ matrix.omp_name }} (${{ matrix.target }})
     needs: targets

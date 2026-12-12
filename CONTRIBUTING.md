@@ -82,9 +82,9 @@ Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `ex
   then `cataly version` and `cataly health`.
 
 A newer push to a pull request or to `main` cancels the older run's checks, so on `main` only the
-newest commit is tested to the end; a release runs the full CI on its tagged commit when that
-commit has no green run. Closing or merging a pull request cancels its running checks. On macOS
-the tests' waits for something to happen are three times as long (`CATALY_TEST_PATIENCE`, read
+newest commit is tested to the end. A release requires an existing green full CI on its exact
+tagged commit; it never starts another CI run. Closing or merging a pull request cancels its running
+checks. On macOS the tests' waits for something to happen are three times as long (`CATALY_TEST_PATIENCE`, read
 by `tests/support`); Windows runs native executable, named pipe and stock OMP tests, not POSIX
 shell and terminal fixtures. Debug and test builds keep line
 tables only (`CARGO_PROFILE_DEV_DEBUG=line-tables-only`): panics keep their file and line, at
@@ -95,8 +95,8 @@ With the repository variable `CUE_RUNNER` set to `on`, `targets`, `cargo deny` a
 `linux-x64` build jobs run on the owner's self-hosted runners (labels `self-hosted`, `linux`,
 `x64`, `cue`; several instances on one machine) instead of `ubuntu-latest`, for pushes and for
 pull requests from branches of this repository. The `linux-x64` release build, release smoke and
-contract jobs stay on `ubuntu-latest`, where they take about half as long. A fork's pull request,
-and the CI that `release.yml` calls, always run on GitHub's runners. Each runner keeps its own
+contract jobs stay on `ubuntu-latest`, where they take about half as long. A fork's pull request
+always runs on GitHub's runners. Each runner keeps its own
 Cargo target folders on the machine's disk (`~/.cache/cataly-ci/targets`), per job, target and
 `Cargo.lock`, shared by every branch (Cargo rebuilds what a branch changed), at most 5 per runner;
 one unused for 7 days goes, and while less than 16 GiB is free the least recently used go first.
@@ -176,17 +176,21 @@ same team when renewing the certificate. Missing credentials or a rejected submi
 release job; it cannot publish an ad-hoc build.
 
 1. Merge the release pull request (version in `Cargo.toml`, `CHANGELOG.md`, and the GitHub
-   release notes as `release-notes/v<version>.md`) and wait until ci on `main` is green for that
-   commit.
+   release notes as `release-notes/v<version>.md`) and wait until the full `ci` workflow on
+   `main` is green for the exact commit you will tag. If you tagged too early, let that CI
+   finish and rerun the failed release jobs. If it was cancelled or no full run exists for the
+   tagged commit, run `gh workflow run ci.yml --ref v<version> -f os=all` once, wait for it to
+   pass, then rerun the failed release jobs. Do not dispatch another CI while one is running.
 2. Tag that commit `v<version>` and push the tag. `.github/workflows/release.yml` checks the tag
-   and that the commit is on `main`, reuses the green ci run of that commit (its link is in the
-   run; without one the full CI runs again, about an hour and a half), builds each target twice
+   and that the commit is on `main`, and links to the green full CI run on that commit.
+   Without that run it fails before starting the builds. It builds each target twice
    and compares the builds, signs and notarizes the macOS builds, and uploads `binary-<target>`
    with each binary's SHA-256. Its summary lists the digests and the next command.
 3. In a clean checkout of the tag, on Linux x64, with `gh` and `npm` logged in and the release key
    in `~/.config/cataly-release`: `sh scripts/publish.sh <version>` (add `--prerelease` for a
    version such as `1.2.0-rc.1`, `--notes <file>` for notes kept elsewhere). It checks the run and
-   the digests, signs with `scripts/release.sh` into `release-local/v<version>`, installs and
+   the digests, signs with `scripts/release.sh` into `release-local/v<version>`, checks all npm
+   tarballs are present before publishing anything, installs and
    upgrades in empty homes, then drafts, uploads, reads back and publishes the GitHub release and
    publishes the npm packages. A failed step is fixed and the same command run again; it continues
    where it stopped. `--dry-run` shows every change to GitHub and npm without making it, and
