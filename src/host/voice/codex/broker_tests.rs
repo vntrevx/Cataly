@@ -99,6 +99,12 @@ async fn rejects_ineligible_or_routed_accounts_before_requesting_a_token() {
     for (pointer, value) in [
         ("/account/type", json!("apiKey")),
         ("/account/planType", json!("free")),
+        (
+            "/account/planType",
+            json!("self_serve_business_usage_based"),
+        ),
+        ("/account/planType", json!("enterprise_cbp_usage_based")),
+        ("/account/planType", json!("unknown")),
         ("/requiresOpenaiAuth", json!(false)),
         (
             "/workspaceRouting",

@@ -115,9 +115,7 @@ impl Account {
                 | "edu_pro"
                 | "ent26"
                 | "self_serve_business_prolite"
-                | "self_serve_business_usage_based"
                 | "enterprise_cbp_automation"
-                | "enterprise_cbp_usage_based"
                 | "sci"
                 | "sci_plus"
         ) {
