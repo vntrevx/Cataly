@@ -203,7 +203,8 @@ fn mask_userinfo(text: &str) -> Cow<'_, str> {
         let rest = text.get(start..).unwrap_or_default();
         let authority = rest
             .find(|c: char| {
-                c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | '`' | '<' | '>')
+                // A quote of `'` may sit in a user name; `"`, backticks and angle brackets cannot.
+                c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '`' | '<' | '>')
             })
             .unwrap_or(rest.len());
         // The last `@` ends the user information, even past an unencoded one in the password.
@@ -436,6 +437,10 @@ mod tests {
             (
                 "<https://u:p@ss@host.example/x>",
                 "<https://[masked]@host.example/x>",
+            ),
+            (
+                "check https://o'brien:violet77@api.example soon",
+                "check https://[masked]@api.example soon",
             ),
             ("ssh://git@host.example/repo", "ssh://git@host.example/repo"),
             ("https://host.example/a:b@c", "https://host.example/a:b@c"),

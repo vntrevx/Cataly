@@ -984,6 +984,9 @@ async fn jev_receives_only_the_masked_candidate_sentence() {
     }
     assert!(!candidate.text.contains(basic), "{}", candidate.text);
     assert!(!candidate.text.contains(password), "{}", candidate.text);
+    let only = "i'll retry the call with authorization: basic [masked] against \
+                https://[masked]@api.example/v1 and report in 30 minutes.";
+    assert_eq!(candidate.sentences.sentences(), [only]);
     let body = serde_json::json!({
         "model": "test-judge",
         "answers": {"s1c1": {
@@ -1007,8 +1010,6 @@ async fn jev_receives_only_the_masked_candidate_sentence() {
     let request = &calls[0];
     let (_, sent) = request.split_once("\r\n\r\n").unwrap();
     let sent: serde_json::Value = serde_json::from_str(sent).unwrap();
-    let only = "i'll retry the call with authorization: basic [masked] against \
-                https://[masked]@api.example/v1 and report in 30 minutes.";
     assert_eq!(sent["state"], format!("1. {}", serde_json::json!(only)));
     assert_eq!(
         sent["questions"]

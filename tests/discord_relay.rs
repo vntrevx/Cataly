@@ -4985,6 +4985,59 @@ fn each_due_repeat_posts_identical_text_once_in_the_promising_thread() {
     assert!(hub.stop().success());
 }
 
+/// A promise's follow-up goes to the promised thread; when the thread is closed it moves to the
+/// channel, and repeating it under the same occurrence reports it posted instead of refusing it.
+#[test]
+fn a_promise_follow_up_moved_from_a_closed_thread_repeats_without_a_dead_end() {
+    let fake = FakeDiscord::start();
+    let mut hub = tool_hub(&fake, &[]);
+    hub.start();
+    ready(&hub);
+    let source = ask_with_thread(&fake, 800_000_000_000_000_410, "check it later");
+    wait_handed(&hub, &source);
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let reference = format!("discord:{CH}/{source}");
+    let (said, error) = lead.tool(&json!({
+        "op": "answer", "message": reference, "text": "I'll check it in 30 minutes."
+    }));
+    assert!(!error, "{said}");
+    hub.until(WAIT, || {
+        (promises(&hub) == [("by".into(), source.clone())]).then_some(())
+    });
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(2)).unwrap();
+    let past = jiff::Timestamp::now().as_millisecond() - 11 * 60_000;
+    db.execute(
+        "UPDATE coord SET doc = json_set(doc, '$.watch.at', ?1) WHERE kind = 'promise'",
+        [past],
+    )
+    .unwrap();
+    let id = hub.until(WAIT, || {
+        db.query_row(
+            "SELECT json_extract(fields, '$.id') FROM events WHERE kind = 'promise.due'",
+            [],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+        .flatten()
+    });
+    fake.script_in(&source, &[403]);
+    let call = json!({ "op": "answer", "message": reference, "id": id, "text": "Checked." });
+    let (said, error) = lead.tool(&call);
+    assert!(!error && said.contains("follow-up"), "{said}");
+    let checked = |room: &str| {
+        fake.bot_messages(room)
+            .iter()
+            .filter(|post| post["content"] == "Checked.")
+            .count()
+    };
+    assert_eq!((checked(&source), checked(CH)), (0, 1));
+    let (said, error) = lead.tool(&call);
+    assert!(!error && said.contains("already posted"), "{said}");
+    assert_eq!((checked(&source), checked(CH)), (0, 1));
+    assert!(hub.stop().success());
+}
+
 /// With `answers = "tool"` the `answer` call follows the thread started from the request, like an
 /// automatic answer: posted there without a reference, and the owed reply settles.
 #[test]

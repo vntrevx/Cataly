@@ -2447,9 +2447,15 @@ impl<T: Runtime> Core<T> {
         let named = self.named_answer_room(answer);
         let dest = match (last_tried(&stored), named) {
             (Some(part), named) => {
-                // The same follow-up again goes only where it went.
+                // The same follow-up again goes only where it went. A promise's follow-up names
+                // the promised room (the hub binds it), which a closed thread may have moved it
+                // from: its repeat follows the move instead of being refused.
                 let went = placed(part, &h.room).map(str::to_string);
-                if let Some(named) = named {
+                let bound = answer
+                    .occurrence
+                    .as_deref()
+                    .is_some_and(|o| o.starts_with("promise:"));
+                if let Some(named) = named.filter(|_| !bound) {
                     same_room(&tag, named, went.as_deref().unwrap_or(&h.room))?;
                 }
                 went
