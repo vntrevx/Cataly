@@ -18,11 +18,13 @@ path = "omp"                            # or an absolute path to the OMP executa
 [sessions]
 cap = 6                                 # live OMP sessions at most, all roles (1-32)
 superkit_auto_update = true             # fetch and install verified Superkit releases
+# memory_backend = "mnemopi"             # opt in; unset or "omp" keeps OMP settings, "off" disables memory
 credentials = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]   # passed from the hub's environment to OMP
 
 # Cataly's chat session, on a configured model.
 [cataly]
 model = "anthropic/claude-sonnet-4-5"   # provider/id
+# worker_memory = true                 # opt in to a private lexical worker-memory store for chat
 thinking = "medium"
 cwd = "/home/owner/work"
 autostart = true

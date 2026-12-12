@@ -1638,17 +1638,25 @@ impl<R: Runtime> Lead<R> {
         }
     }
 
-    /// Writes the lead's overlay once per hub run (DESIGN 4.2): goal mode off (OPC-36), and eval as
-    /// `[lead] eval` stood then.
+    /// Writes the lead's overlay once per hub run (DESIGN 4.2): goal mode off (OPC-36), with the
+    /// configured eval and memory settings.
     fn overlay(&self, config: &Config) -> Result<PathBuf, String> {
         if let Some(path) = self.overlay.get() {
             return Ok(path.clone());
         }
+        let worker_memory_db = config
+            .lead
+            .as_ref()
+            .filter(|lead| lead.worker_memory)
+            .map(|_| crate::omp::launch::prepare_worker_memory_db(&self.env.state_dir))
+            .transpose()?;
         let path = crate::omp::launch::write_overlay(
             &self.env.state_dir,
             config.fallback.as_ref(),
             crate::omp::tools::Role::Lead,
             config.lead.as_ref().map_or_default(|l| l.eval),
+            config.sessions.memory_backend,
+            worker_memory_db.as_deref(),
         )
         .map_err(|e| e.to_string())?;
         Ok(self.overlay.get_or_init(|| path).clone())
@@ -2185,6 +2193,33 @@ impl<R: Runtime> Lead<R> {
     /// The current session's snapshot without waiting.
     pub(crate) fn snapshot(&self) -> Option<Arc<Snapshot>> {
         self.current().map(|s| s.snapshot())
+    }
+
+    pub(crate) async fn memory_target(&self) -> Option<Arc<Snapshot>> {
+        if !self.worker_memory_enabled() || self.mailbox.unconfirmed().await {
+            return None;
+        }
+        // Revalidate the launch directory, including its native Windows ACL, before each import.
+        let pins = crate::omp::launch::policy_env(self.overlay.get()?).ok()?;
+        if !pins
+            .iter()
+            .any(|(key, value)| *key == "CATALY_WORKER_MEMORY_SINK" && value == "on")
+        {
+            return None;
+        }
+        self.current()
+            .filter(|s| s.alive())
+            .map(|s| s.snapshot())
+            .filter(|snap| snap.idle_for_memory())
+    }
+
+    pub(crate) fn worker_memory_enabled(&self) -> bool {
+        self.env
+            .config
+            .borrow()
+            .lead
+            .as_ref()
+            .is_some_and(|lead| lead.worker_memory)
     }
 
     /// After start-up recovery and the automatic start: how the lead came back in this hub run.

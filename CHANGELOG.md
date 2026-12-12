@@ -23,6 +23,10 @@
 
 ### Added
 
+- Hosted sessions follow the existing OMP memory settings by default. Set `[sessions] memory_backend`
+  to select Mnemopi or turn memory off. Idle SSH workers can transfer verified project facts
+  to a separate chat memory bank when both sides opt in and their Git origins match an explicit
+  `memory_repos` entry. A lost save reply never causes a second write.
 - Cataly watches promised follow-ups by time, delay, repeat interval or work completion. A
   missed follow-up wakes Cataly with `promise.due`. Replies stay in the room where the promise
   was made, even if the room stops accepting posts. Rules run locally in Korean and English

@@ -25,6 +25,7 @@ mod queue;
 pub(crate) mod record;
 mod recovery;
 mod remote;
+pub(crate) use remote::{MemorySource, checkout_root as memory_checkout_root};
 mod reopen;
 mod replies;
 mod starts;
@@ -682,8 +683,8 @@ impl<R: Runtime> Lanes<R> {
         .await;
     }
 
-    /// Both lane profiles, written once per hub run with `[lanes] eval` as it stood then; workers
-    /// use these same files.
+    /// Both lane profiles, written once per hub run with the configured eval and memory settings;
+    /// workers use these same files.
     fn overlay(&self, config: &Config) -> Result<(), String> {
         if self.overlay.get().is_some() {
             return Ok(());
@@ -697,6 +698,8 @@ impl<R: Runtime> Lanes<R> {
                 config.fallback.as_ref(),
                 role,
                 config.lanes.eval,
+                config.sessions.memory_backend,
+                None,
             )
             .map_err(|e| e.to_string())?;
         }
@@ -1563,6 +1566,7 @@ impl<R: Runtime> Lanes<R> {
             runtime,
             worker: v.worker.clone(),
             empty_workspace: None,
+            memory_origin: None,
             empty_owner_admitted: false,
             empty_kickoff_pending: false,
         }

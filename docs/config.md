@@ -295,6 +295,16 @@ path = "/home/me/.bun/bin/omp"
 
 Settings for every OMP session the hub starts, including Cataly and work sessions.
 
+When `memory_backend` is unset or set to `"omp"`, chat and work sessions keep OMP's existing
+settings, including an explicit `off` or a project-selected backend. To opt in to Mnemopi or
+turn memory off for these hosted sessions, use `memory_backend = "mnemopi"` or `"off"`.
+The selector sets only `memory.backend` in the launch overlay, which **outranks** OMP's global
+and project files. An SSH worker uses its own OMP profile with the same Cataly overlay; this
+selects a backend in each process and does not transfer memory between machines.
+The selector does not set Mnemopi's Harrier endpoint, model, or any other embedding options. Look-only
+work always keeps memory off. Restart the hub to change the hosted selection.
+Before rolling back to a Cataly release without this key, remove it from your Cataly config.
+
 OMP's `eval` tool runs Python and JavaScript cells, and OMP's browser and computer-use helpers
 run inside it. Both runtimes, including on remote workers, use `[cataly] eval` and `[work] eval`:
 
@@ -339,6 +349,7 @@ usable by hosted code. See [the safety limits](../DESIGN.md#92-accidental-spend-
 |---|---|---|---|---|
 | `cap` | integer | `8` | 1–32 | Live OMP sessions at most, all roles together. |
 | `superkit_auto_update` | boolean | `true` | | After the owner enables Superkit, fetch and install verified stable releases. `false` keeps the existing installation without making release requests. |
+| `memory_backend` | string | `"omp"` | `omp`, `mnemopi`, `off` | Memory for normal hosted sessions; `omp` leaves the choice to the running OMP profile and project settings. |
 | `credentials` | list of strings | `[]` | environment variable names: upper-case letters, digits, `_`, not starting with a digit, not starting with `CATALY_` | Variables passed from the hub's environment to OMP (provider keys). Nothing else is passed. A name the hosted policy pins (`PI_PY`, `PI_JS`) gets the overlay's value instead. |
 | `extra_flags` | list of strings | `[]` | `--name` or `--name=value` only | Extra OMP command-line flags. Refused: flags the hub sets itself (`--mode`, `--session-dir`, `--resume`/`-r`, `--continue`/`-c`, `--restore`, `--fork`, `--print`/`-p`, `--goal`, `--plan`, `--approval-mode`, `--auto-approve`, `--yolo`, `--cwd`, `--config`, `--model`, `--thinking`, `--append-system-prompt`, `--system-prompt`, `--tools`, `--no-session`), `--extension`, and anything starting with `approval` or containing `approve`. |
 | `spend_phrases` | list of strings | `[]` | any; matched case-insensitively, blanks dropped | Extra phrases that mark an OMP dialog as an offer to spend money, beside the built-in ones. Such dialogs are never accepted for you. |
@@ -423,6 +434,7 @@ has no chat session to answer messages.
 | `session_id` | string | none | any non-blank | Cataly resumes exactly this earlier conversation, even behind newer ones; if it cannot, Cataly is held, never replaced. `cataly chat start --fresh` is refused while it is set. |
 | `instructions` | string | none | absolute path to an owner-only file | Role instructions appended to Cataly's system prompt. Cataly's name and personality, set in chat with `persona.set` on your message, live in one block of this file marked `<!-- cataly persona`; the rest of the file stays as you wrote it. The name must be a word of that message and the personality text whole sentences or whole lines of it, copied word for word (a fragment such as the part after a comma is refused), so Cataly adds nothing of its own; Cataly then shows you the saved words. They reach Cataly when its session next starts. |
 | `autostart` | boolean | `true` | | Start Cataly when the hub starts. |
+| `worker_memory` | boolean | `false` | requires `[sessions] memory_backend = "mnemopi"` | Opt in to private lexical worker memory for Cataly chat only. Applies after a hub restart. |
 | `work_threads` | string | `"work"` | `work`, `cataly` | Who takes your messages in a work session's Discord thread. `work`: the session that owns the thread; two sessions claiming it hold the message. `cataly`: Cataly receives it with a line naming the work session, answers you in the thread, and passes the session its part with `work.send`, even when it is busy. Replies and presses answering Cataly's questions go to Cataly either way. With `cataly` the thread is Cataly's: the hub posts none of the work session's reports or last words there; they wake Cataly instead, which decides what you read there. Cataly's answer to the message a work session's thread was started from goes into that thread after its kickoff, not into the channel as the reply. Every work session alert reaches Cataly too, besides those you are told. |
 | `idle_sleep` | duration | `"2h"` | `"0s"` (off), or `"5m"` to `"720h"` | Put Cataly to sleep after it has been fully idle this long: no turn running, no message waiting for it or in doubt, no open question or approval card, no open work session and no message of yours still unanswered with a reminder to come (reminders reach Cataly only while it is awake). Quiet notes that wait for its next turn do not keep it awake; they go with its first turn after it wakes. The hub then stops Cataly's OMP the orderly way (never during a turn) and keeps its session. A message that would start a turn (yours, an urgent event, a work session report, `cataly chat send`) resumes the same session and is delivered once it is accepted. `cataly chat stop` and `cataly chat start` work as usual when Cataly is asleep, and an update keeps it asleep. |
 | `answers` | string | `"final"` | `final`, `tool` | How Cataly answers your messages. `final`: the hub posts the final message from the turn your message started and the text of later turns after it. `tool`: Cataly posts no turn text by itself; each message handed to Cataly says to answer it with its tool (`cataly` op `answer`), which posts it the same way (split, into the thread started from your message), settles the owed reply and can add follow-ups. Unanswered messages still bring reminders. A change applies from your next message: a message already handed keeps the way it was handed with, so the turn text of one handed with `tool` is never posted, also after a change back to `final`. Either way, a turn started only by notices (a work session report or alert, a watched job's line) answers none of your messages, and its text is not posted: Cataly tells you with its tool, in the room the matter belongs to. |
@@ -430,8 +442,14 @@ has no chat session to answer messages.
 | `stop_words` | list of strings | `[]` (off) | at most 16, each 1–32 characters on one line; matched whole, ignoring case and surrounding blanks | A message of yours that is exactly one of these, with no file, stops the turn under way instead of reaching anyone: in a work session's thread that work session's, elsewhere Cataly's. It is not handed on, it is taken once however often the messenger delivers it, and a reply says what was stopped or that nothing was running. It stops only a turn that was already running when you sent it (one waiting on a question or approval included), and only when it reaches Cataly less than a minute after you sent it, also when it comes late over a lost connection; a turn that started after you sent it (after a restart, for one), or a stop that comes over a minute late, stops nothing, and the reply asks you to send it again. A session in a terminal (`runtime = "tern"`) is not stopped this way; stop it at its terminal. Nothing else is stripped: on Telegram `/stop@your_bot` is not `/stop`. Stopping keeps the conversation; it ends only the turn under way. |
 | `promise_jev` | boolean | `false` | | Use Jev to decide which time, delay, repeat, or work condition in an answer is a promise. See [promise classification](#promise-classification). |
 
-Memory uses your OMP `memory.backend` setting; Cataly does not enable a backend for you. Fixed
-facts belong in `instructions`. At the first updated hub start, an existing `profile.md` is
+Memory normally follows [`[sessions]`](#sessions). `worker_memory = true` selects a different store
+for Cataly chat, in `cataly-worker-memory/` under the OMP agent directory where the bridge is
+installed. It is private, outside the Cataly state and home backup, and scoped by project. This
+store uses text search only: no embeddings or model-backed memory extraction. Your normal OMP
+memory store and Harrier settings are not changed. Turn `worker_memory` off and restart the hub
+to return to the normal store; the isolated worker memories are not copied into it.
+
+Fixed facts belong in `instructions`. At the first updated hub start, an existing `profile.md` is
 copied there once, preserving its original bytes and archives. If no file was configured,
 Cataly creates a private `lead-instructions.md` in its state directory and adds its absolute path
 to whichever section configures Cataly (`[cataly]` in a new file). Later edits to that file remain
@@ -1360,6 +1378,8 @@ security boundary are described in `docs/design/workers.md`.
 | `name` | string | the section name | The name shown (the tailnet machine name with `tailscale`) |
 | `tailscale` | bool | `false` | `worker doctor` checks the address again with `tailscale ip` |
 | `repos` | list of strings | `[]` | Git origins (normalised to `host/owner/name`): placement evidence and doctor checks |
+| `memory_sync` | boolean | `false` | Enrol newly opened Git work sessions on this worker for project memory transfer to Cataly. Also enable `[cataly] worker_memory`. |
+| `memory_repos` | list of strings | `[]` | Required when `memory_sync` is on. Exact trusted Git origin URLs for memory transfer. |
 | `work` | integer 1-8 | `1` | Remote work sessions at once (`cataly worker add --work <n>`) |
 | `check` | duration 1m-24h | `"10m"` | How often the hub checks the worker while no work session keeps it connected: it connects, reads its versions, OS, load, free memory and disk, and closes the connection again. The panel shows the result; the worker's details button checks at once |
 
@@ -1374,6 +1394,50 @@ worker keeps one bare clone per Git origin under `<root>/repos/` and a worktree 
 `<root>/sessions/`. Remote starts use the worker's `work` cap and always run headless, independent
 of the hub's `[sessions] runtime`; recovery and reopening keep the runtime stored with the session.
 `repos` is placement evidence, not an allow-list.
+
+Only enable memory transfer for workers and repositories you trust to supply text to future
+sessions. The hub compares the full origin URL (including scheme, case, port and suffix) on both
+machines against `memory_repos`. Use HTTPS without credentials or Git SSH (`git@host:owner/repo.git`
+or `ssh://git@host/owner/repo.git`). Changing the origin or removing it from this list stops transfer.
+This checks configuration, not the truth of a worker’s claims or the safety of its text.
+
+With these options on, open a new remote work session from the same Git checkout root that the
+Cataly chat uses. The hub verifies the matching origin and uses the existing worker connection.
+Only explicit project facts from successful built-in `retain` or `learn` calls by the main OMP
+agent are eligible. This includes direct calls and foreground Bash or Eval calls whose native
+completion the bridge can verify. Existing sessions, empty workspaces, look-only sessions,
+automatic retention, subagent writes, and background or unconfirmed calls are excluded.
+
+The worker reports a sequence when it has new eligible facts. Cataly requests a bounded page only
+when both sessions are idle, after queued work and dialogs. The bridge uses the public OMP memory
+API and checks the original tool, record ID and content again before export. Only a single
+project bank is eligible. A record that cannot be verified is never forwarded.
+
+Imported facts carry a bracketed receipt ID in the receiving bank. The hub checks the ID,
+import source and content digest through OMP search if a save reply is lost. If it cannot
+prove that a save committed, it holds the import without repeating the write.
+Logs record counts or receipt IDs, not the fact text. The receiving bank is
+local and text-only; enabling sync does not modify Harrier or the ordinary OMP bank. Cataly never
+reconnects a worker or wakes chat solely for memory transfer.
+
+```toml
+[sessions]
+memory_backend = "mnemopi"
+
+[cataly]
+model = "anthropic/claude-sonnet-4-5"
+cwd = "/home/owner/my-repo"
+worker_memory = true
+
+[workers.build-box]
+destination = "dev@build-box"
+memory_sync = true
+memory_repos = ["https://github.com/owner/my-repo.git"]
+```
+
+Restart the hub to select the receiving bank and enrol a new work session. If you turn either
+option off, future transfers stop after configuration reload. Restart the hub to have chat use its
+ordinary OMP bank again. Neither change moves or deletes existing memory.
 
 For work without a checkout, pass `"workspace": "empty"` and an explicit `worker` name, and omit
 `cwd` and `worktree`. Cataly ignores `[work] cwd` for this open and starts OMP in

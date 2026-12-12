@@ -8,6 +8,7 @@
 use std::sync::Mutex as StdMutex;
 
 use super::*;
+use crate::config::session::MemoryBackend;
 use crate::host::testing::spec;
 
 type Seen = Arc<StdMutex<Vec<Value>>>;
@@ -238,16 +239,41 @@ fn the_block_runs_omp_with_the_token_and_without_rpc_flags() {
         "no overlay, no pins: refused"
     );
     let lead = crate::omp::tools::Role::Lead;
-    crate::omp::launch::write_overlay(&state, None, lead, crate::omp::tools::Eval::Ask).unwrap();
+    let agent = crate::sys::fs::tests::scratch("tern-memory");
+    let memory = agent.join("cataly-worker-memory");
+    crate::sys::fs::ensure_private_dir(&memory).unwrap();
+    let database = memory.join("mnemopi.db");
+    crate::omp::launch::write_overlay(
+        &state,
+        None,
+        lead,
+        crate::omp::tools::Eval::Ask,
+        MemoryBackend::Mnemopi,
+        Some(&database),
+    )
+    .unwrap();
     let asked = tern.argv(Path::new("/bin/tern"), &s, "tok", None).unwrap();
     let exe = asked.iter().position(|a| a == "/bin/omp").unwrap();
+    assert_eq!(asked[exe - 5], "CATALY_WORKER_MEMORY_SINK=on");
+    assert_eq!(
+        asked[exe - 4],
+        format!("CATALY_WORKER_MEMORY_DB={}", database.display())
+    );
     assert_eq!(
         asked[exe - 3..exe],
         ["PI_PY=1", "PI_JS=1", "CATALY_MANAGED_SUPERKIT=off"],
         "eval = \"ask\", managed Superkit off"
     );
     assert!(!asked[exe + 1..].iter().any(|a| a == "-e"));
-    crate::omp::launch::write_overlay(&state, None, lead, crate::omp::tools::Eval::Deny).unwrap();
+    crate::omp::launch::write_overlay(
+        &state,
+        None,
+        lead,
+        crate::omp::tools::Eval::Deny,
+        MemoryBackend::default(),
+        None,
+    )
+    .unwrap();
     let argv = tern
         .argv(
             Path::new("/bin/tern"),
@@ -265,6 +291,8 @@ fn the_block_runs_omp_with_the_token_and_without_rpc_flags() {
     assert_eq!(argv[at + 4], "PI_NOTIFICATIONS=off");
     let exe = argv.iter().position(|a| a == "/bin/omp").unwrap();
     assert!(exe > at + 4);
+    assert_eq!(argv[exe - 5], "CATALY_WORKER_MEMORY_SINK=off");
+    assert_eq!(argv[exe - 4], "CATALY_WORKER_MEMORY_DB=");
     // Policy pins follow the profile overrides. The tab's inherited PI_PY/PI_JS (or a
     // `.env` one) must not re-enable eval, independently of the managed extension pin.
     assert_eq!(
@@ -1222,6 +1250,8 @@ fn lead_overlay(state: &Path) {
         None,
         crate::omp::tools::Role::Lead,
         crate::omp::tools::Eval::default(),
+        MemoryBackend::default(),
+        None,
     )
     .unwrap();
 }
