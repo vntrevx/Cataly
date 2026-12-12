@@ -156,8 +156,13 @@ fn when(ms: i64) -> String {
 
 /// Checks the `id` of Cataly's `answer` on the owner message `reference`
 /// (`<relay>:<room>/<message>`): taken only as an occurrence a due event named for that
-/// message, so no answer can post repeated follow-ups by varying it.
-pub(crate) async fn answer_id(store: &Store, id: &str, reference: &str) -> Result<(), String> {
+/// message, so no answer can post repeated follow-ups by varying it. Returns the room a
+/// `promise.due` event recorded: that follow-up goes only there.
+pub(crate) async fn answer_id(
+    store: &Store,
+    id: &str,
+    reference: &str,
+) -> Result<Option<String>, String> {
     let refused = || {
         format!(
             "id: only the id a timer.fired event names for {reference}, or a promise.due event names for it; nothing posted"
@@ -183,7 +188,8 @@ pub(crate) async fn answer_id(store: &Store, id: &str, reference: &str) -> Resul
         .read(move |r| r.answer_occurrence(kind, since_ms, subject.as_deref(), &id, &reference))
         .await
         .map_err(|e| format!("id: the due events could not be read now ({e}); nothing posted"))?;
-    if named { Ok(()) } else { Err(refused()) }
+    let room = named.ok_or_else(refused)?;
+    Ok((!room.is_empty()).then_some(room))
 }
 
 /// The timer `timer.set` asks for, checked against `now`.
@@ -1021,7 +1027,7 @@ mod tests {
         assert_eq!(crate::jobs::event::field(fields, "id"), Some(id.clone()));
         assert!(updated() > 1, "the fired timer's message is kept from now");
         // Only the ID the event named, for its message, is taken as an answer's.
-        assert_eq!(answer_id(&store, &id, "discord:c/13").await, Ok(()));
+        assert_eq!(answer_id(&store, &id, "discord:c/13").await, Ok(None));
         for (id, reference) in [
             (id.as_str(), "discord:c/14"),
             (&format!("a-{}#2", kept_before[0].set_ms), "discord:c/13"),

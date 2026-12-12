@@ -151,7 +151,8 @@ pub(crate) fn mask_all(text: &str) -> String {
         )
         .ok()
     });
-    let masked = mask_shapes(text);
+    let shapes = mask_shapes(text);
+    let masked = mask_userinfo(&shapes);
     let Some(re) = PAIRS.as_ref() else {
         return mask_known(&masked).into_owned();
     };
@@ -186,6 +187,40 @@ pub(crate) fn mask_all(text: &str) -> String {
     }
     out.push_str(masked.get(copied..).unwrap_or_default());
     mask_known(&out).into_owned()
+}
+
+/// The user information of a URL that carries a password (`scheme://user:pass@host`) as
+/// [`MASK`]; the scheme, host and the rest stay. A URL without a password is left as it is.
+fn mask_userinfo(text: &str) -> Cow<'_, str> {
+    let mut out = String::new();
+    let mut copied = 0;
+    for (at, _) in text.match_indices("://") {
+        let start = at + 3;
+        let scheme = text.get(..at).and_then(|t| t.chars().next_back());
+        if start < copied || !scheme.is_some_and(|c| c.is_ascii_alphanumeric()) {
+            continue;
+        }
+        let rest = text.get(start..).unwrap_or_default();
+        let authority = rest
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\'' | '`' | '<' | '>')
+            })
+            .unwrap_or(rest.len());
+        // The last `@` ends the user information, even past an unencoded one in the password.
+        let Some(end) = rest.get(..authority).and_then(|a| a.rfind('@')) else {
+            continue;
+        };
+        if rest.get(..end).is_some_and(|user| user.contains(':')) {
+            out.push_str(text.get(copied..start).unwrap_or_default());
+            out.push_str(MASK);
+            copied = start + end;
+        }
+    }
+    if copied == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(text.get(copied..).unwrap_or_default());
+    Cow::Owned(out)
 }
 
 /// "Basic" needs a credential-shaped word, not prose such as "basic idea".
@@ -393,6 +428,21 @@ mod tests {
             "**Password:** [masked] and `Authorization: Basic [masked]`."
         );
         assert_eq!(mask_all("a `basic idea`"), "a `basic idea`");
+        for (text, shown) in [
+            (
+                "db at postgres://admin:s3cr3t-value@db.example:5432/app now",
+                "db at postgres://[masked]@db.example:5432/app now",
+            ),
+            (
+                "<https://u:p@ss@host.example/x>",
+                "<https://[masked]@host.example/x>",
+            ),
+            ("ssh://git@host.example/repo", "ssh://git@host.example/repo"),
+            ("https://host.example/a:b@c", "https://host.example/a:b@c"),
+            ("git@host.example:org/repo", "git@host.example:org/repo"),
+        ] {
+            assert_eq!(mask_all(text), shown, "{text}");
+        }
         assert_eq!(
             mask_all("__Password:__ sample-violet"),
             "__Password:__ [masked]"

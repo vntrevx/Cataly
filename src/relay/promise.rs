@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinSet;
 
-use self::judge::Judge;
+use self::judge::{Disclosed, Judge};
 use self::parse::{Kind, Promise};
 use crate::config::Language;
 use crate::jobs::Jobs;
@@ -263,16 +263,17 @@ async fn named_key(store: &Store, text: &str) -> Result<Option<String>, String> 
 struct Candidates {
     post: PostedPart,
     text: String,
-    sentences: Vec<String>,
+    sentences: Disclosed,
     zone: TimeZone,
 }
 
 fn note(mut post: PostedPart, model: bool) -> Candidates {
-    let text = crate::sys::secrets::mask_all(post.text.take().as_deref().unwrap_or_default());
+    let raw = post.text.take().unwrap_or_default();
+    let text = crate::sys::secrets::mask_all(&raw);
     let sentences = if model {
-        parse::candidates(&text)
+        Disclosed::of(&raw)
     } else {
-        Vec::new()
+        Disclosed::none()
     };
     Candidates {
         post,
@@ -408,7 +409,10 @@ pub(crate) async fn run(
                 continue;
             }
             let candidate = note(post, judge.is_some());
-            if let Some(judge) = judge.clone().filter(|_| !candidate.sentences.is_empty()) {
+            if let Some(judge) = judge
+                .clone()
+                .filter(|_| !candidate.sentences.sentences().is_empty())
+            {
                 let Ok(permit) = Judge::try_acquire() else {
                     continue;
                 };

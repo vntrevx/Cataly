@@ -366,7 +366,7 @@ async fn answer(hub: &Hub, input: &Value, restart_result: bool) -> Result<String
     let (relay, room, message) = super::owner::cited(reference.trim()).ok_or(
         "message: the owner message as <relay>:<room>/<message> (the [<relay> <room>/<message>] tag of the request)",
     )?;
-    let to = p::ROOM.text(input);
+    let mut to = p::ROOM.text(input);
     if restart_result && to.is_some() {
         return Err("the restart result uses the acknowledgment's destination: omit room".into());
     }
@@ -376,9 +376,22 @@ async fn answer(hub: &Hub, input: &Value, restart_result: bool) -> Result<String
     if restart_result && id_given {
         return Err("the restart result is posted once by itself: omit id".into());
     }
-    if id_given {
+    let bound = if id_given {
         let reference = format!("{relay}:{room}/{message}");
-        super::timers::answer_id(&hub.store, occurrence.unwrap_or_default(), &reference).await?;
+        super::timers::answer_id(&hub.store, occurrence.unwrap_or_default(), &reference).await?
+    } else {
+        None
+    };
+    // A promise's follow-up belongs in the room the promise was made in: refused before anything
+    // is stored, so a wrong room cannot use up the occurrence. Slack posts every answer in the
+    // request's thread and refuses other rooms itself.
+    if let Some(bound) = bound.as_deref().filter(|_| relay != "slack") {
+        if to.is_some_and(|to| to != bound) {
+            return Err(format!(
+                "room: the follow-up this id names goes to {bound}, where it was promised; nothing posted"
+            ));
+        }
+        to = Some(bound);
     }
     let named = p::ATTACH.list(input);
     let files = if named.is_empty() {

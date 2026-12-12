@@ -49,6 +49,27 @@ pub(crate) struct Judge {
     timeout: Duration,
 }
 
+/// The disclosure boundary: the only text of an answer that may leave this machine for Jev. Each
+/// candidate sentence ([`parse::candidates`]: one naming a time, delay, repeat or end of work),
+/// cut from the answer after [`mask_all`](crate::sys::secrets::mask_all). [`Judge::read`] takes
+/// nothing else and sends at most these sentences; other lines of the answer never leave.
+pub(super) struct Disclosed(Vec<String>);
+
+impl Disclosed {
+    pub(super) fn of(answer: &str) -> Self {
+        Self(parse::candidates(&crate::sys::secrets::mask_all(answer)))
+    }
+
+    /// Nothing the judge could be asked about.
+    pub(super) fn none() -> Self {
+        Self(Vec::new())
+    }
+
+    pub(super) fn sentences(&self) -> &[String] {
+        &self.0
+    }
+}
+
 /// One question: the cue the code found in sentence `sentence` (from 0), asked as `name`.
 struct Asked {
     name: String,
@@ -130,7 +151,7 @@ impl Judge {
     /// error when the request fails or any answer is missing or invalid.
     pub(super) async fn read(
         &self,
-        sentences: &[String],
+        sentences: &Disclosed,
         now: i64,
         zone: &TimeZone,
     ) -> Result<Option<Vec<Promise>>, String> {
@@ -138,7 +159,7 @@ impl Judge {
         let mut indices = Vec::new();
         let mut asked: Vec<Asked> = Vec::new();
         let mut local = Vec::new();
-        for (i, s) in sentences.iter().enumerate() {
+        for (i, s) in sentences.0.iter().enumerate() {
             // Do not ask about a sentence the model cannot see in full. Keep the local reading
             // of these sentences even when the model rejects all of the ones it did see.
             if sent.len() == CANDIDATES_MAX || s.chars().take(SAID_MAX + 1).count() > SAID_MAX {
@@ -372,7 +393,8 @@ mod tests {
         responses: Vec<String>,
     ) -> (Result<Option<Vec<Promise>>, String>, Seen) {
         let (base, seen) = canned(responses).await;
-        let sentences: Vec<String> = sentences.iter().map(|s| (*s).to_string()).collect();
+        // Sentences as the boundary would cut them, given here one by one.
+        let sentences = Disclosed(sentences.iter().map(|s| (*s).to_string()).collect());
         let judge = Judge::for_test(base, Duration::from_secs(5));
         (judge.read(&sentences, now(), &zone()).await, seen)
     }
@@ -588,7 +610,7 @@ mod tests {
         );
         assert!(
             closed
-                .read(&[sentence.to_string()], now(), &zone())
+                .read(&Disclosed(vec![sentence.to_string()]), now(), &zone())
                 .await
                 .is_err()
         );
@@ -633,7 +655,11 @@ mod tests {
             Duration::from_millis(200),
         );
         let read = judge
-            .read(&["i'll check in 30 minutes.".into()], now(), &zone())
+            .read(
+                &Disclosed(vec!["i'll check in 30 minutes.".into()]),
+                now(),
+                &zone(),
+            )
             .await;
         assert!(read.is_err(), "{read:?}");
         held.abort();

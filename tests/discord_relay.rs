@@ -4956,11 +4956,21 @@ fn each_due_repeat_posts_identical_text_once_in_the_promising_thread() {
         "id": format!("{}:invented", ids[0]), "text": "Still running."
     }));
     assert!(error && said.contains("nothing posted"), "{said}");
+    // The right occurrence and owner message in another room is refused before anything is
+    // stored, so it neither posts there nor uses the occurrence up.
+    let (said, error) = lead.tool(&json!({
+        "op": "answer", "message": reference, "room": CH, "id": ids[0],
+        "text": "Still running."
+    }));
+    assert!(error && said.contains("nothing posted"), "{said}");
     for (i, id) in [&ids[0], &ids[1], &ids[0]].into_iter().enumerate() {
-        let (said, error) = lead.tool(&json!({
-            "op": "answer", "message": reference, "room": source, "id": id,
-            "text": "Still running."
-        }));
+        // Without a room the follow-up goes where the promise was made.
+        let mut call =
+            json!({ "op": "answer", "message": reference, "id": id, "text": "Still running." });
+        if i > 0 {
+            call["room"] = json!(source);
+        }
+        let (said, error) = lead.tool(&call);
         assert!(!error && said.contains("follow-up"), "{said}");
         assert_eq!(said.contains("already posted"), i == 2, "{said}");
     }

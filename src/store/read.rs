@@ -116,8 +116,9 @@ impl Reads {
         Ok(events)
     }
 
-    /// Whether a due event named the answer ID for this owner message. Only events since the
-    /// timer was set or the promising answer posted are read.
+    /// The room recorded by the due event that named the answer ID for this owner message (empty
+    /// for a timer's, which names none), or `None` when no such event exists. Only events since
+    /// the timer was set or the promising answer posted are read.
     pub(crate) fn answer_occurrence(
         &self,
         kind: crate::jobs::event::EventKind,
@@ -125,14 +126,19 @@ impl Reads {
         subject: Option<&str>,
         id: &str,
         reference: &str,
-    ) -> rusqlite::Result<bool> {
+    ) -> rusqlite::Result<Option<String>> {
         self.0
             .prepare_cached(
-                "SELECT 1 FROM events WHERE at_ms >= ?1 AND kind = ?2 AND (?3 IS NULL OR subject = ?3) \
+                "SELECT COALESCE(json_extract(fields, '$.room'), '') FROM events WHERE at_ms >= ?1 AND kind = ?2 \
+                 AND (?3 IS NULL OR subject = ?3) \
                  AND CASE WHEN json_valid(fields) THEN json_extract(fields, '$.id') = ?4 \
                  AND json_extract(fields, '$.answers') = ?5 END LIMIT 1",
             )?
-            .exists(params![since_ms, kind.name(), subject, id, reference])
+            .query_row(
+                params![since_ms, kind.name(), subject, id, reference],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
     }
 
     /// The first report, submission or end of the named work session since the promise.

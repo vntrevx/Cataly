@@ -867,8 +867,9 @@ pub(super) fn condition(text: &str) -> Option<String> {
 
 /// The sentences of `text` the model reads: each naming a time, a delay, a repeat or the end of
 /// something, whatever its verb or tense. The caller reads each complete sentence and applies
-/// the model request limits. `text` is masked already.
-pub(crate) fn candidates(text: &str) -> Vec<String> {
+/// the model request limits. Only [`super::judge::Disclosed`] cuts them for the model, from
+/// masked text.
+pub(super) fn candidates(text: &str) -> Vec<String> {
     let Some(pat) = patterns() else {
         return Vec::new();
     };

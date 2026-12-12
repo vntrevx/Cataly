@@ -762,8 +762,8 @@ async fn a_promise_does_not_wake_for_a_deleted_request() {
         .await
         .unwrap();
     check(&store, &jobs, deadline).await.unwrap();
-    assert!(due_events(&store).await.is_empty());
-    assert!(kept(&store).await.is_empty());
+    assert_eq!(due_events(&store).await.len(), 0);
+    assert_eq!(kept(&store).await.len(), 0);
 }
 
 #[tokio::test]
@@ -881,7 +881,13 @@ async fn password_is_masked_before_rule_or_model_reading() {
     )
     .await;
     let candidate = note(pending(&store).await.remove(0), true);
-    assert!(candidate.sentences.iter().all(|s| !s.contains(secret)));
+    assert!(
+        candidate
+            .sentences
+            .sentences()
+            .iter()
+            .all(|s| !s.contains(secret))
+    );
     classify(&store, candidate, None, Language::Korean)
         .await
         .unwrap();
@@ -952,27 +958,32 @@ async fn jev_decides_when_it_answers_and_rules_apply_when_it_does_not() {
     }
 }
 
-/// A Basic credential inside a longer answer is masked before any sentence reaches Jev, on a line
-/// of its own and inside the promising sentence alike.
+/// The offline disclosure check: a loopback Jev receives the answer's candidate sentence alone,
+/// masked, and no other line of the answer or credential in any form.
 #[tokio::test]
-async fn a_basic_credential_in_a_long_answer_never_reaches_jev() {
+async fn jev_receives_only_the_masked_candidate_sentence() {
     let (store, _, _dir, _stop) = held("promise-jev-basic");
-    let secret = "ZGVwbG95OnN5bnRoZXRpYzEyMzQ=";
+    let basic = "ZGVwbG95OnN5bnRoZXRpYzEyMzQ=";
+    let password = "hunter2-sample";
     let text = format!(
         "The deploy finished and the logs are clean.\n\
-         Authorization: Basic {secret}\n\
-         I'll retry the call with `Authorization: Basic {secret}` and report in 30 minutes.\n\
+         Authorization: Basic {basic}\n\
+         Proxy: https://deploy:{password}@proxy.example:8080\n\
+         I'll retry the call with `Authorization: Basic {basic}` against \
+         https://deploy:{password}@api.example/v1 and report in 30 minutes.\n\
          Nothing else changed today."
     );
     post(&store, "13", "thread-b", &text, true).await;
     let candidate = note(pending(&store).await.remove(0), true);
-    // The line of its own names no time, so only the masked text shows it.
-    assert!(
-        candidate.text.contains("\nAuthorization: Basic [masked]\n"),
-        "{}",
-        candidate.text
-    );
-    assert!(!candidate.text.contains(secret), "{}", candidate.text);
+    // The lines of their own name no time, so only the masked text shows them.
+    for line in [
+        "\nAuthorization: Basic [masked]\n",
+        "\nProxy: https://[masked]@proxy.example:8080\n",
+    ] {
+        assert!(candidate.text.contains(line), "{}", candidate.text);
+    }
+    assert!(!candidate.text.contains(basic), "{}", candidate.text);
+    assert!(!candidate.text.contains(password), "{}", candidate.text);
     let body = serde_json::json!({
         "model": "test-judge",
         "answers": {"s1c1": {
@@ -993,19 +1004,31 @@ async fn a_basic_credential_in_a_long_answer_never_reaches_jev() {
         .unwrap();
     let calls = seen.lock().unwrap().clone();
     assert_eq!(calls.len(), 1);
-    let sent = &calls[0];
-    assert!(sent.contains("report in 30 minutes"), "{sent}");
-    assert!(sent.contains("basic [masked]"), "{sent}");
-    assert!(!sent.contains("nothing else changed"), "{sent}");
-    for shown in [secret.to_string(), secret.to_lowercase()] {
-        assert!(!sent.contains(&shown), "{sent}");
+    let request = &calls[0];
+    let (_, sent) = request.split_once("\r\n\r\n").unwrap();
+    let sent: serde_json::Value = serde_json::from_str(sent).unwrap();
+    let only = "i'll retry the call with authorization: basic [masked] against \
+                https://[masked]@api.example/v1 and report in 30 minutes.";
+    assert_eq!(sent["state"], format!("1. {}", serde_json::json!(only)));
+    assert_eq!(
+        sent["questions"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        ["s1c1"]
+    );
+    let lower = request.to_lowercase();
+    for absent in [
+        basic.to_lowercase(),
+        password.to_string(),
+        "the deploy finished".into(),
+        "proxy.example".into(),
+        "nothing else changed".into(),
+    ] {
+        assert!(!lower.contains(&absent), "{absent}: {request}");
     }
     let watches = kept(&store).await;
     assert_eq!(watches.len(), 1);
-    assert!(
-        !watches[0]
-            .said
-            .to_lowercase()
-            .contains(&secret.to_lowercase())
-    );
+    assert!(!watches[0].said.contains(password), "{}", watches[0].said);
 }
