@@ -37,6 +37,8 @@
   rolling back.
 ### Fixes
 
+- New headless work sessions save the first request without waiting for a model reply.
+  Previously, a missing first reply could leave no session file to reopen.
 - Accept `수퍼킷` and `수퍼키트` in standalone Superkit requests. The owner's words must
   still ask for the exact setting, and Slack messages addressed to someone else cannot authorize
   a change.

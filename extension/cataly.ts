@@ -291,7 +291,18 @@ export class Bridge {
 		this.apply(answer);
 		if (this.role === "none") return void (this.connecting = false);
 		owners.set(String(this.ctx.agent?.id), this.parent || this.session);
-		if (!this.wired) this.wire_up(); else this.resend();
+		if (!this.wired) {
+			this.wire_up();
+			// OMP normally waits for an assistant message to create the file. The hub needs
+			// the kickoff's user entry even if the first model request never answers.
+			if (this.role === "lane" && !this.parent && mode === "rpc" && !hello.marker) {
+				try {
+					await this.ctx.sessionManager.ensureOnDisk();
+				} catch {
+					safe(() => this.ctx.ui.notify("Cataly could not save the new work session before its first reply.", "warning"));
+				}
+			}
+		} else this.resend();
 		this.reportedCapabilities = undefined; // A new connection needs its own snapshot, including after a hub restart.
 		this.capabilities();
 		this.status(answer.status as string | undefined);
