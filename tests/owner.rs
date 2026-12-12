@@ -446,25 +446,51 @@ fn quota_warns_once_when_a_limit_runs_out_before_its_reset() {
     assert!(hub.stop().success());
 }
 
+#[cfg(unix)]
+fn assert_quota_identity_private(serialized: &str) {
+    let serialized = serialized.to_ascii_lowercase();
+    for identity in [
+        "me.first@example.com",
+        "me.first",
+        "first-account",
+        "me.second@example.com",
+        "me.second",
+        "second-account",
+        "my.solo@example.com",
+        "my.solo",
+        "solo-account",
+        "me.third@example.com",
+        "me.third",
+        "third-account",
+        "me.old@example.com",
+        "me.old",
+        "old-solo-account",
+        "disabled-team-account",
+    ] {
+        assert!(!serialized.contains(identity), "{identity} in {serialized}");
+    }
+}
+
 /// Two accounts of one provider: an alert names its account by its `[ops.accounts]` name, else by
-/// the email before the `@`, also when OMP lists the accounts the other way round; one account of
-/// another provider keeps its ordinal.
+/// a neutral ordinal, also when OMP lists the accounts the other way round. An unnamed dropped
+/// login or a provider's sole live account keeps the provider name alone.
 #[test]
 #[cfg(unix)]
 fn quota_alerts_name_the_account_of_a_provider_with_several() {
     let mut hub = owner_jobs_hub(|_| {
         "[jobs.q]\nkind = \"quota\"\nlevels = [90]\nenabled = false\n\n\
-         [ops.accounts]\n\"Me.Second@example.com\" = \"second\"\n"
+         [ops.accounts]\n\"Me.Second@example.com\" = \"second\"\n\
+         \"disabled-team-account\" = \"former team\"\n"
             .to_string()
     });
     let later = now_ms() + 3_600_000;
-    // (provider, email, per cent used of its one limit)
-    let with_dropped = |all: &[(&str, &str, u32)], dropped: Value| {
+    // (provider, email, account ID, per cent used of its one limit)
+    let with_dropped = |all: &[(&str, &str, &str, u32)], dropped: Value| {
         let reports: Vec<Value> = all
             .iter()
-            .map(|(provider, email, used)| {
+            .map(|(provider, email, account_id, used)| {
                 json!({ "provider": provider, "fetchedAt": now_ms(),
-                        "metadata": { "email": email, "accountId": format!("id-{email}") },
+                        "metadata": { "email": email, "accountId": account_id },
                         "limits": [{ "id": "five", "label": "5h", "resetsAt": later,
                                      "amount": { "used": used, "limit": 100, "unit": "percent" } }] })
             })
@@ -473,11 +499,11 @@ fn quota_alerts_name_the_account_of_a_provider_with_several() {
                 "disabledCredentials": dropped, "capacity": {} })
         .to_string()
     };
-    let reports = |all: &[(&str, &str, u32)]| with_dropped(all, json!([]));
+    let reports = |all: &[(&str, &str, &str, u32)]| with_dropped(all, json!([]));
     let calm = [
-        ("acme", "me.first@example.com", 10),
-        ("acme", "me.second@example.com", 10),
-        ("solo", "me@example.com", 10),
+        ("acme", "me.first@example.com", "first-account", 10),
+        ("acme", "me.second@example.com", "second-account", 10),
+        ("solo", "my.solo@example.com", "solo-account", 10),
     ];
     hub.fixture("omp", "usage.json", Some(&reports(&calm)));
     hub.start();
@@ -487,9 +513,9 @@ fn quota_alerts_name_the_account_of_a_provider_with_several() {
         "omp",
         "usage.json",
         Some(&reports(&[
-            ("acme", "me.second@example.com", 95),
-            ("acme", "me.first@example.com", 95),
-            ("solo", "me@example.com", 95),
+            ("acme", "me.second@example.com", "second-account", 95),
+            ("acme", "me.first@example.com", "first-account", 95),
+            ("solo", "my.solo@example.com", "solo-account", 95),
         ])),
     );
     let events = hub.run_job("q");
@@ -501,20 +527,21 @@ fn quota_alerts_name_the_account_of_a_provider_with_several() {
     assert_eq!(
         texts,
         [
-            "quota acme (me.first) account 2 five",
+            "quota acme (#2) account 2 five",
             "quota acme (second) account 1 five",
             "quota solo account 1 five",
         ],
         "{events:?}"
     );
-    // A dropped login of another account is named, beside solo's one account too; one without an
-    // email is not.
+    assert_quota_identity_private(&serde_json::to_string(&events).unwrap());
+    // The dropped login with a configured alias is named. Email/ID alone do not name a login,
+    // either beside several live accounts or beside one live account.
     let dropped = json!([
-        { "id": 7, "provider": "acme", "type": "oauth", "email": "me.third@example.com",
+        { "id": 7, "provider": "acme", "type": "oauth", "email": "me.third@example.com", "accountId": "third-account",
           "cause": "oauth refresh failed", "disabledAtMs": now_ms() - 60_000 },
-        { "id": 8, "provider": "solo", "type": "oauth", "email": "me.old@example.com",
+        { "id": 8, "provider": "solo", "type": "oauth", "email": "me.old@example.com", "accountId": "old-solo-account",
           "cause": "oauth refresh failed", "disabledAtMs": now_ms() - 60_000 },
-        { "id": 9, "provider": "solo", "type": "oauth",
+        { "id": 9, "provider": "solo", "type": "oauth", "accountId": "disabled-team-account",
           "cause": "oauth refresh failed", "disabledAtMs": now_ms() - 60_000 }
     ]);
     hub.fixture("omp", "usage.json", Some(&with_dropped(&calm, dropped)));
@@ -533,12 +560,32 @@ fn quota_alerts_name_the_account_of_a_provider_with_several() {
     assert_eq!(
         texts,
         [
-            "OMP dropped a login for acme (me.third)",
+            "OMP dropped a login for acme",
             "OMP dropped a login for solo",
-            "OMP dropped a login for solo (me.old)",
+            "OMP dropped a login for solo (former team)",
         ],
         "{events:?}"
     );
+    assert_quota_identity_private(&serde_json::to_string(&events).unwrap());
+    // The CLI reply omits the named fields, so read the actual stored payloads too.
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut fields = db
+        .prepare("SELECT fields FROM events WHERE job = 'q' AND kind LIKE 'quota.%'")
+        .unwrap();
+    let fields: Vec<String> = fields
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let stored = fields.join("\n");
+    assert_quota_identity_private(&stored);
+    for named in ["acme (#2)", "acme (second)", "solo (former team)"] {
+        assert!(stored.contains(named), "{named} missing from {stored}");
+    }
     assert!(hub.stop().success());
 }
 

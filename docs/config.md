@@ -1179,18 +1179,17 @@ configuration change reaches it at the next pass after `cataly config reload` or
 than one account of a provider (two Claude subscriptions, say), each account gets its own usage
 line, and the details, the amber reason and the quota alerts name it in brackets:
 `anthropic (private2)`. A provider with one reported account shows its name alone. An account that
-reports no limit still gets its line, with `?` for its share. The name is, in this order: the
-account's `accounts` entry, matched by its email (compared in lower case) first and then by OMP's
-account ID; else the part of its email before the `@` (the whole email when another account of the
-provider shares that part); else `#` and its place in OMP's list, for an account OMP gives no
-email. A name follows its account when OMP lists the accounts in another order. Names that still
-meet get the account's place beside them (`private #1`, `private #2`); those marks and the `#`
-fallback do depend on OMP's order. A login OMP dropped (`quota.login_expired`) is named from what
-OMP lists for it alone, the same way (its `accounts` entry by email or account ID, else its email)
-but never marked: where the provider has several reported accounts, or one that the login is
-known not to be of (another account ID where both have one, else another email where both have
-one), such as the other of two subscriptions whose report OMP no longer lists. A login without an
-email or entry, or of a provider OMP reports no account for, has no name.
+reports no limit still gets its line, with `?` for its share. Cataly uses the account's
+`accounts` entry, matched by email without regard to case first, then by the exact OMP account ID.
+Without an entry, it shows `#` and the account's place in OMP's list. Configured names follow
+their accounts when OMP reorders them. Colliding names get the account's place beside them
+(`private #1`, `private #2`); those marks and fallback ordinals depend on OMP's order.
+Cataly does not use emails or account IDs from OMP as display names. A login OMP dropped
+(`quota.login_expired`) uses only its own configured name, without an ordinal, where the
+provider has several reported accounts, or one that the login is known not to be of (another
+account ID where both have one, else another email where both have one), such as the other of two
+subscriptions whose report OMP no longer lists. Otherwise,
+including when there is no configured name, the alert shows only the provider.
 The panel shows at most six usage lines and counts the rest. `omp usage --json` shows each
 account's `metadata.email` and `metadata.accountId`.
 

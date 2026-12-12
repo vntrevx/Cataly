@@ -1100,16 +1100,15 @@ const OMP_18_15_ACCOUNTS: &str = r#"{"generatedAt":1796955175119,"reports":[
     "metadata":{"email":"owner.private2@example.com","accountId":"a-2","orgName":"Org"}},
   {"provider":"anthropic","limits":[
     {"id":"anthropic:5h","label":"Claude 5 Hour","amount":{"used":51,"limit":100,"unit":"percent"}}],
-    "metadata":{"email":"owner@lab.example.org","accountId":"a-3","orgName":"Lab"}}],
+    "metadata":{"email":"owner.private@lab.example.org","accountId":"a-3","orgName":"Lab"}}],
   "accountsWithoutUsage":[],"disabledCredentials":[],"capacity":{}}"#;
 
 /// Several accounts of one provider each get a line on the panel and in the usage table, named by
-/// their alias, else the email before the `@`; a provider with one account shows as before. The
-/// names reach the panel as written: secret masking leaves an email alone.
+/// their alias, else a neutral ordinal; a provider with one account shows as before.
 #[test]
 fn accounts_of_one_provider_are_told_apart_on_the_panel() {
     let usage = crate::omp::usage::parse_usage(OMP_18_15_ACCOUNTS.as_bytes()).unwrap();
-    let aliases: BTreeMap<String, String> = [("owner.private2@example.com", "private2")]
+    let aliases: BTreeMap<String, String> = [("Owner.Private2@example.com", "second")]
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
@@ -1122,9 +1121,9 @@ fn accounts_of_one_provider_are_told_apart_on_the_panel() {
         shown,
         [
             ("openai-codex", None, Some(75.0)),
-            ("anthropic", Some("owner.private"), Some(73.0)),
-            ("anthropic", Some("private2"), Some(100.0)),
-            ("anthropic", Some("owner"), Some(51.0)),
+            ("anthropic", Some("#1"), Some(73.0)),
+            ("anthropic", Some("second"), Some(100.0)),
+            ("anthropic", Some("#3"), Some(51.0)),
         ]
     );
     let mut p = render::tests::sample();
@@ -1132,9 +1131,9 @@ fn accounts_of_one_provider_are_told_apart_on_the_panel() {
     let panel = render::panel(&p, Language::Korean, "0.2.15").to_string();
     for want in [
         "**openai-codex** `▰▰▰▰▰▰▱▱` 75%",
-        "**anthropic** (owner.private) `▰▰▰▰▰▰▱▱` 73%",
-        "**anthropic** (private2) `▰▰▰▰▰▰▰▰` 100%",
-        "**anthropic** (owner) `▰▰▰▰▱▱▱▱` 51%",
+        "**anthropic** (#1) `▰▰▰▰▰▰▱▱` 73%",
+        "**anthropic** (second) `▰▰▰▰▰▰▰▰` 100%",
+        "**anthropic** (#3) `▰▰▰▰▱▱▱▱` 51%",
     ] {
         assert!(panel.contains(want), "{want} in {panel}");
     }
@@ -1147,13 +1146,15 @@ fn accounts_of_one_provider_are_told_apart_on_the_panel() {
     .to_string();
     for want in [
         "**openai-codex** · 7 days",
-        "**anthropic** (owner.private) · Claude 5 Hour",
-        "**anthropic** (private2) · Claude 7 Day",
-        "**anthropic** (owner) · Claude 5 Hour",
+        "**anthropic** (#1) · Claude 5 Hour",
+        "**anthropic** (second) · Claude 7 Day",
+        "**anthropic** (#3) · Claude 5 Hour",
     ] {
         assert!(table.contains(want), "{want} in {table}");
     }
-    // Without an alias the whole local part shows; masking changes neither text.
+    p.limits = Some(worst_per_account(&usage, &BTreeMap::new()));
+    let plain_panel = render::panel(&p, Language::Korean, "0.2.15").to_string();
+    assert!(plain_panel.contains("**anthropic** (#2)"), "{plain_panel}");
     let plain = render::usage_table(
         Some(&limits_of(&usage, &BTreeMap::new())),
         Some(1),
@@ -1161,11 +1162,24 @@ fn accounts_of_one_provider_are_told_apart_on_the_panel() {
     )
     .to_string();
     assert!(
-        plain.contains("**anthropic** (owner.private2) · Claude 7 Day"),
+        plain.contains("**anthropic** (#2) · Claude 7 Day"),
         "{plain}"
     );
-    for text in [&panel, &table, &plain] {
-        assert_eq!(crate::sys::secrets::mask(text), text.as_str());
+    for text in [&panel, &table, &plain_panel, &plain] {
+        for identity in [
+            "owner.private@example.com",
+            "owner.private2@example.com",
+            "owner.private@lab.example.org",
+            "owner.private",
+            "owner.private2",
+            "solo.codex",
+            "a-1",
+            "a-2",
+            "a-3",
+            "c-1",
+        ] {
+            assert!(!text.contains(identity), "{identity} in {text}");
+        }
     }
     // An account of several that reports no limit keeps its line, with an unknown share.
     let empty = crate::omp::usage::parse_usage(
@@ -1181,10 +1195,7 @@ fn accounts_of_one_provider_are_told_apart_on_the_panel() {
         .collect();
     assert_eq!(
         lines,
-        [
-            (Some("me".into()), Some(40.0)),
-            (Some("other".into()), None)
-        ]
+        [(Some("#1".into()), Some(40.0)), (Some("#2".into()), None)]
     );
 }
 

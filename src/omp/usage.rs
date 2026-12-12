@@ -72,22 +72,14 @@ impl Identity {
         }
     }
 
-    /// The `[ops.accounts]` name set for this account: by its email (compared in lower case) first,
-    /// then by OMP's account identifier.
+    /// The `[ops.accounts]` name set for this account: by email without regard to case first,
+    /// then by the exact OMP account ID.
     fn alias<'a>(&self, aliases: &'a BTreeMap<String, String>) -> Option<&'a str> {
-        let email = self
-            .email
+        self.email
             .as_deref()
-            .and_then(|email| aliases.iter().find(|(key, _)| same_email(key, email)));
-        email
+            .and_then(|email| aliases.iter().find(|(key, _)| same_email(key, email)))
             .or_else(|| self.id.as_deref().and_then(|id| aliases.get_key_value(id)))
             .map(|(_, name)| name.as_str())
-    }
-
-    /// The part of the email before the `@`, or the whole email when it has none.
-    fn user(&self) -> Option<&str> {
-        let email = self.email.as_deref()?;
-        Some(email.split_once('@').map_or(email, |(user, _)| user)).filter(|u| !u.is_empty())
     }
 }
 
@@ -167,59 +159,28 @@ impl Usage {
     }
 
     /// Names telling apart the accounts of each provider OMP reports more than one account for; a
-    /// provider with one report gets none. A name is the account's `aliases` entry, else the part
-    /// of its email before the `@` (the whole email when another account of the provider shares
-    /// that part), else `#` and its ordinal. The name follows the account, not its place in OMP's
-    /// list; names that still meet get the ordinal beside them (`private #2`), and those marks and
-    /// `#` depend on OMP's order.
+    /// provider with one report gets none. A name is the account's `aliases` entry, else `#` and
+    /// its ordinal. Matching names get the ordinal beside them (`private #2`).
     ///
-    /// A dropped login is named from what OMP lists for it alone, the same way (its alias by email
-    /// or account ID, else its email), and never marked: where its provider has several reported
-    /// accounts, or one it is known not to be of (another account ID, or without both IDs another
-    /// email). A login without an email or alias, or of a provider with no report, has no name.
+    /// A dropped login uses only its own configured alias, where its provider has several
+    /// reported accounts, or one it is known not to be of.
     pub(crate) fn account_names(&self, aliases: &BTreeMap<String, String>) -> AccountNames {
         let mut names = AccountNames::default();
-        for (i, first) in self.accounts.iter().enumerate() {
-            let provider = first.provider.as_str();
-            if self.accounts.iter().take(i).any(|a| a.provider == provider) {
-                continue;
-            }
-            let reported: Vec<&Account> = self
-                .accounts
-                .iter()
-                .filter(|a| a.provider == provider)
-                .collect();
-            let name_of = |who: &Identity| -> Option<String> {
-                if let Some(alias) = who.alias(aliases) {
-                    return Some(alias.to_string());
-                }
-                let user = who.user()?;
-                let shared = reported
-                    .iter()
-                    .any(|o| o.identity.user() == Some(user) && o.identity.email != who.email);
-                Some(if shared {
-                    who.email.clone().unwrap_or_default()
-                } else {
-                    user.to_string()
-                })
-            };
-            if let [one] = reported.as_slice() {
-                for l in self
-                    .expired_logins
-                    .iter()
-                    .filter(|l| l.provider == provider)
-                {
-                    if let (true, Some(name)) =
-                        (one.identity.other(&l.identity), name_of(&l.identity))
-                    {
-                        names.logins.push(((provider.to_string(), l.id), name));
-                    }
-                }
+        let mut reports: BTreeMap<&str, Vec<&Account>> = BTreeMap::new();
+        for a in &self.accounts {
+            reports.entry(&a.provider).or_default().push(a);
+        }
+        for (&provider, reported) in &reports {
+            if reported.len() == 1 {
                 continue;
             }
             let mut shown: Vec<String> = reported
                 .iter()
-                .map(|a| name_of(&a.identity).unwrap_or_else(|| format!("#{}", a.ordinal)))
+                .map(|a| {
+                    a.identity
+                        .alias(aliases)
+                        .map_or_else(|| format!("#{}", a.ordinal), str::to_string)
+                })
                 .collect();
             // Each round marks every name that meets another with its account's place; an alias
             // such as `work #1` can meet a marked name again, so the rounds repeat, one per
@@ -232,7 +193,7 @@ impl Usage {
                 if !twice.contains(&true) {
                     break;
                 }
-                for ((name, a), twice) in shown.iter_mut().zip(&reported).zip(twice) {
+                for ((name, a), twice) in shown.iter_mut().zip(reported).zip(twice) {
                     if twice {
                         let _ = write!(name, " #{}", a.ordinal);
                     }
@@ -243,14 +204,18 @@ impl Usage {
                     .accounts
                     .push(((provider.to_string(), a.ordinal), name));
             }
-            for l in self
-                .expired_logins
-                .iter()
-                .filter(|l| l.provider == provider)
-            {
-                if let Some(name) = name_of(&l.identity) {
-                    names.logins.push(((provider.to_string(), l.id), name));
+        }
+        for l in &self.expired_logins {
+            if let Some(name) = l.identity.alias(aliases)
+                && let Some(reported) = reports.get(l.provider.as_str())
+                && match reported.as_slice() {
+                    [one] => one.identity.other(&l.identity),
+                    _ => true,
                 }
+            {
+                names
+                    .logins
+                    .push(((l.provider.clone(), l.id), name.to_string()));
             }
         }
         names
@@ -854,7 +819,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn accounts_of_one_provider_are_named_by_alias_else_email() {
+    fn accounts_of_one_provider_are_named_by_alias_else_ordinal() {
         let live = [
             ("openai-codex", Some("solo@example.com"), "c-1"),
             ("anthropic", Some("owner.private@example.com"), "a-1"),
@@ -870,20 +835,21 @@ pub(crate) mod tests {
             }
         );
         let some = |s: &str| Some(s.to_string());
-        // No alias: the part before the `@`; one account of its provider: no name at all.
+        // No alias: only the ordinal; one account of its provider: no name at all.
         assert_eq!(
             names(&usage, &[]),
             [
                 ("openai-codex#1/openai-codex:5h".into(), None),
-                ("anthropic#1/anthropic:5h".into(), some("owner.private")),
-                ("anthropic#2/anthropic:5h".into(), some("owner.private2")),
-                ("anthropic#3/anthropic:5h".into(), some("owner")),
+                ("anthropic#1/anthropic:5h".into(), some("#1")),
+                ("anthropic#2/anthropic:5h".into(), some("#2")),
+                ("anthropic#3/anthropic:5h".into(), some("#3")),
             ]
         );
         // An alias by email (compared in lower case) or by account ID wins; one for a single account
         // shows nothing.
         let aliases = [
             ("Owner.Private@example.com", "private"),
+            ("A-3", "different-id"),
             ("a-3", "lab"),
             ("solo@example.com", "codex"),
         ];
@@ -892,7 +858,7 @@ pub(crate) mod tests {
                 .into_iter()
                 .map(|(_, n)| n)
                 .collect::<Vec<_>>(),
-            [None, some("private"), some("owner.private2"), some("lab")]
+            [None, some("private"), some("#2"), some("lab")]
         );
         // OMP lists the accounts in another order: each name follows its account.
         let mut turned = live;
@@ -903,14 +869,14 @@ pub(crate) mod tests {
                 .into_iter()
                 .map(|(_, n)| n)
                 .collect::<Vec<_>>(),
-            [None, some("lab"), some("owner.private2"), some("private")]
+            [None, some("lab"), some("#2"), some("private")]
         );
     }
 
     #[test]
-    fn accounts_without_a_telling_email_fall_back_to_more() {
+    fn colliding_aliases_keep_accounts_apart() {
         let some = |s: &str| Some(s.to_string());
-        // One name before the `@` at two domains: the whole email; no email: the ordinal.
+        // Even with a shared email local part or no email, unnamed accounts use ordinals.
         let usage = accounts(&[
             ("anthropic", Some("me@example.com"), "a-1"),
             ("anthropic", Some("me@lab.example.org"), "a-2"),
@@ -921,23 +887,15 @@ pub(crate) mod tests {
                 .into_iter()
                 .map(|(_, n)| n)
                 .collect::<Vec<_>>(),
-            [
-                some("me@example.com"),
-                some("me@lab.example.org"),
-                some("#3")
-            ]
+            [some("#1"), some("#2"), some("#3")]
         );
-        // The same name twice keeps the ordinal beside it.
-        let usage = accounts(&[
-            ("anthropic", Some("me@example.com"), "a-1"),
-            ("anthropic", Some("me@example.com"), "a-2"),
-        ]);
+        // An explicit alias can collide with an unnamed account's ordinal.
         assert_eq!(
-            names(&usage, &[])
+            names(&usage, &[("a-1", "#2")])
                 .into_iter()
                 .map(|(_, n)| n)
                 .collect::<Vec<_>>(),
-            [some("me #1"), some("me #2")]
+            [some("#2 #1"), some("#2 #2"), some("#3")]
         );
         // One alias on two accounts beside a third account's alias of that name with its mark:
         // every name stays its own.
@@ -991,14 +949,14 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(
             empty.account_names(&BTreeMap::new()).of(&empty.limits[0]),
-            Some("me")
+            Some("#1")
         );
         let mut one = accounts(&[("anthropic", Some("me@example.com"), "a-1")]);
         one.expired_logins
             .push(dropped(4, Some("old@example.com"), None));
         let names = one.account_names(&BTreeMap::new());
         assert_eq!(names.of(&one.limits[0]), None);
-        assert_eq!(names.of_login(&one.expired_logins[0]), Some("old"));
+        assert_eq!(names.of_login(&one.expired_logins[0]), None);
     }
 
     fn dropped(id: u64, email: Option<&str>, account: Option<&str>) -> ExpiredLogin {
@@ -1013,8 +971,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// A dropped login is named from what OMP lists for it alone: its alias by email or account
-    /// ID, else its email, so the name never depends on other rows or their order. Beside one
+    /// A dropped login uses only its own configured alias, never raw identity. Beside one
     /// reported account it is named only when it is of another account; with no report, never.
     #[test]
     fn dropped_logins_are_named_from_their_own_row() {
@@ -1032,7 +989,7 @@ pub(crate) mod tests {
         };
         let some = |s: &str| Some(s.to_string());
         // Beside one reported account: its own rows (same ID, or same email without IDs) are not
-        // named; another account's are, by alias or email; one without either is not.
+        // named; another account's are only if an alias matches.
         let mut one = accounts(&[("anthropic", Some("me@example.com"), "a-1")]);
         one.expired_logins.extend([
             dropped(1, Some("ME@example.com"), None),
@@ -1041,19 +998,15 @@ pub(crate) mod tests {
             dropped(4, Some("old@example.com"), None),
             dropped(5, None, None),
         ]);
-        assert_eq!(
-            named(&one),
-            [None, None, some("private"), some("old"), None]
-        );
+        assert_eq!(named(&one), [None, None, some("private"), None, None]);
         // A report with an ID alone and a row with an email alone cannot be compared: no name.
         let mut unknown = accounts(&[("anthropic", None, "a-1")]);
         unknown
             .expired_logins
-            .push(dropped(1, Some("old@example.com"), None));
+            .push(dropped(1, Some("me@example.com"), None));
         assert_eq!(named(&unknown), [None]);
-        // Beside several, every row with an alias or email is named, unmarked, whatever names
-        // the reported accounts got; an email whose part before the `@` a reported account
-        // shares is shown whole.
+        // Beside several, every row with an alias is named, unmarked, whatever names the
+        // reported accounts got.
         let mut several = accounts(&[
             ("anthropic", Some("me@corp.example.com"), "a-1"),
             ("anthropic", Some("me@example.com"), "a-2"),
@@ -1063,15 +1016,11 @@ pub(crate) mod tests {
             dropped(2, None, Some("B")),
             dropped(3, Some("me@home.example.com"), None),
             dropped(4, None, None),
+            dropped(5, None, Some("b")),
         ]);
         assert_eq!(
             named(&several),
-            [
-                some("private"),
-                some("work"),
-                some("me@home.example.com"),
-                None
-            ]
+            [some("private"), some("work"), None, None, None]
         );
         let mut turned = several.clone();
         turned.expired_logins.reverse();
@@ -1085,7 +1034,7 @@ pub(crate) mod tests {
         // No report: nothing to tell apart.
         let mut none = accounts(&[]);
         none.expired_logins
-            .push(dropped(1, Some("old@example.com"), None));
+            .push(dropped(1, Some("me@example.com"), None));
         assert_eq!(named(&none), [None]);
     }
 
