@@ -4,6 +4,8 @@
 
 ### Changes
 
+- `timer.cancel` requires either a confirmed follow-up in the original room since the timer
+  was set or an explicit reason to cancel a timer linked to an owner message.
 - The ops panel tells apart several accounts of one provider, such as two Claude subscriptions.
   Each account gets its own usage line, and the usage details, the amber reason and the quota
   alerts name it beside the provider: `anthropic (private2)`. The name is the account's
@@ -19,6 +21,10 @@
 
 ### Added
 
+- Cataly watches promised follow-ups by time, delay, repeat interval or work completion. A
+  missed follow-up wakes Cataly with `promise.due`. Replies stay in the room where the promise
+  was made, even if the room stops accepting posts. Rules run locally in Korean and English
+  by default. Optional `[cataly] promise_jev` shares masked candidate sentences with TypeSafe.
 - A decisions board, `[decisions] destination`: a Discord room where Cataly keeps one message per
   decision the owner still has to make (title, short summary, a link to the message it was asked
   about, how long it has waited) and deletes it once he has decided. Cataly's tool gains
@@ -111,20 +117,6 @@
 - Headless work sessions forward OMP's cost warning through the existing work-alert route without
   stopping work.
 - The Ops panel and its work-session list show the TODO counts and context use reported by OMP.
-- Cataly keeps the follow-ups it promises you. When one of its answers says it will come back at a
-  time (`22:25`, `오후 3시`), after a delay (`in 30 minutes`, `30분 뒤`), on a repeat (`every hour`,
-  `1시간마다`) or when work ends (`when it finishes`, `끝나면`), the hub watches where you read that
-  answer. If nothing is posted there by 10 minutes past the time, each period, or 10 minutes after
-  the work session reports, is submitted or ends, Cataly is woken with a `promise.due` event to keep it, and
-  can end a watch you no longer need with its tool's `promise.end`. Fixed rules read the promises
-  in Korean and English by default. With `[cataly] promise_jev`, Jev decides which candidates are
-  promises. When the hub saves new watches, it posts one confirmation in the answer's room.
-
-### Changed
-
-- `timer.cancel` refuses a timer that answers your message while nothing was posted to it, or into
-  its room, since the timer was set: Cataly posts its result first, or gives a reason to cancel
-  anyway.
 
 ### Internal
 

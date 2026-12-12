@@ -143,12 +143,25 @@ fn tilde(text: &str, home: &str) -> String {
 }
 
 /// [`mask`], then Basic credentials, "password/secret/token/api key = value" pairs, whose name
-/// stays visible (DISC-IN req. 56), and the user information of URLs with a password. Both rules
+/// stays visible (DISC-IN req. 56), and credentials in URLs and authorization headers. These rules
 /// read the same text and their spans are joined, so neither can hide a secret from the other.
 pub(crate) fn mask_all(text: &str) -> String {
+    // Header syntax identifies even a short credential that looks like ordinary prose.
+    static AUTH: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?i-u:\bauthorization[ \t]*:[ \t]*(?:basic|bearer)[ \t]+)([a-zA-Z0-9._~+/-]+=*)",
+        )
+        .ok()
+    });
     let masked = mask_shapes(text);
     let mut spans = pair_spans(&masked);
     spans.extend(userinfo_spans(&masked));
+    if let Some(auth) = AUTH.as_ref() {
+        spans.extend(
+            auth.captures_iter(&masked)
+                .filter_map(|c| c.get(1).map(|m| (m.start(), m.end()))),
+        );
+    }
     spans.sort_unstable();
     let mut out = String::with_capacity(masked.len());
     let mut copied = 0;
@@ -211,8 +224,8 @@ fn pair_spans(text: &str) -> Vec<(usize, usize)> {
     spans
 }
 
-/// The user information of each URL that carries a password (`scheme://user:pass@host`); the
-/// scheme, host and the rest stay. A URL without a password has none.
+/// HTTP(S) user information can be a token without a password. Other schemes may have a
+/// public login name (`ssh://git@host`), so mask those only when they carry a password.
 fn userinfo_spans(text: &str) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     for (at, _) in text.match_indices("://") {
@@ -232,7 +245,14 @@ fn userinfo_spans(text: &str) -> Vec<(usize, usize)> {
         let Some(end) = rest.get(..authority).and_then(|a| a.rfind('@')) else {
             continue;
         };
-        if rest.get(..end).is_some_and(|user| user.contains(':')) {
+        let scheme = text
+            .get(..at)
+            .and_then(|s| s.rsplit(|c: char| !c.is_ascii_alphabetic()).next())
+            .unwrap_or_default();
+        if scheme.eq_ignore_ascii_case("http")
+            || scheme.eq_ignore_ascii_case("https")
+            || rest.get(..end).is_some_and(|user| user.contains(':'))
+        {
             spans.push((start, start + end));
         }
     }
@@ -449,6 +469,10 @@ mod tests {
         );
         assert_eq!(mask_all("a `basic idea`"), "a `basic idea`");
         assert_eq!(
+            mask_all("Authorization: Basic YTpi and proxy-authorization: bearer short.key"),
+            "Authorization: Basic [masked] and proxy-authorization: bearer [masked]"
+        );
+        assert_eq!(
             mask_all("HTTP basic password: hunter2 here"),
             "HTTP basic password: [masked] here"
         );
@@ -482,6 +506,10 @@ mod tests {
                 "check https://[masked] soon",
             ),
             ("ssh://git@host.example/repo", "ssh://git@host.example/repo"),
+            (
+                "HTTPS://opaque@host.example",
+                "HTTPS://[masked]@host.example",
+            ),
             ("https://host.example/a:b@c", "https://host.example/a:b@c"),
             ("git@host.example:org/repo", "git@host.example:org/repo"),
         ] {

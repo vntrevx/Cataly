@@ -490,8 +490,11 @@ that environment variable for the hub to opt in to the [TypeSafe System One API]
 incur charges. Cataly sends at most 20 masked candidate sentences of up to 200 characters each,
 and asks whether each time, period, or work condition in them is a follow-up promise. It sends no
 files, conversation history, or separate metadata identifying the owner or work session.
-Only those candidate sentences leave, after masking that includes credentials in a URL such as
-`scheme://user:pass@host`; other lines of the answer stay on this machine. Cataly
+The request includes the posting time and UTC offset, computed schedule cues, and the candidate
+sentences themselves, not just the times. Cataly masks known secrets, Basic and Bearer header
+values and URL credentials such as `scheme://user:pass@host`. Masking does not anonymize prose:
+names, project details or other private text in those sentences may still be sent. Leave this
+option off unless you want to share that text with TypeSafe. Other lines stay local. Cataly
 computes the schedule from the answer. If Jev is off, unavailable, or returns an invalid result,
 Cataly uses the local rules. The rules also cover candidates outside those limits. The rules do
 not reconsider a valid "no" from Jev, so a model that answers "no" to every candidate it reads

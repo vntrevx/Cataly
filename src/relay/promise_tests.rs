@@ -958,8 +958,7 @@ async fn jev_decides_when_it_answers_and_rules_apply_when_it_does_not() {
     }
 }
 
-/// The offline disclosure check: a loopback Jev receives the answer's candidate sentence alone,
-/// masked, and no other line of the answer or credential in any form.
+/// A loopback Jev receives only the masked candidate sentences, not the other lines or credentials.
 #[tokio::test]
 async fn jev_receives_only_the_masked_candidate_sentence() {
     let (store, _, _dir, _stop) = held("promise-jev-basic");
@@ -971,6 +970,8 @@ async fn jev_receives_only_the_masked_candidate_sentence() {
          Proxy: https://deploy:{password}@proxy.example:8080\n\
          I'll retry the call with `Authorization: Basic {basic}` against \
          https://deploy:{password}@api.example/v1 and report in 30 minutes.\n\
+         I'll check https://opaque@host.example with Authorization: Basic YTpi \
+         and Authorization: Bearer short.key in 10 minutes.\n\
          Nothing else changed today."
     );
     post(&store, "13", "thread-b", &text, true).await;
@@ -986,12 +987,17 @@ async fn jev_receives_only_the_masked_candidate_sentence() {
     assert!(!candidate.text.contains(password), "{}", candidate.text);
     let only = "i'll retry the call with authorization: basic [masked] against \
                 https://[masked]@api.example/v1 and report in 30 minutes.";
-    assert_eq!(candidate.sentences.sentences(), [only]);
+    let short = "i'll check https://[masked]@host.example with authorization: basic [masked] \
+                 and authorization: bearer [masked] in 10 minutes.";
+    assert_eq!(candidate.sentences.sentences(), [only, short]);
     let body = serde_json::json!({
         "model": "test-judge",
         "answers": {"s1c1": {
             "type": "choice", "choice": "yes",
             "confidence": 1.0, "probabilities": {"yes": 1.0, "no": 0.0}
+        }, "s2c1": {
+            "type": "choice", "choice": "no",
+            "confidence": 1.0, "probabilities": {"yes": 0.0, "no": 1.0}
         }},
         "usage": {"input_tokens": 1, "output_tokens": 1}
     })
@@ -1010,14 +1016,21 @@ async fn jev_receives_only_the_masked_candidate_sentence() {
     let request = &calls[0];
     let (_, sent) = request.split_once("\r\n\r\n").unwrap();
     let sent: serde_json::Value = serde_json::from_str(sent).unwrap();
-    assert_eq!(sent["state"], format!("1. {}", serde_json::json!(only)));
+    assert_eq!(
+        sent["state"],
+        format!(
+            "1. {}\n2. {}",
+            serde_json::json!(only),
+            serde_json::json!(short)
+        )
+    );
     assert_eq!(
         sent["questions"]
             .as_object()
             .unwrap()
             .keys()
             .collect::<Vec<_>>(),
-        ["s1c1"]
+        ["s1c1", "s2c1"]
     );
     let lower = request.to_lowercase();
     for absent in [
@@ -1026,6 +1039,9 @@ async fn jev_receives_only_the_masked_candidate_sentence() {
         "the deploy finished".into(),
         "proxy.example".into(),
         "nothing else changed".into(),
+        "opaque".into(),
+        "ytpi".into(),
+        "short.key".into(),
     ] {
         assert!(!lower.contains(&absent), "{absent}: {request}");
     }
