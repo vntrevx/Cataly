@@ -62,6 +62,9 @@ pub(crate) struct OpsSettings {
     pub(crate) banner: Option<PathBuf>,
     /// The owner's alert thumbnail, absolute or from `~/`; `None` keeps the embedded artwork.
     pub(crate) thumbnail: Option<PathBuf>,
+    /// `[ops.accounts]`: a name for an account, by its email or OMP's account ID, shown where a
+    /// provider has more than one account.
+    pub(crate) accounts: BTreeMap<String, String>,
 }
 
 impl Default for OpsSettings {
@@ -72,9 +75,13 @@ impl Default for OpsSettings {
             off: Vec::new(),
             banner: None,
             thumbnail: None,
+            accounts: BTreeMap::new(),
         }
     }
 }
+
+/// The longest name `[ops.accounts]` takes, in characters.
+const ACCOUNT_NAME_MAX: usize = 32;
 
 impl OpsSettings {
     pub(crate) fn alerts(&self, kind: AlertKind) -> bool {
@@ -122,6 +129,26 @@ pub(super) fn parse(
         }
         a.finish(errors);
     }
+    if let Some(mut a) = o.table(errors, "accounts") {
+        for (account, value) in a.entries() {
+            let name = value.as_str().map_or_default(str::trim);
+            // Shown the same on the panel and in event text, which blanks these characters.
+            let fits = !name.is_empty()
+                && name.chars().count() <= ACCOUNT_NAME_MAX
+                && !name.chars().any(crate::jobs::event::blanked);
+            if account.trim().is_empty() {
+                errors.push(a.error(account, "needs an email or account ID as its key"));
+            } else if fits {
+                ops.accounts
+                    .insert(account.trim().to_string(), name.to_string());
+            } else {
+                errors.push(a.error(
+                    account,
+                    &format!("expected a name of 1 to {ACCOUNT_NAME_MAX} characters on one line"),
+                ));
+            }
+        }
+    }
     o.finish(errors);
 }
 
@@ -160,6 +187,43 @@ mod tests {
         assert!(errors.iter().any(|e| e.path == "ops.destination"));
         let errors = config::parse("[ops.alerts]\nweather = true\n").unwrap_err();
         assert!(errors.iter().any(|e| e.path == "ops.alerts.weather"));
+    }
+
+    #[test]
+    fn account_names_are_keyed_by_email_or_account_id() {
+        assert!(config::parse("").unwrap().ops.accounts.is_empty());
+        let c = config::parse(
+            "[ops.accounts]\n\"owner.private@example.com\" = \" private \"\n\"a-2\" = \"개인 2\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            c.ops.accounts.into_iter().collect::<Vec<_>>(),
+            [
+                ("a-2".to_string(), "개인 2".to_string()),
+                (
+                    "owner.private@example.com".to_string(),
+                    "private".to_string()
+                ),
+            ]
+        );
+        for bad in [
+            "\"me@example.com\" = \"\"",
+            "\"me@example.com\" = 3",
+            "\"me@example.com\" = \"a\\nb\"",
+            "\"me@example.com\" = \"a\\u2028b\"",
+            "\"me@example.com\" = \"a\\u202eb\"",
+            &format!("\"me@example.com\" = \"{}\"", "x".repeat(33)),
+        ] {
+            let errors = config::parse(&format!("[ops.accounts]\n{bad}\n")).unwrap_err();
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.path == "ops.accounts.me@example.com"),
+                "{bad}: {errors:?}"
+            );
+        }
+        let errors = config::parse("[ops.accounts]\n\" \" = \"x\"\n").unwrap_err();
+        assert!(errors.iter().any(|e| e.path.starts_with("ops.accounts.")));
     }
 
     #[test]

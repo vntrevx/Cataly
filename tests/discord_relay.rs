@@ -12,6 +12,8 @@
 // The relay sessions use the POSIX fake OMP engine.
 #![cfg(unix)]
 
+#[path = "discord_relay/decisions.rs"]
+mod decisions;
 #[path = "discord_relay/migration.rs"]
 mod migration;
 #[path = "discord_relay/phone.rs"]
@@ -5861,8 +5863,11 @@ fn discord_superkit_supports_watched_text_and_native_owner_interactions() {
     hub.start();
     ready(&hub);
 
-    let registration = fake.wait(WAIT, |f| f.calls("POST", "/commands").pop());
-    assert_eq!(registration.body["name"], "superkit");
+    let registration = fake.wait(WAIT, |f| {
+        f.calls("POST", "/commands")
+            .into_iter()
+            .find(|call| call.body["name"] == "superkit")
+    });
     assert_eq!(
         registration.body["options"][0]["choices"],
         json!([{"name": "on", "value": "on"}, {"name": "off", "value": "off"}])

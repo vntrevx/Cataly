@@ -224,6 +224,36 @@ fn the_panel_is_one_pinned_message_with_owner_only_buttons() {
 }
 
 #[test]
+fn a_forbidden_panel_post_reports_the_discord_error_and_channel_permissions_to_check() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, "en");
+    fake.script_in(OPS, &[403]);
+    hub.start();
+    let log = hub.state().join("logs/hub.log");
+    let refusal = hub.until(WAIT, || {
+        std::fs::read_to_string(&log)
+            .ok()?
+            .lines()
+            .find(|line| line.contains("board creation refused"))
+            .map(str::to_string)
+    });
+    for part in [
+        OPS,
+        "HTTP 403, Discord error 50001",
+        "check the Cataly bot's role",
+        "destination channel's permission overrides",
+        "View Channel",
+        "Send Messages",
+        "Attach Files",
+    ] {
+        assert!(refusal.contains(part), "{refusal}");
+    }
+    assert!(!refusal.contains("Embed Links"), "{refusal}");
+    assert_eq!(fake.bot_messages(OPS), [] as [Value; 0]);
+    assert!(hub.stop().success());
+}
+
+#[test]
 fn the_panel_speaks_english_when_asked() {
     let fake = FakeDiscord::start();
     let mut hub = hub(&fake, "en");

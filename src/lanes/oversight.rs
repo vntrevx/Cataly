@@ -515,13 +515,30 @@ impl<R: Runtime> Lanes<R> {
             return;
         }
         if let Some(why) = why {
+            let next = if rec.runtime == crate::config::session::RuntimeKind::Tern
+                && goal() == Some(GoalStatus::Paused)
+            {
+                if rec.thread.as_deref().is_some_and(|t| t.starts_with("discord:")) {
+                    "The owner can run /work-resume in this work session's Discord thread, or \
+                     resume the goal in its terminal. Tern workers waiting for an answer should \
+                     use OMP's mirrored ask form in the same thread; it does not pause the goal \
+                     or grant approvals."
+                } else {
+                    "The owner can resume the goal in its terminal. Tern workers waiting for an \
+                     answer should use OMP's ask form; it does not pause the goal or grant approvals."
+                }
+                .into()
+            } else {
+                format!(
+                    "Ask the owner to reopen work session {}; a budget stop needs the owner.",
+                    rec.key
+                )
+            };
             self.alert(
                 &rec.key,
                 "messages undelivered",
                 &format!(
-                    "{waiting} message(s) from the owner or Cataly wait undelivered: {why}. \
-                     Ask the owner to reopen work session {}; a budget stop needs the owner.",
-                    rec.key
+                    "{waiting} message(s) from the owner or Cataly wait undelivered: {why}. {next}"
                 ),
                 true,
             )

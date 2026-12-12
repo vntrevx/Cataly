@@ -24,7 +24,7 @@ use std::process::Command;
 
 use serde_json::json;
 use support::TempRoot;
-use support::release::{copy_tree, sha256};
+use support::release::{copy_tree, hex, sha256};
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 const V: &str = "9.9.9";
@@ -724,6 +724,41 @@ fn setup_with_the_wrong_digest_is_never_signed() {
     );
     assert!(!s.folder().exists());
     assert!(Setup::dry_runs(&out).is_empty(), "{out}");
+}
+
+#[test]
+fn a_valid_signature_does_not_make_an_incomplete_release_publishable() {
+    let s = Setup::new();
+    let (ok, out) = s.publish();
+    assert!(ok, "{out}");
+    let folder = s.folder();
+    let missing = format!("cataly-darwin-arm64-{V}.tgz");
+    std::fs::remove_file(folder.join(&missing)).unwrap();
+    let sums = folder.join("SHA256SUMS");
+    let manifest = std::fs::read_to_string(&sums).unwrap();
+    let retained: Vec<_> = manifest
+        .lines()
+        .filter(|line| !line.ends_with(&missing))
+        .collect();
+    std::fs::write(&sums, format!("{}\n", retained.join("\n"))).unwrap();
+    let signed = Command::new("openssl")
+        .args(["pkeyutl", "-sign", "-rawin", "-inkey"])
+        .arg(s.root.join("home/.config/cataly-release/release.pem"))
+        .arg("-in")
+        .arg(&sums)
+        .output()
+        .unwrap();
+    assert!(signed.status.success(), "{signed:?}");
+    std::fs::write(folder.join("SHA256SUMS.sig"), hex(&signed.stdout)).unwrap();
+
+    let (ok, out) = s.publish();
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains(&format!("lacks the required npm tarball {missing}")),
+        "{out}"
+    );
+    assert!(Setup::dry_runs(&out).is_empty(), "{out}");
+    assert!(!s.calls("gh").iter().any(|l| l.starts_with("release ")));
 }
 
 #[test]

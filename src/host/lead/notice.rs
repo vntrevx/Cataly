@@ -684,7 +684,7 @@ Admission|the bridge at {} is not this version's; {hint}
 Admission|the hub is stopping
 Admission|no [lead] section in the config
 Admission|no working directory: set [lead] cwd
-Admission|lead cwd: {e}
+Admission|lead cwd: {}: {e}
 Other|recovery accounting failed: {error}; held
 Other|recovery episode was not recorded
 Other|a lead is already running";

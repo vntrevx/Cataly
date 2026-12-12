@@ -1221,7 +1221,7 @@ impl Session {
 
     fn begin(&self) -> Result<Busy<'_>, String> {
         if self.inner.busy.swap(true, Ordering::AcqRel) {
-            return Err("busy: another change is in flight".into());
+            return Err(super::CHANGE_IN_FLIGHT.into());
         }
         Ok(Busy(&self.inner.busy))
     }

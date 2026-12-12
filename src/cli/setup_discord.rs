@@ -43,13 +43,15 @@ const MESSAGE_CONTENT_LIMITED: u64 = 1 << 19;
 /// of a bot in fewer than 100 servers.
 const LIMITED_INTENTS: u64 = (1 << 13) | (1 << 15) | MESSAGE_CONTENT_LIMITED;
 /// What Cataly does in its server: manage channels (setup creates its own), add reactions, view
-/// channels, send messages, read message history, connect and speak in a voice channel (voice
-/// calls), manage threads, create public threads, send messages in threads, pin messages (the ops
-/// panel pins its message; it works unpinned without).
+/// channels, send messages, embed links (ops alerts), attach files (ops artwork), read message
+/// history, connect and speak in a voice channel (voice calls), manage threads, create public
+/// threads, send messages in threads, pin messages (the ops panel also works unpinned).
 const PERMISSIONS: u64 = (1 << 4)
     | (1 << 6)
     | VIEW_CHANNEL
     | (1 << 11)
+    | EMBED_LINKS
+    | ATTACH_FILES
     | (1 << 16)
     | CONNECT
     | SPEAK
@@ -59,6 +61,8 @@ const PERMISSIONS: u64 = (1 << 4)
     | (1 << 51);
 const ADMINISTRATOR: u64 = 1 << 3;
 const VIEW_CHANNEL: u64 = 1 << 10;
+const EMBED_LINKS: u64 = 1 << 14;
+const ATTACH_FILES: u64 = 1 << 15;
 const CONNECT: u64 = 1 << 20;
 const SPEAK: u64 = 1 << 21;
 /// What the bot needs in the voice channel, with Discord's names.
@@ -307,6 +311,7 @@ impl Flow<'_> {
 
     /// A REST client on a token Discord accepts as a bot's.
     async fn token(&mut self) -> Result<Rest, String> {
+        let wizard = out::wizard_active();
         let path = crate::jobs::owner::health::token_path(self.config, &self.paths.config_file);
         self.found.token_file = path.display().to_string();
         let base = match &self.config.discord.api_base {
@@ -347,6 +352,10 @@ impl Flow<'_> {
                 }
             } else if !told {
                 told = true;
+                #[cfg(windows)]
+                if !self.as_json {
+                    out::wizard_link(PORTAL);
+                }
                 for line in portal_steps(&path, self.term.is_some()) {
                     self.say(&line);
                 }
@@ -358,14 +367,21 @@ impl Flow<'_> {
                 );
                 return Err(self.stop("token", next));
             };
-            let Some(typed) = term.hidden("Bot token (not shown):") else {
-                return Err(self.stop(
-                    "token",
+            let prompt = if wizard {
+                "Paste your Discord bot token:"
+            } else {
+                "Bot token (not shown):"
+            };
+            let Some(typed) = term.hidden(prompt) else {
+                let next = if wizard {
+                    "No token was entered. Select Retry to paste your bot token.".to_string()
+                } else {
                     format!(
                         "no token given; save it in {} and run cataly setup again",
                         path.display()
-                    ),
-                ));
+                    )
+                };
+                return Err(self.stop("token", next));
             };
             if typed.is_empty() {
                 continue;
@@ -382,10 +398,12 @@ impl Flow<'_> {
                 }
             }
         }
-        Err(self.stop(
-            "token",
-            "no token Discord accepts yet; run cataly setup again".into(),
-        ))
+        let next = if wizard {
+            "Discord didn't accept the token. Copy the current bot token from the Developer Portal, then select Retry."
+        } else {
+            "no token Discord accepts yet; run cataly setup again"
+        };
+        Err(self.stop("token", next.into()))
     }
 
     /// The application, with its Message Content intent switched on, and the bot's account.
@@ -427,10 +445,20 @@ impl Flow<'_> {
             "turn on the Message Content intent: Developer Portal ({PORTAL}), your application, Bot, \
              Privileged Gateway Intents, Message Content Intent, Save Changes"
         );
+        #[cfg(windows)]
+        if self.term.is_some() && !self.as_json {
+            out::wizard_link(PORTAL);
+        }
+        let wizard = out::wizard_active();
+        let prompt = if wizard {
+            "Select Continue after saving the change in Discord."
+        } else {
+            "Press Enter once it is on:"
+        };
         for _ in 0..TRIES {
             let Some(term) = self.term else { break };
             self.say(&format!("Please {place}."));
-            if term.ask("Press Enter once it is on:").is_none() {
+            if term.ask(prompt).is_none() {
                 break;
             }
             app = self.application(rest).await?;
@@ -439,7 +467,12 @@ impl Flow<'_> {
                 return Ok((app, me));
             }
         }
-        Err(self.stop("intent", format!("{place}; then run cataly setup again")))
+        let retry = if wizard {
+            "then select Retry"
+        } else {
+            "then run cataly setup again"
+        };
+        Err(self.stop("intent", format!("{place}; {retry}")))
     }
 
     async fn application(&mut self, rest: &Rest) -> Result<Value, String> {
@@ -463,6 +496,7 @@ impl Flow<'_> {
 
     /// The server the bot is in, after the owner added it through the invite link.
     async fn server(&mut self, rest: &Rest) -> Result<(Snowflake, String), String> {
+        let wizard = out::wizard_active();
         let wanted = self.flags.guild.or(self.config.discord.guild);
         let mut guilds = self.guild_list(rest).await?;
         let present = |list: &[(Snowflake, String)]| match wanted {
@@ -471,6 +505,10 @@ impl Flow<'_> {
         };
         let link = self.invite();
         if !present(&guilds) {
+            #[cfg(windows)]
+            if self.found.application.is_some() && !self.as_json {
+                out::wizard_link(&link);
+            }
             self.say(&format!(
                 "Add the bot to your server: open {link}, pick the server, then Authorize."
             ));
@@ -489,12 +527,22 @@ impl Flow<'_> {
                 } else {
                     format!("{} min", secs.div_ceil(60))
                 };
-                self.say(&format!(
-                    "Waiting up to {span} for the bot to join (Ctrl-C stops; run setup again later)."
-                ));
+                if wizard {
+                    self.say(&format!(
+                        "Waiting up to {span} for the bot to join. Setup will continue automatically."
+                    ));
+                } else {
+                    self.say(&format!(
+                        "Waiting up to {span} for the bot to join (Ctrl-C stops; run setup again later)."
+                    ));
+                }
             }
             let deadline = tokio::time::Instant::now() + wait;
             while !present(&guilds) && tokio::time::Instant::now() + POLL <= deadline {
+                #[cfg(windows)]
+                if self.term.is_some_and(Terminal::wizard_closed) {
+                    return Err(self.stop("guild", "Discord setup was stopped.".into()));
+                }
                 tokio::time::sleep(POLL).await;
                 guilds = self.guild_list(rest).await?;
             }
@@ -503,10 +551,12 @@ impl Flow<'_> {
                     || "the bot is in no server yet".to_string(),
                     |w| format!("the bot is not in server {w}"),
                 );
-                return Err(self.stop(
-                    "guild",
-                    format!("{what}: open {link}, add it, then run cataly setup again"),
-                ));
+                let retry = if wizard {
+                    "then select Retry"
+                } else {
+                    "then run cataly setup again"
+                };
+                return Err(self.stop("guild", format!("{what}: open {link}, add it, {retry}")));
             }
         }
         let chosen = match (wanted, guilds.as_slice()) {
@@ -516,10 +566,15 @@ impl Flow<'_> {
         };
         let Some((id, name)) = chosen else {
             let names: Vec<String> = guilds.iter().map(|(id, n)| format!("{n} ({id})")).collect();
+            let next = if wizard {
+                "select Retry and choose your server"
+            } else {
+                "name yours with --guild <id>"
+            };
             return Err(self.stop(
                 "guild",
                 format!(
-                    "the bot is in {} servers: {}; name yours with --guild <id>",
+                    "the bot is in {} servers: {}; {next}",
                     guilds.len(),
                     names.join(", ")
                 ),
@@ -1671,8 +1726,12 @@ mod tests {
 
     #[test]
     fn invite_permissions_are_the_ones_cataly_uses() {
-        assert_eq!(PERMISSIONS, 2_252_126_234_414_160);
+        assert_eq!(PERMISSIONS, 2_252_126_234_463_312);
         assert_eq!(PERMISSIONS & (CONNECT | SPEAK), CONNECT | SPEAK);
+        assert_eq!(
+            PERMISSIONS & (EMBED_LINKS | ATTACH_FILES),
+            EMBED_LINKS | ATTACH_FILES
+        );
     }
 
     #[test]

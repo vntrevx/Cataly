@@ -22,6 +22,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+#[cfg(windows)]
+use tokio::sync::watch;
 
 use super::args::Parsed;
 use super::install::block_on;
@@ -60,6 +62,8 @@ pub(super) struct Terminal {
     lines: mpsc::Receiver<String>,
     #[cfg(windows)]
     read: mpsc::Sender<()>,
+    #[cfg(windows)]
+    wizard: Option<watch::Receiver<bool>>,
 }
 
 impl Terminal {
@@ -73,9 +77,37 @@ impl Terminal {
         if as_json || !terminal {
             return None;
         }
+        Some(Self::reader(
+            #[cfg(windows)]
+            false,
+        ))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn wizard() -> Self {
+        Self::reader(true)
+    }
+
+    /// The GUI stopped waiting and closed its private input pipe.
+    #[cfg(windows)]
+    pub(super) fn wizard_closed(&self) -> bool {
+        self.wizard.as_ref().is_some_and(|closed| *closed.borrow())
+    }
+
+    #[cfg(windows)]
+    pub(super) async fn wait_for_wizard_close(&self) {
+        if let Some(mut closed) = self.wizard.clone() {
+            let _ = closed.wait_for(|closed| *closed).await;
+        }
+    }
+
+    fn reader(#[cfg(windows)] wizard: bool) -> Self {
+        let stdin = std::io::stdin();
         let (tx, lines) = mpsc::channel();
         #[cfg(windows)]
         let (read, requests) = mpsc::channel();
+        #[cfg(windows)]
+        let (notify_closed, closed) = wizard.then(|| watch::channel(false)).unzip();
         std::thread::spawn(move || {
             let input = stdin.lock().lines();
             // A Windows console read must start after the prompt sets its echo mode.
@@ -83,7 +115,9 @@ impl Terminal {
             let input = {
                 let mut input = input;
                 std::iter::from_fn(move || {
-                    requests.recv().ok()?;
+                    if !wizard {
+                        requests.recv().ok()?;
+                    }
                     input.next()
                 })
             };
@@ -93,16 +127,26 @@ impl Terminal {
                     break;
                 }
             }
+            #[cfg(windows)]
+            if let Some(closed) = notify_closed {
+                closed.send_replace(true);
+            }
         });
-        Some(Self {
+        Self {
             lines,
             #[cfg(windows)]
             read,
-        })
+            #[cfg(windows)]
+            wizard: closed,
+        }
     }
 
     /// One answer, trimmed; `None` when stdin closed or no answer came in time.
     pub(super) fn ask(&self, question: &str) -> Option<String> {
+        #[cfg(windows)]
+        if self.wizard.is_some() {
+            return self.wizard_input('P', question);
+        }
         out::prompt(&format!("{question} "));
         #[cfg(windows)]
         let answer = self
@@ -116,6 +160,15 @@ impl Terminal {
             out::line("");
         }
         answer.map(|a| a.trim().to_string())
+    }
+
+    #[cfg(windows)]
+    fn wizard_input(&self, kind: char, question: &str) -> Option<String> {
+        out::wizard_frame(kind, question).ok()?;
+        self.lines
+            .recv_timeout(ANSWER_WAIT)
+            .ok()
+            .map(|line| line.trim().to_string())
     }
 
     fn yes(&self, question: &str) -> bool {
@@ -152,6 +205,10 @@ impl Terminal {
             fn drop(&mut self) {
                 let _ = self.0.SetConsoleMode(self.1);
             }
+        }
+
+        if self.wizard.is_some() {
+            return self.wizard_input('S', question);
         }
 
         // GetStdHandle borrows the process's stdin; closing it here affects the reader too.
@@ -442,6 +499,16 @@ struct Decided {
 }
 
 pub(super) fn run(p: &Parsed, paths: &Paths, as_json: bool) -> Result<(), Failure> {
+    run_setup(p, paths, as_json, Terminal::open(as_json).as_ref()).map(drop)
+}
+
+/// Returns false when the owner declined a pending change.
+pub(super) fn run_setup(
+    p: &Parsed,
+    paths: &Paths,
+    as_json: bool,
+    term: Option<&Terminal>,
+) -> Result<bool, Failure> {
     let flags = discord::Flags::parse(p).map_err(Failure::Usage)?;
     if p.value("--backup-repo")
         .is_some_and(|r| !crate::jobs::owner::backup::valid_repo(r))
@@ -465,8 +532,10 @@ pub(super) fn run(p: &Parsed, paths: &Paths, as_json: bool) -> Result<(), Failur
             config::describe(&e)
         ))
     })?;
-    // Check messenger-specific flags before setup even creates or tightens its folders.
-    let use_discord = uses_discord(p, &current)?;
+    // The desktop's Connect Discord button is an explicit choice, even if another relay
+    // already serves this owner. Normal CLI setup still respects a non-Discord configuration.
+    let wizard = out::wizard_active();
+    let use_discord = wizard || uses_discord(p, &current)?;
     let tightened = own_folders(paths)?;
     let creating = before.bytes.is_none();
     let original = text;
@@ -489,15 +558,8 @@ pub(super) fn run(p: &Parsed, paths: &Paths, as_json: bool) -> Result<(), Failur
             config::describe(&e)
         ))
     })?;
-    let term = Terminal::open(as_json);
     let discord = if use_discord {
-        match block_on(discord::discover(
-            paths,
-            &planned,
-            term.as_ref(),
-            as_json,
-            &flags,
-        )) {
+        match block_on(discord::discover(paths, &planned, term, as_json, &flags)) {
             Ok(d) => Some(d),
             Err((report, next)) => {
                 if as_json {
@@ -509,7 +571,7 @@ pub(super) fn run(p: &Parsed, paths: &Paths, as_json: bool) -> Result<(), Failur
     } else {
         None
     };
-    let mut decided = decide(p, paths, &planned, text, discord)?;
+    let mut decided = decide(p, paths, &planned, text, discord, wizard)?;
     if let Some(what) = edited {
         decided.items.insert(0, Item::new("config", what, true));
     }
@@ -520,14 +582,17 @@ pub(super) fn run(p: &Parsed, paths: &Paths, as_json: bool) -> Result<(), Failur
     if !as_json {
         print_summary(paths, &decided.items, creating, pending);
     }
-    let go = pending
-        && (p.flag("--yes") || term.as_ref().is_some_and(|t| t.yes("Apply these changes?")));
+    let go = pending && (p.flag("--yes") || term.is_some_and(|t| t.yes("Apply these changes?")));
     let mut notes = Vec::new();
     let mut written = before.bytes.clone().unwrap_or_default();
     if go {
         written = apply(paths, &before, &planned, &mut decided, &mut notes)?.into_bytes();
     } else if pending && !as_json {
-        out::line("Nothing changed. Run `cataly setup --yes` to apply it.");
+        out::line(if wizard {
+            "Settings were not applied."
+        } else {
+            "Nothing changed. Run `cataly setup --yes` to apply it."
+        });
     }
     if as_json {
         out::json(&report(paths, &before, &written, go, &decided, &notes));
@@ -536,7 +601,7 @@ pub(super) fn run(p: &Parsed, paths: &Paths, as_json: bool) -> Result<(), Failur
             out::line(n);
         }
     }
-    Ok(())
+    Ok(!pending || go)
 }
 
 fn tightened_folders(folders: &[PathBuf]) -> Option<Item> {
@@ -613,6 +678,7 @@ fn decide(
     planned: &Config,
     mut text: String,
     discord: Option<Discord>,
+    wizard: bool,
 ) -> Result<Decided, Failure> {
     let mut items = Vec::new();
     let mut profile = Vec::new();
@@ -627,38 +693,7 @@ fn decide(
             ),
             owner_new,
         ));
-        let shown = |name: &str, id: Option<crate::relay::discord::Snowflake>| {
-            id.map_or_else(
-                || format!("#{name} (to create)"),
-                |id| format!("#{name} {id}"),
-            )
-        };
-        let settled = match (d.lead, d.ops) {
-            (Some(lead), ops) if (ops.is_some() || !d.ops_set) && d.work.is_some() => {
-                discord::config_text(planned, String::new(), d, lead, ops).is_empty()
-            }
-            _ => false,
-        };
-        let makes = d.lead.is_none() || (d.ops.is_none() && d.ops_set) || d.work.is_none();
-        items.push(Item::new(
-            "channels",
-            format!(
-                "{} for Cataly, {} for job notices, {} for work sessions{}",
-                shown(discord::LEAD, d.lead),
-                if d.ops_set {
-                    shown(discord::OPS, d.ops)
-                } else {
-                    format!("the configured {} destination", discord::OPS)
-                },
-                shown(discord::WORK, d.work),
-                if makes {
-                    format!("; new ones go in the {} category", d.category_name())
-                } else {
-                    String::new()
-                }
-            ),
-            !settled,
-        ));
+        items.push(discord_channels(planned, d));
         let flag = switch(p, "--approvals")?;
         let set = in_file(&text, "discord", "remote_approvals");
         let on = flag.unwrap_or(if set {
@@ -695,11 +730,20 @@ fn decide(
             true,
         ));
     }
-    let (mut text, voice) =
-        super::setup_voice::decide(p, paths, planned, text, discord.as_ref(), &mut items)?;
+    let (mut text, voice) = if wizard {
+        // The first-run wizard only sets up text. Do not change an existing voice setup.
+        (text, None)
+    } else {
+        super::setup_voice::decide(p, paths, planned, text, discord.as_ref(), &mut items)?
+    };
     text = lead(planned, text, &mut items)?;
     items.push(eval_item(planned));
-    let (text, home) = backup(p, paths, planned, text, &mut items)?;
+    let (text, home) = if wizard {
+        // Opening the desktop wizard never creates a GitHub backup or changes one already set.
+        (text, None)
+    } else {
+        backup(p, paths, planned, text, &mut items)?
+    };
     let text = jobs(planned, text, discord.is_some(), &mut items);
     let (text, service) = service(p, planned, text, &mut items)?;
     Ok(Decided {
@@ -712,6 +756,41 @@ fn decide(
         voice,
         greeting,
     })
+}
+
+fn discord_channels(planned: &Config, d: &Discord) -> Item {
+    let shown = |name: &str, id: Option<crate::relay::discord::Snowflake>| {
+        id.map_or_else(
+            || format!("#{name} (to create)"),
+            |id| format!("#{name} {id}"),
+        )
+    };
+    let settled = match (d.lead, d.ops) {
+        (Some(lead), ops) if (ops.is_some() || !d.ops_set) && d.work.is_some() => {
+            discord::config_text(planned, String::new(), d, lead, ops).is_empty()
+        }
+        _ => false,
+    };
+    let makes = d.lead.is_none() || (d.ops.is_none() && d.ops_set) || d.work.is_none();
+    Item::new(
+        "channels",
+        format!(
+            "{} for Cataly, {} for job notices, {} for work sessions{}",
+            shown(discord::LEAD, d.lead),
+            if d.ops_set {
+                shown(discord::OPS, d.ops)
+            } else {
+                format!("the configured {} destination", discord::OPS)
+            },
+            shown(discord::WORK, d.work),
+            if makes {
+                format!("; new ones go in the {} category", d.category_name())
+            } else {
+                String::new()
+            }
+        ),
+        !settled,
+    )
 }
 
 /// Cataly's model: the flag, else the config's, else the one OMP starts with.
@@ -956,6 +1035,19 @@ fn service(
 
 /// The one short summary.
 fn print_summary(paths: &Paths, items: &[Item], creating: bool, pending: bool) {
+    if out::wizard_active() {
+        for item in items {
+            if matches!(item.what, "discord" | "channels") {
+                out::line(&item.value);
+            }
+        }
+        out::line(if pending {
+            "Continue to save your settings and start Cataly in the background."
+        } else {
+            "Your settings are up to date."
+        });
+        return;
+    }
     let state = if creating { " (new)" } else { "" };
     out::line(&format!(
         "Cataly setup: {}{state}",

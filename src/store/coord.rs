@@ -9,6 +9,8 @@ use super::Reads;
 /// The kind of Cataly's timers (`hub::timers`). Relay retention reads their `message` field: a
 /// hand-off a timer names is kept while the timer lasts.
 pub(crate) const TIMER: &str = "timer";
+/// The kind of the decisions board's open decisions (`hub::decisions`), one per key.
+pub(crate) const DECISION: &str = "decision";
 
 /// One stored document.
 #[derive(Debug, Clone, PartialEq, Eq)]

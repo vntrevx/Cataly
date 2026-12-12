@@ -9,7 +9,7 @@ use super::proof::{Standing, owner_items};
 use super::record::{Intent, Record, State, Watch};
 use crate::host::dialogs::GoalStatus;
 use crate::host::inbox::LEAD;
-use crate::host::{Control, Runtime, SessionEvent, Status};
+use crate::host::{Control, Runtime, SessionEvent, Snapshot, Status};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::store::host::InboxRow;
 use crate::store::lanes::Revision;
@@ -143,7 +143,22 @@ pub(super) async fn goal_to<S: Control>(
     loop {
         let (goal, refused) = match session.goal(op, None).await {
             Ok(g) => (g, None),
-            Err(why) => (session.goal("get", None).await?, Some(why)),
+            Err(why) => {
+                // The same in-flight change can keep the readback out too. Wait to read what
+                // it left; never reissue a mutation merely because its readback was busy.
+                let goal = loop {
+                    match session.goal("get", None).await {
+                        Err(e)
+                            if e == crate::host::CHANGE_IN_FLIGHT
+                                && tokio::time::Instant::now() < until =>
+                        {
+                            tokio::time::sleep(GOAL_SETTLE_STEP).await;
+                        }
+                        result => break result?,
+                    }
+                };
+                (goal, Some(why))
+            }
         };
         if ok.contains(&goal.status) {
             return Ok(goal.status);
@@ -178,6 +193,84 @@ pub(super) fn answers(row: &InboxRow) -> bool {
 }
 
 impl<R: Runtime> Lanes<R> {
+    /// Resolves the exact thread before the interaction is acknowledged. Capture the live
+    /// conversation, not just the lane key: a reopen or Tern switch can change its target.
+    pub(crate) async fn paused_thread_target(
+        &self,
+        room: &str,
+        sent_ms: i64,
+    ) -> Result<(String, Arc<Snapshot>), String> {
+        let key = self
+            .owner("discord", room)
+            .await?
+            .ok_or("this Discord thread has no open work session")??;
+        let (_, snap) = self.paused_thread_session(&key, room).await?;
+        if snap.started_ms > sent_ms {
+            return Err("the live work session started after this command was sent".into());
+        }
+        Ok((key, snap))
+    }
+
+    async fn paused_thread_session(
+        &self,
+        key: &str,
+        room: &str,
+    ) -> Result<(Arc<R::Session>, Arc<Snapshot>), String> {
+        let (rec, _, session) = self.control_session(key, None).await?;
+        let snap = session.snapshot();
+        if rec.thread.as_deref() != Some(format!("discord:{room}").as_str())
+            || rec.runtime != crate::config::session::RuntimeKind::Tern
+            || !matches!(rec.state, State::Running | State::Rejected | State::Claimed)
+            || rec.intent.is_some()
+            || rec.pending_reopen.is_some()
+            || rec.handle.as_deref() != Some(snap.handle.as_str())
+            || rec.session_id.is_none()
+            || rec.session_id != snap.session_id
+            || rec.session_file.is_none()
+            || rec.session_file != snap.session_file
+        {
+            return Err("this thread has no eligible live Tern work session".into());
+        }
+        if !snap.fresh
+            || snap.status != Status::Idle
+            || snap.input_blocked
+            || snap.quota_blocked.is_some()
+            || snap.background_pending
+            || !snap
+                .goal
+                .as_ref()
+                .is_some_and(|g| g.status == GoalStatus::Paused)
+        {
+            return Err("this Tern goal is not idle and paused".into());
+        }
+        Ok((session, snap))
+    }
+
+    /// Runs after Discord has taken the interaction. Serialize against lane transitions and
+    /// new lane registrations while rechecking the selection and changing the goal.
+    pub(crate) async fn resume_paused_thread(
+        &self,
+        room: &str,
+        key: &str,
+        target: &Snapshot,
+    ) -> Result<(), String> {
+        let _turn = self.turn(key).await?;
+        let reservations = self.worktree_use.write().await;
+        if self.owner("discord", room).await?.transpose()?.as_deref() != Some(key) {
+            return Err("the Discord thread's work session changed".into());
+        }
+        let (session, _) = self.paused_thread_session(key, room).await?;
+        // Unlike goal_to's lifecycle transition, this one-use owner control never retries a
+        // possibly applied mutation or accepts a different goal state.
+        let goal = session.resume_paused_goal(target).await?;
+        if goal.status != GoalStatus::Active {
+            return Err(format!("the goal reads back {:?}", goal.status).to_lowercase());
+        }
+        drop(reservations);
+        self.flush_inbox(key, &session, true).await;
+        Ok(())
+    }
+
     pub(super) async fn resume_locked(
         &self,
         mut rec: Record,
@@ -879,7 +972,7 @@ mod tests {
         let fake = Fake::start();
         fake.set(|s| {
             s.goal = Some("paused");
-            s.goal_refusals = 2;
+            s.goal_refusals = ["There is no paused goal to resume."; 2].into();
         });
         let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
         assert_eq!(
@@ -889,6 +982,68 @@ mod tests {
         assert_eq!(changes(&fake, "resume"), 3);
     }
 
+    /// A busy response from OMP (not the local session guard) leaves the goal paused.
+    /// Read it before sending the next resume.
+    #[tokio::test]
+    async fn a_busy_first_resume_from_omp_is_read_back_before_retry() {
+        use crate::host::testing::{Fake, spec};
+        let fake = Fake::start();
+        fake.set(|s| {
+            s.goal = Some("paused");
+            s.goal_refusals = ["busy: another change is in flight"].into();
+        });
+        let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
+        let before = fake.seen("goal").len();
+        assert_eq!(
+            goal_to(&*session, "resume", &GOING).await,
+            Ok(GoalStatus::Active)
+        );
+        let commands = fake.seen("goal");
+        let operations: Vec<_> = commands[before..]
+            .iter()
+            .map(|c| c["op"].as_str())
+            .collect();
+        assert_eq!(operations, [Some("resume"), Some("get"), Some("resume")]);
+    }
+
+    /// After contention, check what the other operation left before attempting another resume.
+    #[tokio::test]
+    async fn a_goal_resume_waits_for_a_busy_session_before_deciding() {
+        use crate::host::testing::{Fake, spec};
+        for (settled, resumes) in [("paused", 1), ("active", 0), ("budget-limited", 0)] {
+            let fake = Fake::start();
+            fake.set(|s| s.goal = Some("paused"));
+            let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
+            let reads = fake.seen("get_state").len();
+            fake.set(|s| s.hold_states = true);
+            let reader = Arc::clone(&session);
+            let pending = tokio::spawn(async move { reader.goal("get", None).await });
+            fake.wait_seen("get_state", reads + 1).await;
+
+            let resume = goal_to(&*session, "resume", &GOING);
+            tokio::pin!(resume);
+            // The first attempt meets a real mutation guard, not a fabricated error string.
+            tokio::select! {
+                biased;
+                early = &mut resume => panic!("resume returned while the session was busy: {early:?}"),
+                () = tokio::task::yield_now() => {}
+            }
+            fake.set(|s| {
+                s.goal = Some(settled);
+                s.hold_states = false;
+            });
+            fake.release_states();
+            pending.await.unwrap().unwrap();
+            let outcome = resume.await;
+            if settled == "budget-limited" {
+                assert!(outcome.is_err(), "{outcome:?}");
+            } else {
+                assert_eq!(outcome, Ok(GoalStatus::Active));
+            }
+            assert_eq!(changes(&fake, "resume"), resumes);
+        }
+    }
+
     /// A refusal the readback does not contradict is final, and the error says why OMP refused.
     #[tokio::test]
     async fn a_goal_refusal_the_readback_agrees_with_is_final_and_named() {
@@ -896,7 +1051,7 @@ mod tests {
         let fake = Fake::start();
         fake.set(|s| {
             s.goal = Some("paused");
-            s.goal_refusals = 1;
+            s.goal_refusals = ["There is no paused goal to resume."].into();
         });
         let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
         // A pause acts on an active goal; this one reads paused, so nothing is retried.

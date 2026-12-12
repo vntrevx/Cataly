@@ -33,6 +33,9 @@ pub(crate) use dialogs::{Dialog, Goal, RecentOutput, Status};
 /// An interrupt's refusal when no turn runs.
 pub(crate) const NOTHING_TO_INTERRUPT: &str = "nothing to interrupt";
 
+/// The session guard refused to start the operation because another change is still in flight.
+pub(crate) const CHANGE_IN_FLIGHT: &str = "busy: another change is in flight";
+
 /// The turn a session runs (one waiting on a dialog included), named by its start time, so an
 /// interrupt can be held to the turn it was meant for; `None` when it runs none or OMP has not
 /// reported its start.
@@ -610,6 +613,13 @@ pub(crate) trait Control: Send + Sync + 'static {
         op: &str,
         objective: Option<&str>,
     ) -> impl Future<Output = Result<Goal, String>> + Send;
+    /// Resumes only the selected, still-idle paused Tern conversation.
+    fn resume_paused_goal(
+        &self,
+        _target: &Snapshot,
+    ) -> impl Future<Output = Result<Goal, String>> + Send {
+        std::future::ready(Err("this control needs a live Tern session".into()))
+    }
     fn answer(
         &self,
         session_id: &str,

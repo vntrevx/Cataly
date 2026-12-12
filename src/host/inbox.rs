@@ -144,7 +144,10 @@ pub(crate) struct Listed {
 #[derive(Clone, Debug)]
 pub(crate) enum Note {
     /// A batch was written; when, for the wake latency.
-    Sent { written: Option<Instant> },
+    Sent {
+        written: Option<Instant>,
+        inbox: Vec<i64>,
+    },
     /// A batch was found in the session file this long after it was written.
     Confirmed { after_ms: i64 },
     /// A batch is in doubt; `notify` when it carries an entry that is not itself a notice about
@@ -534,20 +537,22 @@ impl Mailbox {
             self.store.host(HostWrite::AdmitSend {
                 admit,
                 delivery,
-                inbox,
+                inbox: inbox.clone(),
             }),
             session.refresh()
         );
         let done = done.map_err(|e| e.to_string())?;
         let (receipt, stored) = self.admitted(req.request_id.clone(), done).await?;
-        if stored.is_none() {
+        let Some(stored) = stored else {
             // Not stored (a repeat or a duplicate): its batch was not recorded either.
             return Ok((receipt, None, Vec::new()));
-        }
+        };
         outgoing.fresh = refreshed.is_ok();
-        let note = self.write(session, id, outgoing).await;
+        let mut inbox = inbox;
+        inbox.push(stored);
+        let note = self.write(session, id, outgoing, inbox).await;
         let notes = self.stored_anyway(note.map(|n| n.into_iter().collect()));
-        Ok((receipt, stored, notes))
+        Ok((receipt, Some(stored), notes))
     }
 
     /// The early wake (decision 15): the prompt goes to OMP at once and the commit of the message
@@ -613,7 +618,7 @@ impl Mailbox {
         );
         match admitted {
             Ok((receipt, Some(stored))) => {
-                let note = self.conclude(&id, outcome, None).await;
+                let note = self.conclude(&id, outcome, None, vec![stored]).await;
                 let notes = self.stored_anyway(note.map(|n| n.into_iter().collect()));
                 Ok((receipt, Some(stored), notes))
             }
@@ -1086,11 +1091,14 @@ impl Mailbox {
             None => session.deliver(delivery).await,
         };
         match outcome {
-            DeliverOutcome::Delivered { written, .. } => Ok(Some(Note::Sent { written })),
+            DeliverOutcome::Delivered { written, .. } => Ok(Some(Note::Sent {
+                written,
+                inbox: Vec::new(),
+            })),
             refused @ (DeliverOutcome::Refused(_) | DeliverOutcome::TooLarge(_))
                 if workflow.is_some() =>
             {
-                self.conclude(&d.id, refused, workflow).await
+                self.conclude(&d.id, refused, workflow, Vec::new()).await
             }
             DeliverOutcome::NotReady(..)
             | DeliverOutcome::Refused(_)
@@ -1123,12 +1131,15 @@ impl Mailbox {
         };
         let (id, mut outgoing) = outgoing(&delivery, timing);
         let (done, refreshed) = tokio::join!(
-            self.store.host(HostWrite::Send { delivery, inbox }),
+            self.store.host(HostWrite::Send {
+                delivery,
+                inbox: inbox.clone(),
+            }),
             session.refresh()
         );
         done?;
         outgoing.fresh = refreshed.is_ok();
-        self.write(session, id, outgoing).await
+        self.write(session, id, outgoing, inbox).await
     }
 
     /// The batch of pending rows, and `extra` (a message being admitted), that may go to `session`
@@ -1240,13 +1251,14 @@ impl Mailbox {
         session: &S,
         id: String,
         delivery: Delivery,
+        inbox: Vec<i64>,
     ) -> Result<Option<Note>, StoreError> {
         let workflow = batch_workflow(&delivery.text);
         let outcome = match workflow {
             Some(workflow) => session.deliver_workflow(delivery, workflow).await,
             None => session.deliver(delivery).await,
         };
-        self.conclude(&id, outcome, workflow).await
+        self.conclude(&id, outcome, workflow, inbox).await
     }
 
     /// Settles what came of writing the recorded batch `id`.
@@ -1255,6 +1267,7 @@ impl Mailbox {
         id: &str,
         outcome: DeliverOutcome,
         workflow: Option<Workflow>,
+        inbox: Vec<i64>,
     ) -> Result<Option<Note>, StoreError> {
         // A row alone that is too large to write can never be delivered: it fails, not retries.
         let alone = matches!(outcome, DeliverOutcome::TooLarge(_)) && {
@@ -1265,7 +1278,7 @@ impl Mailbox {
                 == 1
         };
         match outcome {
-            DeliverOutcome::Delivered { written, .. } => Ok(Some(Note::Sent { written })),
+            DeliverOutcome::Delivered { written, .. } => Ok(Some(Note::Sent { written, inbox })),
             DeliverOutcome::NotReady(_, why) => {
                 self.resolve(id, "superseded", Some(format!("not ready: {why}")))
                     .await?;
@@ -1516,7 +1529,13 @@ mod tests {
         assert_eq!(receipt.state, ReceiptState::Waiting);
         let notes = mailbox.flush(Some(&*session), false).await.unwrap();
         assert!(
-            matches!(notes.as_slice(), [Note::Sent { written: Some(_) }]),
+            matches!(
+                notes.as_slice(),
+                [Note::Sent {
+                    written: Some(_),
+                    ..
+                }]
+            ),
             "{notes:?}"
         );
         let prompt = fake.seen("prompt").pop().unwrap();
@@ -1643,7 +1662,13 @@ mod tests {
         assert_eq!(commits(), before + 1, "one commit before the write");
         assert!(id.is_some() && receipt.state == ReceiptState::Waiting);
         assert!(
-            matches!(notes.as_slice(), [Note::Sent { written: Some(_) }]),
+            matches!(
+                notes.as_slice(),
+                [Note::Sent {
+                    written: Some(_),
+                    ..
+                }]
+            ),
             "{notes:?}"
         );
         let prompt = fake.wait_seen("prompt", 1).await;

@@ -323,17 +323,17 @@ params! {
     /// An inbox entry's number.
     INDEX: "index", Type::Int, "inbox.confirm: the entry's number as op inbox lists it", [Lead], false;
     /// A voice reply's subject.
-    TITLE: "title", Type::Text, "voice.reply: the subject", [Lead], false;
+    TITLE: "title", Type::Text, "voice.reply: the subject; decision.open: the decision, in a few words", [Lead], false;
     /// The work session's existing thread.
     THREAD: "thread", Type::Text, "the work session's thread", [Lead], false;
     /// The text of the operation.
-    TEXT: "text", Type::Text, "the report or answer text; timer.set: the note handed back when it fires", [Lead, Lane], false;
+    TEXT: "text", Type::Text, "the report or answer text; timer.set: the note handed back when it fires; decision.open: a short summary of what the owner must decide", [Lead, Lane], false;
     /// Another room to answer in.
-    ROOM: "room", Type::Text, "answer: another room to post the answer in; relay.recover: the held room as <relay>:<id>; phone.call: where you asked the question", [Lead], false;
+    ROOM: "room", Type::Text, "answer: another room to post the answer in; relay.recover: the held room as <relay>:<id>; phone.call: where you asked the question; decision.open: discord:<room> where you asked it, if not the message's room", [Lead], false;
     /// Files posted as Discord attachments.
     ATTACH: "attach", Type::Texts, "files to show as Discord attachments (images inline): at most 10, 24 MiB together; relative to your working directory", [Lead, Lane], false;
     /// A message ID.
-    MESSAGE: "message", Type::Text, "the owner's message as received (discord:<room>/<message>), or the announcing message ID", [Lead], false;
+    MESSAGE: "message", Type::Text, "the owner's message as received (discord:<room>/<message>), or the announcing message ID; decision.open: an existing Discord message to link; decision.close: the original Discord owner message that settles it", [Lead], false;
     FOLLOW_UP: "follow_up", Type::Text, "hub.restart: the one check or report the owner asked for after restart", [Lead], false;
     /// Why.
     REASON: "reason", Type::Text, "why; phone.call with urgent: what is lost by waiting", [Lead], false;
@@ -360,7 +360,7 @@ params! {
     /// Where the digest starts.
     SINCE: "since", Type::Text, "ISO instant the digest starts at", [Lead], false;
     /// The work session's key.
-    KEY: "key", Type::Text, "the work session's key", [Lead], false;
+    KEY: "key", Type::Text, "the work session's key; decision.open and decision.close: the decision's key", [Lead], false;
     /// The request, from callers before 0.2.11.
     REQUEST: "request", Type::Text, "deprecated for one version: give origin instead", [Lead], false;
     /// A request file, from callers before 0.2.11.

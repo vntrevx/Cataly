@@ -9,6 +9,8 @@ pub(crate) mod out;
 pub(crate) mod setup;
 pub(crate) mod setup_discord;
 mod setup_voice;
+#[cfg(windows)]
+mod windows_onboarding;
 mod worker;
 
 use std::ffi::{OsStr, OsString};
@@ -88,6 +90,10 @@ pub(crate) fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => ExitCode::from(fail(exit::FAILED, &e.to_string())),
         };
+    }
+    #[cfg(windows)]
+    if first.as_deref() == Some(OsStr::new("--internal-windows-onboarding")) {
+        return windows_onboarding::entry(args);
     }
     #[cfg(unix)]
     if first.as_deref() == Some(OsStr::new(crate::worker::WORKSPACE_EXEC_ARG)) {

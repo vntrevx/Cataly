@@ -1539,6 +1539,32 @@ impl Reads {
         )
     }
 
+    /// The owner's messages in one of `rooms` handed on after `since_ms`, to Cataly or a work
+    /// session, as `(room, message)`; his stop words and Superkit commands are left out. A message
+    /// handed on late may have been written earlier: the decisions board tells by its ID.
+    pub(crate) fn owner_messages_since(
+        &self,
+        relay: &str,
+        rooms: &[String],
+        since_ms: i64,
+    ) -> rusqlite::Result<Vec<(String, String)>> {
+        let mut statement = self.0.prepare_cached(
+            "SELECT room, message FROM handoffs WHERE relay = ?1 AND room = ?2 \
+             AND created_ms > ?3 AND target NOT IN (?4, ?5)",
+        )?;
+        let mut out = Vec::new();
+        for room in rooms {
+            let rows = statement.query_map(
+                params![relay, room, since_ms, STOP_TARGET, SUPERKIT_TARGET],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
     /// Original transcripts of recently delivered requests, restricted to proven retired leads.
     pub(crate) fn retired_answer_files(
         &self,

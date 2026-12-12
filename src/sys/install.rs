@@ -17,7 +17,8 @@
 //! running the old copy keeps its file. The copy has the asset's bytes (hash-checked against the
 //! record), so whatever code signature the release carries is kept; a grant outlives an upgrade
 //! only when that signature's designated requirement does too, which an ad-hoc or linker signature
-//! (a hash of these very bytes) does not.
+//! (a hash of these very bytes) does not. On macOS, a hub started through the command link
+//! re-executes the runtime before it starts serving.
 //!
 //! A Cataly installed by npm or Bun has no version folders; the package manager owns its files
 //! (`sys::package`), and its binary's path already stays the same across versions. The root then
@@ -136,6 +137,16 @@ fn runtime_root(exe: &Path) -> Option<PathBuf> {
         .then(|| root.to_path_buf())
 }
 
+#[cfg(unix)]
+fn versions_root(exe: &Path) -> Option<&Path> {
+    let versions = exe.parent()?.parent()?;
+    if versions.file_name()? == "versions" {
+        versions.parent()
+    } else {
+        None
+    }
+}
+
 impl Layout {
     /// The layout for this user; an absolute `prefix` replaces the program folder (IR req. 13).
     #[cfg(unix)]
@@ -178,11 +189,9 @@ impl Layout {
             .ok()
             .and_then(|exe| fs::canonicalize(exe).ok())
             .and_then(|exe| {
-                let versions = exe.parent()?.parent()?;
-                if versions.file_name()? == "versions" {
-                    return versions.parent().map(Path::to_path_buf);
-                }
-                runtime_root(&exe)
+                versions_root(&exe)
+                    .map(Path::to_path_buf)
+                    .or_else(|| runtime_root(&exe))
             });
         #[cfg(windows)]
         let exe = windows::running_root();
@@ -721,38 +730,46 @@ pub(crate) struct Behind {
     pub(crate) version: String,
 }
 
-/// Checked where the hub starts: when this binary is a runtime whose version is not the one
-/// `current` names (a switch cut short between its two renames, or made by a Cataly from before
-/// the runtime), the runtime is brought to it and returned to run in place of this image, so a hub
-/// never runs behind the command and extension `current` serves. A hand-over refused by a
-/// concurrent installer or a damaged version must not start an inconsistent hub.
+/// Checked where the hub starts: when the runtime is behind `current` after an interrupted
+/// switch, or an installed macOS binary started directly from a version folder, return the
+/// verified runtime to run in its place. A failed hand-over must not start an inconsistent hub
+/// or a hub at a new path for each version.
 #[cfg(unix)]
 pub(crate) fn runtime_behind() -> Result<Option<Behind>, String> {
     let Some(exe) = running_exe().ok().and_then(|e| fs::canonicalize(e).ok()) else {
         return Ok(None);
     };
-    if runtime_root(&exe).is_none() {
+    let from_version_folder = cfg!(target_os = "macos")
+        && exe.file_name().is_some_and(|name| name == BINARY)
+        && versions_root(&exe).is_some();
+    if !from_version_folder && runtime_root(&exe).is_none() {
         return Ok(None);
     }
     let layout = Layout::of_running()?;
     behind(
         &layout,
         release::VERSION,
+        from_version_folder,
         std::env::var_os(RUNTIME_SYNCED).as_deref(),
     )
 }
 
-/// [`runtime_behind`] for the runtime of `layout` running version `own`.
+/// [`runtime_behind`] for an installed executable of `layout` running version `own`.
 #[cfg(unix)]
-fn behind(layout: &Layout, own: &str, synced: Option<&OsStr>) -> Result<Option<Behind>, String> {
+fn behind(
+    layout: &Layout,
+    own: &str,
+    from_version_folder: bool,
+    synced: Option<&OsStr>,
+) -> Result<Option<Behind>, String> {
     let Some(version) = layout.current_version() else {
         return Ok(None);
     };
-    if version == own {
+    if version == own && !from_version_folder {
         return Ok(None);
     }
-    // The normal start after an update does not need this lock: the updater can hold it
-    // while waiting for the new hub to answer. Only the exceptional repair needs it.
+    // Starting the current runtime does not need this lock: the updater can hold it
+    // while waiting for the new hub to answer. Starting outside the runtime or repairing it does.
     let _installing = match super::lock::acquire(&layout.lock()).map_err(|e| e.to_string())? {
         super::lock::LockOutcome::Acquired(lock) => lock,
         super::lock::LockOutcome::Held { .. } => {
@@ -760,7 +777,7 @@ fn behind(layout: &Layout, own: &str, synced: Option<&OsStr>) -> Result<Option<B
         }
     };
     let version = layout.current_version().ok_or("no version is active")?;
-    if version == own {
+    if version == own && !from_version_folder {
         return Ok(None);
     }
     if synced == Some(OsStr::new(&version)) {
@@ -1164,6 +1181,9 @@ mod tests {
         for v in ["1.0.0", "1.1.0", "1.2.0"] {
             fake_version(&l, v);
         }
+        let orphan = l.version_dir("0.2.12");
+        fs::create_dir(&orphan).unwrap();
+        fs::write(orphan.join(BINARY), "no install record").unwrap();
         switch(&l, "1.0.0").unwrap();
         settle_records(&l, None).unwrap();
         create_links(&l).unwrap();
@@ -1175,6 +1195,11 @@ mod tests {
         assert!(
             !l.version_dir("1.2.0").exists(),
             "neither current nor previous"
+        );
+        assert!(l.record("1.2.0").is_none());
+        assert!(
+            !orphan.exists(),
+            "a leftover folder without a record is removed"
         );
         assert_eq!(fs::read(&l.extension).unwrap(), b"ext 1.1.0");
         let (fixed, problems) = inspect(&l);
@@ -1388,7 +1413,7 @@ mod tests {
         fs::rename(&interrupted, l.current()).unwrap();
 
         assert_eq!(
-            behind(&l, "1.1.0", None),
+            behind(&l, "1.1.0", false, None),
             Ok(None),
             "the current version runs"
         );
@@ -1398,14 +1423,14 @@ mod tests {
             panic!("fixture should hold install lock");
         };
         assert!(
-            behind(&l, "1.0.0", None)
+            behind(&l, "1.0.0", false, None)
                 .unwrap_err()
                 .contains("is switching")
         );
         assert_eq!(fs::read(l.runtime()).unwrap(), b"bin 1.0.0");
         drop(owner);
         assert_eq!(
-            behind(&l, "1.0.0", None),
+            behind(&l, "1.0.0", false, None),
             Ok(Some(Behind {
                 run: l.runtime(),
                 version: "1.1.0".into(),
@@ -1413,7 +1438,7 @@ mod tests {
         );
         assert_eq!(fs::read(l.runtime()).unwrap(), b"bin 1.1.0");
         assert!(
-            behind(&l, "1.0.0", Some(OsStr::new("1.1.0")))
+            behind(&l, "1.0.0", false, Some(OsStr::new("1.1.0")))
                 .unwrap_err()
                 .contains("still runs 1.0.0")
         );
@@ -1425,16 +1450,36 @@ mod tests {
         fs::remove_file(l.runtime()).unwrap();
         fs::create_dir(l.runtime()).unwrap();
         assert!(
-            behind(&l, "1.1.0", None)
+            behind(&l, "1.1.0", false, None)
                 .unwrap_err()
                 .contains("runtime stays behind")
         );
         fs::write(l.version_dir("1.0.0").join(BINARY), "evil").unwrap();
         assert!(
-            behind(&l, "1.1.0", None)
+            behind(&l, "1.1.0", false, None)
                 .unwrap_err()
                 .contains("does not match")
         );
+    }
+
+    #[test]
+    fn a_direct_macos_hub_start_moves_to_the_stable_runtime_even_if_current() {
+        let dir = scratch("install-direct");
+        let l = layout(&dir);
+        prepare_root(&l).unwrap();
+        fake_version(&l, "1.0.0");
+        switch(&l, "1.0.0").unwrap();
+        fs::remove_file(l.runtime()).unwrap();
+
+        assert_eq!(
+            behind(&l, "1.0.0", true, None),
+            Ok(Some(Behind {
+                run: l.runtime(),
+                version: "1.0.0".into(),
+            })),
+        );
+        assert_eq!(fs::read(l.runtime()).unwrap(), b"bin 1.0.0");
+        assert_eq!(behind(&l, "1.0.0", false, None), Ok(None));
     }
 
     #[test]
