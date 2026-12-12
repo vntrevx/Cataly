@@ -380,10 +380,19 @@ impl Requests {
                 self.transcript(host, call, &event, "item_id").await?;
             }
             Some("turn.done") if ready => {
-                if let Some(turn) = event.get("turn").filter(|turn| turn["role"] == "user") {
+                if let Some(turn) = event.get("turn").filter(|turn| turn["role"] == "user")
+                    && let Some(id) = turn.get("id").and_then(Value::as_str)
+                    && !id.is_empty()
+                    && id.len() <= 128
+                {
                     // V3 completion is not itself proof of the owner audio that produced it.
                     // Require the same ID as the observed speech item; never guess by recency.
-                    self.transcript(host, call, turn, "id").await?;
+                    if self.turn.as_ref().is_some_and(|active| active.item == id) {
+                        self.transcript(host, call, turn, "id").await?;
+                    } else if self.items.len() < MAX_TURNS {
+                        // An already completed ID must not become eligible through a later start.
+                        self.items.insert(id.into());
+                    }
                 }
             }
             None => return Err("malformed Codex voice control event".into()),

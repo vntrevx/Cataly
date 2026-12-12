@@ -222,6 +222,38 @@ async fn codex_keeps_audio_and_briefing_live_while_lead_accepts_distinct_work() 
     );
     assert_eq!(realtime::lock(&host.seen).gated, 0);
     tokio::time::sleep(Duration::from_millis(230)).await;
+    codex_turn_done(
+        &mut socket,
+        "unbound",
+        "user",
+        "Cataly task: never accept this",
+    )
+    .await;
+    codex_speech(&mut socket, "unbound").await;
+    for _ in 0..12 {
+        owner.send(vec![52; 480]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    codex_turn_done(
+        &mut socket,
+        "unbound",
+        "user",
+        "Cataly task: never accept this",
+    )
+    .await;
+    codex_frame(
+        &mut socket,
+        codex_delegate("unbound-work", "work: never accept this"),
+    )
+    .await;
+    assert!(
+        codex_read(&mut socket).await["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not verified")
+    );
+    assert_eq!(realtime::lock(&host.seen).gated, 0);
+    tokio::time::sleep(Duration::from_millis(230)).await;
     codex_speech(&mut socket, "conversation-1").await;
     for _ in 0..12 {
         owner.send(vec![52; 480]).await.unwrap();
