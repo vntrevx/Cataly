@@ -563,12 +563,13 @@ export class Bridge {
 			this.pi.setThinkingLevel(c.thinking as Parameters<ExtensionAPI["setThinkingLevel"]>[0]);
 			return this.liveModelFacts(ctx);
 		}
-		if (c.op === "goal") {
-			if (!ctx?.sessionModes) return { refused: "goal control needs OMP's TUI session modes" };
-			const done = await ctx.sessionModes.set({ mode: "goal", action: c.action, objective: c.objective } as Parameters<typeof ctx.sessionModes.set>[0]);
-			return done?.ok === false ? { refused: `${done.code}: ${done.message}` } : this.facts(ctx);
-		}
-		return { refused: `unknown command ${c.op}` };
+		if (c.op !== "goal" && c.op !== "resume_paused_goal") return { refused: `unknown command ${c.op}` };
+		if (!ctx?.sessionModes) return { refused: "goal control needs OMP's TUI session modes" };
+		if (c.op === "resume_paused_goal" && (c.session !== ctx.sessionManager.getSessionId() || c.file !== this.file()
+			|| !idle || asyncPending(ctx) || ctx.sessionModes.getState().goal?.status !== "paused"))
+			return { refused: "the selected Tern goal is no longer idle and paused" };
+		const done = await ctx.sessionModes.set({ mode: "goal", action: c.op === "goal" ? c.action : "resume", objective: c.objective } as Parameters<typeof ctx.sessionModes.set>[0]);
+		return done?.ok === false ? { refused: `${done.code}: ${done.message}` } : this.facts(ctx);
 	}
 
 	/** Deliver (EXT req. 25, 29): a custom message carrying the delivery ID (wake), or a steer of

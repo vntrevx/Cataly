@@ -1694,6 +1694,45 @@ impl Control for Session {
             .ok_or_else(|| "the goal was not reported".into())
     }
 
+    async fn resume_paused_goal(&self, target: &Snapshot) -> Result<Goal, String> {
+        let _busy = self.begin()?;
+        let (current, revision, generation) = {
+            let st = self.port.lock();
+            let current = st.current.as_ref().ok_or("the Tern session is not bound")?;
+            if self.port.view != target.view
+                || Some(current.0.as_str()) != target.session_id.as_deref()
+                || Some(current.1.as_str()) != target.session_file.as_deref()
+                || Port::status_of(&st) != (Status::Idle, false)
+                || !st
+                    .goal
+                    .as_ref()
+                    .is_some_and(|g| g.status == GoalStatus::Paused)
+            {
+                return Err("the selected Tern goal is no longer idle and paused".into());
+            }
+            (current.clone(), st.current_revision, st.generation)
+        };
+        let bound = ModelCommand {
+            current: &current,
+            revision,
+            generation,
+            target: None,
+        };
+        let reply = self
+            .port
+            .command_for("resume_paused_goal", json!({}), Some(bound))
+            .await?;
+        if let Some(reason) = Self::refused(&reply) {
+            return Err(reason);
+        }
+        let goal = goal_from(reply.get("goal")).ok_or("the goal was not reported")?;
+        let mut st = self.port.lock();
+        st.check_model_session(bound)?;
+        st.goal = Some(goal.clone());
+        self.port.publish(&mut st);
+        Ok(goal)
+    }
+
     async fn answer(
         &self,
         session_id: &str,

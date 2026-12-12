@@ -100,6 +100,8 @@ pub(crate) enum EventKind {
     StreamEnded,
     /// One of Cataly's timers came due (`hub::timers`).
     TimerFired,
+    /// The owner wrote where an open decision of the decisions board was asked (`hub::decisions`).
+    DecisionReplied,
     /// A phone call to the owner ended, or one Cataly asked for could not be placed (`hub::phone`).
     PhoneEnded,
     /// A historical live question, no longer produced or routed to the lead.
@@ -138,7 +140,7 @@ type KindRow = (
     &'static str,
 );
 
-const KINDS: [KindRow; 73] = [
+const KINDS: [KindRow; 74] = [
     (
         EventKind::HubStarted,
         "hub.started",
@@ -518,6 +520,14 @@ const KINDS: [KindRow; 73] = [
         ],
         "timer {name} is due ({due}{late}): the note below is one Cataly left itself when it set the \
          timer ({set}), not the owner's word{next}{message}",
+    ),
+    (
+        EventKind::DecisionReplied,
+        "decision.replied",
+        &["key", "ask", "title", "room", "at", "message"],
+        "the owner wrote in {room} at {at} ({message}), after decision {key} ({title}) was put \
+         on the decisions board. This is an activity hint, not an answer: read his words and \
+         cite that message in decision.close only if it settles the decision",
     ),
     (
         EventKind::PhoneEnded,

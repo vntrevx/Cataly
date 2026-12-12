@@ -16,11 +16,11 @@ use super::gateway::{self, Gateway, Handler, WsUrl};
 use super::questions::Cards;
 use super::tap::{DISPATCHES, Seen, Tap};
 use super::threadless::Threadless;
-use super::types::{self, Gate, SuperkitInteraction};
+use super::types::{self, CommandInteraction, Gate, NativeCommand};
 use super::{CALLBACK_BUDGET, DONE, Rest, RestError, SEEN, Snowflake, nonce};
 use crate::config::{Config, DiscordSettings, Language};
 use crate::host::lead::{Events, Lead};
-use crate::host::{Runtime, SessionEvent, Status};
+use crate::host::{Runtime, SessionEvent, Snapshot, Status};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::jobs::ops::render::LeadState;
 use crate::log;
@@ -583,7 +583,7 @@ impl<T: Runtime> Intake<T> {
         }
         intake.recover().await?;
         if buttons {
-            tokio::spawn(register_superkit(Arc::clone(&intake.rest), application));
+            tokio::spawn(register_commands(Arc::clone(&intake.rest), application));
         }
         Ok(intake)
     }
@@ -1498,17 +1498,24 @@ impl<T: Runtime> Intake<T> {
         listed(&row.room) || row.parent.as_deref().is_some_and(listed)
     }
 
-    async fn superkit_interaction(&self, interaction: SuperkitInteraction, read_at: Instant) {
-        if !self.buttons || interaction.application != self.application {
-            return;
-        }
-        let room = self.scope().room(interaction.channel);
-        let watched = match room {
-            InScope::Listed => Some(interaction.channel),
-            InScope::Thread(parent) => Some(parent),
-            InScope::No => None,
-        }
-        .is_some_and(|channel| {
+    fn watches_command_room(&self, channel: Snowflake, thread_only: bool) -> bool {
+        let room = {
+            let scope = self.scope();
+            match scope.room(channel) {
+                InScope::Listed
+                    if !thread_only
+                        || scope
+                            .listed
+                            .get(&channel)
+                            .is_some_and(|listed| matches!(listed.kind, 10..=12)) =>
+                {
+                    Some(channel)
+                }
+                InScope::Thread(parent) => Some(parent),
+                _ => None,
+            }
+        };
+        room.is_some_and(|channel| {
             self.jobs
                 .ctx()
                 .config
@@ -1516,57 +1523,103 @@ impl<T: Runtime> Intake<T> {
                 .discord
                 .channels
                 .contains(&channel)
-        });
-        let command = if interaction.user != Some(self.owner) || interaction.user_is_bot {
-            Command::OwnerOnly
-        } else if !watched {
-            Command::OutsideWatch
-        } else {
-            interaction.command
-        };
+        })
+    }
+
+    async fn command_interaction(&self, interaction: CommandInteraction, read_at: Instant) {
+        enum Action {
+            Superkit(Command),
+            Resume(String, Arc<Snapshot>),
+            Refuse(String),
+        }
+        if !self.buttons || interaction.application != self.application {
+            return;
+        }
+        let channel = interaction.channel;
+        let owner = interaction.user == Some(self.owner) && !interaction.user_is_bot;
         let message = interaction.id.to_string();
-        let room = interaction.channel.to_string();
+        let room = channel.to_string();
+        let sent_ms = interaction.id.sent_ms();
         let deadline = tokio::time::Instant::from_std(read_at) + CALLBACK_BUDGET;
-        let reply =
-            self.pipeline
-                .core
-                .superkit_reply(command, &room, &message, interaction.id.sent_ms());
-        let outcome = if matches!(command, Command::Set(_)) {
-            // Acknowledge before changing state. Finishing the deferred private reply no longer
-            // has to fit within the Gateway interaction's three-second window.
-            match self
-                .rest
-                .callback_until(
-                    &message,
-                    &interaction.token,
-                    json!({"type": 5, "data": {"flags": 64}}),
-                    deadline,
-                )
-                .await
-            {
-                Ok(()) => {
-                    self.rest
-                        .edit_original(
-                            self.application,
-                            &interaction.token,
-                            json!({"content": reply.await}),
-                        )
+        let action = match interaction.command {
+            NativeCommand::Superkit(command) => Action::Superkit(if !owner {
+                Command::OwnerOnly
+            } else if !self.watches_command_room(channel, false) {
+                Command::OutsideWatch
+            } else {
+                command
+            }),
+            NativeCommand::WorkResume if !owner => {
+                Action::Refuse("Only the owner can resume a work goal.".into())
+            }
+            NativeCommand::WorkResume if !self.watches_command_room(channel, true) => {
+                Action::Refuse("Run /work-resume in the watched Discord work thread.".into())
+            }
+            NativeCommand::WorkResume if !crate::relay::stop::fresh(Some(sent_ms), now_ms()) => {
+                Action::Refuse("That /work-resume command is no longer fresh.".into())
+            }
+            NativeCommand::WorkResume => {
+                match self.lanes.paused_thread_target(&room, sent_ms).await {
+                    Ok((key, selected)) => Action::Resume(key, selected),
+                    Err(why) => Action::Refuse(why),
+                }
+            }
+        };
+        let deferred = matches!(
+            action,
+            Action::Superkit(Command::Set(_)) | Action::Resume(..)
+        );
+        let outcome = async {
+            if deferred {
+                // Mutate only after Discord takes the interaction. Discord rejects a second
+                // callback for that interaction, even across reconnects or hub restarts.
+                self.rest
+                    .callback_until(
+                        &message,
+                        &interaction.token,
+                        json!({"type": 5, "data": {"flags": 64}}),
+                        deadline,
+                    )
+                    .await?;
+            }
+            let reply = match action {
+                Action::Superkit(command) => {
+                    self.pipeline
+                        .core
+                        .superkit_reply(command, &room, &message, sent_ms)
                         .await
                 }
-                Err(e) => Err(e),
+                Action::Resume(key, selected) if self.watches_command_room(channel, true) => {
+                    match self.lanes.resume_paused_thread(&room, &key, &selected).await {
+                        Ok(()) => "The Tern goal resumed.".into(),
+                        Err(why) => format!("The Tern goal was not confirmed resumed: {why}"),
+                    }
+                }
+                Action::Resume(..) => "The Discord work thread is no longer watched.".into(),
+                Action::Refuse(why) => why,
+            };
+            if deferred {
+                self.rest
+                    .edit_original(
+                        self.application,
+                        &interaction.token,
+                        json!({"content": crate::sys::secrets::mask(&reply)}),
+                    )
+                    .await
+            } else {
+                self.rest
+                    .callback_until(
+                        &message,
+                        &interaction.token,
+                        json!({"type": 4, "data": {"content": crate::sys::secrets::mask(&reply), "flags": 64}}),
+                        deadline,
+                    )
+                    .await
             }
-        } else {
-            self.rest
-                .callback_until(
-                    &message,
-                    &interaction.token,
-                    json!({"type": 4, "data": {"content": reply.await, "flags": 64}}),
-                    deadline,
-                )
-                .await
-        };
+        }
+        .await;
         if let Err(e) = outcome {
-            log::warn("Discord /superkit response failed", &[("error", &e)]);
+            log::warn("Discord command response failed", &[("error", &e)]);
         }
     }
 
@@ -1626,11 +1679,51 @@ impl<T: Runtime> Intake<T> {
 }
 
 /// Registration must not hold up ordinary Gateway intake.
-async fn register_superkit(rest: Arc<Rest>, application: Snowflake) {
-    match tokio::time::timeout(Duration::from_secs(5), rest.register_superkit(application)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => log::warn("Discord /superkit not registered", &[("error", &e)]),
-        Err(_) => log::warn("Discord /superkit registration timed out", &[]),
+async fn register_commands(rest: Arc<Rest>, application: Snowflake) {
+    let superkit = "superkit";
+    let work_resume = "work-resume";
+    for (name, command) in [
+        (
+            superkit,
+            json!({
+                "type": 1,
+                "name": superkit,
+                "description": "Change Superkit for new Cataly-hosted sessions",
+                "contexts": [0, 1],
+                "options": [{
+                    "type": 3,
+                    "name": "setting",
+                    "description": "Turn Superkit on or off",
+                    "choices": [{"name": "on", "value": "on"}, {"name": "off", "value": "off"}]
+                }]
+            }),
+        ),
+        (
+            work_resume,
+            json!({
+                "type": 1,
+                "name": work_resume,
+                "description": "Resume the paused Tern goal in this work thread",
+                "contexts": [0]
+            }),
+        ),
+    ] {
+        match tokio::time::timeout(
+            Duration::from_secs(5),
+            rest.register_command(application, command),
+        )
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => log::warn(
+                "Discord command not registered",
+                &[("command", &name), ("error", &e)],
+            ),
+            Err(_) => log::warn(
+                "Discord command registration timed out",
+                &[("command", &name)],
+            ),
+        }
     }
 }
 
@@ -1731,10 +1824,10 @@ impl<T: Runtime> Handler for Arc<Intake<T>> {
                 if let Some(press) = types::Press::parse(&data) {
                     let me = Arc::clone(self);
                     tokio::spawn(async move { me.press(press).await });
-                } else if let Some(interaction) = SuperkitInteraction::parse(&data) {
+                } else if let Some(interaction) = CommandInteraction::parse(&data) {
                     let me = Arc::clone(self);
                     tokio::spawn(async move {
-                        me.superkit_interaction(interaction, read_at).await;
+                        me.command_interaction(interaction, read_at).await;
                     });
                 }
             }

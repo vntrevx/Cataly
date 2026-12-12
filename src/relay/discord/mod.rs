@@ -162,6 +162,11 @@ impl RestError {
         self.status == Some(404) && self.code == Some(UNKNOWN_CHANNEL)
     }
 
+    /// An archived thread refused the change: it takes it once opened again.
+    pub(crate) fn archived(&self) -> bool {
+        self.code == Some(ARCHIVED_THREAD)
+    }
+
     /// A definite refusal of the channel itself: no access (403), unknown channel, or an archived
     /// thread the bot may not reopen.
     pub(crate) fn closed(&self) -> bool {
@@ -657,24 +662,17 @@ impl Rest {
     }
 
     /// Registers this one command by name without replacing any other app commands.
-    async fn register_superkit(&self, application: Snowflake) -> Result<(), RestError> {
+    async fn register_command(
+        &self,
+        application: Snowflake,
+        command: Value,
+    ) -> Result<(), RestError> {
         let path = format!("/applications/{application}/commands");
         self.call(
             "POST applications/commands",
             Method::POST,
             &path,
-            Some(json!({
-                "type": 1,
-                "name": "superkit",
-                "description": "Change Superkit for new Cataly-hosted sessions",
-                "contexts": [0, 1],
-                "options": [{
-                    "type": 3,
-                    "name": "setting",
-                    "description": "Turn Superkit on or off",
-                    "choices": [{"name": "on", "value": "on"}, {"name": "off", "value": "off"}]
-                }]
-            })),
+            Some(command),
             Kind::Idempotent,
         )
         .await
@@ -885,26 +883,28 @@ impl Rest {
     }
 
     /// An empty history page alone does not prove absence when history permission is missing.
-    pub(crate) async fn history_readable(&self, channel: Snowflake) -> Result<(), String> {
-        let room = self
-            .channel(channel)
-            .await
-            .map_err(|error| error.to_string())?;
+    /// `Err` keeps Discord's refusal, so a caller can tell a room it may not read.
+    pub(crate) async fn history_readable(&self, channel: Snowflake) -> Result<(), RestError> {
+        let unclear = |why: &str| RestError {
+            status: None,
+            code: None,
+            why: why.into(),
+            uncertain: false,
+        };
+        let room = self.channel(channel).await?;
         let parent = match room.get("type").and_then(Value::as_u64) {
             Some(1 | 3) => None,
             Some(10..=12) => Some(
                 room.get("parent_id")
                     .and_then(Value::as_str)
                     .and_then(Snowflake::parse)
-                    .ok_or("thread history has no parent")?,
+                    .ok_or_else(|| unclear("thread history has no parent"))?,
             ),
             Some(_) => Some(channel),
-            None => return Err("unrecognized history channel".into()),
+            None => return Err(unclear("unrecognized history channel")),
         };
         if let Some(parent) = parent {
-            self.readable(parent)
-                .await
-                .map_err(|error| error.to_string())?;
+            self.readable(parent).await?;
         }
         Ok(())
     }
@@ -1131,6 +1131,37 @@ impl Rest {
                 uncertain: true,
             })
         }
+    }
+
+    /// Deletes a message; a message already gone answers Unknown Message
+    /// ([`RestError::unknown_message`]).
+    pub(crate) async fn delete(
+        &self,
+        channel: Snowflake,
+        message: Snowflake,
+    ) -> Result<(), RestError> {
+        self.call(
+            "DELETE channels/messages",
+            Method::DELETE,
+            &format!("/channels/{channel}/messages/{message}"),
+            None,
+            Kind::Idempotent,
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Opens an archived thread again, so its messages can be edited or deleted.
+    pub(crate) async fn unarchive(&self, thread: Snowflake) -> Result<(), RestError> {
+        self.call(
+            "PATCH channels",
+            Method::PATCH,
+            &format!("/channels/{thread}"),
+            Some(json!({ "archived": false })),
+            Kind::Idempotent,
+        )
+        .await
+        .map(drop)
     }
 
     /// Pins a message; refused without the permission to pin.

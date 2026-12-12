@@ -10,7 +10,7 @@
 //! thread start, a history read or a message create, push dispatches, and send op 7, op 9 or a
 //! close code. With a bot token set, bot-authenticated routes check it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -133,6 +133,11 @@ struct State {
     everyone: Option<u64>,
     /// A thread start is made at once but its reply waits while this is set.
     hold_thread_starts: bool,
+    /// Channels whose message edits answer Unknown Message for a message not in their history.
+    strict_edits: HashSet<String>,
+    /// The bot account the token now names, when not [`BOT`]: its ID, and the author of messages
+    /// it creates.
+    bot: Option<String>,
     /// Setup: forums cannot be made (a server without them).
     no_forums: bool,
     /// Attachments served at `GET /files/<name>`, as the CDN would.
@@ -247,6 +252,31 @@ impl FakeDiscord {
     /// but its reply waits until this is turned off: the hub does not know the thread yet.
     pub fn hold_thread_starts(&self, on: bool) {
         self.state.lock().unwrap().hold_thread_starts = on;
+    }
+
+    /// In `channel`, as Discord does: an edit of a message not in its history (deleted, as by
+    /// [`Self::remove`]) answers Unknown Message, and an edit or a deletion is refused while the
+    /// channel is denied ([`Self::deny`]) or an archived thread ([`Self::archive`]).
+    pub fn strict_edits(&self, channel: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .strict_edits
+            .insert(channel.into());
+    }
+
+    /// From now on the token names another bot account `id`: `users/@me` answers it and it authors
+    /// the messages created, as after a token of another bot is set up.
+    pub fn set_bot(&self, id: &str) {
+        self.state.lock().unwrap().bot = Some(id.into());
+    }
+
+    /// Archives a thread, as Discord does after its inactivity period; a message sent there opens
+    /// it again.
+    pub fn archive(&self, thread: &str) {
+        if let Some(c) = self.state.lock().unwrap().channels.get_mut(thread) {
+            c["thread_metadata"] = json!({ "archived": true });
+        }
     }
 
     /// Sets `locked` on a thread started with [`Self::start_thread`], as Discord shows it.
@@ -452,6 +482,14 @@ impl FakeDiscord {
         let list = s.history.entry(channel).or_default();
         list.push(message);
         list.sort_by_key(|m| m["id"].as_str().unwrap().parse::<u64>().unwrap());
+    }
+
+    /// Removes a message from a channel's history, as a person deleting it by hand.
+    pub fn remove(&self, channel: &str, id: &str) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(list) = s.history.get_mut(channel) {
+            list.retain(|m| m["id"] != id);
+        }
     }
 
     /// Adds a message to its history and sends it live.
@@ -875,7 +913,7 @@ fn bot_profile(s: &mut State, method: &str, body: &Value) -> Response<Full<Bytes
     let hash = |f: &str| s.profile.get(f).map(|(h, _)| h.clone());
     reply(
         200,
-        &json!({"id": BOT, "username": "fake-bot", "bot": true,
+        &json!({"id": s.bot.as_deref().unwrap_or(BOT), "username": "fake-bot", "bot": true,
             "avatar": hash("avatar"), "banner": hash("banner")}),
     )
 }
@@ -1298,6 +1336,9 @@ fn v2_invalid(m: &Value) -> bool {
 
 /// A message deletion; an unknown message is a 404 (Unknown Message), as on Discord.
 fn delete_message(s: &mut State, id: &str, mid: &str) -> Response<Full<Bytes>> {
+    if let Some(refused) = strict_refusal(s, id) {
+        return refused;
+    }
     let list = s.history.entry(id.to_string()).or_default();
     let before = list.len();
     list.retain(|m| m["id"] != mid);
@@ -1310,6 +1351,9 @@ fn delete_message(s: &mut State, id: &str, mid: &str) -> Response<Full<Bytes>> {
 /// A message edit: its content, components, embeds and attachments. The Components V2 flag can be
 /// set but never removed, and a V2 message must have its content and embeds emptied.
 fn edit_message(s: &mut State, id: &str, mid: &str, body: &Value) -> Response<Full<Bytes>> {
+    if let Some(refused) = strict_refusal(s, id) {
+        return refused;
+    }
     if let Some(m) = s
         .history
         .get_mut(id)
@@ -1320,8 +1364,35 @@ fn edit_message(s: &mut State, id: &str, mid: &str, body: &Value) -> Response<Fu
             return reply(400, &json!({"message": "Invalid Form Body", "code": 50035}));
         }
         *m = next;
+    } else if s.strict_edits.contains(id) {
+        return reply(404, &json!({"message": "Unknown Message", "code": 10008}));
     }
     reply(200, &json!({ "id": mid, "channel_id": id }))
+}
+
+/// In a channel with [`FakeDiscord::strict_edits`], what Discord answers an edit or a deletion of
+/// a message: a refusal while the bot may not reach the channel ([`FakeDiscord::deny`]), or while
+/// it is an archived thread.
+fn strict_refusal(s: &State, id: &str) -> Option<Response<Full<Bytes>>> {
+    if !s.strict_edits.contains(id) {
+        return None;
+    }
+    if let Some(code) = s.denied.get(id) {
+        return Some(reply(
+            403,
+            &json!({ "message": "Missing Access", "code": code }),
+        ));
+    }
+    let archived = s
+        .channels
+        .get(id)
+        .is_some_and(|c| c["thread_metadata"]["archived"] == true);
+    archived.then(|| {
+        reply(
+            400,
+            &json!({ "message": "Thread is archived", "code": 50083 }),
+        )
+    })
 }
 
 fn patched_message(message: &Value, body: &Value) -> Value {
@@ -1349,20 +1420,28 @@ fn remember_interaction(s: &mut State, raw: &Value) {
         else {
             return;
         };
-        s.interactions.insert(
-            token.into(),
-            Interaction {
+        s.interactions
+            .entry(token.into())
+            .or_insert_with(|| Interaction {
                 id: id.into(),
                 application: application.into(),
                 channel: channel.into(),
                 source: source.into(),
                 original: None,
-            },
-        );
+            });
     }
 }
 
 fn callback(s: &mut State, id: &str, token: &str, body: &Value) -> Response<Full<Bytes>> {
+    if s.interactions
+        .values()
+        .any(|i| i.id == id && i.original.is_some())
+    {
+        return reply(
+            400,
+            &json!({"code": 40060, "message": "Interaction has already been acknowledged"}),
+        );
+    }
     let status = s.callbacks.pop_front().unwrap_or(204);
     if (200..300).contains(&status)
         && let Some(interaction) = s.interactions.get_mut(token).filter(|i| i.id == id)
@@ -1480,7 +1559,7 @@ fn create(s: &mut State, id: &str, body: &Value) -> Response<Full<Bytes>> {
         s.nonces.insert(nonce_key, message);
     }
     let mut created = json!({ "id": message.to_string(), "channel_id": id, "content": body["content"],
-                "author": {"id": BOT, "bot": true}, "type": 0, "components": body["components"],
+                "author": {"id": s.bot.as_deref().unwrap_or(BOT), "bot": true}, "type": 0, "components": body["components"],
                 "embeds": body["embeds"], "attachments": body["attachments"],
                 "flags": body["flags"].as_u64().unwrap_or(0) });
     if let Some(r) = &reference {

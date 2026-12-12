@@ -140,6 +140,23 @@ impl Reads {
             ])
     }
 
+    /// Whether Cataly was told that the owner answered decision `key` as asked the time `ask`
+    /// names: the told event and the decision's record are written apart, so the event is the
+    /// record that it went out.
+    pub(crate) fn decision_told(&self, key: &str, ask: &str) -> rusqlite::Result<bool> {
+        self.0
+            .prepare_cached(
+                "SELECT 1 FROM events WHERE kind = ?1 AND subject = ?2 \
+                 AND CASE WHEN json_valid(fields) THEN json_extract(fields, '$.ask') = ?3 END \
+                 LIMIT 1",
+            )?
+            .exists(params![
+                crate::jobs::event::EventKind::DecisionReplied.name(),
+                key,
+                ask
+            ])
+    }
+
     pub(crate) fn last_event_id(&self) -> rusqlite::Result<i64> {
         self.0
             .query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))

@@ -132,6 +132,10 @@ impl Control for Hosting {
         each!(self, s => s.goal(op, objective).await)
     }
 
+    async fn resume_paused_goal(&self, target: &super::Snapshot) -> Result<Goal, String> {
+        each!(self, s => s.resume_paused_goal(target).await)
+    }
+
     async fn answer(
         &self,
         session_id: &str,

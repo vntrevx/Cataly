@@ -301,8 +301,13 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
 - Tern work sessions support open, stop, submit, close and reopen; only remote dialog answers
   are missing. Losing the bridge connection marks the work session disconnected.
 - Automatic goal resume on an answer from the owner or Cataly is headless-only and never clears an owner
-  hold or pending reopen. Tern cannot prove who paused its goal; it keeps the goal paused until
-  an explicit terminal resume or a stop followed by reopen.
+  hold or pending reopen. Tern cannot prove who paused its goal. The owner can explicitly resume
+  an idle paused goal at its terminal or with the native `/work-resume` command in its watched
+  Discord work thread. The command requires exactly one open work session in that thread, the same
+  live Tern conversation, and a successful one-use Discord acknowledgement; it cannot clear a hold,
+  reopen work, release a budget stop or answer a permission dialog. Queued messages may then deliver.
+  Tern workers who need an answer should use OMP's ask form, mirrored to the same work thread;
+  a form waits for an answer without pausing the goal or granting approvals.
 
 ### 4.4 Headless on a worker
 

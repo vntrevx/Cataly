@@ -346,6 +346,14 @@ usable by hosted code. See [the safety limits](../DESIGN.md#92-accidental-spend-
 | `tern` | string | `"tern"` | non-blank; absolute path or name on `PATH` | The Tern executable, used for sessions on this machine when `runtime = "tern"`. |
 | `tern_session` | string | none (the session shown) | any non-blank name | The Tern session new blocks open in. |
 
+For a live Tern work session with an idle, paused goal, the owner can run the native Discord
+`/work-resume` command in that session's watched work thread, or resume at the terminal. There
+must be exactly one open work session associated with the thread. Ordinary messages (including
+typing `/work-resume` as text), status requests and form answers do not resume a Tern goal. The
+command does not continue held work, reopen work, release a budget stop or grant approvals.
+Tern workers who need an answer should use OMP's ask form, mirrored to the same work thread;
+asking does not pause the goal or grant approvals.
+
 ```toml
 [sessions]
 cap = 6
@@ -1222,6 +1230,96 @@ banner = "~/skin/panel-banner.png"
 thumbnail = "~/skin/panel-thumb.jpg"
 alerts = { github = false }
 ```
+
+---
+
+## `[decisions]`
+
+The decisions board: one Discord room (a channel or a thread) where Cataly keeps one short
+message per decision you still have to make, and deletes it once you have decided, so the room
+shows exactly what waits on you. Off unless `destination` is set; off, nothing changes.
+
+| Key | Type | Default | Allowed | What it does |
+|---|---|---|---|---|
+| `destination` | string | none (off) | a Discord destination in `[destinations]`; `""` turns the board off | The room the board's messages go to. |
+
+The board is kept on Discord only: a Telegram, Slack or command destination is a configuration
+error. The bot needs to view the room, send messages there (Send Messages in Threads for a
+thread) and read its history.
+
+```toml
+[destinations.decisions]
+kind = "discord"
+channel = "100000000000000014"   # a channel or thread ID, or a channel name
+
+[decisions]
+destination = "decisions"
+```
+
+Cataly's tool keeps it, as its guidance says: when Cataly asks you something only you can decide,
+it opens a decision in the same turn (`decision.open`: a key, a title, a summary of a line or
+two and an existing Discord message it links), and it closes it (`decision.close`, with its key
+and the original owner message that settles it) in the turn you decide. Each decision is one
+message:
+
+```text
+⏳ **Which database for the new service**
+SQLite is enough for one host; Postgres if it will run on several.
+→ https://discord.com/channels/<server>/<room>/<message>
+-# db-choice · 3시간 전부터 대기 · ref:<post reference>
+```
+
+The last line shows its key, how long it has waited (in your time zone; English with
+`[hub] language = "en"`) and a short post reference used for recovery. The link goes to the exact
+message verified by the hub (`@me` for a direct message). Mentions in a decision never ping,
+secrets in its title and summary are masked as in answers, a key that reads as a secret is
+refused, and `[outgoing]` checks apply. Opening a decision again under its key edits the same
+message; closing it deletes the message. Cataly's `decisions` op lists the open ones, with why a
+message is not up to date when it is not.
+
+The reply route must be readable and watched by Discord intake: a listed channel, a listed
+thread, or a thread under a listed channel when following threads is on. By default it is the
+linked message's room and, when followed, any thread started from that exact message. If Cataly
+names another reply room, only that room is watched for this decision.
+
+The hub never closes a decision itself. When you write on its reply route after it was opened or
+last changed, the message gets a line `💬 질문한 곳에 새 글 <time>` (`💬 the owner wrote there`)
+and Cataly is told once with a quiet `[event decision.replied]` citing your message. This is an
+activity hint, not a decision; Cataly reads your own words and leaves it open if they do not
+settle it. `decision.close` requires an original, unedited owner message admitted by intake on
+that route after the latest ask. It will not accept a quote or forward in place of your own
+words, a stop word or Superkit command, or a message written before the ask and delivered later.
+A key alone cannot remove a pending entry. Activity is checked every 15 seconds.
+
+Open decisions are kept in the store (coordination documents of kind `decision`), so they stay
+across hub restarts and updates. The store is the record, not the room: a message you delete by
+hand comes back at the decision's next change, and closing a decision whose message is gone just
+forgets it. A message that could not be posted or edited is tried again a minute later. After a
+post whose outcome is unknown, the hub looks for the exact saved create-attempt marker among
+that bot's messages in the room, reading the history back to when it was sent, up to 2000 messages,
+before posting again; a history it cannot read, or not that far back, is never taken for absence.
+A post in doubt sent by another bot account (the token now names another bot) is held, not posted
+again; closing it leaves that post, if any, to you.
+A board in a thread Discord archived is opened again to edit or delete its messages. Changing
+`destination` moves each open decision's message to the new room at its next change; while the
+bot may not reach the previous room, the move waits (`decisions` says why), and a previous room
+that no longer exists has nothing to move. When the room is gone or the bot may no longer reach
+it, closing a decision forgets it and says its message, if still there, is left for you to
+delete. At most 50 decisions are open at once; a title is cut to 100 characters and a summary
+takes at most 1000, with room kept for the answer line.
+
+With the board off (`destination` removed or `""`), kept decisions are left as they are: not
+watched, changed or deleted, and `decision.close` refuses; turning it on again picks them up.
+
+With the board on, the ops panel's 👥 line shows the open decisions beside the unanswered
+messages (`결정 대기 2`, `Open decisions 2`).
+
+Compatibility: 0.2.16 and earlier refuse a config with `[decisions]` (unknown setting), so remove
+it before rolling back. They read a store with open decisions as before; the board's records stay
+unused until this version runs again. An unreleased preview decision that never posted may be
+reopened. A preview record with a posted or uncertain message stays held: the old record cannot
+prove that the message was its own. Use a new key for the pending question and review any preview
+post in Discord separately.
 
 ---
 

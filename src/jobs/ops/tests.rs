@@ -1054,6 +1054,7 @@ fn the_live_omp_usage_renders_named_providers_and_green() {
         workers: Vec::new(),
         work: Vec::new(),
         work_error: None,
+        decisions: None,
     };
     p.host.sessions = p.people.models.len();
     for (lang, words) in [

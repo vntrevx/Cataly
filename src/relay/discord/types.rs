@@ -332,24 +332,27 @@ impl Press {
     }
 }
 
-/// A native `/superkit` invocation delivered by the Gateway, not a channel message.
-pub(super) struct SuperkitInteraction {
+#[derive(Clone, Copy)]
+pub(super) enum NativeCommand {
+    Superkit(Command),
+    WorkResume,
+}
+
+/// A native chat command delivered by the Gateway, not a channel message.
+pub(super) struct CommandInteraction {
     pub(super) id: Snowflake,
     pub(super) token: String,
     pub(super) application: Snowflake,
     pub(super) channel: Snowflake,
-    pub(super) command: Command,
+    pub(super) command: NativeCommand,
     pub(super) user: Option<Snowflake>,
     pub(super) user_is_bot: bool,
 }
 
-impl SuperkitInteraction {
+impl CommandInteraction {
     pub(super) fn parse(raw: &Value) -> Option<Self> {
         let data = raw.get("data")?;
-        if raw.get("type")?.as_u64()? != 2
-            || data.get("type")?.as_u64()? != 1
-            || text_of(data, "name")? != "superkit"
-        {
+        if raw.get("type")?.as_u64()? != 2 || data.get("type")?.as_u64()? != 1 {
             return None;
         }
         let argument = data
@@ -361,6 +364,17 @@ impl SuperkitInteraction {
                 }
                 _ => None,
             });
+        let command = match text_of(data, "name")? {
+            "superkit" => NativeCommand::Superkit(Command::arguments(argument.unwrap_or(""))),
+            "work-resume"
+                if data
+                    .get("options")
+                    .is_none_or(|options| options.as_array().is_some_and(Vec::is_empty)) =>
+            {
+                NativeCommand::WorkResume
+            }
+            _ => return None,
+        };
         let (user, user_is_bot) = interaction_user(raw);
         Some(Self {
             id: id_of(raw.get("id"))?,
@@ -368,7 +382,7 @@ impl SuperkitInteraction {
             application: id_of(raw.get("application_id"))?,
             channel: id_of(raw.get("channel_id"))
                 .or_else(|| id_of(raw.get("channel").and_then(|ch| ch.get("id"))))?,
-            command: Command::arguments(argument.unwrap_or("")),
+            command,
             user,
             user_is_bot,
         })
