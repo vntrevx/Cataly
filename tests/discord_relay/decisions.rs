@@ -20,7 +20,9 @@ fn fresh_id(after: u64) -> u64 {
         .as_millis();
     // A millisecond on, so it is after anything the hub stamped before.
     let ms = u64::try_from(now).unwrap() + 1 - 1_420_070_400_000;
-    (ms << 22) + after
+    // Separate fixture messages by a Discord worker ID so the fake's sequential bot replies
+    // between them cannot claim a fixture's ID, even when they all land in one millisecond.
+    (ms << 22) + (after << 12)
 }
 
 fn board_config(destination: Option<&str>) -> String {
