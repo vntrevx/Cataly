@@ -54,6 +54,14 @@ impl Fake {
                 "html_url": RUN_URL
             }]}),
         );
+        self.write(
+            &format!("repos_o_r_actions_runs_7_attempts_{attempt}_jobs.json"),
+            &json!({ "total_count": 3, "jobs": [
+                { "name": "test (linux-x64)", "conclusion": "failure" },
+                { "name": "lint", "conclusion": "success" },
+                { "name": "test (darwin-arm64)", "conclusion": "timed_out" }
+            ]}),
+        );
     }
 
     fn main_run(&self, status: &str, conclusion: Option<&str>, attempt: u32) {
@@ -71,13 +79,12 @@ impl Fake {
         );
     }
 
-    fn jobs(&self) {
+    fn passed_jobs(&self, attempt: u32) {
         self.write(
-            "repos_o_r_actions_runs_7_jobs.json",
-            &json!({ "total_count": 3, "jobs": [
-                { "name": "test (linux-x64)", "conclusion": "failure" },
-                { "name": "lint", "conclusion": "success" },
-                { "name": "test (darwin-arm64)", "conclusion": "timed_out" }
+            &format!("repos_o_r_actions_runs_7_attempts_{attempt}_jobs.json"),
+            &json!({ "total_count": 2, "jobs": [
+                { "name": "build", "conclusion": "success" },
+                { "name": "lint", "conclusion": "success" }
             ]}),
         );
     }
@@ -130,6 +137,18 @@ fn pull_request_failure_on_first_attempt_runs_again() {
 }
 
 #[test]
+fn pull_request_failure_with_only_passing_jobs_does_not_retry_the_old_attempt() {
+    let fake = Fake::new();
+    fake.write("pr-list.json", &json!([{ "number": 5, "headRefOid": SHA }]));
+    fake.run("pull_request", "feature", "completed", Some("failure"), 1);
+    fake.run("pull_request", "feature", "completed", Some("failure"), 2);
+    fake.passed_jobs(2);
+    let out = fake.script();
+    assert!(out.contains("#5: ci run 7 attempt 2 failure; no failed jobs to retry"));
+    assert!(!out.contains("dry run:"), "{out}");
+}
+
+#[test]
 fn a_shared_head_is_retried_once_and_dispatch_is_not_a_pr_run() {
     let fake = Fake::new();
     fake.write(
@@ -158,6 +177,18 @@ fn main_failure_on_first_and_second_attempt_runs_again() {
 }
 
 #[test]
+fn main_failure_with_only_passing_jobs_reports_the_run_without_retrying() {
+    let fake = Fake::new();
+    fake.main_run("completed", Some("failure"), 2);
+    fake.passed_jobs(2);
+    let out = fake.script();
+    assert!(out.contains(&format!(
+        "main: ci run 7 attempt 2 failure; no failed jobs to retry ({RUN_URL})"
+    )));
+    assert!(!out.contains("dry run:"), "{out}");
+}
+
+#[test]
 fn main_run_not_from_a_push_is_ignored() {
     let fake = Fake::new();
     fake.run("schedule", "main", "completed", Some("failure"), 1);
@@ -168,7 +199,6 @@ fn main_run_not_from_a_push_is_ignored() {
 fn main_failure_on_third_attempt_opens_the_issue() {
     let fake = Fake::new();
     fake.main_run("completed", Some("failure"), 3);
-    fake.jobs();
     fake.open_issue("main CI fails after 2 attempts");
     let commands = fake.commands();
     assert_eq!(commands.len(), 1, "{commands:?}");
@@ -196,7 +226,6 @@ fn main_failure_on_third_attempt_opens_the_issue() {
 fn main_failure_on_third_attempt_updates_the_open_issue() {
     let fake = Fake::new();
     fake.main_run("completed", Some("timed_out"), 3);
-    fake.jobs();
     fake.open_issue(TITLE);
     let commands = fake.commands();
     assert_eq!(commands.len(), 1, "{commands:?}");
@@ -232,7 +261,6 @@ fn main_cancelled_or_in_progress_changes_nothing() {
     for (status, conclusion) in [("completed", Some("cancelled")), ("in_progress", None)] {
         let fake = Fake::new();
         fake.main_run(status, conclusion, 1);
-        fake.jobs();
         fake.open_issue(TITLE);
         assert_eq!(fake.commands(), Vec::<String>::new(), "{status}");
     }

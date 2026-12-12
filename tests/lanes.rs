@@ -1364,7 +1364,9 @@ fn git(dir: &Path, args: &[&str]) {
 
 /// Reopening after a successful proof resumes the conversation without a stale wait notice.
 fn reopen_after_proof(hub: &TestHub) {
-    let note = json!({ "key": "c-ok", "note": "one more thing" });
+    let followup = "one more thing";
+    hub.fixture("omp", "hold", Some(followup));
+    let note = json!({ "key": "c-ok", "note": followup });
     let reopened = lane(hub, "reopen", &note).unwrap();
     assert!(
         reopened.as_str().unwrap().starts_with("resumed on session"),
@@ -1375,9 +1377,21 @@ fn reopen_after_proof(hub: &TestHub) {
         .unwrap()
         .to_string();
     let text = std::fs::read_to_string(&file).unwrap();
-    assert!(text.contains("one more thing"), "{text}");
+    assert!(text.contains(followup), "{text}");
     assert!(!text.contains("[claim recorded]"), "{text}");
-    lane(hub, "close", &json!({ "key": "c-ok", "note": "done" })).unwrap();
+
+    // Reopen confirms the note reached the transcript, not that its turn settled.
+    let read = || lane(hub, "read", &json!({ "key": "c-ok" })).unwrap();
+    hub.until(WAIT, || (read()["status"] == "working").then_some(()));
+    let close = json!({ "key": "c-ok", "note": "done" });
+    let refused = lane(hub, "close", &close).unwrap_err();
+    assert!(refused.contains("the work session is busy"), "{refused}");
+
+    hub.fixture("omp", "release", Some(""));
+    hub.until(WAIT, || (read()["status"] == "idle").then_some(()));
+    lane(hub, "close", &close).unwrap();
+    hub.fixture("omp", "hold", None);
+    hub.fixture("omp", "release", None);
 }
 
 /// Failed proof and unsent work go back to the session; passing proof closes automatically.
@@ -3589,7 +3603,9 @@ fn superkit_saved_setting(db: &rusqlite::Connection) -> String {
 
 #[test]
 fn superkit_set_requires_matching_owner_words_and_cannot_replay() {
-    let (fake, mut hub, _) = discord_lane_hub_with(|_| "answers = \"tool\"\n".into());
+    let (fake, mut hub, _) = discord_lane_hub_with(|_| {
+        "answers = \"tool\"\n[sessions]\nsuperkit_auto_update = false\n".into()
+    });
     let (mut bridge, meta) = lead_bridge(&hub);
     let session = &meta["session"];
     let pid = hub.json(&["chat", "status", "--json"])["session"]["pid"]
@@ -3623,6 +3639,10 @@ fn superkit_set_requires_matching_owner_words_and_cannot_replay() {
             "must directly ask",
         ),
         (
+            json!({ "op": "superkit.set", "enabled": false, "message": format!("discord:{CH}/{}", base + 4) }),
+            "not an owner message",
+        ),
+        (
             json!({ "op": "superkit.set", "message": said.own }),
             "enabled",
         ),
@@ -3641,6 +3661,14 @@ fn superkit_set_requires_matching_owner_words_and_cannot_replay() {
         let (why, error) = lead_tool(&mut bridge, session, &format!("denied-{index}"), input);
         assert!(error && why.contains(reason), "{reason}: {why}");
     }
+    let wrote: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM meta WHERE key = 'superkit.enabled')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!wrote, "refused requests must not change the saved setting");
     let (saved, error) = lead_tool(&mut bridge, session, "off", off.clone());
     assert!(!error, "{saved}");
     assert_eq!(superkit_saved_setting(&db), "off");
@@ -3653,6 +3681,39 @@ fn superkit_set_requires_matching_owner_words_and_cannot_replay() {
         "changing the setting must not restart the live process"
     );
     hub.stop();
+}
+
+#[test]
+fn superkit_set_accepts_explicit_korean_spelling_variants() {
+    for (text, enabled) in [
+        ("수퍼킷 켜", true),
+        ("수퍼킷 꺼", false),
+        ("수퍼키트 켜", true),
+        ("수퍼키트 꺼", false),
+    ] {
+        let (fake, mut hub, _) = discord_lane_hub_with(|_| {
+            "answers = \"tool\"\n[sessions]\nsuperkit_auto_update = false\n".into()
+        });
+        let (mut bridge, meta) = lead_bridge(&hub);
+        let session = &meta["session"];
+        let base = superkit_message_base();
+        let db = recovery::db(&hub);
+        let said = owner_says(&fake, &hub, base, text);
+        superkit_delivered(&hub, &db, base + 3);
+        let (saved, error) = lead_tool(
+            &mut bridge,
+            session,
+            "spelling",
+            json!({ "op": "superkit.set", "enabled": enabled, "message": said.own }),
+        );
+        assert!(!error, "{text}: {saved}");
+        assert_eq!(
+            superkit_saved_setting(&db),
+            if enabled { "on" } else { "off" },
+            "{text}"
+        );
+        hub.stop();
+    }
 }
 
 #[test]

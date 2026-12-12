@@ -535,7 +535,15 @@ fn lead_end_to_end_and_resume() {
         );
     }
     wait_lead(&hub, |v| v["sent"] == 0 && v["waiting"] == 0);
-    let stats = hub.json(&["status", "stats", "--json"]);
+    // The store marks the row confirmed before the lead loop publishes the measurement.
+    let stats = hub.until(Duration::from_secs(5), || {
+        let stats = hub.json(&["status", "stats", "--json"]);
+        (stats["confirm_latency"]["count"]
+            .as_u64()
+            .unwrap_or_default()
+            >= wakes)
+            .then_some(stats)
+    });
     eprintln!(
         "MEASURE rss_lead_attached={rss} wake={} confirm={} agent_start={} store_commit={}",
         stats["wake_latency"],

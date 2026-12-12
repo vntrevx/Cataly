@@ -4,6 +4,7 @@
 //! an invalid file is never applied.
 
 pub(crate) mod coord;
+pub(crate) mod decisions;
 pub(crate) mod file;
 pub(crate) mod lanes;
 pub(crate) mod ops;
@@ -97,6 +98,8 @@ pub(crate) struct Config {
     pub(crate) coord: coord::CoordSettings,
     pub(crate) update: release::UpdateSettings,
     pub(crate) ops: ops::OpsSettings,
+    /// `[decisions] destination`: the decisions board's Discord destination; `None` keeps it off.
+    pub(crate) decisions: Option<String>,
     pub(crate) setup: SetupSettings,
     pub(crate) destinations: BTreeMap<String, Destination>,
     pub(crate) jobs: BTreeMap<String, Arc<Job>>,
@@ -125,6 +128,7 @@ impl Default for Config {
             context: relays::ContextSettings::default(),
             update: release::UpdateSettings::default(),
             ops: ops::OpsSettings::default(),
+            decisions: None,
             setup: SetupSettings::default(),
             outgoing: Checks::default(),
             health: HealthSettings::default(),
@@ -552,6 +556,7 @@ pub(crate) fn parse(text: &str) -> Result<Config, Vec<ConfigError>> {
         &config.destinations,
         &mut config.ops,
     );
+    config.decisions = decisions::parse(&mut errors, &mut root, &config.destinations);
     for name in config.update.destinations.iter().flatten() {
         if !config.destinations.contains_key(name) {
             errors.push(ConfigError {

@@ -11,7 +11,7 @@ use super::Tick;
 use crate::config::owner::Quota;
 use crate::jobs::duration_ms;
 use crate::jobs::event::{Emit, EventKind, Severity};
-use crate::omp::usage::{ExpiredLogin, Limit, periodic_age_ms};
+use crate::omp::usage::{AccountNames, ExpiredLogin, Limit, periodic_age_ms};
 
 /// The band of a used share: the highest level reached, 0 below all.
 fn band(percent: f64, levels: &[u8]) -> u8 {
@@ -61,15 +61,16 @@ pub(super) async fn tick(t: &mut Tick<'_>, q: &Quota) -> Result<(), String> {
         .await;
     match (read.error, read.snapshot) {
         (None, Some(snapshot)) => {
+            let names = snapshot.usage.account_names(&t.ctx.config().ops.accounts);
             for l in snapshot
                 .usage
                 .limits
                 .iter()
                 .filter(|l| q.providers.is_empty() || q.providers.contains(&l.provider))
             {
-                bands(t, q, l);
+                bands(t, q, l, &names);
             }
-            logins(t, q, &snapshot.usage.expired_logins);
+            logins(t, q, &snapshot.usage.expired_logins, &names);
         }
         // Unavailable data keeps the last bands.
         (error, _) => t.soft_failure = Some(error.unwrap_or_else(|| "no usage data".into())),
@@ -77,11 +78,12 @@ pub(super) async fn tick(t: &mut Tick<'_>, q: &Quota) -> Result<(), String> {
     Ok(())
 }
 
-fn bands(t: &mut Tick<'_>, q: &Quota, l: &Limit) {
+fn bands(t: &mut Tick<'_>, q: &Quota, l: &Limit, names: &AccountNames) {
     let Some(percent) = l.used_percent else {
         return;
     };
     let key = l.key();
+    let name = names.of(l);
     let now_band = band(percent, &q.levels);
     let before: u8 = t
         .memory
@@ -101,14 +103,17 @@ fn bands(t: &mut Tick<'_>, q: &Quota, l: &Limit) {
         t.memory.transition(&key, "pace", &reset.to_string());
         if !t.first {
             t.emit(
-                Emit::new(EventKind::QuotaPace, Severity::Warning, true, &key)
-                    .with("limit", &l.id)
-                    .with("provider", &l.provider)
-                    .with("account", l.account)
-                    .with("percent", shown)
-                    .with("window", duration_text(window))
-                    .with("reset_in", duration_text(reset - t.now))
-                    .with("runs_out_in", duration_text(left)),
+                named(
+                    Emit::new(EventKind::QuotaPace, Severity::Warning, true, &key),
+                    &l.provider,
+                    name,
+                )
+                .with("limit", &l.id)
+                .with("account", l.account)
+                .with("percent", shown)
+                .with("window", duration_text(window))
+                .with("reset_in", duration_text(reset - t.now))
+                .with("runs_out_in", duration_text(left)),
             );
         }
     }
@@ -121,23 +126,43 @@ fn bands(t: &mut Tick<'_>, q: &Quota, l: &Limit) {
             .map_or_else(|| "unknown".to_string(), |r| duration_text(r - t.now));
         let window = l.window_ms.map_or_else(|| l.label.clone(), duration_text);
         t.emit(
-            Emit::new(EventKind::QuotaLevel, Severity::Warning, true, &key)
-                .with("limit", &l.id)
-                .with("provider", &l.provider)
-                .with("account", l.account)
-                .with("percent", shown)
-                .with("window", window)
-                .with("reset_in", reset_in),
+            named(
+                Emit::new(EventKind::QuotaLevel, Severity::Warning, true, &key),
+                &l.provider,
+                name,
+            )
+            .with("limit", &l.id)
+            .with("account", l.account)
+            .with("percent", shown)
+            .with("window", window)
+            .with("reset_in", reset_in),
         );
     } else if before > 0 && now_band == 0 {
         t.emit(
-            Emit::new(EventKind::QuotaRecovered, Severity::Info, false, &key)
-                .with("limit", &l.id)
-                .with("provider", &l.provider)
-                .with("account", l.account)
-                .with("percent", shown),
+            named(
+                Emit::new(EventKind::QuotaRecovered, Severity::Info, false, &key),
+                &l.provider,
+                name,
+            )
+            .with("limit", &l.id)
+            .with("account", l.account)
+            .with("percent", shown),
         );
     }
+}
+
+/// The provider of a quota event and its account's name: `account_name` is the name
+/// [`AccountNames`] gives the account or dropped login (as the ops panel shows it), else empty;
+/// `provider_account` is the provider with that name beside it, `anthropic (private2)`, or the
+/// provider alone.
+fn named(emit: Emit, provider: &str, name: Option<&str>) -> Emit {
+    let provider_account = match name {
+        Some(name) => format!("{provider} ({name})"),
+        None => provider.to_string(),
+    };
+    emit.with("provider", provider)
+        .with("account_name", name.unwrap_or_default())
+        .with("provider_account", provider_account)
 }
 
 /// In how many milliseconds a limit is used up at the average rate of its window so far, when
@@ -162,7 +187,7 @@ fn new_window(told: Option<&str>, reset: i64, window_ms: i64) -> bool {
 
 /// One warning for each login OMP dropped: it is listed now and was not at the tick before. A login
 /// OMP no longer lists is working again or gone, so a later loss of it warns again.
-fn logins(t: &mut Tick<'_>, q: &Quota, expired: &[ExpiredLogin]) {
+fn logins(t: &mut Tick<'_>, q: &Quota, expired: &[ExpiredLogin], names: &AccountNames) {
     const LOGIN: &str = "login";
     let now: Vec<(String, &ExpiredLogin)> = expired
         .iter()
@@ -183,9 +208,12 @@ fn logins(t: &mut Tick<'_>, q: &Quota, expired: &[ExpiredLogin]) {
             |since| duration_text(t.now - since),
         );
         t.emit(
-            Emit::new(EventKind::QuotaLoginExpired, Severity::Warning, true, &key)
-                .with("provider", &login.provider)
-                .with("since", since),
+            named(
+                Emit::new(EventKind::QuotaLoginExpired, Severity::Warning, true, &key),
+                &login.provider,
+                names.of_login(login),
+            )
+            .with("since", since),
         );
     }
 }

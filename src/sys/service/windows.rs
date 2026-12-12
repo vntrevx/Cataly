@@ -89,7 +89,7 @@ fn owned(value: &RegistryValue, registration: &Startup) -> bool {
     matches!(value, RegistryValue::Sz(s) if s == &registration.command)
 }
 
-fn register(layout: &Layout, unit: &Unit<'_>) -> Result<(), String> {
+pub(crate) fn register(layout: &Layout, unit: &Unit<'_>) -> Result<(), String> {
     if unit.command != layout.command {
         return Err("Windows sign-in must point to the installed facade".into());
     }

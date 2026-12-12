@@ -16,7 +16,46 @@ pub(crate) fn prompt(s: &str) {
 
 /// Writes one line to stdout.
 pub(crate) fn line(s: &str) {
+    #[cfg(windows)]
+    if wizard_active() {
+        // A Discord display name or other setup output must never form a control record.
+        let _ = write_line(&mut std::io::stdout().lock(), &s.replace('\x1e', ""));
+        return;
+    }
     let _ = write_line(&mut std::io::stdout().lock(), s);
+}
+
+#[cfg(windows)]
+static WIZARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn wizard_active() -> bool {
+    #[cfg(windows)]
+    {
+        WIZARD.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn enable_wizard() {
+    WIZARD.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Private one-line GUI record: RS, type, space, then UTF-8 text. External names cannot frame one.
+#[cfg(windows)]
+pub(super) fn wizard_frame(kind: char, text: &str) -> std::io::Result<()> {
+    let text = text.replace(['\r', '\n', '\x1e'], " ");
+    write_line(&mut std::io::stdout().lock(), &format!("\x1e{kind} {text}"))
+}
+
+#[cfg(windows)]
+pub(super) fn wizard_link(url: &str) {
+    if wizard_active() {
+        let _ = wizard_frame('L', url);
+    }
 }
 
 /// Writes and flushes one line, reporting failures to the caller.

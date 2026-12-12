@@ -11,6 +11,8 @@ use super::Reads;
 pub(crate) const TIMER: &str = "timer";
 /// The kind of the follow-ups Cataly promised the owner (`relay::promise`).
 pub(crate) const PROMISE: &str = "promise";
+/// The kind of the decisions board's open decisions (`hub::decisions`), one per key.
+pub(crate) const DECISION: &str = "decision";
 
 /// One stored document.
 #[derive(Debug, Clone, PartialEq, Eq)]

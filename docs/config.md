@@ -230,10 +230,16 @@ an agent only when it is bootstrapped. When launchd refuses the rewritten agent,
 previous one back, bootstraps it and fails with launchd's message; if that one is refused too, the
 message says the service is not loaded and gives the `launchctl bootstrap` command that loads it.
 
-macOS privacy grants belong to the executable's identity as well as its path. After the first refresh
-you may need to approve Accessibility or Files and Folders again for the new path. Future releases must
-also use the same Apple Developer ID team and signing identifier; unsigned or ad-hoc signed builds can
-still require another approval. Cataly's signed download checksums do not provide an Apple identity.
+On macOS, install Bun before enabling or refreshing the service. Cataly looks on `PATH`, then in
+`~/.bun/bin` and the standard Homebrew locations. The launchd agent starts Bun at the absolute path
+found then. Bun runs the installed Cataly binary and brings its exit status back to launchd. If you
+move Bun to a custom location, run `cataly service refresh` from a terminal with Bun on `PATH`.
+
+macOS checks Bun's permissions when a headless OMP launched by this service uses Accessibility or
+Screen Recording. If macOS asks for either permission, grant it to Bun in System Settings only if
+you use the feature. A permissions grant to Cataly or an OMP terminal session is not a grant to Bun.
+The updater does not grant permissions or clear old Cataly entries. Direct `cataly hub` launches
+and sessions started in Tern keep their own launch context.
 
 ## Value formats
 
@@ -340,6 +346,14 @@ usable by hosted code. See [the safety limits](../DESIGN.md#92-accidental-spend-
 | `tern` | string | `"tern"` | non-blank; absolute path or name on `PATH` | The Tern executable, used for sessions on this machine when `runtime = "tern"`. |
 | `tern_session` | string | none (the session shown) | any non-blank name | The Tern session new blocks open in. |
 
+For a live Tern work session with an idle, paused goal, the owner can run the native Discord
+`/work-resume` command in that session's watched work thread, or resume at the terminal. There
+must be exactly one open work session associated with the thread. Ordinary messages (including
+typing `/work-resume` as text), status requests and form answers do not resume a Tern goal. The
+command does not continue held work, reopen work, release a budget stop or grant approvals.
+Tern workers who need an answer should use OMP's ask form, mirrored to the same work thread;
+asking does not pause the goal or grant approvals.
+
 ```toml
 [sessions]
 cap = 6
@@ -372,6 +386,12 @@ configure `/superkit` on the Slack app, grant the `commands` bot scope, and rein
 the workspace. You can also ask the lead directly, for example, “Turn off Superkit for Cataly” or
 “카탈리 슈퍼킷 꺼 줘.” Only the configured owner can change the setting, even on a relay that
 admits messages from other members.
+
+The hub verifies that the owner's original, standalone message requests the specific setting
+for Cataly, is recent and belongs to the current conversation. It accepts `슈퍼킷`, `슈퍼키트`,
+`수퍼킷`, and `수퍼키트` in Korean requests. A question, mention, negation, or quote is not
+permission to change the setting. For requests mixed with other topics, use `/superkit on`
+or `/superkit off` to confirm the change explicitly.
 
 Managed Superkit is off until the owner enables it. Upgrading an unchanged installation does
 not contact GitHub for Superkit or load a cached copy. An explicit on or off choice survives
@@ -1109,6 +1129,7 @@ lines; the panel words them, in `[hub] language`, and the event log keeps them a
 | `alerts.backup` | boolean | `true` | | Post when a backup is refused (`backup.refused`). |
 | `alerts.github` | boolean | `true` | | Post GitHub news: `github.pr`, `github.notification`, `pr.feedback`, `pr.check_failed`, `pr.merged`. |
 | `alerts.mail` | boolean | `true` | | Post new items of an `items` job, such as a mail watch (`items.new`). |
+| `accounts` | table of strings | `{}` | keys: an account's email (compared in lower case) or OMP's account ID; values: 1–32 characters on one line | A name for an account, shown beside its provider where the provider has more than one account. |
 
 **The panel** is one Discord [Components V2](https://discord.com/developers/docs/components/reference)
 message: created once with its banner, pinned when the bot may pin (the Pin Messages or
@@ -1135,8 +1156,9 @@ top it shows:
   work sessions), as numbers only (load and memory rounded to 5 %); a host low on memory or disk is told
   by its alert, not by the panel's colour;
 - 👥 Cataly and work sessions: Cataly's state and model, work sessions running and waiting, workers, and the number of unanswered messages;
-- 🔋 usage: one line per provider, by the name OMP reports, with its most used limit, a bar, the
-  per cent and the reset time, and the 📊 details button beside it;
+- 🔋 usage: one line per account, by the provider name OMP reports, with its most used limit, a
+  bar, the per cent and the reset time, and the 📊 details button beside it (see
+  [accounts](#accounts-of-one-provider) for a provider with several);
 - 🛠️ jobs: all fine, or which jobs need attention;
 - 📮 recent: the last three events routed here (busy and ready changes left out), with relative
   times;
@@ -1144,8 +1166,9 @@ top it shows:
 - the buttons, then the version in small print.
 
 Buttons, for the owner only (anyone else gets a private refusal): 📊 details (a private reply
-with every limit), 🔄 refresh (once a minute at most), 🔕 mute (silences new alerts for `mute`;
-while muted it turns green and unmutes; the panel keeps updating), 📡 watched channels, and Models.
+with every limit, cut at the end to fit one message), 🔄 refresh (once a minute at most), 🔕 mute
+(silences new alerts for `mute`; while muted it turns green and unmutes; the panel keeps
+updating), 📡 watched channels, and Models.
 
 **Models** opens a private list of the running sessions, including Cataly. Select a session to see its current
 model and suggestions from the hub configuration and that session's OMP host. You can also enter
@@ -1193,6 +1216,30 @@ one changed on disk (another file, length or modification time), so an image rep
 reaches the panel already posted, with its attachment uploaded again, within a minute; a
 configuration change reaches it at the next pass after `cataly config reload` or a restart.
 
+<a id="accounts-of-one-provider"></a>**Accounts of one provider.** When `omp usage` reports more
+than one account of a provider (two Claude subscriptions, say), each account gets its own usage
+line, and the details, the amber reason and the quota alerts name it in brackets:
+`anthropic (private2)`. A provider with one reported account shows its name alone. An account that
+reports no limit still gets its line, with `?` for its share. Cataly uses the account's
+`accounts` entry, matched by email without regard to case first, then by the exact OMP account ID.
+Without an entry, it shows `#` and the account's place in OMP's list. Configured names follow
+their accounts when OMP reorders them. Colliding names get the account's place beside them
+(`private #1`, `private #2`); those marks and fallback ordinals depend on OMP's order.
+Cataly does not use emails or account IDs from OMP as display names. A login OMP dropped
+(`quota.login_expired`) uses only its own configured name, without an ordinal, where the
+provider has several reported accounts, or one that the login is known not to be of (another
+account ID where both have one, else another email where both have one), such as the other of two
+subscriptions whose report OMP no longer lists. Otherwise,
+including when there is no configured name, the alert shows only the provider.
+The panel shows at most six usage lines and counts the rest. `omp usage --json` shows each
+account's `metadata.email` and `metadata.accountId`.
+
+```toml
+[ops.accounts]
+"me.private@example.com" = "private"
+"me.private2@example.com" = "private2"
+```
+
 **Alerts** are small embeds with the thumbnail, each kind at most once an hour and none while
 muted. One whose condition clears (`host.cleared`, `backup.clean`, the job working again) is
 edited to show it resolved and when, instead of a new post.
@@ -1204,6 +1251,96 @@ banner = "~/skin/panel-banner.png"
 thumbnail = "~/skin/panel-thumb.jpg"
 alerts = { github = false }
 ```
+
+---
+
+## `[decisions]`
+
+The decisions board: one Discord room (a channel or a thread) where Cataly keeps one short
+message per decision you still have to make, and deletes it once you have decided, so the room
+shows exactly what waits on you. Off unless `destination` is set; off, nothing changes.
+
+| Key | Type | Default | Allowed | What it does |
+|---|---|---|---|---|
+| `destination` | string | none (off) | a Discord destination in `[destinations]`; `""` turns the board off | The room the board's messages go to. |
+
+The board is kept on Discord only: a Telegram, Slack or command destination is a configuration
+error. The bot needs to view the room, send messages there (Send Messages in Threads for a
+thread) and read its history.
+
+```toml
+[destinations.decisions]
+kind = "discord"
+channel = "100000000000000014"   # a channel or thread ID, or a channel name
+
+[decisions]
+destination = "decisions"
+```
+
+Cataly's tool keeps it, as its guidance says: when Cataly asks you something only you can decide,
+it opens a decision in the same turn (`decision.open`: a key, a title, a summary of a line or
+two and an existing Discord message it links), and it closes it (`decision.close`, with its key
+and the original owner message that settles it) in the turn you decide. Each decision is one
+message:
+
+```text
+⏳ **Which database for the new service**
+SQLite is enough for one host; Postgres if it will run on several.
+→ https://discord.com/channels/<server>/<room>/<message>
+-# db-choice · 3시간 전부터 대기 · ref:<post reference>
+```
+
+The last line shows its key, how long it has waited (in your time zone; English with
+`[hub] language = "en"`) and a short post reference used for recovery. The link goes to the exact
+message verified by the hub (`@me` for a direct message). Mentions in a decision never ping,
+secrets in its title and summary are masked as in answers, a key that reads as a secret is
+refused, and `[outgoing]` checks apply. Opening a decision again under its key edits the same
+message; closing it deletes the message. Cataly's `decisions` op lists the open ones, with why a
+message is not up to date when it is not.
+
+The reply route must be readable and watched by Discord intake: a listed channel, a listed
+thread, or a thread under a listed channel when following threads is on. By default it is the
+linked message's room and, when followed, any thread started from that exact message. If Cataly
+names another reply room, only that room is watched for this decision.
+
+The hub never closes a decision itself. When you write on its reply route after it was opened or
+last changed, the message gets a line `💬 질문한 곳에 새 글 <time>` (`💬 the owner wrote there`)
+and Cataly is told once with a quiet `[event decision.replied]` citing your message. This is an
+activity hint, not a decision; Cataly reads your own words and leaves it open if they do not
+settle it. `decision.close` requires an original, unedited owner message admitted by intake on
+that route after the latest ask. It will not accept a quote or forward in place of your own
+words, a stop word or Superkit command, or a message written before the ask and delivered later.
+A key alone cannot remove a pending entry. Activity is checked every 15 seconds.
+
+Open decisions are kept in the store (coordination documents of kind `decision`), so they stay
+across hub restarts and updates. The store is the record, not the room: a message you delete by
+hand comes back at the decision's next change, and closing a decision whose message is gone just
+forgets it. A message that could not be posted or edited is tried again a minute later. After a
+post whose outcome is unknown, the hub looks for the exact saved create-attempt marker among
+that bot's messages in the room, reading the history back to when it was sent, up to 2000 messages,
+before posting again; a history it cannot read, or not that far back, is never taken for absence.
+A post in doubt sent by another bot account (the token now names another bot) is held, not posted
+again; closing it leaves that post, if any, to you.
+A board in a thread Discord archived is opened again to edit or delete its messages. Changing
+`destination` moves each open decision's message to the new room at its next change; while the
+bot may not reach the previous room, the move waits (`decisions` says why), and a previous room
+that no longer exists has nothing to move. When the room is gone or the bot may no longer reach
+it, closing a decision forgets it and says its message, if still there, is left for you to
+delete. At most 50 decisions are open at once; a title is cut to 100 characters and a summary
+takes at most 1000, with room kept for the answer line.
+
+With the board off (`destination` removed or `""`), kept decisions are left as they are: not
+watched, changed or deleted, and `decision.close` refuses; turning it on again picks them up.
+
+With the board on, the ops panel's 👥 line shows the open decisions beside the unanswered
+messages (`결정 대기 2`, `Open decisions 2`).
+
+Compatibility: 0.2.16 and earlier refuse a config with `[decisions]` (unknown setting), so remove
+it before rolling back. They read a store with open decisions as before; the board's records stay
+unused until this version runs again. An unreleased preview decision that never posted may be
+reopened. A preview record with a posted or uncertain message stays held: the old record cannot
+prove that the message was its own. Use a new key for the pending question and review any preview
+post in Discord separately.
 
 ---
 
@@ -1392,8 +1529,8 @@ Events: `pr.baseline` (`pr`, `title`, `state`), `pr.feedback` (`pr`, `author`, `
 #### `quota`: provider usage alerts
 
 Warns once when a provider limit rises past an alert level, and says once when it falls back below
-every level (after its window resets). Usage never holds a session start; `omp usage` and the
-ops panel show every limit.
+every level (after its window resets). Usage never holds a session start; `omp usage` shows every
+limit, as the ops panel's details do while they fit one message.
 
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
@@ -1404,10 +1541,17 @@ ops panel show every limit.
 `cataly config check` warns about it; delete the line. The hub no longer removes it at start
 (it did from 0.2.4 to 0.2.9, keeping `config.toml.before-0.2.4`).
 
-Events: `quota.level` (`limit`, `provider`, `account`, `percent`, `window`, `reset_in`),
-`quota.recovered` (`limit`, `provider`, `account`, `percent`), `quota.login_expired` (`provider`,
-`since`), `quota.pace` (`limit`, `provider`, `account`, `percent`, `window`, `reset_in`,
-`runs_out_in`).
+Events: `quota.level` (`limit`, `provider`, `account`, `account_name`, `provider_account`,
+`percent`, `window`, `reset_in`), `quota.recovered` (`limit`, `provider`, `account`,
+`account_name`, `provider_account`, `percent`), `quota.login_expired` (`provider`,
+`account_name`, `provider_account`, `since`), `quota.pace` (`limit`, `provider`, `account`,
+`account_name`, `provider_account`, `percent`, `window`, `reset_in`, `runs_out_in`). `account` is
+the account's place among the provider's accounts in OMP's list (1 for a provider with one).
+`account_name` is the name the ops panel gives the account where its provider has
+[several accounts](#accounts-of-one-provider), or the dropped login's name as told there, and
+empty otherwise.
+`provider_account` is the provider with that name in brackets (`anthropic (private2)`), or the
+provider alone; the default wording uses it.
 
 `quota.pace` comes once in a limit's window when, at the average rate of the window so far, the
 limit is used up before the window resets: it says how much is used, how long until the reset
@@ -1419,7 +1563,8 @@ alerts tell the rest.
 `quota.login_expired` comes once for each login OMP dropped by itself, as `omp usage` lists it: an
 OAuth login whose refresh failed or that the provider revoked, with no working login of the same
 account. Sessions on that account fail until someone signs in again with `omp login`. The event
-names the provider and how long ago OMP dropped the login, never the account. A login lost again
+names the provider and how long ago OMP dropped the login, and the account by its name as
+[told for the ops panel](#accounts-of-one-provider) (`account_name` above). A login lost again
 after it came back is reported again. `providers` limits this as it limits the levels.
 
 #### `backup`: commit and push a folder

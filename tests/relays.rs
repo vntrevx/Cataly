@@ -651,7 +651,10 @@ fn slack_superkit_citations_require_the_owner_and_accept_the_bot_address() {
     );
     relay_delivered(&hub, "slack", DM, &other_mention);
     let (why, error) = lead.tool(&change(DM, &other_mention));
-    assert!(error && why.contains("must directly ask"), "{why}");
+    assert!(
+        error && why.contains("addressed to another Slack user"),
+        "{why}"
+    );
 
     lead_idle(&hub);
     let own = slack.say(

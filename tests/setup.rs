@@ -199,7 +199,7 @@ fn first_run_at_a_terminal_then_a_second_run_changes_nothing() {
     );
     assert_eq!(fake.app_flags(), (1 << 23) | (1 << 19));
     assert!(
-        shown.contains("permissions=2252126234414160"),
+        shown.contains("permissions=2252126234463312"),
         "the invite link:\n{shown}"
     );
     assert_eq!(creates(&fake), ["cataly", "cataly-ops", "cataly-work"]);
@@ -1217,7 +1217,7 @@ fn voice_on_stops_when_the_bot_cannot_join() {
     let (ok, _, stderr) = run_with(&hub, &base, &["--voice", "on", "--yes"]);
     assert!(!ok);
     assert!(
-        stderr.contains("lacks Speak") && stderr.contains("permissions=2252126234414160"),
+        stderr.contains("lacks Speak") && stderr.contains("permissions=2252126234463312"),
         "{stderr}"
     );
     assert!(!enabled(&hub));

@@ -446,6 +446,155 @@ fn quota_warns_once_when_a_limit_runs_out_before_its_reset() {
     assert!(hub.stop().success());
 }
 
+#[cfg(unix)]
+fn assert_quota_identity_private(serialized: &str) {
+    let serialized = serialized.to_ascii_lowercase();
+    for identity in [
+        "me.first@example.com",
+        "me.first",
+        "first-account",
+        "me.second@example.com",
+        "me.second",
+        "second-account",
+        "my.solo@example.com",
+        "my.solo",
+        "solo-account",
+        "me.third@example.com",
+        "me.third",
+        "third-account",
+        "me.old@example.com",
+        "me.old",
+        "old-solo-account",
+        "disabled-team-account",
+    ] {
+        assert!(!serialized.contains(identity), "{identity} in {serialized}");
+    }
+}
+
+/// The usage fixture names each account by (provider, email, ID, per cent of its one limit).
+#[cfg(unix)]
+fn quota_account_reports(all: &[(&str, &str, &str, u32)], dropped: &Value, reset: i64) -> String {
+    let reports: Vec<Value> = all
+        .iter()
+        .map(|(provider, email, account_id, used)| {
+            json!({ "provider": provider, "fetchedAt": now_ms(),
+                    "metadata": { "email": email, "accountId": account_id },
+                    "limits": [{ "id": "five", "label": "5h", "resetsAt": reset,
+                                 "amount": { "used": used, "limit": 100, "unit": "percent" } }] })
+        })
+        .collect();
+    json!({ "generatedAt": now_ms(), "reports": reports, "accountsWithoutUsage": [],
+            "disabledCredentials": dropped, "capacity": {} })
+    .to_string()
+}
+
+/// Two accounts of one provider: an alert names its account by its `[ops.accounts]` name, else by
+/// a neutral ordinal, also when OMP lists the accounts the other way round. An unnamed dropped
+/// login or a provider's sole live account keeps the provider name alone.
+#[test]
+#[cfg(unix)]
+fn quota_alerts_name_the_account_of_a_provider_with_several() {
+    let mut hub = owner_jobs_hub(|_| {
+        "[jobs.q]\nkind = \"quota\"\nlevels = [90]\nenabled = false\n\n\
+         [ops.accounts]\n\"Me.Second@example.com\" = \"second\"\n\
+         \"disabled-team-account\" = \"former team\"\n"
+            .to_string()
+    });
+    let later = now_ms() + 3_600_000;
+    let reports = |all: &[(&str, &str, &str, u32)]| quota_account_reports(all, &json!([]), later);
+    let calm = [
+        ("acme", "me.first@example.com", "first-account", 10),
+        ("acme", "me.second@example.com", "second-account", 10),
+        ("solo", "my.solo@example.com", "solo-account", 10),
+    ];
+    hub.fixture("omp", "usage.json", Some(&reports(&calm)));
+    hub.start();
+    assert_eq!(hub.tick("q"), Vec::<String>::new(), "baseline");
+    // OMP now lists the second account first; the acme accounts and solo all pass 90 %.
+    hub.fixture(
+        "omp",
+        "usage.json",
+        Some(&reports(&[
+            ("acme", "me.second@example.com", "second-account", 95),
+            ("acme", "me.first@example.com", "first-account", 95),
+            ("solo", "my.solo@example.com", "solo-account", 95),
+        ])),
+    );
+    let events = hub.run_job("q");
+    let mut texts: Vec<&str> = events
+        .iter()
+        .map(|e| e["text"].as_str().unwrap().split(':').next().unwrap())
+        .collect();
+    texts.sort_unstable();
+    assert_eq!(
+        texts,
+        [
+            "quota acme (#2) account 2 five",
+            "quota acme (second) account 1 five",
+            "quota solo account 1 five",
+        ],
+        "{events:?}"
+    );
+    assert_quota_identity_private(&serde_json::to_string(&events).unwrap());
+    // The dropped login with a configured alias is named. Email/ID alone do not name a login,
+    // either beside several live accounts or beside one live account.
+    let dropped = json!([
+        { "id": 7, "provider": "acme", "type": "oauth", "email": "me.third@example.com", "accountId": "third-account",
+          "cause": "oauth refresh failed", "disabledAtMs": now_ms() - 60_000 },
+        { "id": 8, "provider": "solo", "type": "oauth", "email": "me.old@example.com", "accountId": "old-solo-account",
+          "cause": "oauth refresh failed", "disabledAtMs": now_ms() - 60_000 },
+        { "id": 9, "provider": "solo", "type": "oauth", "accountId": "disabled-team-account",
+          "cause": "oauth refresh failed", "disabledAtMs": now_ms() - 60_000 }
+    ]);
+    hub.fixture(
+        "omp",
+        "usage.json",
+        Some(&quota_account_reports(&calm, &dropped, later)),
+    );
+    let events = hub.run_job("q");
+    let mut texts: Vec<&str> = events
+        .iter()
+        .filter(|e| e["kind"] == "quota.login_expired")
+        .map(|e| {
+            let text = e["text"].as_str().unwrap();
+            // Drop "<since> ago; …" from the wording.
+            let before = text.split_once(" ago;").unwrap().0;
+            before.rsplit_once(' ').unwrap().0
+        })
+        .collect();
+    texts.sort_unstable();
+    assert_eq!(
+        texts,
+        [
+            "OMP dropped a login for acme",
+            "OMP dropped a login for solo",
+            "OMP dropped a login for solo (former team)",
+        ],
+        "{events:?}"
+    );
+    assert_quota_identity_private(&serde_json::to_string(&events).unwrap());
+    // The CLI reply omits the named fields, so read the actual stored payloads too.
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let mut fields = db
+        .prepare("SELECT fields FROM events WHERE job = 'q' AND kind LIKE 'quota.%'")
+        .unwrap();
+    let fields: Vec<String> = fields
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let stored = fields.join("\n");
+    assert_quota_identity_private(&stored);
+    for named in ["acme (#2)", "acme (second)", "solo (former team)"] {
+        assert!(stored.contains(named), "{named} missing from {stored}");
+    }
+    assert!(hub.stop().success());
+}
+
 /// A login OMP dropped warns once while OMP lists it, and again when it is lost again after it
 /// came back; a login of a provider the job does not watch never warns.
 #[test]

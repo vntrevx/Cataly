@@ -796,6 +796,8 @@ fn restart_switches_back_and_holds_while_busy() {
     hub.until(Duration::from_secs(20), || {
         (hub_version(&hub).as_deref() == Some(V1)).then_some(())
     });
+    #[cfg(target_os = "macos")]
+    assert_hub_runs_from_runtime(&hub);
     let out = run(
         &hub,
         &command_link(&hub),

@@ -11,7 +11,7 @@
 #   2. scripts/release.sh signs them into release-local/v<version>, next to the repository. An
 #      existing folder from an earlier run is kept and checked instead: both installers as in this
 #      checkout, every file listed in SHA256SUMS with its hash, the signature against the key in
-#      install.sh, each executable with its reported SHA-256.
+#      install.sh, each executable with its reported SHA-256, and all six npm tarballs.
 #   3. Two installs, each under `env -i` with its own temporary HOME and XDG_* folders: install.sh
 #      from the folder, then `cataly status --install`; and the newest earlier stable release, its
 #      hub started and stopped with a minimal config, `cataly update --from` the folder, the hub
@@ -45,6 +45,11 @@ say() {
 
 repo_slug=vntrevx/Cataly
 targets="linux-x64 linux-arm64 darwin-arm64 darwin-x64 windows-x64"
+packages=""
+for target in $targets; do
+	packages="$packages cataly-$target"
+done
+packages="$packages cataly"
 usage="usage: sh scripts/publish.sh <version> [--prerelease] [--dry-run] [--notes <file>]"
 [ $# -ge 1 ] || fail "$usage"
 version=$1
@@ -233,8 +238,13 @@ for target in $targets; do
 	[ "$(sha256 "$out/cataly-$version-$target")" = "$(digest "$target")" ] ||
 		fail "$out/cataly-$version-$target is not the binary the $target build job reported"
 done
-[ -f "$out/$setup" ] && [ "$(sha256 "$out/$setup")" = "$setup_digest" ] ||
+if [ ! -f "$out/$setup" ] || [ "$(sha256 "$out/$setup")" != "$setup_digest" ]; then
 	fail "$out/$setup is not the Setup executable the windows-x64 build job reported"
+fi
+for package in $packages; do
+	[ -f "$out/$package-$version.tgz" ] ||
+		fail "$out lacks the required npm tarball $package-$version.tgz; nothing is published"
+done
 say "  signed by $key; every file matches"
 
 # A sandbox for one install: its own HOME and XDG_* folders, nothing else from this environment
@@ -394,11 +404,6 @@ on_npm() {
 		return 1
 	fi
 }
-packages=""
-for target in $targets; do
-	packages="$packages cataly-$target"
-done
-packages="$packages cataly"
 published=""
 for package in $packages; do
 	if on_npm "$package"; then

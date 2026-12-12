@@ -48,6 +48,11 @@ const DESCRIPTION: &str = "Cataly's records and watches. op is one of: answer (m
     answer's promised follow-up is missing from its room: post it with the id the event names. \
     promise.end (message: the owner \
     message): ends its watches and the room's repeat when the owner no longer needs them (tell him too). \
+    decisions (the open ones on the decisions board, when [decisions] is set), decision.open (key, title, text: a short summary of what \
+    he must decide, message: an existing discord:<room>/<message> it links, such as the owner message you asked it in answer to; \
+    room?: discord:<room> where you asked it, if elsewhere; it must be watched by Discord intake): one message per decision, \
+    the same key updates it; decision.close (key, message: original Discord owner message on the reply route after the latest ask): \
+    deletes it only when the cited words settle it. [event decision.replied] is an activity hint, not an answer; the hub never closes one; \
     digest (since?); inbox (your inbox, numbered as `cataly chat inbox` lists it), inbox.confirm (index: an \
     entry in doubt; recorded delivered only when your session file shows its batch, never sent again from here); \
     relay.recover (room: <relay>:<room>, no message needed: releases a room held only for a hand-off in doubt or \
@@ -75,6 +80,8 @@ const DESCRIPTION: &str = "Cataly's records and watches. op is one of: answer (m
     superkit.set (enabled: true or false, message: the owner's own standalone request for that setting, \
     e.g. \"Please turn off Superkit for Cataly\" or \"카탈리 슈퍼킷 켜 줘\"; no target argument): sets managed \
     Superkit for future Cataly-hosted OMP starts, once per owner message; leaves running sessions alone. \
+    On an ambiguous or compound request, explain the intended change and ask the owner to confirm \
+    with /superkit on or /superkit off. \
     secret.show (text, message: the owner's message asking to see it unmasked; it goes to him alone by direct \
     message). Work sessions: \
     work.open (key, title, origin: the owner's message the work comes from (his words as you received them start the \
@@ -218,6 +225,7 @@ pub(crate) async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String
                 .cancel(p::NAME.need(input, 64, true)?, reason)
                 .await
         }
+        "decisions" | "decision.open" | "decision.close" => hub.decisions.op(op, input).await,
         "job.run" => {
             let name = p::NAME.need(input, 64, true)?.to_string();
             let events = hub.jobs.run_once(&name).await.map_err(|e| e.to_string())?;

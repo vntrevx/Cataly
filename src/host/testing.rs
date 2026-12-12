@@ -14,7 +14,7 @@
     clippy::needless_pass_by_value
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -56,9 +56,8 @@ pub(crate) struct FakeState {
     pub(crate) change_proof: bool,
     /// Refuse `set_model`, as OMP refuses a model it cannot run.
     pub(crate) refuse_model: bool,
-    /// Refuse this many `goal` commands, as OMP refuses a change before it has restored a resumed
-    /// session's goal.
-    pub(crate) goal_refusals: u32,
+    /// Error replies to successive goal mutations; a readback consumes no refusal.
+    pub(crate) goal_refusals: VecDeque<&'static str>,
     /// Keep `get_state` replies back until `Fake::release_states`.
     pub(crate) hold_states: bool,
     /// The replies kept back, each answering the state when it was asked.
@@ -133,7 +132,7 @@ impl Fake {
             resolution_version: Some(super::model::VERSION),
             change_proof: true,
             refuse_model: false,
-            goal_refusals: 0,
+            goal_refusals: VecDeque::new(),
         });
         fake.dir = Some(dir);
         fake
@@ -414,11 +413,12 @@ fn abort(id: &Value, st: &mut FakeState) -> Vec<Value> {
 /// take effect.
 fn goal(command: &Value, st: &mut FakeState) -> Vec<Value> {
     let (id, op) = (&command["id"], command["op"].as_str());
-    if st.goal_refusals > 0 && op != Some("get") {
-        st.goal_refusals -= 1;
+    if op != Some("get")
+        && let Some(reason) = st.goal_refusals.pop_front()
+    {
         return vec![
             json!({"type": "response", "id": id, "command": "goal", "success": false,
-            "error": "There is no paused goal to resume."}),
+            "error": reason}),
         ];
     }
     match op {
@@ -527,7 +527,7 @@ pub(crate) fn bridged(handle: &str) -> Arc<Links> {
         resolution_version: Some(super::model::VERSION),
         change_proof: true,
         refuse_model: false,
-        goal_refusals: 0,
+        goal_refusals: VecDeque::new(),
         hold_states: false,
         held: Vec::new(),
         awaiting: false,

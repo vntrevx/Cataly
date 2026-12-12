@@ -44,7 +44,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use support::discord::FakeDiscord;
+use support::discord::{FakeDiscord, Gw};
 use support::panel_models::{ModelPanel, component, target_binding};
 use support::{BIN, TestHub, path_without_omp};
 
@@ -872,6 +872,18 @@ fn consume_tern(block: &TernBlock, data: &Path) -> Result<(), String> {
                     status = "active";
                 }
             },
+            "resume_paused_goal" => {
+                if status == "paused"
+                    && cmd["session"] == block.session
+                    && cmd["file"] == block.file.display().to_string()
+                {
+                    status = "active";
+                } else {
+                    fields["refused"] = "the selected goal was not idle and paused".into();
+                    send_tern(&mut writer, &mut next, "bridge.reply", &fields)?;
+                    continue;
+                }
+            }
             "deliver" => {
                 let entry = json!({
                     "type": "custom_message",
@@ -904,6 +916,28 @@ fn consume_tern(block: &TernBlock, data: &Path) -> Result<(), String> {
                         "will_continue": false
                     }),
                 )?;
+                if let Some(text) = cmd["text"].as_str()
+                    && let Some(goal_status) = if text.contains("fixture-local-pause") {
+                        Some("paused")
+                    } else if text.contains("fixture-budget-stop") {
+                        Some("budget-limited")
+                    } else {
+                        None
+                    }
+                {
+                    status = goal_status;
+                    send_tern(
+                        &mut writer,
+                        &mut next,
+                        "bridge.event",
+                        &json!({
+                            "session": block.session.as_str(),
+                            "kind": "goal_updated",
+                            "status": status,
+                            "objective": objective
+                        }),
+                    )?;
+                }
                 continue;
             }
             "shutdown" => {
@@ -924,7 +958,7 @@ fn consume_tern(block: &TernBlock, data: &Path) -> Result<(), String> {
                 return Err(format!("unexpected terminal command {other}: {cmd}"));
             }
         }
-        if op == "goal" {
+        if matches!(op, "goal" | "resume_paused_goal") {
             fields = tern_facts(&cmd, &block.session, &block.file, idle, status, &objective);
         }
         send_tern(&mut writer, &mut next, "bridge.reply", &fields)?;
@@ -1039,6 +1073,161 @@ impl Drop for TernRuntime {
         // connections close when the hub drops. The scanner itself never blocks in a read.
         self.stop_scan();
     }
+}
+
+fn work_resume_hub() -> (FakeDiscord, TestHub, PathBuf, TernRuntime) {
+    let fake = FakeDiscord::start();
+    let (mut hub, repo) = mixed_lane_hub();
+    let token = hub.private_file("token", "fake-token");
+    fake.channel(CH, 0, None);
+    fake.named_thread(THREAD, CH, "work");
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!(
+        "{config}\n[lead]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n{}",
+        repo.display(),
+        fake.config(&token, OWNER, &[CH]),
+    ));
+    let terns = TernRuntime::start(&hub);
+    start(&mut hub);
+    hub.until(WAIT, || {
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
+    });
+    fake.wait(WAIT, |f| {
+        f.calls("POST", "/commands")
+            .into_iter()
+            .find(|call| call.body["name"] == "work-resume")
+    });
+    (fake, hub, repo, terns)
+}
+
+fn work_resume_command(id: u64, token: &str, room: &str, user: &str) -> Value {
+    json!({
+        "id": id.to_string(), "application_id": support::discord::APP, "type": 2,
+        "channel_id": room, "guild_id": support::discord::GUILD, "token": token,
+        "member": {"user": {"id": user}}, "data": {"name": "work-resume", "type": 1}
+    })
+}
+
+fn open_resume_lane(hub: &TestHub, repo: &Path, key: &str) {
+    let opened = lane(
+        hub,
+        "open",
+        &json!({
+            "key": key, "title": key, "brief": "Work.",
+            "checks": [{ "kind": "command", "argv": ["true"] }],
+            "thread": format!("discord:{THREAD}"), "cwd": repo
+        }),
+    )
+    .unwrap();
+    assert_eq!(opened["outcome"], "started", "{opened:?}");
+}
+
+#[test]
+fn discord_work_resume_takes_one_owner_interaction_for_its_paused_tern_goal() {
+    let (fake, mut hub, repo, terns) = work_resume_hub();
+    let key = "resume-me";
+    open_resume_lane(&hub, &repo, key);
+    let rec = stored_lane(&hub, key);
+    let file = PathBuf::from(rec["session_file"].as_str().unwrap());
+    let read_goal = || lane(&hub, "read", &json!({"key": key})).unwrap()["goal"]["status"].clone();
+    let wait_goal = |status: &str| hub.until(WAIT, || (read_goal() == status).then_some(()));
+    let id = |n: u64| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        ((u64::try_from(now.as_millis()).unwrap() - 1_420_070_400_000) << 22) + n
+    };
+    let say = |n, text: &str| fake.say(FakeDiscord::message(THREAD, id(n), OWNER, text));
+    let interaction = |n, token, room, user| work_resume_command(id(n), token, room, user);
+    let send_control = |command: Value| fake.gw(Gw::Dispatch("INTERACTION_CREATE", command));
+    let answer = |token| {
+        let response = fake.wait(WAIT, |f| {
+            f.original(token).filter(|m| m["content"].is_string())
+        });
+        assert_eq!(response["flags"], 64);
+        response["content"].as_str().unwrap().to_owned()
+    };
+
+    say(1, "fixture-local-pause");
+    wait_goal("paused");
+
+    // Prove command ambiguity without feeding ordinary arrivals into a room with two owners:
+    // those would correctly hold Discord intake even after the extra session stops.
+    open_resume_lane(&hub, &repo, "same-thread");
+    send_control(interaction(8, "ambiguous-resume", THREAD, OWNER));
+    assert!(answer("ambiguous-resume").contains("all claim this thread"));
+    lane(
+        &hub,
+        "stop",
+        &json!({"key": "same-thread", "reason": "fixture"}),
+    )
+    .unwrap();
+    assert_eq!(read_goal(), "paused");
+
+    say(2, "ordinary owner status question");
+    say(3, "/work-resume");
+    let mut edit = FakeDiscord::message(THREAD, id(4), OWNER, "/work-resume");
+    fake.gw(Gw::Dispatch("MESSAGE_UPDATE", edit.clone()));
+    edit["id"] = id(5).to_string().into();
+    edit["message_reference"] =
+        json!({"type": 1, "channel_id": CH, "message_id": id(4).to_string()});
+    fake.say(edit);
+    send_control(interaction(
+        6,
+        "foreign-resume",
+        THREAD,
+        "400000000000000002",
+    ));
+    assert!(answer("foreign-resume").contains("Only the owner"));
+    send_control(interaction(7, "wrong-room-resume", CH, OWNER));
+    assert!(answer("wrong-room-resume").contains("watched Discord work thread"));
+
+    assert_eq!(read_goal(), "paused");
+    assert!(
+        !std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("ordinary owner status question")
+    );
+
+    fake.script_callbacks(&[400]);
+    send_control(interaction(9, "unacknowledged-resume", THREAD, OWNER));
+    fake.wait(WAIT, |f| {
+        f.calls("POST", "/unacknowledged-resume/callback").pop()
+    });
+    assert_eq!(read_goal(), "paused");
+
+    say(10, "fixture-local-pause again");
+    let command = interaction(11, "owner-resume", THREAD, OWNER);
+    send_control(command.clone());
+    assert_eq!(answer("owner-resume"), "The Tern goal resumed.");
+    let transcript = hub.until(WAIT, || {
+        let transcript = std::fs::read_to_string(&file).unwrap();
+        transcript
+            .contains("fixture-local-pause again")
+            .then_some(transcript)
+    });
+    assert!(transcript.contains("ordinary owner status question"));
+    wait_goal("paused");
+    // Replaying the same interaction now would otherwise resume the newly paused goal.
+    send_control(command);
+    fake.wait(WAIT, |f| {
+        (f.calls("POST", "/owner-resume/callback").len() == 2).then_some(())
+    });
+    assert_eq!(read_goal(), "paused");
+
+    say(12, "fixture-budget-stop");
+    send_control(interaction(13, "owner-resume-again", THREAD, OWNER));
+    assert_eq!(answer("owner-resume-again"), "The Tern goal resumed.");
+    wait_goal("blocked");
+    send_control(interaction(14, "budget-resume", THREAD, OWNER));
+    assert!(answer("budget-resume").contains("not idle and paused"));
+    assert_eq!(read_goal(), "blocked");
+
+    lane(&hub, "stop", &json!({"key": key, "reason": "fixture"})).unwrap();
+    send_control(interaction(15, "closed-resume", THREAD, OWNER));
+    assert!(answer("closed-resume").contains("no open work session"));
+    assert!(hub.stop().success());
+    terns.finish();
 }
 
 fn git(dir: &Path, args: &[&str]) {
