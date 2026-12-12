@@ -500,6 +500,20 @@ async fn kept(store: &Store) -> Vec<Kept> {
 }
 
 async fn post(store: &Store, source: &str, to: &str, text: &str, confirm: bool) {
+    let message = source.split('~').next().unwrap();
+    store
+        .relay(RelayWrite::Handed {
+            relay: "discord".into(),
+            room: "channel".into(),
+            message: message.into(),
+            seq: message.parse().unwrap(),
+            target: crate::host::inbox::LEAD.into(),
+            request_id: format!("discord:channel:{message}"),
+            digest: "d".into(),
+            owed: None,
+        })
+        .await
+        .unwrap();
     store
         .relay(RelayWrite::Outbox {
             relay: "discord".into(),
@@ -660,6 +674,99 @@ async fn an_expired_promise_is_not_the_timers_follow_up() {
 }
 
 #[tokio::test]
+async fn a_due_promise_keeps_an_old_request_answerable_after_the_watch_ends() {
+    let (store, jobs, dir, _stop) = held("promise-retention");
+    post(&store, "13", "thread", "The work has started.", true).await;
+    post(&store, "14", "other", "The work has started.", true).await;
+    for message in ["13", "14"] {
+        store
+            .relay(RelayWrite::Finish {
+                relay: "discord".into(),
+                room: "channel".into(),
+                message: message.into(),
+                state: Some("delivered".into()),
+            })
+            .await
+            .unwrap();
+    }
+    store
+        .relay(RelayWrite::Baseline {
+            relay: "discord".into(),
+            room: "channel".into(),
+            position: 14,
+            parent: None,
+        })
+        .await
+        .unwrap();
+    post(
+        &store,
+        "13~promise",
+        "thread",
+        "I'll report in 30 minutes.",
+        true,
+    )
+    .await;
+    drain(&store).await;
+    let watch = kept(&store).await.remove(0);
+
+    // A recent follow-up made a promise on a request already just past its retention cutoff.
+    let now = now_ms();
+    let old = now - 7 * 24 * HOUR - 1;
+    let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+    db.execute("UPDATE handoffs SET updated_ms = ?1", [old])
+        .unwrap();
+    db.execute(
+        "UPDATE outbox_parts SET updated_ms = ?1 WHERE source IN ('13', '14')",
+        [old],
+    )
+    .unwrap();
+    store.maintain(now).await.unwrap();
+    assert!(
+        store
+            .read(|r| r.handoff("discord", "channel", "14"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    check(&store, &jobs, due(&watch)).await.unwrap();
+    assert_eq!(due_events(&store).await.len(), 1);
+    assert!(kept(&store).await.is_empty());
+    store.maintain(now).await.unwrap();
+    let (handoff, parts) = store
+        .read(|r| {
+            Ok((
+                r.handoff("discord", "channel", "13")?,
+                r.parts("discord", "channel", "13")?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!(handoff.unwrap().answer, "posted");
+    assert_eq!(parts[0].destination.as_deref(), Some("thread"));
+}
+
+#[tokio::test]
+async fn a_promise_does_not_wake_for_a_deleted_request() {
+    let (store, jobs, _dir, _stop) = held("promise-deleted");
+    post(&store, "13", "thread", "I'll report in 30 minutes.", true).await;
+    drain(&store).await;
+    let deadline = due(&kept(&store).await[0]);
+    store
+        .relay(RelayWrite::Answer {
+            relay: "discord".into(),
+            room: "channel".into(),
+            message: "13".into(),
+            answer: "dropped".into(),
+        })
+        .await
+        .unwrap();
+    check(&store, &jobs, deadline).await.unwrap();
+    assert!(due_events(&store).await.is_empty());
+    assert!(kept(&store).await.is_empty());
+}
+
+#[tokio::test]
 async fn repeats_end_on_a_real_stop_or_two_missed_periods() {
     let (store, jobs, _dir, _stop) = held("promise-repeat");
     post(&store, "13", "channel", "1시간마다 보고 드릴게요.", true).await;
@@ -681,7 +788,12 @@ async fn repeats_end_on_a_real_stop_or_two_missed_periods() {
     assert_eq!(due_events(&store).await.len(), 1);
     let third = due(&kept(&store).await[0]);
     check(&store, &jobs, third).await.unwrap();
-    assert_eq!(due_events(&store).await.len(), 2);
+    let events = due_events(&store).await;
+    let ids: Vec<_> = events
+        .iter()
+        .filter_map(|event| crate::jobs::event::field(event.fields.as_deref(), "id"))
+        .collect();
+    assert!(matches!(ids.as_slice(), [first, second] if first != second));
     assert_eq!(kept(&store).await.len(), 0);
     post(&store, "15", "channel", "I'll report every hour.", true).await;
     post(&store, "16", "channel", "This is the final update.", true).await;

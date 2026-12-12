@@ -24,25 +24,13 @@ const TIMEOUT_MS: u64 = 60_000;
 /// How long `call.result` waits for a call still running, inside the bridge's wait.
 const RESULT_WAIT: Duration = Duration::from_secs(50);
 
-/// The tool as the bridge registers it: name, description and the schema the hub's table declares.
-pub(crate) fn definition(name: &str) -> Value {
-    json!({
-        "name": name,
-        "legacy_name": crate::omp::tools::LEAD_BRIDGE_LEGACY,
-        "label": "Cataly",
-        "timeout_ms": TIMEOUT_MS,
-        // Answers wait for the messenger to post (at most `relay::intake::ANSWER_WAIT`);
-        // `avatar.set` for the hub's own deadline (`avatar::WAIT`).
-        "op_timeout_ms": { "answer": ANSWER_TIMEOUT_MS, "hub.restart.result": ANSWER_TIMEOUT_MS,
-            "avatar.set": super::avatar::BRIDGE_WAIT_MS },
-        // The op the bridge names when it stops waiting for a call.
-        "result_op": CALL_RESULT,
-        "description": "Cataly's records and watches. op is one of: answer (message: the owner message as \
+const DESCRIPTION: &str = "Cataly's records and watches. op is one of: answer (message: the owner message as \
     <relay>:<room>/<message> from its [<relay> <room>/<message>] tag, text, room?: another room such as a thread you \
     opened, not on Slack; attach?: 1 to 10 files, 24 MiB together, from your working directory or an open work session's, \
     named by path or by a report-file reference from a held report; posted after the text as Discord attachments, \
     only on Discord and only when message is the owner's own words; \
-    id?: only the ID a timer.fired event names for that message, so each occurrence's follow-up posts once): \
+    id?: only the ID a timer.fired or promise.due event names for that message, so each occurrence's \
+    follow-up posts once): \
     posts your answer to that owner message like an automatic answer (split, into the thread started from \
     it if any) and settles it; later calls for the same message post follow-ups. A repeat with the same text posts \
     only what is missing, where it went (naming another room is refused): after \"still being posted by itself\" it \
@@ -57,7 +45,8 @@ pub(crate) fn definition(name: &str) -> Value {
     owner with op answer on that message with the id the event names; timer.cancel (name, \
     reason?: needed to cancel a timer that answers an owner message while nothing was posted there \
     since it was set; post your result there first instead). Cataly sends [event promise.due] when an \
-    answer's promised follow-up is missing from its room: post it then. promise.end (message: the owner \
+    answer's promised follow-up is missing from its room: post it with the id the event names. \
+    promise.end (message: the owner \
     message): ends its watches and the room's repeat when the owner no longer needs them (tell him too). \
     digest (since?); inbox (your inbox, numbered as `cataly chat inbox` lists it), inbox.confirm (index: an \
     entry in doubt; recorded delivered only when your session file shows its batch, never sent again from here); \
@@ -125,7 +114,22 @@ pub(crate) fn definition(name: &str) -> Value {
     in room, within his hours; phone.call with number needs a fresh owner message `APPROVE PHONE <number>: <exact purpose>` \
     in trusted chat: cite it as message, pass its purpose verbatim as question, zone? when abroad. The approval can be \
     used once. Outgoing results come as [event phone.ended]; a message left on the 070 comes as unverified \
-    [event phone.intake] data for review in trusted chat only. phone.cancel (id?): drops a waiting escalation.",
+    [event phone.intake] data for review in trusted chat only. phone.cancel (id?): drops a waiting escalation.";
+
+/// The tool as the bridge registers it: name, description and the schema the hub's table declares.
+pub(crate) fn definition(name: &str) -> Value {
+    json!({
+        "name": name,
+        "legacy_name": crate::omp::tools::LEAD_BRIDGE_LEGACY,
+        "label": "Cataly",
+        "timeout_ms": TIMEOUT_MS,
+        // Answers wait for the messenger to post (at most `relay::intake::ANSWER_WAIT`);
+        // `avatar.set` for the hub's own deadline (`avatar::WAIT`).
+        "op_timeout_ms": { "answer": ANSWER_TIMEOUT_MS, "hub.restart.result": ANSWER_TIMEOUT_MS,
+            "avatar.set": super::avatar::BRIDGE_WAIT_MS },
+        // The op the bridge names when it stops waiting for a call.
+        "result_op": CALL_RESULT,
+        "description": DESCRIPTION,
         "parameters": crate::params::parameters(crate::params::Tool::Lead),
     })
 }

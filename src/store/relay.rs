@@ -1236,41 +1236,55 @@ fn write_marks(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
 
 /// Retention (DISC-IN req. 52, DISC-OUT req. 29, 34).
 pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
-    // The messages Cataly's timers name, read once per statement; a timer document that is not
-    // valid JSON names none.
-    const TIMED: &str = "WITH timed(ref) AS (SELECT CASE WHEN json_valid(doc) \
-         THEN json_extract(doc, '$.message') END FROM coord WHERE kind = ?2)";
+    // The requests named by live timers and promises, read once per statement. A timer stores
+    // the whole reference; a promise stores the original relay route in its anchor.
+    const WATCHED: &str = "WITH watched(ref) AS (SELECT CASE WHEN json_valid(doc) THEN \
+         CASE WHEN kind = ?2 THEN json_extract(doc, '$.message') ELSE \
+         json_extract(doc, '$.relay') || ':' || json_extract(doc, '$.room') || '/' || \
+         json_extract(doc, '$.message') END END FROM coord WHERE kind IN (?2, ?3))";
     let old = now - KEEP_MS;
     // A lane answers in its own thread, so a lane hand-off's answer stays 'waiting'. A hand-off
-    // one of Cataly's timers answers stays while the timer lasts, with its answer's parts (where
-    // the answer went), so the timer's follow-up can be posted there.
+    // a timer or promise answers stays while the watch lasts, with its answer's parts (where
+    // the answer went), so the follow-up can be posted there.
     tx.execute(
         &format!(
-            "{TIMED} DELETE FROM handoffs AS h WHERE h.updated_ms < ?1 AND h.state = 'delivered' \
-             AND (h.target <> ?3 OR h.answer NOT IN ('waiting', 'posting')) \
-             AND (h.target <> ?5 OR h.answer <> 'posting') \
+            "{WATCHED} DELETE FROM handoffs AS h WHERE h.updated_ms < ?1 AND h.state = 'delivered' \
+             AND (h.target <> ?4 OR h.answer NOT IN ('waiting', 'posting')) \
+             AND (h.target <> ?6 OR h.answer <> 'posting') \
              AND NOT EXISTS (SELECT 1 FROM arrival_queue q \
              WHERE q.relay = h.relay AND q.room = h.room AND q.message = h.message) \
              AND NOT EXISTS (SELECT 1 FROM outbox_parts p WHERE p.relay = h.relay AND p.room = h.room \
-                            AND p.source = h.message || ?4 AND p.state = 'pending') \
+                            AND p.source = h.message || ?5 AND p.state = 'pending') \
              AND EXISTS (SELECT 1 FROM positions p WHERE p.relay = h.relay AND p.room = h.room \
              AND p.position >= h.seq) \
              AND h.relay || ':' || h.room || '/' || h.message \
-             NOT IN (SELECT ref FROM timed WHERE ref IS NOT NULL)"
+             NOT IN (SELECT ref FROM watched WHERE ref IS NOT NULL)"
         ),
-        params![old, super::coord::TIMER, inbox::LEAD, RESTART_RESULT_SUFFIX, SUPERKIT_TARGET],
+        params![
+            old,
+            super::coord::TIMER,
+            super::coord::PROMISE,
+            inbox::LEAD,
+            RESTART_RESULT_SUFFIX,
+            SUPERKIT_TARGET
+        ],
     )?;
     tx.execute(
         &format!(
-            "{TIMED} DELETE FROM outbox_parts AS p WHERE p.updated_ms < ?1 AND NOT EXISTS \
+            "{WATCHED} DELETE FROM outbox_parts AS p WHERE p.updated_ms < ?1 AND NOT EXISTS \
              (SELECT 1 FROM outbox_parts o WHERE o.relay = p.relay AND o.room = p.room \
              AND o.source = p.source AND o.state = 'pending') AND NOT EXISTS (SELECT 1 FROM \
              restart_follow_ups f WHERE f.relay = p.relay AND f.room = p.room \
-             AND (p.source = f.message OR p.source = f.message || ?3)) \
+             AND (p.source = f.message OR p.source = f.message || ?4)) \
              AND p.relay || ':' || p.room || '/' || p.source \
-             NOT IN (SELECT ref FROM timed WHERE ref IS NOT NULL)"
+             NOT IN (SELECT ref FROM watched WHERE ref IS NOT NULL)"
         ),
-        params![old, super::coord::TIMER, RESTART_RESULT_SUFFIX],
+        params![
+            old,
+            super::coord::TIMER,
+            super::coord::PROMISE,
+            RESTART_RESULT_SUFFIX
+        ],
     )?;
     super::promise::maintain(tx, old)?;
     tx.execute("DELETE FROM read_marks WHERE at_ms < ?1", [old])?;

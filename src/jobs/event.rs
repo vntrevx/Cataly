@@ -529,7 +529,7 @@ const KINDS: [KindRow; 74] = [
     (
         EventKind::PromiseDue,
         "promise.due",
-        &["answers", "room", "set", "said", "why"],
+        &["answers", "room", "id", "set", "said", "why"],
         "your answer to {answers} ({set}) promised a follow-up: \"{said}\"; {why}.",
     ),
     (

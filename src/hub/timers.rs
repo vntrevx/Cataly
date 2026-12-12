@@ -155,25 +155,34 @@ fn when(ms: i64) -> String {
 }
 
 /// Checks the `id` of Cataly's `answer` on the owner message `reference`
-/// (`<relay>:<room>/<message>`): taken only as the occurrence a `timer.fired` event named for that
-/// message (`<name>-<set time>#<n>`), so no answer can post repeated follow-ups by varying it.
+/// (`<relay>:<room>/<message>`): taken only as an occurrence a due event named for that
+/// message, so no answer can post repeated follow-ups by varying it.
 pub(crate) async fn answer_id(store: &Store, id: &str, reference: &str) -> Result<(), String> {
     let refused = || {
         format!(
-            "id: only the id a timer.fired event names for {reference} (such as name-<set time>#1); nothing posted"
+            "id: only the id a timer.fired event names for {reference}, or a promise.due event names for it; nothing posted"
         )
     };
-    let (name, set_ms) = id
-        .rsplit_once('#')
-        .filter(|(_, n)| n.parse::<u32>().is_ok_and(|n| n > 0))
-        .and_then(|(head, _)| head.rsplit_once('-'))
-        .and_then(|(name, set)| Some((name, set.parse::<i64>().ok()?)))
-        .ok_or_else(refused)?;
-    let (name, id, reference) = (name.to_string(), id.to_string(), reference.to_string());
+    let (kind, since_ms, subject) = if let Some(promise) = id.strip_prefix("promise:") {
+        let since_ms = promise
+            .split_once(':')
+            .and_then(|(at, _)| at.parse::<i64>().ok())
+            .ok_or_else(refused)?;
+        (EventKind::PromiseDue, since_ms, None)
+    } else {
+        let (name, set_ms) = id
+            .rsplit_once('#')
+            .filter(|(_, n)| n.parse::<u32>().is_ok_and(|n| n > 0))
+            .and_then(|(head, _)| head.rsplit_once('-'))
+            .and_then(|(name, set)| Some((name, set.parse::<i64>().ok()?)))
+            .ok_or_else(refused)?;
+        (EventKind::TimerFired, set_ms, Some(name.to_string()))
+    };
+    let (id, reference) = (id.to_string(), reference.to_string());
     let named = store
-        .read(move |r| r.timer_occurrence(&name, set_ms, &id, &reference))
+        .read(move |r| r.answer_occurrence(kind, since_ms, subject.as_deref(), &id, &reference))
         .await
-        .map_err(|e| format!("id: the timer events could not be read now ({e}); nothing posted"))?;
+        .map_err(|e| format!("id: the due events could not be read now ({e}); nothing posted"))?;
     if named { Ok(()) } else { Err(refused()) }
 }
 

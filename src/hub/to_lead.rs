@@ -292,9 +292,10 @@ fn promise_reply(text: &mut String, fields: Option<&str>) {
     } else {
         format!("{on}, room {room}")
     };
+    let id = field(fields, "id").map_or_else(String::new, |id| format!(", id {id}"));
     let _ = write!(
         text,
-        "\nPost the follow-up (or explain what changed) with op answer on {target}. If the owner no longer needs it, use promise.end on {on}."
+        "\nPost the follow-up (or explain what changed) with op answer on {target}{id}. If the owner no longer needs it, use promise.end on {on}."
     );
 }
 
@@ -575,9 +576,17 @@ mod tests {
             ),
             ("discord:1/2", "3", "discord:1/2, room 3"),
         ] {
-            let fields = serde_json::json!({ "answers": on, "room": room }).to_string();
+            let id = "promise:1000:42:every:2000";
+            let fields = serde_json::json!({ "answers": on, "room": room, "id": id }).to_string();
             let due = record(EventKind::PromiseDue, Some(&fields));
             let text = text_of(&due, std::path::Path::new("cataly"), None);
+            assert!(
+                text.contains(&format!("op answer on {target}, id {id}.")),
+                "{text}"
+            );
+            let legacy_fields = serde_json::json!({ "answers": on, "room": room }).to_string();
+            let legacy = record(EventKind::PromiseDue, Some(&legacy_fields));
+            let text = text_of(&legacy, std::path::Path::new("cataly"), None);
             assert!(text.contains(&format!("op answer on {target}.")), "{text}");
         }
     }

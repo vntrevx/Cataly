@@ -4899,6 +4899,82 @@ fn an_answer_that_promises_a_follow_up_is_watched() {
     assert!(hub.stop().success());
 }
 
+#[test]
+fn each_due_repeat_posts_identical_text_once_in_the_promising_thread() {
+    let fake = FakeDiscord::start();
+    let mut hub = tool_hub(&fake, &[]);
+    hub.start();
+    ready(&hub);
+    let source = ask_with_thread(&fake, 800_000_000_000_000_400, "keep me updated");
+    wait_handed(&hub, &source);
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let reference = format!("discord:{CH}/{source}");
+    let (said, error) = lead.tool(&json!({
+        "op": "answer", "message": reference, "text": "I'll post an update every hour."
+    }));
+    assert!(!error, "{said}");
+    hub.until(WAIT, || {
+        (promises(&hub) == [("every".into(), source.clone())]).then_some(())
+    });
+
+    // Bring each of the same watch's deadlines just past its grace window without waiting hours.
+    // Do not answer either wake until both have arrived; a same-room answer postpones the watch.
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    db.busy_timeout(Duration::from_secs(2)).unwrap();
+    let now = jiff::Timestamp::now().as_millisecond();
+    let mut ids = Vec::new();
+    for (missed, due) in [(0, now - 12 * 60_000), (1, now - 11 * 60_000)] {
+        let age_period = || {
+            db.execute(
+                "UPDATE coord SET doc = json_set(doc, '$.watch.due', ?1) \
+                 WHERE kind = 'promise' AND json_extract(doc, '$.watch.missed') = ?2",
+                rusqlite::params![due, missed],
+            )
+            .unwrap()
+        };
+        hub.until(WAIT, || (age_period() == 1).then_some(()));
+        let id = hub.until(WAIT, || {
+            db.query_row(
+                "SELECT json_extract(fields, '$.id') FROM events WHERE kind = 'promise.due' \
+                 ORDER BY id LIMIT 1 OFFSET ?1",
+                [missed],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .ok()
+            .flatten()
+        });
+        hub.until(WAIT, || {
+            let route = format!("op answer on {reference}, room {source}, id {id}.");
+            (prompts_with(&hub, &["[event promise.due]", &route]) == 1).then_some(())
+        });
+        ids.push(id);
+    }
+    hub.until(WAIT, || promises(&hub).is_empty().then_some(()));
+    assert_ne!(ids[0], ids[1]);
+    let (said, error) = lead.tool(&json!({
+        "op": "answer", "message": reference, "room": source,
+        "id": format!("{}:invented", ids[0]), "text": "Still running."
+    }));
+    assert!(error && said.contains("nothing posted"), "{said}");
+    for (i, id) in [&ids[0], &ids[1], &ids[0]].into_iter().enumerate() {
+        let (said, error) = lead.tool(&json!({
+            "op": "answer", "message": reference, "room": source, "id": id,
+            "text": "Still running."
+        }));
+        assert!(!error && said.contains("follow-up"), "{said}");
+        assert_eq!(said.contains("already posted"), i == 2, "{said}");
+    }
+    let updates = |room| {
+        fake.bot_messages(room)
+            .iter()
+            .filter(|post| post["content"] == "Still running.")
+            .count()
+    };
+    assert_eq!(updates(&source), 2);
+    assert_eq!(updates(CH), 0);
+    assert!(hub.stop().success());
+}
+
 /// With `answers = "tool"` the `answer` call follows the thread started from the request, like an
 /// automatic answer: posted there without a reference, and the owed reply settles.
 #[test]

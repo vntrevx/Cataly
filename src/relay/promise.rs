@@ -20,7 +20,7 @@ use crate::jobs::event::{Emit, EventKind, Severity, one_line};
 use crate::log;
 use crate::store::coord::{CoordDone, CoordWrite, Doc, PROMISE};
 use crate::store::promise::PostedPart;
-use crate::store::relay::RelayWrite;
+use crate::store::relay::{RelayDone, RelayWrite};
 use crate::store::{Reads, Store};
 use crate::sys::now_ms;
 
@@ -441,7 +441,11 @@ enum Step {
     Wait,
     Done,
     Save,
-    Wake(String, bool),
+    Wake {
+        why: String,
+        again: bool,
+        slot: String,
+    },
 }
 
 async fn check(store: &Store, jobs: &Jobs, now: i64) -> Result<(), String> {
@@ -463,11 +467,26 @@ async fn check(store: &Store, jobs: &Jobs, now: i64) -> Result<(), String> {
             Step::Save => {
                 replace(store, PROMISE, doc, Some(&kept)).await?;
             }
-            Step::Wake(why, again) => {
+            Step::Wake { why, again, slot } => {
                 let a = &kept.anchor;
+                // As with a timer, renew retention before dropping the watch's protection.
+                // A receipt can outlive a request that is no longer answerable.
+                let keep = RelayWrite::Keep {
+                    relay: a.relay.clone(),
+                    room: a.room.clone(),
+                    message: a.message.clone(),
+                };
+                if store.relay(keep).await.map_err(|e| e.to_string())? != RelayDone::Kept(true) {
+                    replace(store, PROMISE, doc, None).await?;
+                    continue;
+                }
+                // Use the same ID if the event is stored but saving the watch's next state
+                // fails. Each repeat period gets its own outbox identity.
+                let id = format!("promise:{}:{}:{slot}", a.at_ms, a.id);
                 let event = Emit::new(EventKind::PromiseDue, Severity::Attention, true, &doc.id)
                     .with("answers", origin_id(&a.relay, &a.room, &a.message))
                     .with("room", &a.destination)
+                    .with("id", id)
                     .with("set", when(a.at_ms))
                     .with("said", one_line(&kept.said, 160))
                     .with("why", &why);
@@ -528,10 +547,11 @@ async fn step(store: &Store, kept: &mut Kept, now: i64) -> Result<Step, String> 
             Ok(if followed(store, a, id, None).await?.is_some() {
                 Step::Done
             } else {
-                Step::Wake(
-                    format!("no follow-up in the same room by {}", when(*at)),
-                    false,
-                )
+                Step::Wake {
+                    why: format!("no follow-up in the same room by {}", when(*at)),
+                    again: false,
+                    slot: format!("by:{at}"),
+                }
             })
         }
         Schedule::By { .. } => Ok(Step::Wait),
@@ -560,6 +580,7 @@ async fn step(store: &Store, kept: &mut Kept, now: i64) -> Result<Step, String> 
             }
             *missed += 1;
             // Move by periods, but never replay each missed interval after downtime.
+            let slot = format!("every:{due}");
             let wait = due.saturating_add(GRACE_MS);
             let spans = now
                 .saturating_sub(wait)
@@ -567,8 +588,16 @@ async fn step(store: &Store, kept: &mut Kept, now: i64) -> Result<Step, String> 
                 .saturating_add(1);
             *due = due.saturating_add(period.saturating_mul(spans));
             let again = *missed < MISSED_MAX;
-            Ok(Step::Wake(if again { "a promised update period passed with nothing posted" }
-                else { "a second update period passed with nothing posted; this repeat is no longer watched" }.into(), again))
+            let why = if again {
+                "a promised update period passed with nothing posted"
+            } else {
+                "a second update period passed with nothing posted; this repeat is no longer watched"
+            };
+            Ok(Step::Wake {
+                why: why.into(),
+                again,
+                slot,
+            })
         }
         Schedule::When { key, told } => when_step(store, a, key, told, now).await,
     }
@@ -604,10 +633,12 @@ async fn when_step(
         return Ok(if followed(store, a, a.id, None).await?.is_some() {
             Step::Save
         } else {
-            Step::Wake(
-                "no work session linked yet and the room has had no follow-up for an hour".into(),
-                true,
-            )
+            Step::Wake {
+                why: "no work session linked yet and the room has had no follow-up for an hour"
+                    .into(),
+                again: true,
+                slot: "when:check".into(),
+            }
         });
     };
     let since = a.at_ms;
@@ -629,14 +660,15 @@ async fn when_step(
         return Ok(if followed(store, a, a.id, Some(at)).await?.is_some() {
             Step::Done
         } else {
-            Step::Wake(
-                format!(
+            Step::Wake {
+                why: format!(
                     "work session {} reported or ended ({how}) at {}, with no follow-up",
                     key.as_deref().unwrap_or_default(),
                     when(at)
                 ),
-                false,
-            )
+                again: false,
+                slot: "when:report".into(),
+            }
         });
     }
     Ok(if now.saturating_sub(a.at_ms) >= WATCH_MS {

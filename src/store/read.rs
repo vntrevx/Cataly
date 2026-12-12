@@ -116,28 +116,23 @@ impl Reads {
         Ok(events)
     }
 
-    /// Whether a `timer.fired` event of timer `name`, set at `set_ms`, named the answer ID `id` for
-    /// the owner message `reference`. Only events since the timer was set are read.
-    pub(crate) fn timer_occurrence(
+    /// Whether a due event named the answer ID for this owner message. Only events since the
+    /// timer was set or the promising answer posted are read.
+    pub(crate) fn answer_occurrence(
         &self,
-        name: &str,
-        set_ms: i64,
+        kind: crate::jobs::event::EventKind,
+        since_ms: i64,
+        subject: Option<&str>,
         id: &str,
         reference: &str,
     ) -> rusqlite::Result<bool> {
         self.0
             .prepare_cached(
-                "SELECT 1 FROM events WHERE at_ms >= ?1 AND kind = ?2 AND subject = ?3 \
+                "SELECT 1 FROM events WHERE at_ms >= ?1 AND kind = ?2 AND (?3 IS NULL OR subject = ?3) \
                  AND CASE WHEN json_valid(fields) THEN json_extract(fields, '$.id') = ?4 \
                  AND json_extract(fields, '$.answers') = ?5 END LIMIT 1",
             )?
-            .exists(params![
-                set_ms,
-                crate::jobs::event::EventKind::TimerFired.name(),
-                name,
-                id,
-                reference
-            ])
+            .exists(params![since_ms, kind.name(), subject, id, reference])
     }
 
     /// The first report, submission or end of the named work session since the promise.
