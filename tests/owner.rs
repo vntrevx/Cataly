@@ -471,6 +471,23 @@ fn assert_quota_identity_private(serialized: &str) {
     }
 }
 
+/// The usage fixture names each account by (provider, email, ID, per cent of its one limit).
+#[cfg(unix)]
+fn quota_account_reports(all: &[(&str, &str, &str, u32)], dropped: &Value, reset: i64) -> String {
+    let reports: Vec<Value> = all
+        .iter()
+        .map(|(provider, email, account_id, used)| {
+            json!({ "provider": provider, "fetchedAt": now_ms(),
+                    "metadata": { "email": email, "accountId": account_id },
+                    "limits": [{ "id": "five", "label": "5h", "resetsAt": reset,
+                                 "amount": { "used": used, "limit": 100, "unit": "percent" } }] })
+        })
+        .collect();
+    json!({ "generatedAt": now_ms(), "reports": reports, "accountsWithoutUsage": [],
+            "disabledCredentials": dropped, "capacity": {} })
+    .to_string()
+}
+
 /// Two accounts of one provider: an alert names its account by its `[ops.accounts]` name, else by
 /// a neutral ordinal, also when OMP lists the accounts the other way round. An unnamed dropped
 /// login or a provider's sole live account keeps the provider name alone.
@@ -484,22 +501,7 @@ fn quota_alerts_name_the_account_of_a_provider_with_several() {
             .to_string()
     });
     let later = now_ms() + 3_600_000;
-    // (provider, email, account ID, per cent used of its one limit)
-    let with_dropped = |all: &[(&str, &str, &str, u32)], dropped: Value| {
-        let reports: Vec<Value> = all
-            .iter()
-            .map(|(provider, email, account_id, used)| {
-                json!({ "provider": provider, "fetchedAt": now_ms(),
-                        "metadata": { "email": email, "accountId": account_id },
-                        "limits": [{ "id": "five", "label": "5h", "resetsAt": later,
-                                     "amount": { "used": used, "limit": 100, "unit": "percent" } }] })
-            })
-            .collect();
-        json!({ "generatedAt": now_ms(), "reports": reports, "accountsWithoutUsage": [],
-                "disabledCredentials": dropped, "capacity": {} })
-        .to_string()
-    };
-    let reports = |all: &[(&str, &str, &str, u32)]| with_dropped(all, json!([]));
+    let reports = |all: &[(&str, &str, &str, u32)]| quota_account_reports(all, &json!([]), later);
     let calm = [
         ("acme", "me.first@example.com", "first-account", 10),
         ("acme", "me.second@example.com", "second-account", 10),
@@ -544,7 +546,11 @@ fn quota_alerts_name_the_account_of_a_provider_with_several() {
         { "id": 9, "provider": "solo", "type": "oauth", "accountId": "disabled-team-account",
           "cause": "oauth refresh failed", "disabledAtMs": now_ms() - 60_000 }
     ]);
-    hub.fixture("omp", "usage.json", Some(&with_dropped(&calm, dropped)));
+    hub.fixture(
+        "omp",
+        "usage.json",
+        Some(&quota_account_reports(&calm, &dropped, later)),
+    );
     let events = hub.run_job("q");
     let mut texts: Vec<&str> = events
         .iter()
