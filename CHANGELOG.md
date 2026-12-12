@@ -7,15 +7,16 @@
 - The ops panel tells apart several accounts of one provider, such as two Claude subscriptions.
   Each account gets its own usage line, and the usage details, the amber reason and the quota
   alerts name it beside the provider: `anthropic (private2)`. The name is the account's
-  `[ops.accounts]` entry (matched by email or OMP's account ID without regard to case), else `#`
-  and its place in OMP's list. A configured name follows its account when
+  `[ops.accounts]` entry (matched by email without regard to case, then by the exact OMP account
+  ID), else `#` and its place in OMP's list. A configured name follows its account when
   OMP lists the accounts in another order. A provider with one account shows as before. Quota
   events gain `account_name` and `provider_account` fields; the default wording names the
   provider as `provider_account`. `quota.login_expired` uses the dropped login's configured name
   beside several reported accounts or beside one it is not of, and shows only the provider
   otherwise. Cataly does not publish the email or account ID reported by OMP.
-  0.2.15 and earlier refuse a config with `[ops.accounts]` (an unknown setting) and a template
+  0.2.16 and earlier refuse a config with `[ops.accounts]` (an unknown setting) and a template
   that names either field.
+
 ### Fixes
 
 - Accept `수퍼킷` and `수퍼키트` in standalone Superkit requests. The owner's words must
