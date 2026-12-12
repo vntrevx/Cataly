@@ -110,7 +110,8 @@ how to undo it.
   for your chat or `[work]` for work sessions. See [configuration](docs/config.md).
 - Installing starts nothing and writes no configuration. `cataly setup` shows a
   summary and changes nothing until you say yes.
-- Voice calls use your OpenAI or Gemini key. Setup shows the daily limits before you apply.
+- Voice calls use your OpenAI or Gemini key, or your signed-in Codex subscription with voice
+  access. [Voice setup](docs/config.md#voice) shows the daily limits before you apply.
 
 ## What Cataly does not do
 

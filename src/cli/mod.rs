@@ -832,7 +832,12 @@ fn voice_reply(hub: &mut Client, p: &Parsed, as_json: bool) -> Result<(), Failur
         CALL_TIMEOUT,
     )?;
     show(reply, as_json, |v: Value| {
-        out::line(&format!("reply queued for {}", lead::text(&v, "request")));
+        let action = if v.get("posted").and_then(Value::as_bool) == Some(true) {
+            "posted"
+        } else {
+            "queued"
+        };
+        out::line(&format!("reply {action} for {}", lead::text(&v, "request")));
     })
 }
 

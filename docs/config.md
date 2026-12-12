@@ -99,7 +99,7 @@ trimmed, must not be empty). Default locations, next to the config file:
 | Discord bot token | `secrets/discord-token` | `[discord] token_file` |
 | Telegram bot token | `secrets/telegram-token` | `[telegram] token_file` |
 | Slack tokens, one per line: `app=xapp-…` and `api=xoxb-…` | `secrets/slack-tokens` | `[slack] token_file` |
-| Voice provider key | `secrets/voice-key` | `[voice] key_file` |
+| Voice provider key (OpenAI or Gemini API only) | `secrets/voice-key` | `[voice] key_file` |
 | Twilio account, lines `account_sid=AC…` and `auth_token=…` | `secrets/twilio` | `[phone] twilio_file` |
 | 한국AI통신 account, lines `account_id=…` and `api_key=…` | `secrets/koreaaitel` | `[phone] koreaaitel_file` |
 | Phone-call OpenAI key | `secrets/phone-key` | `[phone] key_file` |
@@ -158,7 +158,7 @@ Then the defaults, each applied only where the config says nothing yet:
 | Home backup | to `<gh login>/cataly-home`, private, created if absent, when `gh` is logged in (see [Home backup](#home-backup)) | `--backup on\|off`, `--backup-repo owner/name` |
 | Jobs | `[jobs.health]` and `[jobs.pressure]` with their defaults, notices to `#cataly-ops`, unless a job of that kind exists | |
 | Service | the user service, enabled and started (see [`cataly service enable`](#cataly-service-enable)); only for an installed release, and not once you turned it off (`[setup] service = false`) | `--service on\|off` |
-| Voice | on for a first Discord setup with a private OpenAI key file; otherwise text chat works without voice. Voice runs on OpenAI's GPT-Live, or Google's Gemini Live with `--voice-provider gemini`. Existing installations keep their setting. `--voice off` saves the opt-out and keeps the other keys. See [Voice](#voice). | `--voice on\|off`, `--voice-provider openai\|gemini`, `--voice-channel <id\|name>`, `--voice-daily-minutes <n>`, `--voice-cap-usd <usd>`, `--voice-key-file <path>` |
+| Voice | on for a first Discord setup with a private OpenAI key file; otherwise text chat works without voice. Choose OpenAI GPT-Live, Gemini Live, or signed-in Codex subscription voice. Existing installations keep their setting. `--voice off` saves the opt-out and keeps the other keys. See [Voice](#voice). | `--voice on\|off`, `--voice-provider openai\|gemini\|codex`, `--voice-channel <id\|name>`, `--voice-daily-minutes <n>`, `--voice-cap-usd <usd>` (API only), `--voice-key-file <path>` (API only) |
 
 Setup then shows one short summary (a `+` marks what this run changes; it also shows whether
 browser and computer use are on, from `[cataly] eval` and `[work] eval`) and asks once; nothing
@@ -651,17 +651,17 @@ facts = true
 
 `[voice]` is the Discord voice assistant. It is off unless `enabled = true`; while off, its other
 keys are not read, but a key that is not in the table below is an error at load time either way.
-When enabled, a missing or invalid voice key turns voice off and names the
+When enabled, a missing or invalid setting turns voice off and names the
 field, but the rest of the configuration still applies. A build without the `voice` feature refuses
 `enabled = true` the same way. Voice also needs `[discord] guild` and `[discord] owner`.
 
-The bot joins `voice_channel` when you join it and leaves when you leave. At hub start, after
-an update, or after you ask Cataly to restart voice, it joins only if the Gateway shows you there; otherwise
-it waits for you. Silence closes only the paid provider session: while you remain in the channel,
-the bot stays connected so your next speech can wake it. Holds and minute and spending caps still
-govern whether a paid session can start.
+For `openai` and `gemini`, the bot joins `voice_channel` when you join it and leaves when you leave.
+At hub start, after an update, or after you ask Cataly to restart voice, it joins only if the Gateway
+shows you there; otherwise it waits for you. Silence closes only the paid provider session: while
+you remain in the channel, the bot stays connected so your next speech can wake it. Holds and minute
+and spending caps still govern whether a paid session can start.
 
-Two providers can carry the call, chosen with `provider`:
+Three providers can carry the call, chosen with `provider`:
 
 - `openai` (the default): OpenAI's GPT-Live. The speech model hands facts, status and work to a
   backend model (`backend_model`), which calls the tools. Speech is billed by the minute; the
@@ -674,8 +674,26 @@ Two providers can carry the call, chosen with `provider`:
   connection without a break, and a sliding context window lets a call outlast Gemini's
   15-minute audio session limit. Gemini runs over `websocket` only. The key in `key_file` is a
   Gemini API key from Google AI Studio.
+- `codex`: signed-in Codex subscription voice on Linux and macOS. Speech is realtime over WebRTC at the fixed
+  ChatGPT Codex endpoint. The default voice is `cove`. Sign in to the Codex CLI with your ChatGPT
+  account (`codex login`, not API-key login) as the OS user that runs the hub. Cataly uses the
+  managed login at call start; do not copy credentials into Cataly, Discord, or a key file.
+  Signing in does not grant realtime entitlement. A rejected or unavailable subscription call
+  does not retry on an API key. Cataly applies the local daily and total minute limits but does
+  not estimate USD; the account's own entitlements and usage limits also apply.
 
-Keys only one provider takes are an error with the other: `backend_model`, `backend_prices`,
+**Using Codex subscription voice.** As the configured Discord owner, join the configured voice
+channel and send `/voice start` in the configured text channel for conversation, briefings, and Q&A. When
+available, ask for a live briefing on work status. Send `/voice start work` instead to let the
+call send spoken instructions to the existing Cataly lead. Start an instruction with
+“Cataly task” or “카탈리 작업 지시,” followed by the work itself. Cataly accepts the task only when
+the delegation matches the completed transcript of that utterance. No extra text confirmation
+is needed for dispatch. Speech cannot grant work approvals that require written confirmation.
+Work results follow Cataly's normal Discord text route; subscription voice does not read them back
+automatically. `/voice stop`, loss of the owner's presence, or another participant joining ends the
+call. The bot does not start a subscription call on voice-channel join alone.
+
+Keys only one API provider takes are an error with the other: `backend_model`, `backend_prices`,
 `reasoning_effort`, `delegation` and `speech_price_per_minute` are OpenAI's, `live_prices` is
 Gemini's.
 
@@ -689,14 +707,18 @@ say. The key in `key_file` is the gateway's key. Gemini model names take no `pro
 With a gateway `api_base`, the key and the voice transcript (up to 6000 characters, in the first
 backend request of each delegation) go to that third party.
 
-When the key is ready, the first Discord setup previews the call costs and enables voice when
-you apply the changes. `cataly setup --voice on` does the same for an existing installation.
-Both fill only missing keys; a later run changes only what a voice flag names:
+When an API key is ready, the first Discord setup previews the call costs and enables voice when
+you apply the changes. `cataly setup --voice on` does the same for an existing installation. Use
+`cataly setup --voice on --voice-provider codex` to select the subscription explicitly. Setup
+previews the login requirement and local minute limits for Codex; it does not open a provider call
+or verify the account's entitlement. Setup fills only missing keys unless you change providers;
+a later run changes only what a voice flag names:
 
-- `provider`: `gemini` with `--voice-provider gemini`; OpenAI otherwise. Naming the other provider
-  while voice is on (`--voice-provider openai|gemini`) replaces the models, voice and prices with
-  that provider's starting values and removes the keys only the old provider takes, `api_base`
-  included; channels, caps and the key file stay.
+- `provider`: the file's current provider, or `openai` if not set. Naming another provider while
+  voice is on (`--voice-provider openai|gemini|codex`) keeps channels and local minute limits,
+  replaces provider defaults and removes incompatible settings, including `api_base`. A switch
+  between OpenAI and Gemini keeps the USD cap and key file path; a switch to Codex removes those
+  settings but does not delete any key file on disk.
 - `voice_channel`: the voice channel `--voice-channel <id|name>` names (a name that does not exist
   is created), else the server's only voice channel, else the one named `General` or `일반`, else a
   voice channel `Cataly`, found or created.
@@ -715,17 +737,18 @@ Both fill only missing keys; a later run changes only what a voice flag names:
   The prices only feed the spending cap's estimate, and they are yours to check and correct in
   the file.
 - `zone`: the system's time zone.
-- `daily_minutes = 30` and `spending_cap_usd = 3.0`, or what `--voice-daily-minutes` and
-  `--voice-cap-usd` say.
-- `key_file`: the file `--voice-key-file` names, else `secrets/voice-key` when it exists. Cataly
-  does not look for a key OMP stores: OMP keeps provider keys in its own credential store and has
-  no public command that names a key file without reading the key. If the default key is missing,
-  first setup leaves voice off and finishes the rest. Save the key (`chmod 600`), then run
-  `cataly setup --voice on`. Explicitly enabling voice without a private key stops setup.
+- `daily_minutes = 30`, or what `--voice-daily-minutes` says. For API providers only,
+  `spending_cap_usd = 3.0` unless `--voice-cap-usd` says otherwise.
+- `key_file` (API providers only): the file `--voice-key-file` names, else `secrets/voice-key` when
+  it exists. Cataly does not look for a key OMP stores: OMP keeps provider keys in its own credential
+  store and has no public command that names a key file without reading the key. If the default key
+  is missing, first setup leaves API voice off and finishes the rest. Save the key (`chmod 600`),
+  then run `cataly setup --voice on`. Explicitly enabling an API provider without a private key stops
+  setup.
 
-The summary says plainly that calls cost money on your OpenAI or Gemini key and shows the caps. On
-yes setup creates the voice channel if one is to be made, checks that voice would start with what
-it wrote, and asks a running hub to reload.
+The summary distinguishes API billing from signed-in Codex usage and shows the applicable caps. On
+yes setup creates the voice channel if one is to be made, validates what it wrote, and asks a running
+hub to reload.
 
 Before it enables voice (or moves it with `--voice-channel`), setup reads the bot's permissions
 in the chosen voice channel: its roles, then the channel's overwrites. An overwrite may grant
@@ -737,17 +760,17 @@ updates its role's permissions).
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
 | `enabled` | boolean | `false` | | Turns voice on. |
-| `provider` | string | `"openai"` | `openai`, `gemini` | Who runs the speech session. |
+| `provider` | string | `"openai"` | `openai`, `gemini`, `codex` | Who runs the speech session. |
 | `voice_channel` | string | **required** | Discord ID | Voice channel to join while you are there. |
 | `text_channel` | string | **required** | Discord ID | Text channel for the call's text. |
-| `speech_model` | string | **required** | 1–64 letters, digits, `.`, `-`, `_`; with OpenAI also `provider/model` | Realtime speech model. |
+| `speech_model` | string | **required** with OpenAI and Gemini | 1–64 letters, digits, `.`, `-`, `_`; with OpenAI also `provider/model` | Realtime speech model (API only). |
 | `backend_model` | string | **required** with OpenAI | as `speech_model` | Model that answers (OpenAI only). |
-| `summary_model` | string | **required** | as `speech_model` | Model that summarises. |
-| `voice` | string | **required** | 1–64 letters, digits, `.`, `-`, `_` | Voice name. |
+| `summary_model` | string | **required** with OpenAI and Gemini | as `speech_model` | Model that summarises (API only). |
+| `voice` | string | `"cove"` with Codex; **required** with OpenAI and Gemini | 1–64 letters, digits, `.`, `-`, `_` | Voice name. |
 | `backend_prices` | table | **required** with OpenAI | `input`, `cached_input`, `cache_write`, `output`: USD per million tokens, 0 or more, all required | Prices of the backend model, for the spending cap (OpenAI only). |
 | `live_prices` | table | **required** with Gemini | `text_input`, `audio_input`, `text_output`, `audio_output`: USD per million tokens, 0 or more, all required | Prices of the speech model's tokens, for the spending cap (Gemini only). |
-| `summary_prices` | table | **required** | `input`, `cached_input`, `cache_write`, `output` as above | Prices of the summary model. |
-| `search_price` | number | **required** | USD, 0 or more | Price of one web search (with Gemini, of one Google Search query). |
+| `summary_prices` | table | **required** with OpenAI and Gemini | `input`, `cached_input`, `cache_write`, `output` as above | Prices of the summary model (API only). |
+| `search_price` | number | **required** with OpenAI and Gemini | USD, 0 or more | Price of one web search (with Gemini, of one Google Search query; API only). |
 | `speech_price_per_minute` | number | none | USD, 0 or more | Price of speech per minute (OpenAI only). |
 | `reasoning_effort` | string | `"low"` | `minimal`, `low`, `medium`, `high` | Reasoning effort of the backend model (OpenAI only). |
 | `delegation` | string | `"responses"` | `responses`, `client` | Who runs the backend model: GPT-Live (`responses`), or voice itself (`client`, for gateways such as Vercel AI Gateway). OpenAI only. |
@@ -755,12 +778,24 @@ updates its role's permissions).
 | `zone` | string | `"UTC"` | IANA zone | Time zone for the daily cap. |
 | `daily_minutes` | integer | `30` | 1–1440 | Call minutes per day. |
 | `total_minutes` | integer | `0` (no total cap) | 0–4294967295 | Call minutes in all. |
-| `spending_cap_usd` | number | `3.0` | above 0 | Spending cap. |
-| `idle_close_seconds` | integer | `120` | 1–3600 | Close the paid session after this much silence, staying in Discord while you are there so speech can wake it. |
+| `spending_cap_usd` | number | `3.0` | above 0 | Spending cap (API only). |
+| `idle_close_seconds` | integer | `120` | 1–3600 | Close the provider session after this much silence. In API modes the bot stays in Discord while you are there so speech can wake it. |
 | `wake_dbfs` | number | `-45.0` | between -120 and 0, exclusive | Sound level that counts as speech. |
-| `transport` | string | `"websocket"` | `websocket`, `webrtc` (OpenAI only) | Connection to the speech provider. |
-| `api_base` | string | `"https://api.openai.com"`, with Gemini `"https://generativelanguage.googleapis.com"` | URL | Speech provider address. |
-| `key_file` | string | `secrets/voice-key` | absolute path | Provider key file. |
+| `transport` | string | `"webrtc"` with Codex, `"websocket"` otherwise | OpenAI: `websocket` or `webrtc`; Gemini: `websocket` only; Codex: `webrtc` only | Connection to the speech provider. |
+| `api_base` | string | `"https://api.openai.com"`, with Gemini `"https://generativelanguage.googleapis.com"` | URL | Speech provider address (API only). |
+| `key_file` | string | `secrets/voice-key` | absolute path | Provider key file (API only). |
+
+For signed-in Codex, a minimal `[voice]` section (in addition to the Discord settings) is:
+
+```toml
+[voice]
+enabled = true
+provider = "codex"
+voice_channel = "100000000000000020"
+text_channel = "100000000000000010"
+```
+
+For Gemini Live:
 
 ```toml
 [voice]

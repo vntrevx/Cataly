@@ -904,7 +904,7 @@ fn first_discord_setup_with_tuning_and_no_default_key_finishes_text_setup() {
     for (flags, expected) in [
         (
             &["--voice-provider", "bard"][..],
-            "expected openai or gemini",
+            "expected openai, gemini or codex",
         ),
         (&["--voice-daily-minutes", "0"][..], "expected 1-1440"),
         (&["--voice-cap-usd", "NaN"][..], "expected USD above 0"),
@@ -1091,7 +1091,10 @@ fn voice_provider_gemini_and_back() {
 
     let (ok, _, stderr) = run_with(&hub, &base, &["--voice", "on", "--voice-provider", "bard"]);
     assert!(!ok);
-    assert!(stderr.contains("expected openai or gemini"), "{stderr}");
+    assert!(
+        stderr.contains("expected openai, gemini or codex"),
+        "{stderr}"
+    );
 
     let (ok, done, stderr) = run_with(
         &hub,
