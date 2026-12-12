@@ -1250,6 +1250,8 @@ forgets it. A message that could not be posted or edited is tried again a minute
 post whose outcome is unknown, the hub looks for it among the bot's messages in the room (by the
 key on their last line), reading the history back to when it was sent, up to 2000 messages,
 before posting again; a history it cannot read, or not that far back, is never taken for absence.
+A post in doubt sent by another bot account (the token now names another bot) is held, not posted
+again; closing it leaves that post, if any, to you.
 A board in a thread Discord archived is opened again to edit or delete its messages. Changing
 `destination` moves each open decision's message to the new room at its next change; while the
 bot may not reach the previous room, the move waits (`decisions` says why), and a previous room
@@ -1264,9 +1266,9 @@ watched, changed or deleted, and `decision.close` refuses; turning it on again p
 With the board on, the ops panel's 👥 line shows the open decisions beside the unanswered
 messages (`결정 대기 2`, `Open decisions 2`).
 
-Compatibility: 0.2.15 and earlier refuse a config with `[decisions]` (unknown setting). They
-read a store with open decisions as before; the board's records stay unused until this version
-runs again.
+Compatibility: 0.2.16 and earlier refuse a config with `[decisions]` (unknown setting), so remove
+it before rolling back. They read a store with open decisions as before; the board's records stay
+unused until this version runs again.
 
 ---
 

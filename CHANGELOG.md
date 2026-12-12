@@ -11,7 +11,8 @@
   decisions are kept in the store across restarts. The hub never closes one itself: when the owner
   writes where a decision was asked, its message is marked and Cataly gets one quiet
   `decision.replied` event. The ops panel shows the open count while the board is on. Discord
-  only; off by default. 0.2.15 and earlier refuse a config with `[decisions]`.
+  only; off by default. 0.2.16 and earlier refuse a config with `[decisions]`: remove it before
+  rolling back.
 
 ## 0.2.16 (2026-12-11)
 

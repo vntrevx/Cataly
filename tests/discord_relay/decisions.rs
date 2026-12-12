@@ -470,3 +470,86 @@ fn the_board_follows_its_room_and_rests_while_off() {
     );
     assert!(hub.stop().success());
 }
+
+/// A board moved away and back within Discord's nonce window posts a new message in the first
+/// room again, not one Discord answers with the message deleted there by the first move.
+#[test]
+fn a_board_moved_away_and_back_shows_the_decision_again() {
+    let fake = FakeDiscord::start();
+    let mut hub = board_hub(&fake, Some(BOARD));
+    hub.start();
+    ready(&hub);
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    open_ok(&mut lead, "db", "Pick a database", "SQLite or Postgres");
+    let first = shown(&fake, BOARD);
+    assert_eq!(first.len(), 1, "{first:?}");
+    reload(&hub, Some(BOARD_THREAD));
+    open_ok(&mut lead, "db", "Pick a database", "In the thread now");
+    assert_eq!(shown(&fake, BOARD), Vec::new());
+    assert_eq!(shown(&fake, BOARD_THREAD).len(), 1);
+    reload(&hub, Some(BOARD));
+    open_ok(&mut lead, "db", "Pick a database", "Back in the channel");
+    assert_eq!(shown(&fake, BOARD_THREAD), Vec::new());
+    let back = shown(&fake, BOARD);
+    assert_eq!(back.len(), 1, "{back:?}");
+    assert_ne!(back[0].0, first[0].0, "a new message, not the deleted one");
+    assert!(back[0].1.contains("Back in the channel"), "{back:?}");
+    // The message the board records is the one shown: closing deletes it.
+    let said = op(&mut lead, &json!({ "op": "decision.close", "key": "db" }));
+    assert!(said.contains("closed"), "{said}");
+    assert_eq!(shown(&fake, BOARD), Vec::new());
+    assert!(hub.stop().success());
+}
+
+/// A create in doubt sent by one bot account is held, not posted again, once the token names
+/// another bot: the new account cannot see whether the first one's post is there. Closing it
+/// forgets it and says the post may be left.
+#[test]
+fn a_post_in_doubt_is_held_after_the_bot_account_changes() {
+    let fake = FakeDiscord::start();
+    let mut hub = board_hub(&fake, Some(BOARD));
+    hub.start();
+    ready(&hub);
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    // The create lands but its outcome is unknown; reading the history is refused, so the pass
+    // that looks for it fails and waits a minute: none resolves it before the account changes.
+    let history = format!("/channels/{BOARD}/messages");
+    fake.fail_reads(&history, 403);
+    fake.script_in(BOARD, &[500, 500, 500, 500]);
+    let (said, error) = open(&mut lead, "db", "Pick a database", "SQLite or Postgres");
+    assert!(error && said.contains("may have been posted"), "{said}");
+    assert_eq!(shown(&fake, BOARD).len(), 1);
+    hub.until(WAIT, || {
+        list(&mut lead).contains("last try: HTTP 403").then_some(())
+    });
+    // Another bot's token; the history reads again.
+    fake.set_bot("500000000000000099");
+    std::fs::write(hub.root.join("token"), "other-bot-token").unwrap();
+    fake.allow_reads(&history);
+    let creates = fake.calls("POST", &history).len();
+    let (said, error) = open(
+        &mut lead,
+        "db",
+        "Pick a database",
+        "Still SQLite or Postgres",
+    );
+    assert!(
+        error && said.contains("another bot account") && said.contains("held"),
+        "{said}"
+    );
+    assert_eq!(
+        fake.calls("POST", &history).len(),
+        creates,
+        "not posted again"
+    );
+    let listed = list(&mut lead);
+    assert!(listed.contains("in doubt"), "{listed}");
+    let said = op(&mut lead, &json!({ "op": "decision.close", "key": "db" }));
+    assert!(
+        said.contains("decision db closed") && said.contains("could not be reached"),
+        "{said}"
+    );
+    assert_eq!(fake.calls("DELETE", "/messages/").len(), 0);
+    assert_eq!(fake.calls("POST", &history).len(), creates);
+    assert!(hub.stop().success());
+}

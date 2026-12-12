@@ -81,6 +81,10 @@ struct Decision {
     /// A create was sent at `tried_ms` whose outcome is not known yet.
     #[serde(default)]
     doubt: bool,
+    /// The bot account that sent the last create: a create in doubt is looked for only among its
+    /// messages, so another account holds it rather than posting it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bot: Option<String>,
     #[serde(default)]
     tried_ms: i64,
     /// The message does not show the decision as stored yet.
@@ -528,6 +532,7 @@ impl Decisions {
             channel: prior.as_ref().and_then(|p| p.channel.clone()),
             posted: prior.as_ref().and_then(|p| p.posted.clone()),
             doubt: prior.as_ref().is_some_and(|p| p.doubt),
+            bot: prior.as_ref().and_then(|p| p.bot.clone()),
             tried_ms: prior.as_ref().map_or(0, |p| p.tried_ms),
             stale: true,
             creates: prior.as_ref().map_or(0, |p| p.creates),
@@ -659,6 +664,18 @@ impl Decisions {
         d: &Decision,
     ) -> Result<Option<String>, Failed> {
         let bot = rest.bot_id().await?;
+        if let Some(sent) = d.bot.as_deref().filter(|sent| *sent != bot.to_string()) {
+            // Its post may be there under the other account, which this one cannot tell: held
+            // rather than taken for absence, like a room the bot may not reach.
+            return Err(Failed {
+                closed: true,
+                gone: false,
+                why: format!(
+                    "its post in doubt was sent by another bot account ({sent}), not this one \
+                     ({bot}); it is held, and closing it leaves that post, if any, to you"
+                ),
+            });
+        }
         let floor = d.tried_ms - SKEW_MS;
         let mut before = None;
         for _ in 0..PAGES {
@@ -743,6 +760,9 @@ impl Decisions {
             d.channel = None;
             d.posted = None;
             d.doubt = false;
+            // A fresh nonce: going back to a room within Discord's nonce window must not get the
+            // message deleted there before.
+            d.creates = d.creates.saturating_add(1);
             self.save(d).await?;
         }
         if d.doubt {
@@ -776,6 +796,7 @@ impl Decisions {
             }
         }
         d.channel = Some(here);
+        d.bot = Some(rest.bot_id().await?.to_string());
         d.doubt = true;
         d.tried_ms = now_ms();
         self.save(d).await?;
@@ -937,6 +958,7 @@ mod tests {
             channel: None,
             posted: None,
             doubt: false,
+            bot: None,
             tried_ms: 0,
             stale: true,
             creates: 0,

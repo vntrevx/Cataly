@@ -135,6 +135,9 @@ struct State {
     hold_thread_starts: bool,
     /// Channels whose message edits answer Unknown Message for a message not in their history.
     strict_edits: HashSet<String>,
+    /// The bot account the token now names, when not [`BOT`]: its ID, and the author of messages
+    /// it creates.
+    bot: Option<String>,
     /// Setup: forums cannot be made (a server without them).
     no_forums: bool,
     /// Attachments served at `GET /files/<name>`, as the CDN would.
@@ -260,6 +263,12 @@ impl FakeDiscord {
             .unwrap()
             .strict_edits
             .insert(channel.into());
+    }
+
+    /// From now on the token names another bot account `id`: `users/@me` answers it and it authors
+    /// the messages created, as after a token of another bot is set up.
+    pub fn set_bot(&self, id: &str) {
+        self.state.lock().unwrap().bot = Some(id.into());
     }
 
     /// Archives a thread, as Discord does after its inactivity period; a message sent there opens
@@ -904,7 +913,7 @@ fn bot_profile(s: &mut State, method: &str, body: &Value) -> Response<Full<Bytes
     let hash = |f: &str| s.profile.get(f).map(|(h, _)| h.clone());
     reply(
         200,
-        &json!({"id": BOT, "username": "fake-bot", "bot": true,
+        &json!({"id": s.bot.as_deref().unwrap_or(BOT), "username": "fake-bot", "bot": true,
             "avatar": hash("avatar"), "banner": hash("banner")}),
     )
 }
@@ -1542,7 +1551,7 @@ fn create(s: &mut State, id: &str, body: &Value) -> Response<Full<Bytes>> {
         s.nonces.insert(nonce_key, message);
     }
     let mut created = json!({ "id": message.to_string(), "channel_id": id, "content": body["content"],
-                "author": {"id": BOT, "bot": true}, "type": 0, "components": body["components"],
+                "author": {"id": s.bot.as_deref().unwrap_or(BOT), "bot": true}, "type": 0, "components": body["components"],
                 "embeds": body["embeds"], "attachments": body["attachments"],
                 "flags": body["flags"].as_u64().unwrap_or(0) });
     if let Some(r) = &reference {
