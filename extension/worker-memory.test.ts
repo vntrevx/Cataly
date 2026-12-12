@@ -42,7 +42,8 @@ function fixture(role: "source" | "sink") {
 	pi.inventory.push(...["retain", "learn", "eval"].map(name => ({ name, sourceInfo: { source: "builtin" } })));
 	const timers: (() => void)[] = [];
 	const frames: Frame[] = [];
-	const status = { backend: "mnemopi", active: true, writable: true, scope: "per-project", retainBank: bankName, database: bank };
+	const status = { backend: "mnemopi", active: true, writable: true, searchable: true, scope: "per-project",
+		retainBank: bankName, recallBanks: [bankName], database: bank };
 	const state = { idle: true, running: [] as string[], saves: 0, fail: false };
 	const put = (id: string, text: string, source: string, meta: unknown, nativeBank = bankName) =>
 		db.run("INSERT INTO working_memory (id,content,source,timestamp,session_id,metadata_json) VALUES (?,?,?,?,?,?)",
@@ -53,11 +54,17 @@ function fixture(role: "source" | "sink") {
 		sessionManager: { ...ctxOf(pi).sessionManager, getEntries: () => pi.entries },
 		memory: {
 			status: async () => status,
+			search: async (query: string, options: { limit: number }) => {
+				const items = db.query(`SELECT id, content, source, timestamp FROM working_memory
+					WHERE session_id = ? AND scope = 'bank' AND superseded_by IS NULL AND valid_until IS NULL
+					AND instr(content, ?) > 0 LIMIT ?`).all(bankName, query, options.limit);
+				return { backend: "mnemopi", query, count: items.length, items };
+			},
 			save: async (input: { content: string; source: string; context: string }) => {
 				state.saves++;
 				if (state.fail) throw new Error(input.content);
 				put(`import_${state.saves}`, input.content, input.source, { cwd, session_id: "s1", operation: "memory.save", context: input.context });
-				return { backend: "mnemopi", stored: 1 };
+				return { backend: "mnemopi", stored: 1, ids: [`import_${state.saves}`] };
 			},
 		},
 	};
@@ -95,12 +102,19 @@ function fixture(role: "source" | "sink") {
 		options: { error?: boolean; parent?: string; root?: boolean } = {}) => {
 		const toolCallId = `call-${rows[0].id}`;
 		const input = toolName === "retain" ? { items: rows.map(row => ({ content: row.text, scope: row.scope })) } : { memory: rows[0].text };
-		if (options.root !== false) await pi.emit("tool_execution_start", { toolName, toolCallId, args: input }, ctx);
+		if (options.root !== false) await pi.emit("tool_call", { toolName, toolCallId, input, parentToolCallId: options.parent }, ctx);
 		for (const row of rows) put(row.id, row.text, `coding-agent-${toolName}`, {
 			session_id: row.session ?? "s1", cwd, tool: toolName,
 		});
-		await pi.emit("tool_result", { toolName, toolCallId, input, isError: options.error ?? false, parentToolCallId: options.parent }, ctx);
-		if (options.root !== false) await pi.emit("tool_execution_end", { toolName, toolCallId, isError: options.error ?? false }, ctx);
+		// Tool completion belongs to the actual calling session. The public search results
+		// expose no session metadata: cross-session results must fail at the event boundary.
+		const session = rows.find(row => row.session)?.session;
+		const resultCtx = session ? { ...ctx, sessionManager: { ...ctx.sessionManager, getSessionId: () => session } } : ctx;
+		await pi.emit("tool_result", { toolName, toolCallId, input, isError: options.error ?? false, parentToolCallId: options.parent }, resultCtx);
+		if (options.root !== false) {
+			await pi.emit("tool_execution_start", { toolName, toolCallId, args: input }, ctx);
+			await pi.emit("tool_execution_end", { toolName, toolCallId, isError: options.error ?? false }, ctx);
+		}
 	};
 	return {
 		root, db, b, pi, ctx, bank, cwd, state, status, frames, timers, start, command, witness, put,
@@ -118,6 +132,7 @@ test("source exports only live stored direct witnesses, skips edits/deletes and 
 		await f.witness("learn", [{ id: "invalidated", text: "An invalidated fact must not transfer." }]);
 		await f.witness("retain", [{ id: "wrong-scope", text: "Unrelated scoped record.", scope: "global" },
 			{ id: "wrong-session", text: "A different session wrote this.", session: "s2" }]);
+		await f.witness("retain", [{ id: "global", text: "Not a project fact.", scope: "global" }]);
 		await f.witness("learn", [{ id: "nested", text: "An inner programmatic tool's results." }], { parent: "outer" });
 		await f.witness("learn", [{ id: "capture", text: "A detached writer is not a direct call." }], { root: false });
 		await f.witness("learn", [{ id: "failed", text: "A partial failure is not successful." }], { error: true });
@@ -194,6 +209,7 @@ test("source requires a successful direct native Bash receipt or a matching comp
 			const command = `retain -j '${JSON.stringify(input)}'${options.compound ? " && true" : ""}`;
 			const code = `await tool.retain(${JSON.stringify(input)})`;
 			const args = surface === "bash" ? { command } : { code, language: "js" };
+			await f.pi.emit("tool_call", { toolName: surface, toolCallId: parent, input: args }, f.ctx);
 			await f.pi.emit("tool_execution_start", { toolName: surface, toolCallId: parent, args }, f.ctx);
 			const tool = { toolName: "retain", toolCallId, parentToolCallId: options.foreignParent ? "elsewhere" : parent, input };
 			if (!options.unobservedStart) await f.pi.emit("tool_call", tool, f.ctx);
@@ -243,6 +259,9 @@ test("sink only writes to the current dedicated bank and confirms only an exact 
 		f.status.scope = "global";
 		expect((await f.command("memory.ready")).params.ready).toBe(false);
 		f.status.scope = "per-project";
+		f.status.recallBanks = [bankName, "another-project"];
+		expect((await f.command("memory.ready")).params.ready).toBe(false);
+		f.status.recallBanks = [bankName];
 		f.status.database = join(f.root, "another", "banks", bankName, "mnemopi.db");
 		expect((await f.command("memory.ready")).params.ready).toBe(false);
 		f.status.database = f.bank;
@@ -259,6 +278,10 @@ test("sink only writes to the current dedicated bank and confirms only an exact 
 		expect(f.state.saves).toBe(0);
 		expect((await f.command("memory.import", request)).params.stored).toBe(true);
 		expect((await f.command("memory.confirm", { bank, id: importId })).params.stored).toBe(true);
+		f.db.run("UPDATE working_memory SET content = ? WHERE id = 'import_1'", [`Changed by another writer. [${importId}]`]);
+		expect((await f.command("memory.confirm", { bank, id: importId })).params.stored).toBeUndefined();
+		f.put("quoted", `Copied marker. [${importId}]`, "coding-agent-learn", { cwd: f.cwd });
+		expect((await f.command("memory.confirm", { bank, id: importId })).params.stored).toBeUndefined();
 		expect((await f.command("memory.confirm", { bank, id: "cd".repeat(32) })).params.stored).toBeUndefined();
 
 		f.put("owned", "The owner already wrote this fact.", "coding-agent-learn", { cwd: f.cwd, context: "cd".repeat(32) });

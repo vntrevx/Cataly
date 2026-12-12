@@ -1385,9 +1385,14 @@ completion the bridge can verify. Existing sessions, empty workspaces, look-only
 automatic retention, subagent writes, and background or unconfirmed calls are excluded.
 
 The worker reports a sequence when it has new eligible facts. Cataly requests a bounded page only
-when both sessions are idle, after queued work and dialogs. A lost reply is checked against the native
-bank before any retry. If Cataly cannot prove that a save committed, it holds that import without
-repeating the write. Logs record counts or receipt IDs, not the fact text. The receiving bank is
+when both sessions are idle, after queued work and dialogs. The bridge uses the public OMP memory
+API and checks the original tool, record ID and content again before export. Only a single
+project bank is eligible. A record that cannot be verified is never forwarded.
+
+Imported facts carry a bracketed receipt ID in the receiving bank. The hub checks the ID,
+import source and content digest through OMP search if a save reply is lost. If it cannot
+prove that a save committed, it holds the import without repeating the write.
+Logs record counts or receipt IDs, not the fact text. The receiving bank is
 local and text-only; enabling sync does not modify Harrier or the ordinary OMP bank. Cataly never
 reconnects a worker or wakes chat solely for memory transfer.
 

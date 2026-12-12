@@ -18,8 +18,7 @@ import type { WorkerMemory } from "./worker-memory";
 const PROTOCOL = 1;
 const MODEL_RESOLUTION = 2;
 const VERSION = "0.0.0-source"; // `cataly extension` writes the release file with it filled in (IR req. 5-6)
-const MARKER = "cataly";
-const DELIVERY = "cataly-delivery";
+const [MARKER, DELIVERY] = ["cataly", "cataly-delivery"];
 const [CONNECT_MS, HEARTBEAT_MS, SILENT_MS, CHANGE_MS] = [1_000, 15_000, 45_000, 10_000];
 const [TOOL_MS, SHELL_MS, STOP_MS, SHUTDOWN_MS] = [5_000, 2_000, 1_000, 500];
 const [BUFFER_EVENTS, BUFFER_BYTES, LINE_MAX, TEXT_CUT, JOBS_KEPT, IDS_KEPT] = [1_000, 1 << 20, 1 << 20, 2_048, 4_096, 1_024];

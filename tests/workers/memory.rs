@@ -26,8 +26,19 @@ fn install_worker_git(worker: &WorkerBox, origin: &Path) {
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+// The real bridge also receives the hub's periodic transport heartbeat. No other
+// frame, including a command combined with a ping, may bypass the assertions.
+fn memory_frame(bridge: &mut Bridge) -> Value {
+    loop {
+        let frame = bridge.receive();
+        if frame != json!({"v": 1, "id": 0, "item": {"ping": true}}) {
+            return frame;
+        }
+    }
+}
+
 fn memory_command(bridge: &mut Bridge, op: &str, session: &Value) -> Value {
-    let frame = bridge.receive();
+    let frame = memory_frame(bridge);
     let cmd = &frame["item"]["cmd"];
     assert_eq!(cmd["op"], op, "{frame}");
     assert_eq!(&cmd["session"], session, "{frame}");
@@ -41,14 +52,18 @@ fn assert_quiet(bridge: &mut Bridge, scenario: &str) {
     stream
         .set_read_timeout(Some(support::patience(Duration::from_secs(1))))
         .unwrap();
-    match bridge.reader.fill_buf() {
-        Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-        Err(err) => panic!("{scenario}: bridge read failed: {err}"),
-        Ok([]) => panic!("{scenario}: bridge closed"),
-        Ok(bytes) => panic!(
-            "{scenario}: unexpected bridge output: {}",
-            String::from_utf8_lossy(bytes)
-        ),
+    loop {
+        let mut line = String::new();
+        match bridge.reader.read_line(&mut line) {
+            Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+            Err(err) => panic!("{scenario}: bridge read failed: {err}"),
+            Ok(0) => panic!("{scenario}: bridge closed"),
+            Ok(_) => assert_eq!(
+                serde_json::from_str::<Value>(&line).unwrap(),
+                json!({"v": 1, "id": 0, "item": {"ping": true}}),
+                "{scenario}: unexpected bridge output: {line}"
+            ),
+        }
     }
     bridge.reader.get_ref().set_read_timeout(before).unwrap();
 }
@@ -57,7 +72,7 @@ fn assert_no_transfer(source: &mut Bridge, lead: &mut Bridge, scenario: &str) {
     // The watermark has no response. This reply on the same channel proves the source's
     // preceding frame made it through the worker to the hub before the silence check.
     let barrier = source.send("bridge.form", json!({}));
-    let reply = source.receive();
+    let reply = memory_frame(source);
     assert_eq!(reply["id"], barrier, "{scenario}: {reply}");
     assert!(reply["ok"].is_object(), "{scenario}: {reply}");
     assert_quiet(source, scenario);
