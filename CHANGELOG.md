@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixes
+
+- New headless work sessions save the first request without waiting for a model reply.
+  Previously, a missing first reply could leave no session file to reopen.
+
 ## 0.2.17 (2026-12-13)
 
 ### Changes
@@ -44,8 +49,6 @@
 
 ### Fixes
 
-- New headless work sessions save the first request without waiting for a model reply.
-  Previously, a missing first reply could leave no session file to reopen.
 - Windows Setup offers a numbered list of OMP chat models when no default is set, finds
   the official per-user OMP installation even before PATH refreshes, and distinguishes the
   status panel from chat. Reopen Setup and choose Connect Discord to configure an existing
