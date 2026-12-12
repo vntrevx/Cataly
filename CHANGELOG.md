@@ -16,6 +16,26 @@
   otherwise. Cataly does not publish the email or account ID reported by OMP.
   0.2.15 and earlier refuse a config with `[ops.accounts]` (an unknown setting) and a template
   that names either field.
+## 0.2.16 (2026-12-11)
+
+### Changes
+
+- The macOS login service requires Bun and starts Cataly through it. macOS checks Bun's
+  Accessibility and Screen Recording permissions for headless OMP rather than Cataly's.
+  Run `cataly service refresh` to switch an existing service to Bun (#716).
+
+### Fixes
+
+- Windows Setup now installs Cataly, connects Discord, starts the hub in the background, and opens
+  the verified panel without a terminal. Reopen Setup to connect Discord on an existing install;
+  start at Windows sign-in remains optional (#710).
+- Discord invites include the permissions needed for panel artwork and embedded alerts. If
+  posting is refused, Cataly tells the owner which channel permissions to check.
+- Lead wake-time statistics include messages sent by the background delivery loop.
+- The macOS hub runs from a stable path even when started with `cataly hub`. One previous
+  version is retained for rollback; obsolete version folders are removed. As a one-time
+  exception, 0.2.16 is not Developer ID signed or Apple notarized. macOS may show a security
+  warning or ask for Accessibility and Screen Recording permissions again.
 
 ## 0.2.15 (2026-12-11)
 
@@ -39,6 +59,9 @@
 
 ### Fixes
 
+- A work session whose goal is waiting for an answer no longer gives up on resuming just
+  because another session change briefly keeps it from reading the goal. The goal is checked
+  again before retrying, so an already active or budget-blocked goal is not resumed.
 - Discord voice waits one second between failed connection attempts. A ready call still gets an
   immediate reconnect, and leaving the voice channel cancels any waiting retry (#697).
 - A health file listed twice, in one health job or across two, is one check: it takes one strike per

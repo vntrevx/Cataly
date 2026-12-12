@@ -746,6 +746,12 @@ fn an_idle_lead_sleeps_stays_asleep_over_a_restart_and_wakes_once_on_its_session
         (again["waiting"].clone(), again["sent"].clone()),
         (Value::from(0), Value::from(0))
     );
+    let measurements = hub.json(&["status", "stats", "--json"]);
+    assert_eq!(measurements["wake_latency"]["count"], 1, "{measurements}");
+    assert_eq!(
+        measurements["confirm_latency"]["count"], 1,
+        "{measurements}"
+    );
     assert!(
         !hub.events().iter().any(|e| e["kind"] == "chat.refused"),
         "the resume was never refused"

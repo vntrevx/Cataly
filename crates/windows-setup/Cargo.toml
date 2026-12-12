@@ -10,7 +10,11 @@ publish = false
 workspace = true
 
 [target.'cfg(windows)'.dependencies]
-winsafe = { version = "=0.0.29", default-features = false, features = ["gui"] }
+hol-cigar-windows-ipc = { version = "0.9.4", default-features = false }
+serde = { version = "1.0.229", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0.154", default-features = false, features = ["std"] }
+sha2 = { version = "0.11.1", default-features = false }
+winsafe = { version = "=0.0.29", default-features = false, features = ["gui", "shell"] }
 
 [build-dependencies]
 find-msvc-tools = "0.1"

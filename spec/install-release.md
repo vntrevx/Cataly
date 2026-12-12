@@ -65,7 +65,7 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 | IR-31 | Reproducible native build: pinned compiler, no user build settings, path remapping, fixed timestamps, two independent builds compared byte for byte, executable format checked | maintainer | KEEP | Core supply-chain proof. |
 | IR-32 | macOS binary built on a macOS runner, handed to the Linux publisher with its digest, re-checked there | maintainer | KEEP | Each target builds natively; the digest binds the hand-over. |
 | IR-33 | Deterministic source archive plus a filter that keeps secrets and private folders out of it | maintainer | DROP | No source is shipped in a release. |
-| IR-34 | Publish gate: tag resolves to the commit, commit is on main, the separate CI workflow passed for that exact commit and app, first release must be a prerelease | maintainer | SIMPLIFY | The release workflow runs the full CI itself on the tag commit; only the main-ancestry check remains. |
+| IR-34 | Publish gate: tag resolves to the commit, commit is on main, the separate CI workflow passed for that exact commit and app, first release must be a prerelease | maintainer | SIMPLIFY | Require main ancestry and reuse a green full CI on the exact tag commit; no release-only CI run. |
 | IR-35 | Draft-then-publish with an on-disk intent record, markers in the release body, read-back of every asset and no replay of ambiguous writes | maintainer | SIMPLIFY | GitHub's own release state is the record; read before every write, never overwrite. |
 | IR-36 | Main CI: lint, format, type check, a per-file line cap, dead-code scan, three TypeScript test suites | maintainer | SIMPLIFY | Rust checks plus the extension's checks; one suite per language. |
 | IR-37 | CI that prepares the patched OMP and runs its tests | maintainer | DROP | No patch. |
@@ -207,24 +207,27 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 
 40. An explicit command writes a systemd user unit (Linux) or a launchd agent in `~/Library/LaunchAgents` (macOS)
     that runs the daemon from a stable regular file verified against the active version (or directly from the
-    npm/Bun platform package), restarting on failure with a 5 s delay, and enables it. A matching command
-    disables and removes it. Install and update never enable or disable it. Restarting after an update is the
-    owner's choice or the restart option's job.
+    npm/Bun platform package), restarting on failure with a 5 s delay, and enables it. The macOS agent starts Bun
+    at the absolute path found on `PATH`; Bun starts the daemon, forwards its signals and reports its exit status.
+    A matching command disables and removes it. Install and update never enable or disable it. Restarting after
+    an update is the owner's choice or the restart option's job.
 
 ### G. Building and publishing a release (IR-30 to IR-35)
 
 41. A release is produced only by the release workflow, started by pushing a version tag. The tag must equal `v`
     plus the package version, and the tagged commit must be reachable from main; otherwise the workflow stops before
     building.
-42. The workflow first runs the complete CI (section H) on the tagged commit, on both targets. Publishing depends on
-    all of it passing; no result from another workflow run is consulted.
+42. The workflow requires an existing successful CI run on the exact tagged commit and checks that every
+    required job passed on all five release targets. If none qualifies, it stops before building;
+    it does not start another CI run.
 43. Each target is built on a native runner of that target (Ubuntu x64, macOS arm64) from a clean checkout of the
     commit: pinned compiler version from the repository, locked dependencies, no user or runner build configuration,
     build paths remapped to a fixed prefix, fixed timestamp, incremental compilation off, single codegen unit.
 44. Each runner builds twice in two separate fresh folders and compares the binaries byte for byte. A difference
     fails the release. The runner also checks the executable format (requirement 23) and runs the version report.
-    When a macOS Developer ID is configured, the runner signs after the comparison, verifies the fixed
-    identifier and team, then measures the executable digest for distribution.
+    On macOS the runner signs after the comparison with Developer ID Application, Hardened Runtime
+    and a secure timestamp, verifies the fixed identifier and team, and requires Apple to accept
+    notarization before measuring the executable digest for distribution.
 45. Each build job passes its binary to the publish job together with its SHA-256 as a job output; the publish job
     recomputes the hash and stops on mismatch.
 46. The publish job generates the extension file and the checksum list, then: if no release exists for the tag,
@@ -265,7 +268,7 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 
 - GitHub REST API: latest release, release by tag, release assets (anonymous reads for installs and checks);
   create release (draft), upload asset with exact `Content-Length`, update release (publish) for the publisher.
-- GitHub Actions: tag-push trigger, scheduled trigger, `workflow_call` for reusing CI, job outputs, artifacts,
+- GitHub Actions: tag-push trigger, scheduled trigger, CI run and job lookup, job outputs, artifacts,
   `ubuntu` x64 and `macos` arm64 hosted runners, pinned actions.
 - OMP: `omp --version` output `omp/X.Y.Z`; official release assets per platform (for example `omp-linux-x64`) with
   a published `SHA256SUMS.txt`; per-user extension folder `~/.omp/agent/extensions/`; `-e`, `--no-extensions`,
@@ -343,8 +346,6 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 6. Windows: no release and no CI for the Rust daemon (consistent with session-host), or should CI at least build it?
 7. Does the product still ship an OMP skill next to the extension? If so it is a third file per release and needs a
    link in OMP's skill folder, installed the same way as the extension.
-8. macOS: is notarisation or a Developer ID signature wanted? Files fetched with `curl` carry no quarantine flag, so
-   the install script works without it, but a browser download would be blocked.
 
 ## Naming correspondence in 0.2.11
 

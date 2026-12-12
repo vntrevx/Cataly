@@ -5,15 +5,18 @@
 
 mod support;
 
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 #[cfg(debug_assertions)]
 use serde_json::Value;
 
+use support::discord::{FakeDiscord, GUILD};
 use support::release::{SEED, V1, key_hex, sign_folder, text};
-use support::{BIN, TempRoot};
+use support::{BIN, TempRoot, TestHub};
 
 struct Install {
     dir: TempRoot,
@@ -83,6 +86,175 @@ impl Install {
             .output()
             .unwrap()
     }
+}
+
+const TEST_BOT_TOKEN: &str = "onboarding-loopback-token";
+const NO_WINDOW: u32 = 0x0800_0000;
+
+fn install_for_wizard(hub: &TestHub) -> PathBuf {
+    let i = Install::new();
+    let install = hub
+        .command(&["install", "--no-path", "--from"])
+        .env("CATALY_RELEASE_KEY", key_hex())
+        .arg(&i.signed)
+        .output()
+        .unwrap();
+    assert!(install.status.success(), "{}", text(&install));
+    hub.root
+        .join(format!("local/Cataly/versions/{V1}/cataly.exe"))
+}
+
+// Drive the same pipe protocol as the GUI, through the signed version that was just installed.
+fn run_wizard(hub: &TestHub, runtime: &Path, stop_at_invite: bool) -> Vec<String> {
+    let mut child = hub
+        .sandboxed(runtime)
+        .env("CATALY_RELEASE_KEY", key_hex())
+        .env("PATH", "")
+        .arg("--internal-windows-onboarding")
+        .creation_flags(NO_WINDOW)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take();
+    let output = BufReader::new(child.stdout.take().unwrap());
+    let mut error = child.stderr.take().unwrap();
+    let (error_tx, error_rx) = std::sync::mpsc::sync_channel(1);
+    let diagnostics = std::thread::spawn(move || {
+        let mut text = String::new();
+        error.read_to_string(&mut text).unwrap();
+        let _ = error_tx.send(text);
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in output.lines() {
+            let line = line.unwrap();
+            let reply = if stop_at_invite && line.starts_with("\x1eL https://discord.com/oauth2/") {
+                drop(input.take());
+                None
+            } else if line.starts_with("\x1eS ") {
+                Some(TEST_BOT_TOKEN)
+            } else if line.starts_with("\x1eP Apply these changes?") {
+                Some("yes")
+            } else {
+                None
+            };
+            if tx.send(line).is_err() {
+                break;
+            }
+            if let (Some(reply), Some(input)) = (reply, &mut input) {
+                writeln!(input, "{reply}").unwrap();
+                input.flush().unwrap();
+            }
+        }
+    });
+    let mut lines = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(if stop_at_invite { 18 } else { 55 });
+    let timed_out = loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(line) => lines.push(line),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break false,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break true,
+        }
+    };
+    let stderr = if timed_out {
+        None
+    } else {
+        error_rx
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .ok()
+    };
+    if stderr.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert!(
+        stderr.is_some(),
+        "setup did not release its output pipes on exit:\n{}",
+        lines.join("\n")
+    );
+    let stderr = stderr.unwrap();
+    let status = child.wait().unwrap();
+    diagnostics.join().unwrap();
+    reader.join().unwrap();
+    assert!(
+        status.success() != stop_at_invite,
+        "{status}: {stderr}\n{}",
+        lines.join("\n")
+    );
+    assert!(!stderr.contains(TEST_BOT_TOKEN));
+    assert!(lines.iter().all(|line| !line.contains(TEST_BOT_TOKEN)));
+    if stop_at_invite {
+        assert!(stderr.contains("Discord setup was stopped."), "{stderr}");
+    }
+    lines
+}
+
+#[test]
+fn native_onboarding_saves_the_token_starts_the_hub_and_confirms_the_real_panel() {
+    const OPS: &str = "500000000000000011";
+    let fake = FakeDiscord::start();
+    fake.set_token(TEST_BOT_TOKEN);
+    fake.join(GUILD, "Onboarding test server");
+    fake.named("500000000000000010", "cataly", 0, GUILD);
+    fake.named(OPS, "cataly-ops", 0, GUILD);
+    fake.forum("500000000000000013", "cataly-work", &[]);
+    let hub = TestHub::new(&format!(
+        "[slack]\nowner = \"U0123ABCD\"\n[discord]\napi_base = \"{}\"\n",
+        fake.base()
+    ));
+    let runtime = install_for_wizard(&hub);
+    let first = run_wizard(&hub, &runtime, false);
+    assert!(first.iter().any(|line| line.starts_with("\x1eS ")));
+    assert!(first.iter().any(|line| line.starts_with("\x1eP Apply")));
+    let posts = fake.bot_messages(OPS);
+    let panel = posts
+        .iter()
+        .find(|post| post["components"].is_array())
+        .unwrap();
+    let url = format!(
+        "\x1eD https://discord.com/channels/{GUILD}/{OPS}/{}",
+        panel["id"].as_str().unwrap()
+    );
+    assert!(first.contains(&url), "{}", first.join("\n"));
+    let mut saved = std::fs::read(hub.config_path()).unwrap();
+    assert!(String::from_utf8_lossy(&saved).contains("owner = \"U0123ABCD\""));
+    let comment = b"\n# Settings edited after the hub started\n";
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(hub.config_path())
+        .unwrap()
+        .write_all(comment)
+        .unwrap();
+    saved.extend_from_slice(comment);
+    let second = run_wizard(&hub, &runtime, false);
+    assert!(second.contains(&url), "{}", second.join("\n"));
+    assert!(!second.iter().any(|line| line.starts_with("\x1eS ")));
+    assert_eq!(std::fs::read(hub.config_path()).unwrap(), saved);
+    assert_eq!(fake.bot_messages(OPS).len(), posts.len());
+    let status = hub.call("status", serde_json::json!({})).unwrap();
+    assert_eq!(status["config_digest"], support::release::sha256(&saved));
+    assert!(!hub.root.join("local/Cataly/service").exists());
+}
+
+#[test]
+fn closing_the_native_wizard_during_the_discord_invite_does_not_start_a_hub() {
+    let fake = FakeDiscord::start();
+    fake.set_token(TEST_BOT_TOKEN);
+    let hub = TestHub::new(&format!("[discord]\napi_base = \"{}\"\n", fake.base()));
+    let runtime = install_for_wizard(&hub);
+    let output = run_wizard(&hub, &runtime, true);
+    assert!(
+        output
+            .iter()
+            .any(|line| line.starts_with("\x1eL https://discord.com/oauth2/"))
+    );
+    assert!(!output.iter().any(|line| line.starts_with("\x1eD ")));
+    assert!(
+        hub.try_request(r#"{"v":1,"id":1,"method":"status"}"#)
+            .is_none()
+    );
 }
 
 #[test]

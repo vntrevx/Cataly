@@ -12,51 +12,62 @@ impl Messages<'_> {
         channel: &str,
         before: Option<&str>,
     ) -> Result<Found, String> {
-        let channel = channel_id(channel)?;
-        let before = before.map(channel_id).transpose()?;
-        let bot = self.rest.bot_id().await?;
-        let page = self
-            .rest
-            .messages(channel, before, 100)
-            .await
-            .map_err(|error| error.to_string())?;
-        let mut oldest = before;
-        for message in &page {
-            let id = message
-                .get("id")
-                .and_then(Value::as_str)
-                .and_then(Snowflake::parse)
-                .filter(|id| oldest.is_none_or(|oldest| *id < oldest))
-                .ok_or("invalid panel history order")?;
-            oldest = Some(id);
-            let author = message
-                .pointer("/author/id")
-                .and_then(Value::as_str)
-                .and_then(Snowflake::parse)
-                .ok_or("panel history did not identify an author")?;
-            if author != bot {
-                continue;
+        find_panel(
+            &self.rest,
+            channel_id(channel)?,
+            before.map(channel_id).transpose()?,
+        )
+        .await
+    }
+}
+
+/// The first page (or continuation) of verified panels posted by this bot.
+pub(crate) async fn find_panel(
+    rest: &crate::relay::discord::Rest,
+    channel: Snowflake,
+    before: Option<Snowflake>,
+) -> Result<Found, String> {
+    let bot = rest.bot_id().await?;
+    let page = rest
+        .messages(channel, before, 100)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut oldest = before;
+    for message in &page {
+        let id = message
+            .get("id")
+            .and_then(Value::as_str)
+            .and_then(Snowflake::parse)
+            .filter(|id| oldest.is_none_or(|oldest| *id < oldest))
+            .ok_or("invalid panel history order")?;
+        oldest = Some(id);
+        let author = message
+            .pointer("/author/id")
+            .and_then(Value::as_str)
+            .and_then(Snowflake::parse)
+            .ok_or("panel history did not identify an author")?;
+        if author != bot {
+            continue;
+        }
+        let mut components = vec![message];
+        while let Some(component) = components.pop() {
+            if component.get("custom_id").and_then(Value::as_str) == Some(render::REFRESH) {
+                return Ok(Found::Message(id.to_string()));
             }
-            let mut components = vec![message];
-            while let Some(component) = components.pop() {
-                if component.get("custom_id").and_then(Value::as_str) == Some(render::REFRESH) {
-                    return Ok(Found::Message(id.to_string()));
-                }
-                if let Some(children) = component.get("components").and_then(Value::as_array) {
-                    components.extend(children);
-                }
+            if let Some(children) = component.get("components").and_then(Value::as_array) {
+                components.extend(children);
             }
         }
-        if page.is_empty() {
-            self.rest.history_readable(channel).await?;
-        }
-        if page.len() < 100 {
-            Ok(Found::Absent)
-        } else {
-            oldest
-                .map(|id| Found::More(id.to_string()))
-                .ok_or_else(|| "panel history has no cursor".into())
-        }
+    }
+    if page.is_empty() {
+        rest.history_readable(channel).await?;
+    }
+    if page.len() < 100 {
+        Ok(Found::Absent)
+    } else {
+        oldest
+            .map(|id| Found::More(id.to_string()))
+            .ok_or_else(|| "panel history has no cursor".into())
     }
 }
 

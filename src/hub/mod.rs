@@ -504,13 +504,16 @@ fn prepare_runtime(paths: &Paths) -> Result<bool, String> {
     catch_up_runtime()
 }
 
-/// A hub started from a stale runtime repairs the interrupted switch and re-execs the verified
-/// executable at the same path (and PID) before it can serve the newer command and extension.
+/// Repair a stale runtime or move a direct macOS launch onto the verified runtime (at the same
+/// PID on Unix) before serving.
 fn catch_up_runtime() -> Result<bool, String> {
     let Some(behind) = crate::sys::install::runtime_behind()? else {
         return Ok(false);
     };
-    log::info("hub executable recovered", &[("version", &behind.version)]);
+    log::info(
+        "starting the active hub executable",
+        &[("version", &behind.version)],
+    );
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;

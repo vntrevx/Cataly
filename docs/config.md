@@ -230,10 +230,16 @@ an agent only when it is bootstrapped. When launchd refuses the rewritten agent,
 previous one back, bootstraps it and fails with launchd's message; if that one is refused too, the
 message says the service is not loaded and gives the `launchctl bootstrap` command that loads it.
 
-macOS privacy grants belong to the executable's identity as well as its path. After the first refresh
-you may need to approve Accessibility or Files and Folders again for the new path. Future releases must
-also use the same Apple Developer ID team and signing identifier; unsigned or ad-hoc signed builds can
-still require another approval. Cataly's signed download checksums do not provide an Apple identity.
+On macOS, install Bun before enabling or refreshing the service. Cataly looks on `PATH`, then in
+`~/.bun/bin` and the standard Homebrew locations. The launchd agent starts Bun at the absolute path
+found then. Bun runs the installed Cataly binary and brings its exit status back to launchd. If you
+move Bun to a custom location, run `cataly service refresh` from a terminal with Bun on `PATH`.
+
+macOS checks Bun's permissions when a headless OMP launched by this service uses Accessibility or
+Screen Recording. If macOS asks for either permission, grant it to Bun in System Settings only if
+you use the feature. A permissions grant to Cataly or an OMP terminal session is not a grant to Bun.
+The updater does not grant permissions or clear old Cataly entries. Direct `cataly hub` launches
+and sessions started in Tern keep their own launch context.
 
 ## Value formats
 
