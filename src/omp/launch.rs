@@ -16,8 +16,8 @@
 //! prelude off. OMP ranks a setting's own environment variable (`PI_PY`, `PI_JS`)
 //! above `--config` and fills an unset one from `.env` files. Every launch therefore sets each bound
 //! variable to the value of the overlay file it names ([`policy_env`], [`tools::ENV`]), last in its
-//! environment. Normal sessions select Mnemopi (or `off`) through `memory.backend`; the owner can
-//! instead leave that key to the OMP profile with `[sessions] memory_backend = "omp"`. The look-only
+//! environment. Normal sessions keep the OMP profile's memory settings unless the owner selects
+//! `mnemopi` or `off` through `[sessions] memory_backend`. The look-only
 //! tool policy still turns memory off. An explicitly opted-in lead instead writes to a separate
 //! private lexical store; ordinary OMP profile and embedding settings are untouched.
 //! JSON is valid YAML, so the overlay is written as JSON.
@@ -613,13 +613,10 @@ mod tests {
         ensure_private_dir(&agent).unwrap();
         let db = worker_memory_db_in(&state, &agent).unwrap();
         assert_eq!(
-            db,
-            agent
-                .canonicalize()
-                .unwrap()
-                .join(WORKER_MEMORY_DIR)
-                .join("mnemopi.db")
+            db.parent().unwrap().canonicalize().unwrap(),
+            agent.join(WORKER_MEMORY_DIR).canonicalize().unwrap()
         );
+        assert_eq!(db.file_name().unwrap(), "mnemopi.db");
         assert!(check_private_dir(db.parent().unwrap()).is_ok());
         let write = |role, sink| {
             write_overlay(&state, None, role, Eval::Deny, MemoryBackend::Mnemopi, sink).unwrap()
@@ -666,15 +663,20 @@ mod tests {
         let state = root.join("state");
         let backed_up = state.join("agent");
         ensure_private_dir(&backed_up).unwrap();
-        let agent_link = root.join("agent-link");
-        std::os::unix::fs::symlink(&backed_up, &agent_link).unwrap();
-        assert!(worker_memory_db_in(&state, &agent_link).is_err());
+        assert!(worker_memory_db_in(&state, &backed_up).is_err());
         assert!(!backed_up.join(WORKER_MEMORY_DIR).exists());
 
-        let agent = root.join("agent");
-        ensure_private_dir(&agent).unwrap();
-        std::os::unix::fs::symlink(&backed_up, agent.join(WORKER_MEMORY_DIR)).unwrap();
-        assert!(worker_memory_db_in(&state, &agent).is_err());
+        #[cfg(unix)]
+        {
+            let agent_link = root.join("agent-link");
+            std::os::unix::fs::symlink(&backed_up, &agent_link).unwrap();
+            assert!(worker_memory_db_in(&state, &agent_link).is_err());
+            assert!(!backed_up.join(WORKER_MEMORY_DIR).exists());
+            let agent = root.join("agent");
+            ensure_private_dir(&agent).unwrap();
+            std::os::unix::fs::symlink(&backed_up, agent.join(WORKER_MEMORY_DIR)).unwrap();
+            assert!(worker_memory_db_in(&state, &agent).is_err());
+        }
 
         let backed_up = state.join(WORKER_MEMORY_DIR);
         ensure_private_dir(&backed_up).unwrap();

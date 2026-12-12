@@ -82,7 +82,7 @@ function projectBank(status: MemoryBackendStatus | undefined): MemoryBank | unde
 	if (status?.backend !== "mnemopi" || !status.active || !status.writable || status.scope !== "per-project") return;
 	const { retainBank: name, database } = status;
 	if (!name || !/^[A-Za-z0-9_-]{1,128}$/.test(name) || !database) return;
-	const file = database.startsWith("~/") ? join(homedir(), database.slice(2)) : database;
+	const file = /^~[\\/]/.test(database) ? join(homedir(), database.slice(2)) : database;
 	if (!isAbsolute(file) || basename(file) !== "mnemopi.db" || basename(dirname(file)) !== name
 		|| basename(dirname(dirname(file))) !== "banks") return;
 	const stat = safe(() => lstatSync(file));
@@ -346,7 +346,11 @@ export class WorkerMemory {
 		const base = this.bridge.deps.env.CATALY_WORKER_MEMORY_DB;
 		if (this.bridge.deps.env.CATALY_WORKER_MEMORY_SINK !== "on" || !base || !isAbsolute(base)) return;
 		const dir = dirname(base);
-		if (this.helpers.privateDir(dir, this.bridge.deps.uid())) return safe(() => realpathSync(dir));
+		// The hub rechecks the Windows ACL before each transfer. Unix also checks mode and uid here.
+		if (process.platform === "win32") {
+			const stat = safe(() => lstatSync(dir));
+			if (stat?.isDirectory() && !stat.isSymbolicLink()) return safe(() => realpathSync(dir));
+		} else if (this.helpers.privateDir(dir, this.bridge.deps.uid())) return safe(() => realpathSync(dir));
 	}
 
 	private memoryConfirmed(ctx: Ctx, bank: MemoryBank, id: string): Json {

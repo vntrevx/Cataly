@@ -77,11 +77,7 @@ pub(crate) async fn checkout_root(cwd: &Path, project: &str) -> Option<String> {
     .await
     .ok()?;
     let url = urls.trim();
-    if !ok
-        || url.lines().count() != 1
-        || !url.contains(':')
-        || crate::config::workers::normalise_origin(url).as_deref() != Some(project)
-    {
+    if !ok || url != project {
         return None;
     }
     actual.into_os_string().into_string().ok()
@@ -338,12 +334,12 @@ impl<R: Runtime> Lanes<R> {
             .as_ref()
             .filter(|lead| lead.worker_memory)
             .and_then(|_| config.workers.get(worker))
-            .filter(|w| w.memory_sync);
+            .filter(|w| w.memory_sync && w.memory_repos.contains(&url));
         let memory_origin = match settings {
-            Some(w) => checkout_root(&checkout.cwd, &origin)
+            Some(w) => checkout_root(&checkout.cwd, &url)
                 .await
                 .map(|local_cwd| MemoryOrigin {
-                    project: origin,
+                    project: url,
                     local_cwd,
                     destination: w.destination.clone(),
                     port: w.port,
@@ -375,7 +371,11 @@ impl<R: Runtime> Lanes<R> {
             return None;
         }
         let w = config.workers.get(worker)?;
-        if !w.memory_sync || w.destination != origin.destination || w.port != origin.port {
+        if !w.memory_sync
+            || !w.memory_repos.contains(&origin.project)
+            || w.destination != origin.destination
+            || w.port != origin.port
+        {
             return None;
         }
         Some(MemorySource {

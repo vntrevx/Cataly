@@ -239,7 +239,8 @@ fn the_block_runs_omp_with_the_token_and_without_rpc_flags() {
         "no overlay, no pins: refused"
     );
     let lead = crate::omp::tools::Role::Lead;
-    let memory = crate::sys::fs::tests::scratch("tern-memory").join("cataly-worker-memory");
+    let agent = crate::sys::fs::tests::scratch("tern-memory");
+    let memory = agent.join("cataly-worker-memory");
     crate::sys::fs::ensure_private_dir(&memory).unwrap();
     let database = memory.join("mnemopi.db");
     crate::omp::launch::write_overlay(
@@ -247,7 +248,7 @@ fn the_block_runs_omp_with_the_token_and_without_rpc_flags() {
         None,
         lead,
         crate::omp::tools::Eval::Ask,
-        MemoryBackend::default(),
+        MemoryBackend::Mnemopi,
         Some(&database),
     )
     .unwrap();

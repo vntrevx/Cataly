@@ -92,9 +92,12 @@ fn idle_worker_memory_transfers_once_to_the_matching_lead() {
     let config = fs::read_to_string(hub.config_path()).unwrap();
     let worker_header = "[workers.box]\n";
     assert!(config.contains(worker_header), "{config}");
-    let config = config.replace(worker_header, "[workers.box]\nmemory_sync = true\n");
+    let config = config.replace(
+        worker_header,
+        &format!("[workers.box]\nmemory_sync = true\nmemory_repos = [\"{ORIGIN}\"]\n"),
+    );
     hub.write_config(&format!(
-        "{config}\n[cataly]\nmodel = \"fake/primary\"\ncwd = \"{}\"\nworker_memory = true\n",
+        "{config}\n[sessions]\nmemory_backend = \"mnemopi\"\n[cataly]\nmodel = \"fake/primary\"\ncwd = \"{}\"\nworker_memory = true\n",
         repo.display()
     ));
     start(&mut hub);
@@ -247,6 +250,20 @@ fn idle_worker_memory_transfers_once_to_the_matching_lead() {
         (cursor["after"] == 2).then_some(rows)
     });
     assert_quiet(&mut lead, "confirmed import was not written twice");
+
+    // Placement collapses ports; memory trust must not.
+    let different_port = ORIGIN.replace(".invalid/", ".invalid:8443/");
+    git(&repo, &["remote", "set-url", "origin", &different_port]);
+    source.send(
+        "bridge.memory",
+        json!({ "session": source_session, "latest": 3 }),
+    );
+    assert_no_transfer(&mut source, &mut lead, "untrusted Git port");
+    assert_eq!(
+        memory_rows(&db),
+        rows,
+        "a different port changed the ledger"
+    );
 
     // A new watermark is not covered by the cursor. The same checkout path alone does not
     // authorize this export if the lead's current Git project differs from the lane's project.

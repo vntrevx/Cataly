@@ -289,14 +289,14 @@ path = "/home/me/.bun/bin/omp"
 
 Settings for every OMP session the hub starts, including Cataly and work sessions.
 
-Normal chat and work sessions use Mnemopi by default. Stock OMP has no launch setting that only
-replaces its built-in default, so `memory_backend = "mnemopi"` (the Cataly default) or `"off"`
-sets just `memory.backend` in the Cataly overlay, which **outranks** the OMP global and project files.
-To keep an OMP profile's existing opt-out or use another OMP backend such as `local`, set
-`memory_backend = "omp"` in Cataly and choose the backend in OMP as usual. The OMP configuration
-of the machine and profile running the process applies, including a worker's own profile for SSH
-work sessions. Cataly does not set Mnemopi's Harrier endpoint, model, or any other embedding
-options. Look-only work always keeps memory off. Restart the hub to change the hosted selection.
+When `memory_backend` is unset or set to `"omp"`, chat and work sessions keep OMP's existing
+settings, including an explicit `off` or a project-selected backend. To opt in to Mnemopi or
+turn memory off for these hosted sessions, use `memory_backend = "mnemopi"` or `"off"`.
+The selector sets only `memory.backend` in the launch overlay, which **outranks** OMP's global
+and project files. An SSH worker uses its own OMP profile with the same Cataly overlay; this
+selects a backend in each process and does not transfer memory between machines.
+The selector does not set Mnemopi's Harrier endpoint, model, or any other embedding options. Look-only
+work always keeps memory off. Restart the hub to change the hosted selection.
 Before rolling back to a Cataly release without this key, remove it from your Cataly config.
 
 OMP's `eval` tool runs Python and JavaScript cells, and OMP's browser and computer-use helpers
@@ -343,7 +343,7 @@ usable by hosted code. See [the safety limits](../DESIGN.md#92-accidental-spend-
 |---|---|---|---|---|
 | `cap` | integer | `8` | 1–32 | Live OMP sessions at most, all roles together. |
 | `superkit_auto_update` | boolean | `true` | | After the owner enables Superkit, fetch and install verified stable releases. `false` keeps the existing installation without making release requests. |
-| `memory_backend` | string | `"mnemopi"` | `mnemopi`, `off`, `omp` | Memory for normal hosted sessions; `omp` leaves the choice to the running OMP profile and project settings. |
+| `memory_backend` | string | `"omp"` | `omp`, `mnemopi`, `off` | Memory for normal hosted sessions; `omp` leaves the choice to the running OMP profile and project settings. |
 | `credentials` | list of strings | `[]` | environment variable names: upper-case letters, digits, `_`, not starting with a digit, not starting with `CATALY_` | Variables passed from the hub's environment to OMP (provider keys). Nothing else is passed. A name the hosted policy pins (`PI_PY`, `PI_JS`) gets the overlay's value instead. |
 | `extra_flags` | list of strings | `[]` | `--name` or `--name=value` only | Extra OMP command-line flags. Refused: flags the hub sets itself (`--mode`, `--session-dir`, `--resume`/`-r`, `--continue`/`-c`, `--restore`, `--fork`, `--print`/`-p`, `--goal`, `--plan`, `--approval-mode`, `--auto-approve`, `--yolo`, `--cwd`, `--config`, `--model`, `--thinking`, `--append-system-prompt`, `--system-prompt`, `--tools`, `--no-session`), `--extension`, and anything starting with `approval` or containing `approve`. |
 | `spend_phrases` | list of strings | `[]` | any; matched case-insensitively, blanks dropped | Extra phrases that mark an OMP dialog as an offer to spend money, beside the built-in ones. Such dialogs are never accepted for you. |
@@ -1218,6 +1218,7 @@ security boundary are described in `docs/design/workers.md`.
 | `tailscale` | bool | `false` | `worker doctor` checks the address again with `tailscale ip` |
 | `repos` | list of strings | `[]` | Git origins (normalised to `host/owner/name`): placement evidence and doctor checks |
 | `memory_sync` | boolean | `false` | Enrol newly opened Git work sessions on this worker for project memory transfer to Cataly. Also enable `[cataly] worker_memory`. |
+| `memory_repos` | list of strings | `[]` | Required when `memory_sync` is on. Exact trusted Git origin URLs for memory transfer. |
 | `work` | integer 1-8 | `1` | Remote work sessions at once (`cataly worker add --work <n>`) |
 | `check` | duration 1m-24h | `"10m"` | How often the hub checks the worker while no work session keeps it connected: it connects, reads its versions, OS, load, free memory and disk, and closes the connection again. The panel shows the result; the worker's details button checks at once |
 
@@ -1233,7 +1234,13 @@ worker keeps one bare clone per Git origin under `<root>/repos/` and a worktree 
 of the hub's `[sessions] runtime`; recovery and reopening keep the runtime stored with the session.
 `repos` is placement evidence, not an allow-list.
 
-With both options on, open a new remote work session from the same Git checkout root that the
+Only enable memory transfer for workers and repositories you trust to supply text to future
+sessions. The hub compares the full origin URL (including scheme, case, port and suffix) on both
+machines against `memory_repos`. Use HTTPS without credentials or Git SSH (`git@host:owner/repo.git`
+or `ssh://git@host/owner/repo.git`). Changing the origin or removing it from this list stops transfer.
+This checks configuration, not the truth of a worker’s claims or the safety of its text.
+
+With these options on, open a new remote work session from the same Git checkout root that the
 Cataly chat uses. The hub verifies the matching origin and uses the existing worker connection.
 Only explicit project facts from successful built-in `retain` or `learn` calls by the main OMP
 agent are eligible. This includes direct calls and foreground Bash or Eval calls whose native
@@ -1248,6 +1255,9 @@ local and text-only; enabling sync does not modify Harrier or the ordinary OMP b
 reconnects a worker or wakes chat solely for memory transfer.
 
 ```toml
+[sessions]
+memory_backend = "mnemopi"
+
 [cataly]
 model = "anthropic/claude-sonnet-4-5"
 cwd = "/home/owner/my-repo"
@@ -1256,6 +1266,7 @@ worker_memory = true
 [workers.build-box]
 destination = "dev@build-box"
 memory_sync = true
+memory_repos = ["https://github.com/owner/my-repo.git"]
 ```
 
 Restart the hub to select the receiving bank and enrol a new work session. If you turn either

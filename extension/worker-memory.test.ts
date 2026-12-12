@@ -65,7 +65,7 @@ function fixture(role: "source" | "sink") {
 	const api = pi as unknown as ExtensionAPI;
 	const b = bridge(api, {
 		env: { CATALY_LAUNCH: "token", CATALY_WORKER_MEMORY_SINK: "on", CATALY_WORKER_MEMORY_DB: join(root, "mnemopi.db") },
-		uid: () => process.getuid!(),
+		uid: () => process.getuid?.() ?? 0,
 		connect: async (_path, onLine) => ({
 			close() {},
 			write(line: string) {
@@ -103,7 +103,7 @@ function fixture(role: "source" | "sink") {
 		if (options.root !== false) await pi.emit("tool_execution_end", { toolName, toolCallId, isError: options.error ?? false }, ctx);
 	};
 	return {
-		db, b, pi, ctx, bank, cwd, state, status, frames, timers, start, command, witness, put,
+		root, db, b, pi, ctx, bank, cwd, state, status, frames, timers, start, command, witness, put,
 		close() { db.close(); rmSync(root, { recursive: true, force: true }); },
 	};
 }
@@ -243,7 +243,7 @@ test("sink only writes to the current dedicated bank and confirms only an exact 
 		f.status.scope = "global";
 		expect((await f.command("memory.ready")).params.ready).toBe(false);
 		f.status.scope = "per-project";
-		f.status.database = f.bank.replace("/banks/", "/another/banks/");
+		f.status.database = join(f.root, "another", "banks", bankName, "mnemopi.db");
 		expect((await f.command("memory.ready")).params.ready).toBe(false);
 		f.status.database = f.bank;
 		f.state.running = ["still pending"];

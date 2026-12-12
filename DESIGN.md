@@ -252,6 +252,9 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
   same pinned release directly and probe it using their own OMP before passing it to their child. A missing or incompatible
   package never stops a session from starting. Cataly's role skills accompany the hosted session even
   when the managed extension is off.
+- Chat and ordinary work keep OMP's profile and project memory settings unless the owner
+  explicitly selects `mnemopi` or `off` through `[sessions] memory_backend`. The selector
+  overlays only `memory.backend`; look-only work always disables it.
 - Overlay file (written once per hub run, mode 0600): `ask.timeout: 0`; `goal.continuationModes` including
   `rpc`; all five saved-reset keys `no`; `retry.modelFallback: true` and `retry.fallbackRevertPolicy:
   cooldown-expiry` (both OMP's defaults, pinned so an owner config cannot silently differ); `retry.fallbackOn`

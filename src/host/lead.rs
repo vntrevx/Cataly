@@ -2179,6 +2179,14 @@ impl<R: Runtime> Lead<R> {
         if !self.worker_memory_enabled() || self.mailbox.unconfirmed().await {
             return None;
         }
+        // Revalidate the launch directory, including its native Windows ACL, before each import.
+        let pins = crate::omp::launch::policy_env(self.overlay.get()?).ok()?;
+        if !pins
+            .iter()
+            .any(|(key, value)| *key == "CATALY_WORKER_MEMORY_SINK" && value == "on")
+        {
+            return None;
+        }
         self.current()
             .filter(|s| s.alive())
             .map(|s| s.snapshot())

@@ -191,11 +191,100 @@ async fn worker_checkout(hub: &Hub, offer: &Offer, source: &MemorySource) -> Opt
     .ok()?;
     let urls = urls?;
     let url = urls.trim();
-    (root?.trim() == source.cwd
-        && url.contains(':')
-        && url.lines().count() == 1
-        && crate::config::workers::normalise_origin(url).as_deref() == Some(&source.origin.project))
-    .then_some(())
+    (root?.trim() == source.cwd && url == source.origin.project).then_some(())
+}
+
+async fn pin_bank(
+    hub: &Hub,
+    lead: &Snapshot,
+    scope: &str,
+    cursor: &mut Cursor,
+    mut version: i64,
+) -> Option<(String, i64)> {
+    let lead_id = lead.session_id.as_deref()?;
+    let ready = query(
+        hub,
+        &lead.handle,
+        lead_id,
+        None,
+        json!({"op": "memory.ready"}),
+    )
+    .await?;
+    if ready.get("ready")?.as_bool() != Some(true) {
+        return None;
+    }
+    let bank = ready.get("bank")?.as_str().filter(|s| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })?;
+    match cursor.bank.as_deref() {
+        Some(old) if old != bank => return None,
+        Some(_) => {}
+        None => {
+            cursor.bank = Some(bank.into());
+            // Pin the destination before sending anything. A crash before the cursor advances
+            // must not send this page to another bank while its first outcome is uncertain.
+            if !put(
+                &hub.store,
+                CURSOR,
+                scope,
+                serde_json::to_string(cursor).ok()?,
+                Some(version),
+            )
+            .await
+            {
+                return None;
+            }
+            version += 1;
+        }
+    }
+    if let Some(id) = &cursor.held {
+        if !confirm(hub, lead, lead_id, bank, id).await {
+            return None;
+        }
+        cursor.held = None;
+        if !put(
+            &hub.store,
+            CURSOR,
+            scope,
+            serde_json::to_string(cursor).ok()?,
+            Some(version),
+        )
+        .await
+        {
+            return None;
+        }
+        version += 1;
+    }
+    Some((bank.into(), version))
+}
+
+async fn export_page(
+    hub: &Hub,
+    offer: &Offer,
+    source: &MemorySource,
+    turn: u64,
+    after: u64,
+) -> Option<Page> {
+    worker_checkout(hub, offer, source).await?;
+    if offer.idle(hub, source).await != Some(turn) {
+        return None;
+    }
+    let reply = query(
+        hub,
+        &offer.handle,
+        &offer.session,
+        Some(&offer.connection),
+        json!({
+            "op": "memory.export", "after": after, "through": offer.latest,
+            "origin": source.origin.project, "cwd": source.cwd
+        }),
+    )
+    .await?;
+    let page = page(reply, after, offer.latest)?;
+    worker_checkout(hub, offer, source).await?;
+    Some(page)
 }
 
 async fn transfer(hub: &Hub, offer: &Offer) -> Option<()> {
@@ -217,7 +306,7 @@ async fn transfer(hub: &Hub, offer: &Offer) -> Option<()> {
         .read(move |r| r.coord(CURSOR, &lookup))
         .await
         .ok()?;
-    let (mut cursor, mut version) = match saved {
+    let (mut cursor, version) = match saved {
         Some(doc) => (serde_json::from_str::<Cursor>(&doc.body).ok()?, doc.version),
         None => (Cursor::default(), 0),
     };
@@ -234,78 +323,8 @@ async fn transfer(hub: &Hub, offer: &Offer) -> Option<()> {
     {
         return None;
     }
-    let ready = query(
-        hub,
-        &lead.handle,
-        lead_id,
-        None,
-        json!({"op": "memory.ready"}),
-    )
-    .await?;
-    if ready["ready"].as_bool() != Some(true) {
-        return None;
-    }
-    let bank = ready["bank"].as_str().filter(|s| {
-        s.len() == 64
-            && s.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })?;
-    match cursor.bank.as_deref() {
-        Some(old) if old != bank => return None,
-        Some(_) => {}
-        None => {
-            cursor.bank = Some(bank.into());
-            // Pin the destination before sending anything. A crash before the cursor advances
-            // must not send this page to another bank while its first outcome is uncertain.
-            if !put(
-                &hub.store,
-                CURSOR,
-                &scope,
-                serde_json::to_string(&cursor).ok()?,
-                Some(version),
-            )
-            .await
-            {
-                return None;
-            }
-            version += 1;
-        }
-    }
-    if let Some(id) = &cursor.held {
-        if !confirm(hub, &lead, lead_id, bank, id).await {
-            return None;
-        }
-        cursor.held = None;
-        if !put(
-            &hub.store,
-            CURSOR,
-            &scope,
-            serde_json::to_string(&cursor).ok()?,
-            Some(version),
-        )
-        .await
-        {
-            return None;
-        }
-        version += 1;
-    }
-    worker_checkout(hub, offer, &source).await?;
-    if offer.idle(hub, &source).await != Some(turn) {
-        return None;
-    }
-    let reply = query(
-        hub,
-        &offer.handle,
-        &offer.session,
-        Some(&offer.connection),
-        json!({
-            "op": "memory.export", "after": cursor.after, "through": offer.latest,
-            "origin": source.origin.project, "cwd": source.cwd
-        }),
-    )
-    .await?;
-    let page = page(reply, cursor.after, offer.latest)?;
-    worker_checkout(hub, offer, &source).await?;
+    let (bank, version) = pin_bank(hub, &lead, &scope, &mut cursor, version).await?;
+    let page = export_page(hub, offer, &source, turn, cursor.after).await?;
     if memory_checkout_root(Path::new(&lead.cwd), &source.origin.project)
         .await
         .as_deref()
@@ -326,7 +345,7 @@ async fn transfer(hub: &Hub, offer: &Offer) -> Option<()> {
                     .await
                     .is_some_and(|current| same_target(&lead, &current))
         };
-        match import(hub, &lead, lead_id, bank, &id, fact.text, allowed).await {
+        match import(hub, &lead, lead_id, &bank, &id, fact.text, allowed).await {
             Import::Stored => {}
             Import::Deferred => return None,
             Import::Uncertain => {
@@ -402,7 +421,7 @@ async fn confirm(hub: &Hub, lead: &Snapshot, session: &str, bank: &str, id: &str
         }),
     )
     .await
-    .is_some_and(|reply| reply["stored"].as_bool() == Some(true));
+    .is_some_and(|reply| reply.get("stored") == Some(&Value::Bool(true)));
     if !found {
         return false;
     }

@@ -79,11 +79,11 @@ pub(crate) struct SessionSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum MemoryBackend {
     /// Select Mnemopi in the launch overlay.
-    #[default]
     Mnemopi,
     /// Disable memory in the launch overlay.
     Off,
     /// Leave backend selection to the OMP process and its own configuration.
+    #[default]
     Omp,
 }
 
@@ -490,7 +490,7 @@ fn lead_section(
     if worker_memory && memory_backend != MemoryBackend::Mnemopi {
         errors.push(l.error(
             "worker_memory",
-            "requires [sessions] memory_backend = \"mnemopi\" (the default)",
+            "requires [sessions] memory_backend = \"mnemopi\"",
         ));
     }
     let idle_sleep = idle_sleep(errors, &mut l);
@@ -574,6 +574,9 @@ mod tests {
 
     #[test]
     fn worker_memory_requires_mnemopi_and_explicit_lead_opt_in() {
+        let errors =
+            crate::config::parse("[cataly]\nmodel = \"p/m\"\nworker_memory = true").unwrap_err();
+        assert!(errors.iter().any(|e| e.path == "cataly.worker_memory"));
         let config = |backend, opt_in| {
             crate::config::parse(&format!(
                 "[sessions]\nmemory_backend = \"{backend}\"\n[cataly]\nmodel = \"p/m\"\n{opt_in}"

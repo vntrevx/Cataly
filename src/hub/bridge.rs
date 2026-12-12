@@ -422,9 +422,9 @@ pub(crate) async fn serve<R, W>(
     } else {
         None
     };
-    if let Some((kind, path)) = &memory_role {
-        answer["memory_role"] = json!(kind);
-        answer["memory_module"] = json!(path);
+    if let (Some((kind, path)), Some(map)) = (&memory_role, answer.as_object_mut()) {
+        map.insert("memory_role".into(), json!(kind));
+        map.insert("memory_module".into(), json!(path));
     }
     if let (Some(_), Some(map)) = (&port, answer.as_object_mut()) {
         map.insert("tern".into(), Value::Bool(true));
@@ -594,11 +594,11 @@ pub(crate) async fn serve<R, W>(
                     } else {
                         None
                     };
-                    if let Some((kind, path)) = &memory_role {
-                        answer["memory_role"] = json!(kind);
-                        answer["memory_module"] = json!(path);
-                    }
                     if let Some(map) = answer.as_object_mut() {
+                        if let Some((kind, path)) = &memory_role {
+                            map.insert("memory_role".into(), json!(kind));
+                            map.insert("memory_module".into(), json!(path));
+                        }
                         map.insert("tern".into(), json!(port.is_some()));
                     }
                     answer
@@ -695,7 +695,10 @@ fn open_query(
     } else {
         raw.clone()
     };
-    capabilities["session"] = json!(session);
+    let Some(map) = capabilities.as_object_mut() else {
+        return;
+    };
+    map.insert("session".into(), json!(session));
     hub.links.open_query(handle, key, &capabilities, tx.clone());
 }
 

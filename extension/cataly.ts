@@ -7,7 +7,8 @@
 import { Buffer } from "node:buffer";
 import { spawn } from "node:child_process";
 import { lstatSync, realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type {
 	AgentToolResult, BeforeAgentStartEvent, BeforeAgentStartEventResult, ExtensionAPI, ExtensionAskDialogQuestion, ExtensionContext,
 	MessageEndEvent, SessionStopEventResult, ToolCallEvent, ToolCallEventResult, ToolDefinition, ToolExecutionStartEvent,
@@ -308,9 +309,9 @@ export class Bridge {
 		if (Array.isArray(answer.tools) || this.role !== previousRole) this.set_tools(answer);
 		// The authenticated hub supplies a machine-local path only for enrolled sessions.
 		const { session, wire } = this, path = answer.memory_module;
-		this.memory = wire && this.key && !this.parent && typeof path === "string" && path.startsWith("/")
+		this.memory = wire && this.key && !this.parent && typeof path === "string" && isAbsolute(path)
 			&& ((answer.memory_role === "source" && this.role === "lane") || (answer.memory_role === "sink" && this.role === "lead" && this.deps.env.CATALY_WORKER_MEMORY_SINK === "on"))
-			? import(path).then(m => m.attach(this, answer.memory_role, wire, session, { asyncPending, privateDir, withTimeout })).catch(() => undefined)
+			? import(pathToFileURL(path).href).then(m => m.attach(this, answer.memory_role, wire, session, { asyncPending, privateDir, withTimeout })).catch(() => undefined)
 			: undefined;
 		if (this.role === "none") {
 			this.switchTo = undefined;
