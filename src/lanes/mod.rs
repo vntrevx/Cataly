@@ -715,13 +715,7 @@ impl<R: Runtime> Lanes<R> {
         if let Some(worker) = worker {
             return self.remote_admission(config, worker, owner).await;
         }
-        let report = self.env.omp.report().ok_or("OMP has not been probed yet")?;
-        report.sessions()?;
-        let exe = self
-            .env
-            .omp
-            .path()
-            .ok_or("the OMP executable was not found")?;
+        let exe = self.env.omp.session_path(&config.omp.path)?;
         (self.env.bridge_link)()?;
         let live = self.live_map().values().filter(|s| s.alive()).count();
         // The lead's slot is reserved while a lead is configured, running or not, so the cap never

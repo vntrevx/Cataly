@@ -724,6 +724,7 @@ impl<R: Runtime> Lead<R> {
     ) -> Result<(), String> {
         let mut last_refusal: Option<String> = None;
         let mut probed = self.env.omp.report_changes();
+        let mut config = self.env.config.clone();
         if let Some(rx) = self.notices.take() {
             tokio::spawn(notice::serve(
                 rx,
@@ -801,6 +802,13 @@ impl<R: Runtime> Lead<R> {
             tokio::select! {
                 () = self.wake.notified() => {}
                 _ = probed.changed() => {}
+                // Setup can add a model without changing OMP. No new probe or incoming
+                // message will wake an already queued request in that case.
+                changed = config.changed(), if self.phase().0 == Phase::NotStarted => {
+                    if changed.is_err() {
+                        return Ok(());
+                    }
+                }
                 () = tokio::time::sleep(tick) => {}
                 _ = shutdown.changed() => {}
             }
@@ -899,13 +907,7 @@ impl<R: Runtime> Lead<R> {
     /// Why a start must wait now, if it must (HOST req. 89; DESIGN 3.4): the session cap is the
     /// one limit, as for lanes.
     fn admission(&self, config: &Config) -> Result<PathBuf, String> {
-        let report = self.env.omp.report().ok_or("OMP has not been probed yet")?;
-        report.sessions()?;
-        let exe = self
-            .env
-            .omp
-            .path()
-            .ok_or("the OMP executable was not found")?;
+        let exe = self.env.omp.session_path(&config.omp.path)?;
         (self.env.bridge_link)()?;
         let live = usize::from(self.current().is_some_and(|s| s.alive()));
         if live >= usize::try_from(config.sessions.cap).unwrap_or(usize::MAX) {

@@ -1387,6 +1387,35 @@ fn a_start_before_the_omp_probe_is_refused_without_holding_the_lead() {
     assert!(w.hub.stop().success());
 }
 
+#[test]
+fn configuring_chat_and_replacing_omp_waits_for_the_replacement_probe() {
+    use std::io::Write as _;
+    let mut w = wrapped("", None);
+    let old = w.hub.root.join("bin/omp");
+    w.hub
+        .write_config(&format!("[omp]\npath = '{}'\n", old.display()));
+    w.hub.start();
+    w.hub.until(Duration::from_secs(20), || {
+        let s = w.hub.json(&["status", "--json"]);
+        (s["omp"]["meets_minimum"] == true).then_some(())
+    });
+    let (_reader, mut release) = w.probe_gate();
+    w.hub.write_config(&w.config);
+    assert!(w.hub.cli(&["config", "reload"]).status.success());
+    w.hub.until(Duration::from_secs(5), || {
+        w.wrap.join("probe-gate.used").exists().then_some(())
+    });
+    let refused = w.hub.cli(&["chat", "start"]);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("OMP has not been probed yet"));
+    assert_eq!(lead_view(&w.hub)["phase"], "not_started");
+    assert_eq!(w.starts("fresh"), Vec::<String>::new());
+    release.write_all(b"go\n").unwrap();
+    live(&w.hub, &Value::Null);
+    assert_eq!(w.starts("fresh").len(), 1);
+    assert!(w.hub.stop().success());
+}
+
 /// If the first version probe expires before the test releases its gate, the next probe must
 /// still reach the fake and start the lead without a second release.
 #[test]

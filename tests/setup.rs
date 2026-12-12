@@ -1506,6 +1506,60 @@ fn a_refused_forum_is_noted_and_setup_goes_on() {
 }
 
 #[test]
+fn setup_adds_a_model_to_a_running_hub_and_answers_the_waiting_discord_message() {
+    let (mut hub, fake, flags) = scripted();
+    with_channels(&hub, &fake, &[LEAD, WORK], OPS);
+    hub.write_config(&format!(
+        "{}\n[update]\ncheck = false\n",
+        read(&hub.config_path())
+    ));
+    fake.named(LEAD, "cataly", 0, GUILD);
+    fake.named(OPS, "cataly-ops", 0, GUILD);
+    fake.forum(WORK, "cataly-work", &TAGS);
+    hub.fixture("omp", "model-roles.json", Some(r#"{"value":{}}"#));
+    hub.fixture("omp", "rpc", Some(""));
+    hub.fixture("omp", "turns", Some(""));
+    let (ok, _, stderr) = run_with(&hub, &flags, &[]);
+    assert!(ok, "{stderr}");
+    hub.start();
+    assert_greeting(
+        &fake,
+        LEAD,
+        "Discord 연결 완료. 대화 모델이 없어 메시지는 대기합니다. OMP에서 로그인하고 기본 모델을 선택한 뒤 Cataly 설정을 다시 실행하세요.",
+    );
+    let wait = Duration::from_secs(15);
+    hub.until(wait, || {
+        let status = hub.json(&["status", "--json"]);
+        (status["lead"].is_null()
+            && status["omp"]["meets_minimum"] == true
+            && hub.json(&["status", "discord", "--json"])["healthy"] == true)
+            .then_some(())
+    });
+    let request = 910_000_000_000_000_001;
+    fake.say(FakeDiscord::message(
+        LEAD,
+        request,
+        "100000000000000001",
+        "hello",
+    ));
+    hub.until(wait, || {
+        (hub.json(&["chat", "status", "--json"])["waiting"] == 1).then_some(())
+    });
+    let (ok, done, stderr) = run_with(&hub, &flags, &["--model", "fake/primary"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(done["applied"], true);
+    let request = request.to_string();
+    fake.wait(wait, |f| {
+        f.bot_messages(LEAD)
+            .iter()
+            .any(|m| m["message_reference"]["message_id"] == request && m["content"] == "ok")
+            .then_some(())
+    });
+    assert_eq!(fake.bot_messages(LEAD).len(), 2);
+    assert!(hub.stop().success());
+}
+
+#[test]
 fn setup_posts_one_greeting_and_panel_when_the_hub_starts_later() {
     let (mut hub, fake, flags) = scripted();
     with_channels(&hub, &fake, &[LEAD, WORK], OPS);
