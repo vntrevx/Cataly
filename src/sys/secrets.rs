@@ -143,7 +143,7 @@ fn tilde(text: &str, home: &str) -> String {
 }
 
 /// [`mask`], then Basic credentials and "password/secret/token/api key = value" pairs, whose name
-/// stays visible (DISC-IN req. 56).
+/// stays visible (DISC-IN req. 56), then the user information of URLs with a password.
 pub(crate) fn mask_all(text: &str) -> String {
     static PAIRS: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
@@ -151,10 +151,9 @@ pub(crate) fn mask_all(text: &str) -> String {
         )
         .ok()
     });
-    let shapes = mask_shapes(text);
-    let masked = mask_userinfo(&shapes);
+    let masked = mask_shapes(text);
     let Some(re) = PAIRS.as_ref() else {
-        return mask_known(&masked).into_owned();
+        return mask_known(&mask_userinfo(&masked)).into_owned();
     };
     let mut out = String::new();
     let mut copied = 0;
@@ -186,7 +185,9 @@ pub(crate) fn mask_all(text: &str) -> String {
         }
     }
     out.push_str(masked.get(copied..).unwrap_or_default());
-    mask_known(&out).into_owned()
+    // After the pairs: a URL's span can run into a quoted field beside it, which must still be
+    // read as a pair first.
+    mask_known(&mask_userinfo(&out)).into_owned()
 }
 
 /// The user information of a URL that carries a password (`scheme://user:pass@host`) as
@@ -441,6 +442,10 @@ mod tests {
             (
                 "check https://o'brien:violet77@api.example soon",
                 "check https://[masked]@api.example soon",
+            ),
+            (
+                "{'url':'https://db','password':'a@hunter2'}",
+                "{'url':'https://db','password':[masked]}",
             ),
             ("ssh://git@host.example/repo", "ssh://git@host.example/repo"),
             ("https://host.example/a:b@c", "https://host.example/a:b@c"),
