@@ -1400,14 +1400,15 @@ mod tests {
             )
         };
         // An executable with no modelRoles output, independent of the developer's profile.
-        let text = "[omp]\npath = '/bin/true'\n";
-        assert!(matches!(choose(text, None), Err(Failure::Refused(_))));
+        let exe = crate::omp::resolve("true").unwrap();
+        let text = file::set_omp_path("", exe.to_str().unwrap()).unwrap();
+        assert!(matches!(choose(&text, None), Err(Failure::Refused(_))));
         assert!(matches!(
-            choose(text, Some("alias")),
+            choose(&text, Some("alias")),
             Err(Failure::Usage(_))
         ));
-        assert_eq!(choose(text, Some("")).ok().as_deref(), Some(text));
-        let chosen = choose(text, Some("fake/primary")).ok().unwrap();
+        assert_eq!(choose(&text, Some("")).ok().as_ref(), Some(&text));
+        let chosen = choose(&text, Some("fake/primary")).ok().unwrap();
         assert_eq!(
             config::parse(&chosen).unwrap().lead.unwrap().model,
             "fake/primary"
