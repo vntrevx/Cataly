@@ -3602,7 +3602,7 @@ fn superkit_saved_setting(db: &rusqlite::Connection) -> String {
 }
 
 #[test]
-fn superkit_set_requires_matching_owner_words_and_cannot_replay() {
+fn superkit_set_requires_original_owner_words_and_cannot_replay() {
     let (fake, mut hub, _) = discord_lane_hub_with(|_| "answers = \"tool\"\n".into());
     let (mut bridge, meta) = lead_bridge(&hub);
     let session = &meta["session"];
@@ -3629,12 +3629,8 @@ fn superkit_set_requires_matching_owner_words_and_cannot_replay() {
             "not an owner message",
         ),
         (
-            json!({ "op": "superkit.set", "enabled": false, "message": format!("discord:{CH}/{}", base + 2) }),
-            "must directly ask",
-        ),
-        (
-            json!({ "op": "superkit.set", "enabled": true, "message": said.own }),
-            "must directly ask",
+            json!({ "op": "superkit.set", "enabled": false, "message": format!("discord:{CH}/{}", base + 4) }),
+            "not an owner message",
         ),
         (
             json!({ "op": "superkit.set", "message": said.own }),
@@ -3670,12 +3666,27 @@ fn superkit_set_requires_matching_owner_words_and_cannot_replay() {
 }
 
 #[test]
-fn superkit_set_accepts_korean_spelling_variants() {
+fn superkit_set_accepts_natural_language_owner_requests() {
     for (text, enabled) in [
         ("수퍼킷 켜", true),
         ("수퍼킷 꺼", false),
         ("수퍼키트 켜", true),
         ("수퍼키트 꺼", false),
+        ("이제 수퍼킷을 켜 줘. 다음 작업부터 쓰자.", true),
+        ("카탈리에서 수퍼키트는 이제 사용하지 않도록 해 줘.", false),
+        (
+            "Enable Superkit for future Cataly sessions.\nAlso, what model are you using?",
+            true,
+        ),
+        (
+            "Please stop loading Superkit when you start future sessions.",
+            false,
+        ),
+        (
+            "I would like to use Superkit for Cataly's future sessions, including work sessions. \
+             Please enable it, and then explain how I can use its workflows.",
+            true,
+        ),
     ] {
         let (fake, mut hub, _) = discord_lane_hub_with(|_| "answers = \"tool\"\n".into());
         let (mut bridge, meta) = lead_bridge(&hub);
