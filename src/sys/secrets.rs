@@ -142,63 +142,79 @@ fn tilde(text: &str, home: &str) -> String {
     out
 }
 
-/// [`mask`], then Basic credentials and "password/secret/token/api key = value" pairs, whose name
-/// stays visible (DISC-IN req. 56), then the user information of URLs with a password.
+/// [`mask`], then Basic credentials, "password/secret/token/api key = value" pairs, whose name
+/// stays visible (DISC-IN req. 56), and the user information of URLs with a password. Both rules
+/// read the same text and their spans are joined, so neither can hide a secret from the other.
 pub(crate) fn mask_all(text: &str) -> String {
+    let masked = mask_shapes(text);
+    let mut spans = pair_spans(&masked);
+    spans.extend(userinfo_spans(&masked));
+    spans.sort_unstable();
+    let mut out = String::with_capacity(masked.len());
+    let mut copied = 0;
+    let mut spans = spans.into_iter().peekable();
+    while let Some((start, mut end)) = spans.next() {
+        while let Some(&(next, next_end)) = spans.peek() {
+            if next > end {
+                break;
+            }
+            end = end.max(next_end);
+            spans.next();
+        }
+        let start = start.max(copied);
+        out.push_str(masked.get(copied..start).unwrap_or_default());
+        out.push_str(MASK);
+        copied = copied.max(end);
+    }
+    out.push_str(masked.get(copied..).unwrap_or_default());
+    mask_known(&out).into_owned()
+}
+
+/// The values of Basic credentials and "password/secret/token/api key = value" pairs in `text`.
+fn pair_spans(text: &str) -> Vec<(usize, usize)> {
     static PAIRS: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
             r#"(?-u:\b)((?i-u:basic)[ \t]+|_{0,2}(?i-u:(?:[a-z][a-z0-9]*[_-])*(?:password|passwd|secret|token|api[ _-]?key))["'`*_]*[ \t]*[:=](?:(?:\*{1,2}|_{1,2})[ \t]+|[ \t]*))("(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'|`+|[^ \t\r\n,;]+)"#,
         )
         .ok()
     });
-    let masked = mask_shapes(text);
+    let mut spans = Vec::new();
     let Some(re) = PAIRS.as_ref() else {
-        return mask_known(&mask_userinfo(&masked)).into_owned();
+        return spans;
     };
-    let mut out = String::new();
-    let mut copied = 0;
-    while let Some(c) = re.captures_at(&masked, copied) {
+    let mut at = 0;
+    while let Some(c) = re.captures_at(text, at) {
         let Some(value) = c.get(2) else { break };
         let name = c.get(1).map_or("", |m| m.as_str());
         let word = value.as_str();
-        let basic = name.trim().eq_ignore_ascii_case("basic");
-        let body = if basic {
+        at = value.end();
+        if name.trim().eq_ignore_ascii_case("basic") {
             // Only Base64 belongs to the credential, not its Markdown or prose punctuation.
-            word.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '/' | '='))
+            let body = word
+                .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '/' | '='))
                 .next()
-                .unwrap_or_default()
-        } else {
-            word
-        };
-        out.push_str(masked.get(copied..value.start()).unwrap_or_default());
-        copied = value.end();
-        if basic && !basic_credential(body) {
-            out.push_str(word);
+                .unwrap_or_default();
+            if basic_credential(body) {
+                spans.push((value.start(), value.start() + body.len()));
+            }
             continue;
         }
         if word.starts_with('`') {
-            copied += code_value_tail(masked.get(copied..).unwrap_or_default(), word.len());
+            at += code_value_tail(text.get(at..).unwrap_or_default(), word.len());
         }
-        out.push_str(MASK);
-        if basic {
-            out.push_str(word.get(body.len()..).unwrap_or_default());
-        }
+        spans.push((value.start(), at));
     }
-    out.push_str(masked.get(copied..).unwrap_or_default());
-    // After the pairs: a URL's span can run into a quoted field beside it, which must still be
-    // read as a pair first.
-    mask_known(&mask_userinfo(&out)).into_owned()
+    spans
 }
 
-/// The user information of a URL that carries a password (`scheme://user:pass@host`) as
-/// [`MASK`]; the scheme, host and the rest stay. A URL without a password is left as it is.
-fn mask_userinfo(text: &str) -> Cow<'_, str> {
-    let mut out = String::new();
-    let mut copied = 0;
+/// The user information of each URL that carries a password (`scheme://user:pass@host`); the
+/// scheme, host and the rest stay. A URL without a password has none.
+fn userinfo_spans(text: &str) -> Vec<(usize, usize)> {
+    let mut spans = Vec::new();
     for (at, _) in text.match_indices("://") {
         let start = at + 3;
         let scheme = text.get(..at).and_then(|t| t.chars().next_back());
-        if start < copied || !scheme.is_some_and(|c| c.is_ascii_alphanumeric()) {
+        if !scheme.is_some_and(|c| c.is_ascii_alphanumeric()) {
             continue;
         }
         let rest = text.get(start..).unwrap_or_default();
@@ -213,16 +229,10 @@ fn mask_userinfo(text: &str) -> Cow<'_, str> {
             continue;
         };
         if rest.get(..end).is_some_and(|user| user.contains(':')) {
-            out.push_str(text.get(copied..start).unwrap_or_default());
-            out.push_str(MASK);
-            copied = start + end;
+            spans.push((start, start + end));
         }
     }
-    if copied == 0 {
-        return Cow::Borrowed(text);
-    }
-    out.push_str(text.get(copied..).unwrap_or_default());
-    Cow::Owned(out)
+    spans
 }
 
 /// "Basic" needs a credential-shaped word, not prose such as "basic idea".
@@ -445,7 +455,11 @@ mod tests {
             ),
             (
                 "{'url':'https://db','password':'a@hunter2'}",
-                "{'url':'https://db','password':[masked]}",
+                "{'url':'https://[masked]}",
+            ),
+            (
+                "check https://deploy:hunter2;token=abc@db.example soon",
+                "check https://[masked] soon",
             ),
             ("ssh://git@host.example/repo", "ssh://git@host.example/repo"),
             ("https://host.example/a:b@c", "https://host.example/a:b@c"),
