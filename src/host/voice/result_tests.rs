@@ -95,7 +95,7 @@ async fn codex_result_allows_correction_after_validation_and_definite_rejection(
         invalid.contains("unfilled template field {name}"),
         "{invalid}"
     );
-    assert!(posts(&seen).is_empty());
+    assert_eq!(posts(&seen), Vec::<Value>::new());
     let rejected = result.post(REQUEST, "", "Work finished").await.unwrap_err();
     assert!(rejected.contains("403"), "{rejected}");
     result
@@ -141,7 +141,7 @@ async fn codex_result_allows_manual_reply_after_config_changes_before_post() {
         changed.contains("configuration changed before"),
         "{changed}"
     );
-    assert!(posts(&seen).is_empty());
+    assert_eq!(posts(&seen), Vec::<Value>::new());
     result.post(REQUEST, "", "After reload").await.unwrap();
     let requests = posts(&seen);
     assert_eq!(requests.len(), 1);

@@ -217,6 +217,14 @@ impl Requests {
             return;
         }
         speech.heard(Instant::now());
+        if self
+            .turn
+            .as_ref()
+            .and_then(|turn| turn.utterance)
+            .is_some_and(|utterance| utterance != speech.utterance)
+        {
+            self.turn = None;
+        }
         if let Some(turn) = self.turn.as_mut().filter(|turn| turn.transcript.is_none()) {
             turn.utterance.get_or_insert(speech.utterance);
         }
@@ -268,12 +276,13 @@ impl Requests {
         &mut self,
         host: &Arc<H>,
         call: &mut CodexConnection,
-        event: &Value,
+        item: &Value,
+        id_field: &str,
     ) -> Result<(), String> {
         let Some(turn) = &mut self.turn else {
             return Ok(());
         };
-        if event.get("item_id").and_then(Value::as_str) != Some(turn.item.as_str())
+        if item.get(id_field).and_then(Value::as_str) != Some(turn.item.as_str())
             || turn.at.elapsed() > RECENT_SPEECH
             || turn.transcript.is_some()
         {
@@ -281,8 +290,7 @@ impl Requests {
         }
         // Record even a non-work utterance as completed so a later replacement can't arm it.
         turn.transcript = Some(
-            event
-                .get("transcript")
+            item.get("transcript")
                 .and_then(Value::as_str)
                 .filter(|text| text.len() <= MAX_TEXT * 4 && !call.reflects_credentials(text))
                 .unwrap_or_default()
@@ -369,7 +377,14 @@ impl Requests {
                 }
             }
             Some("conversation.item.input_audio_transcription.completed") if ready => {
-                self.transcript(host, call, &event).await?;
+                self.transcript(host, call, &event, "item_id").await?;
+            }
+            Some("turn.done") if ready => {
+                if let Some(turn) = event.get("turn").filter(|turn| turn["role"] == "user") {
+                    // V3 completion is not itself proof of the owner audio that produced it.
+                    // Require the same ID as the observed speech item; never guess by recency.
+                    self.transcript(host, call, turn, "id").await?;
+                }
             }
             None => return Err("malformed Codex voice control event".into()),
             _ => self.receive(host, call, &event, speech, ready).await?,
@@ -408,16 +423,10 @@ impl Requests {
                 if !call.reflects_credentials(&text) && !self.work_pending =>
             {
                 let Some(turn) = self.turn.as_ref().filter(|turn| {
-                    speech
-                        .last
-                        .is_some_and(|heard| heard + UTTERANCE_GAP >= turn.at)
+                    turn.utterance == Some(speech.utterance) && turn.at.elapsed() <= RECENT_SPEECH
                 }) else {
-                    return result(
-                        call,
-                        &id,
-                        "The owner's work instruction could not be verified.",
-                    )
-                    .await;
+                    return result(call, &id, "The owner's work instruction was not verified.")
+                        .await;
                 };
                 let waiting = Waiting {
                     id,

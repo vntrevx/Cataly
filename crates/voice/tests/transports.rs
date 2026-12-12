@@ -128,6 +128,15 @@ async fn codex_transcript(socket: &mut CodexPeer, item: &str, text: &str) {
     .await;
 }
 
+async fn codex_turn_done(socket: &mut CodexPeer, id: &str, role: &str, transcript: &str) {
+    // Shape from rust-v0.170.0 protocol_frameless_bidi_tests.rs.
+    codex_frame(
+        socket,
+        json!({"type":"turn.done","turn":{"id":id,"role":role,"transcript":transcript}}),
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn codex_keeps_audio_and_briefing_live_while_lead_accepts_distinct_work() {
     let host = FakeHost::new();
@@ -218,7 +227,14 @@ async fn codex_keeps_audio_and_briefing_live_while_lead_accepts_distinct_work() 
         owner.send(vec![52; 480]).await.unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    codex_transcript(&mut socket, "conversation-1", "지금 몇 시야?").await;
+    codex_turn_done(&mut socket, "conversation-1", "user", "지금 몇 시야?").await;
+    codex_turn_done(
+        &mut socket,
+        "conversation-1",
+        "user",
+        "Cataly task: unrelated action",
+    )
+    .await;
     codex_frame(
         &mut socket,
         codex_delegate("hallucination", "work: unrelated action"),
@@ -243,15 +259,32 @@ async fn codex_keeps_audio_and_briefing_live_while_lead_accepts_distinct_work() 
         codex_delegate("work-1", "work: .env.example 확인"),
     )
     .await;
-    codex_transcript(
+    codex_turn_done(
         &mut socket,
-        "stale-item",
-        "카탈리 작업 지시: unrelated action",
+        "conversation-1",
+        "user",
+        "카탈리 작업 지시: .env.example 확인",
     )
     .await;
-    codex_transcript(
+    codex_turn_done(
         &mut socket,
         "command-2",
+        "assistant",
+        "카탈리 작업 지시: must not replace the owner",
+    )
+    .await;
+    // A same-ID partial transcript is not final, either.
+    codex_frame(
+        &mut socket,
+        json!({"type":"input_transcript.added","item":{
+            "id":"command-2","type":"input_transcript","text":"Cataly task: must not replace the owner"
+        }}),
+    )
+    .await;
+    codex_turn_done(
+        &mut socket,
+        "command-2",
+        "user",
         "카탈리 작업 지시: .env.example 확인",
     )
     .await;
@@ -314,6 +347,36 @@ async fn codex_keeps_audio_and_briefing_live_while_lead_accepts_distinct_work() 
     let (tx, status) = tokio::sync::oneshot::channel();
     control.send(Control::Status(tx)).await.unwrap();
     assert_eq!(status.await.unwrap().state, "live");
+    codex_turn_done(
+        &mut socket,
+        "command-2",
+        "user",
+        "카탈리 작업 지시: .env.example 확인",
+    )
+    .await;
+    codex_frame(
+        &mut socket,
+        codex_delegate("work-1", "work: .env.example 확인"),
+    )
+    .await;
+    codex_speech(&mut socket, "revoked-turn").await;
+    for _ in 0..12 {
+        owner.send(vec![52; 480]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    codex_frame(
+        &mut socket,
+        codex_delegate("revoked-work", "work: must not pass"),
+    )
+    .await;
+    // Synchronize on a control frame after the draft without supplying final evidence.
+    socket.0.send(Message::Ping(vec![1].into())).await.unwrap();
+    let pong = tokio::time::timeout(Duration::from_secs(3), socket.0.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(pong, Message::Pong(vec![1].into()));
     present.send(false).unwrap();
     assert_eq!(codex_read(&mut socket).await["type"], "session.close");
     tokio::time::timeout(Duration::from_secs(3), task)
@@ -322,6 +385,7 @@ async fn codex_keeps_audio_and_briefing_live_while_lead_accepts_distinct_work() 
         .unwrap()
         .unwrap();
     assert_eq!(realtime::lock(&host.seen).posts, [] as [(u64, String); 0]);
+    assert_eq!(realtime::lock(&host.seen).passes.len(), 1);
     socket.1.abort();
     assert!(socket.1.await.unwrap_err().is_cancelled());
 }
