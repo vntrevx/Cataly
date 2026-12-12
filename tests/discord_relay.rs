@@ -4987,10 +4987,10 @@ fn each_due_repeat_posts_identical_text_once_in_the_promising_thread() {
     assert!(hub.stop().success());
 }
 
-/// A promise's follow-up goes to the promised thread; when the thread is closed it moves to the
-/// channel, and repeating it under the same occurrence reports it posted instead of refusing it.
+/// A refusal in a private thread never sends the promised follow-up to the request's channel.
+/// After restart, the same occurrence retries only in the thread and is posted once.
 #[test]
-fn a_promise_follow_up_moved_from_a_closed_thread_repeats_without_a_dead_end() {
+fn a_promise_follow_up_stays_pending_when_its_private_thread_refuses_it() {
     let fake = FakeDiscord::start();
     let mut hub = tool_hub(&fake, &[]);
     hub.start();
@@ -5023,20 +5023,31 @@ fn a_promise_follow_up_moved_from_a_closed_thread_repeats_without_a_dead_end() {
         .ok()
         .flatten()
     });
-    fake.script_in(&source, &[403]);
+    fake.channel(&source, 12, Some(CH));
+    fake.script_in(&source, &[403, 403]);
     let call = json!({ "op": "answer", "message": reference, "id": id, "text": "Checked." });
     let (said, error) = lead.tool(&call);
-    assert!(!error && said.contains("follow-up"), "{said}");
+    assert!(error && said.contains("0 of 1 part(s) posted"), "{said}");
     let checked = |room: &str| {
         fake.bot_messages(room)
             .iter()
             .filter(|post| post["content"] == "Checked.")
             .count()
     };
-    assert_eq!((checked(&source), checked(CH)), (0, 1));
+    assert_eq!((checked(&source), checked(CH)), (0, 0));
+    assert!(hub.stop().success());
+    hub.start();
+    ready(&hub);
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let (said, error) = lead.tool(&call);
+    assert!(error && said.contains("0 of 1 part(s) posted"), "{said}");
+    assert_eq!((checked(&source), checked(CH)), (0, 0));
+    fake.unscript_in(&source);
+    let (said, error) = lead.tool(&call);
+    assert!(!error && said.contains("posted (1 part(s))"), "{said}");
     let (said, error) = lead.tool(&call);
     assert!(!error && said.contains("already posted"), "{said}");
-    assert_eq!((checked(&source), checked(CH)), (0, 1));
+    assert_eq!((checked(&source), checked(CH)), (1, 0));
     assert!(hub.stop().success());
 }
 

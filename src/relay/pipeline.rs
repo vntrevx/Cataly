@@ -47,6 +47,9 @@ const OWED_UNITS: usize = 500;
 /// Lookups of an answer room that may fail per request before its answer stays in the request's
 /// room (DISC-OUT req. 25).
 const LOOKUP_TRIES: usize = 3;
+/// Outbox suffix prefix for follow-ups pinned to their audience. The platform message ID
+/// doesn't contain `~`, and `p` is outside the hex digest alphabet.
+const PROMISE_OUTBOX: &str = "~p";
 
 pub(super) fn superkit_notice(command: Command, language: Language) -> &'static str {
     let english = language == Language::English;
@@ -687,6 +690,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
         part: &PartRow,
         target: &mut Target,
     ) -> Result<Option<PartOutcome>, String> {
+        let may_move = !source.contains(PROMISE_OUTBOX);
         let duplicate_safe = R::REPEATABLE
             && part.attempted_ms.is_some_and(|at| {
                 (0..crate::relay::discord::NONCE_RETRY_MS).contains(&(now_ms() - at))
@@ -751,7 +755,7 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 }
                 // The room bound to the request takes no posts at all (gone, locked, no access):
                 // this part and the rest go to the request's room, this part as the reply.
-                PartOutcome::Closed(why) if bound => {
+                PartOutcome::Closed(why) if bound && may_move => {
                     log::warn(
                         "answer room closed; the rest of the answer goes to the request's room",
                         &[
@@ -770,7 +774,9 @@ impl<R: Relay, T: Runtime> Pipeline<R, T> {
                 }
                 // Nothing was created there and nothing is in doubt: the first part goes as the
                 // linked reply in the request's room after all, with the same nonce.
-                PartOutcome::Rejected(why) if bound && part.idx == 0 && R::REFUSED_FALLBACK => {
+                PartOutcome::Rejected(why)
+                    if bound && may_move && part.idx == 0 && R::REFUSED_FALLBACK =>
+                {
                     log::warn(
                         "answer room refused the answer; replying in the request's room",
                         &[("message", &h.message), ("reason", &why)],
@@ -2437,8 +2443,17 @@ impl<T: Runtime> Core<T> {
                 |occurrence| format!("\u{0}occurrence\u{0}{occurrence}"),
             );
             let digest = ring::digest::digest(&ring::digest::SHA256, said.as_bytes());
+            let audience = if answer
+                .occurrence
+                .as_deref()
+                .is_some_and(|o| o.starts_with("promise:"))
+            {
+                PROMISE_OUTBOX
+            } else {
+                "~"
+            };
             format!(
-                "~{}",
+                "{audience}{}",
                 crate::sys::hex(digest.as_ref().get(..6).unwrap_or_default())
             )
         };
@@ -2447,15 +2462,9 @@ impl<T: Runtime> Core<T> {
         let named = self.named_answer_room(answer);
         let dest = match (last_tried(&stored), named) {
             (Some(part), named) => {
-                // The same follow-up again goes only where it went. A promise's follow-up names
-                // the promised room (the hub binds it), which a closed thread may have moved it
-                // from: its repeat follows the move instead of being refused.
+                // The same follow-up again goes only where it went.
                 let went = placed(part, &h.room).map(str::to_string);
-                let bound = answer
-                    .occurrence
-                    .as_deref()
-                    .is_some_and(|o| o.starts_with("promise:"));
-                if let Some(named) = named.filter(|_| !bound) {
+                if let Some(named) = named {
                     same_room(&tag, named, went.as_deref().unwrap_or(&h.room))?;
                 }
                 went

@@ -359,6 +359,9 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
      and one repeat per destination; a newer repeat replaces the old one. Only a confirmed answer from a
      different turn in the promising answer's actual room counts. A reply in another room to the same
      request does not count.
+     A follow-up posted for a `promise.due` occurrence stays in that exact room, even if the room
+     refuses the post. Keep the undelivered text for a retry with the same occurrence; never move
+     it to the request's room, whose audience may be different.
      - A time: check 10 minutes after the promised time. An earlier follow-up in that room counts.
      - A repeat: each period from the last follow-up; checked 10 minutes after each. It ends after 24 hours,
        when its work session closes, when the room's updates are ended (75g), on `promise.end`, or after two
