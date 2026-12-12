@@ -333,7 +333,7 @@ params! {
     /// Files posted as Discord attachments.
     ATTACH: "attach", Type::Texts, "files to show as Discord attachments (images inline): at most 10, 24 MiB together; relative to your working directory", [Lead, Lane], false;
     /// A message ID.
-    MESSAGE: "message", Type::Text, "the owner's message as received (discord:<room>/<message>), or the announcing message ID", [Lead], false;
+    MESSAGE: "message", Type::Text, "the owner's message as received (discord:<room>/<message>), or the announcing message ID; decision.open: an existing Discord message to link; decision.close: the original Discord owner message that settles it", [Lead], false;
     FOLLOW_UP: "follow_up", Type::Text, "hub.restart: the one check or report the owner asked for after restart", [Lead], false;
     /// Why.
     REASON: "reason", Type::Text, "why; phone.call with urgent: what is lost by waiting", [Lead], false;

@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 
 use super::support::discord::GUILD;
-use super::{CH, FakeDiscord, LeadBridge, OWNER, TestHub, WAIT, ready, relay_hub};
+use super::{BOT, CH, FakeDiscord, LeadBridge, OTHER, OWNER, TestHub, WAIT, ready, relay_hub};
 
 const BOARD: &str = "600000000000000077";
 /// A thread for the board, under a channel the hub does not watch.
@@ -42,6 +42,12 @@ fn board_hub(fake: &FakeDiscord, destination: Option<&str>) -> TestHub {
     for room in [BOARD, BOARD_THREAD] {
         fake.strict_edits(room);
     }
+    fake.put(FakeDiscord::message(
+        CH,
+        ASKED.parse().unwrap(),
+        BOT,
+        "Which database should we use for the service?",
+    ));
     relay_hub(fake, &[], &board_config(destination))
 }
 
@@ -90,6 +96,50 @@ fn list(lead: &mut LeadBridge) -> String {
     op(lead, &json!({ "op": "decisions" }))
 }
 
+fn close_input(key: &str, room: &str, message: u64) -> Value {
+    json!({ "op": "decision.close", "key": key, "message": format!("discord:{room}/{message}") })
+}
+
+/// An actual owner hand-off, never a synthetic row in the store.
+fn owner_says(fake: &FakeDiscord, hub: &TestHub, room: &str, text: &str) -> u64 {
+    let id = fresh_id(1);
+    fake.say(FakeDiscord::message(room, id, OWNER, text));
+    handed(hub, room, id);
+    id
+}
+
+fn handed(hub: &TestHub, room: &str, id: u64) {
+    // The relay's seen reaction is independent of, and can precede, this durable hand-off.
+    let db = rusqlite::Connection::open_with_flags(
+        hub.state().join("cataly.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let id = id.to_string();
+    hub.until(WAIT, || {
+        let recorded: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM handoffs WHERE relay = 'discord' AND room = ?1 \
+                 AND message = ?2 AND state IN ('handed', 'delivered'))",
+                [room, id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        recorded.then_some(())
+    });
+}
+
+fn resolve(
+    fake: &FakeDiscord,
+    hub: &TestHub,
+    lead: &mut LeadBridge,
+    key: &str,
+    text: &str,
+) -> String {
+    let id = owner_says(fake, hub, CH, text);
+    op(lead, &close_input(key, CH, id))
+}
+
 /// The bot's messages in `room`, oldest first: (ID, content).
 fn shown(fake: &FakeDiscord, room: &str) -> Vec<(String, String)> {
     fake.bot_messages(room)
@@ -101,6 +151,12 @@ fn shown(fake: &FakeDiscord, room: &str) -> Vec<(String, String)> {
             )
         })
         .collect()
+}
+
+fn only_post(fake: &FakeDiscord, room: &str) -> (String, String) {
+    let posts = shown(fake, room);
+    assert_eq!(posts.len(), 1, "{posts:?}");
+    posts.into_iter().next().unwrap()
 }
 
 fn link() -> String {
@@ -140,6 +196,117 @@ fn without_the_board_nothing_changes() {
     assert!(hub.stop().success());
 }
 
+#[test]
+fn only_an_existing_source_and_watched_reply_route_open_a_decision() {
+    let fake = FakeDiscord::start();
+    let mut hub = board_hub(&fake, Some(BOARD));
+    hub.start();
+    ready(&hub);
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let mut args = json!({
+        "op": "decision.open",
+        "key": "db",
+        "title": "Pick a database",
+        "text": "SQLite or Postgres",
+        "message": format!("discord:{BOARD}/{ASKED}"),
+    });
+    // Exact ID exists in CH, but not the cited room.
+    let (said, error) = lead.tool(&args);
+    assert!(
+        error && said.contains("message:") && said.contains("nothing was kept"),
+        "{said}"
+    );
+    assert_eq!(list(&mut lead), "no open decisions");
+    args["message"] = json!(format!("discord:{CH}/{ASKED}"));
+    for room in [BOARD, BOARD_THREAD] {
+        // Both are readable by the bot, but neither can deliver the owner's reply to intake.
+        args["room"] = json!(format!("discord:{room}"));
+        let (said, error) = lead.tool(&args);
+        assert!(
+            error && said.contains("reply route") && said.contains("nothing was kept"),
+            "{said}"
+        );
+        assert_eq!(shown(&fake, BOARD), Vec::new());
+    }
+    open_ok(&mut lead, "db", "Pick a database", "SQLite or Postgres");
+    assert_eq!(shown(&fake, BOARD).len(), 1);
+    // Missing evidence during an update must not replace the previous question or its route.
+    let before = shown(&fake, BOARD);
+    fake.remove(CH, ASKED);
+    let (said, error) = open(&mut lead, "db", "Changed decision", "Different choice");
+    assert!(error && said.contains("could not be read"), "{said}");
+    assert_eq!(shown(&fake, BOARD), before);
+    assert!(list(&mut lead).contains("- db: Pick a database"));
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn only_a_new_original_owner_reply_on_the_selected_route_can_resolve() {
+    let fake = FakeDiscord::start();
+    let mut hub = board_hub(&fake, Some(BOARD));
+    fake.thread(ASKED, CH);
+    hub.start();
+    ready(&hub);
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let earlier = owner_says(&fake, &hub, ASKED, "Use Postgres for the previous service.");
+    op(
+        &mut lead,
+        &json!({
+            "op": "decision.open", "key": "db", "title": "Pick a database",
+            "text": "SQLite or Postgres",
+            "message": format!("discord:{CH}/{ASKED}"), "room": format!("discord:{ASKED}"),
+        }),
+    );
+    let off_route = owner_says(&fake, &hub, CH, "Use Postgres for this service.");
+    let other = fresh_id(2);
+    fake.say(FakeDiscord::message(ASKED, other, OTHER, "Use Postgres."));
+    let edited = fresh_id(3);
+    let mut raw = FakeDiscord::message(ASKED, edited, OWNER, "Use Postgres.");
+    raw["edited_timestamp"] = json!("2026-12-11T12:02:00Z");
+    fake.say(raw);
+    let not_admitted = fresh_id(4);
+    fake.put(FakeDiscord::message(
+        ASKED,
+        not_admitted,
+        OWNER,
+        "Use Postgres.",
+    ));
+    for (args, why) in [
+        (json!({ "op": "decision.close", "key": "db" }), "message"),
+        (close_input("db", ASKED, earlier), "latest ask"),
+        (close_input("db", CH, off_route), "reply route"),
+        (close_input("db", ASKED, other), "not an original"),
+        (close_input("db", ASKED, edited), "not an original"),
+        (
+            close_input("db", ASKED, not_admitted),
+            "no matching owner hand-off",
+        ),
+        (close_input("db", ASKED, fresh_id(5)), "could not be read"),
+    ] {
+        let (said, error) = lead.tool(&args);
+        assert!(error && said.contains(why), "{args}: {said}");
+    }
+    assert_eq!(shown(&fake, BOARD).len(), 1);
+    assert!(
+        fake.calls("DELETE", &format!("/channels/{BOARD}/messages"))
+            .is_empty()
+    );
+    let choice = fresh_id(6);
+    let mut reply = FakeDiscord::message(ASKED, choice, OWNER, "Use SQLite for this service.");
+    reply["type"] = json!(19);
+    reply["message_reference"] =
+        json!({ "type": 0, "channel_id": ASKED, "message_id": earlier.to_string() });
+    fake.say(reply);
+    handed(&hub, ASKED, choice);
+    let said = op(&mut lead, &close_input("db", ASKED, choice));
+    assert!(
+        said.contains(&format!("closed on discord:{ASKED}/{choice}")),
+        "{said}"
+    );
+    assert_eq!(shown(&fake, BOARD), Vec::new());
+    assert!(hub.stop().success());
+}
+
 /// One message per decision: opened, edited under the same key, kept across a restart, deleted on
 /// close; a message deleted by hand is posted again at the next change and closes without error.
 #[test]
@@ -156,15 +323,13 @@ fn each_decision_is_one_message_kept_across_restarts() {
         "SQLite or Postgres\nfor one host",
     );
     assert!(said.contains("decision db opened"), "{said}");
-    let posts = shown(&fake, BOARD);
-    assert_eq!(posts.len(), 1, "{posts:?}");
-    let (db, body) = posts[0].clone();
+    let (db, body) = only_post(&fake, BOARD);
     let head = format!(
         "⏳ **Pick a database**\nSQLite or Postgres\nfor one host\n→ {}\n-# db · <t:",
         link()
     );
     assert!(
-        body.starts_with(&head) && body.ends_with(":R>부터 대기"),
+        body.starts_with(&head) && body.contains(":R>부터 대기 · ref:"),
         "{body}"
     );
     let create = &fake.calls("POST", &format!("/channels/{BOARD}/messages"))[0];
@@ -218,7 +383,13 @@ fn each_decision_is_one_message_kept_across_restarts() {
     );
 
     // Closing deletes its message.
-    let said = op(&mut lead, &json!({ "op": "decision.close", "key": "db" }));
+    let said = resolve(
+        &fake,
+        &hub,
+        &mut lead,
+        "db",
+        "Use Postgres for the database.",
+    );
     assert!(said.contains("decision db closed"), "{said}");
     assert_eq!(
         fake.calls("DELETE", &format!("/channels/{BOARD}/messages/{db}"))
@@ -246,7 +417,7 @@ fn each_decision_is_one_message_kept_across_restarts() {
 
     // Deleted by hand, then closed: forgotten without an error.
     fake.remove(BOARD, &posts[0].0);
-    let said = op(&mut lead, &json!({ "op": "decision.close", "key": "name" }));
+    let said = resolve(&fake, &hub, &mut lead, "name", "Name the service Pearl.");
     assert!(said.contains("decision name closed"), "{said}");
     assert_eq!(list(&mut lead), "no open decisions");
     assert_eq!(shown(&fake, BOARD), Vec::new());
@@ -283,9 +454,43 @@ fn a_post_in_doubt_is_found_again_not_posted_twice() {
         1,
         "the message found is the one kept"
     );
-    let said = op(&mut lead, &json!({ "op": "decision.close", "key": "db" }));
+    let said = resolve(&fake, &hub, &mut lead, "db", "Use SQLite for the database.");
     assert!(said.contains("closed"), "{said}");
     assert_eq!(shown(&fake, BOARD), Vec::new());
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn a_same_bot_post_with_the_public_key_is_not_adopted_for_a_failed_create() {
+    let fake = FakeDiscord::start();
+    let mut hub = board_hub(&fake, Some(BOARD));
+    let collision = "800000000000000701";
+    let unrelated = "An unrelated reply quoting the board's footer.\n-# db · <t:100:R>부터 대기";
+    fake.put(FakeDiscord::message(
+        BOARD,
+        collision.parse().unwrap(),
+        BOT,
+        unrelated,
+    ));
+    hub.start();
+    ready(&hub);
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    fake.script_in(BOARD, &[502, 502, 502, 502]);
+    let (said, error) = open(&mut lead, "db", "Pick a database", "SQLite or Postgres");
+    assert!(error && said.contains("may have been posted"), "{said}");
+    hub.until(WAIT, || (shown(&fake, BOARD).len() == 2).then_some(()));
+    let posts = shown(&fake, BOARD);
+    assert_eq!(posts[0], (collision.into(), unrelated.into()));
+    let said = resolve(&fake, &hub, &mut lead, "db", "Use SQLite for this service.");
+    assert!(said.contains("closed"), "{said}");
+    assert_eq!(
+        shown(&fake, BOARD),
+        vec![(collision.into(), unrelated.into())]
+    );
+    assert!(
+        fake.calls("PATCH", &format!("/messages/{collision}"))
+            .is_empty()
+    );
     assert!(hub.stop().success());
 }
 
@@ -321,7 +526,7 @@ fn an_unreadable_history_never_counts_as_absence() {
         creates,
         "nothing posted again"
     );
-    let said = op(&mut lead, &json!({ "op": "decision.close", "key": "db" }));
+    let said = resolve(&fake, &hub, &mut lead, "db", "Use SQLite for the database.");
     assert!(
         said.contains("decision db closed") && said.contains("could not be reached"),
         "{said}"
@@ -344,11 +549,12 @@ fn the_owner_writing_where_it_was_asked_marks_it_and_tells_cataly() {
     let (mut lead, _) = LeadBridge::connect(&hub);
     open_ok(&mut lead, "db", "Pick a database", "SQLite or Postgres");
     assert!(!shown(&fake, BOARD)[0].1.contains('💬'));
+    let chatter = fresh_id(1);
     fake.say(FakeDiscord::message(
         ASKED,
-        fresh_id(1),
+        chatter,
         OWNER,
-        "Postgres, please",
+        "I'll have time to consider it later today.",
     ));
     let marked = hub.until(WAIT, || {
         shown(&fake, BOARD)
@@ -356,7 +562,7 @@ fn the_owner_writing_where_it_was_asked_marks_it_and_tells_cataly() {
             .filter(|(_, body)| body.contains("\n💬 질문한 곳에 새 글 <t:"))
             .cloned()
     });
-    assert!(marked.1.ends_with("부터 대기"), "{marked:?}");
+    assert!(marked.1.contains("부터 대기 · ref:"), "{marked:?}");
     let events = told(&hub);
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!(events[0]["urgent"], false);
@@ -364,11 +570,23 @@ fn the_owner_writing_where_it_was_asked_marks_it_and_tells_cataly() {
     assert!(
         text.contains(&format!("the owner wrote in discord:{ASKED} "))
             && text.contains("decision db (Pick a database)")
+            && text.contains(&format!("discord:{ASKED}/{chatter}"))
+            && text.contains("activity hint")
             && text.contains("decision.close"),
         "{text}"
     );
     let listed = list(&mut lead);
-    assert!(listed.contains("the owner wrote there at"), "{listed}");
+    assert!(
+        listed.contains("the owner wrote there at")
+            && listed.contains(&format!("discord:{ASKED}/{chatter}, a hint only")),
+        "{listed}"
+    );
+    let (said, error) = lead.tool(&json!({ "op": "decision.close", "key": "db" }));
+    assert!(error && said.contains("message"), "{said}");
+    assert!(
+        list(&mut lead).contains("- db:"),
+        "chatter did not resolve it"
+    );
 
     // Opened again: asked again, so the mark goes until he writes again, here in the room.
     open_ok(
@@ -382,7 +600,9 @@ fn the_owner_writing_where_it_was_asked_marks_it_and_tells_cataly() {
         "{:?}",
         shown(&fake, BOARD)
     );
-    fake.say(FakeDiscord::message(CH, fresh_id(2), OWNER, "Postgres"));
+    let choice = fresh_id(2);
+    fake.say(FakeDiscord::message(CH, choice, OWNER, "Use Postgres."));
+    handed(&hub, CH, choice);
     let events = hub.until(WAIT, || {
         let events = told(&hub);
         (events.len() == 2).then_some(events)
@@ -395,6 +615,12 @@ fn the_owner_writing_where_it_was_asked_marks_it_and_tells_cataly() {
     hub.until(WAIT, || {
         shown(&fake, BOARD)[0].1.contains('💬').then_some(())
     });
+    let said = op(&mut lead, &close_input("db", CH, choice));
+    assert!(
+        said.contains(&format!("closed on discord:{CH}/{choice}")),
+        "{said}"
+    );
+    assert_eq!(shown(&fake, BOARD), Vec::new());
     assert!(hub.stop().success());
 }
 
@@ -495,7 +721,7 @@ fn a_board_moved_away_and_back_shows_the_decision_again() {
     assert_ne!(back[0].0, first[0].0, "a new message, not the deleted one");
     assert!(back[0].1.contains("Back in the channel"), "{back:?}");
     // The message the board records is the one shown: closing deletes it.
-    let said = op(&mut lead, &json!({ "op": "decision.close", "key": "db" }));
+    let said = resolve(&fake, &hub, &mut lead, "db", "Use SQLite for the database.");
     assert!(said.contains("closed"), "{said}");
     assert_eq!(shown(&fake, BOARD), Vec::new());
     assert!(hub.stop().success());
@@ -544,7 +770,7 @@ fn a_post_in_doubt_is_held_after_the_bot_account_changes() {
     );
     let listed = list(&mut lead);
     assert!(listed.contains("in doubt"), "{listed}");
-    let said = op(&mut lead, &json!({ "op": "decision.close", "key": "db" }));
+    let said = resolve(&fake, &hub, &mut lead, "db", "Use SQLite for the database.");
     assert!(
         said.contains("decision db closed") && said.contains("could not be reached"),
         "{said}"

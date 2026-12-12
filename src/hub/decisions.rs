@@ -1,19 +1,18 @@
 //! The decisions board (`[decisions]`): one Discord room where Cataly keeps one message per
 //! decision the owner still has to make. Cataly's tool opens a decision (`decision.open`: a key, a
-//! title, a short summary and the message it links), opening it again under its key edits the same
-//! message, and closing it (`decision.close`) deletes the message, so the room shows exactly the
-//! open ones.
+//! title, a short summary, a verified linked message and a watched reply route); opening it again
+//! under its key edits the same message. Closing it (`decision.close`) requires an original owner
+//! message on that route after the latest ask and deletes the board post.
 //!
 //! Decisions are kept in the store as coordination documents of kind [`DECISION`], so they outlive
 //! the hub. The store, not the room, is the record: a message deleted by hand is posted again at
 //! the decision's next change, and closing a decision whose message is gone just forgets it. A
 //! create is marked before it is sent; one whose outcome is unknown is looked for among the bot's
-//! messages in the room (by the decision's key on their last line), read back to when it was sent,
+//! messages in the room (by the saved create attempt's marker), read back to when it was sent,
 //! before another create, and a history that cannot be read, or not that far back, is never taken
 //! for absence.
 //!
-//! A decision is never closed by the hub. When the owner writes where it was asked (the room
-//! `decision.open` names, and the thread started from the linked message), the hub marks its
+//! A decision is never closed by the hub. When the owner writes on its reply route, the hub marks its
 //! message and tells Cataly once with a quiet `decision.replied` event: whether his words settle it
 //! is Cataly's call. With the board off, the kept decisions are left as they are: not watched,
 //! changed or deleted.
@@ -23,19 +22,21 @@ use std::fmt::Write as _;
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::Duration;
 
+use ring::rand::{SecureRandom as _, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 
-use crate::config::{Config, Destination, Language};
+use crate::config::{Config, Destination, DiscordSettings, Language};
 use crate::jobs::Jobs;
 use crate::jobs::event::{Emit, EventKind, Severity, one_line};
 use crate::lanes::docs;
 use crate::log;
 use crate::params as p;
-use crate::relay::discord::{Rest, RestError, Snowflake, nonce};
+use crate::relay::discord::{Rest, RestError, Snowflake, types};
 use crate::store::Store;
 use crate::store::coord::{CoordWrite, DECISION};
+use crate::store::relay::{STOP_TARGET, SUPERKIT_TARGET};
 use crate::sys::now_ms;
 
 /// Open decisions kept at once.
@@ -54,6 +55,8 @@ const PAGE: u8 = 100;
 const PAGES: usize = 20;
 /// How far Discord's clock may be behind this machine's when the history is searched.
 const SKEW_MS: i64 = 300_000;
+/// A 96-bit attempt ID as hex, within Discord's 25-character nonce limit.
+const ATTEMPT_BYTES: usize = 12;
 
 /// One open decision as stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +69,9 @@ struct Decision {
     link: String,
     /// Rooms where an owner message written after `asked_ms` marks it answered.
     watch: Vec<String>,
+    /// Pre-release rows did not verify the source, route or recovered post identity.
+    #[serde(default)]
+    verified_route: bool,
     /// When it was first opened: the board shows it waiting since then.
     opened_ms: i64,
     /// When it was last opened or changed: only owner messages written later answer it.
@@ -73,6 +79,8 @@ struct Decision {
     /// When the owner first wrote where it was asked, after `asked_ms`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replied_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reply_source: Option<String>,
     /// The room its message is in, and the message; `None` before the first post.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     channel: Option<String>,
@@ -90,9 +98,9 @@ struct Decision {
     /// The message does not show the decision as stored yet.
     #[serde(default)]
     stale: bool,
-    /// Creates confirmed absent so far: the next one takes a fresh nonce.
-    #[serde(default)]
-    creates: u32,
+    /// The nonce and history marker of this exact create attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attempt: Option<String>,
     /// Times it was opened: with `opened_ms`, which asking a `decision.replied` event is for.
     #[serde(default)]
     asks: u32,
@@ -104,17 +112,23 @@ impl Decision {
         format!("{}.{}", self.opened_ms, self.asks)
     }
 
-    /// The start of the last line, by which a message of the decision is found again.
+    fn unverified_post(&self) -> bool {
+        !self.verified_route && (self.posted.is_some() || self.doubt)
+    }
+
+    /// The visible decision key on the board.
     fn mark(&self) -> String {
         format!("-# {} · ", self.key)
     }
 
-    /// Whether `content` is a message of this decision: its last line names the key.
-    fn shown_by(&self, content: &str) -> bool {
-        content
-            .rsplit('\n')
-            .next()
-            .is_some_and(|last| last.starts_with(&self.mark()))
+    /// A message of this create attempt, not just a message mentioning the public key.
+    fn shown_by(&self, content: &str, attempt: &str) -> bool {
+        content.rsplit('\n').next().is_some_and(|last| {
+            last.starts_with(&self.mark())
+                && last
+                    .strip_suffix(attempt)
+                    .is_some_and(|line| line.ends_with(" · ref:"))
+        })
     }
 
     /// The message the board shows: title, summary, link, the owner's answer if any, and the key
@@ -134,6 +148,9 @@ impl Decision {
             Language::Korean => write!(out, "<t:{}:R>부터 대기", secs(self.opened_ms)),
             Language::English => write!(out, "waiting since <t:{}:R>", secs(self.opened_ms)),
         };
+        if let Some(attempt) = &self.attempt {
+            let _ = write!(out, " · ref:{attempt}");
+        }
         out
     }
 
@@ -142,6 +159,7 @@ impl Decision {
     fn fits(&self) -> bool {
         let marked = Self {
             replied_ms: Some(self.asked_ms),
+            attempt: Some("0".repeat(ATTEMPT_BYTES * 2)),
             ..self.clone()
         };
         [Language::Korean, Language::English]
@@ -174,13 +192,13 @@ fn snowflake(text: &str, what: &str) -> Result<Snowflake, String> {
 }
 
 /// The first of the owner's messages `(room, message)` written after `since_ms`, by the time in its
-/// ID, as `(room, written at)`.
-fn first_answer(messages: &[(String, String)], since_ms: i64) -> Option<(String, i64)> {
+/// ID, as `((room, message), written at)`.
+fn first_answer(messages: &[(String, String)], since_ms: i64) -> Option<(&(String, String), i64)> {
     messages
         .iter()
-        .filter_map(|(room, message)| {
+        .filter_map(|source @ (_, message)| {
             let at = Snowflake::parse(message)?.sent_ms();
-            (at > since_ms).then(|| (room.clone(), at))
+            (at > since_ms).then_some((source, at))
         })
         .min_by_key(|(_, at)| *at)
 }
@@ -189,37 +207,136 @@ fn first_answer(messages: &[(String, String)], since_ms: i64) -> Option<(String,
 struct Linked {
     room: Snowflake,
     message: Snowflake,
-    watch: Vec<String>,
+    asked: Snowflake,
 }
 
-/// `message` and `room` of `decision.open`: where it was asked is the room named, else the
-/// message's room, and the thread started from the message, which takes the message's ID.
-fn linked(input: &Value) -> Result<Linked, String> {
-    let cited = p::MESSAGE.need(input, 400, true)?;
+/// A citation names a single exact Discord message, not just a room or a rendered link.
+fn citation(cited: &str) -> Result<(Snowflake, Snowflake), String> {
     let (relay, room, message) = super::owner::cited(cited.trim())
-        .ok_or("message: the message the decision links, as discord:<room>/<message>")?;
+        .ok_or("message: cite a Discord message as discord:<room>/<message>")?;
     if relay != "discord" {
         return Err("message: the decisions board links Discord messages only".into());
     }
-    let (room, message) = (snowflake(room, "message")?, snowflake(message, "message")?);
-    let asked = match p::ROOM.text(input) {
-        Some(named) => {
-            let place = named.strip_prefix("discord:").ok_or(
-                "room: where you asked it, as discord:<room>; only Discord rooms are watched",
-            )?;
-            snowflake(place, "room")?
-        }
-        None => room,
+    Ok((snowflake(room, "message")?, snowflake(message, "message")?))
+}
+
+fn linked(input: &Value) -> Result<Linked, String> {
+    let (room, message) = citation(p::MESSAGE.need(input, 400, true)?)?;
+    let asked = if p::ROOM.raw(input).is_some() {
+        let place = p::ROOM
+            .need(input, 64, true)?
+            .strip_prefix("discord:")
+            .ok_or("room: where you asked it, as discord:<room>; only Discord rooms are watched")?;
+        snowflake(place, "room")?
+    } else {
+        room
     };
-    let mut watch = vec![asked.to_string()];
-    if asked != message {
-        watch.push(message.to_string());
-    }
     Ok(Linked {
         room,
         message,
-        watch,
+        asked,
     })
+}
+
+/// A channel's parent, only when Discord identified it as a thread.
+fn thread_parent(room: &Value) -> Option<Snowflake> {
+    if !matches!(room.get("type").and_then(Value::as_u64), Some(10..=12)) {
+        return None;
+    }
+    room.get("parent_id")
+        .and_then(Value::as_str)
+        .and_then(Snowflake::parse)
+}
+
+/// REST proves the exact object. A successful read of its room alone is not proof.
+async fn exact_message(rest: &Rest, room: Snowflake, message: Snowflake) -> Result<Value, String> {
+    let raw = rest.message(room, message).await.map_err(|e| {
+        format!(
+            "message: discord:{room}/{message} could not be read ({})",
+            e.why
+        )
+    })?;
+    if types::ids(&raw) != Some((message, room)) {
+        return Err(format!(
+            "message: Discord did not return discord:{room}/{message}"
+        ));
+    }
+    Ok(raw)
+}
+
+/// Mirror Discord intake's scope: a listed room, or a thread under a listed parent when enabled.
+/// A readable destination alone need not be a room intake can follow.
+async fn watch_rooms(
+    rest: &Rest,
+    settings: &DiscordSettings,
+    linked: &Linked,
+    source: &Value,
+) -> Result<Vec<String>, String> {
+    let refused = || {
+        format!(
+            "room: discord:{} is not a readable reply route in [discord] channels or their followed threads",
+            linked.asked
+        )
+    };
+    if !settings.intake() {
+        return Err(refused());
+    }
+    let asked = if linked.asked == linked.room {
+        source.clone()
+    } else {
+        rest.channel(linked.asked)
+            .await
+            .map_err(|e| format!("{} ({e})", refused()))?
+    };
+    let kind = asked.get("type").and_then(Value::as_u64);
+    let listed = settings.channels.contains(&linked.asked);
+    let followed = settings.follow_threads
+        && thread_parent(&asked).is_some_and(|p| settings.channels.contains(&p));
+    if !(listed || followed)
+        || !matches!(kind, Some(0 | 1 | 3 | 5 | 10..=12))
+        || asked
+            .pointer("/thread_metadata/locked")
+            .and_then(Value::as_bool)
+            == Some(true)
+    {
+        return Err(refused());
+    }
+    rest.history_readable(linked.asked)
+        .await
+        .map_err(|e| format!("{} ({e})", refused()))?;
+    let mut watch = vec![linked.asked.to_string()];
+    // A public thread started later from this exact message takes its globally unique ID.
+    if linked.asked == linked.room
+        && listed
+        && settings.follow_threads
+        && matches!(kind, Some(0 | 5))
+    {
+        watch.push(linked.message.to_string());
+    }
+    Ok(watch)
+}
+
+async fn prove_question(
+    rest: &Rest,
+    settings: &DiscordSettings,
+    linked: &Linked,
+) -> Result<(String, Vec<String>), String> {
+    exact_message(rest, linked.room, linked.message).await?;
+    // The link names the server of the message's own room; a direct message has none.
+    let source = rest
+        .channel(linked.room)
+        .await
+        .map_err(|e| format!("message: its room could not be read ({})", e.why))?;
+    let rooms = watch_rooms(rest, settings, linked, &source).await?;
+    let guild = source
+        .get("guild_id")
+        .and_then(Value::as_str)
+        .unwrap_or("@me");
+    let link = format!(
+        "https://discord.com/channels/{guild}/{}/{}",
+        linked.room, linked.message
+    );
+    Ok((link, rooms))
 }
 
 /// Why a post failed, with the permissions to check when Discord refused it.
@@ -467,6 +584,14 @@ impl Decisions {
                     "; the owner wrote there at {}",
                     crate::jobs::instant_text(at)
                 );
+                if let Some(source) = &d.reply_source {
+                    let _ = write!(out, " ({source}, a hint only)");
+                }
+            }
+            if d.unverified_post() {
+                out.push_str("; pre-release post identity cannot be verified; held");
+            } else if !d.verified_route {
+                out.push_str("; reopen with a verified source and reply route before closing");
             }
             match (&d.posted, d.doubt, d.stale) {
                 (_, true, _) => out.push_str("; its post is in doubt, looked for again"),
@@ -480,7 +605,7 @@ impl Decisions {
             out.push_str(")\n");
         }
         for d in damaged {
-            let _ = writeln!(out, "- damaged, close it by its key: {d}");
+            let _ = writeln!(out, "- damaged decision record: {d}");
         }
         Ok(out.trim_end().to_string())
     }
@@ -504,20 +629,16 @@ impl Decisions {
             .board(&config)
             .await
             .map_err(|e| format!("{e}; {NOTHING}"))?;
-        // The link names the server of the message's own room; a direct message has none.
-        let guild = rest
-            .channel(linked.room)
+        let (link, rooms) = prove_question(&rest, &config.discord, &linked)
             .await
-            .map_err(|e| format!("message: its room could not be read ({}); {NOTHING}", e.why))?
-            .get("guild_id")
-            .and_then(Value::as_str)
-            .unwrap_or("@me")
-            .to_string();
-        let link = format!(
-            "https://discord.com/channels/{guild}/{}/{}",
-            linked.room, linked.message
-        );
+            .map_err(|e| format!("{e}; {NOTHING}"))?;
         let prior = self.get(&key).await?;
+        if prior.as_ref().is_some_and(Decision::unverified_post) {
+            return Err(format!(
+                "decision {key} is held: its pre-release post identity cannot be verified, \
+                 so it will not be edited or posted again; use a new key"
+            ));
+        }
         let now = now_ms();
         let mut d = Decision {
             key: key.clone(),
@@ -525,17 +646,19 @@ impl Decisions {
             summary: mask(summary),
             message: format!("discord:{}/{}", linked.room, linked.message),
             link,
-            watch: linked.watch,
+            watch: rooms,
+            verified_route: true,
             opened_ms: prior.as_ref().map_or(now, |p| p.opened_ms),
             asked_ms: now,
             replied_ms: None,
+            reply_source: None,
             channel: prior.as_ref().and_then(|p| p.channel.clone()),
             posted: prior.as_ref().and_then(|p| p.posted.clone()),
             doubt: prior.as_ref().is_some_and(|p| p.doubt),
             bot: prior.as_ref().and_then(|p| p.bot.clone()),
             tried_ms: prior.as_ref().map_or(0, |p| p.tried_ms),
             stale: true,
-            creates: prior.as_ref().map_or(0, |p| p.creates),
+            attempt: prior.as_ref().and_then(|p| p.attempt.clone()),
             asks: prior.as_ref().map_or(0, |p| p.asks).saturating_add(1),
         };
         if !d.fits() {
@@ -565,8 +688,8 @@ impl Decisions {
         let verb = if prior.is_some() { "updated" } else { "opened" };
         match self.show(&rest, channel, &mut d, &config).await {
             Ok(()) => Ok(format!(
-                "decision {key} {verb} on the board; close it with decision.close once the owner \
-                 has decided"
+                "decision {key} {verb} on the board; close it with decision.close citing the \
+                 owner's Discord message that settles it"
             )),
             Err(e) => {
                 self.failed(&key, &e, !d.doubt);
@@ -578,7 +701,78 @@ impl Decisions {
         }
     }
 
-    /// `decision.close`: deletes its message and forgets it.
+    /// Require the original Discord owner message on this decision's reply route after its latest
+    /// ask. The lead judges what it means; an activity hint cannot stand in for this proof.
+    async fn resolution(
+        &self,
+        input: &Value,
+        config: &Config,
+        d: &Decision,
+    ) -> Result<String, String> {
+        if !d.verified_route {
+            if d.unverified_post() {
+                return Err(format!(
+                    "decision {} is held: its pre-release post identity cannot be verified, \
+                     so it will not be deleted",
+                    d.key
+                ));
+            }
+            return Err(format!(
+                "reopen decision {} to verify its reply route before closing",
+                d.key
+            ));
+        }
+        let (room, message) = citation(p::MESSAGE.need(input, 400, true)?)?;
+        let (room_id, message_id) = (room.to_string(), message.to_string());
+        let named = format!("discord:{room}/{message}");
+        if !d.watch.contains(&room_id) || message.sent_ms() <= d.asked_ms || named == d.message {
+            return Err(format!(
+                "{named} is not on this decision's reply route after its latest ask"
+            ));
+        }
+        let owner = config
+            .discord
+            .owner
+            .ok_or("no Discord owner is configured")?;
+        let rest = self.rest(config)?;
+        let raw = exact_message(&rest, room, message).await?;
+        let inbound = types::normalise(&raw, None, owner)?;
+        if !inbound.authenticated_owner
+            || inbound.edited
+            || inbound.text.trim().is_empty()
+            || raw
+                .get("message_snapshots")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            || raw
+                .pointer("/message_reference/type")
+                .and_then(Value::as_u64)
+                == Some(1)
+        {
+            return Err(format!(
+                "{named} is not an original, unedited message in the owner's own words"
+            ));
+        }
+        // The exact unedited message was handed on by intake, to the lead or a work session.
+        // Do not compare reply context: Discord can omit it or show newer quoted text on a REST
+        // read. Only the owner's own unedited words count, not the quoted message.
+        let handed = self
+            .store
+            .read(move |r| r.handoff("discord", &room_id, &message_id))
+            .await
+            .map_err(|e| e.to_string())?;
+        if !handed.is_some_and(|h| {
+            matches!(h.state.as_str(), "handed" | "delivered")
+                && !matches!(h.target.as_str(), STOP_TARGET | SUPERKIT_TARGET)
+        }) {
+            return Err(format!(
+                "{named} has no matching owner hand-off from Discord intake"
+            ));
+        }
+        Ok(named)
+    }
+
+    /// `decision.close`: proves the resolution, then deletes its message and forgets it.
     async fn close(&self, input: &Value) -> Result<String, String> {
         let key = key_of(input)?;
         let _held = self.key_lock(&key).await;
@@ -596,17 +790,9 @@ impl Decisions {
                  and its message are left as they are"
             ));
         }
-        let d = match serde_json::from_str::<Decision>(&doc.body) {
-            Ok(d) => d,
-            // A record that no longer parses is forgotten; its message, if any, stays.
-            Err(e) => {
-                self.forget(&key).await?;
-                return Ok(format!(
-                    "decision {key} closed; its record was damaged ({e}), so its board message, if \
-                     any, was left for you to delete"
-                ));
-            }
-        };
+        let d = serde_json::from_str::<Decision>(&doc.body)
+            .map_err(|e| format!("decision {key} is still open: its record is damaged ({e})"))?;
+        let source = self.resolution(input, &config, &d).await?;
         let mut note = String::new();
         if let Some(channel) = d.channel.as_deref() {
             let rest = self.rest(&config)?;
@@ -636,7 +822,7 @@ impl Decisions {
         }
         self.forget(&key).await?;
         Ok(format!(
-            "decision {key} closed and taken off the board{note}"
+            "decision {key} closed on {source} and taken off the board{note}"
         ))
     }
 
@@ -663,21 +849,30 @@ impl Decisions {
         channel: Snowflake,
         d: &Decision,
     ) -> Result<Option<String>, Failed> {
+        let attempt = d.attempt.as_deref().ok_or_else(|| {
+            Failed::from(
+                "this pre-release post in doubt has no exact attempt marker; it is held rather \
+                 than guessing from the decision key"
+                    .to_string(),
+            )
+        })?;
         let bot = rest.bot_id().await?;
-        if let Some(sent) = d.bot.as_deref().filter(|sent| *sent != bot.to_string()) {
+        if d.bot.as_deref().and_then(Snowflake::parse) != Some(bot) {
             // Its post may be there under the other account, which this one cannot tell: held
             // rather than taken for absence, like a room the bot may not reach.
             return Err(Failed {
                 closed: true,
                 gone: false,
                 why: format!(
-                    "its post in doubt was sent by another bot account ({sent}), not this one \
-                     ({bot}); it is held, and closing it leaves that post, if any, to you"
+                    "its post in doubt was sent by another bot account ({}), not this one \
+                     ({bot}); it is held, and closing it leaves that post, if any, to you",
+                    d.bot.as_deref().unwrap_or("unknown")
                 ),
             });
         }
         let floor = d.tried_ms - SKEW_MS;
         let mut before = None;
+        let mut found = None;
         for _ in 0..PAGES {
             let page = rest.messages(channel, before, PAGE).await?;
             // Without Read Message History, Discord answers an empty page.
@@ -689,11 +884,10 @@ impl Decisions {
                 // A page it cannot tell apart is never taken for absence.
                 let unclear =
                     || Failed::from("the decisions room's history is unclear".to_string());
-                let id = m
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .and_then(Snowflake::parse)
-                    .ok_or_else(unclear)?;
+                let (id, room) = types::ids(m).ok_or_else(unclear)?;
+                if room != channel || oldest.or(before).is_some_and(|previous| id >= previous) {
+                    return Err(unclear());
+                }
                 let author = m
                     .pointer("/author/id")
                     .and_then(Value::as_str)
@@ -707,23 +901,59 @@ impl Decisions {
                     .get("content")
                     .and_then(Value::as_str)
                     .ok_or_else(unclear)?;
-                // An older message of the same key (left by a close whose room could not be
-                // reached) is as good: it is edited to show this one.
-                if d.shown_by(content) {
-                    return Ok(Some(id.to_string()));
+                if d.shown_by(content, attempt)
+                    && m.get("type").and_then(Value::as_u64).ok_or_else(unclear)? == 0
+                    && m.get("webhook_id").is_none_or(Value::is_null)
+                {
+                    if found.is_some() {
+                        return Err(Failed::from(
+                            "more than one board post has this create attempt's marker; held"
+                                .to_string(),
+                        ));
+                    }
+                    found = Some(id.to_string());
                 }
             }
             match oldest {
                 Some(oldest) if page.len() == usize::from(PAGE) && oldest.sent_ms() >= floor => {
                     before = Some(oldest);
                 }
-                _ => return Ok(None),
+                _ => return Ok(found),
             }
         }
         Err(Failed::from(format!(
             "its post in doubt was not found in the room's last {} messages; looked for again",
             PAGES * usize::from(PAGE)
         )))
+    }
+
+    /// The old post goes first when the board moves. A refusal is not proof it disappeared.
+    async fn remove_previous_post(
+        &self,
+        rest: &Rest,
+        d: &mut Decision,
+        old: &str,
+    ) -> Result<(), String> {
+        let old_room = snowflake(old, "decision room")?;
+        let gone = match self.message_of(rest, old_room, d).await {
+            Ok(None) => Ok(()),
+            Ok(Some(m)) => remove(rest, old_room, &m).await,
+            Err(e) => Err(e),
+        };
+        match gone {
+            Ok(()) | Err(Failed { gone: true, .. }) => {}
+            Err(Failed { why, .. }) => {
+                return Err(format!(
+                    "its message in the board's previous room {old} could not be deleted \
+                     ({why}); it moves once that room can be reached, or close it"
+                ));
+            }
+        }
+        d.channel = None;
+        d.posted = None;
+        d.doubt = false;
+        d.attempt = None;
+        self.save(d).await
     }
 
     /// Brings the decision's message in `channel` up to date: moves it from another room, finds a
@@ -740,35 +970,12 @@ impl Decisions {
         outgoing(config, &content)?;
         let here = channel.to_string();
         if let Some(old) = d.channel.clone().filter(|c| *c != here) {
-            // The board moved: the message in the old room goes first. A room that no longer
-            // exists has none; one the bot may not reach holds the move, so no message is lost.
-            let old_room = snowflake(&old, "decision room")?;
-            let gone = match self.message_of(rest, old_room, d).await {
-                Ok(None) => Ok(()),
-                Ok(Some(m)) => remove(rest, old_room, &m).await,
-                Err(e) => Err(e),
-            };
-            match gone {
-                Ok(()) | Err(Failed { gone: true, .. }) => {}
-                Err(Failed { why, .. }) => {
-                    return Err(format!(
-                        "its message in the board's previous room {old} could not be deleted \
-                         ({why}); it moves once that room can be reached, or close it"
-                    ));
-                }
-            }
-            d.channel = None;
-            d.posted = None;
-            d.doubt = false;
-            // A fresh nonce: going back to a room within Discord's nonce window must not get the
-            // message deleted there before.
-            d.creates = d.creates.saturating_add(1);
-            self.save(d).await?;
+            self.remove_previous_post(rest, d, &old).await?;
         }
         if d.doubt {
             match self.find(rest, channel, d).await {
                 Ok(Some(found)) => d.posted = Some(found),
-                Ok(None) => d.creates = d.creates.saturating_add(1),
+                Ok(None) => d.attempt = None,
                 Err(e) => return Err(e.why),
             }
             d.doubt = false;
@@ -790,23 +997,52 @@ impl Decisions {
                 // Deleted by hand: posted again below.
                 Err(e) if e.unknown_message() => {
                     d.posted = None;
-                    d.creates = d.creates.saturating_add(1);
                 }
                 Err(e) => return Err(why(&e)),
             }
         }
+        let mut bytes = [0; ATTEMPT_BYTES];
+        SystemRandom::new()
+            .fill(&mut bytes)
+            .map_err(|_| "could not generate an exact decision post identity")?;
+        let attempt = crate::sys::hex(&bytes);
+        d.attempt = Some(attempt.clone());
+        let content = d.body(config.hub.language);
+        outgoing(config, &content)?;
+        let bot = rest.bot_id().await?;
         d.channel = Some(here);
-        d.bot = Some(rest.bot_id().await?.to_string());
+        d.bot = Some(bot.to_string());
         d.doubt = true;
         d.tried_ms = now_ms();
         self.save(d).await?;
-        // A nonce of its own per room: Discord may answer a nonce with the same author's earlier
-        // message, wherever it is.
-        let seed = format!("decision:{}:{}:{}:{channel}", d.key, d.opened_ms, d.creates);
-        let body = json!({ "content": content, "nonce": nonce(&seed, 0) });
+        let body = json!({ "content": content, "nonce": attempt });
         match rest.create(channel, body).await {
             Ok(v) => {
-                d.posted = v.get("id").and_then(Value::as_str).map(str::to_string);
+                let same_bot = v
+                    .pointer("/author/id")
+                    .and_then(Value::as_str)
+                    .and_then(Snowflake::parse)
+                    == Some(bot);
+                let same_attempt = v
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|content| d.shown_by(content, &attempt));
+                let exact = types::ids(&v).and_then(|(id, room)| {
+                    (room == channel
+                        && same_bot
+                        && same_attempt
+                        && v.get("type").and_then(Value::as_u64) == Some(0)
+                        && v.get("webhook_id").is_none_or(Value::is_null))
+                    .then_some(id)
+                });
+                let Some(id) = exact else {
+                    return Err(
+                        "Discord did not confirm this post; it may have been posted, and is \
+                         looked for before another post"
+                            .into(),
+                    );
+                };
+                d.posted = Some(id.to_string());
                 d.doubt = false;
                 d.stale = false;
                 self.save(d).await
@@ -817,6 +1053,7 @@ impl Decisions {
             )),
             Err(e) => {
                 d.doubt = false;
+                d.attempt = None;
                 self.save(d).await?;
                 Err(why(&e))
             }
@@ -850,6 +1087,9 @@ impl Decisions {
                     continue;
                 }
             };
+            if !d.verified_route {
+                continue;
+            }
             if d.replied_ms.is_none() {
                 let (watch, since) = (d.watch.clone(), d.asked_ms);
                 let read = self
@@ -859,8 +1099,8 @@ impl Decisions {
                 match read {
                     Ok(messages) => {
                         self.trouble(None);
-                        if let Some((room, at)) = first_answer(&messages, d.asked_ms) {
-                            self.replied(&mut d, &room, at).await;
+                        if let Some(((room, message), at)) = first_answer(&messages, d.asked_ms) {
+                            self.replied(&mut d, room, message, at).await;
                         }
                     }
                     Err(e) => self.trouble(Some(e.to_string())),
@@ -897,8 +1137,9 @@ impl Decisions {
 
     /// Tells Cataly the owner wrote in `room` where `d` was asked, unless an earlier pass did, then
     /// marks it; a failed event is tried again at the next pass.
-    async fn replied(&self, d: &mut Decision, room: &str, at: i64) {
+    async fn replied(&self, d: &mut Decision, room: &str, message: &str, at: i64) {
         let (key, ask) = (d.key.clone(), d.ask());
+        let source = format!("discord:{room}/{message}");
         let told = self.store.read(move |r| r.decision_told(&key, &ask)).await;
         match told {
             Ok(true) => {}
@@ -908,6 +1149,7 @@ impl Decisions {
                     .with("ask", d.ask())
                     .with("title", &d.title)
                     .with("room", format!("discord:{room}"))
+                    .with("message", &source)
                     .with("at", crate::jobs::instant_text(at));
                 if let Err(e) = self.jobs.hub_event(emit).await {
                     return self.trouble(Some(format!("decision answer not told: {e}")));
@@ -916,6 +1158,7 @@ impl Decisions {
             Err(e) => return self.trouble(Some(e.to_string())),
         }
         d.replied_ms = Some(at);
+        d.reply_source = Some(source);
         d.stale = true;
         if let Err(e) = self.save(d).await {
             self.trouble(Some(e));
@@ -952,16 +1195,18 @@ mod tests {
             message: "discord:100000000000000010/100000000000000020".into(),
             link: "https://discord.com/channels/9/100000000000000010/100000000000000020".into(),
             watch: vec!["100000000000000010".into(), "100000000000000020".into()],
+            verified_route: true,
             opened_ms: 1_800_000_000_000,
             asked_ms: 1_800_000_000_000,
             replied_ms: None,
+            reply_source: None,
             channel: None,
             posted: None,
             doubt: false,
             bot: None,
             tried_ms: 0,
             stale: true,
-            creates: 0,
+            attempt: None,
             asks: 1,
         }
     }
@@ -986,19 +1231,20 @@ mod tests {
     }
 
     #[test]
-    fn a_message_is_the_decisions_only_by_its_last_line() {
-        let d = decision();
-        assert!(d.shown_by(&d.body(Language::Korean)));
-        assert!(d.shown_by(&d.body(Language::English)));
-        // A later reply quoting the board, or naming the key on another line, is not it.
-        let quoted = format!("> {}", d.body(Language::Korean).replace('\n', "\n> "));
-        assert!(!d.shown_by(&quoted));
-        assert!(!d.shown_by("-# db-choice · waiting\nand more below"));
-        let other = Decision {
-            key: "db".into(),
+    fn only_the_exact_create_attempt_matches_its_board_post() {
+        let attempt = "1234567890abcdef12345678";
+        let d = Decision {
+            attempt: Some(attempt.into()),
             ..decision()
         };
-        assert!(!other.shown_by(&d.body(Language::English)));
+        assert!(d.shown_by(&d.body(Language::Korean), attempt));
+        assert!(d.shown_by(&d.body(Language::English), attempt));
+        assert!(!d.shown_by(&decision().body(Language::English), attempt));
+        assert!(!d.shown_by(&d.body(Language::English), "another-attempt"));
+        // A later reply quoting the board, or naming the key on another line, is not it.
+        let quoted = format!("> {}", d.body(Language::Korean).replace('\n', "\n> "));
+        assert!(!d.shown_by(&quoted, attempt));
+        assert!(!d.shown_by("-# db-choice · waiting\nand more below", attempt));
     }
 
     #[test]
@@ -1014,7 +1260,7 @@ mod tests {
         d.summary = "😀".repeat(915);
         assert!(d.body(Language::Korean).encode_utf16().count() <= MESSAGE_MAX);
         assert!(!d.fits());
-        d.summary = "😀".repeat(890);
+        d.summary = "😀".repeat(875);
         assert!(d.fits());
     }
 
@@ -1029,7 +1275,7 @@ mod tests {
             ("10".to_string(), id_at(asked + 5_000)),
             ("10".to_string(), "not-an-id".to_string()),
         ];
-        let (room, at) = first_answer(&messages, asked).unwrap();
+        let ((room, _), at) = first_answer(&messages, asked).unwrap();
         assert_eq!(room, "10");
         assert!((asked + 4_000..=asked + 5_000).contains(&at), "{at}");
         assert_eq!(first_answer(&messages[..1], asked), None);

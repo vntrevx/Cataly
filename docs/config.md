@@ -1216,39 +1216,45 @@ destination = "decisions"
 
 Cataly's tool keeps it, as its guidance says: when Cataly asks you something only you can decide,
 it opens a decision in the same turn (`decision.open`: a key, a title, a summary of a line or
-two and the message it links), and it closes it (`decision.close`) in the turn you decide. Each
-decision is one message:
+two and an existing Discord message it links), and it closes it (`decision.close`, with its key
+and the original owner message that settles it) in the turn you decide. Each decision is one
+message:
 
 ```text
 ⏳ **Which database for the new service**
 SQLite is enough for one host; Postgres if it will run on several.
 → https://discord.com/channels/<server>/<room>/<message>
--# db-choice · 3시간 전부터 대기
+-# db-choice · 3시간 전부터 대기 · ref:<post reference>
 ```
 
-The last line shows its key and how long it has waited (as Discord shows a time, in your zone; in
-English with `[hub] language = "en"`). The link goes to the message the decision links, built by
-the hub from that message's room (`@me` for a direct message). Mentions in a decision never ping,
+The last line shows its key, how long it has waited (in your time zone; English with
+`[hub] language = "en"`) and a short post reference used for recovery. The link goes to the exact
+message verified by the hub (`@me` for a direct message). Mentions in a decision never ping,
 secrets in its title and summary are masked as in answers, a key that reads as a secret is
 refused, and `[outgoing]` checks apply. Opening a decision again under its key edits the same
 message; closing it deletes the message. Cataly's `decisions` op lists the open ones, with why a
 message is not up to date when it is not.
 
-The hub never closes a decision itself. When you write in the room where a decision was asked
-(the room of its linked message, or the room Cataly names, and the thread started from that
-message) after it was opened or last changed, the message gets a line `💬 질문한 곳에 새 글
-<time>` (`💬 the owner wrote there`) and Cataly is told once with a quiet `[event
-decision.replied]` naming the room you wrote in; whether your words settle it is Cataly's call.
-What counts is when you wrote, from the message's Discord ID, so a message written before the
-question and handed on later is not taken for an answer; stop words and Superkit commands are not
-answers. It is checked every 15 seconds.
+The reply route must be readable and watched by Discord intake: a listed channel, a listed
+thread, or a thread under a listed channel when following threads is on. By default it is the
+linked message's room and, when followed, any thread started from that exact message. If Cataly
+names another reply room, only that room is watched for this decision.
+
+The hub never closes a decision itself. When you write on its reply route after it was opened or
+last changed, the message gets a line `💬 질문한 곳에 새 글 <time>` (`💬 the owner wrote there`)
+and Cataly is told once with a quiet `[event decision.replied]` citing your message. This is an
+activity hint, not a decision; Cataly reads your own words and leaves it open if they do not
+settle it. `decision.close` requires an original, unedited owner message admitted by intake on
+that route after the latest ask. It will not accept a quote or forward in place of your own
+words, a stop word or Superkit command, or a message written before the ask and delivered later.
+A key alone cannot remove a pending entry. Activity is checked every 15 seconds.
 
 Open decisions are kept in the store (coordination documents of kind `decision`), so they stay
 across hub restarts and updates. The store is the record, not the room: a message you delete by
 hand comes back at the decision's next change, and closing a decision whose message is gone just
 forgets it. A message that could not be posted or edited is tried again a minute later. After a
-post whose outcome is unknown, the hub looks for it among the bot's messages in the room (by the
-key on their last line), reading the history back to when it was sent, up to 2000 messages,
+post whose outcome is unknown, the hub looks for the exact saved create-attempt marker among
+that bot's messages in the room, reading the history back to when it was sent, up to 2000 messages,
 before posting again; a history it cannot read, or not that far back, is never taken for absence.
 A post in doubt sent by another bot account (the token now names another bot) is held, not posted
 again; closing it leaves that post, if any, to you.
@@ -1268,7 +1274,10 @@ messages (`결정 대기 2`, `Open decisions 2`).
 
 Compatibility: 0.2.16 and earlier refuse a config with `[decisions]` (unknown setting), so remove
 it before rolling back. They read a store with open decisions as before; the board's records stay
-unused until this version runs again.
+unused until this version runs again. An unreleased preview decision that never posted may be
+reopened. A preview record with a posted or uncertain message stays held: the old record cannot
+prove that the message was its own. Use a new key for the pending question and review any preview
+post in Discord separately.
 
 ---
 

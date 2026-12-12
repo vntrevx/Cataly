@@ -7,8 +7,9 @@
 - A decisions board, `[decisions] destination`: a Discord room where Cataly keeps one message per
   decision the owner still has to make (title, short summary, a link to the message it was asked
   about, how long it has waited) and deletes it once he has decided. Cataly's tool gains
-  `decisions`, `decision.open` (the same key updates the message) and `decision.close`. Open
-  decisions are kept in the store across restarts. The hub never closes one itself: when the owner
+  `decisions`, `decision.open` (an existing Discord message and a watched reply route; the same
+  key updates the message) and `decision.close` (cites the original owner message that settles
+  it). Open decisions are kept across restarts. The hub never closes one itself: when the owner
   writes where a decision was asked, its message is marked and Cataly gets one quiet
   `decision.replied` event. The ops panel shows the open count while the board is on. Discord
   only; off by default. 0.2.16 and earlier refuse a config with `[decisions]`: remove it before

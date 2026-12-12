@@ -56,9 +56,10 @@ pub(crate) fn definition(name: &str) -> Value {
     lasts): at that time text comes back to you as [event timer.fired] and wakes you; act on it, and answer the \
     owner with op answer on that message with the id the event names; timer.cancel (name); \
     decisions (the open ones on the decisions board, when [decisions] is set), decision.open (key, title, text: a short summary of what \
-    he must decide, message: discord:<room>/<message> it links, such as the owner message you asked it in answer to; room?: discord:<room> \
-    where you asked it, if elsewhere): one message per decision in the decisions room, the same key updates it; decision.close (key): \
-    deletes it once he decided. When he writes where one was asked, [event decision.replied] tells you once; the hub never closes one; \
+    he must decide, message: an existing discord:<room>/<message> it links, such as the owner message you asked it in answer to; \
+    room?: discord:<room> where you asked it, if elsewhere; it must be watched by Discord intake): one message per decision, \
+    the same key updates it; decision.close (key, message: original Discord owner message on the reply route after the latest ask): \
+    deletes it only when the cited words settle it. [event decision.replied] is an activity hint, not an answer; the hub never closes one; \
     digest (since?); inbox (your inbox, numbered as `cataly chat inbox` lists it), inbox.confirm (index: an \
     entry in doubt; recorded delivered only when your session file shows its batch, never sent again from here); \
     relay.recover (room: <relay>:<room>, no message needed: releases a room held only for a hand-off in doubt or \
