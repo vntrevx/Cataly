@@ -241,7 +241,11 @@ fn userinfo_spans(text: &str) -> Vec<(usize, usize)> {
 
 /// "Basic" needs a credential-shaped word, not prose such as "basic idea".
 fn basic_credential(word: &str) -> bool {
-    word.len() >= 12 && word.bytes().any(|b| b.is_ascii_digit() || b == b'=')
+    // Base64 has `=` only as padding at its end, so `password=x` is a pair, not a credential.
+    let core = word.trim_end_matches('=');
+    word.len() >= 12
+        && !core.contains('=')
+        && (core.len() < word.len() || core.bytes().any(|b| b.is_ascii_digit()))
 }
 
 /// Through the matching backtick run, or the end of the line for an unfinished quoted value.
@@ -447,6 +451,10 @@ mod tests {
         assert_eq!(
             mask_all("HTTP basic password: hunter2 here"),
             "HTTP basic password: [masked] here"
+        );
+        assert_eq!(
+            mask_all("HTTP basic password=abc-hunter2 here"),
+            "HTTP basic password=[masked] here"
         );
         assert_eq!(
             mask_all("Basic ZGVwbG95OnN5bnRoZXRpYzEyMzQ=)password=hunter2"),
