@@ -3670,6 +3670,37 @@ fn superkit_set_requires_matching_owner_words_and_cannot_replay() {
 }
 
 #[test]
+fn superkit_set_accepts_korean_spelling_variants() {
+    for (text, enabled) in [
+        ("수퍼킷 켜", true),
+        ("수퍼킷 꺼", false),
+        ("수퍼키트 켜", true),
+        ("수퍼키트 꺼", false),
+    ] {
+        let (fake, mut hub, _) = discord_lane_hub_with(|_| "answers = \"tool\"\n".into());
+        let (mut bridge, meta) = lead_bridge(&hub);
+        let session = &meta["session"];
+        let base = superkit_message_base();
+        let db = recovery::db(&hub);
+        let said = owner_says(&fake, &hub, base, text);
+        superkit_delivered(&hub, &db, base + 3);
+        let (saved, error) = lead_tool(
+            &mut bridge,
+            session,
+            "spelling",
+            json!({ "op": "superkit.set", "enabled": enabled, "message": said.own }),
+        );
+        assert!(!error, "{text}: {saved}");
+        assert_eq!(
+            superkit_saved_setting(&db),
+            if enabled { "on" } else { "off" },
+            "{text}"
+        );
+        hub.stop();
+    }
+}
+
+#[test]
 fn superkit_set_refuses_older_superseded_and_answered_requests() {
     let (fake, mut hub, _) = discord_lane_hub_with(|_| "answers = \"tool\"\n".into());
     let (mut bridge, meta) = lead_bridge(&hub);

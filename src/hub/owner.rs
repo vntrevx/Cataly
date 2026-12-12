@@ -361,7 +361,7 @@ fn superkit_korean(text: &str) -> Option<bool> {
     .into_iter()
     .find_map(|scope| text.strip_prefix(scope))
     .unwrap_or(&text);
-    let request = ["슈퍼키트", "슈퍼킷", "superkit"]
+    let request = ["슈퍼키트", "슈퍼킷", "수퍼키트", "수퍼킷", "superkit"]
         .into_iter()
         .find_map(|name| text.strip_prefix(name))?;
     match request
@@ -852,6 +852,10 @@ mod tests {
             ("슈퍼킷 꺼 줘", false),
             ("카탈리에서 슈퍼킷을 켜 주세요!", true),
             ("Cataly Superkit 비활성화해 주세요", false),
+            ("수퍼킷 켜", true),
+            ("수퍼킷 꺼 줘.", false),
+            ("카탈리에서 수퍼키트를 켜 주세요!", true),
+            ("Cataly 수퍼키트 비활성화해 주세요", false),
         ] {
             assert_eq!(superkit_intent(text), Some(enabled), "{text}");
         }
@@ -866,6 +870,13 @@ mod tests {
             "Enable Superkit\nDon't apply this yet.",
             "슈퍼킷 끄지 마",
             "다른 OMP에서 슈퍼킷 꺼 줘",
+            "> 수퍼킷 켜",
+            "\"수퍼키트 켜\"",
+            "수퍼킷 켜?",
+            "수퍼킷 켜지 마",
+            "수퍼키트 끄지 마",
+            "다른 OMP에서 수퍼킷 켜 줘",
+            "수퍼킷 켜 줘\n아직 적용하지 마",
         ] {
             assert_eq!(superkit_intent(text), None, "{text}");
         }
