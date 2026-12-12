@@ -194,8 +194,12 @@ fn pair_spans(text: &str) -> Vec<(usize, usize)> {
                 .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '+' | '/' | '='))
                 .next()
                 .unwrap_or_default();
+            // The rest after the Base64, or all of a word that is no credential, is read again:
+            // it may start a pair of its own (`basic password: x`).
+            at = value.start();
             if basic_credential(body) {
-                spans.push((value.start(), value.start() + body.len()));
+                at += body.len();
+                spans.push((value.start(), at));
             }
             continue;
         }
@@ -440,6 +444,14 @@ mod tests {
             "**Password:** [masked] and `Authorization: Basic [masked]`."
         );
         assert_eq!(mask_all("a `basic idea`"), "a `basic idea`");
+        assert_eq!(
+            mask_all("HTTP basic password: hunter2 here"),
+            "HTTP basic password: [masked] here"
+        );
+        assert_eq!(
+            mask_all("Basic ZGVwbG95OnN5bnRoZXRpYzEyMzQ=)password=hunter2"),
+            "Basic [masked])password=[masked]"
+        );
         for (text, shown) in [
             (
                 "db at postgres://admin:s3cr3t-value@db.example:5432/app now",
