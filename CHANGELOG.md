@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixes
+
+- Natural-language Superkit requests use the lead's interpretation instead of a fixed sentence
+  template, including requests with other questions or multiple lines. Original-owner, freshness,
+  conversation and replay checks remain enforced; Slack messages addressed to someone else cannot
+  authorize a change.
+
 ## 0.2.16 (2026-12-11)
 
 ### Changes
