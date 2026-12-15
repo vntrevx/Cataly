@@ -4,6 +4,7 @@
 
 - `[discord] allow` lists further Discord accounts of the owner. Their messages and button
   presses count as the owner's; voice commands still follow `owner`.
+
 ## 0.2.21 (2026-12-15)
 
 - Ask Cataly to assign a model to a Discord category, list assignments or clear one.

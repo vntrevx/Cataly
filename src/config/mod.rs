@@ -1101,13 +1101,16 @@ fn discord_intake(
     if let Some(list) = d.strings(errors, "allow") {
         for text in &list {
             match Snowflake::parse(text) {
-                Some(id) if Some(id) != out.owner && !out.allow.contains(&id) => out.allow.push(id),
+                Some(id) if Some(id) != out.owner && !out.allow.contains(&id) => {
+                    if out.allow.len() == DISCORD_ALLOW_MAX {
+                        errors.push(d.error("allow", "at most 16 accounts"));
+                        break;
+                    }
+                    out.allow.push(id);
+                }
                 Some(_) => {}
                 None => errors.push(d.error("allow", &format!("'{text}' is not a Discord ID"))),
             }
-        }
-        if out.allow.len() > DISCORD_ALLOW_MAX {
-            errors.push(d.error("allow", "at most 16 accounts"));
         }
         if !out.allow.is_empty() && out.owner.is_none() {
             errors.push(d.error("allow", "needs the owner"));

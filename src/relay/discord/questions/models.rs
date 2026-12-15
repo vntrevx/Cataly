@@ -159,10 +159,7 @@ impl<T: Runtime> Intake<T> {
         destination: Option<&Destination>,
     ) -> bool {
         let active = self.jobs.ctx().config.borrow();
-        active
-            .discord
-            .owner
-            .is_some_and(|owner| press.by_owner(self.application, owner))
+        press.by_owner(self.application, &active.discord.owners())
             && (!press.custom_id.starts_with(DESK)
                 || (press.guild.is_some() && press.guild == active.discord.guild))
             && active.discord.guild == config.discord.guild

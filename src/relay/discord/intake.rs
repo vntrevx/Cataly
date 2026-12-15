@@ -509,7 +509,6 @@ fn str_field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
 
 impl<T: Runtime> Intake<T> {
     /// Start-up checks (DISC-IN req. 1-3, 5, 11; DISC-OUT req. 85) and the first-run baseline.
-    #[allow(clippy::too_many_lines)]
     async fn start(
         shared: &Arc<Shared>,
         env: &Arc<Env<T>>,
@@ -518,8 +517,8 @@ impl<T: Runtime> Intake<T> {
     ) -> Result<Arc<Self>, Stop> {
         let settings = config.discord.clone();
         let owners = settings.owners();
-        let owner = *owners
-            .first()
+        let owner = settings
+            .owner
             .ok_or_else(|| Stop::Fatal("no owner configured".into()))?;
         let rest = (env.rest)(config).map_err(Stop::Fatal)?;
         let (bot, application, buttons) = account(&rest, &owners).await?;
@@ -538,22 +537,14 @@ impl<T: Runtime> Intake<T> {
             )));
         }
         let (scope, unreadable) = listed(&rest, &settings.channels).await?;
-        let gateway_url = if settings.api_base.is_some() {
-            let url = rest
-                .gateway_url()
-                .await
-                .map_err(|e| rest_stop("reading the Gateway URL", &e))?;
-            WsUrl::parse(&url).map_err(Stop::Fatal)?
-        } else {
-            WsUrl::parse("wss://gateway.discord.gg").map_err(Stop::Fatal)?
-        };
+        let gateway_url = gateway_url(&rest, &settings).await?;
         let token = rest.token().to_string();
         let threadless = Arc::new(Threadless::default());
         let pipeline = Arc::new(Pipeline::new(
             Arc::new(DiscordRelay {
                 rest: Arc::clone(&rest),
                 bot,
-                owners: settings.owners(),
+                owners: owners.clone(),
                 checks: config.outgoing.clone(),
                 follow_threads: settings.follow_threads,
                 threadless: Arc::clone(&threadless),
@@ -1325,8 +1316,8 @@ impl<T: Runtime> Intake<T> {
         let mut gate = types::gate(raw, &self.owners);
         // Voice follows `owner` alone: its route binds one user.
         if gate == Gate::Owner
-            && types::gate(raw, &[self.owner]) == Gate::Owner
             && let Some(tap) = &self.tap.0
+            && types::gate(raw, &[self.owner]) == Gate::Owner
             && let Some(mut command) = types::voice_command(raw, self.owner, read_at.is_some())
         {
             let retired = self
@@ -1792,6 +1783,17 @@ async fn register_commands(rest: Arc<Rest>, application: Snowflake) {
             ),
         }
     }
+}
+
+async fn gateway_url(rest: &Rest, settings: &DiscordSettings) -> Result<WsUrl, Stop> {
+    if settings.api_base.is_none() {
+        return WsUrl::parse("wss://gateway.discord.gg").map_err(Stop::Fatal);
+    }
+    let url = rest
+        .gateway_url()
+        .await
+        .map_err(|e| rest_stop("reading the Gateway URL", &e))?;
+    WsUrl::parse(&url).map_err(Stop::Fatal)
 }
 
 /// The bot account and application checks (DISC-IN req. 1-2; DISC-OUT req. 68): the bot ID, the

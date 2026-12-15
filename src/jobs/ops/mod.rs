@@ -1035,7 +1035,8 @@ fn worst_per_account(usage: &Usage, aliases: &BTreeMap<String, String>) -> Vec<L
 
 /// A disk edit can revoke the panel's authority before the hub reloads it.
 fn same_model_panel(config: &Config, disk: &Config) -> bool {
-    disk.discord.owners() == config.discord.owners()
+    disk.discord.owner == config.discord.owner
+        && disk.discord.allow == config.discord.allow
         && disk.discord.guild == config.discord.guild
         && disk.ops.destination == config.ops.destination
         && config
