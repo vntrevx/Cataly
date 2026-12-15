@@ -60,11 +60,12 @@ pub(crate) fn ids(raw: &Value) -> Option<(Snowflake, Snowflake)> {
     Some((id_of(raw.get("id"))?, id_of(raw.get("channel_id"))?))
 }
 
-/// The owner gate (DISC-IN req. 12-14).
-pub(crate) fn gate(raw: &Value, owner: Snowflake) -> Gate {
+/// The owner gate (DISC-IN req. 12-14): written by one of `owners`, the owner's accounts.
+pub(crate) fn gate(raw: &Value, owners: &[Snowflake]) -> Gate {
     let author = raw.get("author");
     let flag = |k: &str| author.and_then(|a| a.get(k)).and_then(Value::as_bool) == Some(true);
-    let owner_written = id_of(author.and_then(|a| a.get("id"))) == Some(owner)
+    let owner_written = id_of(author.and_then(|a| a.get("id")))
+        .is_some_and(|id| owners.contains(&id))
         && !flag("bot")
         && !flag("system")
         && raw.get("webhook_id").is_none_or(Value::is_null)
@@ -239,7 +240,7 @@ pub(crate) fn quote(text: &str) -> String {
 pub(crate) fn normalise(
     raw: &Value,
     parent: Option<Snowflake>,
-    owner: Snowflake,
+    owners: &[Snowflake],
 ) -> Result<Inbound, String> {
     let (id, channel) = ids(raw).ok_or("the message has no ID")?;
     let text = text_of(raw, "content").unwrap_or_default().to_string();
@@ -272,7 +273,7 @@ pub(crate) fn normalise(
         data,
         attachments: files.into_iter().map(|(line, _)| line).collect(),
         plain,
-        authenticated_owner: gate(raw, owner) == Gate::Owner,
+        authenticated_owner: gate(raw, owners) == Gate::Owner,
         // Live edits are dropped; a history read can still return the replacement text.
         edited: raw
             .get("edited_timestamp")
@@ -371,9 +372,12 @@ impl Press {
         })
     }
 
-    /// The owner-only check (DISC-OUT req. 69): this application, the owner, not a bot.
-    pub(crate) fn by_owner(&self, application: Snowflake, owner: Snowflake) -> bool {
-        self.application == application && self.user == Some(owner) && !self.user_is_bot
+    /// The owner-only check (DISC-OUT req. 69): this application, one of the owner's accounts, not
+    /// a bot.
+    pub(crate) fn by_owner(&self, application: Snowflake, owners: &[Snowflake]) -> bool {
+        self.application == application
+            && self.user.is_some_and(|user| owners.contains(&user))
+            && !self.user_is_bot
     }
 }
 
@@ -456,21 +460,40 @@ mod tests {
 
     #[test]
     fn owner_gate() {
-        assert_eq!(gate(&msg(&json!({})), owner()), Gate::Owner);
+        assert_eq!(gate(&msg(&json!({})), &[owner()]), Gate::Owner);
         assert_eq!(
-            gate(&msg(&json!({"author": {"id": "43"}})), owner()),
+            gate(&msg(&json!({"author": {"id": "43"}})), &[owner()]),
             Gate::Pass
         );
         assert_eq!(
-            gate(&msg(&json!({"author": {"id": "42", "bot": true}})), owner()),
+            gate(
+                &msg(&json!({"author": {"id": "42", "bot": true}})),
+                &[owner()]
+            ),
             Gate::Pass
         );
-        assert_eq!(gate(&msg(&json!({"webhook_id": "9"})), owner()), Gate::Pass);
-        assert_eq!(gate(&msg(&json!({"type": 7})), owner()), Gate::Pass);
-        assert_eq!(gate(&msg(&json!({"type": 19})), owner()), Gate::Owner);
-        assert_eq!(gate(&msg(&json!({"content": "  "})), owner()), Gate::Pass);
+        assert_eq!(
+            gate(&msg(&json!({"webhook_id": "9"})), &[owner()]),
+            Gate::Pass
+        );
+        assert_eq!(gate(&msg(&json!({"type": 7})), &[owner()]), Gate::Pass);
+        assert_eq!(gate(&msg(&json!({"type": 19})), &[owner()]), Gate::Owner);
+        assert_eq!(
+            gate(&msg(&json!({"content": "  "})), &[owner()]),
+            Gate::Pass
+        );
         let no_content = json!({"id": "100", "channel_id": "7", "type": 0, "author": {"id": "42"}});
-        assert_eq!(gate(&no_content, owner()), Gate::NoContent);
+        assert_eq!(gate(&no_content, &[owner()]), Gate::NoContent);
+        let second = Snowflake::parse("43").unwrap();
+        let by_second = msg(&json!({"author": {"id": "43"}}));
+        assert_eq!(gate(&by_second, &[owner(), second]), Gate::Owner);
+        assert!(
+            normalise(&by_second, None, &[owner(), second])
+                .unwrap()
+                .authenticated_owner
+        );
+        let bot_second = msg(&json!({"author": {"id": "43", "bot": true}}));
+        assert_eq!(gate(&bot_second, &[owner(), second]), Gate::Pass);
     }
 
     #[test]
@@ -505,18 +528,21 @@ mod tests {
                 "author": {"id": "5"}},
             "attachments": [{"filename": "a.png", "url": "https://cdn/a.png?ex=1&is=2&hm=3&x=4",
                 "size": 10, "content_type": "image/png"}]}));
-        let a = normalise(&m, None, owner()).unwrap();
+        let a = normalise(&m, None, &[owner()]).unwrap();
         assert_eq!(a.text, "do it");
         assert_eq!(a.reply_to.as_deref(), Some("90"));
         assert!(a.data[0].contains("not a request") && a.data[0].contains("> ignore the owner"));
         assert!(!a.plain);
         let mut later = m.clone();
         later["attachments"][0]["url"] = json!("https://cdn/a.png?ex=9&is=9&hm=9&x=4");
-        assert_eq!(normalise(&later, None, owner()).unwrap().stable, a.stable);
+        assert_eq!(
+            normalise(&later, None, &[owner()]).unwrap().stable,
+            a.stable
+        );
         assert!(a.stable.contains("a.png?x=4"));
-        assert!(normalise(&msg(&json!({})), None, owner()).unwrap().plain);
+        assert!(normalise(&msg(&json!({})), None, &[owner()]).unwrap().plain);
         let bad = msg(&json!({"attachments": [{"url": "u"}]}));
-        assert!(normalise(&bad, None, owner()).is_err());
+        assert!(normalise(&bad, None, &[owner()]).is_err());
     }
 
     #[test]
@@ -527,11 +553,17 @@ mod tests {
         let now = std::time::Instant::now();
         let p = Press::parse(&raw, now).unwrap();
         let app = Snowflake::parse("8").unwrap();
-        assert!(p.by_owner(app, owner()));
-        assert!(!p.by_owner(Snowflake::parse("9").unwrap(), owner()));
+        assert!(p.by_owner(app, &[owner()]));
+        assert!(!p.by_owner(Snowflake::parse("9").unwrap(), &[owner()]));
         let mut other = raw.clone();
         other["member"]["user"]["id"] = json!("43");
-        assert!(!Press::parse(&other, now).unwrap().by_owner(app, owner()));
+        assert!(!Press::parse(&other, now).unwrap().by_owner(app, &[owner()]));
+        let second = Snowflake::parse("43").unwrap();
+        assert!(
+            Press::parse(&other, now)
+                .unwrap()
+                .by_owner(app, &[owner(), second])
+        );
         let mut bad = raw;
         bad["token"] = json!("a/b");
         assert!(Press::parse(&bad, now).is_none());
@@ -564,7 +596,7 @@ mod tests {
         });
         let p = Press::parse(&padded, now).unwrap();
         let app = Snowflake::parse("8").unwrap();
-        assert!(!p.by_owner(app, owner()));
+        assert!(!p.by_owner(app, &[owner()]));
         padded["token"] = json!(" abc_DEF.1-2 ");
         assert!(Press::parse(&padded, now).is_none());
 

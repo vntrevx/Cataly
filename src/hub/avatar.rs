@@ -135,7 +135,7 @@ fn from_discord(base: &Base, api: Option<&Base>) -> bool {
 fn attachment(raw: &Value, owner: Snowflake, message: Snowflake) -> Result<String, String> {
     let shown = message.to_string();
     if raw.get("id").and_then(Value::as_str) != Some(shown.as_str())
-        || gate(raw, owner) != Gate::Owner
+        || gate(raw, &[owner]) != Gate::Owner
     {
         return Err("Discord does not show that as a message the owner wrote".into());
     }

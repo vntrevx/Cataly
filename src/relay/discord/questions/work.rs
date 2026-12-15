@@ -16,14 +16,10 @@ impl<T: Runtime> Intake<T> {
             log::info("work action not acknowledged", &[("error", &error)]);
             return;
         }
-        let authorized = self
-            .jobs
-            .ctx()
-            .config
-            .borrow()
-            .discord
-            .owner
-            .is_some_and(|owner| press.by_owner(self.application, owner));
+        let authorized = press.by_owner(
+            self.application,
+            &self.jobs.ctx().config.borrow().discord.owners(),
+        );
         let data = if !authorized {
             json!({"content": crate::jobs::ops::refusal(lang)})
         } else if let Some(target) = press.custom_id.strip_prefix(work::STOP) {

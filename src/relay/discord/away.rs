@@ -121,7 +121,7 @@ pub(crate) async fn build(
     since_ms: i64,
 ) -> (String, usize, Option<usize>) {
     let mut out = format!("[digest] Since {}:\n", local(since_ms));
-    let owner = config.discord.owner;
+    let owners = config.discord.owners();
     let mut rooms = 0;
     for channel in &config.discord.channels {
         let Some(rest) = rest.as_deref() else {
@@ -141,7 +141,7 @@ pub(crate) async fn build(
                             .and_then(|a| a.get("id"))
                             .and_then(Value::as_str)
                             .and_then(Snowflake::parse)
-                            == owner
+                            .is_some_and(|id| owners.contains(&id))
                     })
                     .count();
                 let _ = write!(out, "Room {channel}: ");

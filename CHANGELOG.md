@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `[discord] allow` lists further Discord accounts of the owner. Their messages and button
+  presses count as the owner's; voice commands still follow `owner`.
+
 ## 0.2.20 (2026-12-14)
 
 - CI checks documentation links, release notes, scripts, workflow permissions and dependency

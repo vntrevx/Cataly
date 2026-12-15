@@ -36,6 +36,7 @@ eval = "on"                             # browser/computer use; asks as your OMP
 [discord]
 guild = "100000000000000001"            # your server
 owner = "100000000000000002"            # your user ID
+# allow = ["100000000000000004"]        # your further accounts, taken as you
 channels = ["100000000000000003"]       # watched channels; the only one is also Cataly's home
 remote_approvals = false
 

@@ -1271,7 +1271,7 @@ impl<T: Runtime> Intake<T> {
         };
         let enabled = {
             let active = self.jobs.ctx().config.borrow();
-            active.discord.owner == Some(self.owner)
+            active.discord.owners() == self.owners
                 && active.discord.form_default_after == Some(quiet)
         };
         let Some(live) = self.live_dialog(&card).filter(|_| enabled) else {
@@ -1318,7 +1318,7 @@ impl<T: Runtime> Intake<T> {
                 .refuse(press, crate::jobs::ops::watch_refusal(lang))
                 .await;
         }
-        if !press.by_owner(self.application, self.owner) {
+        if !press.by_owner(self.application, &self.owners) {
             let refusal = if watch {
                 crate::jobs::ops::watch_refusal(lang)
             } else {
@@ -1370,7 +1370,7 @@ impl<T: Runtime> Intake<T> {
         let Some(card) = self.cards.by_message(press.message) else {
             return self.refuse(&press, words.closed).await;
         };
-        if !press.by_owner(self.application, self.owner) || press.channel != card.channel {
+        if !press.by_owner(self.application, &self.owners) || press.channel != card.channel {
             return self.refuse(&press, words.owner_only).await;
         }
         let Some(action) = press
@@ -1422,7 +1422,7 @@ impl<T: Runtime> Intake<T> {
         // A delayed answer must not outlive the intake or grant a former owner permission.
         let authorized = {
             let active = self.jobs.ctx().config.borrow();
-            active.discord.owner == Some(self.owner)
+            active.discord.owners() == self.owners
                 && (card.kind != Kind::Approval || active.discord.remote_approvals)
         };
         {

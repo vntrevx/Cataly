@@ -611,6 +611,7 @@ when both `owner` and `channels` are set; setting one without the other is an er
 | `guild` | string | none | Discord ID | Your server. Needed for destinations that name a channel by name, and for voice. | `--guild` |
 | `api_base` | string | Discord's API | `http(s)://` on localhost only | Test override of the API address. | |
 | `owner` | string | none | Discord user ID | Your account. | `--owner` (default: the application's owner) |
+| `allow` | list of strings | `[]` | Discord user IDs, at most 16, duplicates and `owner` dropped; needs `owner` | Your further accounts. Their messages, buttons and work-thread sources count as yours; voice commands and the intake binding stay with `owner`. A change restarts intake. | |
 | `channels` | list of strings | `[]` | Discord IDs, at most 256, duplicates dropped | Watched channels, threads, DMs and forums. Can also be set from the [ops panel](#ops)'s 📡 button; a change applies on the running connection. | `#cataly` and the forum `#cataly-work`, found or created |
 | `follow_threads` | boolean | `true` | | Also take threads under watched channels. Answers go into owner-started threads and other threads Cataly opens outside work sessions. A thread owned by a work session keeps its kickoff first and Cataly's pointer in the channel; with `[cataly] work_threads = "cataly"` Cataly's answer goes into that thread too, after the kickoff. A definite refusal may move the remaining answer to the channel; an uncertain part stays at its saved destination, even after a restart or closure. Off: answers stay in the channel. | |
 | `home` | string | the one watched channel, if there is exactly one | one of `channels` | Where OMP questions go when no request of yours is waiting: a question in a run you started goes to the room your request came from (its thread, when there is one). Questions in a run started only by work session events go to that work session's room when known, otherwise here. Setup also posts its fixed completion greeting here. | `#cataly` when there are several |
@@ -641,6 +642,7 @@ deleted.
 ```toml
 [discord]
 owner = "100000000000000001"
+allow = ["100000000000000002"]
 channels = ["100000000000000010", "100000000000000011"]
 home = "100000000000000010"
 ```

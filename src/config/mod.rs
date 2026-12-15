@@ -204,6 +204,8 @@ pub(crate) struct DiscordSettings {
     pub(crate) api_base: Option<Base>,
     /// The owner's account; intake runs only with an owner and at least one channel.
     pub(crate) owner: Option<Snowflake>,
+    /// The owner's further accounts, admitted as the owner; without duplicates or `owner`.
+    pub(crate) allow: Vec<Snowflake>,
     /// Watched channels, threads, DMs and forums, without duplicates (at most 256).
     pub(crate) channels: Vec<Snowflake>,
     /// Follow threads under watched channels (DISC-IN req. 6).
@@ -236,6 +238,8 @@ pub(crate) enum Presence {
 
 /// Most watched Discord channels (DISC-IN req. 5).
 pub(crate) const DISCORD_CHANNELS_MAX: usize = 256;
+/// Most further owner accounts in `[discord] allow`.
+pub(crate) const DISCORD_ALLOW_MAX: usize = 16;
 
 impl Default for DiscordSettings {
     fn default() -> Self {
@@ -244,6 +248,7 @@ impl Default for DiscordSettings {
             guild: None,
             api_base: None,
             owner: None,
+            allow: Vec::new(),
             channels: Vec::new(),
             follow_threads: true,
             home: None,
@@ -260,6 +265,11 @@ impl DiscordSettings {
     /// Intake runs only with an owner and watched channels.
     pub(crate) fn intake(&self) -> bool {
         self.owner.is_some() && !self.channels.is_empty()
+    }
+
+    /// The owner's accounts: `owner` first, then `allow`; empty without an owner.
+    pub(crate) fn owners(&self) -> Vec<Snowflake> {
+        self.owner.iter().chain(&self.allow).copied().collect()
     }
 
     /// The lead's question channel (DISC-OUT req. 78).
@@ -1088,6 +1098,21 @@ fn discord_intake(
             errors.push(d.error("owner", "expected the owner's Discord user ID"));
         }
     }
+    if let Some(list) = d.strings(errors, "allow") {
+        for text in &list {
+            match Snowflake::parse(text) {
+                Some(id) if Some(id) != out.owner && !out.allow.contains(&id) => out.allow.push(id),
+                Some(_) => {}
+                None => errors.push(d.error("allow", &format!("'{text}' is not a Discord ID"))),
+            }
+        }
+        if out.allow.len() > DISCORD_ALLOW_MAX {
+            errors.push(d.error("allow", "at most 16 accounts"));
+        }
+        if !out.allow.is_empty() && out.owner.is_none() {
+            errors.push(d.error("allow", "needs the owner"));
+        }
+    }
     if let Some(list) = d.strings(errors, "channels") {
         for text in &list {
             match Snowflake::parse(text) {
@@ -1704,6 +1729,32 @@ dry_run = true
                 "discord.others_alert",
                 "discord.others_drop"
             ]
+        );
+    }
+
+    #[test]
+    fn further_owner_accounts() {
+        let c = parse(
+            "[discord]\nowner = \"100000000000000001\"\n\
+             allow = [\"100000000000000003\", \"100000000000000001\", \"100000000000000003\"]\n\
+             channels = [\"100000000000000002\"]\n",
+        )
+        .unwrap();
+        let id = |s| Snowflake::parse(s).unwrap();
+        assert_eq!(
+            c.discord.owners(),
+            [id("100000000000000001"), id("100000000000000003")]
+        );
+        assert_eq!(
+            errors("[discord]\nallow = [\"100000000000000003\"]\n"),
+            ["discord.allow: needs the owner"]
+        );
+        assert!(
+            errors(
+                "[discord]\nowner = \"100000000000000001\"\nallow = [\"x\"]\n\
+                 channels = [\"100000000000000002\"]\n"
+            )[0]
+            .starts_with("discord.allow")
         );
     }
 

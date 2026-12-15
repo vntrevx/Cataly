@@ -777,13 +777,13 @@ impl Decisions {
                 "{named} is not on this decision's reply route after its latest ask"
             ));
         }
-        let owner = config
-            .discord
-            .owner
-            .ok_or("no Discord owner is configured")?;
+        let owners = config.discord.owners();
+        if owners.is_empty() {
+            return Err("no Discord owner is configured".into());
+        }
         let rest = self.rest(config)?;
         let raw = exact_message(&rest, room, message).await?;
-        let inbound = types::normalise(&raw, None, owner)?;
+        let inbound = types::normalise(&raw, None, &owners)?;
         if !inbound.authenticated_owner
             || inbound.edited
             || inbound.text.trim().is_empty()

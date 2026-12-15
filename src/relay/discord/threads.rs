@@ -139,12 +139,13 @@ pub(crate) fn work_forum(watched: &[Snowflake], listed: &[Value]) -> Option<Snow
         .map(|(w, _)| *w)
 }
 
-/// Proof of source (DISC-IN req. 59): the exact message `message` in `room`, written by `owner`.
+/// Proof of source (DISC-IN req. 59): the exact message `message` in `room`, written by one of
+/// `owners`.
 async fn proven(
     rest: &Rest,
     room: Snowflake,
     message: Snowflake,
-    owner: Snowflake,
+    owners: &[Snowflake],
 ) -> Result<(), (bool, String)> {
     let source = rest
         .message(room, message)
@@ -155,7 +156,7 @@ async fn proven(
         .and_then(Value::as_str)
         .and_then(Snowflake::parse);
     let bot = source.pointer("/author/bot").and_then(Value::as_bool) == Some(true);
-    if author != Some(owner) || bot {
+    if !author.is_some_and(|a| owners.contains(&a)) || bot {
         return Err((false, "the source is not an owner message".into()));
     }
     Ok(())
@@ -484,10 +485,10 @@ impl DiscordThreads {
             id(room).map_err(|e| (false, e))?,
             id(message).map_err(|e| (false, e))?,
         );
-        let owner = config
-            .discord
-            .owner
-            .ok_or((false, "no [discord] owner".to_string()))?;
+        let owners = config.discord.owners();
+        let Some(&owner) = owners.first() else {
+            return Err((false, "no [discord] owner".to_string()));
+        };
         let forum = self
             .work_forum(&rest, &config)
             .await
@@ -503,7 +504,7 @@ impl DiscordThreads {
             Some(_) => None,
             None => Some(beside(&rest, &config, room, alone).await?),
         };
-        proven(&rest, room, message, owner).await?;
+        proven(&rest, room, message, &owners).await?;
         if let Some((f, tags, guild)) = forum {
             // A forum post starts with a link to its source.
             let working: Vec<&str> = tags
