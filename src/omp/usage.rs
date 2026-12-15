@@ -110,6 +110,8 @@ pub(crate) struct Limit {
     pub(crate) label: String,
     /// Used share in per cent, when the amount allows computing it.
     pub(crate) used_percent: Option<f64>,
+    /// Highest whole per cent reached, capped at 100; 0 when the share is unknown.
+    pub(crate) reached_percent: u8,
     /// Reset instant, epoch ms (unverified field names).
     pub(crate) reset_ms: Option<i64>,
     /// Window length in ms (unverified field names; falls back to the label, like "5h" or "7d").
@@ -294,6 +296,59 @@ fn label_window_ms(label: &str) -> Option<i64> {
         .filter(|ms| *ms > 0)
 }
 
+fn used_share(limit: &Value) -> Option<(f64, u8)> {
+    let used = first(limit, &[&["amount", "used"]]);
+    let max = first(limit, &[&["amount", "limit"]]);
+    let (fraction, reached) = match (used.and_then(Value::as_f64), max.and_then(Value::as_f64)) {
+        (Some(u), Some(m)) if u >= 0.0 && m > 0.0 && u.is_finite() && m.is_finite() => {
+            let fraction = u / m;
+            let integers = used
+                .and_then(Value::as_u64)
+                .zip(max.and_then(Value::as_u64));
+            let reached = integers.map(|(u, m)| {
+                // Multiplying a u64 by 100 fits in u128. Integer division gives the last
+                // threshold reached without rounding either input.
+                let whole = u128::from(u) * 100 / u128::from(m);
+                u8::try_from(whole).map_or(100, |whole| whole.min(100))
+            });
+            (
+                fraction,
+                reached.unwrap_or_else(|| reached_fractional(u, m)),
+            )
+        }
+        _ => {
+            let f = first(limit, &[&["amount", "usedFraction"], &["usedFraction"]])
+                .and_then(Value::as_f64)
+                .filter(|f| f.is_finite() && *f >= 0.0)?;
+            (f, reached_fractional(f, 1.0))
+        }
+    };
+    let percent = fraction * 100.0;
+    percent.is_finite().then_some((percent, reached))
+}
+
+fn reached_fractional(used: f64, max: f64) -> u8 {
+    // Scale by max's power of two so the cutoff stays normal and its products finite.
+    let unit = f64::from_bits(max.to_bits() & f64::INFINITY.to_bits()).max(f64::MIN_POSITIVE);
+    let (used, max) = (used / unit, max / unit);
+    let (mut reached, mut above) = (0_u8, 101);
+    while above - reached > 1 {
+        let level = reached.midpoint(above);
+        let percent = f64::from(level);
+        // Recover both remainders so rounding the intermediate product cannot shift
+        // the cutoff. Compare in amount units rather than rounding the used share.
+        let scaled = max * percent;
+        let cutoff = scaled / 100.0;
+        let remainder = max.mul_add(percent, -scaled) + (-cutoff).mul_add(100.0, scaled);
+        if used < cutoff + remainder / 100.0 {
+            above = level;
+        } else {
+            reached = level;
+        }
+    }
+    reached
+}
+
 fn parse_limit(limit: &Value, provider: &str, account: usize) -> Result<Limit, String> {
     let label = limit
         .get("label")
@@ -308,18 +363,8 @@ fn parse_limit(limit: &Value, provider: &str, account: usize) -> Result<Limit, S
         .map(str::to_string)
         .or_else(|| (!label.is_empty()).then(|| label.clone()))
         .ok_or("a usage limit has neither id nor label")?;
-    let used = first(limit, &[&["amount", "used"]]).and_then(Value::as_f64);
-    let max = first(limit, &[&["amount", "limit"]]).and_then(Value::as_f64);
-    let used_percent = match (used, max) {
-        (Some(u), Some(m)) if u >= 0.0 && m > 0.0 && u.is_finite() && m.is_finite() => {
-            Some(u / m * 100.0)
-        }
-        _ => first(limit, &[&["amount", "usedFraction"], &["usedFraction"]])
-            .and_then(Value::as_f64)
-            .filter(|f| f.is_finite() && *f >= 0.0)
-            .map(|f| f * 100.0),
-    }
-    .filter(|percent| percent.is_finite());
+    let (used_percent, reached_percent) =
+        used_share(limit).map_or((None, 0), |(percent, reached)| (Some(percent), reached));
     let reset_ms = first(
         limit,
         &[
@@ -344,6 +389,7 @@ fn parse_limit(limit: &Value, provider: &str, account: usize) -> Result<Limit, S
         id,
         label,
         used_percent,
+        reached_percent,
         reset_ms,
         window_ms,
         paid: first(limit, &[&["scope", "windowId"]]).and_then(Value::as_str) == Some("extra")

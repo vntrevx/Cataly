@@ -38,7 +38,7 @@ const INPUT_MAX: usize = 256 * 1024;
 /// Discord's nonce length limit.
 const NONCE_LEN: usize = 25;
 /// Retry well inside Discord's short nonce deduplication window, never after an old restart.
-pub(crate) const NONCE_RETRY_MS: i64 = 60_000;
+const NONCE_RETRY_MS: i64 = 60_000;
 /// Channel types that take no plain post: forum, media.
 const FORUM_TYPES: [u64; 2] = [15, 16];
 /// Channel types cached at most; the cache starts over when full (each lane thread adds one).
@@ -263,6 +263,29 @@ fn reason(resp: &Response) -> String {
     match code {
         Some(code) => format!("HTTP {}, Discord error {code}", resp.status),
         None => format!("HTTP {}", resp.status),
+    }
+}
+
+/// Time left since the original attempt, including any wait for a slot or a store write.
+pub(crate) fn replay_window(attempted_ms: Option<i64>) -> Option<Duration> {
+    let age = crate::sys::now_ms().checked_sub(attempted_ms?)?;
+    if !(0..NONCE_RETRY_MS).contains(&age) {
+        return None;
+    }
+    let millis = u64::try_from(NONCE_RETRY_MS - age).ok()?;
+    Some(Duration::from_millis(millis))
+}
+
+/// Recheck at dispatch: a transport waiting on a rate limit must not outlive the nonce.
+pub(crate) async fn replay<T>(
+    attempted_ms: Option<i64>,
+    send: impl Future<Output = T>,
+) -> Option<T> {
+    let remaining = replay_window(attempted_ms)?;
+    tokio::select! {
+        biased;
+        () = tokio::time::sleep(remaining) => None,
+        result = send => Some(result),
     }
 }
 
@@ -1559,6 +1582,22 @@ fn cache_type(cache: &mut HashMap<Snowflake, u64>, id: Snowflake, kind: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_uncertain_send_cannot_outlive_its_original_nonce() {
+        let now = crate::sys::now_ms();
+        for at in [
+            None,
+            Some(now - NONCE_RETRY_MS),
+            Some(now + NONCE_RETRY_MS),
+            Some(i64::MIN),
+        ] {
+            assert_eq!(replay(at, std::future::ready(1)).await, None);
+        }
+        assert_eq!(replay(Some(now), std::future::ready(1)).await, Some(1));
+        let delayed = tokio::time::sleep(Duration::from_secs(10));
+        assert_eq!(replay(Some(now - 55_000), delayed).await, None);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn waiting_for_confirmation_does_not_extend_the_callback_send_window() {

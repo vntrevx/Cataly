@@ -348,10 +348,6 @@ async fn apply(
     #[cfg(test)]
     crate::sys::fault::point("after_event_append");
     if delete_own {
-        remove_outputs(
-            facts.stdout_path.as_deref(),
-            facts.stdout_path.as_deref().map(err_path).as_deref(),
-        );
         state.outputs_dropped.push(facts.run);
     }
     if delete_earlier_bad {
@@ -361,24 +357,15 @@ async fn apply(
             .read(move |r| r.kept_bad_runs(&name, dry, run))
             .await?
         {
-            remove_outputs(old.stdout_path.as_deref(), old.stderr_path.as_deref());
             state.outputs_dropped.push(old.id);
         }
     }
+    let cleanup = !state.outputs_dropped.is_empty();
     ctx.store.apply(state).await?;
-    Ok(records)
-}
-
-fn err_path(stdout: &str) -> String {
-    stdout
-        .strip_suffix(".out")
-        .map_or_else(|| format!("{stdout}.err"), |stem| format!("{stem}.err"))
-}
-
-fn remove_outputs(stdout: Option<&str>, stderr: Option<&str>) {
-    for path in [stdout, stderr].into_iter().flatten() {
-        let _ = std::fs::remove_file(path);
+    if cleanup && let Err(error) = ctx.store.cleanup_outputs(now_ms()).await {
+        crate::log::warn("run output cleanup deferred", &[("error", &error)]);
     }
+    Ok(records)
 }
 
 /// Adds the output (inline up to 64 KiB, else its path) to a fired probe or a timed run.
@@ -666,7 +653,6 @@ mod tests {
             f.class(true),
             Class::Error("cannot start x: no such file".into())
         );
-        assert_eq!(err_path("/f/1.out"), "/f/1.err");
         assert_eq!(kind_of(&record), "probe");
     }
 
@@ -882,6 +868,49 @@ mod tests {
         let last = ctx.store.read(Reads::last_runs).await.unwrap().remove(0);
         assert!(!last.kept);
         assert!(!Path::new(last.stdout_path.as_deref().unwrap()).exists());
+    }
+
+    #[tokio::test]
+    async fn probe_output_survives_a_failed_apply() {
+        let argv = fixture_shell("echo same", "[Console]::Write('same' + [char]10)");
+        let (ctx, _stop, dir) = ctx_with(
+            &probe_config(&argv, "skip_identical = true\n"),
+            "run-output-rollback",
+        );
+        let job = ctx.config().jobs.get("p").cloned().unwrap();
+        let request = || Request {
+            job: Arc::clone(&job),
+            scheduled_ms: None,
+            dry: false,
+            consume: false,
+        };
+        assert_eq!(
+            execute(&ctx, request()).await.unwrap()[0].kind,
+            "probe.fired"
+        );
+
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER fail_apply BEFORE UPDATE OF state ON job_runs \
+             WHEN NEW.state = 'applied' BEGIN SELECT RAISE(ABORT, 'failed apply'); END;",
+        )
+        .unwrap();
+        assert!(
+            execute(&ctx, request())
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("failed apply")
+        );
+        let last = ctx.store.read(Reads::last_runs).await.unwrap().remove(0);
+        assert_eq!(last.state, "finished");
+        assert!(last.kept);
+        let stdout = last.stdout_path.unwrap();
+        assert_eq!(std::fs::read_to_string(&stdout).unwrap(), "same\n");
+
+        db.execute_batch("DROP TRIGGER fail_apply").unwrap();
+        recover(&ctx).await.unwrap();
+        assert!(!Path::new(&stdout).exists());
     }
 
     /// Child half of the crash test: dies at the fault point between event append and state commit.

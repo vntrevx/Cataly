@@ -801,10 +801,11 @@ impl<H: VoiceHost> Session<H> {
             LinkEvent::Malformed => self.fail("malformed provider event".into()),
             LinkEvent::Audio(mono) => {
                 // The provider streams silence between replies; only audible audio is output.
-                if crate::playback::audible(&mono) {
+                let audible = crate::playback::audible(&mono);
+                if audible {
                     self.last_output = now;
                 }
-                if playback.push(&mono, now).is_err() {
+                if playback.push(&mono, audible, now).is_err() {
                     self.fail("playback buffer overflow (over 5 s queued)".into());
                 }
             }

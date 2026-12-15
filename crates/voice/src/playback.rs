@@ -8,10 +8,12 @@
 //! above -55 dBFS) counts as output: the played count, the last-played time and draining all refer
 //! to it, and quiet audio between replies never holds off a pause.
 
+use std::cmp::Ordering;
 use std::collections::VecDeque;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
-use crate::audio::{FRAME_STEREO, Up, dbfs};
+use crate::audio::{EnergyThreshold, FRAME_STEREO, Up};
 
 /// Most audio held, in 48 kHz stereo samples (5 s).
 const HOLD: usize = 5 * 48_000 * 2;
@@ -19,15 +21,15 @@ const HOLD: usize = 5 * 48_000 * 2;
 const BARGE_SPEECH: Duration = Duration::from_millis(400);
 /// ...while more than this is queued.
 const BARGE_QUEUED: Duration = Duration::from_millis(400);
-/// Provider audio below this level is dropped while more than 200 ms is queued.
-const QUIET_DBFS: f64 = -55.0;
+/// Provider audio below -55 dBFS is dropped while more than 200 ms is queued.
+static AUDIBLE: LazyLock<EnergyThreshold> = LazyLock::new(|| EnergyThreshold::from_dbfs(-55.0));
 const QUIET_QUEUED: Duration = Duration::from_millis(200);
 /// A partial last frame is padded after this long without new output.
 const PAD_AFTER: Duration = Duration::from_secs(1);
 
 /// Whether provider audio is audible output rather than the silence streamed between replies.
 pub(crate) fn audible(mono: &[i16]) -> bool {
-    dbfs(mono) >= QUIET_DBFS
+    AUDIBLE.compare_samples(mono).is_some_and(Ordering::is_ge)
 }
 
 /// The queue overflowed; the session fails.
@@ -97,8 +99,12 @@ impl Playback {
     }
 
     /// Adds provider audio (24 kHz mono). Quiet audio is dropped while over 200 ms is queued.
-    pub(crate) fn push(&mut self, mono: &[i16], now: Instant) -> Result<(), Overflow> {
-        let audible = audible(mono);
+    pub(crate) fn push(
+        &mut self,
+        mono: &[i16],
+        audible: bool,
+        now: Instant,
+    ) -> Result<(), Overflow> {
         if self.queued() > QUIET_QUEUED && !audible {
             return Ok(());
         }
@@ -124,11 +130,10 @@ impl Playback {
         self.played = 0;
     }
 
-    /// Feeds the owner's level for one frame holding `heard` of audio; returns true when it barged
-    /// in (cleared). Speech counts the audio heard, not the time passed: frames that queued behind a
-    /// busy call loop and are handled together still count for all they hold.
-    pub(crate) fn owner_level(&mut self, level: f64, wake_dbfs: f64, heard: Duration) -> bool {
-        if level < wake_dbfs {
+    /// Feeds whether a frame holding `heard` of owner audio reached the wake level; returns true
+    /// when it barged in (cleared). Speech counts the audio heard, not the time passed.
+    pub(crate) fn owner_speech(&mut self, loud: bool, heard: Duration) -> bool {
+        if !loud {
             self.speech = Duration::ZERO;
             return false;
         }
@@ -183,15 +188,19 @@ mod tests {
             .collect()
     }
 
+    fn push(p: &mut Playback, mono: &[i16], now: Instant) -> Result<(), Overflow> {
+        p.push(mono, audible(mono), now)
+    }
+
     #[test]
     fn barge_in_clears_and_bumps_generation() {
         let t0 = Instant::now();
         let mut p = Playback::new();
-        p.push(&loud(1000), t0).unwrap();
+        push(&mut p, &loud(1000), t0).unwrap();
         let g = p.generation();
         let mut cleared = false;
         for _ in 0..25 {
-            cleared |= p.owner_level(-20.0, -45.0, FRAME);
+            cleared |= p.owner_speech(true, FRAME);
         }
         assert!(cleared);
         assert!(p.drained());
@@ -202,14 +211,14 @@ mod tests {
     fn no_barge_in_when_little_is_queued_or_speech_is_short() {
         let t0 = Instant::now();
         let mut p = Playback::new();
-        p.push(&loud(300), t0).unwrap();
+        push(&mut p, &loud(300), t0).unwrap();
         for _ in 0..30 {
-            assert!(!p.owner_level(-20.0, -45.0, FRAME));
+            assert!(!p.owner_speech(true, FRAME));
         }
-        assert!(!p.owner_level(-60.0, -45.0, FRAME));
-        p.push(&loud(1000), t0).unwrap();
+        assert!(!p.owner_speech(false, FRAME));
+        push(&mut p, &loud(1000), t0).unwrap();
         for _ in 0..19 {
-            assert!(!p.owner_level(-20.0, -45.0, FRAME));
+            assert!(!p.owner_speech(true, FRAME));
         }
     }
 
@@ -217,11 +226,11 @@ mod tests {
     fn overflow_fails_and_quiet_audio_is_dropped() {
         let t0 = Instant::now();
         let mut p = Playback::new();
-        p.push(&loud(300), t0).unwrap();
-        p.push(&vec![10i16; 24_000], t0).unwrap();
+        push(&mut p, &loud(300), t0).unwrap();
+        push(&mut p, &vec![10i16; 24_000], t0).unwrap();
         assert!(p.queued() < Duration::from_millis(400));
         let mut q = Playback::new();
-        assert_eq!(q.push(&loud(5100), t0), Err(Overflow));
+        assert_eq!(push(&mut q, &loud(5100), t0), Err(Overflow));
         assert!(q.drained());
     }
 
@@ -229,7 +238,7 @@ mod tests {
     fn partial_frame_padded_after_a_second() {
         let t0 = Instant::now();
         let mut p = Playback::new();
-        p.push(&loud(30), t0).unwrap();
+        push(&mut p, &loud(30), t0).unwrap();
         assert!(p.next_frame(t0).is_some());
         assert!(p.next_frame(t0).is_none());
         let f = p.next_frame(t0 + Duration::from_secs(1)).unwrap();

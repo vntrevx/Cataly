@@ -14,6 +14,7 @@ use tokio::time::{Instant, timeout};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{Link, LinkEvent, Out};
+use crate::audio::EnergyThreshold;
 use crate::host::{CodexConnection, Passed, VoiceHost};
 
 const WRITE: Duration = Duration::from_secs(3);
@@ -201,19 +202,17 @@ fn spoken_work(transcript: &str) -> Option<&str> {
 fn same_words(transcript: &str, text: &str) -> bool {
     // ASR and the delegation can disagree on final sentence punctuation. Keep all other text,
     // including internal punctuation and casing, exact after whitespace normalization.
-    let norm = |s: &str| {
+    fn words(s: &str) -> impl Iterator<Item = &str> {
         s.trim()
             .trim_end_matches(['.', '!', '?', '。', '！', '？'])
             .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    norm(transcript) == norm(text)
+    }
+    words(transcript).eq(words(text))
 }
 
 impl Requests {
-    fn owner_audio(&mut self, speech: &mut Speech, pcm: &[u8], wake: f64) {
-        if crate::audio::dbfs(&crate::audio::samples(pcm)) < wake {
+    fn owner_audio(&mut self, speech: &mut Speech, pcm: &[u8], wake: EnergyThreshold) {
+        if !wake.reached_by_pcm(pcm) {
             return;
         }
         speech.heard(Instant::now());
@@ -481,6 +480,7 @@ pub(super) fn with_control<H: VoiceHost>(
 ) -> Link {
     let (mut link, mut out, input) = Link::new();
     let pending_work = Arc::clone(&link.busy);
+    let wake = EnergyThreshold::from_dbfs(wake);
     link.task = tokio::spawn(async move {
         let closed: Result<(), String> = async {
             let mut connected = false;

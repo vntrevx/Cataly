@@ -771,18 +771,27 @@ impl<T: Runtime> Core<T> {
 
     /// Posts `part` in `room`, with the files it carries (EVR req. 68).
     async fn send(&self, room: &str, reply_to: Option<&str>, part: &PartRow) -> PartOutcome {
-        match &part.files {
-            Some(files) => {
-                let paths: Vec<String> = serde_json::from_str(files).unwrap_or_default();
-                self.relay
-                    .post_files(room, &part.text, &part.nonce, &paths)
-                    .await
+        let send = async {
+            match &part.files {
+                Some(files) => {
+                    let paths: Vec<String> = serde_json::from_str(files).unwrap_or_default();
+                    self.relay
+                        .post_files(room, &part.text, &part.nonce, &paths)
+                        .await
+                }
+                None => {
+                    self.relay
+                        .post(room, reply_to, &part.text, &part.nonce)
+                        .await
+                }
             }
-            None => {
-                self.relay
-                    .post(room, reply_to, &part.text, &part.nonce)
-                    .await
-            }
+        };
+        if part.uncertain {
+            crate::relay::discord::replay(part.attempted_ms, send)
+                .await
+                .unwrap_or_else(|| PartOutcome::Uncertain("nonce window elapsed".into()))
+        } else {
+            send.await
         }
     }
 
@@ -798,14 +807,14 @@ impl<T: Runtime> Core<T> {
         movement: &mut Option<RoomMove>,
     ) -> Result<Option<PartOutcome>, String> {
         let may_move = !source.contains(PROMISE_OUTBOX);
-        let duplicate_safe = self.post.repeatable
-            && part.attempted_ms.is_some_and(|at| {
-                (0..crate::relay::discord::NONCE_RETRY_MS).contains(&(now_ms() - at))
-            });
-        if part.uncertain && !crate::sys::retry_once(part.retry_done, duplicate_safe) {
-            return Ok(Some(PartOutcome::Uncertain(
-                "earlier attempt is in doubt".into(),
-            )));
+        if part.uncertain {
+            let duplicate_safe = self.post.repeatable
+                && crate::relay::discord::replay_window(part.attempted_ms).is_some();
+            if !crate::sys::retry_once(part.retry_done, duplicate_safe) {
+                return Ok(Some(PartOutcome::Uncertain(
+                    "earlier attempt is in doubt".into(),
+                )));
+            }
         }
         loop {
             // A try the exit would cut leaves its part in doubt for no reason; one under way

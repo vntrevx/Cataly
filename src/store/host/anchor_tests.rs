@@ -450,6 +450,10 @@ fn upgrade(db: &mut Connection, name: &str) {
          DROP TABLE posted_parts; DROP TABLE promise_notices; \
          ALTER TABLE outbox_parts DROP COLUMN newline_after; \
          DROP TABLE model_changes; \
+         DROP TRIGGER events_output_insert; DROP TRIGGER events_output_update; \
+         DROP TRIGGER runs_output_insert; DROP TRIGGER runs_output_update; \
+         DROP INDEX events_body_path; DROP INDEX kept_runs_stdout; DROP INDEX kept_runs_stderr; \
+         DROP TABLE output_cleanup; \
          PRAGMA user_version = 12",
     )
     .unwrap();

@@ -895,6 +895,12 @@ struct Poller<T: Runtime> {
     state: PollState,
 }
 
+/// Spread independent pollers after a common outage. Only local failures use this;
+/// never jitter a server deadline, a conflict or the wait for queue capacity.
+fn poll_retry(backoff: &mut Backoff, fraction: f64) -> Duration {
+    (backoff.next_delay() + BACKOFF_FIRST.mul_f64(fraction)).min(BACKOFF_MAX)
+}
+
 impl<T: Runtime> Poller<T> {
     async fn run(mut self, mut shutdown: watch::Receiver<bool>) -> Stop {
         let mut backoff = Backoff::new(BACKOFF_FIRST, BACKOFF_MAX);
@@ -919,7 +925,7 @@ impl<T: Runtime> Poller<T> {
                         None
                     }
                     Err(Some(wait)) => Some(wait),
-                    Err(None) => Some(backoff.next_delay()),
+                    Err(None) => Some(poll_retry(&mut backoff, crate::sys::random_fraction())),
                 },
                 Err(e) if e.status == Some(401) => {
                     return Stop::Fatal("the bot token was refused (401)".into());
@@ -942,7 +948,7 @@ impl<T: Runtime> Poller<T> {
                 }
                 Err(e) => {
                     self.shared.set(|h| h.last_error = Some(e.to_string()));
-                    Some(backoff.next_delay())
+                    Some(poll_retry(&mut backoff, crate::sys::random_fraction()))
                 }
             };
             if let Some(wait) = wait {
@@ -1111,6 +1117,18 @@ impl<T: Runtime> Poller<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_jitter_preserves_retry_floors_and_cap() {
+        let mut backoff = Backoff::new(BACKOFF_FIRST, BACKOFF_MAX);
+        for seconds in [1, 2, 4, 8, 16, 32, 60, 60] {
+            let floor = Duration::from_secs(seconds);
+            assert_eq!(
+                poll_retry(&mut backoff, 0.5),
+                (floor + Duration::from_millis(500)).min(BACKOFF_MAX)
+            );
+        }
+    }
 
     fn settings() -> TelegramSettings {
         TelegramSettings {

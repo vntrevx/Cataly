@@ -35,6 +35,9 @@ const CACHE_KIB: i64 = 1024;
 /// (a reader re-reading a WAL index it caught mid-update, a checkpoint, the owner's `sqlite3`).
 /// A lock held longer fails the write, and the hub exits.
 const WRITE_WAIT_MS: u32 = 5000;
+/// Bound the work per cleanup pass, including after a restart with a backlog.
+const OUTPUT_CLEANUP_LIMIT: u32 = 128;
+const OUTPUT_RETRY_MS: i64 = 10 * 60 * 1000;
 
 /// A store operation failed.
 #[derive(Debug, Clone)]
@@ -239,8 +242,15 @@ pub(crate) struct Apply {
     pub(crate) events: Vec<NewEvent>,
     /// An owner tick's next due time; absent for a manual run.
     pub(crate) next_due: Option<(String, i64)>,
-    /// Runs whose output files were deleted.
+    /// Runs relinquishing ownership of their output files in this commit.
     pub(crate) outputs_dropped: Vec<i64>,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct OutputCleanup {
+    pub(crate) removed: usize,
+    pub(crate) missing: usize,
+    pub(crate) failed: usize,
 }
 
 /// Delivery states of an event at one destination.
@@ -295,6 +305,7 @@ pub(crate) struct Store {
 struct ReaderPool {
     path: PathBuf,
     idle: Mutex<Vec<Reads>>,
+    output_cleanup: Arc<tokio::sync::Mutex<()>>,
     turn_writes: tokio::sync::watch::Sender<std::collections::BTreeMap<String, usize>>,
     #[cfg(windows)]
     _storage: Vec<std::fs::File>,
@@ -354,6 +365,7 @@ impl Store {
         let readers = Arc::new(ReaderPool {
             path: db.to_path_buf(),
             idle: Mutex::new(Vec::new()),
+            output_cleanup: Arc::default(),
             turn_writes: tokio::sync::watch::Sender::new(std::collections::BTreeMap::new()),
             #[cfg(windows)]
             _storage: storage,
@@ -465,9 +477,67 @@ impl Store {
         self.call(|r| Request::Recover(now_ms, r)).await
     }
 
-    /// Applies retention; returns the output files of removed runs so the caller can delete them.
-    pub(crate) async fn maintain(&self, now_ms: i64) -> Result<Vec<String>, StoreError> {
+    /// Applies retention and records output unlinks in the same commit.
+    pub(crate) async fn maintain(&self, now_ms: i64) -> Result<(), StoreError> {
         self.call(|r| Request::Maintain(now_ms, r)).await
+    }
+
+    /// Unlinks a bounded batch of committed, unreferenced files and postpones failed attempts.
+    pub(crate) async fn cleanup_outputs(&self, now_ms: i64) -> Result<OutputCleanup, StoreError> {
+        let guard = Arc::clone(&self.readers.output_cleanup).lock_owned().await;
+        let paths = self
+            .read(move |r| {
+                r.0.prepare_cached(
+                    "SELECT path FROM output_cleanup WHERE retry_ms <= ?1 \
+                     ORDER BY retry_ms, path LIMIT ?2",
+                )?
+                .query_map(rusqlite::params![now_ms, OUTPUT_CLEANUP_LIMIT], |row| {
+                    row.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .await?;
+        if paths.is_empty() {
+            return Ok(OutputCleanup::default());
+        }
+        // If the caller cancels, a second pass must still wait for the in-flight unlinks.
+        let (guard, counts, done, failed) = tokio::task::spawn_blocking(move || {
+            let mut counts = OutputCleanup::default();
+            let mut done = Vec::new();
+            let mut failed = Vec::new();
+            for path in paths {
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {
+                        counts.removed += 1;
+                        done.push(path);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        counts.missing += 1;
+                        done.push(path);
+                    }
+                    Err(e) => {
+                        counts.failed += 1;
+                        crate::log::warn(
+                            "output cleanup failed",
+                            &[("path", &path), ("error", &e)],
+                        );
+                        failed.push(path);
+                    }
+                }
+            }
+            (guard, counts, done, failed)
+        })
+        .await
+        .map_err(|e| StoreError::Io(format!("output cleanup task: {e}")))?;
+        self.call(|reply| Request::FinishOutputCleanup {
+            done,
+            failed,
+            retry_ms: now_ms.saturating_add(OUTPUT_RETRY_MS),
+            reply,
+        })
+        .await?;
+        drop(guard);
+        Ok(counts)
     }
 
     /// Runs a read on a pooled read-only connection, off the async workers.
@@ -891,10 +961,14 @@ pub(crate) mod tests {
         );
     }
 
-    /// A pruned event's file is returned for removal, unless a kept run still names it.
+    /// A pruned event's file may be unlinked only if no kept run still names it.
     #[tokio::test]
-    async fn maintenance_returns_the_files_of_pruned_events() {
-        let (store, _h, _dir) = open_temp("store-event-files");
+    async fn maintenance_preserves_files_still_kept_by_a_run() {
+        let (store, _h, dir) = open_temp("store-event-files");
+        let [pruned, kept, recent] = ["pruned", "kept", "recent"].map(|name| dir.join(name));
+        for path in [&pruned, &kept, &recent] {
+            std::fs::write(path, "body").unwrap();
+        }
         let now = 8 * 24 * 3600 * 1000;
         store
             .run_started(RunStart {
@@ -902,7 +976,7 @@ pub(crate) mod tests {
                 dry: false,
                 scheduled_ms: now,
                 started_ms: now,
-                stdout_path: "/runs/kept.out".into(),
+                stdout_path: kept.display().to_string(),
                 stderr_path: None,
                 consume: false,
             })
@@ -911,11 +985,23 @@ pub(crate) mod tests {
         let mut events: Vec<NewEvent> = (0..1002)
             .map(|_| event("hub", "stream.line", &[]))
             .collect();
-        events[0].body_path = Some("/streams/long.txt".into());
-        events[1].body_path = Some("/runs/kept.out".into());
-        events[1001].body_path = Some("/streams/recent.txt".into());
+        events[0].body_path = Some(pruned.display().to_string());
+        events[1].body_path = Some(kept.display().to_string());
+        events[1001].body_path = Some(recent.display().to_string());
         store.append_events(events).await.unwrap();
-        assert_eq!(store.maintain(now).await.unwrap(), ["/streams/long.txt"]);
+        store.maintain(now).await.unwrap();
+        assert!(pruned.exists());
+        assert_eq!(
+            store.cleanup_outputs(now).await.unwrap(),
+            OutputCleanup {
+                removed: 1,
+                missing: 0,
+                failed: 0,
+            }
+        );
+        assert!(!pruned.exists());
+        assert!(kept.exists());
+        assert!(recent.exists());
         assert_eq!(
             store.read(|r| r.events_after(0, 2000)).await.unwrap().len(),
             1000

@@ -147,7 +147,9 @@ pub(crate) fn fatal_close(code: u16) -> Option<&'static str> {
 /// How one connection ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum End {
-    /// Resume when a session is known (socket error, missed ACK, op 7, other closes).
+    /// Op 7 requests an immediate reconnect, not a transport failure.
+    Reconnect,
+    /// Resume when a session is known (socket error, missed ACK, other closes).
     Resume(String),
     /// Forget the session and identify again.
     Identify(String),
@@ -254,25 +256,27 @@ impl Gateway {
             let why = format!("{end:?}");
             handler.link(Some(&why));
             backoff.reset_after(started.elapsed(), STABLE);
-            let mut wait = backoff.next_delay();
-            match end {
+            let wait = match end {
                 End::Shutdown => return None,
                 End::Fatal(reason) => return Some(reason),
+                End::Reconnect => continue,
                 End::Resume(reason) => {
                     crate::log::info("Gateway reconnecting", &[("reason", &reason)]);
+                    backoff.next_delay()
                 }
                 End::Identify(reason) => {
                     crate::log::info("Gateway identifying again", &[("reason", &reason)]);
                     session = None;
+                    backoff.next_delay()
                 }
                 End::Invalid(resumable) => {
                     if !resumable {
                         session = None;
                     }
-                    wait = Duration::from_secs_f64(1.0 + 4.0 * crate::sys::random_fraction());
+                    Duration::from_secs_f64(1.0 + 4.0 * crate::sys::random_fraction())
                 }
-                End::RateLimited => wait = wait.max(RATE_LIMITED),
-            }
+                End::RateLimited => RATE_LIMITED,
+            };
             tokio::select! {
                 () = sleep(wait) => {}
                 _ = shutdown.changed() => return None,
@@ -508,7 +512,7 @@ impl Gateway {
                             awaiting_ack = true;
                             handler.pulse(false);
                         }
-                        7 => return End::Resume("reconnect requested (op 7)".into()),
+                        7 => return End::Reconnect,
                         9 => return End::Invalid(frame.d == Value::Bool(true)),
                         11 => {
                             awaiting_ack = false;

@@ -8,12 +8,15 @@ use std::time::{Duration, Instant};
 
 use crate::MODEL_BYTES_PER_SECOND;
 
-/// Refill rate relative to real time.
-pub(crate) const RATE: f64 = 1.15;
-/// Bucket size and pending limit.
-const HOLD: Duration = Duration::from_secs(3);
-/// Gap after which silence is inserted.
-const BEHIND: Duration = Duration::from_millis(100);
+const SAMPLE_BYTES: usize = size_of::<i16>();
+const SAMPLE_RATE: u128 = (MODEL_BYTES_PER_SECOND / SAMPLE_BYTES) as u128;
+const REFILL_RATE: u128 = SAMPLE_RATE * 23 / 20;
+// Count billionths of a sample: one nanosecond advances SAMPLE_RATE units of audio time and
+// refills REFILL_RATE units of capacity, without rounding either carry at chunk boundaries.
+const UNITS_PER_SAMPLE: u128 = Duration::from_secs(1).as_nanos();
+const HOLD_BYTES: usize = 3 * MODEL_BYTES_PER_SECOND;
+const HOLD: u128 = units_for_bytes(HOLD_BYTES);
+const BEHIND: u128 = Duration::from_millis(100).as_nanos() * SAMPLE_RATE;
 
 /// Pending input beyond the limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,34 +24,38 @@ pub(crate) struct Overflow;
 
 #[derive(Debug)]
 pub(crate) struct Pacer {
-    tokens: f64,
-    refilled: Instant,
+    tokens: u128,
+    started: Instant,
+    refilled_ns: u128,
     pending: VecDeque<u8>,
-    /// Audio time sent so far, anchored at the start.
-    clock: Instant,
+    /// Audio time sent so far, in sample units since `started`.
+    clock: u128,
 }
 
-fn bytes_for(d: Duration) -> f64 {
-    #[allow(clippy::cast_precision_loss)]
-    let per = MODEL_BYTES_PER_SECOND as f64;
-    d.as_secs_f64() * per
+const fn units_for_bytes(bytes: usize) -> u128 {
+    (bytes / SAMPLE_BYTES) as u128 * UNITS_PER_SAMPLE
+}
+
+fn bucket_bytes(units: u128) -> usize {
+    // Callers cap units at HOLD, so the quotient never exceeds 72,000 samples.
+    (units / UNITS_PER_SAMPLE) as usize * SAMPLE_BYTES
 }
 
 impl Pacer {
     pub(crate) fn new(now: Instant) -> Self {
         Self {
-            tokens: bytes_for(HOLD),
-            refilled: now,
+            tokens: HOLD,
+            started: now,
+            refilled_ns: 0,
             pending: VecDeque::new(),
-            clock: now,
+            clock: 0,
         }
     }
 
     /// Queues input.
     pub(crate) fn push(&mut self, pcm: &[u8]) -> Result<(), Overflow> {
         self.pending.extend(pcm);
-        #[allow(clippy::cast_precision_loss)]
-        if self.pending.len() as f64 > bytes_for(HOLD) {
+        if self.pending.len() > HOLD_BYTES {
             return Err(Overflow);
         }
         Ok(())
@@ -58,15 +65,14 @@ impl Pacer {
     /// input is dropped instead of failing, and the clock moves past it so no silence replaces it.
     pub(crate) fn keep_newest(&mut self, pcm: &[u8]) {
         self.pending.extend(pcm);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let max = bytes_for(HOLD) as usize;
         // Whole samples only.
-        let excess = (self.pending.len().saturating_sub(max) + 1) & !1;
-        let dropped = excess.min(self.pending.len());
+        let dropped = self
+            .pending
+            .len()
+            .saturating_sub(HOLD_BYTES)
+            .next_multiple_of(SAMPLE_BYTES);
         self.pending.drain(..dropped);
-        #[allow(clippy::cast_precision_loss)]
-        let skipped = Duration::from_secs_f64(dropped as f64 / MODEL_BYTES_PER_SECOND as f64);
-        self.clock += skipped;
+        self.clock += units_for_bytes(dropped);
     }
 
     /// Pending bytes.
@@ -77,32 +83,26 @@ impl Pacer {
 
     /// What may go out now (always an even number of bytes).
     pub(crate) fn pull(&mut self, now: Instant) -> Vec<u8> {
-        let dt = now.saturating_duration_since(self.refilled);
-        self.refilled = now;
-        self.tokens = (self.tokens + bytes_for(dt) * RATE).min(bytes_for(HOLD));
-        if self.pending.is_empty() && now.saturating_duration_since(self.clock) > BEHIND {
-            let gap = now.saturating_duration_since(self.clock);
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let fill = (bytes_for(gap).min(self.tokens) as usize) & !1;
+        let now_ns = now.saturating_duration_since(self.started).as_nanos();
+        let elapsed = now_ns.saturating_sub(self.refilled_ns);
+        self.refilled_ns = now_ns;
+        self.tokens = (self.tokens + elapsed * REFILL_RATE).min(HOLD);
+        let now_audio = now_ns * SAMPLE_RATE;
+        let gap = now_audio.saturating_sub(self.clock);
+        if self.pending.is_empty() && gap > BEHIND {
+            let fill = bucket_bytes(gap.min(self.tokens));
             self.pending.extend(std::iter::repeat_n(0u8, fill));
             if fill == 0 {
                 // No tokens left to pad: move the clock so the gap is not padded twice.
-                self.clock = now;
+                self.clock = now_audio;
             }
         }
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let allowed = (self.tokens.max(0.0) as usize).min(self.pending.len()) & !1;
-        #[allow(clippy::cast_precision_loss)]
-        {
-            self.tokens -= allowed as f64;
-        }
+        let allowed = bucket_bytes(self.tokens).min(self.pending.len()) & !1;
+        let sent = units_for_bytes(allowed);
+        self.tokens -= sent;
         let out: Vec<u8> = self.pending.drain(..allowed).collect();
-        #[allow(clippy::cast_precision_loss)]
-        let sent = Duration::from_secs_f64(out.len() as f64 / MODEL_BYTES_PER_SECOND as f64);
         self.clock += sent;
-        if now.saturating_duration_since(self.clock) > HOLD {
-            self.clock = now.checked_sub(HOLD).unwrap_or(now);
-        }
+        self.clock = self.clock.max(now_audio.saturating_sub(HOLD));
         out
     }
 }
@@ -127,12 +127,7 @@ mod tests {
             }
             sent += p.pull(now).len();
         }
-        let limit =
-            bytes_for(Duration::from_secs(20)) * RATE + bytes_for(Duration::from_millis(500));
-        #[allow(clippy::cast_precision_loss)]
-        let sent_f = sent as f64;
-        assert!(sent_f <= limit + 2.0, "sent {sent} limit {limit}");
-        assert!(sent_f >= bytes_for(Duration::from_secs(20)) * 1.10);
+        assert_eq!(sent, 24_000 + 20 * 55_200);
     }
 
     #[test]
@@ -142,6 +137,44 @@ mod tests {
         let out = p.pull(t0 + Duration::from_millis(500));
         assert!(out.len() >= 19_000 && out.iter().all(|&b| b == 0));
         assert_eq!(p.push(&vec![0u8; 150_000]), Err(Overflow));
+    }
+
+    #[test]
+    fn refill_carries_fractional_samples_between_pulls() {
+        let t0 = Instant::now();
+        let mut p = Pacer::new(t0);
+        p.push(&vec![0; 144_000]).unwrap();
+        assert_eq!(p.pull(t0).len(), 144_000);
+        let sample = [17, 23];
+        p.push(&sample).unwrap();
+
+        // At 27,600 samples/s, the first whole sample refills at 36,232 ns.
+        for ns in [18_116, 36_231] {
+            assert_eq!(p.pull(t0 + Duration::from_nanos(ns)), [] as [u8; 0]);
+        }
+        assert_eq!(p.pull(t0 + Duration::from_nanos(36_232)), sample);
+    }
+
+    #[test]
+    fn silence_gap_starts_at_the_same_time_regardless_of_chunks() {
+        let t0 = Instant::now();
+        for samples in [1, 3, 8, 240] {
+            let mut p = Pacer::new(t0);
+            let chunk = vec![1; 2 * samples];
+            for _ in 0..240 / samples {
+                p.push(&chunk).unwrap();
+                assert_eq!(p.pull(t0), chunk);
+            }
+
+            // 240 samples are exactly 10 ms. The gap must be strictly over 100 ms.
+            let limit = t0 + Duration::from_millis(110);
+            assert!(p.pull(limit).is_empty(), "{samples} samples per chunk");
+            assert_eq!(
+                p.pull(limit + Duration::from_nanos(1)),
+                vec![0; 4800],
+                "{samples} samples per chunk"
+            );
+        }
     }
 
     #[test]

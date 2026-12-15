@@ -12,7 +12,8 @@ pub(crate) struct Memory {
     job: String,
     dry: bool,
     entries: HashMap<String, BTreeMap<String, String>>,
-    writes: Vec<MemoryWrite>,
+    changed: HashMap<(String, String), usize>,
+    sequence: usize,
 }
 
 impl Memory {
@@ -25,7 +26,8 @@ impl Memory {
             job: job.to_string(),
             dry,
             entries,
-            writes: Vec::new(),
+            changed: HashMap::new(),
+            sequence: 0,
         }
     }
 
@@ -46,44 +48,55 @@ impl Memory {
             .entry(condition.to_string())
             .or_default()
             .insert(subject.to_string(), value.to_string());
-        self.record(subject, condition, Some(value.to_string()));
+        self.record(subject, condition);
         true
     }
 
     /// Every stored `(subject, value)` with this condition, sorted by subject.
     pub(crate) fn with_condition(&self, condition: &str) -> Vec<(String, String)> {
-        self.entries
-            .get(condition)
+        self.condition(condition)
             .into_iter()
             .flatten()
             .map(|(s, v)| (s.clone(), v.clone()))
             .collect()
     }
 
+    pub(super) fn condition(&self, condition: &str) -> Option<&BTreeMap<String, String>> {
+        self.entries.get(condition)
+    }
+
     /// Forgets a condition; returns what was stored.
     pub(crate) fn clear(&mut self, subject: &str, condition: &str) -> Option<String> {
         let previous = self.entries.get_mut(condition)?.remove(subject);
         if previous.is_some() {
-            self.record(subject, condition, None);
+            self.record(subject, condition);
         }
         previous
     }
 
-    fn record(&mut self, subject: &str, condition: &str, value: Option<String>) {
-        self.writes
-            .retain(|w| !(w.subject == subject && w.condition == condition));
-        self.writes.push(MemoryWrite {
-            job: self.job.clone(),
-            subject: subject.to_string(),
-            condition: condition.to_string(),
-            dry: self.dry,
-            value,
-        });
+    fn record(&mut self, subject: &str, condition: &str) {
+        self.changed
+            .insert((subject.to_owned(), condition.to_owned()), self.sequence);
+        self.sequence += 1;
     }
 
-    /// The changes to commit with the tick's state.
-    pub(crate) fn into_writes(self) -> Vec<MemoryWrite> {
-        self.writes
+    /// Emit one write per key in last-change order. An absent final value is a deletion.
+    pub(crate) fn into_writes(mut self) -> Vec<MemoryWrite> {
+        let mut changes: Vec<_> = self.changed.into_iter().collect();
+        changes.sort_unstable_by_key(|(_, order)| *order);
+        changes
+            .into_iter()
+            .map(|((subject, condition), _)| MemoryWrite {
+                job: self.job.clone(),
+                value: self
+                    .entries
+                    .get_mut(&condition)
+                    .and_then(|values| values.remove(&subject)),
+                subject,
+                condition,
+                dry: self.dry,
+            })
+            .collect()
     }
 }
 

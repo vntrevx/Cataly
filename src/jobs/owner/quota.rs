@@ -13,12 +13,12 @@ use crate::jobs::duration_ms;
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::omp::usage::{AccountNames, ExpiredLogin, Limit, periodic_age_ms};
 
-/// The band of a used share: the highest level reached, 0 below all.
-fn band(percent: f64, levels: &[u8]) -> u8 {
+/// The band of a used share: the highest configured level reached, 0 below all.
+fn band(reached: u8, levels: &[u8]) -> u8 {
     levels
         .iter()
         .copied()
-        .filter(|l| percent >= f64::from(*l))
+        .filter(|l| *l <= reached)
         .max()
         .unwrap_or(0)
 }
@@ -84,7 +84,7 @@ fn bands(t: &mut Tick<'_>, q: &Quota, l: &Limit, names: &AccountNames) {
     };
     let key = l.key();
     let name = names.of(l);
-    let now_band = band(percent, &q.levels);
+    let now_band = band(l.reached_percent, &q.levels);
     let before: u8 = t
         .memory
         .get(&key, "band")
@@ -275,11 +275,50 @@ mod tests {
 
     #[test]
     fn bands_and_durations() {
-        assert_eq!(band(69.9, &[70, 85, 95]), 0);
-        assert_eq!(band(86.0, &[70, 85, 95]), 85);
-        assert_eq!(band(100.0, &[70, 85, 95]), 95);
+        assert_eq!(band(69, &[70, 85, 95]), 0);
+        assert_eq!(band(86, &[70, 85, 95]), 85);
+        assert_eq!(band(100, &[70, 85, 95]), 95);
         assert_eq!(duration_text(90 * 60_000), "1h30m");
         assert_eq!(duration_text(0), "now");
+    }
+
+    #[test]
+    fn quota_bands_include_exact_omp_thresholds_but_not_lower_shares() {
+        use crate::omp::usage::parse_usage;
+
+        for (level, amount, expected) in [
+            (29, r#""amount":{"used":29,"limit":100}"#, 29),
+            (57, r#""amount":{"used":57,"limit":100}"#, 57),
+            (58, r#""amount":{"used":58,"limit":100}"#, 58),
+            (
+                100,
+                r#""amount":{"used":18446744073709551614,"limit":18446744073709551615}"#,
+                0,
+            ),
+            (
+                100,
+                r#""amount":{"used":18446744073709551615,"limit":18446744073709551615}"#,
+                100,
+            ),
+            (29, r#""amount":{"used":2.9,"limit":10}"#, 29),
+            (29, r#""amount":{"used":28.999999999,"limit":100}"#, 0),
+            (
+                11,
+                r#""amount":{"used":0.25299999999999995,"limit":2.3}"#,
+                0,
+            ),
+            (58, r#""amount":{"usedFraction":0.58}"#, 58),
+            (58, r#""usedFraction":0.57999999999"#, 0),
+        ] {
+            let json =
+                format!(r#"{{"reports":[{{"provider":"p","limits":[{{"id":"l",{amount}}}]}}]}}"#);
+            let usage = parse_usage(json.as_bytes()).unwrap();
+            assert_eq!(
+                band(usage.limits[0].reached_percent, &[level]),
+                expected,
+                "{amount} at {level}%"
+            );
+        }
     }
 
     /// Which of `ticks` (whether the hub rests, minutes since the tick before) of a job ticking

@@ -5,6 +5,7 @@
 //! interpolation between consecutive provider samples, carried across chunk edges, then duplicated to
 //! both channels. Both transports use these functions, so the session never sees a difference.
 
+use std::cmp::Ordering;
 use std::collections::VecDeque;
 
 /// Samples per channel in one 20 ms Discord frame.
@@ -69,18 +70,74 @@ pub(crate) fn bytes(samples: &[i16]) -> Vec<u8> {
     out
 }
 
-/// RMS level in dBFS; silence is -120.
-pub(crate) fn dbfs(samples: &[i16]) -> f64 {
-    if samples.is_empty() {
-        return -120.0;
+const FLOOR_DBFS: f64 = -120.0;
+const FULL_SCALE: f64 = 32768.0;
+
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "preserve the dBFS calculation's rounding"
+)]
+fn mean_square(samples: impl ExactSizeIterator<Item = i16>) -> f64 {
+    let len = samples.len();
+    if len == 0 {
+        return 0.0;
     }
-    let sum: f64 = samples.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
-    #[allow(clippy::cast_precision_loss)]
-    let rms = (sum / samples.len() as f64).sqrt();
+    let sum: f64 = samples.map(|s| f64::from(s) * f64::from(s)).sum();
+    sum / len as f64
+}
+
+fn energy_dbfs(energy: f64) -> f64 {
+    let rms = energy.sqrt();
     if rms < 1.0 {
-        return -120.0;
+        return FLOOR_DBFS;
     }
-    (20.0 * (rms / 32768.0).log10()).max(-120.0)
+    (20.0 * (rms / FULL_SCALE).log10()).max(FLOOR_DBFS)
+}
+
+/// RMS level in dBFS; silence is -120.
+#[cfg(test)]
+pub(crate) fn dbfs(samples: &[i16]) -> f64 {
+    energy_dbfs(mean_square(samples.iter().copied()))
+}
+
+/// Minimum mean-square level that reaches a dBFS threshold.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EnergyThreshold(f64);
+
+impl EnergyThreshold {
+    pub(crate) fn from_dbfs(dbfs: f64) -> Self {
+        if dbfs <= FLOOR_DBFS {
+            return Self(0.0);
+        }
+        if dbfs > 0.0 {
+            return Self(f64::INFINITY);
+        }
+        if dbfs.is_nan() {
+            return Self(dbfs);
+        }
+        // Inverting dBFS with powf can round past equality. Positive float bits sort by value:
+        // find the first mean square that the dBFS calculation rounds to the threshold or above.
+        let mut low = 1.0f64.to_bits();
+        let mut high = (FULL_SCALE * FULL_SCALE).to_bits();
+        while low < high {
+            let mid = u64::midpoint(low, high);
+            if energy_dbfs(f64::from_bits(mid)) < dbfs {
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        Self(f64::from_bits(low))
+    }
+
+    pub(crate) fn compare_samples(self, samples: &[i16]) -> Option<Ordering> {
+        mean_square(samples.iter().copied()).partial_cmp(&self.0)
+    }
+
+    pub(crate) fn reached_by_pcm(self, pcm: &[u8]) -> bool {
+        let (pairs, _) = pcm.as_chunks::<2>();
+        mean_square(pairs.iter().copied().map(i16::from_le_bytes)) >= self.0
+    }
 }
 
 /// The last 2.5 s of owner audio while no session runs (VOICE req. 61).
@@ -133,6 +190,26 @@ mod tests {
         assert!(dbfs(&full) > -0.1);
         let quiet = vec![100i16; 480];
         assert!((dbfs(&quiet) - (-50.3)).abs() < 0.1);
+    }
+
+    #[test]
+    fn threshold_includes_rounded_dbfs_equality() {
+        let pcm = 2i16.to_le_bytes();
+        let level = 20.0 * (2.0f64 / 32768.0).log10();
+        assert!(EnergyThreshold::from_dbfs(level).reached_by_pcm(&pcm));
+        assert!(!EnergyThreshold::from_dbfs(level.next_up()).reached_by_pcm(&pcm));
+    }
+
+    #[test]
+    fn pcm_threshold_keeps_the_floor_for_empty_and_subunit_rms_audio() {
+        let just_above_floor = EnergyThreshold::from_dbfs((-120.0f64).next_up());
+        let floor = EnergyThreshold::from_dbfs(-120.0);
+        // The unmatched byte is not a sample; the first two samples have mean square 0.5.
+        for pcm in [&[][..], &[1, 0, 0, 0, 255]] {
+            assert!(floor.reached_by_pcm(pcm));
+            assert!(!just_above_floor.reached_by_pcm(pcm));
+        }
+        assert!(just_above_floor.reached_by_pcm(&[1, 0]));
     }
 
     #[test]

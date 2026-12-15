@@ -72,13 +72,20 @@ pub(super) async fn tick(t: &mut Tick<'_>, items: &Items) -> Result<(), String> 
 }
 
 fn evict_seen(memory: &mut crate::jobs::memory::Memory, cap: usize) {
-    let mut seen = memory.with_condition("seen");
-    if seen.len() <= cap {
+    let Some(entries) = memory.condition("seen").filter(|rows| rows.len() > cap) else {
         return;
-    }
-    seen.sort_by_key(|(_, at)| at.parse::<i64>().unwrap_or(0));
+    };
+    let mut seen: Vec<_> = entries
+        .iter()
+        .map(|(id, at)| (at.parse::<i64>().unwrap_or(0), id))
+        .collect();
+    // The old stable time sort broke ties by subject. Keep that order for deletes too.
     let excess = seen.len() - cap;
-    for (id, _) in seen.into_iter().take(excess) {
+    seen.select_nth_unstable(excess - 1);
+    seen.truncate(excess);
+    seen.sort_unstable();
+    let evicted: Vec<_> = seen.into_iter().map(|(_, id)| id.to_owned()).collect();
+    for id in evicted {
         memory.clear(&id, "seen");
     }
 }

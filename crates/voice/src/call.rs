@@ -4,6 +4,7 @@
 //! [`run`] wires the Discord voice connection to the call; [`run_with_audio`] takes the audio side
 //! directly, which is how the transport tests drive a call without Discord.
 
+use std::cmp::Ordering;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,7 +14,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
-use crate::audio::{LeadIn, bytes, dbfs};
+use crate::audio::{EnergyThreshold, LeadIn, bytes};
 use crate::host::{GatewayEvent, Posted, VoiceHost};
 use crate::ledger::{self, Caps, Day, Spend};
 use crate::link::Endpoint;
@@ -133,6 +134,7 @@ struct Core<H: VoiceHost> {
     session: Option<Session<H>>,
     playback: Playback,
     lead_in: LeadIn,
+    wake: EnergyThreshold,
     /// The owner's current run above the wake level, as audio heard.
     loud_heard: Duration,
     present: bool,
@@ -270,6 +272,7 @@ impl<H: VoiceHost> Core<H> {
                     settings.spending_cap_usd
                 },
             },
+            wake: EnergyThreshold::from_dbfs(settings.wake_dbfs),
             settings,
             key,
             host,
@@ -334,14 +337,14 @@ impl<H: VoiceHost> Core<H> {
         // Speech is counted in audio heard, not in time passed: frames that queued behind a busy
         // loop and are handled together still count for all they hold.
         let heard = Duration::from_micros(frame.len() as u64 * 1_000_000 / 24_000);
-        let level = dbfs(frame);
-        let loud = level >= self.settings.wake_dbfs;
+        let wake = self.wake.compare_samples(frame);
+        let loud = wake.is_some_and(Ordering::is_ge);
         let pcm = bytes(frame);
         if let Some(s) = self.session.as_mut()
             && !matches!(s.state(), State::Closing | State::Closed)
         {
             self.playback
-                .owner_level(level, self.settings.wake_dbfs, heard);
+                .owner_speech(wake != Some(Ordering::Less), heard);
             s.input(&pcm, loud, now);
             self.effects().await;
             return;

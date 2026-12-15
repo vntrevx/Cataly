@@ -43,7 +43,13 @@ pub(crate) enum Request {
     },
     DiscardDry(String, Reply<()>),
     Recover(i64, Reply<Recovery>),
-    Maintain(i64, Reply<Vec<String>>),
+    Maintain(i64, Reply<()>),
+    FinishOutputCleanup {
+        done: Vec<String>,
+        failed: Vec<String>,
+        retry_ms: i64,
+        reply: Reply<()>,
+    },
     Host(Box<super::host::HostWrite>, Reply<super::host::HostDone>),
     BeginModelChange {
         key: String,
@@ -197,6 +203,23 @@ fn execute(tx: &Transaction<'_>, req: Request) -> rusqlite::Result<Finisher> {
         }),
         Request::Recover(now, r) => step(tx, r, |t| recover(t, now)),
         Request::Maintain(now, r) => step(tx, r, |t| maintain(t, now)),
+        Request::FinishOutputCleanup {
+            done,
+            failed,
+            retry_ms,
+            reply,
+        } => step(tx, reply, |t| {
+            let mut remove = t.prepare_cached("DELETE FROM output_cleanup WHERE path = ?1")?;
+            let mut retry =
+                t.prepare_cached("UPDATE output_cleanup SET retry_ms = ?2 WHERE path = ?1")?;
+            for path in done {
+                remove.execute([path])?;
+            }
+            for path in failed {
+                retry.execute(params![path, retry_ms])?;
+            }
+            Ok(())
+        }),
     }
 }
 
@@ -405,16 +428,16 @@ fn write_memory(tx: &Transaction<'_>, writes: &[MemoryWrite]) -> rusqlite::Resul
     let now = crate::sys::now_ms();
     for w in writes {
         match &w.value {
-            Some(value) => tx.execute(
+            Some(value) => tx.prepare_cached(
                 "INSERT INTO job_memory (job, subject, condition, dry, value, updated_ms) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (job, subject, condition, dry) \
                  DO UPDATE SET value = excluded.value, updated_ms = excluded.updated_ms",
-                params![w.job, w.subject, w.condition, w.dry, value, now],
-            )?,
-            None => tx.execute(
+            )?
+            .execute(params![w.job, w.subject, w.condition, w.dry, value, now])?,
+            None => tx.prepare_cached(
                 "DELETE FROM job_memory WHERE job = ?1 AND subject = ?2 AND condition = ?3 AND dry = ?4",
-                params![w.job, w.subject, w.condition, w.dry],
-            )?,
+            )?
+            .execute(params![w.job, w.subject, w.condition, w.dry])?,
         };
     }
     Ok(())
@@ -428,16 +451,48 @@ fn apply_state(tx: &Transaction<'_>, a: Apply) -> rusqlite::Result<Vec<EventReco
             params![run, a.outcome],
         )?;
     }
-    for run in &a.outputs_dropped {
-        tx.execute("UPDATE job_runs SET kept = 0 WHERE id = ?1", [run])?;
-    }
     if let Some((name, next)) = a.next_due {
         tx.execute(
             "UPDATE jobs SET next_due_ms = ?2 WHERE name = ?1",
             params![name, next],
         )?;
     }
-    append_events(tx, a.events)
+    let records = append_events(tx, a.events)?;
+    if !a.outputs_dropped.is_empty() {
+        let mut release = tx.prepare_cached(
+            "UPDATE job_runs SET kept = 0 WHERE id = ?1 AND kept = 1 \
+             RETURNING stdout_path, stderr_path",
+        )?;
+        let mut paths = Vec::new();
+        for run in a.outputs_dropped {
+            if let Some(pair) = release.query_row([run], output_paths).optional()? {
+                paths.extend(pair.into_iter().flatten());
+            }
+        }
+        queue_released_outputs(tx, paths)?;
+    }
+    Ok(records)
+}
+
+fn output_paths(row: &rusqlite::Row<'_>) -> rusqlite::Result<[Option<String>; 2]> {
+    Ok([row.get(0)?, row.get(1)?])
+}
+
+fn queue_released_outputs(tx: &Transaction<'_>, paths: Vec<String>) -> rusqlite::Result<()> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut queue = tx.prepare_cached(
+        "INSERT INTO output_cleanup (path) SELECT ?1 \
+         WHERE NOT EXISTS (SELECT 1 FROM events WHERE body_path = ?1) \
+           AND NOT EXISTS (SELECT 1 FROM job_runs WHERE kept = 1 AND stdout_path = ?1) \
+           AND NOT EXISTS (SELECT 1 FROM job_runs WHERE kept = 1 AND stderr_path = ?1) \
+         ON CONFLICT (path) DO NOTHING",
+    )?;
+    for path in paths {
+        queue.execute([path])?;
+    }
+    Ok(())
 }
 
 fn recover(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<Recovery> {
@@ -474,22 +529,15 @@ fn recover(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<Recovery> {
     })
 }
 
-fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<Vec<String>> {
+fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
     super::host::maintain(tx, now)?;
     super::relay::maintain(tx, now)?;
-    // An event's file (a stream's long line, a run's large output) goes with the event, unless a
-    // kept run still names it; that run's own pruning removes it.
     let pruned =
         "FROM events WHERE at_ms < ?1 AND id <= (SELECT COALESCE(MAX(id), 0) FROM events) - ?2";
-    // Scan each run path column once, not once per event. Only matches enter NOT IN:
-    // this bounds the set by the candidates and keeps NULL output paths out of it.
     let cutoff = (now - EVENT_KEEP_MS, EVENT_KEEP_MIN);
     let mut files = tx
         .prepare(&format!(
-            "WITH candidates(path) AS MATERIALIZED (SELECT body_path {pruned} AND body_path IS NOT NULL) \
-             SELECT path FROM candidates WHERE path NOT IN ( \
-                 SELECT stdout_path FROM job_runs WHERE stdout_path IN candidates \
-                 UNION ALL SELECT stderr_path FROM job_runs WHERE stderr_path IN candidates)"
+            "SELECT body_path {pruned} AND body_path IS NOT NULL"
         ))?
         .query_map(cutoff, |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -497,24 +545,16 @@ fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<Vec<String>> {
     let old = "FROM job_runs AS r WHERE r.state IN ('applied', 'broken') AND r.started_ms < ?1 \
                AND r.id < (SELECT MAX(id) FROM job_runs WHERE job = r.job)";
     {
-        let mut stmt = tx.prepare(&format!("SELECT stdout_path, stderr_path, kept {old}"))?;
-        let rows = stmt.query_map([now - RUN_KEEP_MS], |r| {
-            Ok((
-                r.get::<_, Option<String>>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, bool>(2)?,
-            ))
-        })?;
+        let mut stmt = tx.prepare(&format!(
+            "SELECT stdout_path, stderr_path {old} AND kept = 1"
+        ))?;
+        let rows = stmt.query_map([now - RUN_KEEP_MS], output_paths)?;
         for row in rows {
-            let (out, err, kept) = row?;
-            if kept {
-                files.extend(out);
-                files.extend(err);
-            }
+            files.extend(row?.into_iter().flatten());
         }
     }
     tx.execute(&format!("DELETE {old}"), [now - RUN_KEEP_MS])?;
-    Ok(files)
+    queue_released_outputs(tx, files)
 }
 
 #[cfg(test)]

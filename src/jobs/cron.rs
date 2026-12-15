@@ -6,11 +6,11 @@
 
 use jiff::civil::Date;
 use jiff::tz::{AmbiguousOffset, TimeZone};
-use jiff::{Timestamp, Zoned};
+use jiff::{Timestamp, ToSpan, Zoned};
 
 /// Days searched for the next occurrence. A date-and-weekday pair can be 40 years apart:
 /// 29 February falls on a Sunday in 2088 and next in 2128 because 2100 is not a leap year.
-const SEARCH_DAYS: u32 = 366 * 40;
+const SEARCH_DAYS: i32 = 366 * 40;
 
 /// A parsed five-field cron expression.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,34 +166,82 @@ fn has(bits: u64, v: i8) -> bool {
 }
 
 impl Cron {
-    fn day_matches(&self, date: Date) -> bool {
-        if !has(u64::from(self.months), date.month()) {
-            return false;
-        }
-        let dom = has(u64::from(self.days), date.day());
-        let dow = has(
-            u64::from(self.weekdays),
-            date.weekday().to_sunday_zero_offset(),
-        );
+    fn combine_days(&self, dow: u32) -> u32 {
         // Vixie cron: a day field starting with `*` (including `*/n`) makes the two combine with AND.
         if self.days_star || self.weekdays_star {
-            dom && dow
+            self.days & dow
         } else {
-            dom || dow
+            self.days | dow
         }
+    }
+
+    fn month_days(&self, first: Date) -> u32 {
+        // Align one week to the first of the month and copy it into day bits 1..31.
+        // The copies don't overlap, and wrapping drops the days above bit 31.
+        const WEEK_STARTS: u32 = (1 << 1) | (1 << 8) | (1 << 15) | (1 << 22) | (1 << 29);
+        let weekdays = u32::from(self.weekdays);
+        let offset = first.weekday().to_sunday_zero_offset();
+        let week = ((weekdays | (weekdays << 7)) >> offset) & 0x7f;
+        self.combine_days(week.wrapping_mul(WEEK_STARTS))
     }
 
     /// The first occurrence strictly after `after`, in `tz`; `None` if none exists within 40 years.
     pub(crate) fn next_after(&self, tz: &TimeZone, after: Timestamp) -> Option<Timestamp> {
         let start = after.to_zoned(tz.clone());
         let mut date = start.date();
-        for _ in 0..SEARCH_DAYS {
-            if self.day_matches(date)
-                && let Some(ts) = self.first_in_day(date, &start)
-            {
-                return Some(ts);
+        // Minutely and daily schedules need no month mask if they fire today or tomorrow.
+        for _ in 0..2 {
+            if self.months & (1 << date.month()) != 0 {
+                let day = 1 << date.day();
+                let weekday = date.weekday().to_sunday_zero_offset();
+                let dow = if self.weekdays & (1 << weekday) != 0 {
+                    day
+                } else {
+                    0
+                };
+                if self.combine_days(dow) & day != 0
+                    && let Some(ts) = self.first_in_day(date, &start)
+                {
+                    return Some(ts);
+                }
             }
             date = date.tomorrow().ok()?;
+        }
+        self.next_in_months(date, &start)
+    }
+
+    fn next_in_months(&self, date: Date, start: &Zoned) -> Option<Timestamp> {
+        // The starting date counts as the first of SEARCH_DAYS civil dates.
+        let last = start.date().saturating_add((SEARCH_DAYS - 1).days());
+        let first_month = date.first_of_month();
+        let last_month = last.first_of_month();
+        let mut months = self.months & (u16::MAX << date.month());
+        for year in date.year()..=last.year() {
+            while months != 0 {
+                let month = i8::try_from(months.trailing_zeros()).ok()?;
+                months &= months - 1;
+                let first = Date::new(year, month, 1).ok()?;
+                if first > last_month {
+                    return None;
+                }
+                let from = if first == first_month { date.day() } else { 1 };
+                let through = if first == last_month {
+                    last.day()
+                } else {
+                    first.days_in_month()
+                };
+                let mut days =
+                    self.month_days(first) & (u32::MAX << from) & (u32::MAX >> (31 - through));
+                while days != 0 {
+                    let day = i8::try_from(days.trailing_zeros()).ok()?;
+                    days &= days - 1;
+                    let date = Date::new(year, month, day).ok()?;
+                    if let Some(ts) = self.first_in_day(date, start) {
+                        return Some(ts);
+                    }
+                }
+            }
+            months = self.months;
         }
         None
     }

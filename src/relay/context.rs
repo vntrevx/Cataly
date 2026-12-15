@@ -8,7 +8,7 @@
 //!   are stored per space, masked and cut; an owner message that refers back in time gets up to four
 //!   earlier rows of its space ranked by shared rare words.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -214,72 +214,81 @@ fn cjk(c: char) -> bool {
 
 /// Topic words: lower-cased words without common ones, Korean particles stripped, Han and kana
 /// runs split into character pairs.
-pub(crate) fn tokens(text: &str) -> HashSet<String> {
-    let mut out = HashSet::new();
+fn each_token(text: &str, mut visit: impl FnMut(&str)) {
     for word in text
         .to_lowercase()
         .split(|c: char| !(c.is_alphanumeric() || cjk(c)))
         .filter(|w| !w.is_empty())
     {
-        let chars: Vec<char> = word.chars().collect();
-        if chars.iter().any(|c| cjk(*c)) {
-            if chars.len() == 1 {
-                out.insert(word.to_string());
+        if word.chars().any(cjk) {
+            let mut start = 0;
+            for (i, c) in word.char_indices().skip(1) {
+                if let Some(pair) = word.get(start..i + c.len_utf8()) {
+                    visit(pair);
+                }
+                start = i;
             }
-            for pair in chars.windows(2) {
-                out.insert(pair.iter().collect());
+            if start == 0 {
+                visit(word);
             }
             continue;
         }
-        let mut w = word;
-        if let Some(stripped) = PARTICLES
+        let w = PARTICLES
             .iter()
-            .find_map(|p| w.strip_suffix(p).filter(|s| s.chars().count() >= 1))
-        {
-            w = stripped;
-        }
-        if w.chars().count() >= 2 && !COMMON.contains(&w) {
-            out.insert(w.to_string());
+            .find_map(|p| word.strip_suffix(p).filter(|s| !s.is_empty()))
+            .unwrap_or(word);
+        if w.chars().nth(1).is_some() && !COMMON.contains(&w) {
+            visit(w);
         }
     }
-    out
 }
 
 /// The rows to show for `query`: rows sharing rare words, best first, ties to the newer; the
 /// message itself excluded; at most four (DISC-IN req. 57-58). `rows` are newest first.
 pub(crate) fn rank<'a>(query: &str, exclude: &str, rows: &'a [RecallRow]) -> Vec<&'a RecallRow> {
-    let wanted = tokens(query);
-    if wanted.is_empty() {
+    let mut hits = HashMap::<String, Vec<usize>>::new();
+    each_token(query, |word| {
+        hits.entry(word.to_owned()).or_default();
+    });
+    if hits.is_empty() {
         return Vec::new();
     }
-    let row_tokens: Vec<HashSet<String>> = rows.iter().map(|r| tokens(&r.text)).collect();
-    let mut df: HashMap<&str, usize> = HashMap::new();
-    for set in &row_tokens {
-        for t in set {
-            if wanted.contains(t) {
-                *df.entry(t.as_str()).or_default() += 1;
+    for (i, row) in rows.iter().enumerate() {
+        each_token(&row.text, |word| {
+            if let Some(indices) = hits.get_mut(word)
+                && indices.last() != Some(&i)
+            {
+                indices.push(i);
+            }
+        });
+    }
+    // Add the smallest weights first, in the same order for every row. Hash iteration
+    // otherwise makes equal sets of terms score differently through rounding.
+    let mut postings: Vec<_> = hits.into_values().filter(|v| !v.is_empty()).collect();
+    postings.sort_unstable_by_key(|v| std::cmp::Reverse(v.len()));
+    let mut scores = vec![0.0; rows.len()];
+    for indices in postings {
+        let weight = 1.0 / f64::from(u32::try_from(indices.len()).unwrap_or(u32::MAX));
+        for i in indices {
+            if let Some(score) = scores.get_mut(i) {
+                *score += weight;
             }
         }
     }
-    let mut scored: Vec<(f64, usize)> = row_tokens
-        .iter()
-        .enumerate()
-        .filter(|(i, _)| rows.get(*i).is_some_and(|r| r.message != exclude))
-        .filter_map(|(i, set)| {
-            let score: f64 = set
-                .iter()
-                .filter_map(|t| df.get(t.as_str()))
-                .map(|n| 1.0 / f64::from(u32::try_from(*n).unwrap_or(u32::MAX)))
-                .sum();
-            (score > 0.0).then_some((score, i))
-        })
-        .collect();
-    // Newest rows come first in `rows`, so the lower index wins a tie.
-    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-    scored
+    let mut candidates: Vec<_> = scores
         .into_iter()
-        .take(SHOWN_ROWS)
-        .filter_map(|(_, i)| rows.get(i))
+        .enumerate()
+        .filter(|(i, score)| *score > 0.0 && rows.get(*i).is_some_and(|r| r.message != exclude))
+        .collect();
+    let best = |a: &(usize, f64), b: &(usize, f64)| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0));
+    if candidates.len() > SHOWN_ROWS {
+        candidates.select_nth_unstable_by(SHOWN_ROWS, best);
+        candidates.truncate(SHOWN_ROWS);
+    }
+    candidates.sort_unstable_by(best);
+    candidates
+        .into_iter()
+        .filter_map(|(i, _)| rows.get(i))
         .collect()
 }
 
@@ -323,13 +332,39 @@ mod tests {
         assert!(refers_back("What did you say LAST TIME about the deploy?"));
         assert!(refers_back("어제 말한 배포는?") && refers_back("前回の件"));
         assert!(!refers_back("deploy the build"));
-        let t = tokens("The deploy of 서버를 前回の件");
+        let mut t = std::collections::HashSet::new();
+        each_token("The deploy of 서버를 前回の件", |word| {
+            t.insert(word.to_owned());
+        });
         assert!(t.contains("deploy") && t.contains("서버") && t.contains("前回"));
         assert!(!t.contains("the"));
         let token = format!("xoxb-{}", "1234567890abcdef");
         let s = stored(&format!("password = hunter2 and the key {token}"));
         assert!(!s.contains("hunter2") && !s.contains(&token), "{s}");
         assert_eq!(stored(&"x".repeat(3000)).chars().count(), 2000);
+    }
+
+    #[test]
+    fn repeated_terms_and_hash_order_do_not_break_newest_first_ties() {
+        let rows = [
+            "alpha beta gamma alpha",
+            "gamma beta alpha",
+            "beta gamma",
+            "gamma",
+            "gamma",
+            "gamma",
+        ]
+        .map(|text| row(1, "owner", text, text));
+        let picked = rank("alpha beta gamma", "", &rows);
+        assert_eq!(
+            picked.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            [
+                "alpha beta gamma alpha",
+                "gamma beta alpha",
+                "beta gamma",
+                "gamma"
+            ]
+        );
     }
 
     #[test]

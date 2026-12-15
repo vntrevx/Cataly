@@ -66,10 +66,7 @@ async fn deliver_waiting(ctx: &Arc<Ctx>) -> Result<(), JobsError> {
         };
         if pending.uncertain {
             let duplicate_safe = matches!(dest, Destination::Discord { .. })
-                && pending.attempted_ms.is_some_and(|at| {
-                    (0..crate::relay::discord::NONCE_RETRY_MS)
-                        .contains(&(crate::sys::now_ms() - at))
-                });
+                && crate::relay::discord::replay_window(pending.attempted_ms).is_some();
             if !crate::sys::retry_once(pending.retry_done, duplicate_safe) {
                 ctx.store
                     .delivery(
@@ -117,7 +114,13 @@ async fn deliver_waiting(ctx: &Arc<Ctx>) -> Result<(), JobsError> {
                 Either::Left(event) => event,
                 Either::Right(event) => event.as_ref(),
             };
-            let (state, detail) = attempt(&task_ctx, &destination, &dest, event).await;
+            let send = attempt(&task_ctx, &destination, &dest, event);
+            tokio::pin!(send);
+            let (state, detail) = if pending.uncertain {
+                replay_delivery(pending.attempted_ms, send).await
+            } else {
+                send.await
+            };
             if let Err(e) = task_ctx
                 .store
                 .delivery(event_id, destination.clone(), state, detail)
@@ -139,14 +142,29 @@ async fn deliver_waiting(ctx: &Arc<Ctx>) -> Result<(), JobsError> {
     Ok(())
 }
 
+/// A refused repeat says nothing about whether the original send succeeded.
+async fn replay_delivery(
+    attempted_ms: Option<i64>,
+    send: impl Future<Output = (Delivery, Option<String>)>,
+) -> (Delivery, Option<String>) {
+    match crate::relay::discord::replay(attempted_ms, send).await {
+        Some(receipt @ (Delivery::Sent, _)) => receipt,
+        Some((_, detail)) => (Delivery::UncertainFinal, detail),
+        None => (
+            Delivery::UncertainFinal,
+            Some("outcome uncertain; nonce window elapsed".into()),
+        ),
+    }
+}
+
 /// Why an attempt did not end confirmed.
 struct Undelivered {
     class: ErrorClass,
     detail: String,
 }
 
-/// One attempt; the error class decides the receipt: in doubt is recorded as uncertain and never
-/// repeated, anything else as failed. A sent post keeps its message IDs as the receipt. Events for
+/// One attempt; the error class decides the receipt: in doubt is recorded as uncertain,
+/// anything else as failed. A sent post keeps its message IDs as the receipt. Events for
 /// the ops room go to its panel, which words them and decides on an alert.
 async fn attempt(
     ctx: &Ctx,
@@ -438,6 +456,19 @@ mod tests {
             300,
             "unstarted deliveries must remain queued"
         );
+    }
+
+    #[tokio::test]
+    async fn a_refused_replay_cannot_resolve_the_first_attempt() {
+        for (outcome, expected) in [
+            (Delivery::Failed, Delivery::UncertainFinal),
+            (Delivery::Uncertain, Delivery::UncertainFinal),
+            (Delivery::Sent, Delivery::Sent),
+        ] {
+            let send = std::future::ready((outcome, Some("receipt".into())));
+            let receipt = replay_delivery(Some(crate::sys::now_ms()), send).await;
+            assert_eq!(receipt, (expected, Some("receipt".into())));
+        }
     }
 
     #[tokio::test]

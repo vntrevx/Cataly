@@ -69,6 +69,7 @@ const STALL_LIMIT: Duration = Duration::from_secs(60);
 /// First store maintenance after start, then once a day.
 const MAINTENANCE_FIRST: Duration = Duration::from_mins(10);
 const MAINTENANCE_EVERY: Duration = Duration::from_hours(24);
+const OUTPUT_CLEANUP_EVERY: Duration = Duration::from_mins(1);
 /// An orderly owner-requested restart. On Windows the sign-in supervisor also uses this
 /// exit code to distinguish an immediate restart from a crash or a deliberate stop.
 pub(crate) const RESTART: u8 = 75;
@@ -1354,18 +1355,37 @@ async fn beat_loop(beat: Heartbeat, mut stop: watch::Receiver<bool>) -> Result<(
 }
 
 async fn maintenance(store: Store, mut stop: watch::Receiver<bool>) -> Result<(), String> {
-    let mut wait = MAINTENANCE_FIRST;
+    let mut prune = tokio::time::interval_at(
+        tokio::time::Instant::now() + MAINTENANCE_FIRST,
+        MAINTENANCE_EVERY,
+    );
+    let mut cleanup = tokio::time::interval(OUTPUT_CLEANUP_EVERY);
+    prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        tokio::select! {
-            () = tokio::time::sleep(wait) => {}
+        let pruned = tokio::select! {
+            biased;
             _ = stop.changed() => return Ok(()),
+            _ = prune.tick() => {
+                store.maintain(now_ms()).await.map_err(|e| e.to_string())?;
+                true
+            }
+            _ = cleanup.tick() => false,
+        };
+        let counts = store
+            .cleanup_outputs(now_ms())
+            .await
+            .map_err(|e| e.to_string())?;
+        if pruned || counts.removed + counts.missing + counts.failed != 0 {
+            log::info(
+                "store output cleanup done",
+                &[
+                    ("files_removed", &counts.removed),
+                    ("files_missing", &counts.missing),
+                    ("files_failed", &counts.failed),
+                ],
+            );
         }
-        let files = store.maintain(now_ms()).await.map_err(|e| e.to_string())?;
-        for file in &files {
-            let _ = std::fs::remove_file(file);
-        }
-        log::info("store maintenance done", &[("files_removed", &files.len())]);
-        wait = MAINTENANCE_EVERY;
     }
 }
 

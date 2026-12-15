@@ -5,14 +5,12 @@
 #[cfg(test)]
 use std::fmt::Write as _;
 
-use unicode_width::UnicodeWidthStr;
+pub(crate) use table::render_tables;
+
+mod table;
 
 /// Discord's part limit in UTF-16 code units.
 pub(crate) const DISCORD_LIMIT: usize = 2000;
-/// A rendered table row wider than this leaves the table as it was.
-const TABLE_WIDTH_MAX: usize = 80;
-/// A message longer than this after rendering is left as it was.
-const RENDERED_MAX: usize = 64 * 1024;
 /// Room kept in every part for a closing fence line.
 const CLOSE: &str = "\n```";
 
@@ -528,214 +526,6 @@ impl Html {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Align {
-    Left,
-    Center,
-    Right,
-}
-
-/// A line's cells, `Err(())` when the line looks like a row but is ambiguous, `Ok(None)` when it is
-/// not a row at all.
-fn cells(line: &str) -> Result<Option<Vec<String>>, ()> {
-    let trimmed = line.trim();
-    if trimmed.is_empty()
-        || line.starts_with("    ")
-        || line.starts_with('\t')
-        || ["#", ">", "- ", "* ", "+ "]
-            .iter()
-            .any(|m| trimmed.starts_with(m))
-        || trimmed
-            .split_once(". ")
-            .is_some_and(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return Ok(None);
-    }
-    let mut out = Vec::new();
-    let mut cell = String::new();
-    let mut code: Option<usize> = None;
-    let mut pipes = 0;
-    let mut chars = trimmed.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        if c.is_control() {
-            return if trimmed.contains('|') {
-                Err(())
-            } else {
-                Ok(None)
-            };
-        }
-        match c {
-            '\\' if chars.peek().is_some_and(|(_, n)| *n == '|') && code.is_none() => {
-                chars.next();
-                cell.push('|');
-            }
-            '`' => {
-                let run = backtick_run(trimmed, i);
-                if run >= 3 {
-                    return Err(());
-                }
-                for _ in 1..run {
-                    chars.next();
-                }
-                code = match code {
-                    Some(n) if n == run => None,
-                    None => Some(run),
-                    other => other,
-                };
-                cell.push_str(&"`".repeat(run));
-            }
-            '|' if code.is_none() => {
-                pipes += 1;
-                out.push(std::mem::take(&mut cell));
-            }
-            c => cell.push(c),
-        }
-    }
-    if code.is_some() {
-        return if pipes > 0 { Err(()) } else { Ok(None) };
-    }
-    if pipes == 0 {
-        return Ok(None);
-    }
-    out.push(cell);
-    if trimmed.starts_with('|') {
-        out.remove(0);
-    }
-    if trimmed.ends_with('|') && !trimmed.ends_with("\\|") {
-        out.pop();
-    }
-    Ok(Some(
-        out.into_iter().map(|c| c.trim().to_string()).collect(),
-    ))
-}
-
-fn delimiter(cells: &[String]) -> Option<Vec<Align>> {
-    cells
-        .iter()
-        .map(|c| {
-            let inner = c.trim_start_matches(':').trim_end_matches(':');
-            if inner.is_empty() || !inner.bytes().all(|b| b == b'-') {
-                return None;
-            }
-            Some(
-                match (c.starts_with(':'), c.ends_with(':') && c.len() > 1) {
-                    (true, true) => Align::Center,
-                    (false, true) => Align::Right,
-                    _ => Align::Left,
-                },
-            )
-        })
-        .collect()
-}
-
-fn pad(cell: &str, width: usize, align: Align) -> String {
-    let gap = width.saturating_sub(cell.width());
-    let (left, right) = match align {
-        Align::Left => (0, gap),
-        Align::Right => (gap, 0),
-        Align::Center => (gap / 2, gap - gap / 2),
-    };
-    format!("{}{cell}{}", " ".repeat(left), " ".repeat(right))
-}
-
-/// Renders a table as a fenced block, or `None` when a row would be too wide.
-fn render(rows: &[Vec<String>], aligns: &[Align]) -> Option<String> {
-    let mut widths = vec![1; aligns.len()];
-    for row in rows {
-        for (w, c) in widths.iter_mut().zip(row) {
-            *w = (*w).max(c.width());
-        }
-    }
-    // The all-ASCII separator spans every column, even if a data row trims its last cell.
-    // Reject it before a single wide cell multiplies into padding on every other row.
-    if widths.iter().sum::<usize>() + 3 * widths.len().saturating_sub(1) > TABLE_WIDTH_MAX {
-        return None;
-    }
-    let mut out = String::from("```\n");
-    for (n, row) in rows.iter().enumerate() {
-        let line = row
-            .iter()
-            .zip(&widths)
-            .zip(aligns)
-            .map(|((c, w), a)| pad(c, *w, *a))
-            .collect::<Vec<_>>()
-            .join(" | ");
-        let line = line.trim_end();
-        if line.width() > TABLE_WIDTH_MAX {
-            return None;
-        }
-        out.push_str(line);
-        out.push('\n');
-        if n == 0 {
-            let rule = widths.iter().map(|w| "-".repeat(*w)).collect::<Vec<_>>();
-            out.push_str(&rule.join(" | "));
-            out.push('\n');
-        }
-    }
-    out.push_str("```");
-    Some(out)
-}
-
-/// Rewrites GitHub-style pipe tables outside code blocks into aligned monospace blocks. A table with
-/// an ambiguous row or a row over 80 columns is left as it is; a message with an unbalanced fence,
-/// or one over 64 KiB after rendering, is left whole. Applying it to its own output changes nothing.
-pub(crate) fn render_tables(text: &str) -> String {
-    // Reject an unclosed block before trying overlapping table candidates.
-    if !text.contains('|') || (text.contains("```") && scan(text).open) {
-        return text.to_string();
-    }
-    let lines: Vec<&str> = text.split('\n').collect();
-    let mut out = String::with_capacity(text.len().min(RENDERED_MAX));
-    let mut in_block = false;
-    let mut i = 0;
-    while let Some(line) = lines.get(i) {
-        if i > 0 {
-            out.push('\n');
-        }
-        let toggles = line
-            .as_bytes()
-            .split(|b| *b != b'`')
-            .filter(|run| run.len() >= 3)
-            .count();
-        if !in_block
-            && toggles == 0
-            && let Some((table, span)) = table_at(&lines, i)
-        {
-            out.push_str(&table);
-            i += span;
-        } else {
-            in_block ^= toggles % 2 == 1;
-            out.push_str(line);
-            i += 1;
-        }
-        if out.len() > RENDERED_MAX {
-            return text.to_string();
-        }
-    }
-    out
-}
-
-/// A table starting at line `i`: its rendering and how many lines it spans.
-fn table_at(lines: &[&str], i: usize) -> Option<(String, usize)> {
-    let header = cells(lines.get(i)?).ok()??;
-    let aligns = delimiter(&cells(lines.get(i + 1)?).ok()??)?;
-    if header.len() != aligns.len() {
-        return None;
-    }
-    let mut rows = vec![header];
-    let mut n = i + 2;
-    while let Some(line) = lines.get(n) {
-        match cells(line) {
-            Ok(Some(row)) if row.len() == aligns.len() => rows.push(row),
-            Ok(None) => break,
-            // A mismatched or ambiguous body row leaves the whole table untouched.
-            Ok(Some(_)) | Err(()) => return None,
-        }
-        n += 1;
-    }
-    Some((render(&rows, &aligns)?, n - i))
-}
-
 /// The owner's outgoing text checks (OJ req. 55).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Checks {
@@ -1009,6 +799,26 @@ mod tests {
         let escaped = render_tables("| a \\| b | c |\n|---|---|\n| `x|y` | 2 |");
         assert!(escaped.contains("a | b | c"), "{escaped}");
         assert!(escaped.contains("`x|y` | 2"), "{escaped}");
+    }
+
+    #[test]
+    fn rejected_table_candidates_leave_later_overlapping_tables_renderable() {
+        let wide = "x".repeat(81);
+        let suffix = "|-|-|\n|-|-|\n| a | b |\n";
+        let rendered = "```\n- | -\n- | -\na | b\n```\n";
+        for prefix in [
+            format!("| {wide} | b |\n"),
+            format!("| a | b |\n|-|-|\n| {wide} | b |\n"),
+        ] {
+            assert_eq!(
+                render_tables(&format!("{prefix}{suffix}")),
+                format!("{prefix}{rendered}")
+            );
+        }
+        assert_eq!(
+            render_tables("| a | b |\n|-|-|\n| last |\n|-|\n| x |"),
+            "| a | b |\n|-|-|\n```\nlast\n----\nx\n```"
+        );
     }
 
     #[test]

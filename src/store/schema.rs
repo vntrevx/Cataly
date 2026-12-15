@@ -17,7 +17,7 @@ struct Migration {
 const DELIVERY_RETRY: &str = include_str!("migrations/0016_delivery_retry.sql");
 const RESTART_FOLLOW_UPS: &str = include_str!("migrations/0017_restart_follow_ups.sql");
 
-const MIGRATIONS: [Migration; 22] = [
+const MIGRATIONS: [Migration; 23] = [
     Migration {
         sql: include_str!("migrations/0001_init.sql"),
         additive: false,
@@ -115,6 +115,11 @@ const MIGRATIONS: [Migration; 22] = [
     Migration {
         sql: include_str!("migrations/0022_model_changes.sql"),
         // The old reader floor is retained except while a model change is pending.
+        additive: true,
+    },
+    Migration {
+        sql: include_str!("migrations/0023_output_cleanup.sql"),
+        // Existing rows read unchanged, and normal writers create fresh output paths.
         additive: true,
     },
 ];
@@ -250,7 +255,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!((latest(), floor.as_str()), (22, "11"));
+        assert_eq!((latest(), floor.as_str()), (23, "11"));
     }
 
     // Web stores shared the first fifteen migrations. A release opening a web v17 store
