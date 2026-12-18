@@ -25,7 +25,7 @@ use crate::log;
 /// Oldest OMP the contract suite passed on (DESIGN 3.4).
 pub(crate) const MINIMUM: Version = Version(19, 1, 1);
 /// Newest OMP the contract suite passed on; a newer major is allowed and reported as untested.
-pub(crate) const TESTED: Version = Version(19, 6, 1);
+pub(crate) const TESTED: Version = Version(19, 8, 2);
 /// How often the executable's identity is compared with the probed one.
 const RECHECK: Duration = Duration::from_secs(60);
 /// Waits before probing again after one, two and three failed probes in a row.
