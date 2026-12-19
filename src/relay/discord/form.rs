@@ -732,6 +732,7 @@ mod tests {
             r#"<form><p id="x"></p><p id="x"></p><input name="a"></form>"#,
             r#"<form><input name="a" name="b"></form>"#,
             "<form><p>only text</p></form>",
+            r#"<form><input type="hidden" name="k" value="v"></form>"#,
         ] {
             assert!(read(bad).is_err(), "{bad}");
         }

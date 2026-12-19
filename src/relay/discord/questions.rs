@@ -494,6 +494,7 @@ fn local_notice(dialog: &Dialog, remote_approvals: bool, lane: Option<&str>) -> 
 
 /// A form's editable fields (DISC-OUT req. 63): a single field gets a plain question, otherwise
 /// the form's text and each field's name, label, kind, requiredness, choices and default.
+/// `form::read` refuses a form without an editable field, so there is at least one.
 fn fields_card(
     form: &Form,
     mut text: String,
@@ -505,9 +506,6 @@ fn fields_card(
         .map(|f| (f.name.clone(), Value::String(f.value.clone())))
         .collect();
     let editable = form.editable();
-    if editable.is_empty() {
-        return None;
-    }
     let _ = write!(text, "\n{}", neutral(&form.text));
     if let [field] = editable[..] {
         if !field.label.is_empty() && !form.text.contains(&field.label) {
