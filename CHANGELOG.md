@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- A hub that stops while rolling back a failed fresh work-session start now
+  finishes the rollback at its next start, or holds the start with its work
+  retained. Before, the restart tried to save a close the store refuses, and the
+  work session stayed in `starting` at every later start.
+
 ## 0.2.30 (2026-12-19)
 
 - `cataly check`, `cataly update`, update notices and the installers no longer

@@ -5,6 +5,7 @@ use super::record::{Intent, Record, State};
 use super::replies::Reply;
 use super::startup::Ownership;
 use super::supervisor;
+use crate::host::startup::Cleanup;
 use crate::host::{Runtime, StartError};
 use crate::store::lanes::{LaneDone, LaneWrite, Revision};
 
@@ -87,6 +88,8 @@ impl<R: Runtime> Lanes<R> {
                     {
                         Ok(saved) => {
                             rev = saved;
+                            #[cfg(debug_assertions)]
+                            crate::sys::fault::point("lane_after_fresh_rollback_intent");
                             if self.rollback_allocation(&mut rec, rev).await {
                                 return format!("failed: {why}; unused allocation rolled back");
                             }
@@ -99,7 +102,42 @@ impl<R: Runtime> Lanes<R> {
                 }
             }
         }
-        hold_failed(&mut rec, &why);
+        self.hold_start(
+            rec,
+            rev,
+            &why,
+            cleanup,
+            cleanup.confirmed().then_some(reply),
+        )
+        .await
+    }
+
+    /// A hub that stopped between the fresh-rollback intent and its end runs the rollback again
+    /// on the recorded authority, or holds the start as the failed start would have. The intent's
+    /// outcome is never saved as a close outcome.
+    pub(super) async fn resume_rollback(
+        &self,
+        mut rec: Record,
+        rev: Revision,
+        why: &str,
+        cleanup: Cleanup,
+    ) -> String {
+        if self.rollback_allocation(&mut rec, rev).await {
+            return format!("{why}; unused allocation rolled back");
+        }
+        rec.intent = None;
+        self.hold_start(rec, rev, why, cleanup, None).await
+    }
+
+    async fn hold_start(
+        &self,
+        mut rec: Record,
+        rev: Revision,
+        why: &str,
+        cleanup: Cleanup,
+        reply: Option<&mut Reply>,
+    ) -> String {
+        hold_failed(&mut rec, why);
         rec.receipt.push(format!("startup cleanup: {cleanup:?}"));
         let next = if rec.retryable_empty_open() {
             "retry the original open (work.start if queued); retry requires proof OMP never spawned"
@@ -108,8 +146,7 @@ impl<R: Runtime> Lanes<R> {
         };
         let detail =
             format!("{why}; conversation and work retained; correct the cause then {next}");
-        self.announce_hold_result(&rec, rev, &detail, cleanup.confirmed().then_some(reply))
-            .await;
+        self.announce_hold_result(&rec, rev, &detail, reply).await;
         format!("failed: {detail}")
     }
 

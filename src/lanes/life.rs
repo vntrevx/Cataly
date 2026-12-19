@@ -619,6 +619,12 @@ impl<R: Runtime> Lanes<R> {
         let Some(mut intent) = rec.intent.clone() else {
             return Err("no recorded intent".into());
         };
+        // A fresh rollback is not a close: it deletes the unused allocation or holds the start.
+        if intent.step == "rollback" {
+            return Ok(self
+                .resume_rollback(rec, rev, &intent.note, intent.quiescence)
+                .await);
+        }
         if intent.step == "intent" {
             #[cfg(debug_assertions)]
             crate::sys::fault::point("lane_after_close_intent");

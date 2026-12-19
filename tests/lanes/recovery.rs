@@ -241,6 +241,56 @@ fn held_recovery_keeps_its_first_reason_without_starting_or_alerting_again() {
     hub.stop();
 }
 
+/// A hub that stops between the fresh-rollback intent and the rollback finishes the rollback at
+/// its next start: the unused allocation goes, and no close is saved with the rollback's outcome.
+#[test]
+fn a_crash_after_the_fresh_rollback_intent_finishes_the_rollback() {
+    let (mut hub, _) = lane_hub("");
+    hub.env.push((
+        "CATALY_FAULT".into(),
+        PathBuf::from("lane_after_fresh_rollback_intent"),
+    ));
+    start(&mut hub);
+    // OMP was probed; now it has no rpc-ui, so the fresh attempt fails with its process reaped.
+    hub.fixture("omp", "rpc", None);
+    let _ = lane(
+        &hub,
+        "open",
+        &json!({
+            "key": "fresh-crash",
+            "title": "Work fresh-crash",
+            "brief": "Do the work.",
+            "checks": [{ "kind": "command", "argv": ["true"] }],
+        }),
+    );
+    assert!(!hub.wait_exit(WAIT).success());
+    let step: String = db(&hub)
+        .query_row(
+            "SELECT json_extract(record, '$.intent.step') FROM lanes WHERE key = 'fresh-crash'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(step, "rollback");
+    hub.env.retain(|(key, _)| key != "CATALY_FAULT");
+    hub.fixture("omp", "rpc", Some(""));
+    start(&mut hub);
+    hub.until(WAIT, || {
+        hub.json(&["status", "--json"])["resumed"]
+            .is_object()
+            .then_some(())
+    });
+    let left: i64 = db(&hub)
+        .query_row(
+            "SELECT count(*) FROM lanes WHERE key = 'fresh-crash'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0, "{}", record(&hub, "fresh-crash"));
+    assert!(hub.stop().success());
+}
+
 #[test]
 fn refused_reopen_leaves_closed_and_parked_lanes_unchanged() {
     for op in ["stop", "close"] {
