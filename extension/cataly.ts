@@ -340,8 +340,7 @@ export class Bridge {
 			const line = this.queue[0], count = this.dropped;
 			if (!write(line ?? this.eventLine("dropped", { count }))) return;
 			if (!line) this.dropped -= count;
-			else if (this.queue[0] === line) this.queued -= Buffer.byteLength(this.queue.shift()!);
-			else this.dropped--; // A reentrant arrival evicted a frame that was just sent.
+			else this.queued -= Buffer.byteLength(this.queue.shift()!);
 		}
 		this.live = wire;
 	}
