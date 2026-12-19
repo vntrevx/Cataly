@@ -5,8 +5,9 @@
 ## 0.2.30 (2026-12-19)
 
 - `cataly check`, `cataly update`, update notices and the installers no longer
-  reject releases because of the size of GitHub's metadata. On 0.2.29 or earlier, use
-  `cataly update --tag v0.2.30` to bypass the list and get the fix.
+  reject releases because of the size of GitHub's metadata. Run `cataly update`
+  as usual. Only if an older client still reports the 1 MiB error, run
+  `cataly update --tag v0.2.30` to bypass the list.
 - `cataly events --follow` gives concurrent readers an earlier turn and holds
   fewer large messages while catching up. JSON output validates messages without
   building a second copy of each event.
