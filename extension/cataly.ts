@@ -391,8 +391,7 @@ export class Bridge {
 	event(kind: string, fields: Json = {}): void {
 		const wire = this.live, line = this.eventLine(kind, fields);
 		if (wire && wire.write(line) !== false && this.live === wire) return;
-		if (wire) this.queue.unshift(line); else this.queue.push(line);
-		this.queued += Buffer.byteLength(line);
+		this.queue.push(line); this.queued += Buffer.byteLength(line);
 		while (this.queue.length > BUFFER_EVENTS || this.queued > BUFFER_BYTES) {
 			this.queued -= Buffer.byteLength(this.queue.shift()!); this.dropped++;
 		}
