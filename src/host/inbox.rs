@@ -1033,7 +1033,8 @@ impl Mailbox {
         let dropped = "its worker connection dropped before the session file showed it; not resent";
         match (remote, same, absent) {
             (true, _, _) => Check::InDoubt(dropped.into()),
-            (false, true, Ok(())) if crate::sys::retry_once(d.resent, true) => Check::Resend,
+            // A resent batch returned above, so this is its first and only resend.
+            (false, true, Ok(())) => Check::Resend,
             (false, true, Err(why)) => {
                 let why = format!("the session file does not prove it absent ({why}); not resent");
                 Check::InDoubt(why)
@@ -1041,7 +1042,6 @@ impl Mailbox {
             (false, false, _) => Check::InDoubt(
                 "its session is gone and the new one is another session; not resent there".into(),
             ),
-            (false, true, Ok(())) => Check::InDoubt("its one retry is already recorded".into()),
         }
     }
 
