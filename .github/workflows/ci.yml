@@ -242,6 +242,16 @@ jobs:
         if: ${{ !cancelled() && matrix.target == 'linux-arm64' && !matrix.voice }}
         working-directory: extension
         run: bun audit --audit-level=critical
+      # TLA-ts refuses to run under Bun; it needs Node, pinned here so the image's default cannot drift.
+      - name: Node for the model checker
+        if: ${{ !cancelled() && matrix.target == 'linux-arm64' && !matrix.voice }}
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - name: Model check the proof of a work session (spec/models)
+        if: ${{ !cancelled() && matrix.target == 'linux-arm64' && !matrix.voice }}
+        working-directory: extension
+        run: bun run model
       # The Linux ARM runner is always GitHub-hosted, with ShellCheck, Node and Python.
       - name: Check documentation and release notes
         if: ${{ !cancelled() && matrix.target == 'linux-arm64' && !matrix.voice }}

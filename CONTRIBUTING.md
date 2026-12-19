@@ -27,7 +27,14 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --no-fail-fast
 cargo test --locked --no-fail-fast --workspace --features voice   # the voice build
 cd extension && bun install --frozen-lockfile && bun run typecheck && bun test
+cd extension && bun run model            # needs Node 22 or later on PATH
 ```
+
+`bun run model` model checks the bounded models in `spec/models/` with
+[TLA-ts](https://tla-ts.com), which runs on Node, not Bun. `spec/models/proof.tla.mts` mirrors
+how a submission is proven and closed (`src/lanes/proof.rs`, `src/lanes/life.rs`); its header
+names what it leaves out. Change it with the code it mirrors, and keep its invariants: a passing run
+covers only the model within its bounds, and a weakened invariant passes as easily.
 
 Every test works in its own temporary directory: `/tmp/cy-<pid>-<n>` for a hub sandbox from
 `tests/support`, `cataly-unit-<tag>-<pid>-<n>` in the temp folder for a unit test's `scratch`. A
@@ -75,9 +82,9 @@ Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `ex
   contracts on the same runners: the minimum OMP job takes the default tests and the latest
   OMP job takes the voice tests. Nightly runs still check only the OMP contracts.
   The Linux ARM default build also runs `python3 scripts/ci-docs-check.py` (UTF-8, relative
-  links, changelog and release notes), ShellCheck, the npm launcher syntax check and
-  `bun audit --audit-level=critical` in `extension/`. Its voice build checks the workspace
-  documentation with `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --workspace --features voice`.
+  links, changelog and release notes), ShellCheck, the npm launcher syntax check,
+  `bun audit --audit-level=critical` and, on Node 24, `bun run model` in `extension/`. Its voice
+  build checks the workspace documentation with `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --workspace --features voice`.
   The default Windows build parses the PowerShell scripts under PowerShell 5.1 and 7.
 - `release build (<target>)`: both release builds, binary size and idle memory, beside `build`.
 - `cargo deny`: advisories, bans, licences and sources (cargo-deny 0.22.1, checked against its

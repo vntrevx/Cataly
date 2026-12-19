@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- CI model checks how a work session's submission is proven and closed, with
+  [TLA-ts](https://tla-ts.com): a result settles only its own submission, checks
+  never run twice, and only the owner's word closes over unsent work. Nothing
+  changes at run time.
+
 ## 0.2.29 (2026-12-19)
 
 - `cataly events --follow` spends less CPU time sending large messages when a

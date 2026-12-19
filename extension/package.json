@@ -4,11 +4,13 @@
 	"type": "module",
 	"scripts": {
 		"typecheck": "tsc --noEmit -p .",
-		"test": "bun test"
+		"test": "bun test",
+		"model": "tla '../spec/models/*.tla.mts' -noTE"
 	},
 	"devDependencies": {
 		"@oh-my-pi/pi-coding-agent": "19.1.1",
 		"@types/bun": "1.4.5",
+		"tla": "0.0.22",
 		"typescript": "5.9.3"
 	}
 }

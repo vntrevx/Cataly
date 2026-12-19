@@ -72,6 +72,13 @@ The fake servers in `tests/voice_hub.rs` use the same audiopus and str0m depende
 
 The fake `gh` and fake `omp` in `tests/support/` are POSIX shell scripts written here.
 
+The bridge's npm dev-dependencies in `extension/package.json` are never shipped. The model checker
+among them:
+
+| Package | Version | Licence | Source | Why |
+| --- | --- | --- | --- | --- |
+| tla | 0.0.22 | MIT | https://www.npmjs.com/package/tla (https://github.com/aidenybai/tla-ts) | `bun run model`: checks the models in `spec/models/`. Brings `@typescript/typescript6` 6.0.2 and through it `typescript` 6.0.3, both Apache-2.0. |
+
 ## Windows chat runtime
 
 When OMP is missing, Setup offers to download the native Windows x64 binary from
