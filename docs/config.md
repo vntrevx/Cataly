@@ -434,6 +434,25 @@ an OMP process, including a resumed session. Existing sessions keep their loaded
 The switch does not change independently installed OMP extensions, and look-only work sessions do
 not load managed Superkit. Loading the package does not activate `/super` or `/superstack`.
 
+#### Duplicate Superkit installations
+
+Use one Superkit installation per hosted OMP session. When OMP discovers a standalone copy and
+Cataly also loads its managed copy, the two copies can add conflicting Superstack instructions to
+the same model request. The request may contain `The packaged Superstack skill is not admitted by
+native OMP` alongside the normal Superstack instructions.
+
+- **Keep the standalone copy.** Have the Cataly owner send `/superkit off`. OMP continues to load
+  the standalone copy. The lead can select a `workflow` in `work.open` or `work.send` only while
+  managed Superkit is on.
+- **Keep the Cataly-managed copy.** Keep `/superkit on` and disable the standalone copy in the
+  OMP environment where Cataly starts sessions. If `omp plugin list` shows it as an enabled plugin,
+  run `omp plugin disable omp-superkit` in that OMP profile. This also disables the plugin for
+  new standalone OMP sessions in that profile, including terminal sessions.
+
+Start a new Cataly session to pick up the change.
+
+#### Managed workflows
+
 With Superkit on, the lead can select a workflow for authorized work in a compatible headless lane.
 Examples include `super-plan` for a plan and `super-research` for an investigation that needs
 independent sources. You do not have to type either command. The lead uses the `workflow` field of
