@@ -1031,39 +1031,44 @@ fn run_failure(frame: &Value) -> Option<(String, Vec<String>, bool)> {
                 .map(str::to_owned)
         })
         .collect();
-    Some((
-        crate::jobs::event::one_line(
-            &crate::sys::secrets::mask(why),
-            crate::jobs::event::TEXT_MAX,
-        ),
-        inputs,
-        filtered(last, why),
-    ))
+    let message = crate::jobs::event::one_line(
+        &crate::sys::secrets::mask(why),
+        crate::jobs::event::TEXT_MAX,
+    );
+    let refused = filtered(last, &message);
+    Some((message, inputs, refused))
 }
 
 /// How OMP words a provider's refusal or content filter in `errorMessage`, lowercased: OpenAI-style
 /// `finish_reason: content_filter` and `incomplete: content_filter`, Gemini's and Bedrock's
 /// "blocked by content filters" and guardrails, Anthropic's "flagged by safety filters" and its
 /// cyber safeguards. A refusal (`Refusal (cyber): ...`) starts with its own word.
-const FILTERED: [&str; 6] = [
-    "content_filter",
-    "content filter",
-    "safety filter",
-    "guardrail",
+const FILTERED: [&str; 7] = [
+    "finish_reason: content_filter",
+    "incomplete: content_filter",
+    "blocked by content filter",
+    "flagged by safety filter",
+    "guardrail_intervened",
     "cyber_policy",
     "safeguards flagged",
 ];
 
-/// Whether the provider refused the run's last message or its content filter blocked it: OMP marks
-/// it in `stopDetails` (`content_filter`, `refusal`) where the provider says so, and in its error's
-/// wording otherwise. Such a conversation usually fails the same way on every later message.
+/// Prefer OMP's structured reason. Match a provider outcome rather than an arbitrary mention
+/// of a guardrail or filter in a configuration error.
 fn filtered(message: &Value, why: &str) -> bool {
-    let marked = message
-        .pointer("/stopDetails/type")
-        .and_then(Value::as_str)
-        .is_some_and(|kind| matches!(kind, "content_filter" | "refusal"));
-    let why = why.to_lowercase();
-    marked || why.starts_with("refusal") || FILTERED.iter().any(|p| why.contains(p))
+    if matches!(
+        message.pointer("/stopDetails/type").and_then(Value::as_str),
+        Some("content_filter" | "refusal")
+    ) {
+        return true;
+    }
+    let cause = super::fallback_cause(why);
+    let kind = cause.split_once(" (").map_or(cause, |(kind, _)| kind);
+    if kind.eq_ignore_ascii_case("refusal") || kind.eq_ignore_ascii_case("content_filter") {
+        return true;
+    }
+    let why = why.to_ascii_lowercase();
+    FILTERED.iter().any(|p| why.contains(p))
 }
 
 /// OMP's cost cap (`session.maxCost`): not a usage limit, and no fallback model lifts it.
@@ -3016,6 +3021,7 @@ mod tests {
             "incomplete: content_filter",
             "Refusal (cyber): Cyber safeguards flagged this message.",
             "Refusal (no details provided)",
+            "Request failed: Refusal (safety): unavailable",
             "Content flagged by safety filters",
             "Generation was blocked by content filters (SAFETY)",
             "Response blocked by Amazon Bedrock guardrail (stop reason: guardrail_intervened).",
@@ -3028,9 +3034,15 @@ mod tests {
         let mut marked = error("Anthropic stop reason: unknown");
         marked["stopDetails"] = json!({"type": "refusal", "category": null});
         assert!(run(marked).2, "OMP's own mark");
+        let mut blocked = error("");
+        blocked["stopDetails"] = json!({"type": "content_filter"});
+        assert!(run(blocked).2);
         for why in [
             "overloaded_error: Overloaded",
             "You have hit your usage limit",
+            "Guardrail identifier missing",
+            "Invalid content filter configuration",
+            "Refusal endpoint unavailable",
             "",
         ] {
             assert!(!run(error(why)).2, "{why}");

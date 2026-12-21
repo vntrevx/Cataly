@@ -54,11 +54,6 @@ impl<R: Runtime> Lead<R> {
         asleep.filter(|_| self.phase().0 == Phase::Asleep)
     }
 
-    /// Whether the session `handle` is the one being put to sleep or asleep.
-    pub(super) fn sleeps(&self, handle: &str) -> bool {
-        self.sleep().as_ref().is_some_and(|a| a.handle == handle)
-    }
-
     fn fall_asleep(&self, asleep: Asleep) {
         *self.phase() = (Phase::Asleep, None);
         *self.sleep() = Some(asleep);

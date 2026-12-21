@@ -26,6 +26,8 @@ mod migration;
 mod phone;
 #[path = "discord_relay/proof.rs"]
 mod proof;
+#[path = "discord_relay/restart_safety.rs"]
+mod restart_safety;
 mod support;
 
 use std::io::{BufRead, BufReader, Write};

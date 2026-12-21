@@ -6,6 +6,11 @@
   a working message handler. The hub warns about unreadable channels and processing delays
   even with no scheduled jobs. After restoring channel permissions, `cataly config reload`
   rechecks access without requiring a config edit or hub restart.
+- If a provider refuses or filters a headless chat, Discord offers the owner a fresh
+  conversation. It keeps the old transcript and never automatically resends earlier
+  requests. Review any completed work before asking again. The new `session.filtered`
+  event records the masked error. Remove references to that event from the config before
+  rolling back to 0.2.31 or earlier.
 
 ## 0.2.31 (2026-12-20)
 

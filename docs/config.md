@@ -586,14 +586,14 @@ Starting and resuming Cataly. These limits are fixed, not settings:
   replayed into a different conversation. A pinned conversation is never replaced automatically.
 - After a fresh start you asked for fails, the old conversation stays recorded and held until you
   choose `cataly chat start --fresh` (try fresh again) or `cataly chat start` (resume the old one).
-- When the provider refuses Cataly's chat or its content filter blocks it, the refused text stays
-  in the conversation and later messages tend to fail the same way. Discord then shows you a card
-  with a **새 세션으로 재시작** (Restart in a new session) button, in the room of the message that
-  was cut off. Pressing it closes the conversation, starts a new one and hands it the messages left
-  unanswered; their answers are replies to your original messages. Without Discord buttons, run
-  `cataly chat stop --force` and then `cataly chat start --fresh` for the same. The old
-  conversation's file stays on disk. The card goes away by itself if the conversation answers
-  again; a hub restart closes it.
+- After a provider refusal or content filter, Discord offers **새 세션으로 재시작**
+  (Restart in a new session) for a headless chat. Only the owner can start a new conversation
+  this way, and only while the original chat is idle and not pinned with `session_id`.
+  Without buttons, run `cataly chat stop` and then `cataly chat start --fresh` locally.
+  The notice expires when the chat moves on, stops or is replaced, or the hub restarts.
+  The old file stays on disk. **Earlier requests are not sent again.** A tool may have
+  already done the work or posted an answer. Check first and send only what remains as a
+  new message in the appropriate room.
 - Messages wait, untouched, until the conversation is confirmed, and then go once. A message
   written to Cataly just before its OMP stopped is looked up in the whole conversation file.
   It is written again, once at most and under its original ID, only when the complete file proves

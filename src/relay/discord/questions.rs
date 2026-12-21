@@ -297,6 +297,16 @@ impl Cards {
         self.lock().remove(dialog)
     }
 
+    /// An in-flight press owns its card until it submits or releases the reservation.
+    fn remove_open(&self, dialog: &str, message: Snowflake) -> Option<Card> {
+        let mut inner = self.lock();
+        let card = inner.open.get(dialog)?;
+        if card.message != message || card.state != State::Open {
+            return None;
+        }
+        inner.remove(dialog)
+    }
+
     /// Forgets local-only dialogs that are no longer open, so the set holds only open dialogs.
     fn keep_skipped(&self, live: &HashSet<&str>) {
         self.lock().skipped.retain(|d| live.contains(d.as_str()));
@@ -849,7 +859,7 @@ impl<T: Runtime> Intake<T> {
     }
 
     /// Records a posted question as open, or closes its record (DISC-OUT req. 76).
-    async fn mark_question(&self, channel: Snowflake, message: Snowflake, open: bool) {
+    async fn mark_question(&self, channel: Snowflake, message: Snowflake, open: bool) -> bool {
         let write = RelayWrite::Question {
             relay: NAME.into(),
             room: channel.to_string(),
@@ -863,7 +873,9 @@ impl<T: Runtime> Intake<T> {
                 "question record not closed"
             };
             log::warn(what, &[("error", &e)]);
+            return false;
         }
+        true
     }
 
     /// Questions left open by an earlier run are closed (DISC-OUT req. 76).
@@ -886,7 +898,7 @@ impl<T: Runtime> Intake<T> {
         self.restore_proofs().await;
     }
 
-    /// Keeps the cards in step with the lead's dialogs, work-session dialogs and submitted proofs.
+    /// Keeps dialogs, restart offers and submitted proofs in step with their sessions.
     pub(super) async fn sync_cards(self: &Arc<Self>) {
         let mut pending = Vec::new();
         if let Some(snapshot) = self.lead.snapshot()
@@ -915,32 +927,36 @@ impl<T: Runtime> Intake<T> {
                 target: Target::Lane(lane),
             });
         }
-        let restart = self.lead.filter_cut().map(|cut| restart::key(&cut));
+        let restart = self
+            .lead
+            .filter_cut()
+            .filter(|_| self.can_offer_restart())
+            .map(|cut| (format!("restart:{}", cut.id), cut));
         let live: HashSet<_> = pending
             .iter()
             .map(|p| p.key.as_str())
-            .chain(restart.as_deref())
+            .chain(restart.as_ref().map(|(key, _)| key.as_str()))
             .collect();
         self.cards.keep_skipped(&live);
-        let gone: Vec<Card> = {
+        let gone: Vec<_> = {
             let inner = self.cards.lock();
             inner
                 .open
                 .values()
                 .filter(|c| {
-                    !matches!(c.kind, Kind::Proof { .. } | Kind::Restart { .. })
-                        && c.state == State::Open
-                        && !live.contains(c.dialog.as_str())
+                    c.state == State::Open
+                        && !matches!(c.kind, Kind::Proof { .. })
+                        && (!live.contains(c.dialog.as_str())
+                            || (matches!(c.kind, Kind::Restart { .. })
+                                && !self.watches_restart(c.channel)))
                 })
-                .cloned()
+                .map(|c| (c.dialog.clone(), c.message))
                 .collect()
         };
-        for card in gone {
-            if self.cards.take(&card.dialog, card.message).is_none() {
-                continue;
+        for (dialog, message) in gone {
+            if let Some(card) = self.cards.remove_open(&dialog, message) {
+                self.close_superseded(&card).await;
             }
-            self.cards.remove(&card.dialog);
-            self.close_superseded(&card).await;
         }
         let known = |key: &str| {
             let inner = self.cards.lock();
@@ -952,7 +968,11 @@ impl<T: Runtime> Intake<T> {
             }
         }
         self.sync_proofs().await;
-        self.sync_restart().await;
+        if let Some((dialog, cut)) = restart
+            && !known(&dialog)
+        {
+            self.post_restart(cut, dialog).await;
+        }
     }
 
     /// Read only the opening that produced the card, never a replacement under the same ID.
@@ -964,6 +984,9 @@ impl<T: Runtime> Intake<T> {
     }
 
     fn current_card(&self, card: &Card) -> bool {
+        if let Kind::Restart { offer } = &card.kind {
+            return self.current_restart(offer, card.channel);
+        }
         card.target
             .as_ref()
             .is_none_or(|target| self.live_dialog(target, |_| ()).is_some())
@@ -1112,20 +1135,34 @@ impl<T: Runtime> Intake<T> {
     /// Registers the message before exposing any answers. A press can arrive before the edit
     /// response, so the card must already be open when Discord applies the edit.
     async fn publish_card(&self, card: Card, components: Option<Value>) -> bool {
-        let dialog = card.dialog.clone();
         let channel = card.channel;
         let message = card.message;
+        let registered = self.mark_question(channel, message, true).await;
+        let restart = matches!(card.kind, Kind::Restart { .. });
+        // Even a commands-only offer must be recoverable at startup. A new turn may have
+        // withdrawn it while Discord created the placeholder or the store recorded its ID.
+        if restart && (!registered || !self.can_offer_restart() || !self.current_card(&card)) {
+            self.close_superseded(&card).await;
+            return false;
+        }
+        let dialog = card.dialog.clone();
         let edit = json!({
             "content": card.body,
             "components": components.unwrap_or(Value::Array(Vec::new())),
         });
         self.cards.lock().open.insert(dialog.clone(), card);
-        self.mark_question(channel, message, true).await;
         let Err(e) = self.rest.edit(channel, message, edit).await else {
             return true;
         };
         log::warn("question not shown", &[("error", &e)]);
-        self.cards.remove(&dialog);
+        if restart {
+            // The edit may have reached Discord and the owner may already be answering it.
+            if self.cards.remove_open(&dialog, message).is_none() {
+                return true;
+            }
+        } else {
+            self.cards.remove(&dialog);
+        }
         self.edit_closing(
             channel,
             message,
@@ -1492,6 +1529,9 @@ impl<T: Runtime> Intake<T> {
         else {
             return self.refuse(&press, words.not_part).await;
         };
+        if matches!(card.kind, Kind::Restart { .. }) && (!self.buttons || action != "0") {
+            return self.refuse(&press, words.not_part).await;
+        }
         let Some(index) = action
             .parse::<usize>()
             .ok()
@@ -1619,6 +1659,9 @@ impl<T: Runtime> Intake<T> {
     }
 
     async fn close_superseded(&self, card: &Card) {
+        if matches!(card.kind, Kind::Restart { .. }) {
+            return self.close(card, restart::withdrawn(self.language)).await;
+        }
         let status = if card.kind == Kind::Approval {
             approval::words(self.language).run_ended
         } else {

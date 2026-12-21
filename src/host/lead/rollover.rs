@@ -39,8 +39,7 @@ impl<R: Runtime> Lead<R> {
                 })
     }
 
-    /// A lead that was running will wake after retirement even if autostart is disabled. The
-    /// retained stopped process also keeps the old watch from changing the phase to `Stopped`.
+    /// A lead that was running will wake after retirement even if autostart is disabled.
     pub(super) fn rotation_pending(&self) -> bool {
         self.phase().0 == Phase::NotStarted && self.current().is_some()
     }

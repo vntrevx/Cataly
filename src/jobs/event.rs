@@ -376,13 +376,12 @@ event_kinds! {
         "{notice}",
     ),
     /// The provider refused a run of Cataly's chat or its content filter blocked it. Discord shows
-    /// the owner a card offering a fresh conversation that takes the run's messages again.
+    /// the owner a clean start, never a replay of the run.
     (
         SessionFiltered,
         "session.filtered",
         &["role", "message"],
-        "{role} session's run was refused or filtered by the provider; a fresh conversation is \
-         offered: {message}",
+        "{role} session's run was refused or filtered by the provider: {message}",
     ),
     (
         DeliveryInDoubt,
