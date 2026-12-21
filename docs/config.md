@@ -445,9 +445,12 @@ native OMP` alongside the normal Superstack instructions.
   the standalone copy. The lead can select a `workflow` in `work.open` or `work.send` only while
   managed Superkit is on.
 - **Keep the Cataly-managed copy.** Keep `/superkit on` and disable the standalone copy in the
-  OMP environment where Cataly starts sessions. If `omp plugin list` shows it as an enabled plugin,
-  run `omp plugin disable omp-superkit` in that OMP profile. This also disables the plugin for
-  new standalone OMP sessions in that profile, including terminal sessions.
+  OMP environment where Cataly starts sessions. Run `omp plugin list` and use the identifier it
+  shows. For example, if the plugin is listed as `omp-superkit`, run `omp plugin disable omp-superkit`.
+  For a marketplace install, use the full plugin ID and match the installation scope with
+  `--scope user` or `--scope project`. This also affects new standalone OMP sessions in that scope,
+  including terminal sessions. If OMP loads the copy outside the plugin manager, disable it where
+  you configured it.
 
 Start a new Cataly session to pick up the change.
 
