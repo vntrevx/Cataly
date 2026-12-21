@@ -184,6 +184,16 @@ pub(crate) fn run(hub: &str, paths: &Paths) -> u8 {
         Ok(root) => root,
         Err(e) => return refuse(&format!("worker root: {e}")),
     };
+    // Use one spelling for the verified local drive root in session checks and
+    // on the wire. Git for Windows cannot create worktrees with a verbatim prefix.
+    #[cfg(windows)]
+    let root = match root.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        Some(drive) => match crate::sys::fs::windows_local_path(Path::new(drive)) {
+            Ok(path) if path.canonicalize().as_ref().ok() == Some(&root) => path,
+            _ => return refuse("worker root: ambiguous Windows path"),
+        },
+        None => root,
+    };
     let attempts = Attempts::new(&root);
     if let Err(e) = crate::sys::fs::ensure_private_dir(attempts.dir()) {
         return refuse(&e.to_string());
@@ -1549,6 +1559,9 @@ fn file(worker: &Worker, name: &str, p: &FileParams) -> Result<Value, String> {
         return Err("larger than 8 MiB".into());
     }
     if let Some(dir) = path.parent() {
+        #[cfg(windows)]
+        crate::sys::fs::ensure_private_dir(dir).map_err(|e| e.to_string())?;
+        #[cfg(not(windows))]
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
     crate::sys::fs::write_atomic(&path, &bytes).map_err(|e| e.to_string())?;

@@ -1220,7 +1220,11 @@ impl Session {
                 "two get_state answers named different model/thinking settings".into(),
             ));
         }
-        if !Path::new(&first.session_file).is_absolute() {
+        let absolute = match inner.proc.lock().await.as_ref() {
+            Some(Proc::Remote(remote)) => remote.hold.link().path_is_absolute(&first.session_file),
+            _ => Path::new(&first.session_file).is_absolute(),
+        };
+        if !absolute {
             return Err(BindFailure::Invalid(
                 "OMP reported a transcript path that is not absolute".into(),
             ));

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Windows SSH workers use drive paths that Git for Windows accepts and create
+  private settings directories under the worker account. The hub checks remote
+  transcript paths using the worker's operating system.
+
 ## 0.2.31 (2026-12-20)
 
 - `cataly events --follow --json` starts sooner for small updates. Readers
