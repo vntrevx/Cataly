@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- When the provider refuses Cataly's chat or its content filter blocks it (for example
+  `Provider finish_reason: content_filter` or `Refusal (cyber): ...`), Discord now shows a card
+  with a **Restart in a new session** button instead of leaving the request silently unanswered.
+  The press starts a fresh conversation and hands it the messages the cut-off run left unanswered;
+  their answers are posted as replies to the original messages, and the old conversation's file is
+  kept. Without Discord buttons the card names `cataly chat stop --force` and
+  `cataly chat start --fresh`, which do the same. A new event, `session.filtered`, records each
+  such run; a config that names it is refused by 0.2.31 and earlier. Work sessions are unchanged.
+
 ## 0.2.31 (2026-12-20)
 
 - `cataly events --follow --json` starts sooner for small updates. Readers

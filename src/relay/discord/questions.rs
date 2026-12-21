@@ -34,6 +34,7 @@ mod approval;
 mod models;
 mod panel;
 mod proof;
+mod restart;
 mod typed;
 mod work;
 /// The longest excerpt of a waiting dialog in its local notice.
@@ -99,11 +100,19 @@ enum Kind {
         key: String,
         id: String,
     },
+    /// The offer of a fresh conversation after a refused or filtered run of Cataly's chat
+    /// (`restart`); `offer` names it.
+    Restart {
+        offer: String,
+    },
 }
 
 impl Kind {
     fn buttons_only(&self) -> bool {
-        matches!(self, Self::Approval | Self::Proof { .. })
+        matches!(
+            self,
+            Self::Approval | Self::Proof { .. } | Self::Restart { .. }
+        )
     }
 }
 
@@ -619,7 +628,11 @@ fn answer_of(card: &Card, dialog: &Dialog, index: usize) -> Option<Value> {
         Kind::Ask { question, .. } => {
             json!({"answers": [{"id": question, "selectedOptions": [label]}]})
         }
-        Kind::Fields { .. } | Kind::Asks { .. } | Kind::Proof { .. } | Kind::Text => return None,
+        Kind::Fields { .. }
+        | Kind::Asks { .. }
+        | Kind::Proof { .. }
+        | Kind::Restart { .. }
+        | Kind::Text => return None,
         Kind::Form {
             field,
             values,
@@ -769,6 +782,7 @@ fn typed_answer(card: &Card, text: &str, words: &typed::Words) -> Result<Value, 
         Kind::Text => Ok(json!({ "value": text })),
         Kind::Approval => Err("approvals are answered with the buttons".into()),
         Kind::Proof { .. } => Err("proof cards are answered with the buttons".into()),
+        Kind::Restart { .. } => Err("a restart offer is taken with its button".into()),
     }
 }
 
@@ -901,7 +915,12 @@ impl<T: Runtime> Intake<T> {
                 target: Target::Lane(lane),
             });
         }
-        let live: HashSet<_> = pending.iter().map(|p| p.key.as_str()).collect();
+        let restart = self.lead.filter_cut().map(|cut| restart::key(&cut));
+        let live: HashSet<_> = pending
+            .iter()
+            .map(|p| p.key.as_str())
+            .chain(restart.as_deref())
+            .collect();
         self.cards.keep_skipped(&live);
         let gone: Vec<Card> = {
             let inner = self.cards.lock();
@@ -909,7 +928,7 @@ impl<T: Runtime> Intake<T> {
                 .open
                 .values()
                 .filter(|c| {
-                    !matches!(c.kind, Kind::Proof { .. })
+                    !matches!(c.kind, Kind::Proof { .. } | Kind::Restart { .. })
                         && c.state == State::Open
                         && !live.contains(c.dialog.as_str())
                 })
@@ -933,6 +952,7 @@ impl<T: Runtime> Intake<T> {
             }
         }
         self.sync_proofs().await;
+        self.sync_restart().await;
     }
 
     /// Read only the opening that produced the card, never a replacement under the same ID.
@@ -1487,6 +1507,9 @@ impl<T: Runtime> Intake<T> {
         }
         if let Kind::Proof { key, id } = &card.kind {
             return self.submit_proof(&card, key, id, index == 0, &press).await;
+        }
+        if let Kind::Restart { offer } = &card.kind {
+            return self.take_restart(&card, offer, &press).await;
         }
         let label = card.choices.get(index).cloned().unwrap_or_default();
         let done = if card.kind == Kind::Approval {

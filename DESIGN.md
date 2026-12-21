@@ -735,6 +735,24 @@ not establish a hard no-spend guarantee:
   that fails in a separate run gets a new alert even if it was written before the previous
   failure. A goal or background turn failing again without new input adds nothing; a model
   answer re-arms the alert. Cataly's own requests keep the relay's handling.
+- A headless run of Cataly's chat that ends this way because the provider refused it or its
+  content filter blocked it (OMP's `stopDetails` type `content_filter` or `refusal`, or its error
+  wording: `content_filter`, `Refusal (...)`, safety filters, guardrails, cyber safeguards) usually
+  fails the same conversation again on every later message, since the refused text stays in its
+  context. The hub keeps the run as an offer in memory (event `session.filtered`) until the owner
+  takes it, the same conversation gives a final answer again, or another conversation replaces
+  it. Discord shows the offer once, in the room of the newest request the failed runs took in
+  (else the home room), as a card with a **Restart in a new session** button; without Gateway
+  buttons the card names `cataly chat stop --force` and `cataly chat start --fresh` instead. Only
+  the owner's press counts. Taking the offer (the button, or any explicit `cataly chat start
+  --fresh`) closes the conversation, admits every message the failed runs took in again after a
+  `[fresh restart]` note, under request IDs derived from the offer and the old inbox rows, and
+  starts a fresh conversation. Once it started, each owner request among them waits for its answer
+  again under its new request ID, unless part of an answer to it was stored, so the new
+  conversation's answer is posted where the old one's would have gone. This is the one case where
+  written deliveries go into a different conversation, on the owner's explicit act. The old
+  file is kept. A pinned `session_id` refuses the offer, as it refuses `--fresh`. A hub restart
+  drops the offer and closes its card like any open question.
 - Guidance text for Cataly and work sessions says: never redeem a reset, buy credits, enable overage or switch
   account, provider or model yourself; OMP's configured fallback may change the model for you; when it is
   exhausted, stop, save progress and report. This replaces the stricter "no switching" wording in LANE req. 13

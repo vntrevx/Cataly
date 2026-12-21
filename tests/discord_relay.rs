@@ -16,6 +16,8 @@
 mod category_answer_restart;
 #[path = "discord_relay/decisions.rs"]
 mod decisions;
+#[path = "discord_relay/fresh_restart.rs"]
+mod fresh_restart;
 #[path = "discord_relay/lane_questions.rs"]
 mod lane_questions;
 #[path = "discord_relay/migration.rs"]

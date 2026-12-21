@@ -351,6 +351,15 @@ pub(crate) enum RelayWrite {
         room: String,
         message: String,
     },
+    /// The owner's fresh restart of Cataly's chat after a filtered run hands each request that run
+    /// left unanswered to the new conversation again under `to`, the request ID of its new inbox
+    /// row: a hand-off of `target` under `from` waits for an answer again, unless part of an answer
+    /// to it was already stored. Any relay's.
+    Retake {
+        target: String,
+        from: String,
+        to: String,
+    },
     /// The answer of a hand-off: `abandoned` (its uncertain part dropped; it stays `posting` while
     /// a part never tried is pending), `posted` (a follow-up answered a request let go), or
     /// `dropped` with its pending parts discarded.
@@ -398,6 +407,8 @@ pub(crate) enum RelayDone {
     PromiseNoticeTaken(bool),
     /// Only the messages transitioned by this failed run need a warning reaction.
     FailedMessages(Vec<String>),
+    /// [`RelayWrite::Retake`]: how many hand-offs wait for an answer again.
+    Retaken(usize),
 }
 
 /// One stored earlier-conversation row.
@@ -783,6 +794,15 @@ pub(super) fn write(
             )?;
             Ok(RelayDone::Done)
         }
+        RelayWrite::Retake { target, from, to } => tx
+            .execute(
+                "UPDATE handoffs AS h SET request_id = ?3, answer = 'waiting', updated_ms = ?4 \
+                 WHERE h.target = ?1 AND h.request_id = ?2 AND h.answer IN ('waiting', 'abandoned') \
+                 AND h.state IN ('handed', 'delivered') AND NOT EXISTS (SELECT 1 FROM outbox_parts p \
+                 WHERE p.relay = h.relay AND p.room = h.room AND p.source = h.message AND p.turn = 0)",
+                params![target, from, to, now],
+            )
+            .map(RelayDone::Retaken),
         RelayWrite::Answer { .. } | RelayWrite::Question { .. } | RelayWrite::Continue { .. } => {
             write_marks(tx, change, now)
         }
@@ -2130,6 +2150,27 @@ impl Reads {
         )?;
         stmt.query_map(params![relay, FAILED_ROOM], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect()
+    }
+
+    /// The room of the newest request of `relay` that `target` took in with one of `deliveries`.
+    pub(crate) fn room_of_deliveries(
+        &self,
+        relay: &str,
+        target: &str,
+        deliveries: &[String],
+    ) -> rusqlite::Result<Option<String>> {
+        let deliveries = serde_json::to_string(deliveries)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        self.0
+            .query_row(
+                "SELECT h.room FROM handoffs h JOIN receipts r \
+                 ON (r.target, r.request_id) = (h.target, h.request_id) \
+                 JOIN inbox i ON i.id = r.inbox_id WHERE h.relay = ?1 AND h.target = ?2 \
+                 AND i.delivery_id IN (SELECT value FROM json_each(?3)) ORDER BY i.id DESC LIMIT 1",
+                params![relay, target, deliveries],
+                |r| r.get(0),
+            )
+            .optional()
     }
 
     /// Recheck just before the reaction: a newer answer, deletion or reset wins.

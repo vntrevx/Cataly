@@ -875,6 +875,26 @@ impl Reads {
         stmt.query_map([delivery], inbox_from_row)?.collect()
     }
 
+    /// The rows `target` took in with the deliveries `deliveries`, oldest first, each with the
+    /// request ID it was admitted under: what a run that failed on them did not answer.
+    pub(crate) fn taken_in(
+        &self,
+        target: &str,
+        deliveries: &[String],
+    ) -> rusqlite::Result<Vec<(InboxRow, Option<String>)>> {
+        let deliveries = serde_json::to_string(deliveries)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        let mut stmt = self.0.prepare(&format!(
+            "SELECT {INBOX_COLUMNS}, (SELECT r.request_id FROM receipts r \
+             WHERE r.target = inbox.target AND r.inbox_id = inbox.id) FROM inbox \
+             WHERE target = ?1 AND delivery_id IN (SELECT value FROM json_each(?2)) ORDER BY id"
+        ))?;
+        stmt.query_map(params![target, deliveries], |r| {
+            Ok((inbox_from_row(r)?, r.get(9)?))
+        })?
+        .collect()
+    }
+
     /// The inbox rows of a target's newest delivery that reached or may have reached it: the input
     /// its current or last turn works on.
     pub(crate) fn newest_delivery_rows(&self, target: &str) -> rusqlite::Result<Vec<InboxRow>> {

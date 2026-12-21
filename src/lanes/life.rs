@@ -823,7 +823,9 @@ impl<R: Runtime> Lanes<R> {
                     self.dialogs_changed();
                 }
                 SessionEvent::CostCapped { message } => self.cost_capped(&key, &message).await,
-                SessionEvent::TurnFailed { message, inputs } => {
+                SessionEvent::TurnFailed {
+                    message, inputs, ..
+                } => {
                     let handle = session.states().borrow().handle.clone();
                     self.turn_failed(&key, &message, handle, inputs).await;
                 }
@@ -965,6 +967,7 @@ mod tests {
         spoken.follow(&SessionEvent::TurnFailed {
             message: "model stopped".into(),
             inputs: vec![],
+            filtered: false,
         });
         assert_eq!(spoken.follow(&ended(20)), None);
         assert_eq!(spoken.follow(&SessionEvent::Quiet), None);

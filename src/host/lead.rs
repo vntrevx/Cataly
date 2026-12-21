@@ -13,8 +13,11 @@
 //! verified, unpinned conversation over with a durable handoff ([`rollover`]). Exhausting the
 //! restart limit keeps a durable hold across hub restarts until an explicit lead start. Startup
 //! timeouts require verified cleanup and a free lease, with five retries inside one durable
-//! 300-second episode. A lead idle for `[lead] idle_sleep` wakes for messages ([`sleep`]).
+//! 300-second episode. A lead idle for `[lead] idle_sleep` wakes for messages ([`sleep`]). A run
+//! the provider refused or filtered offers the owner a fresh conversation that takes its messages
+//! again ([`filtered`]).
 
+pub(crate) mod filtered;
 pub(crate) mod notice;
 pub(crate) mod ownership;
 mod rollover;
@@ -679,6 +682,9 @@ pub(crate) struct Lead<R: Runtime> {
     /// What the owner is told directly ([`notice`]).
     notices: notice::Notices,
     attempt: Mutex<Attempt>,
+    /// The run the provider refused or filtered, until a fresh start takes its messages again, and
+    /// the requests taken again that wait for the next start ([`filtered`]).
+    filtered: Mutex<filtered::Filtered>,
 }
 
 impl<R: Runtime> Lead<R> {
@@ -712,6 +718,7 @@ impl<R: Runtime> Lead<R> {
             active: Mutex::new(Instant::now()),
             notices: notice::Notices::default(),
             attempt: Mutex::new(Attempt::default()),
+            filtered: Mutex::default(),
         })
     }
 
@@ -1048,6 +1055,10 @@ impl<R: Runtime> Lead<R> {
         {
             return Err("a pinned session_id conflicts with --fresh".into());
         }
+        // An explicit fresh start takes the messages a filtered run left unanswered again.
+        if fresh {
+            self.retake_filtered().await?;
+        }
         let pin = self
             .env
             .config
@@ -1071,7 +1082,11 @@ impl<R: Runtime> Lead<R> {
         self.recovery().end("bound", None).await?;
         self.keep_restart_hold("").await?;
         // Keep the startup state machine out of the common control request's future.
-        Box::pin(self.launch(fresh, true, None)).await
+        let started = Box::pin(self.launch(fresh, true, None)).await;
+        if started.is_ok() {
+            self.hand_again().await;
+        }
+        started
     }
 
     /// Under the start lock; `again` is the session an already scheduled restart resumes. `owner`
@@ -1880,6 +1895,7 @@ impl<R: Runtime> Lead<R> {
                 }
                 Err(broadcast::error::RecvError::Closed) => return,
             };
+            self.follow_filter(&identity.0, &event);
             self.forward(&event);
             rechecks.follow(&event);
             match event {
