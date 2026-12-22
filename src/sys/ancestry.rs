@@ -117,7 +117,7 @@ async fn chain_now(pid: u32) -> Chain {
             stat_parent(&text)
         })
     };
-    tokio::task::spawn_blocking(read).await.unwrap_or_default()
+    crate::sys::blocking(read).await.unwrap_or_default()
 }
 
 #[cfg(target_os = "macos")]
@@ -147,7 +147,7 @@ async fn chain_now(pid: u32) -> Chain {
 
 #[cfg(windows)]
 async fn chain_now(pid: u32) -> Chain {
-    tokio::task::spawn_blocking(move || windows::snapshot(pid))
+    crate::sys::blocking(move || windows::snapshot(pid))
         .await
         .unwrap_or_else(|err| Chain {
             issue: Some(format!("ancestry task failed: {err}")),

@@ -595,7 +595,7 @@ pub(super) async fn install(
     create_atomic(&archive_path, archive).map_err(|e| e.to_string())?;
     create_atomic(&stage.0.join("LICENSE"), license).map_err(|e| e.to_string())?;
     // Move stage ownership into the blocking task so cancellation cannot leave a partial tree.
-    let stage = tokio::task::spawn_blocking(move || {
+    let stage = crate::sys::blocking(move || {
         let input = File::open(archive_path).map_err(|e| e.to_string())?;
         extract_zip(&stage.0, input, UNPACKED_MAX)?;
         Ok::<_, String>(stage)

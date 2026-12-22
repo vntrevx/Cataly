@@ -5,7 +5,6 @@
 //! the managed Superkit package passed explicitly to hosted launches. Health fails, and session
 //! starts are refused, when the link is missing or does not hold this binary's bridge.
 
-#[cfg(unix)]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -14,19 +13,17 @@ use std::sync::LazyLock;
 const SOURCE: &str = include_str!("../../extension/cataly.ts");
 const WORKER_MEMORY: &str = include_str!("../../extension/worker-memory.ts");
 const WORKER_MEMORY_FILE: &str = "cataly-worker-memory-v1.ts";
-/// The version line of the source, filled in by [`file`] (IR req. 6).
-const VERSION_LINE: &str = "const VERSION = \"0.0.0-source\";";
 /// The link's file name in OMP's extension folder.
 pub(crate) const LINK_NAME: &str = "cataly.ts";
 
 /// The extension file this binary installs: the source with the product version filled in.
 pub(crate) fn file() -> &'static str {
     static FILE: LazyLock<String> = LazyLock::new(|| {
-        SOURCE.replacen(
-            VERSION_LINE,
-            &format!("const VERSION = \"{}\";", crate::sys::release::VERSION),
-            1,
-        )
+        const BRIDGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cataly.ts.deflate"));
+        let mut source = String::with_capacity(SOURCE.len() + env!("CARGO_PKG_VERSION").len());
+        let mut decoder = flate2::bufread::DeflateDecoder::new(BRIDGE);
+        assert!(decoder.read_to_string(&mut source).is_ok());
+        source
     });
     &FILE
 }
@@ -270,10 +267,12 @@ mod tests {
     #[test]
     fn shipped_bridge_keeps_its_source_budget_and_release_version() {
         assert!(code_lines(SOURCE) <= 600);
-        assert!(file().contains(&format!(
-            "const VERSION = \"{}\";",
-            env!("CARGO_PKG_VERSION")
-        )));
+        let version = format!("const VERSION = \"{}\";", env!("CARGO_PKG_VERSION"));
+        assert!(file().contains(&version));
+        assert_eq!(
+            file(),
+            SOURCE.replacen("const VERSION = \"0.0.0-source\";", &version, 1)
+        );
     }
 
     #[test]

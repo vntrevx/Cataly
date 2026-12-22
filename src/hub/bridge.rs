@@ -310,11 +310,12 @@ async fn placed(hub: &Hub, handle: &str, role: Role, worker: Option<&str>) -> Re
 /// One bridge connection a worker opened as a channel of its stream: its first line must be the
 /// hello; nothing but the bridge is spoken here, and nothing of the control protocol.
 pub(crate) async fn from_worker(hub: Arc<Hub>, worker: String, stream: tokio::io::DuplexStream) {
-    let (read, mut writer) = tokio::io::split(stream);
+    let (read, writer) = tokio::io::split(stream);
     let mut reader = BufReader::new(read);
     let Ok(Line::Text(line)) = tokio::time::timeout(SILENT, read_line(&mut reader)).await else {
         return;
     };
+    let mut writer = Writer::Worker(writer);
     match crate::proto::decode(&line) {
         Ok(request) if request.method == HELLO => {
             serve(
@@ -342,7 +343,20 @@ pub(crate) async fn from_worker(hub: Arc<Hub>, worker: String, stream: tokio::io
     }
 }
 
-async fn write<W: AsyncWrite + Unpin>(writer: &mut W, response: &Response) -> bool {
+/// The handshake owns the write half until it hands it to the heartbeat pump.
+pub(super) enum Writer {
+    #[cfg(unix)]
+    Local(tokio::net::unix::OwnedWriteHalf),
+    #[cfg(windows)]
+    Local(tokio::io::WriteHalf<crate::sys::pipe::Stream>),
+    Worker(tokio::io::WriteHalf<tokio::io::DuplexStream>),
+}
+
+async fn write(writer: &mut Writer, response: &Response) -> bool {
+    let writer: &mut (dyn AsyncWrite + Unpin + Send) = match writer {
+        Writer::Local(writer) => writer,
+        Writer::Worker(writer) => writer,
+    };
     let line = response.to_line();
     matches!(
         tokio::time::timeout(WRITE_TIMEOUT, writer.write_all(line.as_bytes())).await,
@@ -355,18 +369,15 @@ async fn write<W: AsyncWrite + Unpin>(writer: &mut W, response: &Response) -> bo
 /// act in the session's role.
 /// `worker` names the worker whose stream carries the connection, if one does.
 #[allow(clippy::too_many_lines)]
-pub(crate) async fn serve<R, W>(
+pub(super) async fn serve(
     hub: &Arc<Hub>,
     id: u64,
     params: Value,
-    reader: &mut R,
-    mut writer: W,
+    mut reader: &mut (dyn AsyncBufRead + Unpin + Send),
+    mut writer: Writer,
     pid: Option<i32>,
     worker: Option<&str>,
-) where
-    R: AsyncBufRead + Unpin,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
+) {
     let raw = params.clone();
     let mut hello: Hello = serde_json::from_value(params).unwrap_or_default();
     let continuing = matches!(
@@ -457,7 +468,7 @@ pub(crate) async fn serve<R, W>(
     }
     let writer_task = crate::sys::spawn(pump(writer, rx));
     loop {
-        let line = match tokio::time::timeout(SILENT, read_line(reader)).await {
+        let line = match tokio::time::timeout(SILENT, read_line(&mut reader)).await {
             Ok(Line::Text(line)) => line,
             Ok(Line::TooLong | Line::Closed) | Err(_) => break,
         };
@@ -713,13 +724,7 @@ fn open_query(
 }
 
 /// Tells a refused hello `none`; a protocol mismatch is also recorded (EXT req. 4).
-async fn refuse<W: AsyncWrite + Unpin>(
-    hub: &Hub,
-    writer: &mut W,
-    id: u64,
-    mismatch: bool,
-    reason: String,
-) {
+async fn refuse(hub: &Hub, writer: &mut Writer, id: u64, mismatch: bool, reason: String) {
     if mismatch {
         let emit = Emit::new(EventKind::BridgeRefused, Severity::Warning, false, "bridge")
             .with("reason", &reason);
@@ -749,7 +754,7 @@ fn terminal(
 }
 
 /// Writes queued responses to the bridge, with a heartbeat while nothing else is queued.
-async fn pump<W: AsyncWrite + Unpin>(mut writer: W, mut rx: mpsc::Receiver<Response>) {
+async fn pump(mut writer: Writer, mut rx: mpsc::Receiver<Response>) {
     let mut beat = tokio::time::interval(HEARTBEAT);
     beat.tick().await;
     loop {

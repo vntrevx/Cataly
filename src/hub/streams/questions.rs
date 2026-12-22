@@ -194,7 +194,7 @@ async fn snapshot(source: &Source, stopped: &watch::Receiver<bool>) -> Result<Ve
     match source {
         Source::Local(path) => {
             let path = path.clone();
-            tokio::task::spawn_blocking(move || {
+            crate::sys::blocking(move || {
                 crate::omp::transcript::question_tail(&path, CAP).map_err(|_| ())
             })
             .await

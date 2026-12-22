@@ -479,7 +479,7 @@ async fn connection(hub: &Arc<Hub>, stream: Stream, pid: Option<i32>) {
                 request.id,
                 request.params,
                 &mut reader,
-                writer,
+                super::bridge::Writer::Local(writer),
                 pid,
                 None,
             )

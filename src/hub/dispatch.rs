@@ -945,7 +945,7 @@ async fn slack_upload(hub: &Hub, p: proto::DiscordParams) -> Result<Value, Failu
         .map(|n| n.to_string_lossy().into_owned())
         .ok_or_else(|| bad("the path names no file".into()))?;
     let read = file.clone();
-    let bytes = tokio::task::spawn_blocking(move || {
+    let bytes = crate::sys::blocking(move || {
         let size = std::fs::metadata(&read)?.len();
         if size > crate::relay::slack::UPLOAD_MAX {
             return Err(std::io::Error::from(std::io::ErrorKind::FileTooLarge));
