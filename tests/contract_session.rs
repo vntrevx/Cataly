@@ -430,7 +430,7 @@ fn wait_lead(hub: &TestHub, pred: impl Fn(&Value) -> bool) -> Value {
 #[cfg(unix)]
 #[test]
 fn a_surviving_writer_blocks_resume_after_hub_sigkill() {
-    use rustix::fs::{CWD, Mode, mkfifoat};
+    use rustix::fs::{Mode, OFlags, open};
     use std::os::unix::fs::PermissionsExt;
     if !enabled() {
         return;
@@ -438,12 +438,18 @@ fn a_surviving_writer_blocks_resume_after_hub_sigkill() {
     let sandbox = Sandbox::new("survivor");
     let pipe = |name: &str| {
         let path = sandbox.root.join(name);
-        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .unwrap()
+        assert!(
+            std::process::Command::new("mkfifo")
+                .args(["-m", "600"])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let flags = OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let reader = open(&path, OFlags::RDONLY | flags, Mode::empty()).unwrap();
+        let writer = open(&path, OFlags::WRONLY | flags, Mode::empty()).unwrap();
+        (reader, writer)
     };
     let input = pipe("input");
     let output = pipe("output");
