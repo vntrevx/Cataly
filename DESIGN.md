@@ -845,7 +845,7 @@ path. The values come from the specs; the main ones:
 | `gh` / git local / git push | 60 s (GitHub reads in done checks 120 s) / 60 s / 300 s |
 | Job commands | per job (default 30 s, max 1 day) |
 | Bridge: connect / report tool / job tool / shell veto / stop gate | 1 s / 10 s / 60 s (longer for `answer`, `hub.restart.result`, `avatar.set`; a stopped turn ends the wait at once) / 2 s / 1 s |
-| Session file reads | header 64 KiB (1 MiB for reopen); replies start at retained request/search offsets or the last 8 MiB (a request with no retained offset found complete in the last 16 KiB reads only those), searching the unread prefix within 2 s; delivery-marker search whole file within 10 s; over 64 MiB, only positive reply or marker evidence in the last 8 MiB is usable |
+| Session file reads | header 64 KiB (1 MiB for reopen); resume entries up to 64 MiB; replies start at retained request/search offsets or the last 8 MiB (a request with no retained offset found complete in the last 16 KiB reads only those), searching the unread prefix within 2 s; delivery-marker search whole file within 10 s; over 256 MiB, only positive reply or marker evidence in the last 8 MiB is usable |
 | Release check / install downloads | 15 s, streaming metadata / connect 10 s, 120 s per asset, binary ≤ 128 MiB |
 
 ### 9.5 No panics

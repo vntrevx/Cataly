@@ -622,6 +622,7 @@ impl Port {
             turn_ended_ms: st.turn_ended_ms,
             // The bridge steers only a turn OMP streams: between its start and its end.
             streaming: !st.idle && st.turn_started_ms.is_some(),
+            awaiting: st.awaiting && !st.interrupted && st.turn_started_ms.is_none(),
             background_pending: st.background_pending(),
             reason: st.fault.clone().or_else(|| st.held.clone()).or_else(|| {
                 st.lost
@@ -1737,17 +1738,22 @@ impl Control for Session {
         Ok(())
     }
 
-    async fn close(&self, force: bool) -> Result<StopRecord, String> {
+    async fn close_for(&self, force: bool, prior: Option<&Snapshot>) -> Result<StopRecord, String> {
         let stopped = self.port.lock().stop.clone();
         if let Some(mut record) = stopped {
             record.cleanup = self.port.confirm_exit(EXIT_GRACE).await;
             return Ok(record);
         }
         let _busy = self.begin()?;
-        let reply = self
-            .port
-            .command("shutdown", json!({ "force": force }))
-            .await;
+        let fields = if let Some(before) = prior {
+            self.refresh().await?;
+            self.snapshot().check_rollover(before)?;
+            // A switch before the bridge takes the command must not close the new conversation.
+            json!({ "force": force, "session": before.session_id })
+        } else {
+            json!({ "force": force })
+        };
+        let reply = self.port.command("shutdown", fields).await;
         match reply {
             Ok(r) => {
                 if let Some(why) = Self::refused(&r) {

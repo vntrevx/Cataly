@@ -22,6 +22,8 @@ pub(crate) mod ownership;
 mod rollover;
 mod sleep;
 
+pub(super) use rollover::Rollover;
+
 use std::collections::{BTreeMap, VecDeque};
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt as _;
@@ -851,7 +853,7 @@ impl<R: Runtime> Lead<R> {
                         }
                     }
                 }
-                self.rollover_if_idle().await;
+                self.rollover_if_ready().await;
                 let _ = self.flush().await;
             }
             self.sleep_if_idle().await;
@@ -2044,16 +2046,15 @@ impl<R: Runtime> Lead<R> {
     async fn flush(&self) -> Result<(), String> {
         let _one = self.flushing.lock().await;
         let session = self.current();
-        if self.rollover_due(session.as_deref()) {
-            return Ok(());
-        }
         let blocked = session
             .as_ref()
             .is_some_and(|s| s.snapshot().quota_blocked.is_some());
         let sending = Instant::now();
         let notes = self
             .mailbox
-            .flush(session.as_deref(), blocked)
+            .flush_before_rollover(session.as_deref(), blocked, || {
+                self.rollover(session.as_deref())
+            })
             .await
             .map_err(|e| e.to_string())?;
         self.report(notes, sending).await;
@@ -2188,13 +2189,14 @@ impl<R: Runtime> Lead<R> {
                 .as_ref()
                 .is_some_and(|s| s.snapshot().quota_blocked.is_some());
             let sending = Instant::now();
-            let (receipt, stored, notes) = if self.rollover_due(session.as_deref()) {
-                let (receipt, stored) = self.mailbox.admit(&request).await?;
-                (receipt, stored, Vec::new())
-            } else {
+            let (receipt, stored, notes) = if self.rollover(session.as_deref()) == Rollover::Normal
+            {
                 self.mailbox
                     .deliver_as(&request, session.as_deref(), blocked, live)
                     .await?
+            } else {
+                let (receipt, stored) = self.mailbox.admit(&request).await?;
+                (receipt, stored, Vec::new())
             };
             self.track_wake(stored, &request, Wake { called, relay });
             self.report(notes, sending).await;

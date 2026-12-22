@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use super::lead::Rollover;
 use super::{Control, DeliverOutcome, Delivery, Snapshot, Status, TEXT_MAX, Timing, Workflow};
 use crate::omp::transcript::{self, Found};
 use crate::store::host::{
@@ -805,6 +806,16 @@ impl Mailbox {
         session: Option<&S>,
         quota_blocked: bool,
     ) -> Result<Vec<Note>, StoreError> {
+        self.flush_before_rollover(session, quota_blocked, || Rollover::Normal)
+            .await
+    }
+
+    pub(crate) async fn flush_before_rollover<S: Control>(
+        &self,
+        session: Option<&S>,
+        quota_blocked: bool,
+        plan: impl Fn() -> Rollover,
+    ) -> Result<Vec<Note>, StoreError> {
         let mut notes = Vec::new();
         let target = self.target.clone();
         let sent = self.store.read(move |r| r.sent_deliveries(&target)).await?;
@@ -815,6 +826,7 @@ impl Mailbox {
                     notes.push(Note::Confirmed { after_ms });
                 }
                 Check::Wait => return Ok(notes),
+                Check::Resend if plan() != Rollover::Normal => return Ok(notes),
                 Check::Resend => match self.resend(&delivery, session).await? {
                     Some(note) => {
                         notes.push(note);
@@ -862,7 +874,7 @@ impl Mailbox {
                 }
             }
         }
-        if let Some(note) = self.send(session, quota_blocked).await? {
+        if let Some(note) = self.send(session, quota_blocked, plan).await? {
             notes.push(note);
         }
         Ok(notes)
@@ -1122,16 +1134,28 @@ impl Mailbox {
         &self,
         session: Option<&S>,
         quota_blocked: bool,
+        plan: impl Fn() -> Rollover,
     ) -> Result<Option<Note>, StoreError> {
         let Some(session) = session.filter(|s| s.alive()) else {
             return Ok(None);
+        };
+        let policy = plan();
+        let open = match policy {
+            Rollover::Normal => None,
+            Rollover::Hold | Rollover::Retire => return Ok(None),
+            Rollover::OwnerOnly => {
+                let target = self.target.clone();
+                let mut rows = self.store.read(move |r| r.inbox_open(&target)).await?;
+                rows.retain(|r| r.owner);
+                Some(rows)
+            }
         };
         let Some(Batch {
             delivery,
             inbox,
             timing,
             ..
-        }) = self.batch(session, quota_blocked, None, None, None).await?
+        }) = self.batch(session, quota_blocked, None, None, open).await?
         else {
             return Ok(None);
         };
@@ -1145,6 +1169,10 @@ impl Mailbox {
         );
         done?;
         outgoing.fresh = refreshed.is_ok();
+        if plan() != policy || (policy == Rollover::OwnerOnly && !outgoing.fresh) {
+            let changed = DeliverOutcome::wrong_timing(session.snapshot().status);
+            return self.conclude(&id, changed, None, inbox).await;
+        }
         self.write(session, id, outgoing, inbox).await
     }
 
@@ -1535,6 +1563,38 @@ mod tests {
             session,
             dir,
         )
+    }
+
+    #[tokio::test]
+    async fn rollover_filters_non_owner_input_and_rechecks_before_writing() {
+        let (mailbox, fake, session, _dir) = box_and_session("rollover-filter").await;
+        let other = Message {
+            sender: "lane".into(),
+            owner: false,
+            ..owner("urgent note", None)
+        };
+        mailbox.admit(&other).await.unwrap();
+        mailbox.admit(&owner("owner question", None)).await.unwrap();
+        let calls = std::cell::Cell::new(0);
+        mailbox
+            .flush_before_rollover(Some(&*session), false, || {
+                if calls.replace(1) == 0 {
+                    Rollover::OwnerOnly
+                } else {
+                    Rollover::Retire
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(fake.seen("prompt").len(), 0);
+        assert_eq!(mailbox.list().await.unwrap().len(), 2);
+        mailbox
+            .flush_before_rollover(Some(&*session), false, || Rollover::OwnerOnly)
+            .await
+            .unwrap();
+        let prompt = fake.seen("prompt").pop().unwrap();
+        let text = prompt["message"].as_str().unwrap();
+        assert!(text.contains("owner question") && !text.contains("urgent note"));
     }
 
     #[tokio::test]

@@ -164,7 +164,7 @@ impl Control for Hosting {
         each!(self, s => s.model_check())
     }
 
-    async fn close(&self, force: bool) -> Result<StopRecord, String> {
-        each!(self, s => s.close(force).await)
+    async fn close_for(&self, force: bool, prior: Option<&Snapshot>) -> Result<StopRecord, String> {
+        each!(self, s => s.close_for(force, prior).await)
     }
 }

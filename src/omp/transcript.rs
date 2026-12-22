@@ -5,7 +5,7 @@
 //! reply read from retained request/search offsets or the last 8 MiB; a request with no retained
 //! offset is first looked for in the last 16 KiB. Missing tags resume beyond
 //! searched prefixes; a spent head-search budget leaves complete tail results usable. Marker searches
-//! read the whole file within 10 s. Nothing over 64 MiB is read. Every read here blocks; callers use
+//! read up to 256 MiB within 10 s, or only the tail of a larger file. Reads block; callers use
 //! the async wrappers, which run on the blocking pool.
 
 use std::borrow::Cow;
@@ -30,10 +30,11 @@ use crate::{
 const HEADER_BYTES: u64 = 64 * 1024;
 /// Header search window when a transcript is reopened.
 const REOPEN_HEADER_BYTES: u64 = 1024 * 1024;
-/// Largest session file read at all.
-const FILE_LIMIT: u64 = 64 * 1024 * 1024;
+/// Largest file searched in full. A single branch entry still has its own allocation bound.
+const FILE_LIMIT: u64 = 256 * 1024 * 1024;
+const ENTRY_LIMIT: u64 = 64 * 1024 * 1024;
 /// Leave room for the last in-flight turn before the lead's transcript reaches `FILE_LIMIT`.
-pub(crate) const LEAD_ROLLOVER_BYTES: u64 = 56 * 1024 * 1024;
+pub(crate) const LEAD_ROLLOVER_BYTES: u64 = 224 * 1024 * 1024;
 /// The initial reply-search window and the longest entry a reply or marker search parses.
 const SEARCH_TAIL: u64 = 8 * 1024 * 1024;
 /// The newest bytes read first for a request tag with no kept position: a new request is almost
@@ -75,7 +76,9 @@ impl fmt::Display for TranscriptError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io(e) => write!(f, "session file: {e}"),
-            Self::TooLarge => f.write_str("session file exceeds 64 MiB"),
+            Self::TooLarge => {
+                f.write_str("session file exceeds 256 MiB or an entry exceeds 64 MiB")
+            }
             Self::Malformed => f.write_str("session file is not valid JSON lines"),
             Self::Verification(check) => write!(f, "exact resume check failed: {check:?}"),
         }
@@ -958,12 +961,12 @@ fn read_branch(handle: File, cwd: PathBuf) -> Result<Transcript> {
         line.clear();
         let read = reader
             .by_ref()
-            .take(FILE_LIMIT + 1)
+            .take(ENTRY_LIMIT + 1)
             .read_until(b'\n', &mut line)?;
         if read == 0 {
             break;
         }
-        if u64::try_from(line.len()).unwrap_or(u64::MAX) > FILE_LIMIT {
+        if u64::try_from(line.len()).unwrap_or(u64::MAX) > ENTRY_LIMIT {
             return Err(TranscriptError::TooLarge);
         }
         trim_newline(&mut line);

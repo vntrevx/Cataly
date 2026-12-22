@@ -534,6 +534,9 @@ pub(crate) struct Snapshot {
     /// A turn that only waits for background work does not stream.
     #[serde(skip)]
     pub(crate) streaming: bool,
+    /// A non-interrupted turn ended awaiting background work, with no foreground input left.
+    #[serde(skip)]
+    pub(crate) awaiting: bool,
     /// The hub's own interrupt ended a turn that still awaits background work: OMP starts no turn
     /// for that work, so the session takes input and its inbox goes out, while stop, update,
     /// idle-sleep, rollover and a work session's close wait for OMP to settle (HOST req. 62).
@@ -662,6 +665,7 @@ impl Snapshot {
             turn_started_ms: None,
             turn_ended_ms: None,
             streaming: false,
+            awaiting: false,
             background_pending: false,
             reason: None,
             quota_blocked: match runtime {
@@ -933,7 +937,14 @@ pub(crate) trait Control: Send + Sync + 'static {
     fn model_check(&self) -> Option<String> {
         None
     }
-    fn close(&self, force: bool) -> impl Future<Output = Result<StopRecord, String>> + Send;
+    fn close(&self, force: bool) -> impl Future<Output = Result<StopRecord, String>> + Send {
+        self.close_for(force, None)
+    }
+    fn close_for(
+        &self,
+        force: bool,
+        rollover: Option<&Snapshot>,
+    ) -> impl Future<Output = Result<StopRecord, String>> + Send;
 }
 
 /// A random lower-case hex token of `bytes` bytes.

@@ -606,12 +606,15 @@ Starting and resuming Cataly. These limits are fixed, not settings:
   `cataly chat start` to resume the same conversation; `cataly chat start --fresh` starts a new
   one only if that is what you want. `cataly chat status` and `cataly health` show the target,
   the attempt, the last cleanup and lease answer, the inbox counts and, while held, the same text.
-- Without `session_id`, Cataly starts a new conversation on first use and rolls over at
-  56 MiB. The hub waits for a running turn and any dialog to finish, saves a handoff with the
-  messages still awaiting a reply, then starts a new conversation on the same runtime and in the
-  same folder. The old transcript stays on disk, and the hub can make the same handoff on startup
-  if the old file is already too large to resume. New messages wait; written deliveries are not
-  replayed into a different conversation. A pinned conversation is never replaced automatically.
+- Without `session_id`, Cataly starts a new conversation on first use. At 224 MiB it rolls
+  over when idle or on the next start. Cataly waits for running turns and open dialogs. While the
+  lead waits only for background work, it can still receive owner messages until 240 MiB.
+  From then on, a waiting owner message triggers rollover instead. This can stop background
+  work; check its results before retrying. Cataly never cuts off work left by a hub interrupt.
+  Cataly keeps the original file, saves a handoff with unanswered messages, and starts the new
+  conversation on the same runtime and in the same folder. Queued messages go to the new lead;
+  written deliveries are not replayed there. A pinned conversation is never replaced automatically.
+  Exact resume is limited to 256 MiB per file and 64 MiB per entry.
 - After a fresh start you asked for fails, the old conversation stays recorded and held until you
   choose `cataly chat start --fresh` (try fresh again) or `cataly chat start` (resume the old one).
 - After a provider refusal or content filter, Discord offers **새 세션으로 재시작**

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A long conversation no longer leaves your messages waiting for background work
+  to finish. An unpinned lead rolls over when idle from 224 MiB. While waiting
+  only for background work, it still takes your messages until 240 MiB. At that
+  point a pending message from you can start a new conversation and stop that work.
 - On Windows, repeated chat and automatic updates can start while the hub is
   still reading `update.log`. A late result stays with the previous update.
 - Ask Cataly to review its standing guidance, once or every week. It proposes what to remove, merge

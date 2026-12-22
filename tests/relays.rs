@@ -2061,7 +2061,7 @@ fn telegram_rollover_recovers_a_final_reply_from_the_retired_conversation() {
     let mut transcript = std::fs::File::create(file).unwrap();
     writeln!(transcript, "{}", bytes.lines().next().unwrap()).unwrap();
     transcript
-        .seek(SeekFrom::Start(64 * 1024 * 1024 + 1))
+        .seek(SeekFrom::Start(256 * 1024 * 1024 + 1))
         .unwrap();
     writeln!(transcript, "\n{line}").unwrap();
     writeln!(transcript, "{}", json!({

@@ -1576,7 +1576,7 @@ fn transcript_rollover_keeps_new_input_and_the_old_conversation() {
     let mut w = wrapped("", None);
     let first = original(&mut w);
     let old = &first["session"]["session_file"];
-    let len = 56 * 1024 * 1024;
+    let len = 224 * 1024 * 1024;
     // OMP appends its answer after the request `original` waits for. Written behind the new
     // length, it would make the old file longer than `len` without the rollover touching it.
     w.hub.until(Duration::from_secs(20), || {
@@ -1623,7 +1623,7 @@ fn transcript_rollover_waits_for_the_active_turn_and_queues_the_next() {
     w.hub.until(Duration::from_secs(20), || {
         (lead_view(&w.hub)["session"]["status"] == "working").then_some(())
     });
-    grow_transcript(&lead, 56 * 1024 * 1024);
+    grow_transcript(&lead, 224 * 1024 * 1024);
 
     let receipt = w.hub.json(&["chat", "send", "NEXT TURN", "--json"]);
     assert_eq!(receipt["state"], "waiting", "{receipt}");
@@ -1643,13 +1643,90 @@ fn transcript_rollover_waits_for_the_active_turn_and_queues_the_next() {
 }
 
 #[test]
+fn transcript_rollover_does_not_strand_owner_input_while_awaiting_background_work() {
+    awaiting_rollover(224, false);
+}
+
+#[test]
+fn transcript_rollover_hands_pending_owner_input_to_a_new_lead_near_the_limit() {
+    awaiting_rollover(240, true);
+}
+
+fn awaiting_rollover(mib: u64, queued_first: bool) {
+    let mut w = wrapped("", None);
+    w.hub.fixture("omp", "hold", Some("RUN JOB"));
+    w.hub.fixture("omp", "hold-busy", Some(""));
+    w.hub.fixture("omp", "awaiting", Some(""));
+    w.hub.start();
+    let lead = taking_input(&w.hub, &Value::Null);
+    assert!(w.hub.cli(&["chat", "send", "RUN JOB"]).status.success());
+    let running = w.hub.until(Duration::from_secs(20), || {
+        let v = lead_view(&w.hub);
+        (v["session"]["status"] == "working" && v["sent"] == 0 && v["waiting"] == 0).then_some(v)
+    });
+    grow_transcript(&lead, mib * 1024 * 1024 + 1);
+    let marker = "OWNER-WHILE-AWAITING";
+    if queued_first {
+        let receipt = w.hub.json(&["chat", "send", marker, "--json"]);
+        assert_eq!(receipt["state"], "waiting", "{receipt}");
+    }
+    // A non-terminal agent_end with awaitingAsyncWork leaves OMP taking input but unsettled.
+    w.hub.fixture("omp", "release", Some(""));
+    if !queued_first {
+        w.hub.until(Duration::from_secs(20), || {
+            let v = lead_view(&w.hub);
+            (v["session"]["last_event"] != running["session"]["last_event"]
+                && w.hub.root.join("bin/omp-data/unsettled").exists()
+                && v["session"]["status"] == "working"
+                && v["session"]["fresh"] == true
+                && v["session"]["input_blocked"] == false)
+                .then_some(())
+        });
+        assert!(w.hub.cli(&["chat", "send", marker]).status.success());
+    }
+    let after = w.hub.until(Duration::from_secs(20), || {
+        let v = lead_view(&w.hub);
+        (v["waiting"] == 0 && v["sent"] == 0 && v["in_doubt"] == 0).then_some(v)
+    });
+    let file = &after["session"]["session_file"];
+    assert_eq!(file != &lead["session"]["session_file"], mib >= 240);
+    assert_eq!(user_entries(file, marker), 1);
+    assert_eq!(
+        user_entries(file, "[lead handoff]"),
+        usize::from(mib >= 240)
+    );
+    if mib >= 240 {
+        assert_eq!(user_entries(&lead["session"]["session_file"], marker), 0);
+    }
+    w.hub.fixture("omp", "awaiting", None);
+    w.hub.fixture("omp", "unsettled", None);
+    if mib < 240 {
+        // After the work settles, retire the old file without replaying the follow-up.
+        assert!(
+            w.hub
+                .cli(&["chat", "send", "AFTER-SETTLEMENT"])
+                .status
+                .success()
+        );
+        let next = live(&w.hub, &lead["session"]["pid"]);
+        let new_file = &next["session"]["session_file"];
+        w.hub.until(Duration::from_secs(20), || {
+            (user_entries(new_file, "AFTER-SETTLEMENT") == 1).then_some(())
+        });
+        assert_eq!(user_entries(new_file, marker), 0);
+        assert_eq!(user_entries(new_file, "[lead handoff]"), 1);
+    }
+    assert!(w.hub.stop().success());
+}
+
+#[test]
 fn transcript_rollover_recovers_an_already_oversized_transcript_at_boot() {
     let mut w = wrapped("", None);
     let first = original(&mut w);
     // Confirm the original delivery before growing its entry out of the search tail.
     settled(&w.hub, |v| v["in_doubt"] == 0);
     assert!(w.hub.stop().success());
-    grow_transcript(&first, 64 * 1024 * 1024 + 1);
+    grow_transcript(&first, 256 * 1024 * 1024 + 1);
 
     // More than 200 outstanding replies, across relays, including admission-time ties at the
     // handoff's limit. The message IDs run in the opposite order to insertion.
@@ -1754,7 +1831,7 @@ fn transcript_rollover_never_replaces_a_pinned_conversation() {
     let mut w = wrapped("", None);
     let first = original(&mut w);
     assert!(w.hub.stop().success());
-    grow_transcript(&first, 64 * 1024 * 1024 + 1);
+    grow_transcript(&first, 256 * 1024 * 1024 + 1);
     let mut config = std::fs::read_to_string(w.hub.config_path()).unwrap();
     let id = first["session"]["session_id"].as_str().unwrap();
     config = config.replace("[lead]\n", &format!("[lead]\nsession_id = \"{id}\"\n"));

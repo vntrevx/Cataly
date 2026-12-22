@@ -1664,6 +1664,7 @@ impl Inner {
             turn_started_ms: st.turn_started_ms,
             turn_ended_ms: st.turn_ended_ms,
             streaming: st.fresh && latest.is_some_and(|s| s.streaming),
+            awaiting: st.awaiting && !st.interrupted && latest.is_some_and(ReadState::quiet),
             background_pending: st.background_pending(),
             reason: st
                 .fault
@@ -2939,15 +2940,19 @@ impl Control for Session {
         self.inner.lock().model_check.clone()
     }
 
-    async fn close(&self, force: bool) -> Result<StopRecord, String> {
+    async fn close_for(&self, force: bool, prior: Option<&Snapshot>) -> Result<StopRecord, String> {
         let _busy = self.begin()?;
         let inner = &self.inner;
         if let Some(record) = inner.lock().stop.clone() {
             return Ok(record);
         }
         let faulted = inner.lock().fault.is_some();
-        if !faulted {
-            let _ = inner.readback().await;
+        if !faulted || prior.is_some() {
+            let fresh = inner.readback().await;
+            if let Some(before) = prior {
+                fresh?;
+                self.snapshot().check_rollover(before)?;
+            }
             let (idle, dialogs) = {
                 let st = inner.lock();
                 (st.settled(), !st.dialogs.is_empty())
@@ -2955,7 +2960,7 @@ impl Control for Session {
             if dialogs {
                 return Err("a dialog is pending; answer it first".into());
             }
-            if !idle {
+            if !idle && prior.is_none() {
                 if !force {
                     return Err("the session is working; close with force to interrupt it".into());
                 }
@@ -4332,6 +4337,7 @@ mod tests {
         // It takes input, but an orderly close waits for OMP.
         assert!(waiting.takes_input());
         assert!(session.close(false).await.unwrap_err().contains("working"));
+        assert!(session.close_for(false, Some(&waiting)).await.is_err());
         // The inbox goes out all the same: a wake starts a turn at once.
         let delivered = session
             .deliver(Delivery {
@@ -4538,6 +4544,19 @@ mod tests {
         drop(interrupt);
         assert_eq!(switch.await.unwrap().model(), "fake/other");
         assert_eq!(fake.seen("set_model").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rollover_does_not_interrupt_a_resumed_turn() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        fake.set(|s| s.awaiting = true);
+        fake.push(json!({"type":"agent_end","awaitingAsyncWork":true,"isTerminal":false}));
+        let before = fake.wait_for(&session, |s| s.fresh && s.awaiting).await;
+        fake.set(|s| s.streaming = true);
+        assert!(session.close_for(false, Some(&before)).await.is_err());
+        assert!(session.alive());
+        assert_eq!(fake.seen("abort").len(), 0);
     }
 
     #[tokio::test(start_paused = true)]

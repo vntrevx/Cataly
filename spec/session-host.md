@@ -305,7 +305,10 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
     session; otherwise start stops and nothing already running is replaced.
 81. The lead resumes its resume anchor (103): the last proven binding, whatever attempts failed since. It starts
     fresh on its first use, on an explicit fresh request or on automatic rollover of a proven unpinned transcript
-    at 56 MiB. Rollover waits for an idle lead and verified process exit, then saves a durable handoff before
+    at 224 MiB. Rollover waits for an idle lead, except when a turn ended awaiting only background work
+    without a hub interrupt (62). In that case only owner messages may go through from 224 to below 240 MiB; from
+    240 MiB a pending owner message with no unconfirmed delivery permits rollover. A foreground turn,
+    stale state, blocked input or dialog never permits it. Rollover verifies exit, then saves a durable handoff before
     launch; it keeps the original transcript, runtime and working folder. A missing, unsafe or unverified
     transcript, an ambiguous history or unproven ownership still holds the lead with the precise check named.
     A history is ambiguous only when the anchored session id was bound to more than one transcript file; a changed
@@ -399,7 +402,7 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
 106. Input waits for binding: owner messages and quiet notes stay pending, untouched, while no session of the
      anchor is bound; the first bound wake sends them once in one batch, and the resume note keeps its once-only
      identity. A start attempt never creates a delivery or resends one.
-107. A written batch is settled from its transcript, which is read whole (up to 64 MiB, 10 s): the newest 8 MiB
+107. A written batch is settled from its transcript, which is read whole (up to 256 MiB, 10 s): the newest 8 MiB
      first, then the rest. A user entry carrying its marker means delivered. It is written again, at most once and
      with its original delivery id, only when every line of the file was read and parsed without the marker, the
      process that took it is gone, and the same session id and transcript are bound again in a new process. A

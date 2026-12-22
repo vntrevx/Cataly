@@ -170,7 +170,7 @@ impl Cause {
             Self::Ambiguous
         } else if has("binding could not be committed") || has("binding conflicts") {
             Self::Binding
-        } else if has("session file exceeds 64 MiB") {
+        } else if has("session file exceeds") {
             Self::TranscriptSize
         } else if has("transcript") {
             Self::Transcript
@@ -251,7 +251,7 @@ impl Cause {
                 "대화 파일을 되돌린 뒤 `cataly chat start`를 실행하세요.",
             ),
             Self::TranscriptSize => (
-                "lead 대화 파일이 64 MiB를 넘어 이 대화로 재개할 수 없어요.",
+                "lead 대화 파일이 256 MiB를 넘거나 한 항목이 64 MiB를 넘어 재개할 수 없어요.",
                 "설정에 `[lead] session_id`가 있으면 지운 뒤 `cataly chat start`를 실행하세요. 원본을 보존하고 인계 메모와 함께 새 대화를 열어요.",
             ),
             Self::Fresh => (
@@ -328,7 +328,7 @@ impl Cause {
                 "Restore the file, then run `cataly chat start`.",
             ),
             Self::TranscriptSize => (
-                "The lead's conversation file exceeds the 64 MiB resume limit.",
+                "The lead's conversation file exceeds 256 MiB or one entry exceeds 64 MiB.",
                 "Remove `[lead] session_id` if set, then run `cataly chat start` to retain the original file and hand off to a new conversation.",
             ),
             Self::Fresh => (
@@ -705,7 +705,7 @@ Binding|binding could not be committed: {error}; input held; cleanup {stopped:?}
 Binding|lead binding conflicts with previously proven identity
 Transcript|the transcript of lead session {id} did not verify for an exact resume: {detail}; conversation retained
 Transcript|the transcript for lead {id} is missing or is not a regular file: {file}; retained, never replaced
-TranscriptSize|session file exceeds 64 MiB
+TranscriptSize|session file exceeds 256 MiB or an entry exceeds 64 MiB
 Fresh|a fresh lead attempt did not bind; the old conversation is retained and held. Choose `cataly chat start --fresh` to retry fresh or `cataly chat start` to resume old
 Fresh|fresh start did not bind; choose `chat start --fresh` or `chat start` to resume old
 InUse|lead session {id} is held by a running OMP; conversation retained

@@ -509,6 +509,7 @@ async fn an_interrupted_turn_awaiting_background_work_is_idle() {
     assert_eq!(waiting.status, Status::Idle);
     // The job runs on: stop, update, sleep and rollover wait for OMP to settle.
     assert!(waiting.background_pending);
+    assert!(!waiting.awaiting);
     assert!(waiting.busy().is_some());
     assert!(!waiting.settled_idle());
     // Idle: the message starts a turn rather than a steer of one that never resumes.
@@ -541,6 +542,33 @@ async fn an_awaiting_turn_the_hub_did_not_interrupt_stays_working() {
         "kind": "agent_end", "will_continue": true, "awaiting": true
     }));
     assert_eq!(session.snapshot().status, Status::Working);
+    let waiting = session.snapshot();
+    assert!(waiting.awaiting);
+    session.port.event(&json!({ "kind": "agent_start" }));
+    assert!(session.close_for(false, Some(&waiting)).await.is_err());
+    assert!(session.alive());
+}
+
+#[tokio::test]
+async fn rollover_respects_a_busy_bridge_after_the_final_readback() {
+    let (session, seen) = bound(|cmd| match cmd["op"].as_str() {
+        Some("shutdown") => json!({"refused":"busy"}),
+        _ => json!({}),
+    })
+    .await;
+    session.port.event(&json!({
+        "kind": "agent_end", "will_continue": true, "awaiting": true
+    }));
+    let waiting = session.snapshot();
+    let result = session.close_for(false, Some(&waiting)).await;
+    assert_eq!(result.unwrap_err(), "busy");
+    assert!(session.alive());
+    let commands = seen.lock().unwrap();
+    assert!(
+        commands
+            .iter()
+            .any(|c| c["op"] == "shutdown" && c["force"] == false && c["session"] == "s1")
+    );
 }
 
 /// An interrupt that finds the bridge idle clears the working state the hub still held, instead of
