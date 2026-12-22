@@ -2167,10 +2167,9 @@ impl Inner {
     ) {
         use crate::store::lead::TurnBoundary;
         let path = PathBuf::from(&file);
-        let boundary = tokio::task::spawn_blocking(move || {
-            crate::omp::transcript::ended_message(&path, &message)
-        })
-        .await;
+        let boundary =
+            crate::sys::blocking(move || crate::omp::transcript::ended_message(&path, &message))
+                .await;
         match boundary {
             Ok(Ok(Some((entry, unanswered)))) => {
                 let outcome = if continuing {

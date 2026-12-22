@@ -296,7 +296,7 @@ impl<R: Runtime> Lanes<R> {
         let Ok(bounds) = self.env.store.answer_bounds(file.clone()).await else {
             return false;
         };
-        let Ok(Ok(Some(tag))) = tokio::task::spawn_blocking(move || {
+        let Ok(Ok(Some(tag))) = crate::sys::blocking(move || {
             crate::omp::transcript::reply_request(
                 Path::new(&file),
                 &message,

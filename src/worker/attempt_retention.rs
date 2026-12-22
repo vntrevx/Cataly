@@ -28,7 +28,7 @@ impl Attempts {
                 }
             }
         }
-        match tokio::task::spawn_blocking(move || std::fs::remove_file(path))
+        match crate::sys::blocking(move || std::fs::remove_file(path))
             .await
             .map_err(|e| e.to_string())?
         {

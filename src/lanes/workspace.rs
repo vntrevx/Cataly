@@ -116,7 +116,7 @@ impl<R: Runtime> Lanes<R> {
                     rec.worktrees.push(w.path.clone());
                     let path = w.path.clone();
                     if let Ok(Ok(real)) =
-                        tokio::task::spawn_blocking(move || std::fs::canonicalize(path)).await
+                        crate::sys::blocking(move || std::fs::canonicalize(path)).await
                     {
                         rec.cwd = real.display().to_string();
                     }

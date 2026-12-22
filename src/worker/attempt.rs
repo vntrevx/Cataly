@@ -190,12 +190,10 @@ impl Attempts {
 
     async fn read(&self, token: &str) -> Result<(PathBuf, Option<Vec<u8>>), String> {
         let path = self.path(token);
-        tokio::task::spawn_blocking(move || {
-            fs::read_private(&path, RECORD_MAX).map(|bytes| (path, bytes))
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+        crate::sys::blocking(move || fs::read_private(&path, RECORD_MAX).map(|bytes| (path, bytes)))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
     }
 
     /// What the record of `token` proves now. A recorded process whose identity is still alive is
@@ -284,7 +282,7 @@ impl Attempt {
 /// A process's identity: boot ID and start time, `None` once it no longer exists.
 #[cfg(target_os = "linux")]
 pub(crate) async fn birth(pid: u32) -> Result<Option<String>, String> {
-    tokio::task::spawn_blocking(
+    crate::sys::blocking(
         move || match std::fs::File::open(format!("/proc/{pid}/stat")) {
             Ok(stat) => identity(stat),
             Err(error) => ended(&error),

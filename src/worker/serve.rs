@@ -837,7 +837,7 @@ async fn blocking_file<T: Send + 'static>(
     timeout_error: &str,
     operation: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    tokio::time::timeout(FILE_TIMEOUT, tokio::task::spawn_blocking(operation))
+    tokio::time::timeout(FILE_TIMEOUT, crate::sys::blocking(operation))
         .await
         .map_err(|_| timeout_error.to_string())?
         .map_err(|e| e.to_string())?

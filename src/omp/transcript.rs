@@ -732,7 +732,7 @@ pub(crate) async fn verify_move(
             .and_then(Value::as_str)
             .map(PathBuf::from));
     }
-    tokio::task::spawn_blocking(move || {
+    crate::sys::blocking(move || {
         #[cfg(windows)]
         let path = real_windows_object(&path, false)?;
         #[cfg(unix)]
@@ -2287,7 +2287,7 @@ pub(crate) async fn read_replies(
     offsets: Arc<Mutex<ReplyOffsets>>,
     bounds: AnswerBounds,
 ) -> Result<Vec<Reply>> {
-    tokio::task::spawn_blocking(move || {
+    crate::sys::blocking(move || {
         let mut offsets = offsets.lock().unwrap_or_else(PoisonError::into_inner);
         match replies(&path, &tags, &prefix, settled, &mut offsets, &bounds) {
             Err(TranscriptError::TooLarge) => {
@@ -2347,7 +2347,7 @@ pub(crate) async fn search(path: PathBuf, marker: String) -> Result<Found> {
             )),
         };
     }
-    tokio::task::spawn_blocking(move || find_marker(&path, &marker))
+    crate::sys::blocking(move || find_marker(&path, &marker))
         .await
         .map_err(|e| TranscriptError::Io(format!("search task: {e}")))?
 }
@@ -2358,7 +2358,7 @@ pub(crate) async fn present(path: PathBuf, marker: String) -> Result<bool> {
     if crate::worker::split_remote(&path).is_some() {
         return Ok(search(path, marker).await? == Found::Yes);
     }
-    tokio::task::spawn_blocking(move || has_marker(&path, &marker))
+    crate::sys::blocking(move || has_marker(&path, &marker))
         .await
         .map_err(|e| TranscriptError::Io(format!("search task: {e}")))?
 }
@@ -2405,7 +2405,7 @@ pub(crate) async fn verify(
             cwd: PathBuf::from(cwd),
         }));
     }
-    tokio::task::spawn_blocking(move || exact(&path, &root, &session, &folder))
+    crate::sys::blocking(move || exact(&path, &root, &session, &folder))
         .await
         .map_err(|e| TranscriptError::Io(format!("verify task: {e}")))?
 }
@@ -2424,7 +2424,7 @@ pub(crate) async fn verify_exact(
                 VerificationCheck::RemoteUnverified,
             ));
     }
-    tokio::task::spawn_blocking(move || exact_checked(&path, &root, &session, &folder))
+    crate::sys::blocking(move || exact_checked(&path, &root, &session, &folder))
         .await
         .map_err(|e| TranscriptError::Io(format!("verify task: {e}")))?
 }
@@ -2443,7 +2443,7 @@ pub(crate) async fn inspect_lead(
     session: String,
     folder: Folder,
 ) -> Result<LeadTranscript> {
-    tokio::task::spawn_blocking(move || {
+    crate::sys::blocking(move || {
         let (handle, cwd, len) = exact_header(&path, &root, &session, &folder, None)?;
         if len >= LEAD_ROLLOVER_BYTES {
             Ok(LeadTranscript::Retire { cwd })
