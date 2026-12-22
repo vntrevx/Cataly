@@ -11,6 +11,9 @@
   cancel the `guidance-review` timer and remove `guidance_files` from the config.
 - After a long absence, messages waiting for a stopped or held Cataly no longer
   trigger a digest on every retry. One digest follows the first return to the lead.
+- On Unix, a job or headless session that signals its own process group no longer
+  stops the hub or other sessions. Stopping a job also stops children that stayed
+  in its group.
 - `model.set` now refuses a model that OMP does not list and leaves the configuration
   unchanged. Previously the unknown model was saved, and after a chat restart Cataly
   stopped before it was ready and could not answer.

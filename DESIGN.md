@@ -283,7 +283,9 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
   timeout with proven exit. A headless process that closes its output before binding fails
   that attempt even if it already reported its identity twice. See the startup rules in
   [configuration](docs/config.md#cataly).
-- Close: end stdin, wait 15 s, SIGTERM, 5 s, SIGKILL; signals only to the hub's own unreaped child.
+- Close: end stdin, wait 15 s, SIGTERM, up to 5 s, SIGKILL. Each Unix headless session leads its
+  own process group. If the leader exits during grace, give descendants at most one more second
+  within that deadline. Send the final group signal before reaping the leader.
 - At binding time the transcript is whatever `get_state` reports, not the path the hub asked for: OMP gives a
   process a fresh sibling file (new session ID, `parentSession` set) when another live process already holds the
   transcript's lease, and the hub binds the reported pair and reports the move once. After binding, any different
@@ -515,7 +517,8 @@ relay destinations, or kept locally. Messenger posts never mention anyone and pa
   never lose one.
 - Per-tick deadline; an overrun cancels the tick, is reported once, and the next tick runs on schedule.
 - Commands: argument vector only, no shell; one per job, four across the hub; timeout, output cap, TERM then
-  KILL after 5 s; stdin closed; output to private files (WS req. 59-60, OJ req. 9).
+  KILL within 5 s to the job's own Unix process group (same grace rule as sessions); stdin closed; output to private files
+  (WS req. 59-60, OJ req. 9).
 - Dry run: full tick, events marked dry, no post, no action; dry state kept apart and discarded on going live.
   "Run once" (dry) is open to the owner and Cataly.
 - Authority: only the owner changes jobs that are owner jobs; Cataly may list, run once dry, and manage its own

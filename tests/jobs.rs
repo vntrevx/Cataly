@@ -10,6 +10,10 @@
 
 mod support;
 
+#[cfg(unix)]
+#[path = "jobs/process_groups.rs"]
+mod process_groups;
+
 use std::time::Duration;
 
 use support::{TestHub, probe};

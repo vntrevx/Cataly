@@ -267,6 +267,12 @@ impl TestHub {
     }
 
     fn spawn_hub_as(&self, binary: &str) -> contract::StockChild {
+        // On Windows, descendants can still hold sandbox files after the hub exits.
+        // Wait for the whole job before releasing its private profile and TEMP.
+        contract::spawn_stock(self.hub_command(binary)).unwrap()
+    }
+
+    pub fn hub_command(&self, binary: &str) -> Command {
         self.link_bridge();
         #[cfg(unix)]
         let mut command = {
@@ -286,9 +292,7 @@ impl TestHub {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        // On Windows, descendants can still hold sandbox files after the hub exits.
-        // Wait for the whole job before releasing its private profile and TEMP.
-        contract::spawn_stock(command).unwrap()
+        command
     }
 
     /// Starts the hub and waits until `status` answers; returns the time that took.

@@ -376,7 +376,11 @@ impl Jobs {
                             exit_code: r.exit_code,
                             stdout_path: r.stdout_path.filter(|_| r.kept),
                             stderr_path: r.stderr_path.filter(|_| r.kept),
-                            note: "the time limit ends only the direct child; anything it detached keeps running".into(),
+                            note: if cfg!(unix) {
+                                "the time limit stops the job's process group; processes that left it can keep running"
+                            } else {
+                                "the time limit stops the job's process tree"
+                            }.into(),
                         }),
                     });
                 }

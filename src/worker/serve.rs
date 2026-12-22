@@ -249,6 +249,8 @@ pub(crate) fn run(hub: &str, paths: &Paths) -> u8 {
             Err(e) => return refuse(&format!("finding the worker bridge executable: {e}")),
         },
     };
+    #[cfg(unix)]
+    let _groups = command::daemon_groups();
     let code = runtime.block_on(async move {
         let stdin = tokio::io::stdin();
         let stdout = tokio::io::stdout();

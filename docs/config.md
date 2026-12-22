@@ -1769,6 +1769,8 @@ Every job has `kind` and these common keys:
 | `templates` | table | built-in wording | keys: event names of this job; values: text with `{field}` slots (`{{` / `}}` for literal braces) | Your own wording per event. |
 
 Command jobs (`cron`, `once`, `probe`) also run with `CATALY_JOB=<name>` set.
+On Unix, keep the command in the foreground. A launcher such as `setsid` may fork
+and exit, leaving the new session outside the group Cataly tracks and stops.
 
 ### Questions in an independent OMP terminal
 

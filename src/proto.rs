@@ -745,7 +745,7 @@ pub(crate) struct RunView {
     pub(crate) exit_code: Option<i64>,
     pub(crate) stdout_path: Option<String>,
     pub(crate) stderr_path: Option<String>,
-    /// The time limit ends only the direct child; anything it detached keeps running.
+    /// Which processes the time limit stops on this platform.
     pub(crate) note: String,
 }
 

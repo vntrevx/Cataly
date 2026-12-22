@@ -1,7 +1,12 @@
 //! The one bounded subprocess runner (DESIGN 6.2, 9.4; WS req. 59-60): argument vector only, no shell,
 //! stdin closed, empty environment plus a short pass-through list, a time limit, an output cap, and
-//! platform-specific termination. Unix signals only its own unreaped child; Windows bounds the
-//! owned process tree with a Job Object.
+//! platform-specific termination. Unix daemons signal groups while they own the unreaped leader;
+//! Windows bounds the owned process tree with a Job Object.
+
+#[cfg(unix)]
+mod unix;
+#[cfg(unix)]
+pub(crate) use unix::daemon_groups;
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -15,11 +20,11 @@ use std::time::Duration;
 
 use ring::digest;
 use tokio::io::{AsyncRead, AsyncReadExt};
-#[cfg(unix)]
-use tokio::process::Child;
 use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep_until, timeout};
+#[cfg(unix)]
+use unix::{Child, cleanup_signal, spawn_child};
 
 #[cfg(windows)]
 type Child = Box<dyn process_wrap::tokio::ChildWrapper>;
@@ -217,20 +222,6 @@ struct Spawned {
     stdin: Option<ChildStdin>,
     stdout: Option<ChildStdout>,
     stderr: Option<ChildStderr>,
-}
-
-#[cfg(unix)]
-fn spawn_child(mut cmd: Command, program: &str) -> Result<Spawned, CommandError> {
-    let mut child = cmd.spawn().map_err(|source| CommandError::Spawn {
-        program: program.to_string(),
-        source,
-    })?;
-    Ok(Spawned {
-        stdin: child.stdin.take(),
-        stdout: child.stdout.take(),
-        stderr: child.stderr.take(),
-        child,
-    })
 }
 
 #[cfg(windows)]
@@ -558,9 +549,12 @@ impl Attached {
     pub(crate) async fn close(mut self, wait: Duration, grace: Duration) -> (Exit, Step) {
         drop(self.stdin.take());
         drop(self.stdout.take());
-        let (status, step) = match timeout(wait, self.child.wait()).await {
-            Ok(Ok(status)) => (Some(status), Step::Input),
-            _ => terminate(&mut self.child, grace).await,
+        let (status, step) = if (!cfg!(unix) || !wait.is_zero())
+            && let Ok(Ok(status)) = timeout(wait, self.child.wait()).await
+        {
+            (Some(status), Step::Input)
+        } else {
+            terminate(&mut self.child, grace).await
         };
         let mut held = false;
         let _ = join_sink(&mut self.stderr, Instant::now() + PIPE_DRAIN, &mut held).await;
@@ -606,7 +600,7 @@ impl Attached {
                     }
                     () = &mut closing => break,
                     (signal, reply) = signals.next() => {
-                        let result = signal_unreaped(&self.child, signal, &mut on_signal);
+                        let result = signal_unreaped(&mut self.child, signal, &mut on_signal);
                         let ok = result.is_ok();
                         let _ = reply.send(result);
                         if ok && signal == rustix::process::Signal::KILL {
@@ -792,37 +786,30 @@ async fn reaped_with_signals(
 
 #[cfg(unix)]
 fn signal_unreaped(
-    child: &Child,
+    child: &mut Child,
     signal: rustix::process::Signal,
     on_signal: &mut impl FnMut(Option<u32>, rustix::process::Signal),
 ) -> Result<(), String> {
     let raw = child.id().ok_or("no child of this hub on that channel")?;
-    let pid = i32::try_from(raw)
-        .ok()
-        .and_then(rustix::process::Pid::from_raw)
-        .ok_or("bad child PID")?;
-    on_signal(child.id(), signal);
-    rustix::process::kill_process(pid, signal).map_err(|e| e.to_string())
+    on_signal(Some(raw), signal);
+    child.signal(signal, KILL_GRACE).map_err(|e| e.to_string())
 }
 
 #[cfg(unix)]
 async fn terminate(child: &mut Child, grace: Duration) -> (Option<ExitStatus>, Step) {
-    // `id()` is `None` once the child was reaped, so a reused PID is never signalled.
-    if let Some(pid) = child
-        .id()
-        .and_then(|p| i32::try_from(p).ok())
-        .and_then(rustix::process::Pid::from_raw)
-    {
-        let _ = rustix::process::kill_process(pid, rustix::process::Signal::TERM);
+    use rustix::process::Signal;
+    use std::os::unix::process::ExitStatusExt;
+    cleanup_signal(child.signal(Signal::TERM, grace));
+    let status = if let Ok(Ok(status)) = timeout(grace, child.wait()).await {
+        Some(status)
+    } else {
+        cleanup_signal(child.signal(Signal::KILL, grace));
+        timeout(grace, child.wait()).await.ok().and_then(Result::ok)
+    };
+    match status {
+        Some(s) if s.signal() != Some(9) => (status, Step::Term),
+        _ => (status, Step::Kill),
     }
-    if let Ok(Ok(status)) = timeout(grace, child.wait()).await {
-        return (Some(status), Step::Term);
-    }
-    let _ = child.start_kill();
-    (
-        timeout(grace, child.wait()).await.ok().and_then(Result::ok),
-        Step::Kill,
-    )
 }
 
 #[cfg(windows)]

@@ -269,8 +269,9 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
     waits up to 15 s for idle; if a dialog appears meanwhile it refuses.
 67. Close ends the child's stdin. OMP's rpc mode answers end of input by finishing owed responses, cancelling
     dialogs, shutting the session down and exiting.
-68. The daemon waits up to 15 s for exit. If the child is still running it sends SIGTERM, waits 5 s more, then
-    SIGKILL. The stop record says which step ended it.
+68. The daemon waits up to 15 s for exit. If the child is still running it sends SIGTERM, waits up to 5 s more,
+    then SIGKILL. On Unix, once the leader exits, at most one second of the remaining grace is given to
+    descendants. The stop record says which step ended it.
 69. The stop record holds: how it ended (clean close, forced, child exited by itself with code or signal, failed
     start with reason), the closed session id, and the time. A caller that asked to close gets its answer only
     after this record is written.
@@ -369,8 +370,8 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
 ### Platforms (HOST-36)
 
 99. Releases: linux-x64 and darwin-arm64, same behaviour on both.
-100. Signals go only to the daemon's own unreaped children, so a reused process id can never be hit; no process
-     table reading is needed.
+100. Each Unix headless child leads a new process group. The daemon signals the group only while it owns its
+     unreaped leader, never a recorded or reused id. No process table reading is needed.
 101. Memory reading: Linux uses available versus total memory and the tightest visible cgroup limit; macOS uses the
      kernel's memory level (`kern.memorystatus_level`), falling back to free versus total pages.
 102. Windows: no daemon release. Windows keeps working as it does today on its own path; nothing in this spec adds

@@ -14,7 +14,7 @@ repository. Allowed by `DESIGN.md` 10.2.
 | toml | 0.9 | MIT OR Apache-2.0 | https://crates.io/crates/toml | `std`, `parse`, `serde`: reading the config (no writer) |
 | toml_parser | 1.1.6 | MIT OR Apache-2.0 | https://crates.io/crates/toml_parser | `std` provides source spans so every change of the lead's model (setup, `model.set`, the ops panel) updates `[lead]` while preserving comments and surrounding TOML. |
 | jiff | 0.2 | Unlicense OR MIT | https://crates.io/crates/jiff | `std`, `tzdb-zoneinfo`: IANA zones, DST gaps and folds; `tz-system`: the machine's own zone for the owner's local day and local times. On Windows only, `tzdb-bundle-always` includes `jiff-tzdb` (Unlicense OR MIT) because Windows does not ship a Unix zoneinfo tree. |
-| rustix | 1.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://crates.io/crates/rustix | `std`, `fs`, `process`, `termios`: `statvfs`, `getuid`, `kill(SIGTERM)` to own children, `O_NOFOLLOW`, echo off for the hidden token prompt |
+| rustix | 1.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://crates.io/crates/rustix | `std`, `fs`, `process`, `termios`: `statvfs`, `getuid`, `waitid(WNOWAIT)` and signals to owned children and process groups, `O_NOFOLLOW`, echo off for the hidden token prompt |
 | hyper | 1.13 | MIT | https://crates.io/crates/hyper | `client`, `http1`: the HTTP/1.1 client under `relay::http`. Replaces reqwest by the measurement `DESIGN.md` 10.2 asked for (`docs/measurements.md`). |
 | hyper-util | 0.1 | MIT | https://crates.io/crates/hyper-util | `tokio`: the tokio I/O adapter for hyper; no pool or legacy client |
 | http-body-util | 0.1 | MIT | https://crates.io/crates/http-body-util | defaults off: a full request body and a size-limited response body (2 MiB cap) |

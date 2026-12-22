@@ -456,8 +456,12 @@ pub(crate) fn run(paths: &Paths) -> ExitCode {
             return ExitCode::from(exit::FAILED);
         }
     };
+    #[cfg(unix)]
+    let groups = crate::sys::command::daemon_groups();
     let code = runtime.block_on(serve(&paths, config, store));
     runtime.shutdown_timeout(Duration::from_secs(1));
+    #[cfg(unix)]
+    drop(groups);
     if code == RESTART {
         return restart(hub_lock);
     }
