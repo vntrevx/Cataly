@@ -36,6 +36,8 @@ pub(crate) enum RpcError {
     Timeout(&'static str),
     /// A command would exceed the advertised frame limit.
     TooLarge,
+    /// The caller's precondition failed after acquiring stdin. Nothing was written.
+    StateChanged,
 }
 
 impl fmt::Display for RpcError {
@@ -46,6 +48,7 @@ impl fmt::Display for RpcError {
             Self::Closed => f.write_str("OMP closed its rpc output"),
             Self::Timeout(what) => write!(f, "no {what} from OMP in time"),
             Self::TooLarge => f.write_str("rpc command exceeds OMP's frame limit"),
+            Self::StateChanged => f.write_str("the session changed before the write"),
         }
     }
 }
@@ -460,16 +463,18 @@ impl Rpc {
         command: Map<String, Value>,
         within: Duration,
     ) -> Result<Reply, RpcError> {
-        self.call_at(command, within).await.0
+        self.call_at(command, within, || true).await.0
     }
 
     /// Like [`Rpc::call`], and also returns when the command line was completely written, which is
     /// `None` when nothing reached OMP's stdin. A reply whose echoed command differs from the one
-    /// sent ends in a protocol error (HOST req. 30).
+    /// sent ends in a protocol error (HOST req. 30). Check `ready` after encoding and waiting
+    /// for any earlier writer, immediately before starting the write.
     pub(crate) async fn call_at(
         &self,
         mut command: Map<String, Value>,
         within: Duration,
+        ready: impl FnOnce() -> bool,
     ) -> (Result<Reply, RpcError>, Option<Instant>) {
         let deadline = tokio::time::Instant::now() + within;
         let id = format!(
@@ -501,7 +506,7 @@ impl Rpc {
             forget();
             return (Err(RpcError::Closed), None);
         }
-        if let Err(e) = timeout(within, self.write(&line, within))
+        if let Err(e) = timeout(within, self.write(&line, within, ready))
             .await
             .unwrap_or(Err(RpcError::Timeout("write to stdin")))
         {
@@ -534,7 +539,7 @@ impl Rpc {
             return Err(RpcError::Closed);
         }
         let line = encode_line(frame, self.physical)?;
-        self.write(&line, WRITE_TIMEOUT).await
+        self.write(&line, WRITE_TIMEOUT, || true).await
     }
 
     /// Whether OMP's output ended (the reader task stopped).
@@ -542,9 +547,17 @@ impl Rpc {
         self.reader.is_finished()
     }
 
-    async fn write(&self, line: &[u8], within: Duration) -> Result<(), RpcError> {
+    async fn write(
+        &self,
+        line: &[u8],
+        within: Duration,
+        ready: impl FnOnce() -> bool,
+    ) -> Result<(), RpcError> {
         let mut guard = self.writer.lock().await;
         let writer = guard.as_mut().ok_or(RpcError::Closed)?;
+        if !ready() {
+            return Err(RpcError::StateChanged);
+        }
         timeout(within, async {
             writer.write_all(line).await?;
             writer.flush().await
@@ -595,7 +608,18 @@ async fn read_loop<R: AsyncRead + Unpin>(
                 let Some(Value::String(id)) = value.remove("id") else {
                     continue;
                 };
-                let success = value.get("success").and_then(Value::as_bool) == Some(true);
+                let waiter = pending
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&id);
+                // Only an explicit negative acknowledgement proves refusal. A malformed
+                // response to a mutation must not authorize submitting it again.
+                let Some(success) = value.get("success").and_then(Value::as_bool) else {
+                    if let Some(waiter) = waiter {
+                        let _ = waiter.send(Err(protocol("a response has no boolean success")));
+                    }
+                    continue;
+                };
                 let command = value.get("command").and_then(Value::as_str);
                 if success
                     && command == Some("negotiate_protocol")
@@ -620,10 +644,6 @@ async fn read_loop<R: AsyncRead + Unpin>(
                         _ => None,
                     },
                 };
-                let waiter = pending
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&id);
                 if let Some(waiter) = waiter {
                     let _ = waiter.send(Ok(reply));
                 }
@@ -807,7 +827,7 @@ pub(crate) mod tests {
                 None,
             ),
             (
-                json!({"success": "true", "data": {"nested": [1, "two", null]},
+                json!({"success": false, "data": {"nested": [1, "two", null]},
                        "error": 42, "command": ["get_state"]}),
                 false,
                 Some(json!({"nested": [1, "two", null]})),
@@ -906,6 +926,50 @@ pub(crate) mod tests {
             .unwrap();
         assert!(!refused.success && refused.error.unwrap().contains("Unknown"));
         assert_eq!(rx.recv().await.unwrap()["type"], "agent_start");
+    }
+
+    #[tokio::test]
+    async fn malformed_acknowledgement_is_not_a_refusal() {
+        let (client, server) = duplex(4096);
+        tokio::spawn(fake_omp(
+            server,
+            json!({"type":"ready", "protocolVersion":1}),
+            |_| json!({"success":"true"}),
+        ));
+        let (read, write) = tokio::io::split(client);
+        let rpc = Rpc::connect(read, write, RESPONSE_TIMEOUT, None)
+            .await
+            .unwrap();
+        let result = rpc.call(command("goal", &[]), RESPONSE_TIMEOUT).await;
+        assert!(matches!(result, Err(RpcError::Protocol(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn a_write_waiting_for_stdin_rechecks_before_sending() {
+        let (client, mut server) = duplex(4096);
+        server
+            .write_all(b"{\"type\":\"ready\",\"protocolVersion\":1}\n")
+            .await
+            .unwrap();
+        let (read, write) = tokio::io::split(client);
+        let rpc = Rpc::connect(read, write, RESPONSE_TIMEOUT, None)
+            .await
+            .unwrap();
+        let first_writer = rpc.writer.lock().await;
+        let ready = AtomicBool::new(true);
+        let call = rpc.call_at(command("follow_up", &[]), RESPONSE_TIMEOUT, || {
+            ready.load(Ordering::Acquire)
+        });
+        let change = async {
+            ready.store(false, Ordering::Release);
+            drop(first_writer);
+        };
+        let ((result, written), ()) = tokio::join!(biased; call, change);
+        assert_eq!(result, Err(RpcError::StateChanged));
+        assert!(written.is_none());
+        rpc.end_input().await;
+        let mut lines = BufReader::new(server).lines();
+        assert_eq!(lines.next_line().await.unwrap(), None);
     }
 
     #[tokio::test]

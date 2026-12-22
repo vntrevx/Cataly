@@ -53,9 +53,11 @@ impl<R: Runtime> Lanes<R> {
         owner: Option<crate::hub::owner::Word>,
         reply: &mut Reply,
     ) -> Result<String, String> {
-        let _cancel = self.starts.cancel(key, None);
+        let cancel = self.starts.cancel(key, None);
         self.starts.wait(Some(key)).await;
         let _turn = self.turn(key).await?;
+        // From here the turn excludes replacements. Do not cancel our own start.
+        drop(cancel);
         let (mut rec, mut rev) = self.load(key).await?;
         reopen_allowed(&rec, owner.is_some())?;
         let worktree_use = self.worktree_use.read().await;
@@ -157,10 +159,8 @@ impl<R: Runtime> Lanes<R> {
         let (Some(id), Some(file)) = (rec.session_id.clone(), rec.session_file.clone()) else {
             return Err("no recorded session ID".into());
         };
-        if let Some(worker) = &rec.worker
-            && crate::worker::split_remote(std::path::Path::new(&file))
-                .is_none_or(|(name, _)| name != worker)
-        {
+        let worker = crate::worker::split_remote(std::path::Path::new(&file)).map(|(name, _)| name);
+        if worker != rec.worker.as_deref() {
             return Err("the saved session file is not on this worker".into());
         }
         let verified = crate::omp::transcript::verify(
@@ -198,6 +198,9 @@ impl<R: Runtime> Lanes<R> {
             .ok_or("reopen recovery episode is missing")?;
         if episode.started_ms != pending.episode_ms || episode.state != "active" {
             return Err("the pending reopen does not own an active recovery episode".into());
+        }
+        if *cancel.borrow() {
+            return Err("reopen interrupted; intent and accepted note retained".into());
         }
         if matches!(pending.step, Step::Starting { .. }) {
             rev = self.commit_reopen(&mut rec, rev).await?;

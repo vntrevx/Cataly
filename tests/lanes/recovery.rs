@@ -391,6 +391,46 @@ fn an_owner_stop_cancels_local_recovery_without_blocking_a_sibling() {
 }
 
 #[test]
+fn an_owner_stop_during_kickoff_confirmation_parks_without_a_second_prompt() {
+    let (mut hub, _) = lane_hub("");
+    hub.fixture("omp", "noentry", Some(""));
+    start(&mut hub);
+    let mut request = UnixStream::connect(hub.socket()).unwrap();
+    request.set_read_timeout(Some(WAIT)).unwrap();
+    writeln!(
+        request,
+        "{}",
+        json!({"v":1,"id":1,"method":"lane","params":{
+            "op":"open","key":"kickoff","title":"Pending kickoff","brief":"Do the work.",
+            "checks":[{"kind":"command","argv":["true"]}]
+        }})
+    )
+    .unwrap();
+    let prompts = data(&hub).join("prompts");
+    hub.until(WAIT, || {
+        std::fs::read_to_string(&prompts)
+            .ok()?
+            .contains("Work session instructions")
+            .then_some(())
+    });
+    lane(&hub, "stop", &json!({"key":"kickoff","reason":"stop now"})).unwrap();
+    let mut reply = String::new();
+    BufReader::new(request).read_line(&mut reply).unwrap();
+    assert!(reply.contains("unconfirmed"), "{reply}");
+    let after = record(&hub, "kickoff");
+    assert_eq!(after["state"], "closed");
+    assert_eq!(after["live"], false);
+    assert_eq!(
+        std::fs::read_to_string(prompts)
+            .unwrap()
+            .matches("Work session instructions")
+            .count(),
+        1
+    );
+    hub.stop();
+}
+
+#[test]
 fn a_stop_of_the_committed_run_interrupts_its_pending_reopen_note() {
     let (mut hub, _) = lane_hub("");
     start(&mut hub);
@@ -554,6 +594,77 @@ fn an_exit_before_the_paused_goal_readback_stays_held_across_a_hub_restart() {
     let after = active_lane(&hub, "stale");
     assert_eq!(after["session_id"], before["session_id"]);
     assert_ne!(after["run_id"], before["run_id"]);
+    hub.stop();
+}
+
+#[test]
+fn an_uncertain_delivery_at_exit_keeps_the_lane_down_across_reboot() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    open(&hub, "uncertain", &json!({}));
+    let before = active_lane(&hub, "uncertain");
+    // The ledger can contain an unresolved delivery before the relay has recorded
+    // the corresponding doubt on the lane.
+    db(&hub)
+        .execute(
+            "INSERT INTO inbox(target,sender,text,urgent,owner,state,created_ms,updated_ms) \
+             VALUES ('uncertain','owner','unconfirmed instruction',1,1,'in_doubt',1,1)",
+            [],
+        )
+        .unwrap();
+    kill_lane(&before);
+    hub.until(WAIT, || {
+        (!events_of(&hub, "work.ended").is_empty()).then_some(())
+    });
+    assert_eq!(record(&hub, "uncertain")["state"], "held");
+    hub.stop();
+    start(&mut hub);
+    hub.until(WAIT, || {
+        hub.json(&["status", "--json"])["resumed"]
+            .is_object()
+            .then_some(())
+    });
+    let held = record(&hub, "uncertain");
+    assert_eq!(held["live"], false);
+    assert_eq!(held["run_id"], before["run_id"]);
+    assert_eq!(held["continue_with"], "reopen");
+    assert!(!data(&hub).join("resume-pids").exists());
+    hub.stop();
+}
+
+#[test]
+fn a_repaired_bridge_cannot_resume_a_replaced_transcript() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    open(&hub, "changed", &json!({}));
+    let before = active_lane(&hub, "changed");
+    hub.stop();
+    let link = hub.link_bridge();
+    let current = std::fs::read_link(&link).unwrap();
+    let stale = hub.private_file("earlier-bridge", "earlier version");
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&stale, &link).unwrap();
+    start(&mut hub);
+    hub.until(WAIT, || {
+        record(&hub, "changed")["lost"]
+            .as_str()?
+            .contains("not this version")
+            .then_some(())
+    });
+    let file = before["session_file"].as_str().unwrap();
+    let other = std::fs::read_to_string(file).unwrap().replacen(
+        before["session_id"].as_str().unwrap(),
+        "another-session",
+        1,
+    );
+    std::fs::write(file, &other).unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&current, &link).unwrap();
+    hub.until(WAIT, || {
+        (record(&hub, "changed")["state"] == "held").then_some(())
+    });
+    assert_eq!(std::fs::read_to_string(file).unwrap(), other);
+    assert!(!data(&hub).join("resume-pids").exists());
     hub.stop();
 }
 

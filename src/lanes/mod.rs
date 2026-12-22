@@ -2146,14 +2146,19 @@ impl<R: Runtime> Lanes<R> {
         let _ = self
             .save(rec, Some(rev), Some(format!("start unconfirmed: {why}")))
             .await;
-        self.alert(&rec.key, "start unconfirmed", why, true).await;
+        if !self.starts.interrupted(&rec.key) {
+            self.alert(&rec.key, "start unconfirmed", why, true).await;
+        }
         format!("unconfirmed: {why}")
     }
 
     /// Sets the lane's goal (HOST-19) and checks it reads back set in the same session. OMP refusing
-    /// the goal is a warning, and the lane runs without one (plan §7); `Err` only when the session
-    /// changed during the start.
+    /// the goal is a warning, and the lane runs without one (plan §7). An interrupted start,
+    /// ambiguous command or changed session is unconfirmed, not a refusal.
     async fn set_goal(&self, rec: &Record, session: &Arc<R::Session>) -> Result<(), String> {
+        if self.starts.interrupted(&rec.key) {
+            return Err("startup interrupted before goal creation".into());
+        }
         let goal = session.goal("create", Some(&record::objective(rec))).await;
         if !(session.alive()
             && session.snapshot().session_id.as_deref() == rec.session_id.as_deref())
@@ -2171,6 +2176,7 @@ impl<R: Runtime> Lanes<R> {
                 return Ok(());
             }
             Ok(g) => format!("goal reads back {:?}", g.status),
+            Err(e) if e.starts_with(crate::host::GOAL_UNCONFIRMED) => return Err(e),
             Err(e) => format!("goal not set: {e}"),
         };
         self.alert(
@@ -2194,6 +2200,9 @@ impl<R: Runtime> Lanes<R> {
         deadline: Instant,
         workflow: Option<Workflow>,
     ) -> Result<ReceiptState, String> {
+        if self.starts.interrupted(key) {
+            return Err("startup interrupted before delivery".into());
+        }
         let mailbox = self.mailbox(key);
         let message = Message {
             sender: workflow.map_or_else(|| HUB_SENDER.into(), inbox::workflow_sender),
@@ -2218,6 +2227,11 @@ impl<R: Runtime> Lanes<R> {
                 return Ok(state);
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+            // Finish an in-flight write, but never make a stop wait out the entire
+            // confirmation deadline or initiate another flush on its behalf.
+            if self.starts.interrupted(key) {
+                return Err("startup interrupted while awaiting delivery confirmation".into());
+            }
             let _ = self.inboxes.flush(&mailbox, Some(&**session)).await;
         }
     }

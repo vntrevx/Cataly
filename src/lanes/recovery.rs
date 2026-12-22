@@ -50,6 +50,12 @@ impl<R: Runtime> Lanes<R> {
     /// `None` is the legacy no-journal case: the caller must still prove a free lease.
     pub(super) async fn previous_exit(&self, rec: &Record) -> Result<Option<Cleanup>, String> {
         if let Some(cleanup) = rec.startup_cleanup.filter(|cleanup| cleanup.confirmed()) {
+            if matches!(
+                (cleanup, rec.worker.is_some()),
+                (Cleanup::LocalReaped, true) | (Cleanup::WorkerReaped, false)
+            ) {
+                return Err("the previous writer's exit was recorded on another machine".into());
+            }
             return Ok(Some(cleanup));
         }
         let Some(handle) = &rec.handle else {
@@ -304,23 +310,36 @@ impl<R: Runtime> Lanes<R> {
         {
             return None;
         }
-        let (Some(id), Some(file)) = (rec.session_id.clone(), rec.session_file.clone()) else {
+        if rec.session_id.is_none() || rec.session_file.is_none() {
             self.recover_without_session(&mut rec, rev).await;
             return None;
-        };
+        }
         if rec.state == State::Starting {
             let _ = self
                 .unconfirmed(&mut rec, rev, "the hub stopped during the start")
                 .await;
             return None;
         }
+        // The lane revision does not protect the file. Recheck the header and its
+        // location after waiting for the runtime, before handing it to a new writer.
+        let source = if local_running(&rec) {
+            match self.reopen_source(&rec, None).await {
+                Ok(source) => source,
+                Err(why) => {
+                    super::cleanup::hold_failed(&mut rec, &why);
+                    self.announce_hold(&rec, rev, &why).await;
+                    return None;
+                }
+            }
+        } else {
+            (rec.session_id.clone()?, rec.session_file.clone()?)
+        };
         let cause = if waiting.is_some() {
             Resume::RuntimeReady
         } else {
             Resume::Startup
         };
-        self.recover_existing(key, rec, rev, (id, file), cause)
-            .await
+        self.recover_existing(key, rec, rev, source, cause).await
     }
 
     /// Under the lane turn, with a confirmed previous binding. A death watch also knows the
@@ -355,6 +374,7 @@ impl<R: Runtime> Lanes<R> {
         };
         rec.lost = None;
         let was_active = matches!(rec.state, State::Running | State::Rejected | State::Claimed);
+        let local = local_running(&rec);
         let reopening = rec.pending_reopen.is_some();
         let desk = rec.desk_draft.is_some() && !reopening;
         if reopening {
@@ -401,13 +421,14 @@ impl<R: Runtime> Lanes<R> {
         if !was_active || self.starts.interrupted(key) {
             return None;
         }
-        if let Err(e) = self.resume_recovered_goal(key, &session, exit_goal).await {
+        if let Err(e) = self
+            .resume_recovered_goal(key, &session, local, exit_goal)
+            .await
+        {
             if session.alive() && !self.starts.interrupted(key) {
                 let why = format!("goal not resumed: {e}");
-                if exit_goal.is_some() {
-                    self.keep_locked(key, |r| super::cleanup::hold_failed(r, &why))
-                        .await;
-                    self.alert(key, "start held", &why, true).await;
+                if local {
+                    self.hold_replacement(key, &session, &why).await;
                 } else {
                     self.keep_locked(key, |r| r.lost = Some(why)).await;
                 }
@@ -428,24 +449,42 @@ impl<R: Runtime> Lanes<R> {
         None
     }
 
+    /// Binding alone did not prove it safe to run. Save the hold before cleanup so
+    /// another hub cannot reactivate this goal if we stop while closing the writer.
+    async fn hold_replacement(&self, key: &str, session: &R::Session, why: &str) {
+        self.keep_locked(key, |r| super::cleanup::hold_failed(r, why))
+            .await;
+        let stopped = super::supervisor::stop(session).await;
+        if !session.alive() {
+            self.drop_session(key);
+        }
+        self.keep_locked(key, |r| r.startup_cleanup = Some(stopped.cleanup))
+            .await;
+        self.alert(key, "start held", why, true).await;
+    }
+
     async fn resume_recovered_goal(
         &self,
         key: &str,
         session: &R::Session,
+        local: bool,
         exit_goal: Option<GoalStatus>,
     ) -> Result<GoalStatus, String> {
-        if let Some(previous) = exit_goal {
+        if local {
             let snap = session.snapshot();
             let current = snap.goal.as_ref().ok_or("goal unknown")?.status;
             if snap.input_blocked || snap.quota_blocked.is_some() || current == GoalStatus::Blocked
             {
                 return Err("the restored session is blocked".into());
             }
-            if current == previous || current == GoalStatus::Complete {
+            if current == GoalStatus::Complete
+                || exit_goal == Some(current)
+                || (exit_goal.is_none() && current != GoalStatus::Paused)
+            {
                 return Ok(current);
             }
             // OMP restores an active goal paused. No other change authorizes a resume.
-            if previous != GoalStatus::Active || current != GoalStatus::Paused {
+            if current != GoalStatus::Paused || exit_goal.is_some_and(|g| g != GoalStatus::Active) {
                 return Err("the goal changed while the session was down".into());
             }
         }
@@ -464,9 +503,24 @@ impl<R: Runtime> Lanes<R> {
         self.starts.cancel_all().await;
         let sessions: Vec<(String, Arc<R::Session>)> = self.live_map().drain().collect();
         let closes = sessions.iter().map(|(key, s)| async move {
+            let already_gone = !s.alive();
             let stopped = super::supervisor::stop(&**s).await;
-            self.keep(key, |rec| rec.startup_cleanup = Some(stopped.cleanup))
-                .await;
+            let snap = s.snapshot();
+            self.keep(key, |rec| {
+                if rec.handle.as_deref() != Some(snap.handle.as_str()) {
+                    return;
+                }
+                rec.startup_cleanup = Some(stopped.cleanup);
+                // Draining the live map can precede the death watch. An exit we did
+                // not initiate has no completed safety decision or restart budget here.
+                if already_gone && local_running(rec) {
+                    super::cleanup::hold_failed(
+                        rec,
+                        "process exited before hub shutdown; explicit reopen required",
+                    );
+                }
+            })
+            .await;
         });
         futures_util::future::join_all(closes).await;
     }
@@ -496,20 +550,72 @@ impl<R: Runtime> Lanes<R> {
     }
 }
 
-fn can_wait_for_runtime(rec: &Record) -> bool {
+pub(super) fn local_running(rec: &Record) -> bool {
     rec.worker.is_none()
         && rec.runtime == crate::config::session::RuntimeKind::Headless
         && rec.state == State::Running
         && rec.intent.is_none()
         && rec.desk_draft.is_none()
         && rec.pending_reopen.is_none()
-        && rec.doubt.is_none()
-        && rec.start_note.is_none()
+}
+
+fn can_wait_for_runtime(rec: &Record) -> bool {
+    local_running(rec) && rec.doubt.is_none() && rec.start_note.is_none()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn shutdown_before_the_exit_watch_keeps_a_paused_goal_held() {
+        use crate::host::testing::{Fake, spec};
+
+        let (store, _writer, dir) = crate::store::tests::open_temp("lane-exit-shutdown");
+        let (lanes, rec) = crate::lanes::tests::registration_lane(store, &dir).await;
+        let fake = Fake::start();
+        fake.set(|s| s.goal = Some("paused"));
+        let mut start = spec("handle", None);
+        start.role = crate::host::Role::Lane;
+        let (session, bound) = fake.bind(start).await.unwrap();
+        lanes
+            .keep(&rec.key, |r| {
+                r.session_id = Some(bound.session_id);
+                r.session_file = Some(bound.file);
+            })
+            .await;
+        lanes
+            .live_map()
+            .insert(rec.key.clone(), Arc::clone(&session));
+        fake.exit();
+        fake.wait_for(&session, |s| s.stop.is_some()).await;
+        lanes.shutdown().await;
+
+        let (saved, _) = lanes.load(&rec.key).await.unwrap();
+        assert_eq!(saved.state, State::Held);
+        assert!(lanes.recovery_hold(&saved).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn startup_does_not_resume_a_restored_budget_blocked_goal() {
+        use crate::host::testing::{Fake, spec};
+
+        let (store, _writer, dir) = crate::store::tests::open_temp("lane-blocked-resume");
+        let (lanes, rec) = crate::lanes::tests::registration_lane(store, &dir).await;
+        let fake = Fake::start();
+        fake.set(|s| s.goal = Some("budget-limited"));
+        let (session, _) = fake.bind(spec("handle", None)).await.unwrap();
+        let result = lanes
+            .resume_recovered_goal(&rec.key, &session, true, None)
+            .await;
+        assert!(result.is_err());
+        assert!(fake.seen("goal").is_empty());
+        assert_eq!(
+            session.snapshot().goal.as_ref().unwrap().status,
+            GoalStatus::Blocked
+        );
+        fake.exit();
+    }
 
     #[tokio::test]
     async fn a_stop_during_goal_readback_prevents_a_late_resume() {
@@ -528,7 +634,7 @@ mod tests {
             s.goal_refusals = ["goal not restored yet"].into();
             s.hold_states = true;
         });
-        let resume = lanes.resume_recovered_goal(&rec.key, &session, Some(GoalStatus::Active));
+        let resume = lanes.resume_recovered_goal(&rec.key, &session, true, Some(GoalStatus::Active));
         tokio::pin!(resume);
         tokio::select! {
             early = &mut resume => panic!("resume returned before readback: {early:?}"),

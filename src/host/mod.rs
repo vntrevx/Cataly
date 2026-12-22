@@ -37,6 +37,9 @@ pub(crate) const NOTHING_TO_INTERRUPT: &str = "nothing to interrupt";
 /// The session guard refused to start the operation because another change is still in flight.
 pub(crate) const CHANGE_IN_FLIGHT: &str = "busy: another change is in flight";
 
+/// A goal command may have taken effect. Only a refusal permits retrying the mutation.
+pub(crate) const GOAL_UNCONFIRMED: &str = "goal outcome unconfirmed; do not resend";
+
 /// The turn a session runs (one waiting on a dialog included), named by its start time, so an
 /// interrupt can be held to the turn it was meant for; `None` when it runs none or OMP has not
 /// reported its start.

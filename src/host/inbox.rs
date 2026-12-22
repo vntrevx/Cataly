@@ -423,6 +423,12 @@ pub(super) struct Limits {
     pub(super) rollover: bool,
 }
 
+impl Limits {
+    fn may_go(self, owner: bool, identity: Option<&str>) -> bool {
+        !self.quota_blocked || owner || identity.is_some_and(|i| i.starts_with(QUOTA_PREFIX))
+    }
+}
+
 /// A batch ready to be recorded and written.
 struct Batch {
     delivery: DeliveryRow,
@@ -838,8 +844,7 @@ impl Mailbox {
                     notes.push(Note::Confirmed { after_ms });
                 }
                 Check::Wait => return Ok(notes),
-                Check::Resend if limits.rollover => return Ok(notes),
-                Check::Resend => match self.resend(&delivery, session).await? {
+                Check::Resend => match self.resend(&delivery, session, limits).await? {
                     Some(note) => {
                         notes.push(note);
                         return Ok(notes);
@@ -1080,21 +1085,38 @@ impl Mailbox {
         &self,
         d: &DeliveryRow,
         session: Option<&S>,
+        limits: Limits,
     ) -> Result<Option<Note>, StoreError> {
-        let workflow = batch_workflow(&d.text);
-        let Some(session) = session.filter(|s| {
-            let status = s.snapshot().status;
-            status == Status::Idle || (workflow.is_none() && status == Status::Working)
-        }) else {
+        let Some(session) = session else {
             return Ok(None);
         };
+        let workflow = batch_workflow(&d.text);
+        let snapshot = session.snapshot();
+        if !snapshot.takes_input()
+            || (limits.rollover && !snapshot.awaiting_background)
+            || !(snapshot.status == Status::Idle
+                || (workflow.is_none() && snapshot.status == Status::Working))
+        {
+            return Ok(None);
+        }
+        if limits.quota_blocked {
+            let id = d.id.clone();
+            let rows = self.store.read(move |r| r.inbox_rows_of(&id)).await?;
+            if rows.is_empty()
+                || rows
+                    .iter()
+                    .any(|r| !limits.may_go(r.owner, r.identity.as_deref()))
+            {
+                return Ok(None);
+            }
+        }
         let record = |handle: String, sent_ms: i64, resent: bool| HostWrite::Resend {
             id: d.id.clone(),
             handle,
             sent_ms,
             resent,
         };
-        let into = session.snapshot().handle.clone();
+        let into = snapshot.handle.clone();
         let (done, refreshed) = tokio::join!(
             self.store.host(record(into, now_ms(), true)),
             session.refresh()
@@ -1103,13 +1125,15 @@ impl Mailbox {
         let delivery = Delivery {
             expected_session: d.session_id.clone(),
             text: d.text.clone(),
-            timing: if workflow.is_some() {
+            timing: if limits.rollover {
+                Timing::Awaiting(snapshot.status)
+            } else if workflow.is_some() {
                 Timing::Idle
             } else {
                 Timing::Any
             },
-            // A streaming turn takes an ordinary message at its next tool boundary.
-            steer: workflow.is_none() && session.snapshot().streaming,
+            // A rollover retry can only wake an interrupted wait or follow up a quiet turn.
+            steer: !limits.rollover && workflow.is_none() && session.snapshot().streaming,
             fresh: refreshed.is_ok(),
         };
         let outcome = match workflow {
@@ -1209,10 +1233,7 @@ impl Mailbox {
             Status::Working => ("follow_up", Timing::Working),
             _ => return Ok(None),
         };
-        let may_go = |owner: bool, identity: Option<&str>| {
-            !limits.quota_blocked || owner || identity.is_some_and(|i| i.starts_with(QUOTA_PREFIX))
-        };
-        let extra = extra.filter(|m| may_go(m.owner, m.identity.as_deref()));
+        let extra = extra.filter(|m| limits.may_go(m.owner, m.identity.as_deref()));
         let open = if let Some(rows) = open {
             rows
         } else {
@@ -1221,7 +1242,7 @@ impl Mailbox {
         };
         let mut rows: Vec<InboxRow> = open
             .into_iter()
-            .filter(|r| r.state == "pending" && may_go(r.owner, r.identity.as_deref()))
+            .filter(|r| r.state == "pending" && limits.may_go(r.owner, r.identity.as_deref()))
             .collect();
         // Quiet notes never wake a session (COORD-10).
         if !rows.iter().any(|r| r.urgent || r.owner) && !extra.is_some_and(|m| m.urgent || m.owner)
@@ -2440,6 +2461,41 @@ mod tests {
         });
         let (session, _) = next.bind(spec(handle, None)).await.unwrap();
         (next, session)
+    }
+
+    #[tokio::test]
+    async fn rollover_retries_proven_absence_only_during_a_fresh_background_wait() {
+        let (mailbox, fake, session, _dir) = box_and_session("rollover-retry").await;
+        fake.set(|s| s.write_entries = false);
+        transcript(&fake, "");
+        mailbox.admit(&owner("missing", None)).await.unwrap();
+        mailbox.flush(Some(&*session), false).await.unwrap();
+        let first = fake.seen("prompt").pop().unwrap()["message"].clone();
+        session.close(false).await.unwrap();
+
+        let (retry, after) = resumed(&fake, "h2", true).await;
+        let limits = Limits {
+            rollover: true,
+            quota_blocked: false,
+        };
+        streaming(&retry, &after).await;
+        mailbox.flush_with(Some(&*after), limits).await.unwrap();
+        assert!(retry.seen("steer").is_empty());
+        retry.set(|s| {
+            s.streaming = false;
+            s.awaiting = true;
+        });
+        retry.push(
+            serde_json::json!({"type":"agent_end", "isTerminal":false, "awaitingAsyncWork":true}),
+        );
+        retry.wait_for(&after, |s| s.awaiting_background).await;
+        mailbox.flush_with(Some(&*after), limits).await.unwrap();
+        let notes = mailbox.flush_with(Some(&*after), limits).await.unwrap();
+        assert!(matches!(notes.as_slice(), [Note::Confirmed { .. }]));
+        let sent = retry.seen("follow_up");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["message"], first);
+        assert!(retry.seen("prompt").is_empty());
     }
 
     /// A batch whose entry is older than the newest 8 MiB of a long transcript is delivered, not

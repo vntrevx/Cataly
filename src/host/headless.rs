@@ -1293,7 +1293,8 @@ impl Session {
                 "OMP reported a transcript path that is not absolute".into(),
             ));
         }
-        Ok(first)
+        // Goal, work and settlement may have changed between the two identity checks.
+        Ok(second)
     }
 
     async fn handshake(
@@ -1302,6 +1303,10 @@ impl Session {
         deadline: tokio::time::Instant,
     ) -> Result<Started, BindFailure> {
         let inner = &self.inner;
+        // An event during model resolution can queue a newer read. Publish the binding first,
+        // but never let the startup reply overwrite that event's invalidation.
+        let _gate = inner.readback_gate.lock().await;
+        let version = inner.lock().read_version;
         let first = self.initial_state(deadline).await?;
         // A worker's session file is recorded with its worker; the worker resolved its paths.
         let reported_file = inner.recorded(&first.session_file);
@@ -1371,7 +1376,7 @@ impl Session {
                 st.resolution = Some(r);
             }
             st.latest = Some(first.clone());
-            st.fresh = true;
+            st.fresh = st.read_version == version;
             inner.publish(&mut st);
         }
         Ok(Started {
@@ -1446,9 +1451,20 @@ impl Session {
         } else {
             rpc::command("follow_up", &[("message", json!(text))])
         };
-        // Counted before the write: OMP may end the run it starts before the reply is read here.
-        inner.lock().inputs += 1;
-        let (result, written) = inner.rpc.call_at(command, RESPONSE_TIMEOUT).await;
+        let ready = || {
+            let mut st = inner.lock();
+            if let super::Timing::Awaiting(expected) = d.timing
+                && (!st.awaiting_background()
+                    || Inner::status_of(&st).0 != expected
+                    || ready_for(&st, &d.expected_session).is_err())
+            {
+                return false;
+            }
+            // OMP may end the run it starts before the reply is read here.
+            st.inputs += 1;
+            true
+        };
+        let (result, written) = inner.rpc.call_at(command, RESPONSE_TIMEOUT, ready).await;
         match result {
             Ok(reply) if reply.success => {
                 if idle && !d.steer {
@@ -1465,6 +1481,9 @@ impl Session {
                     .unwrap_or_else(|| "OMP refused the input".into()),
             ),
             Err(RpcError::TooLarge) => DeliverOutcome::TooLarge("over OMP's frame limit".into()),
+            Err(e @ RpcError::StateChanged) => {
+                DeliverOutcome::NotReady(self.snapshot().status, e.to_string())
+            }
             Err(e) if written.is_none() && matches!(e, RpcError::Closed) => {
                 DeliverOutcome::NotReady(Status::Error, format!("nothing was written: {e}"))
             }
@@ -1604,7 +1623,7 @@ impl Session {
             if let Some(target) = target {
                 st.check_model_session(target)?;
             }
-            st.fresh = false;
+            st.invalidate();
             inner.publish(&mut st);
         }
         inner.readback_locked(Some(&mut r)).await?;
@@ -1792,14 +1811,22 @@ impl Inner {
         if self.readbacks.load(Ordering::Acquire) != seen && self.lock().fresh {
             return Ok(());
         }
-        let result = self.readback_locked(None).await;
-        if result.is_err() && !self.rpc.closed() && self.lock().needs_readback() {
+        self.readback_locked(None).await
+    }
+
+    /// Model and goal changes already own the gate, but their readbacks need the same recovery.
+    async fn readback_locked(
+        self: &Arc<Self>,
+        selection: Option<&mut Resolution>,
+    ) -> Result<(), String> {
+        let result = self.read_current(selection).await;
+        if !self.rpc.closed() && self.lock().needs_readback() {
             self.watch_settle();
         }
         result
     }
 
-    async fn readback_locked(&self, mut selection: Option<&mut Resolution>) -> Result<(), String> {
+    async fn read_current(&self, mut selection: Option<&mut Resolution>) -> Result<(), String> {
         let deadline = tokio::time::Instant::now() + RESPONSE_TIMEOUT;
         loop {
             let within = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -2380,6 +2407,7 @@ impl Inner {
                 let mut st = self.lock();
                 st.invalidate();
                 self.emit(&mut st, SessionEvent::Quiet);
+                self.publish(&mut st);
                 drop(st);
                 self.queue_readback();
             }
@@ -2699,6 +2727,9 @@ async fn event_loop(inner: Arc<Inner>, mut events: mpsc::Receiver<Value>) {
         "session child exited",
         &[("handle", &inner.handle), ("detail", &detail)],
     );
+    // The reader may have handed a final state reply to a caller just before EOF. Finish
+    // applying its goal and spending facts before deciding whether this exit can restart.
+    let _gate = inner.readback_gate.lock().await;
     inner.record_stop("exited".into(), Some(detail), cleanup);
 }
 
@@ -2952,34 +2983,52 @@ impl Control for Session {
     async fn goal(&self, op: &str, objective: Option<&str>) -> Result<dialogs::Goal, String> {
         let _busy = self.begin()?;
         let inner = &self.inner;
-        if !matches!(op, "get" | "pause" | "drop") && inner.lock().pending.is_some() {
-            return Err("model change pending; goal paused".into());
-        }
         let mut fields = vec![("op", json!(op))];
         if let Some(objective) = objective {
             fields.push(("objective", json!(objective)));
         }
+        // Invalidate *before* a mutation: EOF can precede even its acknowledgement. Keep
+        // concurrent reads from restoring the old goal between invalidation and the write.
+        let _gate = inner.readback_gate.lock().await;
+        if op != "get" {
+            let mut st = inner.lock();
+            if st.stopping || st.stop.is_some() || st.fault.is_some() {
+                return Err("the session is stopping or faulted".into());
+            }
+            if !matches!(op, "pause" | "drop") && st.pending.is_some() {
+                return Err("model change pending; goal paused".into());
+            }
+            st.invalidate();
+            inner.publish(&mut st);
+        }
+        let unconfirmed = |why| format!("{}: {op}: {why}", super::GOAL_UNCONFIRMED);
         match inner.call("goal", &fields).await {
             Ok(reply) if reply.success => {}
             Ok(reply) => {
+                if op != "get" {
+                    inner.watch_settle();
+                }
                 return Err(reply
                     .error
                     .unwrap_or_else(|| format!("OMP refused goal {op}")));
             }
-            Err(e) => return Err(format!("goal {op} unconfirmed: {e}")),
+            Err(e) => {
+                let reason = unconfirmed(e.to_string());
+                if !matches!(e, RpcError::Closed | RpcError::Timeout("response")) {
+                    inner.fault(&reason);
+                } else if op != "get" && !inner.rpc.closed() {
+                    inner.watch_settle();
+                }
+                return Err(reason);
+            }
         }
-        {
-            let mut st = inner.lock();
-            st.invalidate();
-            inner.publish(&mut st);
-        }
-        inner.readback().await?;
-        inner
-            .lock()
-            .latest
+        inner.readback_locked(None).await.map_err(unconfirmed)?;
+        let st = inner.lock();
+        st.latest
             .as_ref()
+            .filter(|_| st.fresh && st.stop.is_none() && st.fault.is_none())
             .map(|s| s.goal.clone())
-            .ok_or_else(|| "no goal readback".to_string())
+            .ok_or_else(|| unconfirmed("no fresh goal readback".into()))
     }
 
     async fn answer_at(
@@ -3063,7 +3112,7 @@ impl Control for Session {
                     let _ = inner.readback().await;
                     let (dialog, done) = {
                         let st = inner.lock();
-                        (!st.dialogs.is_empty(), st.settled())
+                        (!st.dialogs.is_empty(), st.fresh && st.settled())
                     };
                     if dialog {
                         return Err("a dialog appeared while stopping; answer it first".into());
@@ -3074,6 +3123,17 @@ impl Control for Session {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 }
             }
+        }
+        {
+            let mut st = inner.lock();
+            if !faulted && !st.dialogs.is_empty() {
+                return Err("a dialog appeared while stopping; answer it first".into());
+            }
+            if !faulted && !force && (!st.fresh || !st.settled() || st.fault.is_some()) {
+                return Err("the session changed before close".into());
+            }
+            st.stopping = true;
+            inner.publish(&mut st);
         }
         let how = if force || faulted { "forced" } else { "clean" };
         Ok(inner.end(how, None).await)
@@ -3485,6 +3545,27 @@ mod tests {
             .await;
         assert!(matches!(delivered, DeliverOutcome::Delivered { .. }));
         assert_eq!(fake.seen("prompt").len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_missed_settlement_read_does_not_publish_the_previous_idle_state() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        let before = fake.seen("get_state").len();
+        fake.set(|s| s.hold_states = true);
+        fake.push(json!({"type":"session_settled"}));
+        fake.wait_seen("get_state", before + 1).await;
+        let stale = session.snapshot();
+        assert!(!stale.takes_input() && !stale.settled_idle(), "{stale:?}");
+        fake.set(|s| s.hold_states = false);
+        let mut states = session.states();
+        tokio::time::timeout(
+            RESPONSE_TIMEOUT + SETTLE_TICK * 2,
+            states.wait_for(|s| s.settled_idle() && s.takes_input()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
     }
 
     /// A late turn-start reply must not suppress recovery when the turn-end reply is lost.

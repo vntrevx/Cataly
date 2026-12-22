@@ -199,10 +199,16 @@ pub(super) async fn goal_to_unless<S: Control>(
         }
         let (goal, refused) = match session.goal(op, None).await {
             Ok(g) => (g, None),
+            // A lost reply or failed readback is not a refusal. The change may already
+            // have run, even if a later read shows the original state again.
+            Err(why) if why.starts_with(crate::host::GOAL_UNCONFIRMED) => return Err(why),
             Err(why) => {
                 // The same in-flight change can keep the readback out too. Wait to read what
                 // it left; never reissue a mutation merely because its readback was busy.
                 let goal = loop {
+                    if cancelled() {
+                        return Err("interrupted by a lane action".into());
+                    }
                     match session.goal("get", None).await {
                         Err(e)
                             if e == crate::host::CHANGE_IN_FLIGHT
@@ -1000,12 +1006,14 @@ impl<R: Runtime> Lanes<R> {
         stopped: &crate::host::StopRecord,
         mut restarts: Restarts,
     ) {
-        let limit = restarts.hold(tokio::time::Instant::now());
-        // A fresh start may still be confirming its kickoff outside the lane turn.
+        // A watch processing earlier events can receive Stopped well after the actual exit.
+        let now = tokio::time::Instant::now();
+        let lag = u64::try_from(now_ms().saturating_sub(stopped.at_ms)).unwrap_or(0);
+        let limit = restarts.hold(now.checked_sub(Duration::from_millis(lag)).unwrap_or(now));
+        // A fresh start may still be confirming its kickoff outside the lane turn. Unlike
+        // an RPC caller, this watch cannot time out and abandon its only exit notification.
         self.starts.wait(Some(key)).await;
-        let Ok(_turn) = self.turn(key).await else {
-            return;
-        };
+        let _turn = super::turn_lock(&self.turns, key).lock_owned().await;
         let Ok((mut rec, rev)) = self.load(key).await else {
             return;
         };
@@ -1021,27 +1029,22 @@ impl<R: Runtime> Lanes<R> {
         {
             return;
         }
-        self.drop_session(key);
-        let was_lost = rec.lost.is_some();
         let why = stopped.detail.as_ref().map_or_else(
             || stopped.how.clone(),
             |detail| format!("{} ({detail})", stopped.how),
         );
-        rec.startup_cleanup = Some(stopped.cleanup);
-        rec.lost = Some(why.clone());
         let mut reason = "process gone";
         let mut restart = None;
-        if rec.worker.is_none()
-            && rec.runtime == crate::config::session::RuntimeKind::Headless
-            && rec.desk_draft.is_none()
-            && rec.state == State::Running
-        {
+        let mut notes = Vec::new();
+        if super::recovery::local_running(&rec) {
             reason = "process gone; inspect the work session before reopening";
             // The actor emits Stopped under its lock just before it publishes the final view.
-            if !was_lost
+            if let Some(hold) = limit {
+                reason = hold;
+            } else if rec.doubt.is_some() {
+                reason = "delivery in doubt; explicit reopen required";
+            } else if rec.lost.is_none()
                 && rec.run_id == run
-                && rec.pending_reopen.is_none()
-                && rec.doubt.is_none()
                 && rec.start_note.is_none()
                 && stopped.cleanup == crate::host::startup::Cleanup::LocalReaped
                 && stopped.how == "exited"
@@ -1049,27 +1052,46 @@ impl<R: Runtime> Lanes<R> {
                 && !session.alive()
             {
                 let snap = session.snapshot();
-                // Save the fence with the exit. A Running/lost row alone would ask the next
-                // hub to resume the goal, even if the last Active readback was stale.
-                if let Some(hold) = limit.or_else(|| exit_hold(&snap)) {
+                if let Some(hold) = exit_hold(&snap) {
                     reason = hold;
-                    super::cleanup::hold_failed(&mut rec, hold);
-                } else {
-                    restart = restart_goal(&rec, &snap);
+                } else if let Some(goal) = restart_goal(&rec, &snap)
+                    && matches!(self.recovery_hold(&rec).await, Ok(None))
+                    && let Ok(source) = self.reopen_source(&rec, None).await
+                {
+                    let (settled, checked) = self.delivery_settled(key).await;
+                    notes = checked;
+                    if settled {
+                        restart = Some((goal, source));
+                    } else {
+                        reason = "delivery not confirmed; explicit reopen required";
+                    }
                 }
             }
+            // Persist *every* refusal with the exit. Running/lost alone authorizes a
+            // startup resume, even when the dead writer left an uncertain delivery.
+            if restart.is_none() {
+                super::cleanup::hold_failed(&mut rec, reason);
+            }
+        }
+        // Cleanup evidence belongs to the attempt, not just to the lane key.
+        if rec.handle.as_deref() == Some(session.snapshot().handle.as_str()) {
+            rec.startup_cleanup = Some(stopped.cleanup);
+        }
+        if rec.state != State::Held || rec.lost.is_none() {
+            rec.lost = Some(why.clone());
         }
         let saved = self
             .save(&rec, Some(rev), Some(format!("lost: {why}")))
             .await;
+        // Keep the dead entry visible to shutdown until the exit decision is durable.
+        self.drop_session(key);
+        // In-doubt notices can themselves revise the lane. Record the hold first.
+        self.noted(key, notes, true).await;
         if self.starts.interrupted(key) {
             return;
         }
-        if let Some(goal) = restart
+        if let Some((goal, source)) = restart
             && let Ok(rev) = saved
-            && let Ok(source) = self.reopen_source(&rec, None).await
-            && self.delivery_settled(key).await
-            && matches!(self.recovery_hold(&rec).await, Ok(None))
         {
             let cause = super::recovery::Resume::AfterExit(goal, restarts);
             let _ = self.recover_existing(key, rec, rev, source, cause).await;
@@ -1085,20 +1107,21 @@ impl<R: Runtime> Lanes<R> {
 
     /// Serialize with deliveries that were finishing as the child exited. With no live writer
     /// a flush can confirm a final transcript entry but cannot send or resend anything.
-    async fn delivery_settled(&self, key: &str) -> bool {
+    async fn delivery_settled(&self, key: &str) -> (bool, Vec<super::Note>) {
         let mailbox = self.mailbox(key);
         let Ok(notes) = self.inboxes.flush::<R::Session>(&mailbox, None).await else {
-            return false;
+            return (false, Vec::new());
         };
-        self.noted(key, notes, true).await;
         let target = mailbox.target;
-        self.env
+        let settled = self
+            .env
             .store
             .read(move |r| {
                 Ok(!r.has_sent_deliveries(&target)? && r.inbox_in_doubt_count(&target)? == 0)
             })
             .await
-            .unwrap_or(false)
+            .unwrap_or(false);
+        (settled, notes)
     }
 
     pub(super) fn process_gone(&self, key: &str, reason: &str) {
@@ -1331,6 +1354,35 @@ mod tests {
             Ok(GoalStatus::Active)
         );
         assert_eq!(changes(&fake, "resume"), 3);
+    }
+
+    #[tokio::test]
+    async fn a_failed_readback_after_an_accepted_resume_never_repeats_it() {
+        use crate::host::testing::{Fake, spec};
+
+        let fake = Fake::start();
+        fake.set(|s| s.goal = Some("paused"));
+        let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
+        let reads = fake.seen("get_state").len();
+        fake.set(|s| s.hold_states = true);
+        let resume = goal_to(&*session, "resume", &GOING);
+        tokio::pin!(resume);
+        tokio::select! {
+            early = &mut resume => panic!("resume returned before readback: {early:?}"),
+            _ = fake.wait_seen("get_state", reads + 1) => {}
+        }
+        // The session accepted the mutation, then paused itself again. Only the
+        // response to the readback failed, not the command that caused it.
+        fake.set(|s| {
+            assert_eq!(s.goal, Some("active"));
+            s.held[0]["success"] = serde_json::json!(false);
+            s.goal = Some("paused");
+            s.hold_states = false;
+        });
+        fake.release_states();
+        assert!(resume.await.is_err());
+        assert_eq!(changes(&fake, "resume"), 1);
+        fake.exit();
     }
 
     /// A busy response from OMP (not the local session guard) leaves the goal paused.

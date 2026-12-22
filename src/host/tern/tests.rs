@@ -535,7 +535,7 @@ async fn an_interrupted_turn_awaiting_background_work_is_idle() {
 /// its run when the work completes, and the inbox sends a follow-up it will take (#434).
 #[tokio::test]
 async fn an_awaiting_turn_the_hub_did_not_interrupt_stays_working() {
-    let (session, seen) = bound(|_| json!({})).await;
+    let (session, seen) = bound(|_| json!({"idle":true, "async_pending":true})).await;
     session.port.event(&json!({ "kind": "agent_start" }));
     session.port.event(&json!({
         "kind": "agent_end", "will_continue": true, "awaiting": true
@@ -543,6 +543,7 @@ async fn an_awaiting_turn_the_hub_did_not_interrupt_stays_working() {
     assert_eq!(session.snapshot().status, Status::Working);
     let mut follow = delivery("[cataly:4a4a4a4a] while waiting", false);
     follow.timing = Timing::Awaiting(Status::Working);
+    session.refresh().await.unwrap();
     assert!(matches!(
         session.deliver(follow.clone()).await,
         DeliverOutcome::Delivered { .. }
@@ -552,7 +553,51 @@ async fn an_awaiting_turn_the_hub_did_not_interrupt_stays_working() {
         session.deliver(follow).await,
         DeliverOutcome::NotReady(..)
     ));
-    assert_eq!(seen.lock().unwrap().len(), 1);
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.iter().filter(|cmd| cmd["op"] == "deliver").count(), 1);
+}
+
+#[tokio::test]
+async fn rollover_requires_positive_evidence_of_only_background_work() {
+    for state in [
+        json!({"idle":false, "async_pending":true}),
+        json!({"idle":true}),
+        json!({"async_pending":true}),
+    ] {
+        let (session, seen) = bound(move |_| state.clone()).await;
+        session.port.event(&json!({ "kind": "agent_start" }));
+        session.port.event(&json!({
+            "kind": "agent_end", "will_continue": true, "awaiting": true
+        }));
+        let mut follow = delivery("[cataly:4a4a4a4a] while waiting", false);
+        follow.timing = Timing::Awaiting(Status::Working);
+        follow.fresh = session.refresh().await.is_ok();
+        assert!(matches!(
+            session.deliver(follow).await,
+            DeliverOutcome::NotReady(..)
+        ));
+        assert!(seen.lock().unwrap().iter().all(|c| c["op"] != "deliver"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn orderly_shutdown_does_not_cut_off_background_work() {
+    let (session, seen) = bound(|_| json!({"idle":true, "async_pending":true})).await;
+    session.port.event(&json!({ "kind": "agent_start" }));
+    session.interrupt(None).await.unwrap();
+    session.port.event(&json!({
+        "kind": "agent_end", "will_continue": true, "awaiting": true
+    }));
+    assert!(session.close(false).await.is_err());
+    assert!(session.alive());
+    assert!(seen.lock().unwrap().iter().all(|c| c["op"] != "shutdown"));
+}
+
+#[tokio::test]
+async fn an_accepted_goal_without_readback_is_not_the_previous_goal() {
+    let (session, _) = bound(|_| json!({})).await;
+    let error = session.goal("pause", None).await.unwrap_err();
+    assert!(error.starts_with(crate::host::GOAL_UNCONFIRMED), "{error}");
 }
 
 #[tokio::test]
@@ -595,7 +640,7 @@ async fn a_late_state_reply_cannot_settle_a_new_background_wait() {
     };
     session.port.event(&json!({"kind":"agent_start"}));
     session.interrupt(None).await.unwrap();
-    session.refresh().await.unwrap();
+    assert!(session.refresh().await.is_err());
     let waiting = session.snapshot();
     assert!(waiting.background_pending, "{waiting:?}");
     assert!(!waiting.settled_idle());
