@@ -4226,6 +4226,129 @@ fn owner_return_brings_one_digest_to_the_lead() {
     assert!(hub.stop().success());
 }
 
+/// A category overrides the global thread policy. Only the parent-room message reaches Cataly.
+#[test]
+fn direct_work_thread_messages_leave_the_away_digest_for_the_lead() {
+    const CATEGORY: &str = "600000000000000900";
+    let fake = FakeDiscord::start();
+    let thread = "800000000000000086";
+    let (mut hub, file, first) = lane_thread_to_lead(
+        &fake,
+        thread,
+        "lane_threads = \"cataly\"\n",
+        &format!("[lead.categories.{CATEGORY}]\nwork_threads = \"work\"\n"),
+        Some(CATEGORY),
+    );
+    fake.say(FakeDiscord::message(CH, first, OWNER, "before leaving"));
+    let original = first.to_string();
+    fake.wait(WAIT, |f| {
+        f.creates()
+            .into_iter()
+            .find(|c| reference(c).as_deref() == Some(&original))
+    });
+    // Age the real hand-off instead of waiting through the configured absence.
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    assert_eq!(
+        db.execute(
+            "UPDATE meta SET value = value - 86400000 WHERE key = 'owner_last_ms'",
+            [],
+        )
+        .unwrap(),
+        1
+    );
+    let digests = || {
+        hub.events()
+            .iter()
+            .filter(|e| e["kind"] == "owner.digest")
+            .count()
+    };
+    for n in 1..=3 {
+        let text = format!("work thread question {n}");
+        fake.say(FakeDiscord::message(thread, first + n, OWNER, &text));
+        hub.until(WAIT, || {
+            std::fs::read_to_string(&file)
+                .unwrap_or_default()
+                .contains(&text)
+                .then_some(())
+        });
+    }
+    assert_eq!(digests(), 0);
+    let back = FakeDiscord::message(CH, first + 4, OWNER, "back with Cataly");
+    fake.say(back.clone());
+    fake.gw(Gw::Dispatch("MESSAGE_CREATE", back));
+    hub.until(WAIT, || {
+        requests(&hub)
+            .iter()
+            .any(|r| r.contains("back with Cataly"))
+            .then_some(())
+    });
+    hub.until(WAIT, || (digests() > 0).then_some(()));
+    assert_eq!(digests(), 1);
+    assert!(hub.stop().success());
+}
+
+/// Messages sent while Cataly cannot take them are tried again every round. The owner's return
+/// still brings one digest, once Cataly takes the first of them.
+#[test]
+fn an_owner_return_that_waits_for_the_lead_brings_one_digest() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "away = \"5s\"\n");
+    hub.start();
+    ready(&hub);
+    fake.say(FakeDiscord::message(
+        CH,
+        800_000_000_000_000_083,
+        OWNER,
+        "first",
+    ));
+    fake.wait(WAIT, |f| {
+        f.creates()
+            .into_iter()
+            .find(|c| reference(c).as_deref() == Some("800000000000000083"))
+    });
+    assert!(hub.stop().success());
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&config.replace("[lead]\n", "[lead]\nautostart = false\n"));
+    // The away time itself is what is tested: the next messages come after it.
+    std::thread::sleep(Duration::from_secs(6));
+    for (id, text) in [
+        (800_000_000_000_000_084, "back again"),
+        (800_000_000_000_000_085, "are you there"),
+    ] {
+        fake.say(FakeDiscord::message(CH, id, OWNER, text));
+    }
+    hub.start();
+    let round = |hub: &TestHub, after: i64| {
+        hub.until(WAIT, || {
+            let s = status(hub);
+            (s["counts"]["queued"] == 2)
+                .then(|| s["health"]["last_round_ms"].as_i64())
+                .flatten()
+                .filter(|at| *at > after)
+        })
+    };
+    // Two whole rounds with the messages queued: the first one seen may have begun before them.
+    let first = round(&hub, 0);
+    let second = round(&hub, first);
+    round(&hub, second);
+    let digests = |hub: &TestHub| {
+        hub.events()
+            .iter()
+            .filter(|e| e["kind"] == "owner.digest")
+            .count()
+    };
+    assert_eq!(digests(&hub), 0, "nobody has taken the messages yet");
+    assert!(hub.cli(&["chat", "start"]).status.success());
+    fake.wait(WAIT, |f| {
+        f.creates()
+            .into_iter()
+            .find(|c| reference(c).as_deref() == Some("800000000000000085"))
+    });
+    hub.until(WAIT, || (digests(&hub) > 0).then_some(()));
+    assert_eq!(digests(&hub), 1);
+    assert!(hub.stop().success());
+}
+
 /// OJ req. 51: the requested digest groups current and archived session statuses together,
 /// without listing session warnings again as general warnings or including ordinary work reports.
 #[test]

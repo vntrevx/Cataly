@@ -74,6 +74,8 @@ pub(crate) enum Step {
     Done,
     /// In the lead's inbox or written; not confirmed yet.
     Waiting,
+    /// A new message reached the lead and advanced the owner's last-seen time (OJ req. 50).
+    OwnerInterval { previous_ms: i64, at_ms: i64 },
     /// Failed or conflicting: the room is held.
     Held(String),
     /// Not handed yet and to be tried again next round; later messages of its room wait behind it.
@@ -1324,7 +1326,7 @@ impl<T: Runtime> Core<T> {
             };
             let room = row.room.clone();
             match handle(row).await {
-                Ok(Step::Done | Step::Waiting) => {}
+                Ok(Step::Done | Step::Waiting | Step::OwnerInterval { .. }) => {}
                 Ok(Step::Held(_) | Step::Deferred) => {
                     blocked.insert(room);
                 }
@@ -1833,7 +1835,7 @@ impl<T: Runtime> Core<T> {
 
     /// Whether the message is only one of `[cataly] stop_words`, with no file and not an edit of an
     /// earlier message: a stop, not a request.
-    pub(crate) fn stop_word(&self, inbound: &Inbound) -> bool {
+    fn stop_word(&self, inbound: &Inbound) -> bool {
         inbound.attachments.is_empty()
             && !inbound.edited
             && self
@@ -2193,23 +2195,41 @@ impl<T: Runtime> Core<T> {
             drop(pending);
             result
         };
-        let (recorded, step) = tokio::join!(record, self.to_lead(row, text, request_id, read_at));
-        recorded.map_err(|e| e.to_string())?;
-        step
+        let (recorded, receipt) = tokio::join!(record, self.to_lead(text, request_id, read_at));
+        let recorded = recorded.map_err(|e| e.to_string())?;
+        let receipt = match receipt {
+            Ok(r) => r,
+            Err(refused) => return self.hold(&row.room, &row.message, &refused).await,
+        };
+        let step = self.apply(row, &receipt, inbox::LEAD).await?;
+        // Recording races the wake, so a new record alone does not prove acceptance.
+        // A duplicate or a hand-off given up in doubt also finishes its queue item.
+        if recorded == RelayDone::NewLeadHandoff
+            && matches!(
+                receipt.state,
+                ReceiptState::Waiting | ReceiptState::Sent | ReceiptState::Delivered
+            )
+            && let RelayDone::OwnerInterval { previous_ms, at_ms } = self
+                .store
+                .relay(RelayWrite::OwnerSeen)
+                .await
+                .map_err(|e| e.to_string())?
+        {
+            return Ok(Step::OwnerInterval { previous_ms, at_ms });
+        }
+        Ok(step)
     }
 
-    /// Delivers a handed-off owner message to the lead and records its receipt. The lead may write
+    /// Delivers a handed-off owner message to the lead. The lead may write
     /// it before its records commit: it was read live in this run, or the transcript showed it was
     /// not written earlier (decision 15).
     async fn to_lead(
-        self: &Arc<Self>,
-        row: &QueueRow,
+        &self,
         text: String,
         request_id: String,
         read_at: Option<Instant>,
-    ) -> Result<Step, String> {
-        let receipt = self
-            .lead
+    ) -> Result<Receipt, String> {
+        self.lead
             .deliver_live(
                 Message {
                     sender: "owner".into(),
@@ -2221,14 +2241,7 @@ impl<T: Runtime> Core<T> {
                 },
                 read_at.map(|at| (at, self.wake_latency.clone())),
             )
-            .await;
-        let receipt = match receipt {
-            Ok(r) => r,
-            Err(refused) => {
-                return self.hold(&row.room, &row.message, &refused).await;
-            }
-        };
-        self.apply(row, &receipt, inbox::LEAD).await
+            .await
     }
 
     /// Reads a hand-off's receipt again; a hand-off the inbox never got is made again.

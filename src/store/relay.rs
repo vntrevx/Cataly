@@ -233,6 +233,8 @@ pub(crate) enum RelayWrite {
         digest: String,
         words: Option<OwnerWords>,
     },
+    /// A newly recorded owner hand-off was accepted by the lead.
+    OwnerSeen,
     /// Takes the queued control, commits the setting if admitted, and queues its receipt.
     SuperkitCommand {
         source: SuperkitSource,
@@ -387,6 +389,13 @@ pub(crate) enum RelayWrite {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RelayDone {
     Done,
+    /// Only the first writer of a lead hand-off can report the owner's return.
+    NewLeadHandoff,
+    /// The previous and current owner times from one writer transaction.
+    OwnerInterval {
+        previous_ms: i64,
+        at_ms: i64,
+    },
     /// The chosen work thread changed before the first hand-off committed.
     ThreadMoved,
     Arrived(Arrived),
@@ -741,6 +750,7 @@ pub(super) fn write(
         | RelayWrite::Pass { .. }
         | RelayWrite::Arrive { .. }
         | RelayWrite::Handed { .. } => write_rows(tx, change, now),
+        RelayWrite::OwnerSeen => owner_seen(tx, now),
         RelayWrite::SuperkitCommand { .. } => write_superkit(tx, change, now),
         RelayWrite::Finish { .. }
         | RelayWrite::Doubt { .. }
@@ -820,6 +830,33 @@ pub(super) fn write(
             Ok(RelayDone::Kept(true))
         }
     }
+}
+
+/// Read and advance together: concurrent relays must not both observe the same absence.
+fn owner_seen(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<RelayDone> {
+    let sql = "SELECT value FROM meta WHERE key = 'owner_last_ms'";
+    let previous = tx
+        .query_row(sql, [], |r| {
+            let value = r.get_ref(0)?.as_str().ok();
+            Ok(value.and_then(|s| s.parse::<i64>().ok()))
+        })
+        .optional()?
+        .flatten();
+    if previous.is_some_and(|ms| ms >= now) {
+        return Ok(RelayDone::Done);
+    }
+    tx.execute(
+        "INSERT INTO meta (key, value) VALUES ('owner_last_ms', ?1) \
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        [now],
+    )?;
+    Ok(match previous {
+        Some(previous_ms) => RelayDone::OwnerInterval {
+            previous_ms,
+            at_ms: now,
+        },
+        None => RelayDone::Done,
+    })
 }
 
 // A lane key can be reused even in the same room. Compare the run before
@@ -934,12 +971,9 @@ fn write_rows(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite::
                         superkit_text.as_ref().filter(|_| inserted != 0)
                     ],
                 )?;
-                // When the owner last wrote, for the away digest (OJ req. 50).
-                tx.execute(
-                    "INSERT INTO meta (key, value) VALUES ('owner_last_ms', ?1) \
-                     ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                    [now.to_string()],
-                )?;
+                if inserted != 0 {
+                    return Ok(RelayDone::NewLeadHandoff);
+                }
             }
             Ok(RelayDone::Done)
         }
