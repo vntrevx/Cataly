@@ -609,7 +609,7 @@ mod tests {
             .resume_recovered_goal(&rec.key, &session, true, None)
             .await;
         assert!(result.is_err());
-        assert!(fake.seen("goal").is_empty());
+        assert_eq!(fake.seen("goal"), [] as [serde_json::Value; 0]);
         assert_eq!(
             session.snapshot().goal.as_ref().unwrap().status,
             GoalStatus::Blocked

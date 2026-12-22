@@ -2480,7 +2480,7 @@ mod tests {
         };
         streaming(&retry, &after).await;
         mailbox.flush_with(Some(&*after), limits).await.unwrap();
-        assert!(retry.seen("steer").is_empty());
+        assert_eq!(retry.seen("steer"), [] as [serde_json::Value; 0]);
         retry.set(|s| {
             s.streaming = false;
             s.awaiting = true;
@@ -2495,7 +2495,7 @@ mod tests {
         let sent = retry.seen("follow_up");
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0]["message"], first);
-        assert!(retry.seen("prompt").is_empty());
+        assert_eq!(retry.seen("prompt"), [] as [serde_json::Value; 0]);
     }
 
     /// A batch whose entry is older than the newest 8 MiB of a long transcript is delivered, not
