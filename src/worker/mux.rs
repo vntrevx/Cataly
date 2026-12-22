@@ -142,7 +142,7 @@ pub(crate) fn encode(frame: &Frame, out: &mut Vec<u8>) -> Result<(), FrameError>
 }
 
 /// Reads one frame; `None` at a clean end of the stream between frames.
-pub(crate) async fn read_frame<R: AsyncRead + Unpin>(
+pub(crate) async fn read_frame<R: AsyncRead + Unpin + ?Sized>(
     reader: &mut R,
 ) -> Result<Option<Frame>, FrameError> {
     let mut header = [0u8; HEADER];
@@ -518,8 +518,18 @@ async fn send(
     }
 }
 
-async fn writer<W: AsyncWrite + Unpin>(
+// The tasks own their transports, but SSH pipes and worker stdio share the same I/O loops.
+async fn writer<W: AsyncWrite + Unpin + Send>(
     mut write: W,
+    frames: mpsc::Receiver<Frame>,
+    shared: Arc<Shared>,
+    ping: Duration,
+) {
+    writer_loop(&mut write, frames, shared, ping).await;
+}
+
+async fn writer_loop(
+    write: &mut (dyn AsyncWrite + Unpin + Send),
     mut frames: mpsc::Receiver<Frame>,
     shared: Arc<Shared>,
     ping: Duration,
@@ -552,11 +562,19 @@ async fn writer<W: AsyncWrite + Unpin>(
     shared.shut();
 }
 
-async fn reader<R: AsyncRead + Unpin>(mut read: R, shared: Arc<Shared>, silent: Duration) {
+async fn reader<R: AsyncRead + Unpin + Send>(mut read: R, shared: Arc<Shared>, silent: Duration) {
+    reader_loop(&mut read, shared, silent).await;
+}
+
+async fn reader_loop(
+    read: &mut (dyn AsyncRead + Unpin + Send),
+    shared: Arc<Shared>,
+    silent: Duration,
+) {
     let mut closed = shared.closed.subscribe();
     loop {
         let frame = tokio::select! {
-            f = tokio::time::timeout(silent, read_frame(&mut read)) => match f {
+            f = tokio::time::timeout(silent, read_frame(read)) => match f {
                 Ok(Ok(Some(frame))) => frame,
                 // End of stream, a bad frame, or silence: the stream is over.
                 _ => break,
