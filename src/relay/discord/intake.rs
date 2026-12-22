@@ -1693,7 +1693,16 @@ impl<T: Runtime> Intake<T> {
                 let me = Arc::clone(&me);
                 async move {
                     match me.queue_scope(&row) {
-                        QueueScope::Listed => me.handle(&row).await,
+                        QueueScope::Listed => {
+                            let step = me.handle(&row).await?;
+                            if let Step::OwnerInterval { previous_ms, at_ms } = step
+                                && at_ms.saturating_sub(previous_ms)
+                                    >= crate::jobs::duration_ms(me.settings().away)
+                            {
+                                me.digest(previous_ms);
+                            }
+                            Ok(step)
+                        }
                         QueueScope::Waiting => Ok(Step::Deferred),
                         QueueScope::Removed => {
                             log::info("queued message left scope; dropped", &[("room", &row.room)]);
@@ -1875,17 +1884,10 @@ impl<T: Runtime> Intake<T> {
             } else {
                 HandoffSource::Room
             };
-        let step = self
-            .pipeline
+        self.pipeline
             .core
             .hand_off(row, &inbound, read_at, source)
-            .await?;
-        if let Step::OwnerInterval { previous_ms, at_ms } = step
-            && at_ms.saturating_sub(previous_ms) >= crate::jobs::duration_ms(self.settings().away)
-        {
-            self.digest(previous_ms);
-        }
-        Ok(step)
+            .await
     }
 }
 

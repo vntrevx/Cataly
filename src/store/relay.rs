@@ -39,6 +39,8 @@ const DONE_MARK: &str = ":done";
 /// Pending terminal-error reactions use a reserved room prefix, never a Discord snowflake.
 /// This keeps the poll an indexed range read, independent of the week's ordinary marks.
 const FAILED_ROOM: &str = "#failed:";
+/// A lead hand-off whose first acceptance still owes the owner interval.
+const OWNER_ROOM: &str = "#owner:";
 
 /// The read-mark key of the done mark of the request `message`.
 pub(crate) fn done_mark(message: &str) -> String {
@@ -233,8 +235,13 @@ pub(crate) enum RelayWrite {
         digest: String,
         words: Option<OwnerWords>,
     },
-    /// A newly recorded owner hand-off was accepted by the lead.
-    OwnerSeen,
+    /// Apply the first acceptance of this lead hand-off, finishing it if confirmed.
+    OwnerSeen {
+        relay: String,
+        room: String,
+        message: String,
+        delivered: bool,
+    },
     /// Takes the queued control, commits the setting if admitted, and queues its receipt.
     SuperkitCommand {
         source: SuperkitSource,
@@ -389,8 +396,6 @@ pub(crate) enum RelayWrite {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RelayDone {
     Done,
-    /// Only the first writer of a lead hand-off can report the owner's return.
-    NewLeadHandoff,
     /// The previous and current owner times from one writer transaction.
     OwnerInterval {
         previous_ms: i64,
@@ -750,7 +755,12 @@ pub(super) fn write(
         | RelayWrite::Pass { .. }
         | RelayWrite::Arrive { .. }
         | RelayWrite::Handed { .. } => write_rows(tx, change, now),
-        RelayWrite::OwnerSeen => owner_seen(tx, now),
+        RelayWrite::OwnerSeen {
+            relay,
+            room,
+            message,
+            delivered,
+        } => owner_seen(tx, relay, room, message, *delivered, now),
         RelayWrite::SuperkitCommand { .. } => write_superkit(tx, change, now),
         RelayWrite::Finish { .. }
         | RelayWrite::Doubt { .. }
@@ -833,7 +843,26 @@ pub(super) fn write(
 }
 
 /// Read and advance together: concurrent relays must not both observe the same absence.
-fn owner_seen(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<RelayDone> {
+fn owner_seen(
+    tx: &Transaction<'_>,
+    relay: &str,
+    room: &str,
+    message: &str,
+    delivered: bool,
+    now: i64,
+) -> rusqlite::Result<RelayDone> {
+    if delivered {
+        finish_handoff(tx, relay, room, message, Some("delivered"), now)?;
+    }
+    // The hand-off and its pending mark commit together. Consume the mark in
+    // the same transaction as the interval, even on the first ever message.
+    let claimed = tx.execute(
+        "DELETE FROM read_marks WHERE relay = ?1 AND room = ?2 || ?3 AND message = ?4",
+        params![relay, OWNER_ROOM, room, message],
+    )?;
+    if claimed == 0 {
+        return Ok(RelayDone::Done);
+    }
     let sql = "SELECT value FROM meta WHERE key = 'owner_last_ms'";
     let previous = tx
         .query_row(sql, [], |r| {
@@ -971,8 +1000,12 @@ fn write_rows(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite::
                         superkit_text.as_ref().filter(|_| inserted != 0)
                     ],
                 )?;
-                if inserted != 0 {
-                    return Ok(RelayDone::NewLeadHandoff);
+                if inserted != 0 && target == inbox::LEAD {
+                    tx.execute(
+                        "INSERT INTO read_marks (relay, room, message, at_ms) \
+                         VALUES (?1, ?2 || ?3, ?4, ?5)",
+                        params![relay, OWNER_ROOM, room, message, now],
+                    )?;
                 }
             }
             Ok(RelayDone::Done)
@@ -1152,6 +1185,25 @@ fn finish_queue(
     Ok(())
 }
 
+fn finish_handoff(
+    tx: &Transaction<'_>,
+    relay: &str,
+    room: &str,
+    message: &str,
+    state: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<()> {
+    finish_queue(tx, relay, room, message, now)?;
+    if let Some(state) = state {
+        tx.execute(
+            "UPDATE handoffs SET state = ?4, updated_ms = ?5 WHERE relay = ?1 AND room = ?2 \
+             AND message = ?3",
+            params![relay, room, message, state, now],
+        )?;
+    }
+    Ok(())
+}
+
 fn write_queue(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite::Result<RelayDone> {
     match change {
         RelayWrite::Finish {
@@ -1160,14 +1212,7 @@ fn write_queue(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
             message,
             state,
         } => {
-            finish_queue(tx, relay, room, message, now)?;
-            if let Some(state) = state {
-                tx.execute(
-                    "UPDATE handoffs SET state = ?4, updated_ms = ?5 WHERE relay = ?1 AND room = ?2 \
-                     AND message = ?3",
-                    params![relay, room, message, state, now],
-                )?;
-            }
+            finish_handoff(tx, relay, room, message, state.as_deref(), now)?;
             Ok(RelayDone::Done)
         }
         RelayWrite::Doubt {
@@ -1687,7 +1732,13 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
     )?;
     super::promise::maintain(tx, old)?;
     lead::prune_answer_bounds(tx)?;
-    tx.execute("DELETE FROM read_marks WHERE at_ms < ?1", [old])?;
+    tx.execute(
+        "DELETE FROM read_marks AS m WHERE at_ms < ?1 AND NOT (\
+         substr(m.room, 1, length(?2)) = ?2 AND EXISTS (SELECT 1 FROM arrival_queue q \
+         WHERE q.relay = m.relay AND q.room = substr(m.room, length(?2) + 1) \
+         AND q.message = m.message))",
+        params![old, OWNER_ROOM],
+    )?;
     tx.execute(
         &format!(
             "DELETE FROM owed_replies AS o WHERE NOT ({OWED_OUTSTANDING}) \
