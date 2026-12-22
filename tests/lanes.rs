@@ -623,7 +623,14 @@ fn steer_request_id_survives_uncertainty_without_blocking_later_input() {
             .then_some(())
     });
     let held = record(&hub, "steer-a");
-    for field in ["state", "run_id", "revision", "session_id", "session_file", "doubt"] {
+    for field in [
+        "state",
+        "run_id",
+        "revision",
+        "session_id",
+        "session_file",
+        "doubt",
+    ] {
         assert_eq!(held[field], lost[field], "{field}");
     }
     assert_eq!(held["live"], false);
