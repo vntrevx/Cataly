@@ -2250,13 +2250,11 @@ impl<R: Runtime> Lanes<R> {
         if !rec.open() || rec.intent.is_some() {
             return Err("the work session is closed or closing".into());
         }
-        if rec.state == State::Held {
-            return Err("the work session is held; stop and reopen it to continue".into());
-        }
         if revision.is_some_and(|r| r != revision_text(rev)) {
             return Err(crate::store::lanes::MOVED_ON.into());
         }
-        // Looking up an earlier request writes nothing to OMP, even if its process has exited.
+        // Read-only receipt lookups remain available on a held lane. They neither
+        // admit a new message nor write the earlier command to OMP again.
         let mailbox = self.mailbox(key);
         let sender = match mode {
             SendMode::Workflow(workflow) => inbox::workflow_sender(workflow),
@@ -2283,6 +2281,9 @@ impl<R: Runtime> Lanes<R> {
                 None => ReceiptState::Duplicate,
             };
             return Ok(format!("message {id} earlier: {state:?}"));
+        }
+        if rec.state == State::Held {
+            return Err("the work session is held; stop and reopen it to continue".into());
         }
         let session = self
             .session(key)

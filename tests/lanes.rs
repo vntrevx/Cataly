@@ -565,7 +565,8 @@ fn steer_request_id_is_retryable_after_definite_refusal() {
     hub.stop();
 }
 
-/// An uncertain steering command retains its receipt without blocking later messages.
+/// The corrupt stream requires explicit recovery. The uncertain steering command
+/// stays deduplicated before and after that recovery, without blocking later input.
 #[test]
 fn steer_request_id_survives_uncertainty_without_blocking_later_input() {
     let (mut hub, _) = lane_hub("");
@@ -594,6 +595,8 @@ fn steer_request_id_survives_uncertainty_without_blocking_later_input() {
         (rec["live"] == false && rec["lost"].is_string()).then_some(rec)
     });
     assert_eq!(lost["run_id"], before["run_id"]);
+    assert_eq!(lost["state"], "held");
+    assert_eq!(lost["continue_with"], "reopen");
     let mut repeat = request.clone();
     repeat["revision"] = before["revision"].clone();
     let stale = lane(&hub, "send", &repeat).unwrap_err();
@@ -606,20 +609,43 @@ fn steer_request_id_survives_uncertainty_without_blocking_later_input() {
     assert!(mismatch.contains("different text"), "{mismatch}");
     let next = json!({ "key": "steer-a", "text": "next instruction", "id": "new-id" });
     let offline = lane(&hub, "send", &next).unwrap_err();
-    assert!(offline.contains("not confirmed live"), "{offline}");
+    assert!(offline.contains("held"), "{offline}");
     assert_eq!(steering_commands(&hub).len(), 1);
 
-    // Resume the same run. Its uncertain receipt must not block a new message.
+    // Rebooting cannot restore trust in the broken RPC stream.
     hub.stop();
     hub.fixture("omp", "steer-result", None);
     hub.fixture("omp", "busy", None);
     start(&mut hub);
+    hub.until(WAIT, || {
+        hub.json(&["status", "--json"])["resumed"]
+            .is_object()
+            .then_some(())
+    });
+    let held = record(&hub, "steer-a");
+    for field in ["state", "run_id", "revision", "session_id", "session_file", "doubt"] {
+        assert_eq!(held[field], lost[field], "{field}");
+    }
+    assert_eq!(held["live"], false);
+    assert!(!data(&hub).join("resume-pids").exists());
+    assert!(has_steering_receipt(&hub, "steer-a", "uncertain-id"));
+    let queued: bool = recovery::db(&hub)
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM receipts WHERE target='steer-a' AND request_id='new-id')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!queued, "a held lane must not accept new input");
+
+    lane(&hub, "reopen", &json!({"key":"steer-a"})).unwrap();
     let resumed = hub.until(WAIT, || {
         let rec = record(&hub, "steer-a");
-        (rec["live"] == true).then_some(rec)
+        (rec["live"] == true && rec["state"] == "running").then_some(rec)
     });
-    assert_eq!(resumed["run_id"], before["run_id"]);
+    assert_ne!(resumed["run_id"], before["run_id"]);
     assert_eq!(resumed["session_id"], before["session_id"]);
+    assert_eq!(resumed["session_file"], before["session_file"]);
     lane(&hub, "send", &next).unwrap();
     let file = PathBuf::from(resumed["session_file"].as_str().unwrap());
     hub.until(WAIT, || {
@@ -730,6 +756,7 @@ fn steer_request_id_crash_preserves_deduplication_without_fencing() {
         start(&mut hub);
         open(&hub, "steer-a", &json!({}));
         working_for_steering(&hub, "steer-a");
+        let before = record(&hub, "steer-a");
         let request = json!({ "key": "steer-a", "text": "change direction", "steer": true, "id": "crash-id" });
         assert!(lane(&hub, "send", &request).is_err());
         assert!(!hub.wait_exit(WAIT).success());
@@ -742,6 +769,10 @@ fn steer_request_id_crash_preserves_deduplication_without_fencing() {
             let rec = record(&hub, "steer-a");
             (rec["live"] == true).then_some(rec)
         });
+        // A hub crash alone, unlike a protocol fault, leaves no explicit exit hold.
+        for field in ["run_id", "session_id", "session_file"] {
+            assert_eq!(rec[field], before[field], "{point}: {field}");
+        }
         assert!(
             rec["doubt"]
                 .as_str()

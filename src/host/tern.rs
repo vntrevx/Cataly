@@ -1222,7 +1222,8 @@ impl Port {
                 CommandGuard::Current => permit.send(response),
                 CommandGuard::Checked(snapshot, quiet) => {
                     let st = self.lock();
-                    if st.checked != Some(quiet) || !Arc::ptr_eq(snapshot, &self.snapshot.borrow()) {
+                    if st.checked != Some(quiet) || !Arc::ptr_eq(snapshot, &self.snapshot.borrow())
+                    {
                         return Err(STATE_CHANGED.into());
                     }
                     permit.send(response);

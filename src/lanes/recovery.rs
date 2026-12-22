@@ -634,7 +634,8 @@ mod tests {
             s.goal_refusals = ["goal not restored yet"].into();
             s.hold_states = true;
         });
-        let resume = lanes.resume_recovered_goal(&rec.key, &session, true, Some(GoalStatus::Active));
+        let resume =
+            lanes.resume_recovered_goal(&rec.key, &session, true, Some(GoalStatus::Active));
         tokio::pin!(resume);
         tokio::select! {
             early = &mut resume => panic!("resume returned before readback: {early:?}"),

@@ -107,7 +107,8 @@ impl<R: Runtime> Lanes<R> {
         let starting = self.starts.enter(&rec.key, &rec.run_id);
         let resumed = ownership.identity().is_some();
         // A stop can take its cancellation guard after admission but before `enter`.
-        if ownership.automatic(&rec) && starting.as_ref().is_ok_and(|(_, cancel)| *cancel.borrow()) {
+        if ownership.automatic(&rec) && starting.as_ref().is_ok_and(|(_, cancel)| *cancel.borrow())
+        {
             return "interrupted by a lane action".into();
         }
         let launched = async {
