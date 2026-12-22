@@ -5,6 +5,10 @@
 - `model.set` now refuses a model that OMP does not list and leaves the configuration
   unchanged. Previously the unknown model was saved, and after a chat restart Cataly
   stopped before it was ready and could not answer.
+- Windows SSH workers use drive paths that Git for Windows accepts and create
+  private settings directories under the worker account. The hub checks remote
+  transcript paths using the worker's operating system, so a Unix hub can reopen
+  work on a Windows checkout and remove the checkout after completion.
 
 ## 0.2.32 (2026-12-21)
 
