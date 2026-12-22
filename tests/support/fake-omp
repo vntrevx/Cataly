@@ -63,6 +63,7 @@
 #                               an answerless assistant message with stopReason error and its
 #                               errorMessage, agent_end with the run's user message and the error,
 #                               an error prompt_result and session_settled;
+#                               omp-data/fail-on-release ends a held turn that way at release;
 #                               with omp-data/cost-cap (a text) a message containing that text
 #                               reaches the cost cap during its run, as stock OMP 19.4 does: its
 #                               user entry, agent_start, the cost-gate error notice, an answerless
@@ -87,6 +88,8 @@
 #                               omp-data/goal-refuse makes every goal create fail, as OMP refusing it.
 #                               omp-data/progress (JSON object members, such as OMP's todoPhases and
 #                               contextUsage) is added to every get_state answer while it exists.
+#   omp-data/refuse-fresh-launch a new session writes its header and exits before ready; probes
+#                               and resumes are unaffected.
 #   with omp-data/slow-start     the first rpc-ui start answers nothing until its input closes, then
 #                               exits 1 (a start slower than the probe allows, as after an OMP update
 #                               under load); the fixture is used up and later starts are normal.
@@ -218,6 +221,16 @@ fallen() {
         "$from" "$model" "$reason"
 }
 
+# Terminal refusal of the user message $1 (a JSON string) in prompt $2.
+filtered() {
+    err=$(printf '{"role":"assistant","content":[],"stopReason":"error","errorMessage":"Provider finish_reason: content_filter","timestamp":%s,"responseId":"%s-fail-%s"}' "$$" "$$" "$2")
+    printf '{"type":"message","id":"%s-fail-%s","message":%s}\n' "$$" "$2" "$err" >> "$file"
+    printf '{"type":"message_end","message":%s}\n' "$err"
+    printf '{"type":"agent_end","messages":[{"role":"user","content":[{"type":"text","text":%s}]},%s],"isTerminal":true}\n' "$1" "$err"
+    printf '{"type":"prompt_result","id":"%s","agentInvoked":true,"status":"error","error":{"message":"Provider finish_reason: content_filter","retryable":false},"sessionSettled":true}\n' "$2"
+    echo '{"type":"session_settled"}'
+}
+
 # One turn of the `turns` fixture for the command line $1 with ID $2.
 turn() {
     [ -f "$dir/noentry" ] && return
@@ -290,12 +303,7 @@ turn() {
         return
     fi
     if [ -f "$dir/fail" ] && printf '%s' "$msg" | grep -qF "$(cat "$dir/fail")"; then
-        err=$(printf '{"role":"assistant","content":[],"stopReason":"error","errorMessage":"Provider finish_reason: content_filter","timestamp":%s,"responseId":"%s-fail-%s"}' "$$" "$$" "$2")
-        printf '{"type":"message","id":"%s-fail-%s","message":%s}\n' "$$" "$2" "$err" >> "$file"
-        printf '{"type":"message_end","message":%s}\n' "$err"
-        printf '{"type":"agent_end","messages":[{"role":"user","content":[{"type":"text","text":%s}]},%s],"isTerminal":true}\n' "$msg" "$err"
-        printf '{"type":"prompt_result","id":"%s","agentInvoked":true,"status":"error","error":{"message":"Provider finish_reason: content_filter","retryable":false},"sessionSettled":true}\n' "$2"
-        echo '{"type":"session_settled"}'
+        filtered "$msg" "$2"
         return
     fi
     if [ -f "$dir/retry-turn" ] && printf '%s' "$msg" | grep -qF "$(cat "$dir/retry-turn")"; then
@@ -323,6 +331,7 @@ turn() {
         # process's PID: another fake OMP counts its prompt IDs from 0 as well.
         printf '%s-%s' "$$" "$2" > "$dir/held-$id"
         (
+            held_user=$msg
             # Like the background-result poller below, a held turn ends with its session.
             while [ -d "$dir" ] && [ ! -f "$dir/release" ] && [ ! -f "$dir/aborted-$$-$2" ] &&
                 s=$(ps -o stat= -p $$ 2>/dev/null) &&
@@ -341,6 +350,8 @@ turn() {
             rm -f "$dir/held-$id"
             if [ -f "$dir/hold-busy" ]; then
                 busy_end "$answer" "$2"
+            elif [ -f "$dir/fail-on-release" ]; then
+                filtered "$held_user" "$2"
             else
                 finish "$answer" "$2"
             fi
@@ -466,6 +477,10 @@ rpc() {
         id=$(printf '%s' "$hex" | sed 's/^\(.\{8\}\)\(.\{4\}\)\(.\{4\}\)\(.\{4\}\)\(.\{12\}\)$/\1-\2-\3-\4-\5/')
         file=$sessions/$(date -u +%Y-%m-%dT%H-%M-%S-000Z)_$id.jsonl
         printf '{"type":"session","version":3,"id":"%s","cwd":"%s"}\n' "$id" "$(pwd -P)" > "$file"
+        if [ -f "$dir/refuse-fresh-launch" ]; then
+            echo "$id" >> "$dir/refused-fresh-launch"
+            exit 9
+        fi
     else
         id=probe-session
         file=

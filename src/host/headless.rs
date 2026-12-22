@@ -993,10 +993,11 @@ const USAGE_LIMIT: [&str; 4] = ["usage limit", "quota", "limit reached", "limit 
 
 /// How a run OMP ended for good failed: its last assistant message stopped on an error (OMP's
 /// retries and fallbacks are over once the run ends). `.0` is OMP's error, masked and on one line;
-/// `.1` the inbox deliveries, not request tags quoted in their bodies.
+/// `.1` the inbox deliveries, not request tags quoted in their bodies; `.2` whether the provider
+/// refused the turn or its content filter blocked it ([`filtered`]).
 /// An interrupt or the cost cap ends a run `aborted`,
 /// which is told elsewhere or not at all.
-fn run_failure(frame: &Value) -> Option<(String, Vec<String>)> {
+fn run_failure(frame: &Value) -> Option<(String, Vec<String>, bool)> {
     let messages = frame.get("messages")?.as_array()?;
     let last = messages
         .iter()
@@ -1030,13 +1031,44 @@ fn run_failure(frame: &Value) -> Option<(String, Vec<String>)> {
                 .map(str::to_owned)
         })
         .collect();
-    Some((
-        crate::jobs::event::one_line(
-            &crate::sys::secrets::mask(why),
-            crate::jobs::event::TEXT_MAX,
-        ),
-        inputs,
-    ))
+    let message = crate::jobs::event::one_line(
+        &crate::sys::secrets::mask(why),
+        crate::jobs::event::TEXT_MAX,
+    );
+    let refused = filtered(last, &message);
+    Some((message, inputs, refused))
+}
+
+/// How OMP words a provider's refusal or content filter in `errorMessage`, lowercased: OpenAI-style
+/// `finish_reason: content_filter` and `incomplete: content_filter`, Gemini's and Bedrock's
+/// "blocked by content filters" and guardrails, Anthropic's "flagged by safety filters" and its
+/// cyber safeguards. A refusal (`Refusal (cyber): ...`) starts with its own word.
+const FILTERED: [&str; 7] = [
+    "finish_reason: content_filter",
+    "incomplete: content_filter",
+    "blocked by content filter",
+    "flagged by safety filter",
+    "guardrail_intervened",
+    "cyber_policy",
+    "safeguards flagged",
+];
+
+/// Prefer OMP's structured reason. Match a provider outcome rather than an arbitrary mention
+/// of a guardrail or filter in a configuration error.
+fn filtered(message: &Value, why: &str) -> bool {
+    if matches!(
+        message.pointer("/stopDetails/type").and_then(Value::as_str),
+        Some("content_filter" | "refusal")
+    ) {
+        return true;
+    }
+    let cause = super::fallback_cause(why);
+    let kind = cause.split_once(" (").map_or(cause, |(kind, _)| kind);
+    if kind.eq_ignore_ascii_case("refusal") || kind.eq_ignore_ascii_case("content_filter") {
+        return true;
+    }
+    let why = why.to_ascii_lowercase();
+    FILTERED.iter().any(|p| why.contains(p))
 }
 
 /// OMP's cost cap (`session.maxCost`): not a usage limit, and no fallback model lifts it.
@@ -2177,13 +2209,20 @@ impl Inner {
         st.awaiting = awaiting;
         st.turn_done = (!will_continue).then(|| Self::terminal_requires_file(frame));
         if !will_continue
-            && let Some((message, inputs)) = run_failure(frame)
+            && let Some((message, inputs, filtered)) = run_failure(frame)
             && st.failure_told.as_ref().is_none_or(|(count, last)| {
                 *count != st.inputs || (!inputs.is_empty() && inputs.last() != last.as_ref())
             })
         {
             st.failure_told = Some((st.inputs, inputs.last().cloned()));
-            self.emit(&mut st, SessionEvent::TurnFailed { message, inputs });
+            self.emit(
+                &mut st,
+                SessionEvent::TurnFailed {
+                    message,
+                    inputs,
+                    filtered,
+                },
+            );
         }
         self.emit(
             &mut st,
@@ -2970,6 +3009,50 @@ mod tests {
     use crate::host::testing::{Fake, spec};
     use crate::host::{DialogOpening, MESSAGE_CUT, Timing, cut_message};
 
+    /// A run the provider refused or its content filter blocked is told as filtered, in each way
+    /// OMP words or marks it; any other model error is not.
+    #[test]
+    fn a_refused_or_filtered_run_is_told_as_filtered() {
+        let run = |message: Value| {
+            run_failure(&json!({"messages": [
+                {"role": "user", "content": [{"type": "text", "text": "[cataly:ab12] from owner"}]},
+                message]}))
+            .unwrap()
+        };
+        let error = |why: &str| json!({"role": "assistant", "content": [], "stopReason": "error", "errorMessage": why});
+        for why in [
+            "Provider finish_reason: content_filter",
+            "incomplete: content_filter",
+            "Refusal (cyber): Cyber safeguards flagged this message.",
+            "Refusal (no details provided)",
+            "Request failed: Refusal (safety): unavailable",
+            "Content flagged by safety filters",
+            "Generation was blocked by content filters (SAFETY)",
+            "Response blocked by Amazon Bedrock guardrail (stop reason: guardrail_intervened).",
+        ] {
+            let (message, inputs, filtered) = run(error(why));
+            assert!(filtered, "{why}");
+            assert_eq!(message, why);
+            assert_eq!(inputs, ["ab12"]);
+        }
+        let mut marked = error("Anthropic stop reason: unknown");
+        marked["stopDetails"] = json!({"type": "refusal", "category": null});
+        assert!(run(marked).2, "OMP's own mark");
+        let mut blocked = error("");
+        blocked["stopDetails"] = json!({"type": "content_filter"});
+        assert!(run(blocked).2);
+        for why in [
+            "overloaded_error: Overloaded",
+            "You have hit your usage limit",
+            "Guardrail identifier missing",
+            "Invalid content filter configuration",
+            "Refusal endpoint unavailable",
+            "",
+        ] {
+            assert!(!run(error(why)).2, "{why}");
+        }
+    }
+
     /// A private key whose header falls before the clip still never reaches the kept words: the
     /// message is masked whole before its last units are kept.
     #[test]
@@ -3625,7 +3708,9 @@ mod tests {
                 .unwrap();
             match event {
                 SessionEvent::TurnEnded { .. } => ended += 1,
-                SessionEvent::TurnFailed { message, inputs } => failed.push((message, inputs)),
+                SessionEvent::TurnFailed {
+                    message, inputs, ..
+                } => failed.push((message, inputs)),
                 _ => {}
             }
         }

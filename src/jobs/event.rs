@@ -375,6 +375,14 @@ event_kinds! {
         &["notice", "role", "message"],
         "{notice}",
     ),
+    /// The provider refused a run of Cataly's chat or its content filter blocked it. Discord shows
+    /// the owner a clean start, never a replay of the run.
+    (
+        SessionFiltered,
+        "session.filtered",
+        &["role", "message"],
+        "{role} session's run was refused or filtered by the provider: {message}",
+    ),
     (
         DeliveryInDoubt,
         "delivery.in_doubt",

@@ -735,6 +735,20 @@ not establish a hard no-spend guarantee:
   that fails in a separate run gets a new alert even if it was written before the previous
   failure. A goal or background turn failing again without new input adds nothing; a model
   answer re-arms the alert. Cataly's own requests keep the relay's handling.
+- If a headless run of Cataly's chat ends in a provider refusal or content filter, the hub
+  records `session.filtered` with the masked error. Discord offers the owner a clean start in
+  the room of the run's newest Discord request, or the home room if there is no such request.
+  Neither request text nor the provider's error appears on the card. Without Gateway buttons
+  it gives the local commands instead. A new turn, a final answer, a stop, a replacement
+  session or a hub restart withdraws the old offer, including a commands-only notice.
+- The button belongs to one failed run of one child, not just to a conversation ID. After
+  Discord acknowledges the owner's press, the hub checks the offer, current authority and
+  session under the same start and delivery locks used by rollover. It never forces a busy
+  chat to stop or replaces a pinned session. The normal fresh-start and failed-start rules
+  apply. Neither the button nor `chat start --fresh` requeues written requests, changes their
+  receipts or moves their answers between rooms. Tools may already have acted or posted an
+  answer before a later model call failed. The owner reviews the old messages and submits
+  any work still wanted as a new request.
 - Guidance text for Cataly and work sessions says: never redeem a reset, buy credits, enable overage or switch
   account, provider or model yourself; OMP's configured fallback may change the model for you; when it is
   exhausted, stop, save progress and report. This replaces the stricter "no switching" wording in LANE req. 13

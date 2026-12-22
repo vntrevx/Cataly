@@ -13,8 +13,10 @@
 //! verified, unpinned conversation over with a durable handoff ([`rollover`]). Exhausting the
 //! restart limit keeps a durable hold across hub restarts until an explicit lead start. Startup
 //! timeouts require verified cleanup and a free lease, with five retries inside one durable
-//! 300-second episode. A lead idle for `[lead] idle_sleep` wakes for messages ([`sleep`]).
+//! 300-second episode. A lead idle for `[lead] idle_sleep` wakes for messages ([`sleep`]). A run
+//! the provider refused or filtered offers the owner a clean start without replay ([`filtered`]).
 
+pub(crate) mod filtered;
 pub(crate) mod notice;
 pub(crate) mod ownership;
 mod rollover;
@@ -679,6 +681,8 @@ pub(crate) struct Lead<R: Runtime> {
     /// What the owner is told directly ([`notice`]).
     notices: notice::Notices,
     attempt: Mutex<Attempt>,
+    /// The current child's most recent refusal, until a new turn or stop supersedes it.
+    filtered: Mutex<Option<Arc<filtered::FilterCut>>>,
 }
 
 impl<R: Runtime> Lead<R> {
@@ -712,6 +716,7 @@ impl<R: Runtime> Lead<R> {
             active: Mutex::new(Instant::now()),
             notices: notice::Notices::default(),
             attempt: Mutex::new(Attempt::default()),
+            filtered: Mutex::default(),
         })
     }
 
@@ -1029,6 +1034,11 @@ impl<R: Runtime> Lead<R> {
             }
             lock
         };
+        self.start_locked(fresh).await
+    }
+
+    /// The owner start path, with `starting` held through the new binding.
+    async fn start_locked(self: &Arc<Self>, fresh: bool) -> Result<View, String> {
         self.startup_cancel.send_replace(true);
         if self.current().is_some_and(|session| session.alive()) {
             return Err("Cataly is already running".into());
@@ -1872,14 +1882,16 @@ impl<R: Runtime> Lead<R> {
                     continue;
                 }
             };
-            let event = match received {
-                Ok((_, event)) => event,
+            let (sequence, event) = match received {
+                Ok(item) => item,
                 Err(broadcast::error::RecvError::Lagged(_)) => {
+                    self.withdraw_filter(&handle);
                     self.wake.notify_one();
                     continue;
                 }
                 Err(broadcast::error::RecvError::Closed) => return,
             };
+            self.follow_filter(&handle, &identity.0, sequence, &event);
             self.forward(&event);
             rechecks.follow(&event);
             match event {
@@ -1980,12 +1992,11 @@ impl<R: Runtime> Lead<R> {
     }
 
     /// The watched session ended: its record and phase, and a restart when its OMP exited by itself.
-    /// A sleep records its own stop, and nothing restarts.
+    /// A deliberate close records its own stop. Its late event must not replace the hold of
+    /// a failed fresh start, even when the previous child is still the last known session.
     async fn ended(&self, handle: &str, identity: (String, PathBuf), record: &super::StopRecord) {
-        // The exit must not reapply a hold after the owner has explicitly started the lead.
         let _one = self.starting.lock().await;
-        if self.sleeps(handle)
-            || self.rotation_pending()
+        if self.closing.load(Ordering::Acquire)
             || self.current().is_none_or(|s| s.snapshot().handle != handle)
         {
             return;
@@ -1998,7 +2009,7 @@ impl<R: Runtime> Lead<R> {
         })
         .await;
         self.set_phase(Phase::Stopped, Some(format!("stopped: {}", record.how)));
-        if record.how == "exited" && !self.closing.load(Ordering::Acquire) {
+        if record.how == "exited" {
             if !record.cleanup.confirmed() {
                 let reason = "lead exit ownership is unknown; conversation retained, automatic recovery held";
                 self.set_phase(Phase::Held, Some(reason.into()));
@@ -2576,6 +2587,16 @@ impl<R: Runtime> Lead<R> {
                 return Ok(self.view().await);
             }
         };
+        self.close_live(&session, force).await?;
+        Ok(self.view().await)
+    }
+
+    /// Close this exact child with `starting` held. A selected restart also needs the cleanup proof.
+    async fn close_live(
+        &self,
+        session: &R::Session,
+        force: bool,
+    ) -> Result<super::StopRecord, String> {
         let snapshot = session.snapshot();
         if !force && snapshot.busy().is_some() {
             return Err("Cataly is working or has a pending dialog; use --force".into());
@@ -2598,7 +2619,7 @@ impl<R: Runtime> Lead<R> {
         })
         .await;
         self.set_phase(Phase::Stopped, Some(format!("stopped: {}", record.how)));
-        Ok(self.view().await)
+        Ok(record)
     }
 
     /// Hub shutdown: a clean close so the next start resumes the same session.
