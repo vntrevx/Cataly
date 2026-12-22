@@ -581,6 +581,26 @@ async fn rollover_requires_positive_evidence_of_only_background_work() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn rollover_respects_a_busy_bridge_after_the_final_readback() {
+    let (session, seen) = bound(|cmd| match cmd["op"].as_str() {
+        Some("state") => json!({"idle":true, "async_pending":false}),
+        Some("shutdown") => json!({"refused":"busy"}),
+        _ => json!({}),
+    })
+    .await;
+    assert!(session.snapshot().settled_idle());
+    assert_eq!(session.close(false).await.unwrap_err(), "busy");
+    assert!(session.alive());
+    let commands = seen.lock().unwrap();
+    let mut shutdowns = commands.iter().filter(|cmd| cmd["op"] == "shutdown");
+    let shutdown = shutdowns.next().unwrap();
+    assert_eq!(shutdown["force"], false);
+    assert_eq!(shutdown["session"], "s1");
+    assert!(shutdowns.next().is_none());
+    assert!(commands.iter().all(|cmd| cmd["op"] != "interrupt"));
+}
+
+#[tokio::test(start_paused = true)]
 async fn orderly_shutdown_does_not_cut_off_background_work() {
     let (session, seen) = bound(|_| json!({"idle":true, "async_pending":true})).await;
     session.port.event(&json!({ "kind": "agent_start" }));

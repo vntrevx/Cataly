@@ -1659,9 +1659,9 @@ fn confirmed_while_working(hub: &TestHub, lead: &Value) {
     assert_eq!(view["session"]["pid"], lead["session"]["pid"], "{view}");
 }
 
-/// Cross the threshold mid-stream. Keep a reader just past the sparse padding so the next
-/// transcript entries start on their own lines and checking them never scans the padding.
-fn streaming_at_rollover() -> (TestHub, Value, std::fs::File) {
+/// Grow to `mib` MiB + 1 mid-stream. The extra newline ends the sparse padding; keep a
+/// reader just past it so checking the next transcript entries never scans the padding.
+fn streaming_at_rollover(mib: u64) -> (TestHub, Value, std::fs::File) {
     use std::io::Write as _;
 
     let mut hub = sleepy_hub(
@@ -1675,7 +1675,7 @@ fn streaming_at_rollover() -> (TestHub, Value, std::fs::File) {
     let lead = taking_input(&hub, &Value::Null);
     assert!(hub.cli(&["chat", "send", "START-JOB"]).status.success());
     confirmed_while_working(&hub, &lead);
-    grow_transcript(&lead, 56 * 1024 * 1024);
+    grow_transcript(&lead, mib * 1024 * 1024);
     let mut tail = std::fs::OpenOptions::new()
         .read(true)
         .append(true)
@@ -1688,7 +1688,23 @@ fn streaming_at_rollover() -> (TestHub, Value, std::fs::File) {
 /// #939: rollover must wait for background work, but the inbox must not wait with it.
 #[test]
 fn transcript_rollover_delivers_queued_and_new_input_while_awaiting_background_work() {
-    let (mut hub, lead, tail) = streaming_at_rollover();
+    awaiting_rollover(56);
+}
+
+/// From PR #945 (betive37): even beyond the full-file search limit, a live turn can
+/// yield with work pending. Neither size permits cutting it off to deliver owner input.
+#[test]
+fn transcript_rollover_oversized_at_224_mib_delivers_before_and_after_yield() {
+    awaiting_rollover(224);
+}
+
+#[test]
+fn transcript_rollover_oversized_at_240_mib_delivers_before_and_after_yield() {
+    awaiting_rollover(240);
+}
+
+fn awaiting_rollover(mib: u64) {
+    let (mut hub, lead, tail) = streaming_at_rollover(mib);
     let starts = omp_starts(&hub);
     let send =
         |text: &str, id: &str| hub.json(&["chat", "send", text, "--request-id", id, "--json"]);
@@ -1727,6 +1743,7 @@ fn transcript_rollover_delivers_queued_and_new_input_while_awaiting_background_w
     let immediate = send("DURING-JOB", "immediate");
     assert!(immediate["delivery_id"].is_string(), "{immediate}");
     delivered(&immediate, 3);
+    assert!(running(&lead["session"]["pid"]));
     assert_eq!(omp_starts(&hub), starts);
     let data = hub.root.join("bin/omp-data");
     assert!(data.join("unsettled").exists());
@@ -1738,16 +1755,24 @@ fn transcript_rollover_delivers_queued_and_new_input_while_awaiting_background_w
     hub.fixture("omp", "unsettled", None);
     hub.fixture("omp", &format!("background-{id}"), Some(""));
     let next = live(&hub, &lead["session"]["pid"]);
+    assert!(!running(&lead["session"]["pid"]));
     assert_ne!(next["session"]["session_id"], lead["session"]["session_id"]);
     let file = &next["session"]["session_file"];
+    assert_ne!(file, &lead["session"]["session_file"]);
     assert!(hub.cli(&["chat", "send", "AFTER-JOB"]).status.success());
-    settled(&hub, |_| user_entries(file, "AFTER-JOB") == 1);
-    assert_eq!(user_entries(file, "[lead handoff]"), 1);
+    settled(&hub, |v| v["in_doubt"] == 0);
+    assert!(hub.stop().success());
+    assert_eq!(omp_starts(&hub), starts + 1);
+
+    let successor = std::fs::read_to_string(file.as_str().unwrap()).unwrap();
+    assert_eq!(user_entries_in(&successor, "AFTER-JOB"), 1);
+    assert_eq!(user_entries_in(&successor, "[lead handoff]"), 1);
+    assert_eq!(user_entries_in(&successor, "START-JOB"), 0);
     let text = std::io::read_to_string(tail).unwrap();
     let prompts = std::fs::read_to_string(data.join("prompts")).unwrap();
     for marker in ["WHILE-STREAMING", "DURING-JOB"] {
         assert_eq!(user_entries_in(&text, marker), 1, "{text}");
-        assert_eq!(user_entries(file, marker), 0, "replayed {marker}");
+        assert_eq!(user_entries_in(&successor, marker), 0, "replayed {marker}");
         assert_eq!(prompts.matches(marker).count(), 1, "{prompts}");
         assert!(
             prompts
@@ -1757,13 +1782,12 @@ fn transcript_rollover_delivers_queued_and_new_input_while_awaiting_background_w
         );
     }
     assert!(!data.join("aborts").exists());
-    assert!(hub.stop().success());
 }
 
 /// #486: after an interrupt, the background job still prevents rollover, not a fresh prompt.
 #[test]
 fn transcript_rollover_takes_input_while_interrupted_background_work_is_pending() {
-    let (mut hub, lead, tail) = streaming_at_rollover();
+    let (mut hub, lead, tail) = streaming_at_rollover(56);
     assert!(hub.cli(&["chat", "interrupt"]).status.success());
     settled(&hub, |v| v["session"]["background_pending"] == true);
     assert!(hub.cli(&["chat", "send", "AFTER-ABORT"]).status.success());

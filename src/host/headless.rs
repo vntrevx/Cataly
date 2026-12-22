@@ -3622,6 +3622,37 @@ mod tests {
         assert_eq!(fake.seen("abort"), [] as [serde_json::Value; 0]);
     }
 
+    #[tokio::test]
+    async fn rollover_neither_aborts_nor_writes_to_a_resumed_turn() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        fake.set(|s| s.awaiting = true);
+        fake.push(json!({"type":"agent_end","awaitingAsyncWork":true,"isTerminal":false}));
+        let waiting = fake.wait_for(&session, |s| s.awaiting_background).await;
+        assert_eq!(waiting.status, Status::Working);
+
+        // No agent_start yet: only the close readback reveals that the turn resumed.
+        fake.set(|s| s.streaming = true);
+        assert!(session.close(false).await.unwrap_err().contains("working"));
+        assert!(session.alive());
+        assert!(fake.seen("abort").is_empty());
+        let outcome = session
+            .deliver(Delivery {
+                expected_session: fake.session_id(),
+                text: "[cataly:aaaaaaa1] while waiting".into(),
+                timing: Timing::Awaiting(waiting.status),
+                steer: false,
+                fresh: true,
+            })
+            .await;
+        assert!(matches!(
+            outcome,
+            DeliverOutcome::NotReady(Status::Working, _)
+        ));
+        assert!(fake.seen("follow_up").is_empty());
+        assert!(fake.seen("prompt").is_empty());
+    }
+
     /// An old idle readback does not authorize an orderly rollover after a missed reply.
     #[tokio::test(start_paused = true)]
     async fn an_unconfirmed_idle_check_does_not_end_the_session() {
