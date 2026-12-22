@@ -28,6 +28,16 @@ pub(super) struct Pending {
     pub(super) owner: bool,
 }
 
+impl Pending {
+    /// A reopen binds the process before committing its new run.
+    pub(super) fn starting_run(&self) -> Option<&str> {
+        match &self.step {
+            Step::Starting { run_id } => Some(run_id),
+            Step::RunCommitted => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Step {
@@ -43,7 +53,7 @@ impl<R: Runtime> Lanes<R> {
         owner: Option<crate::hub::owner::Word>,
         reply: &mut Reply,
     ) -> Result<String, String> {
-        self.starts.cancel(key, None);
+        let _cancel = self.starts.cancel(key, None);
         self.starts.wait(Some(key)).await;
         let _turn = self.turn(key).await?;
         let (mut rec, mut rev) = self.load(key).await?;
@@ -133,7 +143,7 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// Validate the saved conversation and the note already owned by any pending episode.
-    async fn reopen_source(
+    pub(super) async fn reopen_source(
         &self,
         rec: &super::record::Record,
         note: Option<&str>,

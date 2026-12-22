@@ -16,13 +16,15 @@ use crate::store::lanes::Revision;
 pub(super) enum Ownership {
     FreshAttempt,
     ResumeExisting((String, PathBuf)),
+    /// A replacement in the same hub and run. Its watch limits consecutive bound exits.
+    AfterExit((String, PathBuf)),
 }
 
 impl Ownership {
     fn identity(&self) -> Option<&(String, PathBuf)> {
         match self {
             Self::FreshAttempt => None,
-            Self::ResumeExisting(identity) => Some(identity),
+            Self::ResumeExisting(identity) | Self::AfterExit(identity) => Some(identity),
         }
     }
 }
@@ -80,6 +82,10 @@ impl<R: Runtime> Lanes<R> {
     ) -> String {
         let began = Instant::now();
         let starting = self.starts.enter(&rec.key, &rec.run_id);
+        let after_exit = matches!(ownership, Ownership::AfterExit(_));
+        if after_exit && self.starts.cancelling(&rec.key) {
+            return "interrupted by a lane action".into();
+        }
         let launched = async {
             let (_, cancel) = starting.as_ref().map_err(|why| StartError::Startup {
                 stage: crate::host::startup::StartupStage::Prepare,
@@ -163,7 +169,7 @@ impl<R: Runtime> Lanes<R> {
                 )
                 .await;
         }
-        crate::sys::spawn_detached(Arc::clone(self).watch(rec.key.clone(), Arc::clone(&session)));
+        Arc::clone(self).watch(&rec, Arc::clone(&session), after_exit);
         if let Some(reason) = started.held {
             self.alert(&rec.key, "start held: model", &reason, true)
                 .await;

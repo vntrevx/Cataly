@@ -65,6 +65,64 @@ fn second_hub_names_the_first_and_stale_socket_is_replaced() {
 }
 
 #[test]
+#[cfg(unix)]
+fn unlinked_control_socket_recovers_without_restarting_or_dropping_clients() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::net::UnixStream;
+
+    let mut hub = TestHub::new("");
+    hub.start();
+    let pid = hub.pid();
+    let path = hub.socket();
+    let stream = UnixStream::connect(&path).unwrap();
+    stream
+        .set_read_timeout(Some(support::patience(Duration::from_secs(5))))
+        .unwrap();
+    let mut client = BufReader::new(stream);
+    let mut status = || {
+        client
+            .get_mut()
+            .write_all(b"{\"v\":1,\"id\":1,\"method\":\"status\"}\n")
+            .unwrap();
+        let mut line = String::new();
+        client.read_line(&mut line).unwrap();
+        let reply: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["ok"]["pid"], pid);
+        assert_eq!(reply["ok"]["task_restarts"], 0);
+    };
+    status();
+    std::fs::remove_file(&path).unwrap();
+    hub.wait_ready();
+    assert_eq!(hub.json(&["status", "--json"])["pid"], pid);
+    let socket = std::fs::symlink_metadata(&path).unwrap();
+    assert_eq!(socket.permissions().mode() & 0o777, 0o600);
+    status();
+    assert!(hub.stop().success());
+    assert!(!exists(&path));
+}
+
+#[test]
+#[cfg(unix)]
+fn hub_shutdown_preserves_a_regular_file_replacing_the_socket() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut hub = TestHub::new("");
+    hub.start();
+    let path = hub.socket();
+    let file = path.with_file_name("replacement");
+    std::fs::write(&file, b"not a socket").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o640)).unwrap();
+    std::fs::rename(&file, &path).unwrap();
+    assert!(hub.stop().success());
+    assert_eq!(std::fs::read(&path).unwrap(), b"not a socket");
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+}
+
+#[test]
 fn protocol_version_mismatch_and_unknown_method() {
     let mut hub = TestHub::new("");
     hub.start();
@@ -315,6 +373,50 @@ fn invalid_config_is_refused_with_its_path_and_the_previous_stays() {
     let refused = hub.cli(&["hub"]);
     assert_eq!(refused.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&refused.stderr).contains("hub.log_level"));
+}
+
+#[test]
+fn reload_refuses_missing_and_empty_files_until_an_explicit_reset() {
+    let mut hub = TestHub::new("");
+    let path = hub.config_path();
+    let saved = path.with_extension("saved");
+    std::fs::rename(&path, &saved).unwrap();
+    hub.start();
+    assert_eq!(hub.json(&["status", "--json"])["jobs"], 0);
+    std::fs::rename(&saved, &path).unwrap();
+    assert!(hub.cli(&["config", "reload"]).status.success());
+
+    let refused = |reason: &str| {
+        // Checking a candidate still permits defaults. Replacing a live config does not.
+        assert_eq!(hub.json(&["config", "check", "--json"])["jobs"], 0);
+        let reload = hub.cli(&["config", "reload"]);
+        assert_eq!(reload.status.code(), Some(1));
+        let status = hub.json(&["status", "--json"]);
+        assert_eq!(status["pid"], hub.pid());
+        assert_eq!(status["jobs"], 1);
+        let error = status["config_error"].as_str().unwrap();
+        assert!(error.contains(reason) && error.contains("[hub]"), "{error}");
+        assert!(String::from_utf8_lossy(&reload.stderr).contains(error));
+    };
+    std::fs::rename(&path, &saved).unwrap();
+    refused("does not exist");
+    std::fs::rename(&saved, &path).unwrap();
+    // Write in place: TestHub::write_config appends a job.
+    for text in ["", " \t\r\n", " # [discord]\r\n\t# channels = []\r\n"] {
+        std::fs::write(&path, text).unwrap();
+        refused("empty");
+    }
+
+    std::fs::write(&path, "[hub]\n").unwrap();
+    assert!(hub.cli(&["config", "reload"]).status.success());
+    let status = hub.json(&["status", "--json"]);
+    assert_eq!(status["pid"], hub.pid());
+    assert_eq!(status["jobs"], 0);
+    assert!(status["config_error"].is_null());
+    let kinds = hub.event_kinds();
+    // Missing and empty are distinct errors; repeated empty saves are the same error.
+    assert_eq!(kinds.iter().filter(|k| *k == "config.invalid").count(), 2);
+    assert_eq!(kinds.iter().filter(|k| *k == "config.valid").count(), 1);
 }
 
 #[test]

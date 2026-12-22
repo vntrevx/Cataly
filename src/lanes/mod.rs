@@ -73,6 +73,21 @@ const KICKOFF_MAX: usize = 1000;
 /// Cataly's one line after the owner's request in a work session's start, in characters.
 const NOTE_MAX: usize = 300;
 
+/// A missing local prerequisite can recover without retrying an OMP launch. Capacity,
+/// policy and worker refusals must never be treated as that signal.
+enum AdmissionError {
+    LocalRuntime(String),
+    Refused(String),
+}
+
+impl From<AdmissionError> for String {
+    fn from(error: AdmissionError) -> Self {
+        match error {
+            AdmissionError::LocalRuntime(reason) | AdmissionError::Refused(reason) => reason,
+        }
+    }
+}
+
 enum SendMode {
     Ordinary,
     Steer,
@@ -791,6 +806,12 @@ impl<R: Runtime> Lanes<R> {
         Ok(())
     }
 
+    fn local_runtime(&self, config: &Config) -> Result<PathBuf, String> {
+        let exe = self.env.omp.session_path(&config.omp.path)?;
+        (self.env.bridge_link)()?;
+        Ok(exe)
+    }
+
     /// Admission for every open, reopen and restart (LANE req. 18; C14): the session cap is the one
     /// limit. A lane on a worker is admitted by that worker's rules (docs/design/workers.md 2.6).
     async fn admission(
@@ -798,24 +819,28 @@ impl<R: Runtime> Lanes<R> {
         config: &Config,
         worker: Option<&str>,
         owner: bool,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<PathBuf, AdmissionError> {
         if let Some(worker) = worker {
-            return self.remote_admission(config, worker, owner).await;
+            return self
+                .remote_admission(config, worker, owner)
+                .await
+                .map_err(AdmissionError::Refused);
         }
-        let exe = self.env.omp.session_path(&config.omp.path)?;
-        (self.env.bridge_link)()?;
+        let exe = self
+            .local_runtime(config)
+            .map_err(AdmissionError::LocalRuntime)?;
         let live = self.live_map().values().filter(|s| s.alive()).count();
         // The lead's slot is reserved while a lead is configured, running or not, so the cap never
         // keeps the lead from starting or waking (plan §7); the lead's own start counts no lanes.
         let lead = config.lead.is_some() || (self.env.lead_live)();
         let sessions = live + usize::from(lead);
         if !owner && sessions >= usize::try_from(config.sessions.cap).unwrap_or(usize::MAX) {
-            return Err(format!(
+            return Err(AdmissionError::Refused(format!(
                 "the session cap of {} is reached",
                 config.sessions.cap
-            ));
+            )));
         }
-        self.overlay(config)?;
+        self.overlay(config).map_err(AdmissionError::Refused)?;
         Ok(exe)
     }
 
@@ -956,7 +981,7 @@ impl<R: Runtime> Lanes<R> {
                     .await
                 {
                     Ok(_) => json!({ "admit": true, "detail": "a start may go ahead now" }),
-                    Err(e) => json!({ "admit": false, "detail": e }),
+                    Err(e) => json!({ "admit": false, "detail": String::from(e) }),
                 },
             ),
             other => Err(format!(
@@ -2720,6 +2745,15 @@ impl<R: Runtime> Lanes<R> {
             .await?;
         drop(turn);
         self.noted(key, notes, false).await;
+        // A hand-off that saw no writer may have acquired the inbox just after the
+        // replacement's flush. Whichever commits last checks for the waiting wake.
+        if receipt.state == ReceiptState::Waiting
+            && session.as_ref().is_none_or(|s| !s.alive())
+            && let Some(current) = self.session(key)
+            && current.snapshot().session_id == rec.session_id
+        {
+            self.flush_after_refresh(key, &current).await;
+        }
         // A message the lane's goal keeps out is told at once (LANE req. 47), as for the lead's.
         self.nudge.notify_one();
         Ok(receipt)

@@ -1720,7 +1720,7 @@ impl<R: Runtime> Lead<R> {
 
     /// After the child exited by itself (`exit` is its status), or a restart failed: plans the next
     /// restart, or past the limit holds the lead for the owner (DESIGN 2.2). Every exit is an event
-    /// (HOST req. 70); the owner is alerted at the first exit of a series and at the hold.
+    /// (HOST req. 70); a planned recovery stays quiet. A hold still alerts the owner.
     async fn exited(&self, session: (String, PathBuf), why: &str, exit: Option<&str>) {
         let planned = self.restarts().plan(Instant::now(), session);
         let next = match planned {
@@ -1731,9 +1731,8 @@ impl<R: Runtime> Lead<R> {
         };
         let reason = format!("{why}; {next}");
         if let Some(exit) = exit {
-            let urgent = matches!(planned, Some((_, 1)));
             self.emit(
-                Emit::new(EventKind::SessionStopped, Severity::Warning, urgent, "lead")
+                Emit::new(EventKind::SessionStopped, Severity::Info, false, "lead")
                     .with("role", "lead")
                     .with("how", "exited")
                     .with("detail", format!("{exit}; {next}")),
@@ -2044,16 +2043,11 @@ impl<R: Runtime> Lead<R> {
     async fn flush(&self) -> Result<(), String> {
         let _one = self.flushing.lock().await;
         let session = self.current();
-        if self.rollover_due(session.as_deref()) {
-            return Ok(());
-        }
-        let blocked = session
-            .as_ref()
-            .is_some_and(|s| s.snapshot().quota_blocked.is_some());
+        let limits = self.delivery_limits(session.as_deref());
         let sending = Instant::now();
         let notes = self
             .mailbox
-            .flush(session.as_deref(), blocked)
+            .flush_with(session.as_deref(), limits)
             .await
             .map_err(|e| e.to_string())?;
         self.report(notes, sending).await;
@@ -2184,18 +2178,12 @@ impl<R: Runtime> Lead<R> {
         let (receipt, stored) = {
             let _one = self.flushing.lock().await;
             let session = self.current();
-            let blocked = session
-                .as_ref()
-                .is_some_and(|s| s.snapshot().quota_blocked.is_some());
+            let limits = self.delivery_limits(session.as_deref());
             let sending = Instant::now();
-            let (receipt, stored, notes) = if self.rollover_due(session.as_deref()) {
-                let (receipt, stored) = self.mailbox.admit(&request).await?;
-                (receipt, stored, Vec::new())
-            } else {
-                self.mailbox
-                    .deliver_as(&request, session.as_deref(), blocked, live)
-                    .await?
-            };
+            let (receipt, stored, notes) = self
+                .mailbox
+                .deliver_as(&request, session.as_deref(), limits, live)
+                .await?;
             self.track_wake(stored, &request, Wake { called, relay });
             self.report(notes, sending).await;
             (receipt, stored)

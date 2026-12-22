@@ -532,7 +532,7 @@ impl<R: Runtime> Lanes<R> {
             {
                 continue;
             }
-            Box::pin(self.recover_one(&rec.key)).await;
+            let _ = Box::pin(self.recover_one(&rec.key, None)).await;
             let back = self.session(&rec.key).is_some_and(|s| s.alive());
             if let Some(session) = self.session(&rec.key).filter(|_| back) {
                 self.flush_inbox(&rec.key, &session, false).await;

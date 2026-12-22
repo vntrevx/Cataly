@@ -420,7 +420,9 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
     repository; health checks to ignore; backlog limits (6). Host-pressure thresholds belong to LANE-08 and LANE-09.
     Removed in 0.2.11: the ceilings and commit identities.
 82. The daemon reloads configuration on request. An invalid new file is refused, the running settings are kept and
-    the error is reported once. New cadences and thresholds apply from the next evaluation.
+    the error is reported once. A missing file or one with no settings or tables is invalid for reload;
+    an explicit empty table such as `[hub]` can reset to defaults. New cadences and thresholds apply from
+    the next evaluation.
 
 ## Third-party interfaces used
 

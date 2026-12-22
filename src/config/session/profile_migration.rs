@@ -18,9 +18,18 @@ enum Progress {
     Done,
 }
 
-/// Startup and reload both migrate before publishing settings that can start the lead.
+/// Startup can use the defaults if the owner has not created a config yet.
 pub(crate) fn load(state: &Path, config_file: &Path) -> Result<Config, String> {
-    let mut config = config::load(config_file).map_err(|errors| config::describe(&errors))?;
+    load_with(state, config_file, config::FileMode::Implicit)
+}
+
+/// A running hub needs an explicit replacement before it drops its current settings.
+pub(crate) fn reload(state: &Path, config_file: &Path) -> Result<Config, String> {
+    load_with(state, config_file, config::FileMode::Reload)
+}
+
+fn load_with(state: &Path, config_file: &Path, mode: config::FileMode) -> Result<Config, String> {
+    let mut config = config::load_file(config_file, mode).map_err(|e| config::describe(&e))?;
     migrate(state, config_file, &mut config)?;
     Ok(config)
 }

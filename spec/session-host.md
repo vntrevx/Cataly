@@ -156,6 +156,8 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
     non-object line, invalid JSON, or a broken chunk sequence ends trust in the stream.
 30. Each command carries a unique id. A response is accepted only if its id is pending and its echoed command name
     matches; anything else is ignored. A response not received within 15 s is "unconfirmed".
+    A missed state read that leaves the session stale is retried with capped backoff while the session
+    is live. A stale idle observation cannot authorize retirement. No state-changing command is retried.
 31. A write to the child's stdin that does not finish within 15 s ends trust in the stream (a half-written line
     would corrupt every later one).
 32. An rpc_frame_error frame from OMP ends trust in the stream (a lost UI frame could hide a pending approval).
@@ -288,6 +290,9 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
 74. At most 64 concurrent connections; further ones are refused.
 75. Before binding, a stale socket file is removed only if connecting to it is refused; a live one means another
     daemon runs, and this one exits with that message.
+    While running, the daemon may republish a missing socket only in its private directory, without
+    replacing another entry or dropping connected clients. Transient accept errors back off locally;
+    persistent or fatal errors reach supervision.
 76. Event stream: per session the daemon keeps the last 256 events, numbered by a sequence that only increases. A
     subscriber passes the last number it saw and gets later events (pages of at most 40 when reading on demand).
     If that number is older than the oldest kept event, the reply says events were missed.
@@ -306,7 +311,9 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
 81. The lead resumes its resume anchor (103): the last proven binding, whatever attempts failed since. It starts
     fresh on its first use, on an explicit fresh request or on automatic rollover of a proven unpinned transcript
     at 56 MiB. Rollover waits for an idle lead and verified process exit, then saves a durable handoff before
-    launch; it keeps the original transcript, runtime and working folder. A missing, unsafe or unverified
+    launch; it keeps the original transcript, runtime and working folder. While waiting, new deliveries may
+    still go to the same conversation only on fresh confirmation that just background work remains and
+    input is allowed. Written deliveries are still reconciled. A missing, unsafe or unverified
     transcript, an ambiguous history or unproven ownership still holds the lead with the precise check named.
     A history is ambiguous only when the anchored session id was bound to more than one transcript file; a changed
     working folder or runtime is not. The owner's plain start lifts that hold once the anchor verifies.

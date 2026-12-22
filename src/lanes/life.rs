@@ -2,6 +2,7 @@
 //! reopening the exact session file, and detecting a process exit.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::Lanes;
@@ -17,6 +18,9 @@ use crate::sys::now_ms;
 
 /// How often a lane's unconfirmed batch is checked against its session file.
 const CONFIRM_BEAT: Duration = Duration::from_secs(5);
+/// Startup supervision bounds attempts until binding. Don't start another episode for a
+/// replacement that bound successfully but immediately died again.
+const STABLE_AFTER_EXIT: Duration = Duration::from_secs(60);
 /// The alert when a held lane starts a turn by itself.
 const HELD_ACTIVE: &str = "a held work session started a turn; it stays held until you continue it";
 
@@ -396,7 +400,7 @@ impl<R: Runtime> Lanes<R> {
         if run.is_some_and(|run| run != before.run_id) {
             return Err("this button belongs to an earlier run".into());
         }
-        self.starts.cancel(key, Some(&before.run_id));
+        let _cancel = self.starts.cancel(key, Some(&before.run_id));
         self.starts.wait(Some(key)).await;
         let _turn = self.turn(key).await?;
         let (mut rec, rev) = self.load(key).await?;
@@ -448,7 +452,7 @@ impl<R: Runtime> Lanes<R> {
         note: &str,
         owner: Option<crate::hub::owner::Word>,
     ) -> Result<String, String> {
-        self.starts.cancel(key, None);
+        let _cancel = self.starts.cancel(key, None);
         self.starts.wait(Some(key)).await;
         let _turn = self.turn(key).await?;
         let (rec, rev) = self.load(key).await?;
@@ -760,9 +764,35 @@ impl<R: Runtime> Lanes<R> {
     /// notice once per active stretch (LANE req. 47), inbox flushes at turn end, shortly after a user
     /// message and on a beat while a written batch is unconfirmed, oversight wakes, and the lane's
     /// last words of a turn that made no report go to its thread ([`Lanes::turn_words`]).
+    pub(super) fn watch(self: Arc<Self>, rec: &Record, session: Arc<R::Session>, after_exit: bool) {
+        let stable = after_exit.then(|| tokio::time::Instant::now() + STABLE_AFTER_EXIT);
+        let run = rec
+            .pending_reopen
+            .as_ref()
+            .and_then(super::reopen::Pending::starting_run)
+            .unwrap_or(&rec.run_id);
+        let binding = (rec.key.clone(), run.to_string());
+        crate::sys::spawn_detached(self.follow(binding, session, stable));
+    }
+
     #[allow(clippy::too_many_lines)]
-    pub(super) async fn watch(self: Arc<Self>, key: String, session: Arc<R::Session>) {
+    async fn follow(
+        self: Arc<Self>,
+        (key, run): (String, String),
+        session: Arc<R::Session>,
+        stable: Option<tokio::time::Instant>,
+    ) {
         let mut events = session.subscribe();
+        let mut states = session.states();
+        // Subscribe first. `alive` takes the actor lock, so even a stop emitted just before
+        // subscription has published its snapshot by the time we inspect it.
+        if !session.alive()
+            && let Some(record) = &session.snapshot().stop
+        {
+            Box::pin(self.lost(&key, &run, &session, record, stable)).await;
+            return;
+        }
+        let mut fresh = states.borrow_and_update().fresh;
         // A batch behind a busy turn waits past its turn end (PATCH-01 rule 10) with no event to
         // come; the beat finds its entry, or its doubt, in time. It runs only while a batch is
         // unconfirmed: a beat that finds none stops, and the session's next event arms it again
@@ -774,6 +804,20 @@ impl<R: Runtime> Lanes<R> {
         loop {
             let got = tokio::select! {
                 got = events.recv() => got,
+                changed = states.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    let snap = Arc::clone(&states.borrow_and_update());
+                    if !std::mem::replace(&mut fresh, snap.fresh)
+                        && snap.fresh && snap.takes_input() && snap.quota_blocked.is_none()
+                        && snap.runtime == "headless"
+                        && self.mailbox(&key).waking_pending().await
+                    {
+                        self.flush_after_refresh(&key, &session).await;
+                    }
+                    continue;
+                }
                 () = &mut beat, if armed => {
                     armed = self.mailbox(&key).unconfirmed().await;
                     if armed {
@@ -825,6 +869,7 @@ impl<R: Runtime> Lanes<R> {
                 | SessionEvent::Quiet
                 | SessionEvent::Settled { .. } => {
                     let idle = idle_after_readback(&*session).await;
+                    fresh = states.borrow_and_update().fresh;
                     if idle {
                         self.keep_if(&key, |r| {
                             std::mem::replace(&mut r.watch.active_noticed, false)
@@ -864,7 +909,7 @@ impl<R: Runtime> Lanes<R> {
                     self.flush_inbox(&key, &session, false).await;
                 }
                 SessionEvent::Stopped { record } => {
-                    self.lost(&key, &session, &record).await;
+                    Box::pin(self.lost(&key, &run, &session, &record, stable)).await;
                     return;
                 }
                 _ => {}
@@ -872,7 +917,44 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    async fn lost(&self, key: &str, session: &Arc<R::Session>, stopped: &crate::host::StopRecord) {
+    /// A successful readback after a stale interval has no turn event. Only the edge can
+    /// wake a pending batch: the flush itself also asks OMP for fresh state.
+    pub(super) async fn flush_after_refresh(&self, key: &str, session: &Arc<R::Session>) {
+        let Ok(_turn) = self.turn(key).await else {
+            return;
+        };
+        let Ok((rec, _)) = self.load(key).await else {
+            return;
+        };
+        let snap = session.snapshot();
+        if !self.starts.stopping.load(Ordering::Acquire)
+            && !self.starts.cancelling(key)
+            && self.session(key).is_some_and(|s| Arc::ptr_eq(&s, session))
+            && matches!(rec.state, State::Running | State::Rejected | State::Claimed)
+            && rec.worker.is_none()
+            && rec.intent.is_none()
+            && rec.pending_reopen.is_none()
+            && rec.lost.is_none()
+            && rec.session_id == snap.session_id
+            && snap.fresh
+            && snap.takes_input()
+            && snap.quota_blocked.is_none()
+        {
+            self.flush_inbox(key, session, true).await;
+        }
+    }
+
+    async fn lost(
+        self: &Arc<Self>,
+        key: &str,
+        run: &str,
+        session: &Arc<R::Session>,
+        stopped: &crate::host::StopRecord,
+        stable: Option<tokio::time::Instant>,
+    ) {
+        let repeat = stable.is_some_and(|until| tokio::time::Instant::now() < until);
+        // A fresh start may still be confirming its kickoff outside the lane turn.
+        self.starts.wait(Some(key)).await;
         let Ok(_turn) = self.turn(key).await else {
             return;
         };
@@ -884,39 +966,162 @@ impl<R: Runtime> Lanes<R> {
             .live_map()
             .get(key)
             .is_some_and(|s| Arc::ptr_eq(s, session));
-        if rec.intent.is_some() || !rec.open() || !current {
+        if rec.intent.is_some()
+            || !rec.open()
+            || !current
+            || self.starts.stopping.load(Ordering::Acquire)
+        {
             return;
         }
         self.drop_session(key);
-        let why = format!(
-            "{}{}",
-            stopped.how,
-            stopped
-                .detail
-                .as_deref()
-                .map_or_else(String::new, |d| format!(" ({d})"))
+        let was_lost = rec.lost.is_some();
+        let why = stopped.detail.as_ref().map_or_else(
+            || stopped.how.clone(),
+            |detail| format!("{} ({detail})", stopped.how),
         );
-        rec.lost = Some(why.clone());
         rec.startup_cleanup = Some(stopped.cleanup);
-        let _ = self
+        rec.lost = Some(why.clone());
+        let saved = self
             .save(&rec, Some(rev), Some(format!("lost: {why}")))
             .await;
-        self.emit(
-            Emit::new(EventKind::WorkEnded, Severity::Warning, true, key)
-                .with("lane", key)
-                .with("reason", "process gone"),
-        );
+        if self.starts.stopping.load(Ordering::Acquire) || self.starts.cancelling(key) {
+            return;
+        }
+
+        let mut reason = "process gone";
+        if rec.worker.is_none()
+            && rec.runtime == crate::config::session::RuntimeKind::Headless
+            && rec.desk_draft.is_none()
+            && rec.state == State::Running
+        {
+            reason = "process gone; inspect the work session before reopening";
+            // The actor emits Stopped under its lock just before it publishes the final view.
+            if repeat {
+                reason = "process exited again within a minute; inspect before reopening";
+            } else if !was_lost
+                && rec.run_id == run
+                && rec.pending_reopen.is_none()
+                && rec.doubt.is_none()
+                && rec.start_note.is_none()
+                && stopped.cleanup == crate::host::startup::Cleanup::LocalReaped
+                && rec.session_id == stopped.session_id
+                && !session.alive()
+                && let Some(goal) = restart_goal(&rec, &session.snapshot())
+                && let Ok(rev) = saved
+                && let Ok(source) = self.reopen_source(&rec, None).await
+                && self.delivery_settled(key).await
+                && matches!(self.recovery_hold(&rec).await, Ok(None))
+            {
+                let cause = super::recovery::Resume::AfterExit(goal);
+                let _ = self.recover_existing(key, rec, rev, source, cause).await;
+                return;
+            }
+        }
+        self.process_gone(key, reason);
         // A worker lane comes back by itself once its worker answers (docs/design/workers.md 2.4).
         if let Some(worker) = rec.worker.clone() {
             self.worker_note(&rec, &worker, false).await;
             self.nudge.notify_one();
         }
     }
+
+    /// Serialize with deliveries that were finishing as the child exited. With no live writer
+    /// a flush can confirm a final transcript entry but cannot send or resend anything.
+    async fn delivery_settled(&self, key: &str) -> bool {
+        let mailbox = self.mailbox(key);
+        let Ok(notes) = self.inboxes.flush::<R::Session>(&mailbox, None).await else {
+            return false;
+        };
+        self.noted(key, notes, true).await;
+        let target = mailbox.target;
+        self.env
+            .store
+            .read(move |r| {
+                Ok(!r.has_sent_deliveries(&target)? && r.inbox_in_doubt_count(&target)? == 0)
+            })
+            .await
+            .unwrap_or(false)
+    }
+
+    pub(super) fn process_gone(&self, key: &str, reason: &str) {
+        self.emit(
+            Emit::new(EventKind::WorkEnded, Severity::Warning, true, key)
+                .with("lane", key)
+                .with("reason", reason),
+        );
+    }
+}
+
+/// Only an ordinary local headless exit can authorize a restart, and only for the exact
+/// binding that was running. The host retained its safety checks before clearing dialogs.
+fn restart_goal(rec: &Record, snap: &Snapshot) -> Option<GoalStatus> {
+    if snap.restartable_exit
+        && snap.runtime == "headless"
+        && rec.handle.as_deref() == Some(snap.handle.as_str())
+        && rec.session_id == snap.session_id
+        && rec.session_file == snap.session_file
+        && rec.cwd == snap.cwd
+    {
+        return snap.goal.as_ref().map(|goal| goal.status);
+    }
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_pending_lane_wake_flushes_on_a_fresh_readback_without_a_turn_end() {
+        use crate::host::inbox::{Message, ReceiptState};
+        use crate::host::testing::{Fake, spec};
+
+        let (store, _writer, dir) = crate::store::tests::open_temp("lane-stale-wake");
+        let (lanes, rec) = crate::lanes::tests::registration_lane(store, &dir).await;
+        let fake = Fake::start();
+        let mut start = spec("handle", None);
+        start.role = crate::host::Role::Lane;
+        let (session, bound) = fake.bind(start).await.unwrap();
+        lanes
+            .keep(&rec.key, |r| {
+                r.session_id = Some(bound.session_id);
+                r.session_file = Some(bound.file);
+            })
+            .await;
+        lanes
+            .live_map()
+            .insert(rec.key.clone(), Arc::clone(&session));
+        let next_read = fake.seen("get_state").len() + 1;
+        fake.set(|s| {
+            s.streaming = true;
+            s.hold_states = true;
+        });
+        fake.push(serde_json::json!({"type": "agent_start"}));
+        fake.wait_seen("get_state", next_read).await;
+        let message = Message {
+            sender: "owner".into(),
+            text: "arrived while stale".into(),
+            urgent: true,
+            owner: true,
+            identity: None,
+            request_id: None,
+        };
+        let receipt = lanes.hand_off(&rec.key, message).await.unwrap();
+        assert_eq!(receipt.state, ReceiptState::Waiting);
+        // Subscribe while stale; the readback is the only remaining source of a wake.
+        tokio::select! {
+            biased;
+            () = Arc::clone(&lanes).follow((rec.key, rec.run_id), Arc::clone(&session), None) => {
+                panic!("watch ended before delivery");
+            }
+            command = async {
+                fake.set(|s| s.hold_states = false);
+                fake.release_states();
+                fake.wait_seen("steer", 1).await
+            } => assert!(command["message"].as_str().unwrap().contains("arrived while stale")),
+        }
+        fake.exit();
+    }
 
     fn said(role: &str, text: &str) -> SessionEvent {
         SessionEvent::Message {

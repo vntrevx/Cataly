@@ -7,6 +7,53 @@ pub(super) fn db(hub: &TestHub) -> rusqlite::Connection {
 }
 
 #[test]
+fn a_local_lane_waits_for_the_matching_bridge_without_a_second_hub_restart() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    for key in ["resume", "cancel"] {
+        open(&hub, key, &json!({}));
+    }
+    let before = record(&hub, "resume");
+    hub.stop();
+
+    let link = hub.link_bridge();
+    let current = std::fs::read_link(&link).unwrap();
+    let stale = hub.private_file("earlier-bridge", "earlier version");
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&stale, &link).unwrap();
+    start(&mut hub);
+    let pid = hub.pid();
+    for key in ["resume", "cancel"] {
+        hub.until(WAIT, || {
+            let rec = record(&hub, key);
+            (rec["live"] == false && rec["lost"].as_str()?.contains("not this version"))
+                .then_some(())
+        });
+    }
+    lane(
+        &hub,
+        "stop",
+        &json!({"key":"cancel","reason":"owner stopped while waiting"}),
+    )
+    .unwrap();
+    assert_eq!(std::fs::read_link(&link).unwrap(), stale);
+
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(&current, &link).unwrap();
+    let after = recovered(&hub, &before);
+    assert_eq!(hub.pid(), pid);
+    for field in ["run_id", "session_id", "session_file"] {
+        assert_eq!(after[field], before[field], "{field}");
+    }
+    let transcript = std::fs::read_to_string(after["session_file"].as_str().unwrap()).unwrap();
+    assert_eq!(transcript.matches("Work session instructions").count(), 1);
+    let cancelled = record(&hub, "cancel");
+    assert_eq!(cancelled["state"], "closed");
+    assert_eq!(cancelled["live"], false);
+    hub.stop();
+}
+
+#[test]
 fn legacy_lane_resumes_without_a_startup_journal() {
     let (mut hub, _) = lane_hub("");
     start(&mut hub);
@@ -116,6 +163,255 @@ fn an_interrupted_recovery_found_past_its_window_resumes_in_a_fresh_episode() {
     hub.stop();
 }
 
+fn kill_lane(rec: &Value) {
+    let pid = rec["pid"].as_u64().unwrap();
+    assert!(pid > 1);
+    assert!(
+        Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+fn recovered(hub: &TestHub, before: &Value) -> Value {
+    hub.until(WAIT, || {
+        let rec = record(hub, before["key"].as_str().unwrap());
+        (rec["pid"] != before["pid"]
+            && rec["live"] == true
+            && rec["state"] == "running"
+            && rec["goal"] == "active"
+            && rec["lost"].is_null())
+        .then_some(rec)
+    })
+}
+
+#[test]
+fn a_local_exit_resumes_only_its_run_and_a_second_quick_exit_stays_lost() {
+    let (mut hub, work) = lane_hub("");
+    let repo = pushed_repo(&work);
+    let tree = work.join("lane-tree");
+    start(&mut hub);
+    let pid = hub.pid();
+    open(
+        &hub,
+        "local",
+        &json!({"cwd":repo,"worktree":{"path":tree,"branch":"local","base":"HEAD"}}),
+    );
+    open(&hub, "sibling", &json!({}));
+    let before = record(&hub, "local");
+    let sibling = record(&hub, "sibling");
+    std::fs::write(tree.join("a.txt"), "not committed").unwrap();
+
+    kill_lane(&before);
+    let after = recovered(&hub, &before);
+    assert_eq!(hub.pid(), pid);
+    for field in ["session_id", "session_file", "cwd", "worktrees", "run_id"] {
+        assert_eq!(after[field], before[field], "{field}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(tree.join("a.txt")).unwrap(),
+        "not committed"
+    );
+    let next = json!({"key":"local","text":"continue locally","id":"next"});
+    lane(&hub, "send", &next).unwrap();
+    lane(&hub, "send", &next).unwrap();
+    lane(
+        &hub,
+        "send",
+        &json!({"key":"sibling","text":"sibling still here"}),
+    )
+    .unwrap();
+    hub.until(WAIT, || {
+        (holds(&after["session_file"], "continue locally")
+            && holds(&sibling["session_file"], "sibling still here"))
+        .then_some(())
+    });
+    assert_eq!(record(&hub, "sibling")["pid"], sibling["pid"]);
+    let transcript = std::fs::read_to_string(before["session_file"].as_str().unwrap()).unwrap();
+    assert_eq!(transcript.matches("Work session instructions").count(), 1);
+    assert_eq!(transcript.matches("continue locally").count(), 1);
+    let prompts = std::fs::read_to_string(data(&hub).join("prompts")).unwrap();
+    assert_eq!(prompts.matches("continue locally").count(), 1);
+    assert_eq!(events_of(&hub, "work.alert"), [] as [Value; 0]);
+    hub.until(WAIT, || {
+        let events = events_of(&hub, "work.ended");
+        (events.len() == 1 && events[0]["urgent"] == false).then_some(())
+    });
+
+    kill_lane(&after);
+    let ended = hub.until(WAIT, || {
+        let events = events_of(&hub, "work.ended");
+        (events.len() >= 2).then_some(events)
+    });
+    assert_eq!(ended.len(), 2);
+    assert_eq!(ended[1]["urgent"], true);
+    assert!(ended[1]["text"].as_str().unwrap().contains("again"));
+    let lost = record(&hub, "local");
+    assert_eq!(lost["live"], false);
+    assert_eq!(lost["continue_with"], "reopen");
+    assert_eq!(lost["run_id"], before["run_id"]);
+    assert_eq!(
+        std::fs::read_to_string(data(&hub).join("resume-pids"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    hub.stop();
+}
+
+#[test]
+fn a_local_output_eof_waits_for_exit_and_keeps_the_final_write() {
+    let (mut hub, _) = lane_hub("");
+    hub.fixture("omp", "close-output", Some(""));
+    start(&mut hub);
+    open(&hub, "eof", &json!({}));
+    let before = record(&hub, "eof");
+    lane(
+        &hub,
+        "send",
+        &json!({"key":"eof","text":"CLOSE_OUTPUT","id":"last"}),
+    )
+    .unwrap();
+    let after = recovered(&hub, &before);
+    assert_eq!(after["session_id"], before["session_id"]);
+    assert_eq!(after["run_id"], before["run_id"]);
+    let text = std::fs::read_to_string(before["session_file"].as_str().unwrap()).unwrap();
+    assert!(text.contains("saved after output closed"));
+    assert_eq!(text.matches("CLOSE_OUTPUT").count(), 1);
+    assert_eq!(events_of(&hub, "work.alert"), [] as [Value; 0]);
+    hub.stop();
+}
+
+#[test]
+fn a_thread_message_during_local_recovery_reaches_the_same_session_once() {
+    let fake = FakeDiscord::start();
+    let (mut hub, _) = thread_lane(&fake);
+    open(
+        &hub,
+        "recover",
+        &json!({"thread": format!("discord:{THREAD}")}),
+    );
+    let before = record(&hub, "recover");
+    hub.until(WAIT, || {
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
+    });
+    // Keep the replacement before ready while Discord hands off the owner's message.
+    stall_resumes(&hub);
+    std::fs::write(
+        hub.root.join("bin/omp"),
+        r#"#!/bin/sh
+bin=$(dirname "$0")
+for arg do
+    case "$arg" in --resume=*)
+        touch "$bin/omp-data/resume-started"
+        while [ -f "$bin/omp-data/resume-started" ]; do sleep 0.05; done ;;
+    esac
+done
+exec "$bin/omp-real" "$@"
+"#,
+    )
+    .unwrap();
+    kill_lane(&before);
+    let gate = data(&hub).join("resume-started");
+    hub.until(WAIT, || gate.exists().then_some(()));
+    let id = live_id();
+    let text = "owner instruction during recovery";
+    fake.say(FakeDiscord::message(THREAD, id, OWNER, text));
+    hub.until(WAIT, || {
+        let pending: bool = db(&hub)
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM inbox WHERE target='recover' AND owner=1 \
+                 AND state='pending' AND instr(text,?1)>0)",
+                [text],
+                |row| row.get(0),
+            )
+            .unwrap();
+        pending.then_some(())
+    });
+    std::fs::remove_file(gate).unwrap();
+    let after = recovered(&hub, &before);
+    assert_eq!(after["session_id"], before["session_id"]);
+    hub.until(WAIT, || {
+        (handed(&hub, id) && holds(&before["session_file"], text)).then_some(())
+    });
+    let prompts = std::fs::read_to_string(data(&hub).join("prompts")).unwrap();
+    assert_eq!(prompts.matches(text).count(), 1);
+    assert_eq!(events_of(&hub, "work.alert"), [] as [Value; 0]);
+    hub.stop();
+}
+
+#[test]
+fn an_owner_stop_cancels_local_recovery_without_blocking_a_sibling() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    open(&hub, "stall", &json!({}));
+    open(&hub, "sibling", &json!({}));
+    let before = record(&hub, "stall");
+    let sibling = record(&hub, "sibling");
+    stall_resumes(&hub);
+    kill_lane(&before);
+    hub.until(WAIT, || {
+        data(&hub).join("resume-started").exists().then_some(())
+    });
+    lane(&hub, "send", &json!({"key":"sibling","text":"not blocked"})).unwrap();
+    hub.until(WAIT, || {
+        holds(&sibling["session_file"], "not blocked").then_some(())
+    });
+    lane(&hub, "stop", &json!({"key":"stall","reason":"owner stop"})).unwrap();
+    let after = record(&hub, "stall");
+    assert_eq!(after["live"], false);
+    assert_eq!(after["state"], "closed");
+    assert_eq!(after["run_id"], before["run_id"]);
+    assert_eq!(after["session_file"], before["session_file"]);
+    assert_eq!(events_of(&hub, "work.alert"), [] as [Value; 0]);
+    hub.stop();
+}
+
+#[test]
+fn a_local_exit_does_not_restart_a_paused_or_budget_blocked_goal() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    for (key, status) in [("paused", "paused"), ("blocked", "budget-limited")] {
+        open(&hub, key, &json!({}));
+        let before = record(&hub, key);
+        set_goal_in_a_turn(&hub, &before, status);
+        hub.until(WAIT, || (record(&hub, key)["goal"] == key).then_some(()));
+        kill_lane(&before);
+        hub.until(WAIT, || {
+            let rec = record(&hub, key);
+            (rec["live"] == false && rec["lost"].is_string()).then_some(())
+        });
+        assert_eq!(goal(&hub, &before["session_id"]), status);
+    }
+    assert!(!data(&hub).join("resume-pids").exists());
+    hub.stop();
+}
+
+#[test]
+fn a_local_exit_with_an_unknown_lease_holds_without_starting_a_writer() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    open(&hub, "lease", &json!({}));
+    let before = record(&hub, "lease");
+    let lease = json!({"held":[], "unknown":[before["session_id"]]}).to_string();
+    hub.fixture("omp", "lease.json", Some(&lease));
+    kill_lane(&before);
+    hub.until(WAIT, || {
+        (!alerts_of(&hub, "lease", "start held").is_empty()).then_some(())
+    });
+    let held = record(&hub, "lease");
+    assert_eq!(held["state"], "held");
+    assert_eq!(held["session_id"], before["session_id"]);
+    assert_eq!(held["live"], false);
+    assert!(!data(&hub).join("resume-pids").exists());
+    assert_eq!(events_of(&hub, "work.ended"), [] as [Value; 0]);
+    assert_eq!(events_of(&hub, "work.alert").len(), 1);
+    hub.stop();
+}
+
 /// A reopen on another model runs (O11): the check shows in its status and its episode ends as
 /// for any finished reopen. Once the owner continues the lane and its process exits, recovery
 /// four minutes into that old window retries normally instead of reading the window and holding
@@ -162,21 +458,8 @@ fn a_reopen_on_another_model_ends_its_episode_and_a_later_exit_recovers() {
     assert_eq!(running["state"], "running", "{running}");
     assert!(running["lost"].is_null(), "{running}");
     assert!(running["continue_with"].is_null(), "{running}");
-    let status = Command::new("kill")
-        .args(["-KILL", &running["pid"].to_string()])
-        .status()
-        .unwrap();
-    assert!(status.success());
-    let lost = hub.until(WAIT, || {
-        let rec = record(&hub, "fenced");
-        (!rec["lost"].is_null()).then_some(rec)
-    });
-    assert_eq!(lost["state"], "running", "{lost}");
-    assert_eq!(lost["live"], false, "{lost}");
-    assert_eq!(lost["continue_with"], "reopen", "{lost}");
-    hub.stop();
-    // Four minutes into that window: one minute left, less than an attempt and its cleanup. The
-    // start time stays, since the pending reopen names its episode by it.
+    // Age the bound episode before the exit: one minute left is less than an attempt and
+    // cleanup. Never race the automatic replacement to observe a transient lost state.
     let now = i64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -190,12 +473,11 @@ fn a_reopen_on_another_model_ends_its_episode_and_a_later_exit_recovers() {
             [now + 60_000],
         )
         .unwrap();
-    start(&mut hub);
-    let after = hub.until(WAIT, || {
-        let rec = record(&hub, "fenced");
-        (rec["live"] == true && rec["lost"].is_null() && rec["state"] != "held").then_some(rec)
-    });
+    kill_lane(&running);
+    let after = recovered(&hub, &running);
     assert_eq!(after["session_id"], before["session_id"]);
+    assert_eq!(after["run_id"], running["run_id"]);
+    assert!(after["continue_with"].is_null());
     let renewed = hub.until(WAIT, || {
         let (state, renewed) = episode(&hub);
         (state == "bound").then_some(renewed)

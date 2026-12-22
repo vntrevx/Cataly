@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- A long chat can still take messages while only background work is running. After a missed
+  OMP status reply, Cataly checks again without repeating your command. Discord waits for a
+  message to be accepted before announcing your return.
+- If a local headless work session exits unexpectedly, Cataly can resume that same session
+  without restarting the hub. A second quick exit stops recovery. After an update, running
+  sessions can also come back when the matching OMP bridge becomes available.
+- Reloading a missing or empty configuration now keeps the running settings. On Unix, the hub
+  can restore a missing control socket without disconnecting existing clients.
 - On Windows, repeated chat and automatic updates can start while the hub is
   still reading `update.log`. A late result stays with the previous update.
 - Ask Cataly to review its standing guidance, once or every week. It proposes what to remove, merge

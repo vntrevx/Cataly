@@ -491,7 +491,7 @@ impl Jobs {
             .files_dir
             .parent()
             .ok_or("the job files have no state directory")?;
-        let loaded = crate::config::session::profile_migration::load(state, &ctx.config_file);
+        let loaded = crate::config::session::profile_migration::reload(state, &ctx.config_file);
         match loaded {
             Ok(config) => {
                 let jobs = config.jobs.len();

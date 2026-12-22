@@ -419,7 +419,10 @@ impl<R: Runtime> Lanes<R> {
             _ = stop.wait_for(|stopped| *stopped) => return Ok(()),
             () = wait_for_recovery_probe(self.env.omp.report_changes()) => {}
         }
-        self.recover(restart_notice).await;
+        let mut waiting = self.recover(restart_notice).await;
+        let mut backoff =
+            crate::sys::backoff::Backoff::new(Duration::from_secs(1), Duration::from_secs(30));
+        let mut retry = tokio::time::Instant::now() + backoff.next_delay();
         // A worker that connects or drops wakes the sweep: a lost lane reattaches, a queued one
         // starts (docs/design/workers.md 2.4, 2.6).
         let mut workers = crate::worker::link::registry().map(|w| w.changes());
@@ -440,6 +443,21 @@ impl<R: Runtime> Lanes<R> {
             tokio::select! {
                 () = self.nudge.notified() => {}
                 () = tokio::time::sleep(sleep) => {}
+                () = tokio::time::sleep_until(retry), if !waiting.is_empty() => {
+                    // One readiness check for the whole group; do not rewrite losses or issue
+                    // more notices while the installed bridge and the hub disagree.
+                    if self.local_runtime(&self.cfg()).is_ok() {
+                        for (key, rev) in std::mem::take(&mut waiting) {
+                            if *stop.borrow() {
+                                return Ok(());
+                            }
+                            if let Some(next) = Box::pin(self.recover_one(&key, Some(rev))).await {
+                                waiting.push((key, next));
+                            }
+                        }
+                    }
+                    retry = tokio::time::Instant::now() + backoff.next_delay();
+                }
                 () = worker_change(&mut workers) => {}
                 _ = stop.changed() => {}
             }

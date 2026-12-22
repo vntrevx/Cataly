@@ -54,8 +54,8 @@ fn taking_input(hub: &TestHub, not: &Value) -> Value {
 }
 
 /// DESIGN 2.2 supervision for the lead: when its OMP exits by itself the hub resumes the same session
-/// after 1 s, then 2 s; the owner is alerted at the first exit only and the lead gets one resume
-/// note; `lead stop` cancels a planned restart.
+/// after 1 s, then 2 s; both recoveries are quiet and the lead gets one resume note;
+/// `lead stop` cancels a planned restart.
 #[test]
 fn lead_restarts_on_its_session_after_omp_exits() {
     let mut hub = TestHub::new("");
@@ -111,10 +111,9 @@ fn lead_restarts_on_its_session_after_omp_exits() {
         .filter(|e| e["kind"] == "session.stopped")
         .collect();
     assert_eq!(stopped.len(), 2, "{events:?}");
-    assert_eq!(
-        (stopped[0]["urgent"].clone(), stopped[1]["urgent"].clone()),
-        (Value::Bool(true), Value::Bool(false)),
-        "the owner is alerted once per series"
+    assert!(
+        stopped.iter().all(|event| event["urgent"] == false),
+        "automatic recovery should not page the owner: {stopped:?}"
     );
     assert!(
         stopped[0]["text"]
@@ -755,9 +754,12 @@ fn stays_awake(hub: &TestHub, pid: &Value, secs: u64) {
 
 /// User-role entries carrying `marker` in a session file.
 fn user_entries(file: &Value, marker: &str) -> usize {
-    std::fs::read_to_string(file.as_str().unwrap())
-        .unwrap()
-        .lines()
+    let text = std::fs::read_to_string(file.as_str().unwrap()).unwrap();
+    user_entries_in(&text, marker)
+}
+
+fn user_entries_in(text: &str, marker: &str) -> usize {
+    text.lines()
         .filter(|l| l.contains("\"role\":\"user\"") && l.contains(marker))
         .count()
 }
@@ -1640,6 +1642,113 @@ fn transcript_rollover_waits_for_the_active_turn_and_queues_the_next() {
         "{text}"
     );
     assert!(w.hub.stop().success());
+}
+
+/// Confirm the delivery before growing its entry out of the search tail or sending another
+/// message. A turn awaiting background work without an interrupt still shows as working.
+fn confirmed_while_working(hub: &TestHub, lead: &Value) {
+    let view = hub.until(Duration::from_secs(20), || {
+        let v = lead_view(hub);
+        (v["session"]["status"] == "working"
+            && v["session"]["fresh"] == true
+            && v["waiting"] == 0
+            && v["sent"] == 0
+            && v["in_doubt"] == 0)
+            .then_some(v)
+    });
+    assert_eq!(view["session"]["pid"], lead["session"]["pid"], "{view}");
+}
+
+/// Cross the threshold mid-stream. Keep a reader just past the sparse padding so the next
+/// transcript entries start on their own lines and checking them never scans the padding.
+fn streaming_at_rollover() -> (TestHub, Value, std::fs::File) {
+    use std::io::Write as _;
+
+    let mut hub = sleepy_hub(
+        &["hold-busy", "awaiting"],
+        "1s",
+        "idle_sleep = \"0s\"\n",
+        "",
+    );
+    hub.fixture("omp", "hold", Some("START-JOB"));
+    hub.start();
+    let lead = taking_input(&hub, &Value::Null);
+    assert!(hub.cli(&["chat", "send", "START-JOB"]).status.success());
+    confirmed_while_working(&hub, &lead);
+    grow_transcript(&lead, 56 * 1024 * 1024);
+    let mut tail = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(lead["session"]["session_file"].as_str().unwrap())
+        .unwrap();
+    tail.write_all(b"\n").unwrap();
+    (hub, lead, tail)
+}
+
+/// #939: rollover must wait for background work, but the inbox must not wait with it.
+#[test]
+fn transcript_rollover_delivers_queued_and_new_input_while_awaiting_background_work() {
+    let (mut hub, lead, tail) = streaming_at_rollover();
+    let receipt = hub.json(&["chat", "send", "WHILE-STREAMING", "--json"]);
+    assert_eq!(receipt["state"], "waiting", "{receipt}");
+    assert_eq!(lead_view(&hub)["waiting"], 1);
+    hub.fixture("omp", "release", Some(""));
+    confirmed_while_working(&hub, &lead);
+
+    assert!(hub.cli(&["chat", "send", "DURING-JOB"]).status.success());
+    confirmed_while_working(&hub, &lead);
+    let data = hub.root.join("bin/omp-data");
+    assert!(data.join("unsettled").exists());
+    assert!(!data.join("aborts").exists());
+
+    // The job finishes. Rollover can now retire A and deliver the handoff on B.
+    let id = lead["session"]["session_id"].as_str().unwrap();
+    hub.fixture("omp", "awaiting", None);
+    hub.fixture("omp", "unsettled", None);
+    hub.fixture("omp", &format!("background-{id}"), Some(""));
+    let next = live(&hub, &lead["session"]["pid"]);
+    assert_ne!(next["session"]["session_id"], lead["session"]["session_id"]);
+    let file = &next["session"]["session_file"];
+    assert!(hub.cli(&["chat", "send", "AFTER-JOB"]).status.success());
+    settled(&hub, |_| user_entries(file, "AFTER-JOB") == 1);
+    assert_eq!(user_entries(file, "[lead handoff]"), 1);
+    let text = std::io::read_to_string(tail).unwrap();
+    let prompts = std::fs::read_to_string(data.join("prompts")).unwrap();
+    for marker in ["WHILE-STREAMING", "DURING-JOB"] {
+        assert_eq!(user_entries_in(&text, marker), 1, "{text}");
+        assert_eq!(user_entries(file, marker), 0, "replayed {marker}");
+        assert!(
+            prompts
+                .lines()
+                .any(|l| l.contains(marker) && l.contains("\"type\":\"follow_up\"")),
+            "{prompts}"
+        );
+    }
+    assert!(!data.join("aborts").exists());
+    assert!(hub.stop().success());
+}
+
+/// #486: after an interrupt, the background job still prevents rollover, not a fresh prompt.
+#[test]
+fn transcript_rollover_takes_input_while_interrupted_background_work_is_pending() {
+    let (mut hub, lead, tail) = streaming_at_rollover();
+    assert!(hub.cli(&["chat", "interrupt"]).status.success());
+    settled(&hub, |v| v["session"]["background_pending"] == true);
+    assert!(hub.cli(&["chat", "send", "AFTER-ABORT"]).status.success());
+    confirmed_while_working(&hub, &lead);
+    let text = std::io::read_to_string(tail).unwrap();
+    assert_eq!(user_entries_in(&text, "AFTER-ABORT"), 1, "{text}");
+    let data = hub.root.join("bin/omp-data");
+    let prompts = std::fs::read_to_string(data.join("prompts")).unwrap();
+    assert!(
+        prompts
+            .lines()
+            .any(|l| l.contains("AFTER-ABORT") && l.contains("\"type\":\"prompt\"")),
+        "{prompts}"
+    );
+    let aborts = std::fs::read_to_string(data.join("aborts")).unwrap();
+    assert_eq!(aborts.lines().count(), 1, "{aborts}");
+    assert!(hub.stop().success());
 }
 
 #[test]

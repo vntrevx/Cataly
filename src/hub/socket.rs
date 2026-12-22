@@ -3,8 +3,9 @@
 //! close; a request runs to completion even if its caller disconnects.
 
 use std::fmt;
+use std::io::{self, ErrorKind};
 #[cfg(unix)]
-use std::io::ErrorKind;
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,6 +21,7 @@ use crate::host::Role;
 use crate::log;
 use crate::proto::{self, EventsParams, MAX_LINE, Response, code, method};
 use crate::store::{EventRecord, FollowPage, FollowRead};
+use crate::sys::backoff::Backoff;
 use crate::sys::peer::check_peer;
 
 const MAX_CONNECTIONS: usize = 64;
@@ -31,8 +33,16 @@ const BODY_REUSE_GRACE: Duration = Duration::from_millis(8);
 /// Combine only frames already in hand, never wait for another event to fill a write.
 const FOLLOW_WRITE_BYTES: usize = 8 * 1024;
 
+/// One current endpoint across supervised runs. Accepted streams are independent of it.
 #[cfg(unix)]
-pub(crate) type Listener = tokio::net::UnixListener;
+pub(crate) struct Listener(tokio::sync::Mutex<Endpoint>);
+
+#[cfg(unix)]
+impl Listener {
+    pub(crate) async fn accept(&self) -> io::Result<Stream> {
+        self.0.lock().await.accept().await
+    }
+}
 #[cfg(unix)]
 type Stream = tokio::net::UnixStream;
 #[cfg(windows)]
@@ -61,25 +71,142 @@ impl fmt::Display for BindError {
     }
 }
 
-/// Binds the socket. An existing socket file is removed only when connecting to it is refused.
+#[cfg(unix)]
+struct Endpoint {
+    socket: tokio::net::UnixListener,
+    path: std::path::PathBuf,
+    identity: (u64, u64),
+    check: tokio::time::Interval,
+}
+
+#[cfg(unix)]
+fn socket_identity(path: &Path) -> io::Result<(u64, u64)> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if !meta.file_type().is_socket() || meta.uid() != crate::sys::own_uid() {
+        return Err(io::Error::other("not the owner's socket file"));
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(unix)]
+fn unlink_socket(path: &Path, identity: (u64, u64)) -> io::Result<()> {
+    if socket_identity(path)? != identity {
+        return Err(io::Error::other("socket file changed"));
+    }
+    std::fs::remove_file(path)
+}
+
+#[cfg(unix)]
+impl Endpoint {
+    fn stage(path: &Path) -> io::Result<(tokio::net::UnixListener, std::path::PathBuf)> {
+        use ring::rand::SecureRandom as _;
+
+        let rng = ring::rand::SystemRandom::new();
+        for _ in 0..8 {
+            let mut bytes = [0; 4];
+            rng.fill(&mut bytes)
+                .map_err(|_| io::Error::other("cannot name the temporary socket"))?;
+            // Stay within the same address limit even for an explicit short socket name.
+            let mut name = crate::sys::hex(&bytes);
+            name.truncate(path.file_name().unwrap_or_default().len());
+            let staged = path.with_file_name(name);
+            if staged != path {
+                match tokio::net::UnixListener::bind(&staged) {
+                    Ok(socket) => return Ok((socket, staged)),
+                    Err(e) if e.kind() == ErrorKind::AddrInUse => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Err(ErrorKind::AddrInUse.into())
+    }
+
+    /// Publish a complete 0600 socket without ever changing permissions on or replacing
+    /// the public name. A racing creator wins the link and we keep the previous listener.
+    fn publish(path: &Path) -> Result<Self, BindError> {
+        const EVERY: Duration = Duration::from_secs(2);
+
+        let dir = path
+            .parent()
+            .ok_or_else(|| BindError::Io(io::Error::other("the socket path has no directory")))?;
+        crate::sys::fs::ensure_private_dir(dir).map_err(BindError::Fs)?;
+        let (socket, staged) = Self::stage(path).map_err(BindError::Io)?;
+        let identity = socket_identity(&staged).map_err(BindError::Io)?;
+        let mut check = tokio::time::interval_at(tokio::time::Instant::now() + EVERY, EVERY);
+        check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut endpoint = Self {
+            socket,
+            path: staged,
+            identity,
+            check,
+        };
+        crate::sys::fs::set_owner_only(&endpoint.path).map_err(BindError::Fs)?;
+        let meta = std::fs::symlink_metadata(&endpoint.path).map_err(BindError::Io)?;
+        if (meta.dev(), meta.ino()) != identity || meta.mode() & 0o777 != 0o600 {
+            return Err(BindError::Io(io::Error::other("socket file changed")));
+        }
+        std::fs::hard_link(&endpoint.path, path).map_err(BindError::Io)?;
+        // Once published, the new socket must keep answering even if temporary cleanup fails.
+        let _ = unlink_socket(&endpoint.path, identity);
+        endpoint.path = path.to_path_buf();
+        Ok(endpoint)
+    }
+
+    fn repair_missing(&mut self) {
+        // The hub still holds hub.lock. Never run the startup probe on a replacement, even
+        // a dangling symlink or another socket. A failed publication waits for the next tick.
+        if matches!(std::fs::symlink_metadata(&self.path), Err(e) if e.kind() == ErrorKind::NotFound)
+            && let Ok(next) = Self::publish(&self.path)
+        {
+            *self = next;
+        }
+    }
+
+    async fn accept(&mut self) -> io::Result<Stream> {
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.check.tick() => self.repair_missing(),
+                accepted = self.socket.accept() => return accepted.map(|(stream, _)| stream),
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        if let Some(dir) = self.path.parent()
+            && crate::sys::fs::check_private_dir(dir).is_ok()
+        {
+            let _ = unlink_socket(&self.path, self.identity);
+        }
+    }
+}
+
+/// Only startup probes a pre-existing socket, and only a refused connect permits removal.
 #[cfg(unix)]
 pub(crate) fn bind(path: &Path) -> Result<Listener, BindError> {
-    if std::fs::symlink_metadata(path).is_ok() {
-        match std::os::unix::net::UnixStream::connect(path) {
+    if let Some(dir) = path.parent() {
+        crate::sys::fs::check_private_dir(dir).map_err(BindError::Fs)?;
+    }
+    match socket_identity(path) {
+        Ok(identity) => match std::os::unix::net::UnixStream::connect(path) {
             Ok(_) => return Err(BindError::Live),
-            Err(e) if matches!(e.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound) => {
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+                unlink_socket(path, identity).map_err(BindError::Io)?;
                 log::info(
                     "replacing a stale socket file",
                     &[("path", &path.display())],
                 );
-                std::fs::remove_file(path).map_err(BindError::Io)?;
             }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(BindError::Io(e)),
-        }
+        },
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(BindError::Io(e)),
     }
-    let listener = Listener::bind(path).map_err(BindError::Io)?;
-    crate::sys::fs::set_owner_only(path).map_err(BindError::Fs)?;
-    Ok(listener)
+    Endpoint::publish(path).map(|endpoint| Listener(tokio::sync::Mutex::new(endpoint)))
 }
 
 #[cfg(windows)]
@@ -95,15 +222,39 @@ pub(crate) fn bind(path: &Path) -> Result<Listener, BindError> {
     })
 }
 
-async fn accept(listener: &Listener) -> std::io::Result<Stream> {
+fn transient_accept(error: &io::Error) -> bool {
     #[cfg(unix)]
-    {
-        listener.accept().await.map(|(stream, _)| stream)
-    }
+    let exhausted = matches!(
+        rustix::io::Errno::from_io_error(error),
+        Some(rustix::io::Errno::MFILE | rustix::io::Errno::NFILE)
+    );
     #[cfg(windows)]
-    {
-        listener.accept().await
+    let exhausted = error.raw_os_error() == Some(4); // ERROR_TOO_MANY_OPEN_FILES
+    exhausted
+        || matches!(
+            error.kind(),
+            ErrorKind::Interrupted
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::ConnectionReset
+                | ErrorKind::BrokenPipe
+                | ErrorKind::NotConnected
+                | ErrorKind::WouldBlock
+        )
+}
+
+/// One burst of peer disconnects or descriptor pressure is not a failed control task.
+/// The caller races this entire wait against shutdown. A success resets the budget.
+async fn accept_with_retry<T, F: Future<Output = io::Result<T>>>(
+    mut next: impl FnMut() -> F,
+) -> io::Result<T> {
+    let mut backoff = Backoff::new(Duration::from_millis(20), Duration::from_secs(1));
+    for _ in 0..10 {
+        match next().await {
+            Err(e) if transient_accept(&e) => tokio::time::sleep(backoff.next_delay()).await,
+            result => return result,
+        }
     }
+    next().await
 }
 
 /// The accept loop; ends when the hub shuts down.
@@ -114,8 +265,9 @@ pub(crate) async fn serve(hub: Arc<Hub>, listener: Arc<Listener>) -> Result<(), 
     let mut shutdown = hub.shutdown.clone();
     loop {
         let stream = tokio::select! {
-            accepted = accept(&listener) => accepted?,
+            biased;
             _ = shutdown.changed() => return Ok(()),
+            accepted = accept_with_retry(|| listener.accept()) => accepted?,
         };
         #[cfg(unix)]
         let checked = check_peer(&stream, own_uid);
@@ -608,8 +760,8 @@ mod tests {
         let Ok(path) = std::env::var("CATALY_STALE_SOCKET") else {
             return;
         };
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let _listener = rt.block_on(async { bind(Path::new(&path)).unwrap() });
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        crate::sys::fs::set_owner_only(Path::new(&path)).unwrap();
     }
 
     #[tokio::test]
@@ -643,6 +795,77 @@ mod tests {
             0o600
         );
         drop(second);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn repair_leaves_replacements_and_unsafe_directories_alone() {
+        use std::os::unix::fs::symlink;
+
+        let dir = scratch("repair");
+        let path = dir.join("hub.sock");
+        let listener = bind(&path).unwrap();
+        let mut current = listener.0.lock().await;
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"replacement").unwrap();
+        current.repair_missing();
+        assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
+        std::fs::remove_file(&path).unwrap();
+        let target = dir.join("missing");
+        symlink(&target, &path).unwrap();
+        current.repair_missing();
+        assert_eq!(std::fs::read_link(&path).unwrap(), target);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        current.repair_missing();
+        assert!(!path.exists());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let other = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        other.set_nonblocking(true).unwrap();
+        let identity = socket_identity(&path).unwrap();
+        current.repair_missing();
+        drop(current);
+        drop(listener);
+        assert_eq!(socket_identity(&path).unwrap(), identity);
+        assert_eq!(other.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_accept_errors_back_off_locally_then_serve() {
+        let mut errors = [
+            io::Error::from(ErrorKind::Interrupted),
+            ErrorKind::ConnectionAborted.into(),
+            ErrorKind::ConnectionReset.into(),
+            ErrorKind::BrokenPipe.into(),
+            #[cfg(unix)]
+            rustix::io::Errno::MFILE.into(),
+            #[cfg(unix)]
+            rustix::io::Errno::NFILE.into(),
+        ]
+        .into_iter();
+        let started = tokio::time::Instant::now();
+        let value = accept_with_retry(|| std::future::ready(errors.next().map_or(Ok(42), Err)))
+            .await
+            .unwrap();
+        assert_eq!(value, 42);
+        assert!(started.elapsed() > Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fatal_and_persistent_accept_errors_reach_supervision() {
+        let started = tokio::time::Instant::now();
+        let fatal = accept_with_retry(|| {
+            std::future::ready(Err::<(), _>(ErrorKind::PermissionDenied.into()))
+        });
+        assert_eq!(fatal.await.unwrap_err().kind(), ErrorKind::PermissionDenied);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        let persistent =
+            accept_with_retry(|| std::future::ready(Err::<(), _>(ErrorKind::Interrupted.into())));
+        let result = tokio::time::timeout(Duration::from_secs(10), persistent)
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::Interrupted);
+        assert!(started.elapsed() >= Duration::from_secs(1));
     }
 
     #[test]
@@ -851,7 +1074,7 @@ mod tests {
         let listener = bind(&path).unwrap();
         assert!(matches!(bind(&path), Err(BindError::Live)));
         let (mut caller, mut server) = tokio::time::timeout(Duration::from_secs(2), async {
-            tokio::try_join!(crate::sys::pipe::connect(&path), accept(&listener))
+            tokio::try_join!(crate::sys::pipe::connect(&path), listener.accept())
         })
         .await
         .unwrap()

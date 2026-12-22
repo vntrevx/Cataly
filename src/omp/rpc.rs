@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -140,7 +140,10 @@ impl<R: AsyncRead + Unpin> Frames<R> {
         let mut bytes = Vec::new();
         first.append(&mut bytes)?;
         for index in 1..first.count {
-            let line = read_line(&mut self.reader, self.physical).await?;
+            let line = match read_line(&mut self.reader, self.physical).await {
+                Err(RpcError::Closed) => return Err(protocol("incomplete rpc_chunk sequence")),
+                other => other?,
+            };
             let value: Value =
                 serde_json::from_slice(&line).map_err(|_| protocol("a chunk is not JSON"))?;
             if kind_of(&value) != Kind::Chunk {
@@ -224,7 +227,11 @@ async fn read_line(
             .await
             .map_err(|e| RpcError::Io(e.to_string()))?;
         if available.is_empty() {
-            return Err(RpcError::Closed);
+            return Err(if bytes.is_empty() {
+                RpcError::Closed
+            } else {
+                protocol("incomplete rpc frame")
+            });
         }
         let end = available.iter().position(|b| *b == b'\n');
         let consumed = end.map_or(available.len(), |i| i + 1);
@@ -286,6 +293,13 @@ pub(crate) struct Reply {
 type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Reply, RpcError>>>>>;
 type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 
+/// The end of the event channel alone cannot distinguish EOF from a broken frame.
+#[derive(Default)]
+struct ReaderState {
+    dropped: AtomicU64,
+    eof: AtomicBool,
+}
+
 /// An rpc-ui connection.
 pub(crate) struct Rpc {
     writer: AsyncMutex<Option<Writer>>,
@@ -295,7 +309,7 @@ pub(crate) struct Rpc {
     reader: JoinHandle<()>,
     ready: Ready,
     negotiated: u64,
-    dropped_events: Arc<AtomicU64>,
+    read_state: Arc<ReaderState>,
 }
 
 impl Rpc {
@@ -369,12 +383,12 @@ impl Rpc {
         };
         let physical = frames.physical;
         let pending: Pending = Arc::default();
-        let dropped_events = Arc::new(AtomicU64::new(0));
+        let read_state = Arc::default();
         let reader = crate::sys::spawn(read_loop(
             frames,
             Arc::clone(&pending),
             events,
-            Arc::clone(&dropped_events),
+            Arc::clone(&read_state),
         ));
         let mut rpc = Self {
             writer: AsyncMutex::new(Some(Box::new(writer))),
@@ -384,7 +398,7 @@ impl Rpc {
             reader,
             negotiated: 1,
             ready,
-            dropped_events,
+            read_state,
         };
         if rpc.ready.supported.contains(&2) {
             let mut command = Map::new();
@@ -432,7 +446,12 @@ impl Rpc {
 
     /// Events dropped because the queue was full or absent.
     pub(crate) fn dropped_events(&self) -> u64 {
-        self.dropped_events.load(Ordering::Relaxed)
+        self.read_state.dropped.load(Ordering::Relaxed)
+    }
+
+    /// The reader reached EOF between complete frames, without losing any events.
+    pub(crate) fn clean_eof(&self) -> bool {
+        self.read_state.eof.load(Ordering::Acquire) && self.dropped_events() == 0
     }
 
     /// Sends one command (an object with its `type`) and waits for the response with its ID.
@@ -561,7 +580,7 @@ async fn read_loop<R: AsyncRead + Unpin>(
     mut frames: Frames<R>,
     pending: Pending,
     events: Option<mpsc::Sender<Value>>,
-    dropped: Arc<AtomicU64>,
+    state: Arc<ReaderState>,
 ) {
     let failure = loop {
         let frame = match frames.read().await {
@@ -614,12 +633,15 @@ async fn read_loop<R: AsyncRead + Unpin>(
                     .as_ref()
                     .is_some_and(|tx| tx.try_send(frame.value).is_ok());
                 if !delivered {
-                    dropped.fetch_add(1, Ordering::Relaxed);
+                    state.dropped.fetch_add(1, Ordering::Relaxed);
                 }
             }
             Kind::Chunk => {}
         }
     };
+    if failure == RpcError::Closed {
+        state.eof.store(true, Ordering::Release);
+    }
     let waiters: Vec<_> = pending
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -811,7 +833,7 @@ pub(crate) mod tests {
                 Frames::new(stream.as_bytes()),
                 pending,
                 None,
-                Arc::new(AtomicU64::new(0)),
+                Arc::default(),
             )
             .await;
             let reply = rx.await.unwrap().unwrap();
@@ -840,7 +862,7 @@ pub(crate) mod tests {
             Frames::new(stream.as_bytes()),
             pending,
             None,
-            Arc::new(AtomicU64::new(0)),
+            Arc::default(),
         )
         .await;
         let reply = rx.await.unwrap().unwrap();
@@ -907,6 +929,17 @@ pub(crate) mod tests {
         };
         let (result, ()) = tokio::join!(call, close);
         assert_eq!(result.unwrap_err(), RpcError::Closed);
+        assert!(rpc.clean_eof());
+    }
+
+    #[tokio::test]
+    async fn a_cut_frame_is_not_an_ordinary_child_exit() {
+        let [first, _] = chunks(br#"{"type":"agent_start"}"#, 6);
+        for stream in [r#"{"type":"message"#, first.as_str()] {
+            let mut frames = Frames::new(stream.as_bytes());
+            frames.enable_chunking();
+            assert!(matches!(frames.read().await, Err(RpcError::Protocol(_))));
+        }
     }
 
     #[tokio::test]

@@ -10,7 +10,28 @@ use tokio::sync::{Notify, watch};
 pub(super) struct Starts {
     pub(super) stopping: AtomicBool,
     active: Mutex<HashMap<String, (String, watch::Sender<bool>)>>,
+    cancelling: Mutex<Vec<String>>,
     finished: Notify,
+}
+
+/// Cover the gap between cancelling an existing start and taking the lane turn. A death watch
+/// may already own that turn but not yet have registered its replacement with `enter`.
+pub(super) struct Cancelling<'a> {
+    starts: &'a Starts,
+    key: &'a str,
+}
+
+impl Drop for Cancelling<'_> {
+    fn drop(&mut self) {
+        let mut keys = self
+            .starts
+            .cancelling
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(index) = keys.iter().position(|key| key == self.key) {
+            keys.swap_remove(index);
+        }
+    }
 }
 
 pub(super) struct Starting<'a> {
@@ -53,7 +74,19 @@ impl Starts {
         ))
     }
 
-    pub(super) fn cancel(&self, key: &str, run: Option<&str>) {
+    pub(super) fn cancelling(&self, key: &str) -> bool {
+        self.cancelling
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|k| k == key)
+    }
+
+    pub(super) fn cancel<'a>(&'a self, key: &'a str, run: Option<&str>) -> Cancelling<'a> {
+        self.cancelling
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(key.to_string());
         if let Some((_, send)) = self
             .active
             .lock()
@@ -63,6 +96,7 @@ impl Starts {
         {
             send.send_replace(true);
         }
+        Cancelling { starts: self, key }
     }
 
     pub(super) async fn cancel_all(&self) {

@@ -459,15 +459,13 @@ where
     let (mux, control, _accepted) = Mux::start(read, write, timing);
     let bridge = listener.map(|listener| {
         let mux = mux.clone();
-        crate::sys::spawn(async move { bridges(mux, || accept_bridge(&listener)).await })
+        crate::sys::spawn(async move { bridges(mux, || listener.accept()).await })
     });
     let (mut requests, replies) = dispatch(&worker, &workspace, &mux, control, stop).await;
     mux.close();
     let deadline = tokio::time::Instant::now() + CLOSE_WAIT + KILL_GRACE + Duration::from_secs(5);
     if let Some(task) = bridge {
         let _ = task.await;
-        #[cfg(unix)]
-        let _ = std::fs::remove_file(&worker.socket);
     }
     replies.abort();
     // Drain requests still recording or starting a child before waiting on registered children.
@@ -620,7 +618,7 @@ async fn wait_for_takeover(listener: BridgeListener) {
     use tokio::io::AsyncReadExt as _;
 
     loop {
-        match accept_bridge(&listener).await {
+        match listener.accept().await {
             Ok(mut stream) if bridge_peer(&stream) => {
                 let matched = tokio::time::timeout(Duration::from_secs(1), async {
                     let mut request = [0; TAKEOVER_REQUEST.len()];
@@ -644,12 +642,9 @@ async fn wait_for_takeover(listener: BridgeListener) {
     }
 }
 
-#[cfg(unix)]
-type BridgeListener = tokio::net::UnixListener;
+type BridgeListener = crate::hub::socket::Listener;
 #[cfg(unix)]
 type BridgeStream = tokio::net::UnixStream;
-#[cfg(windows)]
-type BridgeListener = crate::sys::pipe::Listener;
 #[cfg(windows)]
 type BridgeStream = crate::sys::pipe::Stream;
 
@@ -661,16 +656,6 @@ fn bind_bridge(path: &Path) -> Result<BridgeListener, String> {
 #[cfg(windows)]
 fn bind_bridge(path: &Path) -> Result<BridgeListener, String> {
     crate::sys::pipe::bind(path).map_err(|e| e.to_string())
-}
-
-#[cfg(unix)]
-async fn accept_bridge(listener: &BridgeListener) -> std::io::Result<BridgeStream> {
-    listener.accept().await.map(|(stream, _)| stream)
-}
-
-#[cfg(windows)]
-async fn accept_bridge(listener: &BridgeListener) -> std::io::Result<BridgeStream> {
-    listener.accept().await
 }
 
 #[cfg(unix)]
@@ -1832,7 +1817,7 @@ mod tests {
                 async move {
                     match error {
                         Some(e) => Err(std::io::Error::from_raw_os_error(e.raw_os_error())),
-                        None => accept_bridge(listener).await,
+                        None => listener.accept().await,
                     }
                 }
             })

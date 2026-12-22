@@ -1890,7 +1890,10 @@ impl<T: Runtime> Intake<T> {
             .core
             .hand_off(row, &inbound, read_at, source)
             .await;
+        // A deferred catch-up row returns every round with the same owner timestamp.
+        // Only a hand-off the hub took can announce the owner's return.
         if let Some(previous) = previous
+            && matches!(step, Ok(Step::Done | Step::Waiting))
             && !stop_word
             && now_ms() - previous >= away
         {

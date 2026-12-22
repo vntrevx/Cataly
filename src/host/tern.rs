@@ -622,6 +622,8 @@ impl Port {
             turn_ended_ms: st.turn_ended_ms,
             // The bridge steers only a turn OMP streams: between its start and its end.
             streaming: !st.idle && st.turn_started_ms.is_some(),
+            awaiting_background: st.awaiting && st.turn_started_ms.is_none() && st.known,
+            restartable_exit: false,
             background_pending: st.background_pending(),
             reason: st.fault.clone().or_else(|| st.held.clone()).or_else(|| {
                 st.lost
@@ -1139,12 +1141,13 @@ impl Port {
                 {
                     let st = port.lock();
                     if !st.background_pending() || st.stop.is_some() {
-                        break;
+                        // Release the watcher before another turn can publish a new wait.
+                        port.settling.store(false, Ordering::Release);
+                        return;
                     }
                 }
                 let _ = port.poll_state().await;
             }
-            port.settling.store(false, Ordering::Release);
         });
     }
 
@@ -1422,7 +1425,7 @@ impl Control for Session {
         if let Some(why) = super::goal_block(snapshot.goal.as_ref()) {
             return DeliverOutcome::NotReady(status, why.into());
         }
-        if let Err(outcome) = d.check(status, None) {
+        if let Err(outcome) = d.check(status, snapshot.awaiting_background, None) {
             return outcome;
         }
         let idle = status == Status::Idle;

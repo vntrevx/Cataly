@@ -764,6 +764,8 @@ struct State {
     pending: Option<changes::Pending>,
     stopping: bool,
     stop: Option<StopRecord>,
+    /// Captured before clearing the terminated child's dialogs.
+    restartable_exit: bool,
     dialogs: Vec<Dialog>,
     ring: Ring,
     turn_started_ms: Option<i64>,
@@ -843,6 +845,19 @@ impl State {
     /// turn followed.
     fn background_pending(&self) -> bool {
         self.ended_by_interrupt() && !self.settled()
+    }
+
+    /// Not streaming alone is insufficient: OMP may be compacting or holding queued input.
+    fn awaiting_background(&self) -> bool {
+        self.awaiting && self.fresh && self.latest.as_ref().is_some_and(ReadState::quiet)
+    }
+
+    fn needs_readback(&self) -> bool {
+        self.bound.is_some()
+            && !self.stopping
+            && self.stop.is_none()
+            && self.fault.is_none()
+            && (!self.fresh || self.background_pending())
     }
 
     fn idle_for_model(&self, target: Option<ChangeTarget<'_>>) -> Result<&ReadState, String> {
@@ -980,7 +995,7 @@ struct Inner {
     readback_gate: AsyncMutex<()>,
     readbacks: AtomicU64,
     readback_queued: AtomicBool,
-    /// A task waits for OMP to settle after the hub's interrupt left background work running.
+    /// One watcher for missed readbacks and background work left by an interrupt.
     settling: AtomicBool,
     settings: Settings,
 }
@@ -1370,9 +1385,13 @@ impl Session {
         } else {
             inner.readback().await
         };
-        let (status, checks) = {
+        let (status, awaiting, checks) = {
             let st = inner.lock();
-            (Inner::status_of(&st).0, ready_for(&st, &d.expected_session))
+            (
+                Inner::status_of(&st).0,
+                st.awaiting_background(),
+                ready_for(&st, &d.expected_session),
+            )
         };
         if let Err(why) = fresh.map_err(|e| format!("no fresh readback: {e}")) {
             return DeliverOutcome::NotReady(status, why);
@@ -1380,7 +1399,7 @@ impl Session {
         if let Err(why) = checks {
             return DeliverOutcome::NotReady(status, why);
         }
-        if let Err(outcome) = d.check(status, workflow) {
+        if let Err(outcome) = d.check(status, awaiting, workflow) {
             return outcome;
         }
         let text = delivery_text(d.text, workflow, inner.settings.workflow_store.is_some());
@@ -1393,7 +1412,10 @@ impl Session {
             if let Err(reason) = ready_for(&st, &d.expected_session) {
                 return DeliverOutcome::NotReady(Inner::status_of(&st).0, reason);
             }
-            if !st.fresh || !st.idle() {
+            if !st.fresh
+                || !st.idle()
+                || (matches!(d.timing, super::Timing::Awaiting(_)) && !st.awaiting_background())
+            {
                 return DeliverOutcome::wrong_timing(Inner::status_of(&st).0);
             }
         }
@@ -1664,6 +1686,8 @@ impl Inner {
             turn_started_ms: st.turn_started_ms,
             turn_ended_ms: st.turn_ended_ms,
             streaming: st.fresh && latest.is_some_and(|s| s.streaming),
+            awaiting_background: st.awaiting_background(),
+            restartable_exit: st.restartable_exit,
             background_pending: st.background_pending(),
             reason: st
                 .fault
@@ -1721,12 +1745,20 @@ impl Inner {
                 "OMP refused get_state: {}",
                 reply.error.unwrap_or_default()
             )),
-            Err(e) => Err(format!("get_state: {e}")),
+            Err(e) => {
+                let reason = format!("get_state: {e}");
+                // EOF is handled by the exit watcher. A missing reply can be read again under a
+                // new ID, but a partial write or a corrupt stream cannot be trusted (HOST 30–33).
+                if !matches!(e, RpcError::Closed | RpcError::Timeout("response")) {
+                    self.fault(&reason);
+                }
+                Err(reason)
+            }
         }
     }
 
     /// A fresh readback, shared with callers that were already waiting for one (HOST req. 5).
-    async fn readback(&self) -> Result<(), String> {
+    async fn readback(self: &Arc<Self>) -> Result<(), String> {
         let seen = self.readbacks.load(Ordering::Acquire);
         let _gate = self.readback_gate.lock().await;
         // A readback that started after this caller asked and finished while it waited is shared,
@@ -1735,21 +1767,16 @@ impl Inner {
         if self.readbacks.load(Ordering::Acquire) != seen && self.lock().fresh {
             return Ok(());
         }
-        self.readback_locked(None).await
+        let result = self.readback_locked(None).await;
+        if result.is_err() && !self.rpc.closed() && self.lock().needs_readback() {
+            self.watch_settle();
+        }
+        result
     }
 
     async fn readback_locked(&self, selection: Option<&mut Resolution>) -> Result<(), String> {
         self.readbacks.fetch_add(1, Ordering::AcqRel);
-        let result = self.get_state().await;
-        match result {
-            Ok(state) => self.apply(state, selection),
-            Err(e) => {
-                if self.rpc.closed() || e.contains("rpc protocol") {
-                    self.fault(&e);
-                }
-                Err(e)
-            }
-        }
+        self.apply(self.get_state().await?, selection)
     }
 
     /// Compares a readback with the bound identity and the spend rules.
@@ -2052,6 +2079,20 @@ impl Inner {
             session_id: st.bound.as_ref().map(|(id, _)| id.clone()),
             at_ms: now_ms(),
         };
+        st.restartable_exit = !st.stopping
+            && record.how == "exited"
+            && cleanup == Cleanup::LocalReaped
+            && self.rpc.clean_eof()
+            && st.bound.is_some()
+            && st.fault.is_none()
+            && st.pending.is_none()
+            && st.dialogs.is_empty()
+            && !st.cost_capped
+            && st.quota_blocked.is_none()
+            && st
+                .latest
+                .as_ref()
+                .is_some_and(|s| !s.extra_usage && super::goal_block(Some(&s.goal)).is_none());
         st.stop = Some(record.clone());
         st.dialogs.clear();
         self.emit(
@@ -2075,27 +2116,38 @@ impl Inner {
         });
     }
 
-    /// Waits for OMP to settle while the hub's own interrupt has left background work running: no
-    /// event says a finished job's result was folded in without a turn, so the state is re-read at
-    /// [`SETTLE_TICK`] until the readback shows it settled, or the session stops or faults. One
-    /// task at a time, and none at all for a session that has nothing pending.
+    /// A failed turn-end readback can be the last event: an unknown session cannot take input,
+    /// so the next queued message cannot trigger its own refresh. Share the interrupt watcher
+    /// (HOST 62) and retry only the read, never a command that changes the session.
     fn watch_settle(self: &Arc<Self>) {
         if self.settling.swap(true, Ordering::AcqRel) {
             return;
         }
         let me = Arc::clone(self);
         crate::sys::spawn_detached(async move {
+            let mut retry = crate::sys::backoff::Backoff::new(SETTLE_TICK, Duration::from_secs(30));
             loop {
-                tokio::time::sleep(SETTLE_TICK).await;
+                tokio::time::sleep(retry.delay()).await;
                 {
                     let st = me.lock();
-                    if !st.background_pending() || st.stop.is_some() || st.fault.is_some() {
-                        break;
+                    if !st.needs_readback() || me.rpc.closed() {
+                        // Disarm while still holding the state lock: a new wait must not get lost.
+                        me.settling.store(false, Ordering::Release);
+                        return;
                     }
                 }
-                let _ = me.readback().await;
+                match me.readback().await {
+                    Ok(()) => retry.reset(),
+                    Err(error) => {
+                        if retry.next_delay() == SETTLE_TICK {
+                            log::warn(
+                                "session state still unavailable; retrying get_state",
+                                &[("handle", &me.handle), ("error", &error)],
+                            );
+                        }
+                    }
+                }
             }
-            me.settling.store(false, Ordering::Release);
         });
     }
 
@@ -2947,10 +2999,13 @@ impl Control for Session {
         }
         let faulted = inner.lock().fault.is_some();
         if !faulted {
-            let _ = inner.readback().await;
+            let checked = inner.readback().await;
+            if !force {
+                checked?;
+            }
             let (idle, dialogs) = {
                 let st = inner.lock();
-                (st.settled(), !st.dialogs.is_empty())
+                (st.fresh && st.settled(), !st.dialogs.is_empty())
             };
             if dialogs {
                 return Err("a dialog is pending; answer it first".into());
@@ -3334,6 +3389,68 @@ mod tests {
             .wait_for(&session, |s| s.status == Status::Working)
             .await;
         assert!(snap.busy().is_some(), "{snap:?}");
+    }
+
+    /// Lose the last state reply after a turn. No user input, status request or additional event
+    /// should be needed to unblock the inbox. The late response must not put it back to work.
+    #[tokio::test(start_paused = true)]
+    async fn a_missed_turn_end_readback_recovers_without_a_new_event() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        fake.set(|s| s.streaming = true);
+        fake.push(json!({"type": "agent_start"}));
+        fake.wait_for(&session, |s| s.status == Status::Working)
+            .await;
+        let before = fake.seen("get_state").len();
+        fake.set(|s| s.hold_states = true);
+        fake.push(json!({"type": "agent_end", "isTerminal": false}));
+        fake.wait_seen("get_state", before + 1).await;
+        assert!(!session.snapshot().takes_input());
+        fake.set(|s| {
+            s.streaming = false;
+            s.hold_states = false;
+        });
+        let mut states = session.states();
+        tokio::time::timeout(
+            RESPONSE_TIMEOUT + SETTLE_TICK * 2,
+            states.wait_for(|s| s.takes_input() && s.settled_idle()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        fake.release_states();
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert_eq!(fake.seen("get_state").len(), before + 2);
+        assert!(session.snapshot().settled_idle());
+        assert!(fake.seen("abort").is_empty());
+        let delivered = session
+            .deliver(Delivery {
+                expected_session: fake.session_id(),
+                text: "after recovery".into(),
+                timing: Timing::Idle,
+                steer: false,
+                fresh: false,
+            })
+            .await;
+        assert!(matches!(delivered, DeliverOutcome::Delivered { .. }));
+        assert_eq!(fake.seen("prompt").len(), 1);
+    }
+
+    /// An old idle readback does not authorize an orderly rollover after a missed reply.
+    #[tokio::test(start_paused = true)]
+    async fn an_unconfirmed_idle_check_does_not_end_the_session() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        fake.set(|s| {
+            s.hold_states = true;
+            s.streaming = true;
+        });
+        assert!(session.close(false).await.unwrap_err().contains("in time"));
+        assert!(session.alive());
+        fake.set(|s| s.hold_states = false);
+        session.refresh().await.unwrap();
+        assert_eq!(session.snapshot().status, Status::Working);
+        assert!(fake.seen("abort").is_empty());
     }
 
     /// The turn-start readback still in flight when the turn ends answers `Working`; the turn-end
@@ -4760,12 +4877,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_eof_does_not_clear_a_hold_or_authorize_a_spending_restart() {
+        for event in [
+            json!({"type":"rpc_frame_error", "error":"lost input"}),
+            json!({"type":"notice", "source":"cost-gate", "level":"error", "message":"cap"}),
+            json!({"type":"extension_ui_request", "method":"confirm", "id":"approval", "title":"Allow?"}),
+            json!({"type":"prompt_result", "status":"error", "error":{"message":"usage limit reached"}}),
+        ] {
+            let fake = Fake::start();
+            let session = started(&fake).await;
+            fake.push(event.clone());
+            fake.exit();
+            let snapshot = fake.wait_for(&session, |s| s.stop.is_some()).await;
+            assert!(!snapshot.restartable_exit, "{event}: {snapshot:?}");
+        }
+        for goal in ["paused", "budget-limited"] {
+            let fake = Fake::start();
+            fake.set(|s| s.goal = Some(goal));
+            let session = started(&fake).await;
+            fake.exit();
+            let snapshot = fake.wait_for(&session, |s| s.stop.is_some()).await;
+            assert!(!snapshot.restartable_exit, "{goal}: {snapshot:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn an_unasked_exit_writes_a_stop_record() {
         let fake = Fake::start();
         let session = started(&fake).await;
         fake.exit();
         let snapshot = fake.wait_for(&session, |s| s.stop.is_some()).await;
         assert_eq!(snapshot.stop.clone().unwrap().how, "exited");
+        assert!(snapshot.restartable_exit);
         let page = session.events_after(0, 100);
         assert!(!page.missed);
         assert!(matches!(

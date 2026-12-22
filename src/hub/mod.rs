@@ -641,8 +641,6 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         Ok(jobs) => jobs,
         Err(e) => {
             refuse(&format!("cataly hub: job recovery: {e}"));
-            #[cfg(unix)]
-            let _ = std::fs::remove_file(&paths.socket);
             return exit::FAILED;
         }
     };
@@ -844,8 +842,6 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     // A voice call, told to stop with the rest, finishes its accounting while the store is open.
     #[cfg(feature = "voice")]
     hub.voice.wound_down().await;
-    #[cfg(unix)]
-    let _ = std::fs::remove_file(&paths.socket);
     code
 }
 

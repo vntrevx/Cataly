@@ -7,7 +7,8 @@ use std::sync::atomic::Ordering;
 
 use super::life::goal_to;
 use super::record::{Record, State};
-use super::{Lanes, RestartNotice};
+use super::startup::Ownership;
+use super::{AdmissionError, Lanes, RestartNotice};
 use crate::host::dialogs::GoalStatus;
 use crate::host::lead::ownership;
 use crate::host::startup::{Cleanup, Recovery};
@@ -21,12 +22,18 @@ const REQUESTS_HANDED_OVER: &str = "requests_handed_over";
 /// Characters of a handed-over request's notes.
 const REQUEST_NOTES: usize = 300;
 
+pub(super) enum Resume {
+    Startup,
+    RuntimeReady,
+    AfterExit(GoalStatus),
+}
+
 impl<R: Runtime> Lanes<R> {
-    pub(super) async fn admit_restart(
+    async fn admit_restart(
         &self,
         config: &crate::config::Config,
         rec: &Record,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<PathBuf, AdmissionError> {
         let exe = self
             .admission(
                 config,
@@ -34,7 +41,9 @@ impl<R: Runtime> Lanes<R> {
                 rec.pending_reopen.as_ref().is_some_and(|p| p.owner),
             )
             .await?;
-        self.tern_spend(rec).await?;
+        self.tern_spend(rec)
+            .await
+            .map_err(AdmissionError::Refused)?;
         Ok(exe)
     }
 
@@ -128,19 +137,25 @@ impl<R: Runtime> Lanes<R> {
     /// Hub start (LANE req. 70; decision 9): finish recorded intents, bring every lane that was
     /// running back on its exact file once the lease is free, resume goals that were active, leave
     /// held lanes held, then report the resumed-session and unanswered-message counts.
-    pub(super) async fn recover(self: &Arc<Self>, restart_notice: RestartNotice) {
+    pub(super) async fn recover(
+        self: &Arc<Self>,
+        restart_notice: RestartNotice,
+    ) -> Vec<(String, Revision)> {
+        let mut waiting = Vec::new();
         let rows = match self.env.store.read(|r| r.lanes(true)).await {
             Ok(rows) => rows,
             Err(e) => {
                 log::warn("lane recovery skipped", &[("error", &e)]);
-                return;
+                return waiting;
             }
         };
         let mut had_work = false;
         for row in rows {
             had_work |= row.state == State::Running.name() || row.state == State::Starting.name();
-            Box::pin(self.recover_one(&row.key)).await;
-            let (this, key) = (Arc::clone(self), row.key.clone());
+            if let Some(rev) = Box::pin(self.recover_one(&row.key, None)).await {
+                waiting.push((row.key.clone(), rev));
+            }
+            let (this, key) = (Arc::clone(self), row.key);
             crate::sys::spawn_detached(async move { this.unposted_progress(&key).await });
         }
         let mut resumed: Vec<String> = self
@@ -196,6 +211,7 @@ impl<R: Runtime> Lanes<R> {
         }
         self.nudge.notify_one();
         self.prune_attempts().await;
+        waiting
     }
 
     /// The requests a 0.2.10 lead left open, once: nothing reads the request log since 0.2.11, so
@@ -255,49 +271,87 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    pub(super) async fn recover_one(self: &Arc<Self>, key: &str) -> String {
-        let Ok(_turn) = self.turn(key).await else {
-            return "busy".into();
-        };
-        let Ok((mut rec, rev)) = self.load(key).await else {
-            return "record unreadable".into();
-        };
+    /// Return a revision only when a local prerequisite prevented admission, before any
+    /// launch. An owner action or a new run invalidates that revision under the lane turn.
+    pub(super) async fn recover_one(
+        self: &Arc<Self>,
+        key: &str,
+        waiting: Option<Revision>,
+    ) -> Option<Revision> {
+        let _turn = self.turn(key).await.ok()?;
+        let (mut rec, rev) = self.load(key).await.ok()?;
+        if let Some(expected) = waiting
+            && (rev != expected
+                || rec.lost.is_none()
+                || !can_wait_for_runtime(&rec)
+                || self.starts.stopping.load(Ordering::Acquire)
+                || self.starts.cancelling(key))
+        {
+            return None;
+        }
         if rec.intent.is_some() {
-            return match self.finish_close(rec, rev).await {
-                Ok(done) => format!("{done} (finished the recorded close)"),
-                Err(e) => format!("close held: {e}"),
-            };
+            let _ = self.finish_close(rec, rev).await;
+            return None;
         }
-        match self.recovery_hold(&rec).await {
-            Ok(Some(reason)) => return format!("held: {reason}; work retained"),
-            Ok(None) => {}
-            Err(reason) => return format!("held: recovery state unreadable: {reason}"),
-        }
-        if !rec.open() || self.session(key).is_some() {
-            return "already closed or live".into();
+        if !matches!(self.recovery_hold(&rec).await, Ok(None))
+            || !rec.open()
+            || self.session(key).is_some()
+        {
+            return None;
         }
         if self.unassigned_desk(&rec)
             && let Ok(_change) = self.desk_change.try_lock()
             && self.retire_unused(rec.clone(), rev).await
         {
-            return "category unassigned".into();
+            return None;
         }
         let (Some(id), Some(file)) = (rec.session_id.clone(), rec.session_file.clone()) else {
-            return self.recover_without_session(&mut rec, rev).await;
+            self.recover_without_session(&mut rec, rev).await;
+            return None;
         };
         if rec.state == State::Starting {
             let _ = self
                 .unconfirmed(&mut rec, rev, "the hub stopped during the start")
                 .await;
-            return "start unconfirmed; held for inspection".into();
+            return None;
         }
+        let cause = if waiting.is_some() {
+            Resume::RuntimeReady
+        } else {
+            Resume::Startup
+        };
+        self.recover_existing(key, rec, rev, (id, file), cause)
+            .await
+    }
+
+    /// Under the lane turn, with a confirmed previous binding. A death watch also knows the
+    /// last goal; unlike hub startup, it need not ask OMP to resume an inactive goal.
+    pub(super) async fn recover_existing(
+        self: &Arc<Self>,
+        key: &str,
+        mut rec: Record,
+        rev: Revision,
+        (id, file): (String, String),
+        cause: Resume,
+    ) -> Option<Revision> {
+        let exit_goal = match cause {
+            Resume::AfterExit(goal) => Some(goal),
+            Resume::Startup | Resume::RuntimeReady => None,
+        };
         let config = self.cfg();
         let exe = match self.admit_restart(&config, &rec).await {
             Ok(exe) => exe,
-            Err(e) => {
+            Err(error) => {
+                let wait = matches!(error, AdmissionError::LocalRuntime(_))
+                    && exit_goal.is_none()
+                    && can_wait_for_runtime(&rec);
+                let e = String::from(error);
                 rec.lost = Some(format!("not restarted: {e}"));
-                let _ = self.save(&rec, Some(rev), Some(format!("lost: {e}"))).await;
-                return format!("lost: {e}");
+                let saved = self.save(&rec, Some(rev), Some(format!("lost: {e}"))).await;
+                if exit_goal.is_some() {
+                    self.process_gone(key, "restart refused; inspect work status before reopening");
+                }
+                return saved.ok().filter(|_| wait);
             }
         };
         rec.lost = None;
@@ -308,9 +362,18 @@ impl<R: Runtime> Lanes<R> {
             rec.prev = Some(State::Running);
             rec.state = State::Held;
         }
-        let rev = match self.save(&rec, Some(rev), None).await {
-            Ok(r) => r,
-            Err(e) => return format!("not restarted: {e}"),
+        // The death watch already committed the exit and its cleanup under this turn. The
+        // supervisor clears that loss only after it proves the old writer's lease is free.
+        let rev = if exit_goal.is_some() {
+            rev
+        } else {
+            self.save(&rec, Some(rev), None).await.ok()?
+        };
+        let identity = (id.clone(), PathBuf::from(file));
+        let ownership = if exit_goal.is_some() {
+            Ownership::AfterExit(identity)
+        } else {
+            Ownership::ResumeExisting(identity)
         };
         let outcome = self
             .start(
@@ -318,53 +381,86 @@ impl<R: Runtime> Lanes<R> {
                 rev,
                 exe,
                 &config,
-                super::startup::Ownership::ResumeExisting((id.clone(), PathBuf::from(&file))),
+                ownership,
                 &mut super::replies::Reply::default(),
             )
             .await;
-        if outcome != "started" {
-            return format!("not restarted: {outcome}");
-        }
-        let Some(session) = self.session(key) else {
-            return format!("not restarted: {outcome}");
-        };
         // A managed desk never has a goal to resume. Its verified binding may be a new draft.
-        if desk {
-            return "restarted".into();
+        if outcome != "started" || desk {
+            return None;
         }
+        let session = self.session(key)?;
         if session.snapshot().session_id.as_deref() != Some(id.as_str()) {
-            return "restarted on another session; held for inspection".into();
+            return None;
         }
         if reopening {
-            return match self.finish_reopen(key).await {
-                Ok(done) => done,
-                Err(why) => {
-                    self.reopen_failed_locked(key, &why).await;
-                    format!("held: {why}; reopen intent and work retained")
+            if let Err(why) = self.finish_reopen(key).await {
+                self.reopen_failed_locked(key, &why).await;
+            }
+            return None;
+        }
+        if !was_active
+            || self.starts.stopping.load(Ordering::Acquire)
+            || self.starts.cancelling(key)
+        {
+            return None;
+        }
+        if let Err(e) = Self::resume_recovered_goal(&session, exit_goal).await {
+            if session.alive() && !self.starts.stopping.load(Ordering::Acquire) {
+                let why = format!("goal not resumed: {e}");
+                if exit_goal.is_some() {
+                    self.keep_locked(key, |r| super::cleanup::hold_failed(r, &why))
+                        .await;
+                    self.alert(key, "start held", &why, true).await;
+                } else {
+                    self.keep_locked(key, |r| r.lost = Some(why)).await;
                 }
-            };
+            }
+            return None;
         }
-        if !was_active {
-            return "restarted; stays held (goal paused)".into();
+        if !matches!(cause, Resume::Startup)
+            && session.alive()
+            && !self.starts.stopping.load(Ordering::Acquire)
+            && !self.starts.cancelling(key)
+        {
+            self.flush_inbox(key, &session, true).await;
+            self.nudge.notify_one();
+            if exit_goal.is_some() {
+                self.emit(
+                    Emit::new(EventKind::WorkEnded, Severity::Info, false, key)
+                        .with("lane", key)
+                        .with("reason", "process exited; resumed the same session"),
+                );
+            }
         }
-        self.resume_recovered_goal(key, &*session).await
+        None
     }
 
-    async fn resume_recovered_goal(&self, key: &str, session: &R::Session) -> String {
-        match goal_to(
+    async fn resume_recovered_goal(
+        session: &R::Session,
+        exit_goal: Option<GoalStatus>,
+    ) -> Result<GoalStatus, String> {
+        if let Some(previous) = exit_goal {
+            let snap = session.snapshot();
+            let current = snap.goal.as_ref().ok_or("goal unknown")?.status;
+            if snap.input_blocked || snap.quota_blocked.is_some() || current == GoalStatus::Blocked
+            {
+                return Err("the restored session is blocked".into());
+            }
+            if current == previous || current == GoalStatus::Complete {
+                return Ok(current);
+            }
+            // OMP restores an active goal paused. No other change authorizes a resume.
+            if previous != GoalStatus::Active || current != GoalStatus::Paused {
+                return Err("the goal changed while the session was down".into());
+            }
+        }
+        goal_to(
             session,
             "resume",
             &[GoalStatus::Active, GoalStatus::Complete],
         )
         .await
-        {
-            Ok(g) => format!("restarted; goal {g:?}").to_lowercase(),
-            Err(e) => {
-                self.keep(key, |r| r.lost = Some(format!("goal not resumed: {e}")))
-                    .await;
-                format!("restarted; goal not resumed: {e}")
-            }
-        }
     }
 
     /// Hub shutdown: lanes are closed with end of input so their files stay theirs; the next hub
@@ -382,9 +478,9 @@ impl<R: Runtime> Lanes<R> {
 }
 
 impl<R: Runtime> Lanes<R> {
-    async fn recover_without_session(&self, rec: &mut Record, rev: Revision) -> String {
+    async fn recover_without_session(&self, rec: &mut Record, rev: Revision) {
         if rec.state != State::Starting {
-            return "no session to restart".into();
+            return;
         }
         if rec.retryable_empty_open()
             && self.previous_exit(rec).await == Ok(Some(Cleanup::NotSpawned))
@@ -393,13 +489,25 @@ impl<R: Runtime> Lanes<R> {
             let why = "no writer spawned; retry the original open (work.start if queued)";
             super::cleanup::hold_failed(rec, why);
             self.announce_hold(rec, rev, why).await;
-            return format!("held: {why}; work retained");
+            return;
         }
-        self.unconfirmed(
-            rec,
-            rev,
-            "the hub stopped during startup; writer ownership is unknown; work retained",
-        )
-        .await
+        let _ = self
+            .unconfirmed(
+                rec,
+                rev,
+                "the hub stopped during startup; writer ownership is unknown; work retained",
+            )
+            .await;
     }
+}
+
+fn can_wait_for_runtime(rec: &Record) -> bool {
+    rec.worker.is_none()
+        && rec.runtime == crate::config::session::RuntimeKind::Headless
+        && rec.state == State::Running
+        && rec.intent.is_none()
+        && rec.desk_draft.is_none()
+        && rec.pending_reopen.is_none()
+        && rec.doubt.is_none()
+        && rec.start_note.is_none()
 }

@@ -188,6 +188,8 @@ pub(crate) enum Timing {
     Idle,
     Working,
     Any,
+    /// A lead past its rollover threshold may take input only while still waiting on background work.
+    Awaiting(Status),
 }
 
 /// A managed Superkit workflow selected by the lead, never inferred from delivery text.
@@ -278,7 +280,12 @@ pub(crate) struct Delivery {
 
 impl Delivery {
     /// After the runtime's identity, state and goal checks, before framing or spilling text.
-    fn check(&self, status: Status, workflow: Option<Workflow>) -> Result<(), DeliverOutcome> {
+    fn check(
+        &self,
+        status: Status,
+        awaiting: bool,
+        workflow: Option<Workflow>,
+    ) -> Result<(), DeliverOutcome> {
         if self.text.trim().is_empty() {
             return Err(DeliverOutcome::NotReady(status, "the text is blank".into()));
         }
@@ -289,6 +296,7 @@ impl Delivery {
             Timing::Idle => status == Status::Idle,
             Timing::Working => status == Status::Working,
             Timing::Any => matches!(status, Status::Idle | Status::Working),
+            Timing::Awaiting(expected) => awaiting && status == expected,
         };
         if !timing_ok || (workflow.is_some() && status != Status::Idle) {
             return Err(DeliverOutcome::wrong_timing(status));
@@ -534,6 +542,12 @@ pub(crate) struct Snapshot {
     /// A turn that only waits for background work does not stream.
     #[serde(skip)]
     pub(crate) streaming: bool,
+    /// The last turn explicitly yielded to background work and no foreground run has taken over.
+    #[serde(skip)]
+    pub(crate) awaiting_background: bool,
+    /// A local headless child exited without a lost frame, outstanding dialog or safety hold.
+    #[serde(skip)]
+    pub(crate) restartable_exit: bool,
     /// The hub's own interrupt ended a turn that still awaits background work: OMP starts no turn
     /// for that work, so the session takes input and its inbox goes out, while stop, update,
     /// idle-sleep, rollover and a work session's close wait for OMP to settle (HOST req. 62).
@@ -662,6 +676,8 @@ impl Snapshot {
             turn_started_ms: None,
             turn_ended_ms: None,
             streaming: false,
+            awaiting_background: false,
+            restartable_exit: false,
             background_pending: false,
             reason: None,
             quota_blocked: match runtime {

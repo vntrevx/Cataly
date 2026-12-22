@@ -4126,6 +4126,53 @@ fn unrepresentable_form_controls_stay_local() {
     assert!(hub.stop().success());
 }
 
+#[test]
+fn a_deferred_return_waits_for_the_lead_before_sending_one_digest() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    let id = 800_000_000_000_000_083;
+    fake.put(FakeDiscord::message(CH, id - 1, OTHER, "baseline"));
+    hub.start();
+    ready(&hub);
+    assert!(hub.stop().success());
+    rusqlite::Connection::open(hub.state().join("cataly.db"))
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('owner_last_ms', '1')",
+            [],
+        )
+        .unwrap();
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&config.replace("[lead]\n", "[lead]\nautostart = false\n"));
+    fake.put(FakeDiscord::message(
+        CH,
+        id,
+        OWNER,
+        "returning after an absence",
+    ));
+    hub.start();
+    let mut round = 0;
+    for _ in 0..3 {
+        round = hub.until(WAIT, || {
+            let s = status(&hub);
+            let now = s["health"]["last_round_ms"].as_i64()?;
+            (s["counts"]["queued"] == 1 && now > round).then_some(now)
+        });
+    }
+    let digests = || {
+        hub.events()
+            .into_iter()
+            .filter(|e| e["kind"] == "owner.digest")
+            .count()
+    };
+    assert_eq!(digests(), 0);
+    assert!(hub.cli(&["chat", "start"]).status.success());
+    bot_reply(&fake, id);
+    hub.until(WAIT, || (digests() > 0).then_some(()));
+    assert_eq!(digests(), 1);
+    assert!(hub.stop().success());
+}
+
 /// Acceptance check 10: the owner's first message after the away time brings a digest to the lead
 /// as one urgent event.
 #[test]
@@ -6553,6 +6600,30 @@ fn lead_idle(hub: &TestHub) {
     hub.until(WAIT, || {
         (hub.json(&["chat", "status", "--json"])["session"]["status"] == "idle").then_some(())
     });
+}
+
+#[test]
+fn discord_keeps_answering_after_sighup_on_a_truncated_config() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    hub.fixture("omp", "answer.json", Some(r#""still listening""#));
+    hub.start();
+    ready(&hub);
+
+    std::fs::write(hub.config_path(), "").unwrap();
+    hub.signal("-HUP");
+    hub.until(WAIT, || {
+        let live = hub.json(&["status", "--json"]);
+        let error = live["config_error"].as_str()?;
+        error.contains("empty").then_some(())
+    });
+
+    let message = 800_000_000_000_000_344;
+    ask_tool_lead(&hub, &fake, message, "while the config is empty");
+    assert_eq!(bot_reply(&fake, message), "still listening");
+    assert_eq!(settled(&hub)["healthy"], true);
+    assert_eq!(hub.json(&["status", "--json"])["pid"], hub.pid());
+    assert!(hub.stop().success());
 }
 
 /// Scheduled jobs are independent of Discord intake, even when the last one is removed.

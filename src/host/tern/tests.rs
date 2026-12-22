@@ -535,12 +535,24 @@ async fn an_interrupted_turn_awaiting_background_work_is_idle() {
 /// its run when the work completes, and the inbox sends a follow-up it will take (#434).
 #[tokio::test]
 async fn an_awaiting_turn_the_hub_did_not_interrupt_stays_working() {
-    let (session, _seen) = bound(|_| json!({})).await;
+    let (session, seen) = bound(|_| json!({})).await;
     session.port.event(&json!({ "kind": "agent_start" }));
     session.port.event(&json!({
         "kind": "agent_end", "will_continue": true, "awaiting": true
     }));
     assert_eq!(session.snapshot().status, Status::Working);
+    let mut follow = delivery("[cataly:4a4a4a4a] while waiting", false);
+    follow.timing = Timing::Awaiting(Status::Working);
+    assert!(matches!(
+        session.deliver(follow.clone()).await,
+        DeliverOutcome::Delivered { .. }
+    ));
+    session.port.event(&json!({ "kind": "agent_start" }));
+    assert!(matches!(
+        session.deliver(follow).await,
+        DeliverOutcome::NotReady(..)
+    ));
+    assert_eq!(seen.lock().unwrap().len(), 1);
 }
 
 /// An interrupt that finds the bridge idle clears the working state the hub still held, instead of

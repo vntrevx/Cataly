@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
 
-use super::{HUB_SENDER, Lead, Message, Phase, SessionUpdate};
+use super::{HUB_SENDER, Lead, Message, Phase, SessionUpdate, Snapshot, inbox};
 use crate::host::{Control, Runtime};
 use crate::log;
 use crate::omp::transcript::LEAD_ROLLOVER_BYTES;
@@ -15,12 +15,19 @@ use crate::store::host::HANDOFF_PREFIX;
 const HANDOFF_OWED: i64 = 12;
 
 impl<R: Runtime> Lead<R> {
-    /// Stop feeding a large transcript even while the last turn is draining. A single metadata
-    /// lookup on the bound local file suffices: no transcript contents are read on the wake path.
-    pub(super) fn rollover_due(&self, session: Option<&R::Session>) -> bool {
-        let Some(session) = session.filter(|s| s.alive()) else {
-            return false;
+    pub(super) fn delivery_limits(&self, session: Option<&R::Session>) -> inbox::Limits {
+        let Some(session) = session else {
+            return inbox::Limits::default();
         };
+        let snapshot = session.snapshot();
+        inbox::Limits {
+            quota_blocked: snapshot.quota_blocked.is_some(),
+            rollover: self.rollover_due(&snapshot),
+        }
+    }
+
+    /// A single metadata lookup on the bound file suffices: no history is read on the wake path.
+    fn rollover_due(&self, snapshot: &Snapshot) -> bool {
         let unpinned = self
             .env
             .config
@@ -29,14 +36,11 @@ impl<R: Runtime> Lead<R> {
             .as_ref()
             .is_some_and(|lead| lead.session_id.is_none());
         unpinned
-            && session
-                .snapshot()
-                .session_file
-                .as_deref()
-                .is_some_and(|file| {
-                    std::fs::symlink_metadata(file)
-                        .is_ok_and(|meta| meta.is_file() && meta.len() >= LEAD_ROLLOVER_BYTES)
-                })
+            && snapshot.stop.is_none()
+            && snapshot.session_file.as_deref().is_some_and(|file| {
+                std::fs::symlink_metadata(file)
+                    .is_ok_and(|meta| meta.is_file() && meta.len() >= LEAD_ROLLOVER_BYTES)
+            })
     }
 
     /// A lead that was running will wake after retirement even if autostart is disabled.
@@ -45,8 +49,8 @@ impl<R: Runtime> Lead<R> {
     }
 
     pub(super) async fn rollover_if_idle(&self) {
-        let Some(first) = self.current() else { return };
-        if !first.snapshot().settled_idle() || !self.rollover_due(Some(&first)) {
+        let Some(first) = self.snapshot() else { return };
+        if !first.settled_idle() || !self.rollover_due(&first) {
             return;
         }
         let _start = self.starting.lock().await;
@@ -59,7 +63,7 @@ impl<R: Runtime> Lead<R> {
             || !snapshot.settled_idle()
             || !snapshot.takes_input()
             || snapshot.busy().is_some()
-            || !self.rollover_due(Some(&session))
+            || !self.rollover_due(&snapshot)
         {
             return;
         }

@@ -541,44 +541,72 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     crate::sys::hex(ring::digest::digest(&ring::digest::SHA256, bytes).as_ref())
 }
 
+#[derive(Clone, Copy)]
+enum FileMode {
+    Implicit,
+    Explicit,
+    Reload,
+}
+
 /// Reads and validates the file; a missing file yields the defaults.
 pub(crate) fn load(path: &Path) -> Result<Config, Vec<ConfigError>> {
-    load_file(path, false)
+    load_file(path, FileMode::Implicit)
 }
 
 /// Reads and validates an explicitly named file, which must exist.
 pub(crate) fn load_required(path: &Path) -> Result<Config, Vec<ConfigError>> {
-    load_file(path, true)
+    load_file(path, FileMode::Explicit)
 }
 
-fn load_file(path: &Path, required: bool) -> Result<Config, Vec<ConfigError>> {
+fn load_file(path: &Path, mode: FileMode) -> Result<Config, Vec<ConfigError>> {
     let file_error = |message: String| {
         vec![ConfigError {
             path: path.display().to_string(),
             message,
         }]
     };
-    match crate::sys::fs::read_private(path, FILE_MAX) {
-        Ok(None) if required => Err(file_error("file does not exist".into())),
-        Ok(None) => Ok(Config::default()),
-        Ok(Some(bytes)) => {
-            let text = String::from_utf8(bytes).map_err(|_| file_error("not UTF-8".into()))?;
-            parse(&text)
+    let refused = |reason: &str| {
+        file_error(format!(
+            "{reason}; to reset to defaults, write [hub] and reload"
+        ))
+    };
+    let bytes = match crate::sys::fs::read_private(path, FILE_MAX) {
+        Ok(None) => {
+            return match mode {
+                FileMode::Implicit => Ok(Config::default()),
+                FileMode::Explicit => Err(file_error("file does not exist".into())),
+                FileMode::Reload => Err(refused("file does not exist")),
+            };
         }
-        Err(e) => Err(file_error(e.to_string())),
+        Ok(Some(bytes)) => bytes,
+        Err(e) => return Err(file_error(e.to_string())),
+    };
+    let text = String::from_utf8(bytes).map_err(|_| file_error("not UTF-8".into()))?;
+    let table = parse_table(&text)?;
+    // A save may have truncated the file. An explicit table, even `[hub]`, is a replacement.
+    if matches!(mode, FileMode::Reload) && table.is_empty() {
+        return Err(refused("empty config (no keys or tables)"));
     }
+    validate(&text, &table)
 }
 
 /// Validates TOML text.
 pub(crate) fn parse(text: &str) -> Result<Config, Vec<ConfigError>> {
-    let table: Table = toml::from_str(text).map_err(|e| {
+    validate(text, &parse_table(text)?)
+}
+
+fn parse_table(text: &str) -> Result<Table, Vec<ConfigError>> {
+    toml::from_str(text).map_err(|e| {
         vec![ConfigError {
             path: "(file)".into(),
             message: e.to_string().replace('\n', " ").trim().to_string(),
         }]
-    })?;
+    })
+}
+
+fn validate(text: &str, table: &Table) -> Result<Config, Vec<ConfigError>> {
     let mut errors = Vec::new();
-    let mut root = Section::new(String::new(), &table);
+    let mut root = Section::new(String::new(), table);
     let mut config = Config::default();
     if let Some(mut hub) = root.table(&mut errors, "hub") {
         if let Some(level) = hub.string(&mut errors, "log_level") {

@@ -141,6 +141,8 @@ left out. A token replaced in its file stays masked until the hub restarts.
   (then `config.valid`).
   The `jobs` count is the number of configured scheduled jobs, not message handlers.
   `jobs=0` is valid and does not disable Discord.
+  A missing, empty or comments-only file is refused on reload, so saving a file in place cannot
+  reset the hub while the file is empty. To reset to the defaults, use an explicit `[hub]` table.
 - The hub reads the file when it starts. Editing the file does nothing until a reload or restart.
 
 ### `cataly setup`
@@ -610,8 +612,11 @@ Starting and resuming Cataly. These limits are fixed, not settings:
   56 MiB. The hub waits for a running turn and any dialog to finish, saves a handoff with the
   messages still awaiting a reply, then starts a new conversation on the same runtime and in the
   same folder. The old transcript stays on disk, and the hub can make the same handoff on startup
-  if the old file is already too large to resume. New messages wait; written deliveries are not
-  replayed into a different conversation. A pinned conversation is never replaced automatically.
+  if the old file is already too large to resume. New messages wait during the handoff. If only
+  background work remains and OMP confirms it can take input, messages still reach the current
+  conversation. Cataly checks again after a missed status reply without repeating your command.
+  Written deliveries are not replayed into a different conversation. A pinned conversation is
+  never replaced automatically.
 - After a fresh start you asked for fails, the old conversation stays recorded and held until you
   choose `cataly chat start --fresh` (try fresh again) or `cataly chat start` (resume the old one).
 - After a provider refusal or content filter, Discord offers **새 세션으로 재시작**
@@ -1108,6 +1113,12 @@ after a timeout with proven exit. After a hub restart, update or worker reconnec
 resumes its own conversation. If it cannot come back, it is held with the reason and keeps its
 record, conversation, messages and worktrees. Ask Cataly to reopen it: the `work.reopen` operation
 answers `resumed`, `recovering` (the final result follows in the work session's thread), or `held`.
+
+If a running local headless session exits unexpectedly, Cataly checks that the old process is gone,
+the conversation is the same and no approval, spending limit or uncertain delivery blocks recovery.
+It can then resume the same work without repeating the original request. A second exit within a
+minute of automatic recovery needs attention. After a hub restart, if OMP or its matching bridge is
+not ready, Cataly rechecks before starting the session. A session you stop stays stopped.
 
 On your own message, Cataly can close despite unsent work or failed checks, open past the
 session or worker cap, or restart a live work session now.
