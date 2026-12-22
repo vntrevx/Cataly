@@ -1881,7 +1881,7 @@ if [ -e "$f" ]; then echo present > "$d/at-exit"; else echo gone > "$d/at-exit";
         std::fs::copy(&old, &file).unwrap();
         let bytes = std::fs::read(&file).unwrap();
         let spec = Spec {
-            argv: &["/bin/true".into()],
+            argv: &["/bin/sh".into(), "-c".into(), "exit 0".into()],
             cwd: None,
             env: &[],
             timeout: CTL_WAIT,
