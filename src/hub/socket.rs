@@ -161,21 +161,45 @@ impl Endpoint {
         Ok(endpoint)
     }
 
-    fn repair_missing(&mut self) {
-        // The hub still holds hub.lock. Never run the startup probe on a replacement, even
-        // a dangling symlink or another socket. A failed publication waits for the next tick.
-        if matches!(std::fs::symlink_metadata(&self.path), Err(e) if e.kind() == ErrorKind::NotFound)
-            && let Ok(next) = Self::publish(&self.path)
+    fn repair_missing(&mut self) -> io::Result<Option<Stream>> {
+        use std::os::fd::AsFd as _;
+        use std::os::unix::net::UnixListener;
+
+        // Never run the startup probe on a replacement, even a dangling symlink or another socket.
+        if !matches!(std::fs::symlink_metadata(&self.path), Err(e) if e.kind() == ErrorKind::NotFound)
         {
+            return Ok(None);
+        }
+
+        // A successful connect can still be queued on the unlinked listener. Check the kernel
+        // queue directly: Tokio may not have delivered its readiness yet when the timer fires.
+        let pending = UnixListener::from(self.socket.as_fd().try_clone_to_owned()?);
+        match pending.accept() {
+            Ok((stream, _)) => {
+                self.check.reset_immediately();
+                stream.set_nonblocking(true)?;
+                return Stream::from_std(stream).map(Some);
+            }
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+        drop(pending);
+        // A failed publication waits for the next tick.
+        if let Ok(next) = Self::publish(&self.path) {
             *self = next;
         }
+        Ok(None)
     }
 
     async fn accept(&mut self) -> io::Result<Stream> {
         loop {
             tokio::select! {
                 biased;
-                _ = self.check.tick() => self.repair_missing(),
+                _ = self.check.tick() => {
+                    if let Some(stream) = self.repair_missing()? {
+                        return Ok(stream);
+                    }
+                }
                 accepted = self.socket.accept() => return accepted.map(|(stream, _)| stream),
             }
         }
@@ -829,6 +853,37 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn repair_drains_connections_queued_before_unlink() {
+        use std::io::Read as _;
+        use std::os::unix::net::UnixStream;
+
+        let dir = scratch("queued");
+        let path = dir.join("hub.sock");
+        let listener = bind(&path).unwrap();
+        let mut clients = [
+            UnixStream::connect(&path).unwrap(),
+            UnixStream::connect(&path).unwrap(),
+        ];
+        std::fs::remove_file(&path).unwrap();
+        tokio::time::advance(Duration::from_secs(3)).await;
+
+        for client in &mut clients {
+            let mut accepted = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            accepted.write_all(b"x").await.unwrap();
+            let mut byte = [0];
+            client.set_nonblocking(true).unwrap();
+            client.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, *b"x");
+        }
+        assert!(listener.0.lock().await.repair_missing().unwrap().is_none());
+        UnixStream::connect(&path).unwrap();
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn repair_leaves_replacements_and_unsafe_directories_alone() {
         use std::os::unix::fs::symlink;
@@ -839,22 +894,22 @@ mod tests {
         let mut current = listener.0.lock().await;
         std::fs::remove_file(&path).unwrap();
         std::fs::write(&path, b"replacement").unwrap();
-        current.repair_missing();
+        assert!(current.repair_missing().unwrap().is_none());
         assert_eq!(std::fs::read(&path).unwrap(), b"replacement");
         std::fs::remove_file(&path).unwrap();
         let target = dir.join("missing");
         symlink(&target, &path).unwrap();
-        current.repair_missing();
+        assert!(current.repair_missing().unwrap().is_none());
         assert_eq!(std::fs::read_link(&path).unwrap(), target);
         std::fs::remove_file(&path).unwrap();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        current.repair_missing();
+        assert!(current.repair_missing().unwrap().is_none());
         assert!(!path.exists());
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let other = std::os::unix::net::UnixListener::bind(&path).unwrap();
         other.set_nonblocking(true).unwrap();
         let identity = socket_identity(&path).unwrap();
-        current.repair_missing();
+        assert!(current.repair_missing().unwrap().is_none());
         drop(current);
         drop(listener);
         assert_eq!(socket_identity(&path).unwrap(), identity);

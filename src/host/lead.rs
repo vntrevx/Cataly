@@ -1902,6 +1902,13 @@ impl<R: Runtime> Lead<R> {
                     }
                     self.wake.notify_one();
                 }
+                SessionEvent::TurnEnded { awaiting: true, .. } => {
+                    // The event may wake the inbox before the readback opens a rollover hold.
+                    // Watch can coalesce the stale and fresh snapshots; both sides of the yield
+                    // then look Working and input-ready. Wake again on the next ready snapshot.
+                    taking = false;
+                    self.wake.notify_one();
+                }
                 SessionEvent::TurnEnded { .. }
                 | SessionEvent::Quiet
                 | SessionEvent::LinkRestored

@@ -1689,14 +1689,45 @@ fn streaming_at_rollover() -> (TestHub, Value, std::fs::File) {
 #[test]
 fn transcript_rollover_delivers_queued_and_new_input_while_awaiting_background_work() {
     let (mut hub, lead, tail) = streaming_at_rollover();
-    let receipt = hub.json(&["chat", "send", "WHILE-STREAMING", "--json"]);
-    assert_eq!(receipt["state"], "waiting", "{receipt}");
+    let starts = omp_starts(&hub);
+    let send =
+        |text: &str, id: &str| hub.json(&["chat", "send", text, "--request-id", id, "--json"]);
+    let delivered = |sent: &Value, turns: usize| {
+        // A confirmed user entry can precede its turn end. Wait for the follow-up's own
+        // yield and fresh readback before sending again or letting the job finish.
+        hub.until(Duration::from_secs(20), || {
+            let page = hub
+                .call("chat.events", serde_json::json!({ "after": 0 }))
+                .unwrap();
+            let yielded = page["events"]
+                .as_array()?
+                .iter()
+                .filter(|e| e[1]["kind"] == "turn_ended" && e[1]["awaiting"] == true)
+                .count();
+            (yielded == turns).then_some(())
+        });
+        confirmed_while_working(&hub, &lead);
+        let receipt = hub
+            .call(
+                "chat.receipt",
+                serde_json::json!({ "request_id": sent["request_id"] }),
+            )
+            .unwrap();
+        assert_eq!(receipt["inbox_id"], sent["inbox_id"], "{receipt}");
+        assert_eq!(receipt["state"], "delivered", "{receipt}");
+        assert!(receipt["delivery_id"].is_string(), "{receipt}");
+    };
+    let queued = send("WHILE-STREAMING", "queued");
+    assert_eq!(queued["state"], "waiting", "{queued}");
+    assert!(queued["delivery_id"].is_null(), "{queued}");
     assert_eq!(lead_view(&hub)["waiting"], 1);
     hub.fixture("omp", "release", Some(""));
-    confirmed_while_working(&hub, &lead);
+    delivered(&queued, 2);
 
-    assert!(hub.cli(&["chat", "send", "DURING-JOB"]).status.success());
-    confirmed_while_working(&hub, &lead);
+    let immediate = send("DURING-JOB", "immediate");
+    assert!(immediate["delivery_id"].is_string(), "{immediate}");
+    delivered(&immediate, 3);
+    assert_eq!(omp_starts(&hub), starts);
     let data = hub.root.join("bin/omp-data");
     assert!(data.join("unsettled").exists());
     assert!(!data.join("aborts").exists());
@@ -1717,6 +1748,7 @@ fn transcript_rollover_delivers_queued_and_new_input_while_awaiting_background_w
     for marker in ["WHILE-STREAMING", "DURING-JOB"] {
         assert_eq!(user_entries_in(&text, marker), 1, "{text}");
         assert_eq!(user_entries(file, marker), 0, "replayed {marker}");
+        assert_eq!(prompts.matches(marker).count(), 1, "{prompts}");
         assert!(
             prompts
                 .lines()
