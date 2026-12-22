@@ -557,6 +557,43 @@ async fn an_awaiting_turn_the_hub_did_not_interrupt_stays_working() {
     assert_eq!(seen.iter().filter(|cmd| cmd["op"] == "deliver").count(), 1);
 }
 
+/// Even a successful readback can precede a long wait for the bridge queue.
+#[tokio::test]
+async fn rollover_crossed_while_waiting_for_the_bridge_keeps_the_message_pending() {
+    let dir = crate::sys::fs::tests::scratch("tern-rollover-crossing");
+    let file = dir.join("lead.jsonl");
+    let transcript = std::fs::File::create(&file).unwrap();
+    let (session, seen) = bound(|_| json!({"idle":true, "async_pending":false})).await;
+    session
+        .port
+        .event(&json!({"kind":"session_switch", "session":"s1", "file":file}));
+    session.refresh().await.unwrap();
+    let wire = session.port.lock().wire.as_ref().unwrap().tx.clone();
+    let slots = wire.reserve_many(wire.max_capacity()).await.unwrap();
+    let mut prompt = delivery("[cataly:4a4a4a4a] before rollover", false);
+    prompt.timing = Timing::BeforeRollover(Status::Idle);
+    let (outcome, ()) = tokio::join!(
+        biased;
+        session.deliver(prompt),
+        async {
+            transcript
+                .set_len(crate::omp::transcript::LEAD_ROLLOVER_BYTES)
+                .unwrap();
+            drop(slots);
+        }
+    );
+    assert!(matches!(outcome, DeliverOutcome::NotReady(..)));
+    assert!(seen.lock().unwrap().iter().all(|c| c["op"] != "deliver"));
+
+    // A pinned conversation has no automatic rollover guard.
+    assert!(matches!(
+        session
+            .deliver(delivery("[cataly:4a4a4a4a] pinned", false))
+            .await,
+        DeliverOutcome::Delivered { .. }
+    ));
+}
+
 #[tokio::test]
 async fn rollover_requires_positive_evidence_of_only_background_work() {
     for state in [

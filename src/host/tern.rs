@@ -413,6 +413,7 @@ enum Quiet {
 #[derive(Clone, Copy)]
 enum CommandGuard<'a> {
     Current,
+    BeforeRollover(&'a Arc<Snapshot>),
     Checked(&'a Arc<Snapshot>, Quiet),
     Bound(ModelCommand<'a>),
     Form(&'a super::DialogOpening),
@@ -1220,6 +1221,18 @@ impl Port {
             let response = Response::item(0, json!({ "cmd": fields }));
             match guard {
                 CommandGuard::Current => permit.send(response),
+                CommandGuard::BeforeRollover(snapshot) => {
+                    let st = self.lock();
+                    if !Arc::ptr_eq(snapshot, &self.snapshot.borrow())
+                        || st
+                            .current
+                            .as_ref()
+                            .is_some_and(|(_, file)| super::at_rollover(file))
+                    {
+                        return Err(STATE_CHANGED.into());
+                    }
+                    permit.send(response);
+                }
                 CommandGuard::Checked(snapshot, quiet) => {
                     let st = self.lock();
                     if st.checked != Some(quiet) || !Arc::ptr_eq(snapshot, &self.snapshot.borrow())
@@ -1464,13 +1477,20 @@ impl Control for Session {
         if let Some(why) = super::goal_block(snapshot.goal.as_ref()) {
             return DeliverOutcome::NotReady(status, why.into());
         }
-        let guard = if matches!(d.timing, super::Timing::Awaiting(_)) {
-            if !d.fresh || self.port.lock().checked != Some(Quiet::Background) {
-                return DeliverOutcome::NotReady(status, "no fresh background work check".into());
+        let guard = match d.timing {
+            super::Timing::BeforeRollover(_) => {
+                if !d.fresh || !snapshot.fresh {
+                    return DeliverOutcome::NotReady(status, "no fresh state check".into());
+                }
+                CommandGuard::BeforeRollover(&snapshot)
             }
-            CommandGuard::Checked(&snapshot, Quiet::Background)
-        } else {
-            CommandGuard::Current
+            super::Timing::Awaiting(_) => {
+                if !d.fresh || self.port.lock().checked != Some(Quiet::Background) {
+                    return DeliverOutcome::NotReady(status, "no fresh background work check".into());
+                }
+                CommandGuard::Checked(&snapshot, Quiet::Background)
+            }
+            _ => CommandGuard::Current,
         };
         if let Err(outcome) = d.check(status, snapshot.awaiting_background, None) {
             return outcome;

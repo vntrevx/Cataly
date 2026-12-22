@@ -1659,6 +1659,65 @@ fn confirmed_while_working(hub: &TestHub, lead: &Value) {
     assert_eq!(view["session"]["pid"], lead["session"]["pid"], "{view}");
 }
 
+/// The fake reads progress during `get_state`. Hold that read until the owner request is
+/// committed, then grow the transcript before the steer can reach the running turn.
+#[test]
+fn transcript_rollover_crossed_during_a_send_writes_only_to_the_successor() {
+    use rustix::fs::{Mode, OFlags, open};
+
+    let mut hub = sleepy_hub(&["hold-busy"], "1s", "idle_sleep = \"0s\"\n", "");
+    hub.fixture("omp", "hold", Some("OLD-TURN"));
+    hub.start();
+    let lead = taking_input(&hub, &Value::Null);
+    assert!(hub.cli(&["chat", "send", "OLD-TURN"]).status.success());
+    confirmed_while_working(&hub, &lead);
+
+    let data = hub.root.join("bin/omp-data");
+    let gate = data.join("progress");
+    assert!(Command::new("mkfifo").arg(&gate).status().unwrap().success());
+    let args = ["chat", "send", "CROSSING", "--request-id", "cross", "--json"];
+    let send = hub
+        .command(&args)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let writer = hub.until(Duration::from_secs(5), || {
+        let flags = OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        match open(&gate, flags, Mode::empty()) {
+            Err(rustix::io::Errno::NXIO) => None, // OMP has not started reading yet.
+            result => Some(result.unwrap()),
+        }
+    });
+    let receipt = || hub.call("chat.receipt", serde_json::json!({ "request_id": "cross" }));
+    hub.until(Duration::from_secs(5), || {
+        (receipt().ok()?["state"] == "sent").then_some(())
+    });
+    grow_transcript(&lead, 56 * 1024 * 1024);
+    std::fs::remove_file(gate).unwrap();
+    drop(writer);
+    let result = send.wait_with_output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let waiting: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(waiting["state"], "waiting", "{waiting}");
+    assert!(waiting["delivery_id"].is_null());
+    let prompts = std::fs::read_to_string(data.join("prompts")).unwrap();
+    assert!(!prompts.contains("CROSSING"), "{prompts}");
+
+    hub.fixture("omp", "release", Some(""));
+    let next = live(&hub, &lead["session"]["pid"]);
+    assert_ne!(next["session"]["session_id"], lead["session"]["session_id"]);
+    hub.until(Duration::from_secs(20), || {
+        (receipt().unwrap()["state"] == "delivered").then_some(())
+    });
+    let again = hub.json(&args);
+    assert_eq!(again["inbox_id"], waiting["inbox_id"]);
+    assert_eq!(again["state"], "delivered");
+    assert!(hub.stop().success());
+    assert_eq!(user_entries(&next["session"]["session_file"], "CROSSING"), 1);
+    let prompts = std::fs::read_to_string(data.join("prompts")).unwrap();
+    assert_eq!(prompts.matches("CROSSING").count(), 1, "{prompts}");
+}
+
 /// Grow to `mib` MiB + 1 mid-stream. The extra newline ends the sparse padding; keep a
 /// reader just past it so checking the next transcript entries never scans the padding.
 fn streaming_at_rollover(mib: u64) -> (TestHub, Value, std::fs::File) {

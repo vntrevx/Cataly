@@ -862,6 +862,26 @@ impl State {
         self.awaiting && self.fresh && self.latest.as_ref().is_some_and(ReadState::quiet)
     }
 
+    /// Called after the RPC writer becomes available, not just before the store commit.
+    fn permits_write(&self, timing: super::Timing, session: &str) -> bool {
+        let expected = match timing {
+            super::Timing::BeforeRollover(status) => {
+                if self
+                    .bound
+                    .as_ref()
+                    .is_some_and(|(_, file)| super::at_rollover(file))
+                {
+                    return false;
+                }
+                status
+            }
+            super::Timing::Awaiting(status) if self.awaiting_background() => status,
+            super::Timing::Awaiting(_) => return false,
+            _ => return true,
+        };
+        self.fresh && Inner::status_of(self).0 == expected && ready_for(self, session).is_ok()
+    }
+
     fn needs_readback(&self) -> bool {
         self.bound.is_some()
             && !self.stopping
@@ -1453,11 +1473,7 @@ impl Session {
         };
         let ready = || {
             let mut st = inner.lock();
-            if let super::Timing::Awaiting(expected) = d.timing
-                && (!st.awaiting_background()
-                    || Inner::status_of(&st).0 != expected
-                    || ready_for(&st, &d.expected_session).is_err())
-            {
+            if !st.permits_write(d.timing, &d.expected_session) {
                 return false;
             }
             // OMP may end the run it starts before the reply is read here.
@@ -3634,7 +3650,7 @@ mod tests {
         fake.set(|s| s.streaming = true);
         assert!(session.close(false).await.unwrap_err().contains("working"));
         assert!(session.alive());
-        assert!(fake.seen("abort").is_empty());
+        assert_eq!(fake.seen("abort"), [] as [serde_json::Value; 0]);
         let outcome = session
             .deliver(Delivery {
                 expected_session: fake.session_id(),
@@ -3648,8 +3664,8 @@ mod tests {
             outcome,
             DeliverOutcome::NotReady(Status::Working, _)
         ));
-        assert!(fake.seen("follow_up").is_empty());
-        assert!(fake.seen("prompt").is_empty());
+        assert_eq!(fake.seen("follow_up"), [] as [serde_json::Value; 0]);
+        assert_eq!(fake.seen("prompt"), [] as [serde_json::Value; 0]);
     }
 
     /// An old idle readback does not authorize an orderly rollover after a missed reply.

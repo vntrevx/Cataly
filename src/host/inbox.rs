@@ -416,14 +416,31 @@ pub(crate) struct Mailbox {
     pub(crate) store: Store,
 }
 
+/// Keep an unpinned lead distinct from a pinned conversation even below the size threshold.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Rollover {
+    #[default]
+    Off,
+    Watch,
+    Due,
+}
+
 /// Restrictions on new writes only. A pending rollover must not stop receipt checks.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Limits {
     pub(super) quota_blocked: bool,
-    pub(super) rollover: bool,
+    pub(super) rollover: Rollover,
 }
 
 impl Limits {
+    fn timing(self, status: Status, ordinary: Timing) -> Timing {
+        match self.rollover {
+            Rollover::Off => ordinary,
+            Rollover::Watch => Timing::BeforeRollover(status),
+            Rollover::Due => Timing::Awaiting(status),
+        }
+    }
+
     fn may_go(self, owner: bool, identity: Option<&str>) -> bool {
         !self.quota_blocked || owner || identity.is_some_and(|i| i.starts_with(QUOTA_PREFIX))
     }
@@ -463,7 +480,7 @@ impl Mailbox {
     ) -> Result<(Receipt, Option<i64>, Vec<Note>), String> {
         let limits = Limits {
             quota_blocked,
-            rollover: false,
+            rollover: Rollover::Off,
         };
         self.deliver_as(req, session, limits, false).await
     }
@@ -824,7 +841,7 @@ impl Mailbox {
     ) -> Result<Vec<Note>, StoreError> {
         let limits = Limits {
             quota_blocked,
-            rollover: false,
+            rollover: Rollover::Off,
         };
         self.flush_with(session, limits).await
     }
@@ -1093,7 +1110,7 @@ impl Mailbox {
         let workflow = batch_workflow(&d.text);
         let snapshot = session.snapshot();
         if !snapshot.takes_input()
-            || (limits.rollover && !snapshot.awaiting_background)
+            || (limits.rollover == Rollover::Due && !snapshot.awaiting_background)
             || !(snapshot.status == Status::Idle
                 || (workflow.is_none() && snapshot.status == Status::Working))
         {
@@ -1122,18 +1139,19 @@ impl Mailbox {
             session.refresh()
         );
         done?;
+        let timing = if workflow.is_some() {
+            Timing::Idle
+        } else {
+            Timing::Any
+        };
         let delivery = Delivery {
             expected_session: d.session_id.clone(),
             text: d.text.clone(),
-            timing: if limits.rollover {
-                Timing::Awaiting(snapshot.status)
-            } else if workflow.is_some() {
-                Timing::Idle
-            } else {
-                Timing::Any
-            },
+            timing: limits.timing(snapshot.status, timing),
             // A rollover retry can only wake an interrupted wait or follow up a quiet turn.
-            steer: !limits.rollover && workflow.is_none() && session.snapshot().streaming,
+            steer: limits.rollover != Rollover::Due
+                && workflow.is_none()
+                && session.snapshot().streaming,
             fresh: refreshed.is_ok(),
         };
         let outcome = match workflow {
@@ -1220,7 +1238,7 @@ impl Mailbox {
         }
         // A foreground turn can drain into rollover. Background work may run indefinitely;
         // keep the inbox open only for that explicit wait, rechecked at the actual write.
-        if limits.rollover && !snapshot.awaiting_background {
+        if limits.rollover == Rollover::Due && !snapshot.awaiting_background {
             return Ok(None);
         }
         // The timing matches what the snapshot showed; a change in between makes it not ready, and
@@ -1295,11 +1313,7 @@ impl Mailbox {
                 detail: None,
             },
             inbox: rows.iter().take(count).map(|r| r.id).collect(),
-            timing: if limits.rollover {
-                Timing::Awaiting(snapshot.status)
-            } else {
-                timing
-            },
+            timing: limits.timing(snapshot.status, timing),
             extra: extra.is_some() && count > rows.len(),
             early: early.is_some(),
         }))
@@ -2221,7 +2235,7 @@ mod tests {
             .unwrap();
         assert!(fake.boundary().unwrap().contains("one"));
         let limits = Limits {
-            rollover: true,
+            rollover: Rollover::Due,
             quota_blocked: false,
         };
         let (_, _, notes) = mailbox
@@ -2241,6 +2255,76 @@ mod tests {
         assert!(mailbox.waking_pending().await);
     }
 
+    /// A lone live wake races its commit; a mixed batch waits for it. In either case the
+    /// old transcript can cross the boundary while the delivery readback is in flight.
+    #[tokio::test]
+    async fn rollover_crossed_during_admission_keeps_live_input_for_the_successor() {
+        for mixed in [false, true] {
+            let (mailbox, fake, session, _dir) = box_and_session("rollover-crossing").await;
+            if mixed {
+                streaming(&fake, &session).await;
+                mailbox
+                    .admit(&Message {
+                        sender: HUB_SENDER.into(),
+                        text: "queued-note".into(),
+                        urgent: false,
+                        owner: false,
+                        identity: None,
+                        request_id: None,
+                    })
+                    .await
+                    .unwrap();
+            } else {
+                transcript(&fake, "");
+            }
+            let limits = Limits {
+                rollover: Rollover::Watch,
+                quota_blocked: false,
+            };
+            let req = owner("live-owner", Some("crossing"));
+            let reads = fake.seen("get_state").len();
+            fake.set(|s| s.hold_states = true);
+            let (result, ()) = tokio::join!(
+                mailbox.deliver_as(&req, Some(&*session), limits, true),
+                async {
+                    fake.wait_seen("get_state", reads + 1).await;
+                    std::fs::OpenOptions::new()
+                        .write(true)
+                        .open(fake.file())
+                        .unwrap()
+                        .set_len(transcript::LEAD_ROLLOVER_BYTES)
+                        .unwrap();
+                    fake.set(|s| s.hold_states = false);
+                    fake.release_states();
+                }
+            );
+            let (_, stored, _) = result.unwrap();
+            let id = stored.unwrap();
+            let receipt = mailbox.receipt(req.request_id.clone(), id).await;
+            assert_eq!(receipt.state, ReceiptState::Waiting);
+            assert!(receipt.delivery_id.is_none());
+            for command in ["prompt", "steer", "follow_up"] {
+                assert!(fake.seen(command).is_empty(), "{command}");
+            }
+
+            fake.set(|s| s.streaming = false);
+            session.refresh().await.unwrap();
+            session.close(false).await.unwrap();
+            let next = Fake::start();
+            next.set(|s| s.session_id = "0b9e7c1a-1111-4222-8333-444455556667".into());
+            let (after, _) = next.bind(spec("h2", None)).await.unwrap();
+            mailbox.flush_with(Some(&*after), limits).await.unwrap();
+            mailbox.flush_with(Some(&*after), limits).await.unwrap();
+            let receipt = mailbox.receipt(req.request_id.clone(), id).await;
+            assert_eq!(receipt.state, ReceiptState::Delivered);
+            let (again, stored) = mailbox.admit(&req).await.unwrap();
+            assert_eq!((again.state, stored), (ReceiptState::Delivered, None));
+            let entries = std::fs::read_to_string(next.file()).unwrap();
+            assert_eq!(entries.matches("live-owner").count(), 1);
+            assert_eq!(entries.matches("queued-note").count(), usize::from(mixed));
+        }
+    }
+
     /// The decision to admit a follow-up was valid, but the fresh state at the write is already
     /// settled. It must wait for the successor, even on a live relay's early-wake path.
     #[tokio::test]
@@ -2257,7 +2341,7 @@ mod tests {
         fake.wait_for(&session, |s| s.awaiting_background).await;
         fake.set(|s| s.awaiting = false);
         let limits = Limits {
-            rollover: true,
+            rollover: Rollover::Due,
             quota_blocked: false,
         };
         mailbox
@@ -2475,7 +2559,7 @@ mod tests {
 
         let (retry, after) = resumed(&fake, "h2", true).await;
         let limits = Limits {
-            rollover: true,
+            rollover: Rollover::Due,
             quota_blocked: false,
         };
         streaming(&retry, &after).await;

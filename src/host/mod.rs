@@ -191,8 +191,17 @@ pub(crate) enum Timing {
     Idle,
     Working,
     Any,
+    /// An unpinned lead below the threshold at admission must still be below it at the write.
+    BeforeRollover(Status),
     /// A lead past its rollover threshold may take input only while still waiting on background work.
     Awaiting(Status),
+}
+
+/// Check the bound local file without reading any history or following a replacement symlink.
+fn at_rollover(file: &str) -> bool {
+    std::fs::symlink_metadata(file).is_ok_and(|meta| {
+        meta.is_file() && meta.len() >= crate::omp::transcript::LEAD_ROLLOVER_BYTES
+    })
 }
 
 /// A managed Superkit workflow selected by the lead, never inferred from delivery text.
@@ -299,6 +308,7 @@ impl Delivery {
             Timing::Idle => status == Status::Idle,
             Timing::Working => status == Status::Working,
             Timing::Any => matches!(status, Status::Idle | Status::Working),
+            Timing::BeforeRollover(expected) => status == expected,
             Timing::Awaiting(expected) => awaiting && status == expected,
         };
         if !timing_ok || (workflow.is_some() && status != Status::Idle) {

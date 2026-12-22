@@ -8,7 +8,6 @@ use std::sync::atomic::Ordering;
 use super::{HUB_SENDER, Lead, Message, Phase, SessionUpdate, Snapshot, inbox};
 use crate::host::{Control, Runtime};
 use crate::log;
-use crate::omp::transcript::LEAD_ROLLOVER_BYTES;
 use crate::store::host::HANDOFF_PREFIX;
 
 /// Owed replies the handoff names, newest first.
@@ -22,12 +21,11 @@ impl<R: Runtime> Lead<R> {
         let snapshot = session.snapshot();
         inbox::Limits {
             quota_blocked: snapshot.quota_blocked.is_some(),
-            rollover: self.rollover_due(&snapshot),
+            rollover: self.rollover_policy(&snapshot),
         }
     }
 
-    /// A single metadata lookup on the bound file suffices: no history is read on the wake path.
-    fn rollover_due(&self, snapshot: &Snapshot) -> bool {
+    fn rollover_policy(&self, snapshot: &Snapshot) -> inbox::Rollover {
         let unpinned = self
             .env
             .config
@@ -35,12 +33,17 @@ impl<R: Runtime> Lead<R> {
             .lead
             .as_ref()
             .is_some_and(|lead| lead.session_id.is_none());
-        unpinned
-            && snapshot.stop.is_none()
-            && snapshot.session_file.as_deref().is_some_and(|file| {
-                std::fs::symlink_metadata(file)
-                    .is_ok_and(|meta| meta.is_file() && meta.len() >= LEAD_ROLLOVER_BYTES)
-            })
+        if !unpinned || snapshot.stop.is_some() {
+            inbox::Rollover::Off
+        } else if snapshot
+            .session_file
+            .as_deref()
+            .is_some_and(crate::host::at_rollover)
+        {
+            inbox::Rollover::Due
+        } else {
+            inbox::Rollover::Watch
+        }
     }
 
     /// A lead that was running will wake after retirement even if autostart is disabled.
@@ -50,7 +53,7 @@ impl<R: Runtime> Lead<R> {
 
     pub(super) async fn rollover_if_idle(&self) {
         let Some(first) = self.snapshot() else { return };
-        if !first.settled_idle() || !self.rollover_due(&first) {
+        if !first.settled_idle() || self.rollover_policy(&first) != inbox::Rollover::Due {
             return;
         }
         let _start = self.starting.lock().await;
@@ -63,7 +66,7 @@ impl<R: Runtime> Lead<R> {
             || !snapshot.settled_idle()
             || !snapshot.takes_input()
             || snapshot.busy().is_some()
-            || !self.rollover_due(&snapshot)
+            || self.rollover_policy(&snapshot) != inbox::Rollover::Due
         {
             return;
         }
