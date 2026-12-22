@@ -1378,6 +1378,8 @@ mod update_safety {
             for manager in ["systemctl", "launchctl"] {
                 executable(&hub.root.join("bin").join(manager), svc_ctl);
             }
+            // The user manager starts the transient unit outside systemd-run's
+            // process group. Stopping the hub ends the waiter, not the update.
             let systemd_run = format!(
                 "#!/bin/sh\nset -eu\nroot='{root}'\nout_env=\"$root/systemd-run.env\"\n\
                  printf '%s\\n' \"$@\" > \"$root/systemd-run.argv\"\n\
@@ -1400,13 +1402,12 @@ mod update_safety {
                      esac\n\
                      shift\n\
                  done\n\
-                 (\n\
-                     set +e\n\
-                     \"$@\" >> \"$log\" 2>&1\n\
+                 setsid sh -c '\n\
+                     \"$@\"\n\
                      code=$?\n\
-                     : > \"$root/unit.done\"\n\
+                     : > \"$0\"\n\
                      exit \"$code\"\n\
-                 ) < /dev/null > /dev/null 2>&1 &\n\
+                 ' \"$root/unit.done\" \"$@\" < /dev/null >> \"$log\" 2>&1 &\n\
                  wait \"$!\"\n"
             );
             executable(&hub.root.join("bin/systemd-run"), &systemd_run);
