@@ -25,6 +25,8 @@ const ASSET: &str = "cataly-windows-x64-setup.exe";
 const SETUP_MAX: u64 = 16 * 1024 * 1024;
 const SHORTCUT: &str = "Cataly.lnk";
 const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Cataly";
+// Control Panel should expose only Uninstall. Repair and updates live in Setup.
+const UNINSTALL_ONLY: [&str; 2] = ["NoModify", "NoRepair"];
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -83,11 +85,13 @@ impl Receipt {
         .map_err(|e| e.to_string())
     }
 
-    fn values(&self, version: &str, hash: &str) -> [(&'static str, String); 6] {
+    fn values(&self, version: &str, hash: &str) -> [(&'static str, String); 8] {
         let target = manager(&self.root, version);
         [
             ("CatalySetupSHA256", hash.into()),
             ("DisplayName", "Cataly".into()),
+            ("Publisher", "Cataly".into()),
+            ("URLInfoAbout", "https://cataly.dev/".into()),
             ("DisplayVersion", version.into()),
             ("DisplayIcon", format!("\"{target}\",0")),
             ("InstallLocation", self.root.clone()),
@@ -219,6 +223,13 @@ impl Desktop<'_> {
                 _ => return Err(conflict()),
             }
         }
+        for name in UNINSTALL_ONLY {
+            match key.RegQueryValueEx(Some(name)) {
+                Ok(RegistryValue::Dword(1)) => found += 1,
+                Err(co::ERROR::FILE_NOT_FOUND) => {}
+                _ => return Err(conflict()),
+            }
+        }
         if found != values {
             return Err(conflict());
         }
@@ -299,6 +310,10 @@ impl Desktop<'_> {
         }
         for (name, value) in receipt.values(version, hash) {
             key.RegSetValueEx(Some(name), RegistryValue::Sz(value))
+                .map_err(registry_error)?;
+        }
+        for name in UNINSTALL_ONLY {
+            key.RegSetValueEx(Some(name), RegistryValue::Dword(1))
                 .map_err(registry_error)?;
         }
         transaction.CommitTransaction().map_err(registry_error)?;
@@ -430,25 +445,27 @@ pub(crate) fn register_setup(repair_path: bool) -> Result<(), String> {
 }
 
 /// Never let the deferred folder deletion sweep up an unrelated executable or document.
-pub(super) fn check_bin(layout: &Layout) -> Result<(), String> {
+pub(super) fn check_bin(layout: &Layout, approve: &mut dyn FnMut(&[&str])) -> Result<(), String> {
     let bin = layout.root.join("bin");
     check_private_dir(&bin).map_err(|e| e.to_string())?;
     let receipt = read_receipt(layout)?;
     for entry in fs::read_dir(&bin).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
+        let name = name.to_str().ok_or_else(|| unrelated(&entry.path()))?;
         if name == BINARY {
+            approve(&["bin", name]);
             continue;
         }
         let expected = name
-            .to_str()
-            .and_then(|n| n.strip_prefix("cataly-setup-"))
+            .strip_prefix("cataly-setup-")
             .and_then(|n| n.strip_suffix(".exe"))
             .and_then(|v| receipt.as_ref()?.images.get(v))
             .ok_or_else(|| unrelated(&entry.path()))?;
         if hash_if_present(&entry.path(), SETUP_MAX)?.as_ref() != Some(expected) {
             return Err(foreign(&entry.path()));
         }
+        approve(&["bin", name]);
     }
     Ok(())
 }
@@ -531,7 +548,7 @@ mod tests {
         }
 
         fn remove(&self) -> Result<(), String> {
-            check_bin(&self.layout)?;
+            check_bin(&self.layout, &mut |_| {})?;
             let receipt = read_receipt(&self.layout)?.unwrap();
             self.desktop().unregister(&receipt, true)
         }
@@ -561,6 +578,16 @@ mod tests {
             assert!(matches!(
                 key.RegQueryValueEx(Some("DisplayVersion")),
                 Ok(RegistryValue::Sz(value)) if value == version
+            ));
+            for name in ["NoModify", "NoRepair"] {
+                assert!(matches!(
+                    key.RegQueryValueEx(Some(name)),
+                    Ok(RegistryValue::Dword(1))
+                ));
+            }
+            assert!(matches!(
+                key.RegQueryValueEx(Some("NoRemove")),
+                Err(co::ERROR::FILE_NOT_FOUND)
             ));
         }
     }

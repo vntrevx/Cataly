@@ -80,6 +80,20 @@ fn confirmed_uninstall_stops_only_its_hub_and_keeps_state_for_reinstall() {
 }
 
 #[test]
+fn purge_cannot_follow_overrides_to_another_installations_data() {
+    let hub = TestHub::new("[update]\ncheck = false\n");
+    let runtime = install_for_wizard(&hub);
+    let config = fs::read(hub.config_path()).unwrap();
+    let note = hub.private_file("state/cataly/owner-note", "mine");
+    let refused = remove(&hub, &runtime).arg("--purge").output().unwrap();
+    assert_eq!(refused.status.code(), Some(6), "{}", text(&refused));
+    assert_eq!(fs::read(note).unwrap(), b"mine");
+    assert_eq!(fs::read(hub.config_path()).unwrap(), config);
+    assert!(runtime.exists());
+    assert!(!hub.root.join("local/Cataly/uninstalling").exists());
+}
+
+#[test]
 fn confirmed_uninstall_refuses_a_different_image_and_an_unreachable_lock_holder() {
     let mut hub = TestHub::new("[update]\ncheck = false\n");
     let runtime = install_for_wizard(&hub);
@@ -133,7 +147,11 @@ fn confirmed_uninstall_leaves_a_running_job_alone() {
     assert!(text(&refused).contains("busy"), "{}", text(&refused));
     assert_eq!(hub.job("owner")["state"], "running");
     fs::write(hub.root.join("release"), "").unwrap();
-    hub.until(Duration::from_secs(10), || {
-        (hub.job("owner")["last_run"]["outcome"] == "succeeded").then_some(())
+    // The child exits before the probe commits its outcome and releases its running claim.
+    let finished = hub.until(Duration::from_secs(10), || {
+        let job = hub.job("owner");
+        (job["state"] != "running").then_some(job)
     });
+    assert_eq!(finished["last_run"]["exit_code"], 0, "{finished}");
+    assert_eq!(finished["last_run"]["outcome"], "fired", "{finished}");
 }

@@ -18,6 +18,7 @@ use crate::relay::http::Base;
 use crate::sys::{fs::read_private, paths::Paths};
 
 mod doctor;
+mod owned_omp;
 pub(super) mod prerequisite;
 
 pub(super) fn entry(mut args: impl Iterator<Item = OsString>) -> ExitCode {
@@ -147,11 +148,10 @@ fn omp_problem(version: Option<crate::omp::Version>) -> Option<String> {
 const OMP_DIGEST: &str = "691bdc9e554988fdaa74b6337c2f3d7873742452505c7c18a799e71667b3f4a3";
 const OMP_SIZE: u64 = 330_727_168;
 
-fn omp_location_free(local: &Path) -> bool {
-    std::fs::symlink_metadata(local).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        && local.parent().is_some_and(|dir| {
-            !dir.try_exists().unwrap_or(true) || crate::sys::fs::check_private_dir(dir).is_ok()
-        })
+pub(super) fn remove_owned_omp() -> Result<(), String> {
+    let tools = local_program("CatalyTools").map_err(|_| "Cannot locate Cataly’s tools.")?;
+    owned_omp::remove(&tools, OMP_DIGEST, OMP_SIZE)
+        .map_err(|err| format!("Cannot remove Cataly’s OMP download: {err}"))
 }
 
 pub(super) fn prepare_omp(
@@ -168,7 +168,7 @@ fn select_omp(
     resolved: Option<PathBuf>,
 ) -> Result<Option<PathBuf>, Failure> {
     // The running installer and hub do not inherit a recent user PATH change.
-    let (local, managed) = prerequisite::locations()?;
+    let local = local_program(r"omp\omp.exe")?;
     let configured = resolved.is_some();
     let candidate = if let Some(path) = resolved {
         Some(path)
@@ -205,35 +205,43 @@ fn select_omp(
         "No usable OMP was found.".to_owned()
     };
 
-    // Setup may have installed a private copy before the owner cancelled the config change.
-    // Do not run a file discovered here merely because its name looks right.
-    if candidate.as_ref() != Some(&managed) && managed.is_file() && mode.check(&managed)?.is_none()
-    {
+    // Preflight cannot change the config. Rediscover its download (or a repair) and let
+    // Apply save the absolute path. The version probe authenticates every managed copy.
+    let tools = local_program("CatalyTools")?;
+    let managed = tools.join(owned_omp::FOLDER).join("omp.exe");
+    let copies = owned_omp::copies(&tools).map_err(|err| Failure::Refused(err.to_string()))?;
+    for path in copies {
+        if candidate.as_ref() == Some(&path) || !path.is_file() || mode.check(&path)?.is_some() {
+            continue;
+        }
+        if candidate.is_none()
+            && (setting.eq_ignore_ascii_case("omp") || Path::new(setting) == path)
+        {
+            return Ok(Some(path));
+        }
         let question =
             format!("Use local OMP? {problem} Use Cataly’s verified OMP 19.6.0 instead?");
-        return Ok(mode.approve(&question)?.then_some(managed));
+        return Ok(mode.approve(&question)?.then_some(path));
     }
-    if candidate.is_none() && omp_location_free(&local) {
+    let free = owned_omp::available(&managed);
+    if candidate.is_none() && free {
         return install_omp(
             mode,
-            "Install OMP? Chat requires OMP. Download and verify OMP 19.6.0 for this Windows account (331 MB)?",
-            local,
+            "Install OMP? Chat requires OMP. Download and verify OMP 19.6.0 for Cataly (331 MB)?",
+            managed,
         );
     }
-    let destination = if omp_location_free(&managed) {
+    let destination = if free {
         managed
-    } else if matches!(mode, OmpSetup::Prepare { .. }) {
-        // A unique repair path would be orphaned until the wizard can save it.
-        return Err(Failure::Refused(
-            "No compatible OMP was found. Repair OMP in connection setup to preserve existing files."
-                .into(),
-        ));
     } else {
-        // Preserve even a damaged copy. Setup saves the new absolute path on Apply.
-        local_program(&format!(
-            r"CatalyTools\omp-{}\omp.exe",
-            crate::sys::unique_stem()
-        ))?
+        // Preserve even a damaged copy and its receipt.
+        tools
+            .join(format!(
+                "{}-{}",
+                owned_omp::FOLDER,
+                crate::sys::unique_stem()
+            ))
+            .join("omp.exe")
     };
     install_omp(
         mode,

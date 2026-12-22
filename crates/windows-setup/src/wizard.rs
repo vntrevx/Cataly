@@ -448,10 +448,10 @@ impl Wizard {
                 close,
             ),
             Stage::Removed => (
-                tr("Removal scheduled", "제거를 준비했어요"),
+                tr("Finishing removal", "제거 마무리 중"),
                 tr(
-                    "This window will close so Windows can remove the program files.\nYour settings and conversations are kept.",
-                    "프로그램 파일을 제거할 수 있도록 잠시 후 창이 닫혀요.\n설정과 대화는 그대로 남아요.",
+                    "This window will close to release the program files.\nWindows will show the result after cleanup.",
+                    "프로그램 파일을 정리할 수 있도록 잠시 후 창이 닫혀요.\n정리가 끝나면 결과를 알려 드려요.",
                 ),
                 "",
                 close,
@@ -798,11 +798,11 @@ impl Wizard {
         Ok(())
     }
 
-    fn remove(&mut self) -> win::AnyResult<()> {
+    fn remove(&mut self, purge: bool) -> win::AnyResult<()> {
         self.log.clear();
         self.screen(Stage::Removing)?;
         self.heading.hwnd().GetParent()?.SetFocus();
-        match Session::start(Mode::Remove) {
+        match Session::start(Mode::Remove { purge }) {
             Ok(session) => self.session = Some(session),
             Err(err) => self.finish_removal(Err(err.to_string()))?,
         }
@@ -1801,6 +1801,45 @@ fn confirm_recovery(window: &gui::WindowMain) -> win::SysResult<bool> {
     )? == co::DLGID::YES)
 }
 
+fn confirm_purge(window: &gui::WindowMain) -> win::SysResult<bool> {
+    Ok(window.hwnd().MessageBox(
+        tr(
+            "Permanently delete your local Cataly settings, bot tokens, conversations, files and backups? This cannot be undone. Shared OMP accounts are not removed.",
+            "이 PC의 Cataly 설정, 봇 토큰, 대화, 파일과 백업을 영구 삭제할까요? 되돌릴 수 없어요. 공유 OMP 계정은 삭제하지 않아요.",
+        ),
+        TITLE,
+        co::MB::YESNO | co::MB::DEFBUTTON2 | co::MB::ICONWARNING,
+    )? == co::DLGID::YES)
+}
+
+fn bind_maintenance(wizard: &Rc<RefCell<Wizard>>, window: &gui::WindowMain) {
+    wizard.borrow().update.on().bn_clicked({
+        let wizard = wizard.clone();
+        let window = window.clone();
+        move || {
+            let purge = {
+                let state = wizard.borrow();
+                state.stage == Stage::ConfirmRemoval && state.monitor.purge.is_checked()
+            };
+            // The modal dialog pumps window messages. Never hold a RefCell borrow across it.
+            if purge && !confirm_purge(&window)? {
+                return Ok(());
+            }
+            let mut wizard = wizard.borrow_mut();
+            match wizard.stage {
+                Stage::CodexRequired => wizard.send_answer("skip".into())?,
+                Stage::ConfirmRemoval => wizard.remove(purge)?,
+                Stage::InstallFailed => wizard.check(false)?,
+                stage if stage.can_connect() || matches!(stage, Stage::Report(_)) => {
+                    wizard.offer_install(Package::Latest)?;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    });
+}
+
 fn setup_window() -> gui::WindowMain {
     gui::WindowMain::new(gui::WindowMainOpts {
         title: TITLE,
@@ -1843,14 +1882,11 @@ fn bind_primary(wizard: &Rc<RefCell<Wizard>>, window: &gui::WindowMain) {
 pub(super) fn run(uninstall_requested: bool) -> win::AnyResult<Option<Installation>> {
     let window = setup_window();
     let wizard = Wizard::new(&window, uninstall_requested);
-    let (close, link, update) = (
-        wizard.close.clone(),
-        wizard.link.clone(),
-        wizard.update.clone(),
-    );
+    let (close, link) = (wizard.close.clone(), wizard.link.clone());
     let wizard = Rc::new(RefCell::new(wizard));
     bind_choices(&wizard);
     bind_primary(&wizard, &window);
+    bind_maintenance(&wizard, &window);
     wizard.borrow().monitor.bind(&wizard);
     close.on().bn_clicked({
         let window = window.clone();
@@ -1866,22 +1902,6 @@ pub(super) fn run(uninstall_requested: bool) -> win::AnyResult<Option<Installati
             let url = wizard.borrow().link_url().map(str::to_owned);
             if let Some(url) = url {
                 open_link(&window, &url);
-            }
-            Ok(())
-        }
-    });
-    update.on().bn_clicked({
-        let wizard = wizard.clone();
-        move || {
-            let mut wizard = wizard.borrow_mut();
-            match wizard.stage {
-                Stage::CodexRequired => wizard.send_answer("skip".into())?,
-                Stage::ConfirmRemoval => wizard.remove()?,
-                Stage::InstallFailed => wizard.check(false)?,
-                stage if stage.can_connect() || matches!(stage, Stage::Report(_)) => {
-                    wizard.offer_install(Package::Latest)?;
-                }
-                _ => {}
             }
             Ok(())
         }

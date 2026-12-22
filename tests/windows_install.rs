@@ -602,6 +602,11 @@ fn native_onboarding_saves_the_token_starts_the_hub_and_confirms_the_real_panel(
         .unwrap();
     assert!(install < first.iter().position(|s| s.starts_with("\x1eS ")).unwrap());
     assert!(!hub.root.join("local/omp/omp.exe").exists());
+    assert!(
+        !hub.root
+            .join("local/CatalyTools/omp-19.6.0/omp.exe")
+            .exists()
+    );
     assert!(first.iter().any(|line| line.starts_with("\x1eS ")));
     assert!(first.iter().any(|line| line.starts_with("\x1eP Apply")));
     assert!(
@@ -723,7 +728,8 @@ fn windows_setup_installs_only_omp_and_keeps_codex_manual() {
             .any(|s| s.contains("Downloading and verifying OMP"))
     );
     assert!(first.iter().any(|s| s.starts_with("\x1eD ")));
-    let omp = hub.root.join("local/omp/omp.exe");
+    let omp = hub.root.join("local/CatalyTools/omp-19.6.0/omp.exe");
+    assert!(!hub.root.join("local/omp/omp.exe").exists());
     let codex = hub.root.join("local/Programs/OpenAI/Codex/bin/codex.exe");
     let stamp = || std::fs::metadata(&omp).unwrap().modified().unwrap();
     let original = stamp();

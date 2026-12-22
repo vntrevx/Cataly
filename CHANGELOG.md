@@ -4,8 +4,8 @@
 
 - On Windows, sign in to ChatGPT, Claude or both in Setup and choose which account
   replies in Discord. Open Cataly from Start to go to chat, change accounts, update,
-  repair or uninstall. Removal is also available from Installed apps. Reinstalling
-  keeps your conversations and sign-ins.
+  repair or uninstall. Uninstall from Control Panel or Installed apps. Keep settings
+  and conversations for reinstall by default, or confirm their permanent removal.
 
 - On Windows, repeated chat and automatic updates can start while the hub is
   still reading `update.log`. A late result stays with the previous update.

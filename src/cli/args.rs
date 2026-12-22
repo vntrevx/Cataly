@@ -138,10 +138,14 @@ pub(crate) const COMMANDS: [Spec; 45] = [
     Spec {
         path: &["uninstall"],
         args: &[],
-        flags: if cfg!(windows) { &["--stop"] } else { &[] },
+        flags: if cfg!(windows) {
+            &["--stop", "--purge"]
+        } else {
+            &[]
+        },
         values: &["--prefix"],
         summary: if cfg!(windows) {
-            "remove Cataly and keep config and state; --stop asks this native installation's hub to stop first (never forces a busy session; cannot combine with --prefix)"
+            "remove Cataly; --stop asks this installation to shut down safely (no --prefix); --stop --purge also deletes default local settings, secrets and history permanently"
         } else {
             "remove the program folder and both links; config and state are kept"
         },
@@ -538,6 +542,10 @@ fn invocation(words: Vec<String>) -> Result<Invocation, String> {
     if parsed.flag("--stop") && parsed.value("--prefix").is_some() {
         return Err("run uninstall --stop from the installed command, without --prefix".into());
     }
+    #[cfg(windows)]
+    if parsed.flag("--purge") && !parsed.flag("--stop") {
+        return Err("uninstall --purge requires --stop on the installed Windows command".into());
+    }
     Ok(Invocation::Run(parsed))
 }
 
@@ -633,6 +641,13 @@ mod tests {
             (&["job", "run", "a", "b"][..], "unexpected argument 'b'"),
             (&["status", "--verbose"][..], "unknown flag --verbose"),
             (&["uninstall", "--force"][..], "unknown flag --force"),
+            #[cfg(windows)]
+            (&["uninstall", "--purge"][..], "requires --stop"),
+            #[cfg(windows)]
+            (
+                &["uninstall", "--stop", "--purge", "--prefix", "other"][..],
+                "without --prefix",
+            ),
             #[cfg(unix)]
             (&["uninstall", "--stop"][..], "unknown flag --stop"),
             #[cfg(windows)]

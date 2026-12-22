@@ -1430,8 +1430,8 @@ async fn uninstall(p: &Parsed, paths: &Paths) -> Outcome {
         return Outcome::Held("the hub is running; stop it first".into());
     }
     #[cfg(windows)]
-    let _no_start = if l.package.is_none() {
-        match exclude_hub(&l, paths, p.flag("--stop")).await {
+    let no_start = if l.package.is_none() {
+        match exclude_hub(&l, paths, p).await {
             Ok(guards) => Some(guards),
             Err(outcome) => return outcome,
         }
@@ -1453,15 +1453,26 @@ async fn uninstall(p: &Parsed, paths: &Paths) -> Outcome {
     };
     #[cfg(windows)]
     let removed = {
-        let removed = layout_ops::remove_all(&l);
+        let purge = p.flag("--purge").then_some(paths);
+        if purge.is_some()
+            && let Err(e) = super::windows_onboarding::remove_owned_omp()
+        {
+            return Outcome::NeedsAttention(e);
+        }
+        let removed = layout_ops::remove_all(&l, purge, || drop(no_start));
         drop(lock);
         removed
     };
     match removed {
         #[cfg(windows)]
         Ok(()) => Outcome::Done(format!(
-            "Windows program folder {} scheduled for removal after Cataly exits; config and state are kept",
-            l.root.display()
+            "Windows program folder {} scheduled for removal after Cataly exits; {}",
+            l.root.display(),
+            if p.flag("--purge") {
+                "default local data removed"
+            } else {
+                "config and state are kept"
+            }
         )),
         #[cfg(unix)]
         Ok(()) => Outcome::Done(format!(
@@ -1473,7 +1484,7 @@ async fn uninstall(p: &Parsed, paths: &Paths) -> Outcome {
 }
 
 #[cfg(windows)]
-fn check_uninstaller(layout: &Layout) -> Result<(), String> {
+fn check_uninstaller(layout: &Layout, purge: Option<&Paths>) -> Result<(), String> {
     let canonical = |path: &Path| path.canonicalize().map_err(|e| e.to_string());
     let installed = layout.binary_of(release::VERSION);
     if layout.current_version().as_deref() != Some(release::VERSION)
@@ -1481,7 +1492,7 @@ fn check_uninstaller(layout: &Layout) -> Result<(), String> {
     {
         return Err("run uninstall --stop from the active native installation".into());
     }
-    layout_ops::preflight_remove(layout)
+    layout_ops::preflight_remove(layout, purge)
 }
 
 /// Keep a manual start out until removal publishes the tombstone. For a confirmed stop,
@@ -1490,10 +1501,12 @@ fn check_uninstaller(layout: &Layout) -> Result<(), String> {
 async fn exclude_hub<'a>(
     layout: &'a Layout,
     paths: &Paths,
-    stop: bool,
+    request: &Parsed,
 ) -> Result<(HubLock, Option<crate::sys::service::StartupGuard<'a>>), Outcome> {
+    let stop = request.flag("--stop");
     let startup = if stop {
-        check_uninstaller(layout).map_err(Outcome::Held)?;
+        check_uninstaller(layout, request.flag("--purge").then_some(paths))
+            .map_err(Outcome::Held)?;
         let guard = crate::sys::service::StartupGuard::for_removal(layout, paths);
         Some(guard.map_err(Outcome::Held)?)
     } else {

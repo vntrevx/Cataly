@@ -194,9 +194,11 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 34. Outcomes are distinct exit statuses: done; held (nothing changed, reason given); switched back (the system is as
     before); needs attention (state differs from both before and after). Messages never contain secrets.
 35. Uninstall removes the command link, the extension link and the program folder, and stops a user service it
-    created. It preserves configuration, state, sessions and OMP. It is held while the daemon runs,
-    unless the Windows owner explicitly requests an orderly stop with removal. Busy work is not
-    interrupted. Remove only this installation's Start menu and Installed apps entries. Reinstallation
+    created. It preserves configuration, state, sessions and OMP by default. It is held while the
+    daemon runs, unless the Windows owner explicitly requests an orderly stop with removal. Busy
+    work is not interrupted. Control Panel and Installed apps open the same per-user confirmation.
+    Delete local data and the installer's own private OMP copy only on a separate, explicit request.
+    Refuse redirected or nonstandard data roots. Never remove shared OMP logins. Reinstallation
     detects saved settings and checks them before offering to start again.
 
 ### E. Update notice (IR-21, IR-22)

@@ -20,7 +20,7 @@ pub(super) enum Mode {
     Connect { sign_in: bool },
     Diagnose,
     Recover,
-    Remove,
+    Remove { purge: bool },
 }
 
 const PORTAL: &str = "https://discord.com/developers/applications";
@@ -150,6 +150,7 @@ fn local() -> Result<PathBuf, String> {
 // and the managed copy's pinned digest before using a program.
 fn omp_found(local: &Path) -> bool {
     local.join(r"omp\omp.exe").is_file()
+        || local.join(r"CatalyTools\omp-19.6.0\omp.exe").is_file()
         || env::var_os("PATH").is_some_and(|paths| {
             env::split_paths(&paths)
                 .filter(|dir| dir.is_absolute())
@@ -252,8 +253,13 @@ impl Runtime {
         // The stable bin facade can be from a release that does not hide its child console.
         // Keep the private release pointer, the executable and its parents pinned through spawn.
         let mut command = Command::new(&executable);
-        if mode == Mode::Remove {
-            command.args(["uninstall", "--stop"]);
+        if let Mode::Remove { purge } = mode {
+            command
+                .args(["uninstall", "--stop"])
+                .env("CATALY_SETUP_REMOVAL", "1");
+            if purge {
+                command.arg("--purge");
+            }
         } else {
             command
                 .arg("--internal-windows-onboarding")
@@ -280,7 +286,7 @@ impl Runtime {
                     command.arg("--start-at-sign-in");
                 }
             }
-            Mode::Remove => {}
+            Mode::Remove { .. } => {}
         }
         if deadline.is_some_and(|end| Instant::now() >= end) {
             return Err(TIMEOUT.into());
@@ -372,7 +378,7 @@ fn launch(
     let deadline = match mode {
         Mode::Diagnose => Some(Instant::now() + DIAGNOSE_LIMIT),
         Mode::Recover => Some(Instant::now() + RECOVER_LIMIT),
-        Mode::Remove => Some(Instant::now() + REMOVE_LIMIT),
+        Mode::Remove { .. } => Some(Instant::now() + REMOVE_LIMIT),
         Mode::Connect { .. } => None, // A person can take as long as needed at a prompt.
     };
     if mode == Mode::Diagnose {
@@ -398,7 +404,8 @@ fn launch(
         let _ = events.send(Event::Report(Report::Retiring));
         return Ok(());
     }
-    let runtime = Runtime::open(mode == Mode::Remove)?;
+    let removing = matches!(mode, Mode::Remove { .. });
+    let runtime = Runtime::open(removing)?;
     let version = (mode == Mode::Diagnose).then(|| runtime.receipt.version.clone());
     let reader = |protocol| {
         let events = events.clone();
@@ -409,7 +416,7 @@ fn launch(
         })
         .map_err(|err| format!("Cannot read Cataly's output: {err}"))
     };
-    let (stdout, progress) = reader(mode != Mode::Remove)?;
+    let (stdout, progress) = reader(!removing)?;
     let (stderr, errors) = reader(false)?;
     // Report the version only after the binary matched its receipt and started.
     let mut child = runtime.spawn(mode, stdout, stderr, deadline)?;
@@ -421,7 +428,7 @@ fn launch(
     errors.finish()?;
     if status.success() {
         Ok(())
-    } else if mode == Mode::Remove {
+    } else if removing {
         Err(format!("Cataly could not finish removal ({status})."))
     } else if mode == Mode::Diagnose && status.code() == Some(2) {
         let _ = events.send(Event::Report(Report::Legacy));

@@ -211,11 +211,15 @@ Start at sign-in is preselected on a fresh install. Choose **Get latest version*
 latest stable release. A running hub restarts on the new release with your settings.
 For an older installation without a Start menu shortcut, download the latest Setup and update.
 
-**Uninstall and reinstall:** Open **Cataly → Uninstall** from Start or select **Cataly**
-in **Settings → Apps → Installed apps** and confirm removal. Finish active work first.
-Windows removes the program files after exit. Your settings, conversations, OMP and account
-sign-ins stay on this PC. Reopen the download to reinstall. Setup will check your saved
-configuration and offer recovery before restarting chat.
+**Uninstall and reinstall:** Choose **Control Panel → Programs and Features → Cataly →
+Uninstall**. Start → Cataly → Uninstall and Settings → Apps → Installed apps open the same
+confirmation. Finish active work first. Windows reports the result after the window closes.
+
+- By default, removal cleans up the program, shortcut, sign-in startup, and the Path and
+  bridge entries Cataly owns. Reopen the download to reinstall with your saved data.
+- To also delete the default local settings, tokens, conversations, files, backups and
+  Cataly's private OMP download, check the box and confirm again. **This is permanent.**
+  Setup leaves independently installed OMP, shared sign-ins and Discord server content alone.
 
 New local sessions run
 headless by default. To watch them in Tern, open Tern and set `runtime = "tern"` under
