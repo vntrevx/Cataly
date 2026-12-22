@@ -43,7 +43,8 @@ try {
     $env:CATALY_SETUP_ARGUMENTS = $options
     $env:CATALY_SETUP_FIXTURE_BOOTSTRAP = $bootstrap
     & cargo build --locked --release --package cataly-windows-setup --manifest-path (Join-Path $root 'Cargo.toml') `
-        --target x86_64-pc-windows-msvc --target-dir $target | Out-Host
+        --target x86_64-pc-windows-msvc --target-dir $target `
+        --config "target.x86_64-pc-windows-msvc.rustflags=['-Ctarget-feature=+crt-static']" | Out-Host
     if ($LASTEXITCODE -ne 0) { throw 'The native x64 Setup build failed.' }
     $out = [IO.Path]::GetFullPath($OutputDirectory, $PWD.ProviderPath)
     [void][IO.Directory]::CreateDirectory($out)

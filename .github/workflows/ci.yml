@@ -273,7 +273,7 @@ jobs:
         shell: powershell
         run: &parse-powershell |
           $ErrorActionPreference = 'Stop'
-          foreach ($file in @('install.ps1', 'scripts/build-windows-setup.ps1', 'scripts/windows-smoke.ps1')) {
+          foreach ($file in @('install.ps1', 'scripts/build-windows-setup.ps1', 'scripts/windows-smoke.ps1', 'scripts/check-windows-runtime.ps1')) {
             $tokens = $null
             $errors = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file).Path, [ref]$tokens, [ref]$errors)

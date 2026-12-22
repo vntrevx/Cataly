@@ -622,47 +622,54 @@ async fn stop_hub_within(
     margin: Duration,
     say: Say,
 ) -> Result<(), String> {
-    let mut deadline = Instant::now() + wait;
+    let deadline = Instant::now() + wait;
     let mut said = String::new();
-    let mut voice = None;
     loop {
-        let answer = Client::connect(&paths.socket)
-            .and_then(|mut c| c.call(method::HUB_STOP, json!({}), Duration::from_secs(5)));
-        match answer {
-            Ok(reply) => {
-                // An older hub answers `null`: no bound beyond `wait`.
-                let stopping: crate::proto::Stopping =
-                    serde_json::from_value(reply).unwrap_or_default();
-                if let Some(seconds) = stopping.voice_wind_down_s {
-                    out::line(&say.voice_winding_down(seconds));
-                    deadline = deadline.max(Instant::now() + Duration::from_secs(seconds) + margin);
-                    voice = Some(seconds);
-                }
-                break;
-            }
-            Err(ClientError::NoHub) => break,
-            // No answer: the hub may have accepted and ended before its answer was read. Only its
-            // end, seen in time, shows that it stopped.
-            Err(e @ (ClientError::Closed | ClientError::Io(_))) => {
-                return if ended_by(paths, deadline).await {
-                    Ok(())
-                } else {
-                    Err(say.hub_did_not_stop(&e.to_string()))
-                };
-            }
-            Err(ClientError::Remote(body)) => {
-                let busy = body.message.trim_start_matches("busy: ").to_string();
-                if Instant::now() >= deadline {
-                    return Err(say.busy_held(&busy));
-                }
-                if busy != said {
-                    out::line(&say.busy_waiting(&busy));
-                    said = busy;
-                }
-            }
-            Err(e) => return Err(say.hub_did_not_stop(&e.to_string())),
+        let answer = Client::connect(&paths.socket).and_then(|mut c| ask_stop(&mut c));
+        let Err(ClientError::Remote(body)) = answer else {
+            return finish_stop(paths, answer, deadline, margin, say).await;
+        };
+        let busy = body.message.trim_start_matches("busy: ");
+        if Instant::now() >= deadline {
+            return Err(say.busy_held(busy));
+        }
+        if busy != said {
+            out::line(&say.busy_waiting(busy));
+            busy.clone_into(&mut said);
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+fn ask_stop(client: &mut Client) -> Result<crate::proto::Stopping, ClientError> {
+    let reply = client.call(method::HUB_STOP, json!({}), Duration::from_secs(5))?;
+    // An older hub answers `null`: no additional wind-down bound.
+    Ok(serde_json::from_value(reply).unwrap_or_default())
+}
+
+async fn finish_stop(
+    paths: &Paths,
+    answer: Result<crate::proto::Stopping, ClientError>,
+    mut deadline: Instant,
+    margin: Duration,
+    say: Say,
+) -> Result<(), String> {
+    let voice = match answer {
+        Ok(stop) => stop.voice_wind_down_s,
+        Err(ClientError::NoHub) => None,
+        // A hub may end before the answer can be read. Only its end proves it stopped.
+        Err(e @ (ClientError::Closed | ClientError::Io(_))) => {
+            return if ended_by(paths, deadline).await {
+                Ok(())
+            } else {
+                Err(say.hub_did_not_stop(&e.to_string()))
+            };
+        }
+        Err(e) => return Err(say.hub_did_not_stop(&e.to_string())),
+    };
+    if let Some(seconds) = voice {
+        out::line(&say.voice_winding_down(seconds));
+        deadline = deadline.max(Instant::now() + Duration::from_secs(seconds) + margin);
     }
     if ended_by(paths, deadline).await {
         return Ok(());
@@ -1407,6 +1414,10 @@ async fn uninstall(p: &Parsed, paths: &Paths) -> Outcome {
         Ok(l) => l,
         Err(e) => return Outcome::Held(e),
     };
+    #[cfg(windows)]
+    if p.flag("--stop") && (l.package.is_some() || !l.installed()) {
+        return Outcome::Held("--stop requires a native Windows installation".into());
+    }
     let lock = match take_lock(&l, Say(Language::English)) {
         Ok(g) => g,
         Err(o) => return o,
@@ -1415,27 +1426,21 @@ async fn uninstall(p: &Parsed, paths: &Paths) -> Outcome {
     if let Err(e) = program_separate(&l, paths) {
         return Outcome::Held(e);
     }
-    if hub_version(paths).is_some() || (cfg!(windows) && !hub_gone(paths)) {
+    if !p.flag("--stop") && (hub_version(paths).is_some() || (cfg!(windows) && !hub_gone(paths))) {
         return Outcome::Held("the hub is running; stop it first".into());
     }
     #[cfg(windows)]
     let _no_start = if l.package.is_none() {
-        // A starting hub takes this same lock before serving. Keep it until the native
-        // uninstall has published its tombstone, which any later start is required to check.
-        if let Err(e) = crate::sys::fs::ensure_private_dir(&paths.state_dir) {
-            return Outcome::Held(e.to_string());
-        }
-        match lock::acquire(&paths.lock_file()) {
-            Ok(LockOutcome::Acquired(held)) => Some(held),
-            Ok(LockOutcome::Held { .. }) => {
-                return Outcome::Held("the hub is starting; stop it first".into());
-            }
-            Err(e) => return Outcome::Held(e.to_string()),
+        match exclude_hub(&l, paths, p.flag("--stop")).await {
+            Ok(guards) => Some(guards),
+            Err(outcome) => return outcome,
         }
     } else {
         None
     };
-    if let Err(e) = crate::sys::service::disable(&l).await {
+    if (cfg!(unix) || l.package.is_some())
+        && let Err(e) = crate::sys::service::disable(&l).await
+    {
         return Outcome::Held(e);
     }
     if let Some(package) = &l.package {
@@ -1465,6 +1470,120 @@ async fn uninstall(p: &Parsed, paths: &Paths) -> Outcome {
         )),
         Err(e) => Outcome::NeedsAttention(e),
     }
+}
+
+#[cfg(windows)]
+fn check_uninstaller(layout: &Layout) -> Result<(), String> {
+    let canonical = |path: &Path| path.canonicalize().map_err(|e| e.to_string());
+    let installed = layout.binary_of(release::VERSION);
+    if layout.current_version().as_deref() != Some(release::VERSION)
+        || canonical(&layout_ops::running_exe()?)? != canonical(&installed)?
+    {
+        return Err("run uninstall --stop from the active native installation".into());
+    }
+    layout_ops::preflight_remove(layout)
+}
+
+/// Keep a manual start out until removal publishes the tombstone. For a confirmed stop,
+/// also exclude sign-in, service enable and failure recovery across the entire operation.
+#[cfg(windows)]
+async fn exclude_hub<'a>(
+    layout: &'a Layout,
+    paths: &Paths,
+    stop: bool,
+) -> Result<(HubLock, Option<crate::sys::service::StartupGuard<'a>>), Outcome> {
+    let startup = if stop {
+        check_uninstaller(layout).map_err(Outcome::Held)?;
+        let guard = crate::sys::service::StartupGuard::for_removal(layout, paths);
+        Some(guard.map_err(Outcome::Held)?)
+    } else {
+        None
+    };
+    let stopped = stop && stop_installed_hub(layout, paths).await?;
+    if !stopped {
+        crate::sys::fs::ensure_private_dir(&paths.state_dir)
+            .map_err(|e| Outcome::Held(e.to_string()))?;
+    }
+    let failed = |why| {
+        if stopped {
+            Outcome::NeedsAttention(format!("the hub stopped; retry uninstall: {why}"))
+        } else {
+            Outcome::Held(why)
+        }
+    };
+    let LockOutcome::Acquired(held) =
+        lock::acquire(&paths.lock_file()).map_err(|e| failed(e.to_string()))?
+    else {
+        return Err(failed("the hub is starting; stop it first".into()));
+    };
+    if let Some(guard) = &startup {
+        guard.disable().map_err(failed)?;
+    } else {
+        crate::sys::service::disable(layout).await.map_err(failed)?;
+    }
+    Ok((held, startup))
+}
+
+/// Authorize and stop over the same pipe. Unlike an update, a busy refusal ends this
+/// removal immediately; never reconnect and ask a replacement hub to stop.
+#[cfg(windows)]
+async fn stop_installed_hub(layout: &Layout, paths: &Paths) -> Result<bool, Outcome> {
+    let refused = |e: ClientError| Outcome::Held(e.to_string());
+    let mut client = match Client::connect(&paths.socket) {
+        Ok(client) => client,
+        Err(ClientError::NoHub) => return Ok(false),
+        Err(e) => return Err(refused(e)),
+    };
+    let caller = client
+        .call(method::WHOAMI, json!({}), HUB_ANSWER)
+        .map_err(refused)?;
+    if caller.get("role").and_then(serde_json::Value::as_str) != Some("owner") {
+        return Err(Outcome::Held("only the owner may uninstall Cataly".into()));
+    }
+    let reply = client
+        .call(method::STATUS, json!({}), HUB_ANSWER)
+        .map_err(refused)?;
+    let hub: Status = serde_json::from_value(reply).map_err(|e| Outcome::Held(e.to_string()))?;
+    let state = crate::sys::fs::canonical_private_directory(&paths.state_dir)
+        .map_err(|e| Outcome::Held(e.to_string()))?;
+    if Path::new(&hub.state_dir) != state
+        || Path::new(&hub.config_file) != paths.config_file
+        || Path::new(&hub.socket) != paths.socket
+        || !lock::is_held(&paths.lock_file()).map_err(|e| Outcome::Held(e.to_string()))?
+    {
+        return Err(Outcome::Held(
+            "the hub uses different settings or state".into(),
+        ));
+    }
+    // An update with --no-restart can leave a previous release running.
+    let record = layout
+        .record(&hub.version)
+        .filter(|record| record.target == release::TARGET)
+        .ok_or_else(|| Outcome::Held("the running hub is not installed here".into()))?;
+    layout_ops::verify_files(layout, &record).map_err(Outcome::Held)?;
+    crate::sys::service::hub_identity(hub.pid, &layout.binary_of(&record.version))
+        .map_err(Outcome::Held)?;
+    if hub.jobs_running != 0 {
+        return Err(Outcome::Held(
+            "busy: wait for running jobs to finish".into(),
+        ));
+    }
+    let deadline = Instant::now() + STOP_WAIT;
+    let answer = match ask_stop(&mut client) {
+        Err(ClientError::Remote(body)) => return Err(Outcome::Held(body.message)),
+        // Even an unexpected reply cannot turn Setup's bounded stop into an indefinite wait.
+        Ok(stop) if stop.voice_wind_down_s.is_some_and(|seconds| seconds > 90) => {
+            return Err(Outcome::NeedsAttention(
+                "the hub needs longer to stop; retry uninstall after it exits".into(),
+            ));
+        }
+        answer => answer,
+    };
+    drop(client);
+    finish_stop(paths, answer, deadline, END_MARGIN, Say(Language::English))
+        .await
+        .map_err(Outcome::NeedsAttention)?;
+    Ok(true)
 }
 
 #[cfg(windows)]

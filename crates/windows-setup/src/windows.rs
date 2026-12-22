@@ -26,6 +26,7 @@ const ARGUMENTS: Option<&str> = option_env!("CATALY_SETUP_ARGUMENTS");
 const FIXTURE: bool = option_env!("CATALY_SETUP_FIXTURE_BOOTSTRAP").is_some();
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DRIVER: &str = "try {
+    if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { exit 125 }
     $source = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8)
     $ErrorActionPreference = 'Stop'
     & ([ScriptBlock]::Create($source.ReadToEnd()))
@@ -49,6 +50,9 @@ fn wait_install(child: &mut Child, deadline: Instant) -> Result<ExitStatus, Stri
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.code() == Some(124) => return Err(TIMEOUT.into()),
+            Ok(Some(status)) if status.code() == Some(125) => {
+                return Err("Windows policy restricts PowerShell. Ask your administrator to allow Cataly Setup.\nWindows 정책에 따라 PowerShell이 제한되어 있어요. 관리자에게 Cataly 설치 허용을 요청하세요.".into());
+            }
             Ok(Some(status)) => return Ok(status),
             Ok(None) if Instant::now() < deadline => thread::sleep(POLL),
             _ => {
@@ -104,14 +108,46 @@ fn capture_output(mut input: impl BufRead, progress: &Sender<Progress>) -> io::R
     }
 }
 
-fn install(progress: Option<Sender<Progress>>, prepare_omp: bool) -> Installation {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Package {
+    Tagged,
+    Latest,
+    Repair,
+}
+
+impl Package {
+    fn arguments(self, embedded: &str, installed: Option<&str>) -> Result<String, String> {
+        let mut args = match self {
+            Self::Tagged => embedded.to_owned(),
+            // Use the bootstrap's stable-release selection, not the Start menu copy's build tag.
+            Self::Latest => String::new(),
+            Self::Repair => {
+                let version = installed
+                    .and_then(|name| onboarding::release_name(name.as_bytes()))
+                    .ok_or("The installed version changed. Reopen Setup to check it again.")?;
+                format!("-Tag 'v{}'", version.trim_start_matches('v'))
+            }
+        };
+        if installed.is_some() {
+            args.push_str(" -Update");
+        }
+        args.push_str(" -RegisterSetup");
+        Ok(args)
+    }
+}
+
+fn install(
+    progress: Option<Sender<Progress>>,
+    prepare_omp: bool,
+    package: Package,
+) -> Installation {
     let deadline = Instant::now() + INSTALL_LIMIT;
-    let arguments =
+    let embedded =
         ARGUMENTS.ok_or("This Setup does not have a release tag. Download a released copy.")?;
-    let update = if !FIXTURE && onboarding::installed_version().is_some() {
-        " -Update"
+    let arguments = if FIXTURE {
+        embedded.to_owned()
     } else {
-        ""
+        package.arguments(embedded, onboarding::installed_version().as_deref())?
     };
     let system = PathBuf::from(
         win::GetSystemDirectory()
@@ -165,7 +201,7 @@ fn install(progress: Option<Sender<Progress>>, prepare_omp: bool) -> Installatio
                 .and_then(|mut input| {
                     writeln!(
                         input,
-                        "& {{\n{}\n}} {arguments}{update}{options}",
+                        "& {{\n{}\n}} {arguments}{options}",
                         BOOTSTRAP.trim_start_matches('\u{feff}')
                     )
                 });
@@ -200,18 +236,19 @@ fn install(progress: Option<Sender<Progress>>, prepare_omp: bool) -> Installatio
 
 pub(super) fn run() -> ExitCode {
     let mut args = env::args_os().skip(1);
-    let silent = match args.next() {
-        None => false,
-        Some(arg) if arg.eq_ignore_ascii_case("/silent") && args.next().is_none() => true,
-        Some(_) => return ExitCode::FAILURE,
+    let (silent, uninstall) = match (args.next(), args.next()) {
+        (None, None) => (false, false),
+        (Some(arg), None) if arg.eq_ignore_ascii_case("/silent") => (true, false),
+        (Some(arg), None) if !FIXTURE && arg.eq_ignore_ascii_case("/uninstall") => (false, true),
+        _ => return ExitCode::FAILURE,
     };
     let result =
         if win::GetNativeSystemInfo().wProcessorArchitecture != co::PROCESSOR_ARCHITECTURE::AMD64 {
             Err("Cataly Setup requires x64 Windows.".into())
         } else if silent {
-            install(None, false)
+            install(None, false, Package::Tagged)
         } else {
-            match wizard::run() {
+            match wizard::run(uninstall) {
                 Ok(Some(Err(_))) => return ExitCode::FAILURE,
                 Ok(Some(result)) => result,
                 Ok(None) => return ExitCode::from(2),
@@ -249,6 +286,30 @@ pub(super) fn run() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_setup_updates_past_its_tag_but_repair_uses_the_installed_version() {
+        let old = "-Tag 'v0.2.32'";
+        let installed = Some("0.3.2");
+        assert_eq!(
+            Package::Latest.arguments(old, installed).unwrap().trim(),
+            "-Update -RegisterSetup"
+        );
+        assert_eq!(
+            Package::Repair.arguments(old, installed).unwrap(),
+            "-Tag 'v0.3.2' -Update -RegisterSetup"
+        );
+        assert_eq!(
+            Package::Tagged.arguments(old, None).unwrap(),
+            "-Tag 'v0.2.32' -RegisterSetup"
+        );
+        assert!(Package::Repair.arguments(old, None).is_err());
+        assert!(
+            Package::Repair
+                .arguments(old, Some("1.2.3' -From 'X"))
+                .is_err()
+        );
+    }
 
     #[test]
     fn fragmented_progress_is_separate_from_installer_output() -> io::Result<()> {

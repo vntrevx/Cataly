@@ -170,11 +170,10 @@ If a headless session needs Accessibility or Screen Recording, macOS checks Bun'
 You can run `cataly hub` in your terminal without installing the service.
 
 **Windows:** [Download Cataly Setup](https://github.com/vntrevx/Cataly/releases/latest/download/cataly-windows-x64-setup.exe), double-click it,
-and choose **Install**, then **Connect Discord**. The wizard helps you connect your bot, starts
-Cataly in the background, and offers **Open Discord Panel** once it sees the panel in your
-server. If you skip Discord, open Cataly Setup again when you're ready. Start at sign-in is
-optional. Setup installs just for your Windows account and adds `cataly` to your user `Path`.
-No WSL, administrator account, npm, or PowerShell commands are needed.
+and choose **Install**, then **Connect accounts**. This one download gets the files it needs online.
+You don't need administrator rights, WSL, Git, Node.js, npm or terminal commands. Setup installs
+for your Windows account, adds `cataly` to your user `Path` and puts **Cataly** in the Start menu.
+Open it there to continue later, manage the installation or open your Discord chat.
 
 For scripted installs, use `npm install --global cataly` or the release's `install.ps1`:
 
@@ -189,12 +188,12 @@ Installation progress counts completed steps; the OMP download reports bytes rec
 After 30 seconds without progress, Setup shows how long it has been since the last update.
 If Setup asks you to change an incompatible OMP, apply your choice and reopen Setup to update.
 If installation or recovery times out, wait before reopening Setup: work may still be running.
-For chat, click **Use my OMP default** to keep the model shown, or click a service card
-such as **Claude (Anthropic)** to choose a model for an account linked to OMP. If you don't
-see the option you want, check the next page for more cards. OMP keeps your login and
-manages multiple accounts for the same provider. API accounts can incur separate charges.
-Click **Sign in to ChatGPT** to sign in through your browser, or **Discord panel only**
-to set up the panel without chat.
+Choose **Sign in to ChatGPT** or **Sign in to Claude** and approve in your browser.
+If Claude doesn't return automatically, paste the final redirect URL or authorization code
+in the hidden field, never your password. To link both accounts, sign in to the other service
+before selecting a connected account and a model for Discord. OMP keeps your sign-ins.
+API accounts can incur separate charges. You can also choose **Use my OMP default** or
+**Discord panel only** to set up the panel without chat.
 After **Apply**, check chat separately from the panel. Send messages in the home channel
 (usually `#cataly`). Starting stopped chat can process waiting messages.
 
@@ -202,19 +201,28 @@ If Cataly stops responding, reopen Setup for a read-only check of the installed 
 and chat. Update older versions that don't support diagnostics first. Confirm **Recover**
 to restore a missing bridge, apply saved settings and resume Cataly and chat as needed,
 then check the result. This may process waiting messages and use your account.
-Setup does not force-stop a busy or unresponsive hub. For installation damage, choose
-**Install / Update**, even for the same version. Keep `CatalyData` and its secrets.
+Setup does not force-stop a busy or unresponsive hub. Choose **Repair files** to download
+the same version again, or **Repair install** if the installed version can't be verified.
+Keep `CatalyData` and its secrets.
 If a `current` folder conflict remains, check only that folder as directed. A downloaded binary
 alone is not a signed release folder; if `SHA256SUMS` is missing, use the Setup download above.
 
-Start at sign-in is preselected on a fresh install. Open
-the latest Setup and choose **Update** to restart a running hub on the new release and keep
-your settings. New local sessions run
+Start at sign-in is preselected on a fresh install. Choose **Get latest version** for the
+latest stable release. A running hub restarts on the new release with your settings.
+For an older installation without a Start menu shortcut, download the latest Setup and update.
+
+**Uninstall and reinstall:** Open **Cataly → Uninstall** from Start or select **Cataly**
+in **Settings → Apps → Installed apps** and confirm removal. Finish active work first.
+Windows removes the program files after exit. Your settings, conversations, OMP and account
+sign-ins stay on this PC. Reopen the download to reinstall. Setup will check your saved
+configuration and offer recovery before restarting chat.
+
+New local sessions run
 headless by default. To watch them in Tern, open Tern and set `runtime = "tern"` under
 `[sessions]`. If `tern.exe` is not on the hub's `Path`, set `tern` to its absolute path
 in that section. Windows SSH workers support both checkouts and isolated empty workspaces.
 
-For optional voice calls, choose a provider during **Connect Discord**, a channel and a
+For optional voice calls, choose a provider during **Connect accounts**, a channel and a
 daily minute limit. The default keeps the current settings. Choose **Off** to disable calls.
 OpenAI and Gemini bill your API key: enter it in the masked field and set a daily USD limit.
 **Codex subscription** needs a ChatGPT account with voice access. Install the

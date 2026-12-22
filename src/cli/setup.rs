@@ -57,6 +57,29 @@ const JOBS: [&str; 2] = ["health", "pressure"];
 /// How long one question waits for its answer.
 const ANSWER_WAIT: Duration = Duration::from_mins(30);
 
+/// Only OMP's subscription logins, never the corresponding API providers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChatAccount {
+    ChatGpt,
+    Claude,
+}
+
+impl ChatAccount {
+    pub(super) fn provider(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "openai-codex",
+            Self::Claude => "anthropic",
+        }
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "ChatGPT",
+            Self::Claude => "Claude",
+        }
+    }
+}
+
 /// The owner's terminal. Answers are read on their own thread, so every wait for one is bounded.
 pub(super) struct Terminal {
     lines: mpsc::Receiver<String>,
@@ -101,13 +124,27 @@ impl Terminal {
         }
     }
 
+    /// Also wake on a line while an OMP browser callback races a manual answer. Never
+    /// leave a blocked reader behind to swallow the answer to the next question.
+    #[cfg(windows)]
+    pub(super) async fn wizard_answer(&self) -> Option<String> {
+        let mut input = self.wizard.clone()?;
+        loop {
+            match self.lines.try_recv() {
+                Ok(answer) => return Some(answer),
+                Err(mpsc::TryRecvError::Disconnected) => return None,
+                Err(mpsc::TryRecvError::Empty) => input.changed().await.ok()?,
+            }
+        }
+    }
+
     fn reader(#[cfg(windows)] wizard: bool) -> Self {
         let stdin = std::io::stdin();
         let (tx, lines) = mpsc::channel();
         #[cfg(windows)]
         let (read, requests) = mpsc::channel();
         #[cfg(windows)]
-        let (notify_closed, closed) = wizard.then(|| watch::channel(false)).unzip();
+        let (notify, closed) = wizard.then(|| watch::channel(false)).unzip();
         std::thread::spawn(move || {
             let input = stdin.lock().lines();
             // A Windows console read must start after the prompt sets its echo mode.
@@ -126,10 +163,14 @@ impl Terminal {
                 if tx.send(line).is_err() {
                     break;
                 }
+                #[cfg(windows)]
+                if let Some(input) = &notify {
+                    input.send_replace(false);
+                }
             }
             #[cfg(windows)]
-            if let Some(closed) = notify_closed {
-                closed.send_replace(true);
+            if let Some(input) = notify {
+                input.send_replace(true);
             }
         });
         Self {
@@ -185,48 +226,69 @@ impl Terminal {
         mut models: Vec<String>,
         saved: Option<&str>,
         default: Option<&str>,
-        login: impl FnOnce() -> Result<Vec<String>, Failure>,
+        accounts: bool,
+        mut login: impl FnMut(ChatAccount) -> Result<Vec<String>, Failure>,
     ) -> Result<String, Failure> {
-        let default = default.filter(|id| models.iter().any(|model| model == id));
-        let mut providers = std::collections::BTreeSet::new();
-        for model in &models {
-            if let Some((provider, _)) = model.split_once('/')
-                && providers.insert(provider)
-            {
-                #[cfg(windows)]
-                out::wizard_frame('M', model).map_err(|e| Failure::Refused(e.to_string()))?;
-            }
-        }
-        let question = if let Some(saved) = saved {
-            format!("Current chat: {saved}")
-        } else {
-            format!("OMP chat: {}", default.unwrap_or_default())
-        };
         let cancelled = || Failure::Refused("Chat setup cancelled.".into());
-        let answer = self.ask(&question).ok_or_else(cancelled)?;
-        match answer.as_str() {
-            "keep" => return saved.map(str::to_owned).ok_or_else(cancelled),
-            "default" => return default.map(str::to_owned).ok_or_else(cancelled),
-            "skip" if saved.is_none() => return Ok(String::new()),
-            "manual" => return self.choose_model(&[]),
-            "login" => {
-                models = login()?;
-                models.retain(|id| id.starts_with("openai-codex/"));
-                if models.is_empty() {
-                    return Err(Failure::Refused(
-                        "OMP did not list ChatGPT models after sign-in. Choose Retry to check your account.".into(),
-                    ));
+        let marker = if accounts { "Chat accounts: " } else { "" };
+        let mut signed_in = None;
+        let belongs =
+            |model: &str, provider: &str| model.split_once('/').is_some_and(|(p, _)| p == provider);
+        loop {
+            let default = default.filter(|id| models.iter().any(|model| model == id));
+            let mut providers = std::collections::BTreeSet::new();
+            // Show the account just connected first, without changing OMP's model order.
+            for model in signed_in.into_iter().chain(&models) {
+                if let Some((provider, _)) = model.split_once('/')
+                    && providers.insert(provider)
+                {
+                    #[cfg(windows)]
+                    out::wizard_frame('M', model).map_err(|e| Failure::Refused(e.to_string()))?;
                 }
             }
-            _ => {
-                let provider = answer
-                    .strip_prefix("provider:")
-                    .filter(|name| providers.contains(name))
-                    .ok_or_else(cancelled)?;
-                models.retain(|id| id.split_once('/').is_some_and(|(p, _)| p == provider));
+            let question = if let Some(saved) = saved {
+                format!("{marker}Current chat: {saved}")
+            } else {
+                format!("{marker}OMP chat: {}", default.unwrap_or_default())
+            };
+            let answer = self.ask(&question).ok_or_else(cancelled)?;
+            let account = match answer.as_str() {
+                "keep" => return saved.map(str::to_owned).ok_or_else(cancelled),
+                "default" => return default.map(str::to_owned).ok_or_else(cancelled),
+                "skip" if saved.is_none() => return Ok(String::new()),
+                "manual" => return self.choose_model(&[]),
+                "login" => ChatAccount::ChatGpt,
+                "login:anthropic" if accounts => ChatAccount::Claude,
+                _ => {
+                    let provider = answer
+                        .strip_prefix("provider:")
+                        .filter(|name| providers.contains(name))
+                        .ok_or_else(cancelled)?;
+                    models.retain(|id| belongs(id, provider));
+                    break;
+                }
+            };
+            models = login(account)?;
+            signed_in = models.iter().find(|id| belongs(id, account.provider()));
+            if signed_in.is_none() {
+                return Err(Failure::Refused(format!(
+                    "OMP did not list {} models after sign-in. Choose Retry to check your account.",
+                    account.name()
+                )));
+            }
+            if !accounts {
+                // Earlier Setup versions expect the model list immediately after login.
+                models.retain(|id| belongs(id, account.provider()));
+                break;
             }
         }
-        self.choose_model(&models)
+        let selected = self.choose_model(&models)?;
+        if !selected.is_empty() && !models.contains(&selected) {
+            return Err(Failure::Refused(
+                "Choose a model from the selected OMP account.".into(),
+            ));
+        }
+        Ok(selected)
     }
 
     fn choose_model(&self, models: &[String]) -> Result<String, Failure> {
@@ -261,11 +323,6 @@ impl Terminal {
                 return Ok(answer);
             }
             if model_selector(&answer) {
-                if out::wizard_active() && !models.contains(&answer) {
-                    return Err(Failure::Refused(
-                        "Choose a model from the selected OMP account.".into(),
-                    ));
-                }
                 return Ok(answer);
             }
             if answer.eq_ignore_ascii_case("n") && start + page < models.len() {
@@ -979,9 +1036,12 @@ fn lead(
             models,
             saved.map(String::as_str),
             offered.as_deref(),
-            || {
+            cfg!(windows) && std::env::var("CATALY_SETUP_CHAT_LOGIN").as_deref() == Ok("2"),
+            |account| {
                 #[cfg(windows)]
-                return super::windows_onboarding::login_chat(input, path);
+                return super::windows_onboarding::login_chat(input, path, account);
+                #[cfg(not(windows))]
+                let _ = account;
                 #[cfg(not(windows))]
                 Err(Failure::Refused(
                     "Browser sign-in needs Windows Setup.".into(),
@@ -1557,7 +1617,9 @@ mod tests {
                 vec!["anthropic/one".into(), "openai-codex/two".into()],
                 None,
                 Some(default),
-                || {
+                false,
+                |account| {
+                    assert_eq!(account, ChatAccount::ChatGpt);
                     assert_eq!(answers.first(), Some(&"login"));
                     Ok(vec!["another/one".into(), "openai-codex/new".into()])
                 },
@@ -1576,6 +1638,61 @@ mod tests {
         assert_eq!(
             choose(&["login", "1"], id).ok().as_deref(),
             Some("openai-codex/new")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn account_selection_refreshes_after_each_login_and_rejects_stale_models() {
+        let choose = |answers: &[&str], refreshed: &[&str]| {
+            let (send, lines) = mpsc::channel();
+            for answer in answers {
+                send.send(answer.to_string()).unwrap();
+            }
+            drop(send);
+            let mut expected = [ChatAccount::ChatGpt, ChatAccount::Claude].into_iter();
+            Terminal { lines }.choose_chat(
+                Vec::new(),
+                None,
+                Some("openai-codex/old"),
+                true,
+                |account| {
+                    assert_eq!(expected.next(), Some(account));
+                    Ok(match account {
+                        ChatAccount::ChatGpt => vec!["openai-codex/old".into()],
+                        ChatAccount::Claude => refreshed.iter().map(|id| id.to_string()).collect(),
+                    })
+                },
+            )
+        };
+        let models = ["openai-codex/new", "anthropic/chat", "anthropic-api/other"];
+        for (provider, id) in [
+            ("provider:anthropic", "anthropic/chat"),
+            ("provider:openai-codex", "openai-codex/new"),
+        ] {
+            assert_eq!(
+                choose(&["login", "login:anthropic", provider, "1"], &models)
+                    .ok()
+                    .as_deref(),
+                Some(id)
+            );
+        }
+        for answer in ["openai-codex/new", "anthropic-api/other", "anthropic/old"] {
+            assert!(
+                choose(
+                    &["login", "login:anthropic", "provider:anthropic", answer],
+                    &models
+                )
+                .is_err()
+            );
+        }
+        assert!(choose(&["login", "login:anthropic", "default"], &models).is_err());
+        assert!(
+            choose(
+                &["login", "login:anthropic", "skip"],
+                &["anthropic-api/other"]
+            )
+            .is_err()
         );
     }
 

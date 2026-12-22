@@ -11,7 +11,9 @@ pub(super) fn page_range(len: usize, page: usize) -> std::ops::Range<usize> {
 }
 
 pub(super) fn chat_menu(prompt: &str, providers: &[String], korean: bool) -> Menu {
-    let mut menu = Menu::with_capacity(providers.len() + 4);
+    let accounts = prompt.strip_prefix("Chat accounts: ");
+    let prompt = accounts.unwrap_or(prompt);
+    let mut menu = Menu::with_capacity(providers.len() + 4 + usize::from(accounts.is_some()));
     if let Some(saved) = prompt.strip_prefix("Current chat: ") {
         let label = if korean {
             "현재 모델 유지"
@@ -27,35 +29,34 @@ pub(super) fn chat_menu(prompt: &str, providers: &[String], korean: bool) -> Men
         };
         menu.push((format!("{label}\n{default}"), "default".into()));
     }
-    for model in providers {
-        let Some((provider, _)) = model.split_once('/') else {
-            continue;
+    // On a large profile keep both browser logins and both corresponding model
+    // pickers on the first page, even when the saved/default card is present.
+    let providers = providers
+        .iter()
+        .filter_map(|model| model.split_once('/').map(|(provider, _)| provider));
+    let first =
+        |provider: &&str| accounts.is_none() || matches!(*provider, "openai-codex" | "anthropic");
+    for provider in providers.clone().filter(first) {
+        menu.push(provider_card(provider, korean));
+    }
+    let login = if korean {
+        "ChatGPT 로그인\n브라우저에서 ChatGPT 계정으로 로그인하세요."
+    } else {
+        "Sign in to ChatGPT\nOpen your browser to sign in with your ChatGPT account."
+    };
+    menu.push((login.into(), "login".into()));
+    if accounts.is_some() {
+        let login = if korean {
+            "Claude 로그인\n브라우저에서 Claude 계정으로 로그인하세요."
+        } else {
+            "Sign in to Claude\nOpen your browser to sign in with your Claude account."
         };
-        let name = match provider {
-            "openai-codex" => "ChatGPT (OpenAI Codex)",
-            "anthropic" => "Claude (Anthropic)",
-            "openai" => "OpenAI API",
-            "anthropic-api" => "Anthropic API",
-            other => other,
-        };
-        let hint = match (korean, provider) {
-            (true, "openai" | "anthropic-api") => {
-                "OMP에 연결한 계정으로 모델 선택 · 별도 요금이 발생할 수 있어요"
-            }
-            (false, "openai" | "anthropic-api") => {
-                "Pick a model for the account linked to OMP. Extra charges may apply."
-            }
-            (true, _) => "OMP에 연결한 계정으로 사용할 모델을 고르세요",
-            (false, _) => "Choose a model for the account linked to OMP.",
-        };
-        menu.push((format!("{name}\n{hint}"), format!("provider:{provider}")));
+        menu.push((login.into(), "login:anthropic".into()));
+        for provider in providers.filter(|provider| !first(provider)) {
+            menu.push(provider_card(provider, korean));
+        }
     }
     for (en, ko, reply) in [
-        (
-            "Sign in to ChatGPT\nOpen your browser to sign in with your ChatGPT account.",
-            "ChatGPT 로그인\n브라우저에서 ChatGPT 계정으로 로그인하세요.",
-            "login",
-        ),
         (
             "Enter a model name\nAdvanced: type the full provider/model name.",
             "모델 이름 직접 입력\n고급: 서비스/모델 형식으로 전체 이름을 입력하세요.",
@@ -72,6 +73,27 @@ pub(super) fn chat_menu(prompt: &str, providers: &[String], korean: bool) -> Men
         }
     }
     menu
+}
+
+fn provider_card(provider: &str, korean: bool) -> (String, String) {
+    let name = match provider {
+        "openai-codex" => "ChatGPT (OpenAI Codex)",
+        "anthropic" => "Claude (Anthropic)",
+        "openai" => "OpenAI API",
+        "anthropic-api" => "Anthropic API",
+        other => other,
+    };
+    let hint = match (korean, provider) {
+        (true, "openai" | "anthropic-api") => {
+            "OMP에 연결한 계정으로 모델 선택 · 별도 요금이 발생할 수 있어요"
+        }
+        (false, "openai" | "anthropic-api") => {
+            "Pick a model for the account linked to OMP. Extra charges may apply."
+        }
+        (true, _) => "OMP에 연결한 계정으로 사용할 모델을 고르세요",
+        (false, _) => "Choose a model for the account linked to OMP.",
+    };
+    (format!("{name}\n{hint}"), format!("provider:{provider}"))
 }
 
 #[cfg(test)]
@@ -101,6 +123,38 @@ mod tests {
             assert_eq!(second[0].1, "provider:f");
             assert_eq!(second[1].1, "login");
             assert_eq!(second[3].1, "skip");
+        }
+    }
+
+    #[test]
+    fn both_sign_ins_and_connected_accounts_fit_the_first_page() {
+        let providers = [
+            "a/1",
+            "anthropic-api/2",
+            "openai/3",
+            "d/4",
+            "e/5",
+            "anthropic/6",
+            "openai-codex/7",
+        ]
+        .map(String::from);
+        for korean in [true, false] {
+            let fresh = chat_menu("Chat accounts: OMP chat: ", &[], korean);
+            assert_eq!(fresh[0].1, "login");
+            assert_eq!(fresh[1].1, "login:anthropic");
+            assert_eq!(fresh[2].1, "manual");
+            assert_eq!(fresh[3].1, "skip");
+            let saved = chat_menu("Chat accounts: Current chat: a/1", &providers, korean);
+            let first = &saved[page_range(saved.len(), 0)];
+            assert_eq!(first[0].1, "keep");
+            assert_eq!(first[1].1, "provider:anthropic");
+            assert_eq!(first[2].1, "provider:openai-codex");
+            assert_eq!(first[3].1, "login");
+            assert_eq!(first[4].1, "login:anthropic");
+            assert!(saved.iter().any(|(_, reply)| reply == "provider:openai"));
+            assert!(!saved.iter().any(|(_, reply)| reply == "skip"));
+            let legacy = chat_menu("OMP chat: a/1", &providers, korean);
+            assert!(!legacy.iter().any(|(_, reply)| reply == "login:anthropic"));
         }
     }
 

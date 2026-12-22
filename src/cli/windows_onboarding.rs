@@ -44,6 +44,10 @@ pub(super) fn entry(mut args: impl Iterator<Item = OsString>) -> ExitCode {
         Some(flag) if flag == OsStr::new("--prepare-omp") => {
             prerequisite::prepare(prefix.as_deref())
         }
+        Some(flag) if flag == OsStr::new("--register-setup") => register_setup(false),
+        Some(flag) if flag == OsStr::new("--register-setup-with-path-repair") => {
+            register_setup(true)
+        }
         Some(flag) if flag == OsStr::new("--diagnose") => doctor::run(false),
         Some(flag) if flag == OsStr::new("--recover") => doctor::run(true),
         _ => return ExitCode::from(exit::USAGE),
@@ -60,6 +64,12 @@ pub(super) fn entry(mut args: impl Iterator<Item = OsString>) -> ExitCode {
             ExitCode::from(code)
         }
     }
+}
+
+fn register_setup(repair_path: bool) -> Result<(), Failure> {
+    let paths = Paths::from_env().map_err(|err| Failure::Refused(err.to_string()))?;
+    owner_only(&paths)?;
+    crate::sys::install::register_setup(repair_path).map_err(Failure::Refused)
 }
 
 fn frame(kind: char, text: &str) -> Result<(), Failure> {
@@ -264,10 +274,57 @@ fn setup_rejects_unreadable_and_old_omp_but_accepts_the_hub_minimum() {
     assert_eq!(omp_problem(Some(Version(19, 7, 0))), None);
 }
 
-pub(super) fn login_chat(input: &setup::Terminal, omp: &Path) -> Result<Vec<String>, Failure> {
-    out::line("Finish signing in to ChatGPT for chat in your browser. Keep Setup open.");
-    wait_for(input, super::windows_chat::sign_in(omp))?;
-    Ok(block_on(crate::omp::usage::chat_models(omp)))
+async fn claude_code(input: &setup::Terminal) -> Result<String, String> {
+    let mut answer = input.wizard_answer().await.ok_or("Setup was stopped.")?;
+    let prefix = "code:";
+    if !answer.strip_prefix(prefix).is_some_and(|code| {
+        !code.trim().is_empty() && code.len() <= 4096 && !code.chars().any(char::is_control)
+    }) {
+        return Err("Claude sign-in needs the code or redirect URL from your browser.".into());
+    }
+    answer.drain(..prefix.len());
+    Ok(answer)
+}
+
+/// The callback may finish while a pasted code is in flight. Close the secret field and
+/// consume any racing code before the next prompt can interpret it as a model or token.
+async fn finish_claude(input: &setup::Terminal) -> Result<(), String> {
+    out::wizard_frame('P', "Claude sign-in complete.").map_err(|_| "Setup was stopped.")?;
+    let ack = tokio::time::timeout(Duration::from_secs(15), async {
+        let answer = input.wizard_answer().await?;
+        if answer.starts_with("code:") {
+            input.wizard_answer().await
+        } else {
+            Some(answer)
+        }
+    })
+    .await;
+    if !matches!(ack, Ok(Some(answer)) if answer == "continue") {
+        return Err("Setup lost the Claude sign-in window. Choose Retry.".into());
+    }
+    Ok(())
+}
+
+pub(super) fn login_chat(
+    input: &setup::Terminal,
+    omp: &Path,
+    account: setup::ChatAccount,
+) -> Result<Vec<String>, Failure> {
+    out::line(&format!(
+        "Finish signing in to {} for chat in your browser. Keep Setup open.",
+        account.name()
+    ));
+    if account == setup::ChatAccount::Claude {
+        frame('S', "Claude sign-in code:")?;
+    }
+    wait_for(input, async {
+        super::windows_chat::sign_in(omp, account, claude_code(input)).await?;
+        if account == setup::ChatAccount::Claude {
+            finish_claude(input).await?;
+        }
+        out::line("Checking available chat models…");
+        Ok(crate::omp::usage::chat_models(omp).await)
+    })
 }
 
 #[cfg(feature = "voice")]

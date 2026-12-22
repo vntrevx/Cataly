@@ -7,13 +7,14 @@ use std::time::Duration;
 use winsafe::{self as win, co, gui, prelude::*};
 
 use super::onboarding::{
-    Completion, DIAGNOSE_LIMIT, Event, Guide, Mode, RECOVER_LIMIT, STOP_LIMIT, Session,
+    Completion, DIAGNOSE_LIMIT, Event, Guide, Mode, RECOVER_LIMIT, REMOVE_LIMIT, STOP_LIMIT,
+    Session,
 };
 use crate::status::{Action, Report};
 
 #[path = "monitor.rs"]
 mod monitor;
-use super::{ARGUMENTS, FIXTURE, INSTALL_LIMIT, Installation, TIMEOUT, TITLE, install};
+use super::{ARGUMENTS, FIXTURE, INSTALL_LIMIT, Installation, Package, TIMEOUT, TITLE, install};
 use crate::choices::{Menu, PAGE_SIZE, chat_menu, page_range};
 use monitor::Monitor;
 
@@ -48,8 +49,8 @@ const HIDDEN: co::WS = co::WS::CHILD;
 fn overview(window: &gui::WindowMain) -> [gui::Label; 3] {
     let rows = [
         tr(
-            "Choose an AI account\nUse a connection from OMP or sign in to ChatGPT.",
-            "AI 계정 선택\nOMP에 연결한 구독을 쓰거나 ChatGPT에 로그인할 수 있어요.",
+            "Choose an AI account\nSign in to ChatGPT or Claude, or use an existing OMP account.",
+            "AI 계정 선택\nChatGPT나 Claude에 로그인하거나 기존 OMP 계정을 사용하세요.",
         ),
         tr(
             "Connect Discord\nWe’ll walk you through creating a bot and inviting it to your server.",
@@ -104,6 +105,7 @@ fn every_waiting_stage_has_an_outer_bound_and_timeouts_offer_no_retry() {
         Stage::Checking { recover: false },
         Stage::Checking { recover: true },
         Stage::Installing,
+        Stage::Removing,
         Stage::Stopping,
     ] {
         assert!(stage.limit().is_some());
@@ -111,6 +113,8 @@ fn every_waiting_stage_has_an_outer_bound_and_timeouts_offer_no_retry() {
     // Waiting for a person is never a timeout.
     for stage in [
         Stage::Connecting,
+        Stage::ClaudeCode,
+        Stage::ConfirmRemoval,
         Stage::PlainPrompt,
         Stage::Apply,
         Stage::TimedOut,
@@ -138,6 +142,11 @@ fn offers_an_update_only_for_a_newer_release() {
 enum Stage {
     Checking { recover: bool },
     Report(Report),
+    Absent,
+    ConfirmRemoval,
+    Removing,
+    RemovalFailed,
+    Removed,
     Install,
     Installing,
     InstallFailed,
@@ -147,6 +156,7 @@ enum Stage {
     Choice,
     PlainPrompt,
     SecretPrompt,
+    ClaudeCode,
     Apply,
     Acknowledge,
     CodexRequired,
@@ -164,6 +174,7 @@ impl Stage {
             Self::Checking { recover: false } => DIAGNOSE_LIMIT,
             Self::Checking { recover: true } => RECOVER_LIMIT,
             Self::Installing => INSTALL_LIMIT,
+            Self::Removing => REMOVE_LIMIT,
             Self::Stopping => STOP_LIMIT,
             _ => return None,
         };
@@ -229,6 +240,10 @@ impl Stage {
 
 struct Wizard {
     monitor: Monitor,
+    package: Package,
+    uninstall_requested: bool,
+    claude_pending: bool,
+    home: Option<String>,
     steps: [gui::Label; 3],
     heading: gui::Label,
     status: gui::Label,
@@ -263,7 +278,7 @@ struct Wizard {
 }
 
 impl Wizard {
-    fn new(window: &gui::WindowMain) -> Self {
+    fn new(window: &gui::WindowMain, uninstall_requested: bool) -> Self {
         brand(window);
         let choices = gui::RadioGroup::new(
             window,
@@ -280,6 +295,10 @@ impl Wizard {
         let link = button(window, 32, 188, 244, 38, false);
         Self {
             monitor: Monitor::new(window),
+            package: Package::Tagged,
+            uninstall_requested,
+            claude_pending: false,
+            home: None,
             steps: [
                 label(window, Label::Step(1), "", (200, 17), (100, 34)),
                 label(window, Label::Step(2), "", (369, 17), (116, 34)),
@@ -377,7 +396,6 @@ impl Wizard {
 
     fn labels(&self, stage: Stage) -> (&'static str, &'static str, &'static str, &'static str) {
         let close = tr("Close", "닫기");
-        let stop = tr("Stop setup", "설정 중단");
         match stage {
             Stage::Checking { recover } => (
                 if recover {
@@ -393,14 +411,59 @@ impl Wizard {
                 if recover { "" } else { close },
             ),
             Stage::Report(_) => ("", "", tr("Check again", "다시 검사"), close),
+            Stage::Absent => (
+                tr("Cataly is not installed", "설치된 Cataly가 없어요"),
+                tr(
+                    "No program was removed. Your saved data was not changed.",
+                    "제거할 프로그램이 없어요. 기존 데이터는 변경하지 않았어요.",
+                ),
+                "",
+                close,
+            ),
+            Stage::ConfirmRemoval => (
+                tr("Uninstall Cataly?", "Cataly를 제거할까요?"),
+                tr(
+                    "Stop Cataly and remove the program, shortcut and sign-in startup.\nIf work is in progress, removal will wait until you try again.",
+                    "Cataly를 종료하고 프로그램, 바로가기, 로그인 자동 실행을 제거해요.\n작업 중이면 강제로 종료하지 않으며 나중에 다시 시도할 수 있어요.",
+                ),
+                tr("&Cancel", "취소"),
+                "",
+            ),
+            Stage::Removing => (
+                tr("Removing Cataly", "Cataly 제거 중"),
+                tr(
+                    "Waiting for a safe shutdown. Keep this window open.",
+                    "안전하게 종료하는 중이에요. 이 창을 열어 두세요.",
+                ),
+                "",
+                "",
+            ),
+            Stage::RemovalFailed => (
+                tr("Removal wasn’t completed", "제거를 마치지 못했어요"),
+                tr(
+                    "Finish any active work, then check again. If files are damaged,\nrepair the installation first. Do not delete CatalyData.",
+                    "실행 중인 작업을 마친 뒤 다시 검사하세요. 파일이 손상됐다면\n설치 복구를 먼저 진행하세요. CatalyData는 지우지 마세요.",
+                ),
+                tr("Check &again", "다시 검사"),
+                close,
+            ),
+            Stage::Removed => (
+                tr("Removal scheduled", "제거를 준비했어요"),
+                tr(
+                    "This window will close so Windows can remove the program files.\nYour settings and conversations are kept.",
+                    "프로그램 파일을 제거할 수 있도록 잠시 후 창이 닫혀요.\n설정과 대화는 그대로 남아요.",
+                ),
+                "",
+                close,
+            ),
             Stage::Install => (
                 tr(
                     "Chat with your AI in Discord",
                     "Discord에서 내 AI와 대화하세요",
                 ),
                 tr(
-                    "All you need is a Discord server you manage.\nNo administrator access or terminal commands needed.",
-                    "관리할 수 있는 Discord 서버만 준비하세요.\nPC 관리자 권한이나 명령어는 필요 없어요.",
+                    "Install for this Windows account. You’ll need internet access.\nNo administrator access or developer tools needed.",
+                    "인터넷에 연결된 이 Windows 계정에 설치해요.\n관리자 권한이나 개발 도구는 필요 없어요.",
                 ),
                 tr("&Install", "설치"),
                 tr("Cancel", "취소"),
@@ -414,16 +477,24 @@ impl Wizard {
                 "",
                 "",
             ),
-            Stage::TimedOut | Stage::InstallFailed | Stage::ConnectFailed | Stage::Unconfirmed => {
-                stage.failure_text()
-            }
+            stage => self.connection_labels(stage),
+        }
+    }
+
+    fn connection_labels(
+        &self,
+        stage: Stage,
+    ) -> (&'static str, &'static str, &'static str, &'static str) {
+        let close = tr("Close", "닫기");
+        let stop = tr("Stop setup", "설정 중단");
+        match stage {
             Stage::Connect => (
                 tr("Cataly is installed", "Cataly가 설치되어 있어요"),
                 tr(
-                    "Choose Connect Discord to set up your AI and Discord bot.\nYou can also return later by opening Setup again.",
-                    "‘Discord 연결’을 누르면 AI 계정부터 고를 수 있어요.\n나중에 연결하려면 이 설치 프로그램을 다시 열어 주세요.",
+                    "Connect your AI account and Discord bot to start chatting.\nTo continue later, open Cataly from the Start menu.",
+                    "AI 계정과 Discord 봇을 연결하면 대화를 시작할 수 있어요.\n나중에 계속하려면 시작 메뉴에서 Cataly를 여세요.",
                 ),
-                tr("&Connect Discord", "Discord 연결"),
+                tr("&Connect accounts", "계정 연결"),
                 tr("Skip for now", "나중에"),
             ),
             Stage::Connecting => (
@@ -433,6 +504,15 @@ impl Wizard {
                     "이 창을 열어 두세요. 필요한 작업이 있으면 알려 드릴게요.",
                 ),
                 "",
+                stop,
+            ),
+            Stage::ClaudeCode => (
+                tr("Finish signing in to Claude", "Claude 로그인 완료하기"),
+                tr(
+                    "Continue in your browser. If it can’t return to Setup, paste the final\nredirect URL or authorization code below. Never enter your password.",
+                    "브라우저에서 로그인을 마치세요. 자동으로 돌아오지 않으면 마지막\n주소 또는 인증 코드를 아래에 붙여 넣으세요. 비밀번호는 입력하지 마세요.",
+                ),
+                tr("&Submit code", "코드 보내기"),
                 stop,
             ),
             Stage::Choice | Stage::PlainPrompt | Stage::SecretPrompt | Stage::Acknowledge => (
@@ -462,6 +542,12 @@ impl Wizard {
                 tr("&Apply", "저장하고 시작"),
                 stop,
             ),
+            Stage::Finish if self.home.is_some() => (
+                tr("Chat is ready", "대화 준비가 끝났어요"),
+                self.result_text(),
+                tr("&Open chat", "대화방 열기"),
+                close,
+            ),
             Stage::Finish => (
                 tr("Discord panel connected", "Discord 상황판이 연결됐어요"),
                 self.result_text(),
@@ -474,6 +560,7 @@ impl Wizard {
                 "",
                 "",
             ),
+            stage => stage.failure_text(),
         }
     }
 
@@ -508,7 +595,14 @@ impl Wizard {
             | Stage::InstallFailed
             | Stage::TimedOut
             | Stage::Checking { .. } => 0,
-            Stage::Finish | Stage::Unconfirmed | Stage::Report(_) => 2,
+            Stage::Finish
+            | Stage::Unconfirmed
+            | Stage::Report(_)
+            | Stage::Absent
+            | Stage::ConfirmRemoval
+            | Stage::Removing
+            | Stage::Removed
+            | Stage::RemovalFailed => 2,
             _ => 1,
         };
         self.stage = stage;
@@ -528,7 +622,18 @@ impl Wizard {
                 std::cmp::Ordering::Greater => "",
             };
             surface::set(step, &format!("{marker}{title}"))?;
-            show(step.hwnd(), true);
+            show(
+                step.hwnd(),
+                !matches!(
+                    stage,
+                    Stage::Report(_)
+                        | Stage::Absent
+                        | Stage::ConfirmRemoval
+                        | Stage::Removing
+                        | Stage::Removed
+                        | Stage::RemovalFailed
+                ),
+            );
         }
         surface::set(&self.heading, heading)?;
         surface::set(&self.status, status)?;
@@ -536,13 +641,12 @@ impl Wizard {
         show(self.status.hwnd(), true);
         self.action.hwnd().SetWindowText(action)?;
         self.close.hwnd().SetWindowText(close)?;
-        self.update
-            .hwnd()
-            .SetWindowText(if stage == Stage::CodexRequired {
-                tr("&Skip voice changes", "음성 설정 건너뛰기")
-            } else {
-                tr("&Install / Update", "설치 복구 / 업데이트")
-            })?;
+        self.update.hwnd().SetWindowText(match stage {
+            Stage::CodexRequired => tr("&Skip voice changes", "음성 설정 건너뛰기"),
+            Stage::ConfirmRemoval => tr("&Uninstall Cataly", "Cataly 제거"),
+            Stage::InstallFailed => tr("Check this &PC", "설치 상태 다시 검사"),
+            _ => tr("&Get latest version", "최신 버전 설치"),
+        })?;
         self.monitor.reset();
         self.refresh_controls(!action.is_empty(), !close.is_empty());
         self.present_monitor()?;
@@ -556,14 +660,20 @@ impl Wizard {
         show(self.close.hwnd(), show_close);
         show(
             self.update.hwnd(),
-            stage.can_connect() || stage == Stage::CodexRequired,
+            stage.can_connect()
+                || matches!(stage, Stage::CodexRequired | Stage::ConfirmRemoval)
+                || (stage == Stage::InstallFailed && !FIXTURE),
         );
         for row in &self.overview {
             show(row.hwnd(), matches!(stage, Stage::Install | Stage::Connect));
         }
         let busy = matches!(
             stage,
-            Stage::Installing | Stage::Connecting | Stage::Stopping | Stage::Checking { .. }
+            Stage::Installing
+                | Stage::Connecting
+                | Stage::Stopping
+                | Stage::Checking { .. }
+                | Stage::Removing
         );
         self.progress
             .set_marquee(busy && stage != Stage::Installing);
@@ -573,6 +683,7 @@ impl Wizard {
             matches!(
                 stage,
                 Stage::InstallFailed
+                    | Stage::RemovalFailed
                     | Stage::Connecting
                     | Stage::Apply
                     | Stage::CodexRequired
@@ -635,7 +746,8 @@ impl Wizard {
         match self.stage {
             Stage::Install | Stage::InstallFailed => self.begin_install()?,
             Stage::Report(report) => match report.action() {
-                Action::Install => self.offer_install()?,
+                Action::Install => self.offer_install(Package::Latest)?,
+                Action::Remove => self.offer_removal()?,
                 Action::Recover => self.check(true)?,
                 Action::Recheck => self.check(false)?,
                 Action::Configure => self.offer_connection()?,
@@ -655,12 +767,16 @@ impl Wizard {
                 self.menu.clear();
                 self.send_answer(answer)?;
             }
-            Stage::PlainPrompt | Stage::SecretPrompt => self.answer()?,
+            Stage::PlainPrompt | Stage::SecretPrompt | Stage::ClaudeCode => self.answer()?,
             Stage::Apply => self.send_answer("y".into())?,
             Stage::Acknowledge => self.send_answer(String::new())?,
             Stage::CodexRequired => self.send_answer("retry".into())?,
-            Stage::Finish => return Ok(true),
-            Stage::Installing
+            Stage::Finish | Stage::ConfirmRemoval => return Ok(true),
+            Stage::RemovalFailed => self.check(false)?,
+            Stage::Absent
+            | Stage::Removing
+            | Stage::Removed
+            | Stage::Installing
             | Stage::Connecting
             | Stage::Checking { .. }
             | Stage::Stopping
@@ -669,16 +785,55 @@ impl Wizard {
         Ok(false)
     }
 
+    fn offer_removal(&mut self) -> win::AnyResult<()> {
+        if (self.monitor.version.is_some() || self.stage == Stage::Report(Report::Retiring))
+            && self.session.is_none()
+        {
+            self.installed = None;
+            self.guide = None;
+            self.screen(Stage::ConfirmRemoval)?;
+            // IDOK/Enter must cancel. Only the explicit Uninstall button may start removal.
+            self.action.hwnd().SetFocus();
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self) -> win::AnyResult<()> {
+        self.log.clear();
+        self.screen(Stage::Removing)?;
+        self.heading.hwnd().GetParent()?.SetFocus();
+        match Session::start(Mode::Remove) {
+            Ok(session) => self.session = Some(session),
+            Err(err) => self.finish_removal(Err(err.to_string()))?,
+        }
+        Ok(())
+    }
+
+    fn finish_removal(&mut self, result: Result<(), String>) -> win::AnyResult<()> {
+        self.session = None;
+        if let Err(err) = &result {
+            self.append_log(err);
+            self.redraw_log()?;
+            self.screen(Stage::RemovalFailed)?;
+            self.action.hwnd().SetFocus();
+        } else {
+            self.screen(Stage::Removed)?;
+        }
+        self.installed = Some(result.map(|()| String::new()));
+        Ok(())
+    }
+
     fn begin_install(&mut self) -> win::AnyResult<()> {
         self.guide = None;
         self.log.clear();
         let prepare = !FIXTURE && self.monitor.prepare.is_checked();
+        let package = self.package;
         self.monitor.prepared = prepare;
         self.monitor.completed = false;
         let (sender, receiver) = mpsc::channel();
         let (finish, result) = mpsc::channel();
         match thread::Builder::new().spawn(move || {
-            let _ = finish.send(install(Some(sender), prepare));
+            let _ = finish.send(install(Some(sender), prepare, package));
         }) {
             Ok(_) => {
                 self.monitor.updates = Some(receiver);
@@ -698,7 +853,7 @@ impl Wizard {
             Ok(_) if !FIXTURE => {
                 self.monitor.completed = true;
                 self.progress.set_position(100);
-                if self.monitor.fresh.is_none() {
+                if self.monitor.fresh.is_none() || self.package == Package::Latest {
                     self.installed = Some(result);
                     self.check(false)?;
                     return Ok(false);
@@ -758,6 +913,8 @@ impl Wizard {
     fn connect(&mut self) -> win::AnyResult<()> {
         self.menu.clear();
         self.models.clear();
+        self.claude_pending = false;
+        self.home = None;
         self.guide = None;
         self.completion = None;
         self.fault = None;
@@ -780,7 +937,7 @@ impl Wizard {
     }
 
     fn answer(&mut self) -> win::AnyResult<()> {
-        let edit = if self.stage == Stage::SecretPrompt {
+        let edit = if matches!(self.stage, Stage::SecretPrompt | Stage::ClaudeCode) {
             &self.secret
         } else {
             &self.plain
@@ -809,10 +966,29 @@ impl Wizard {
             return Ok(());
         }
         edit.set_text("")?;
+        if self.stage == Stage::ClaudeCode {
+            let code = answer.trim();
+            if !code.is_empty() {
+                self.send_answer(format!("code:{code}"))?;
+            }
+            return Ok(());
+        }
         self.send_answer(answer)
     }
 
     fn send_answer(&mut self, answer: String) -> win::AnyResult<()> {
+        self.models.clear();
+        let browser = match answer.as_str() {
+            "login" => Some(tr(
+                "Sign in to ChatGPT in your browser",
+                "브라우저에서 ChatGPT 로그인",
+            )),
+            "login:anthropic" => Some(tr(
+                "Sign in to Claude in your browser",
+                "브라우저에서 Claude 로그인",
+            )),
+            _ => None,
+        };
         if self
             .session
             .as_ref()
@@ -822,6 +998,16 @@ impl Wizard {
             self.redraw_log()?;
         }
         self.screen(Stage::Connecting)?;
+        if let Some(title) = browser {
+            surface::set(&self.heading, title)?;
+            surface::set(
+                &self.status,
+                tr(
+                    "Keep Setup open. We’ll check the models on your account after sign-in.",
+                    "이 창을 열어 두세요. 로그인이 끝나면 사용할 수 있는 모델을 확인해요.",
+                ),
+            )?;
+        }
         self.heading.hwnd().GetParent()?.SetFocus();
         Ok(())
     }
@@ -914,7 +1100,12 @@ impl Wizard {
 
     fn account_prompt(&mut self, text: &str) -> win::AnyResult<()> {
         self.menu = chat_menu(text, &self.models, *KOREAN);
-        let hint = if self.models.is_empty()
+        let hint = if text.starts_with("Chat accounts: ") {
+            tr(
+                "Sign in to ChatGPT, Claude or both. Select a connected account to choose\na model. OMP keeps your sign-ins. API accounts can cost extra.",
+                "ChatGPT와 Claude 모두 로그인할 수 있어요. 연결된 계정을 눌러 모델을 고르세요.\n로그인 정보는 OMP에 남고 API 계정은 별도 요금이 발생할 수 있어요.",
+            )
+        } else if self.models.is_empty()
             && self.menu.first().is_some_and(|(_, reply)| reply == "login")
         {
             tr(
@@ -930,7 +1121,7 @@ impl Wizard {
         let select = self
             .menu
             .first()
-            .and_then(|(_, value)| (!value.starts_with("provider:")).then_some(0));
+            .and_then(|(_, value)| matches!(value.as_str(), "default" | "keep").then_some(0));
         self.choice(
             tr("Which AI should reply?", "어떤 AI로 대화할까요?"),
             hint,
@@ -1033,21 +1224,31 @@ impl Wizard {
         )
     }
 
+    fn guided_field(
+        &mut self,
+        secret: bool,
+        text: &str,
+        heading: &str,
+        hint: &str,
+    ) -> win::AnyResult<()> {
+        if !secret || text.contains("voice API key") {
+            self.guide = None;
+        }
+        let stage = if secret {
+            Stage::SecretPrompt
+        } else {
+            Stage::PlainPrompt
+        };
+        self.screen(stage)?;
+        surface::set(&self.heading, heading)?;
+        surface::set(&self.status, hint)?;
+        self.show_field(text.starts_with("Which one is yours?"))
+    }
+
     fn prompt(&mut self, secret: bool, text: &str) -> win::AnyResult<()> {
         let text = visible(text);
         if let Some((heading, hint)) = crate::guide::field(&text, secret, *KOREAN) {
-            if !secret || text.contains("voice API key") {
-                self.guide = None;
-            }
-            let stage = if secret {
-                Stage::SecretPrompt
-            } else {
-                Stage::PlainPrompt
-            };
-            self.screen(stage)?;
-            surface::set(&self.heading, heading)?;
-            surface::set(&self.status, hint)?;
-            return self.show_field(text.starts_with("Which one is yours?"));
+            return self.guided_field(secret, &text, heading, hint);
         }
         match (secret, text.as_str()) {
             (false, text)
@@ -1057,7 +1258,17 @@ impl Wizard {
             {
                 self.omp_prompt(text)
             }
-            (false, text) if text.starts_with("OMP chat:") || text.starts_with("Current chat:") => {
+            (true, "Claude sign-in code:") => {
+                self.claude_pending = true;
+                self.guide = None;
+                self.screen(Stage::ClaudeCode)?;
+                self.show_field(false)
+            }
+            (false, text)
+                if text.starts_with("Chat accounts: ")
+                    || text.starts_with("OMP chat:")
+                    || text.starts_with("Current chat:") =>
+            {
                 self.account_prompt(text)
             }
             (false, text) if text.starts_with("Chat model:") && !self.models.is_empty() => {
@@ -1140,10 +1351,23 @@ impl Wizard {
     }
 
     fn show_field(&self, needs_log: bool) -> win::AnyResult<()> {
-        let secret = self.stage == Stage::SecretPrompt;
+        let secret = matches!(self.stage, Stage::SecretPrompt | Stage::ClaudeCode);
         let token = secret && matches!(self.guide, Some(Guide::Portal)) && !needs_log;
         let edit = if secret { &self.secret } else { &self.plain };
-        let (name, y) = if token {
+        edit.limit_text(Some(if self.stage == Stage::ClaudeCode {
+            4096
+        } else {
+            1024
+        }));
+        let (name, y) = if self.stage == Stage::ClaudeCode {
+            (
+                tr(
+                    "Optional · Redirect URL or code (hidden)",
+                    "선택 · 마지막 주소 또는 인증 코드 (비공개)",
+                ),
+                210,
+            )
+        } else if token {
             (
                 tr(
                     "Bot token  ·  Hidden as you type",
@@ -1217,6 +1441,7 @@ impl Wizard {
 
     fn complete_connect(&mut self, result: Result<(), String>) -> win::AnyResult<()> {
         self.session = None;
+        self.claude_pending = false;
         self.plain.set_text("")?;
         self.secret.set_text("")?;
         let stage = if let Some(fault) = self.fault.take() {
@@ -1261,6 +1486,7 @@ impl Wizard {
                 return Ok(true);
             }
             Stage::Checking { .. } => self.checked(result.is_ok() && self.fault.is_none())?,
+            Stage::Removing => self.finish_removal(result)?,
             _ => self.complete_connect(result)?,
         }
         Ok(false)
@@ -1278,6 +1504,10 @@ impl Wizard {
     }
 
     fn tick(&mut self) -> win::AnyResult<bool> {
+        // Release the running Start menu image so the retirement helper can finish.
+        if self.stage == Stage::Removed && self.monitor.since.elapsed() >= Duration::from_secs(3) {
+            return Ok(true);
+        }
         if let Some(updates) = &self.monitor.updates {
             let latest = updates.try_iter().last();
             if let Some(value) = latest {
@@ -1309,6 +1539,7 @@ impl Wizard {
         let mut changed = false;
         for _ in 0..64 {
             let Some(session) = &self.session else { break };
+            let connecting = self.stage == Stage::Connecting && self.completion.is_none();
             match session.receive() {
                 Ok(Event::End(result)) => return self.end_session(result),
                 Err(TryRecvError::Disconnected) => {
@@ -1328,14 +1559,26 @@ impl Wizard {
                     changed = true;
                 }
                 Ok(_) if self.fault.is_some() => {}
-                Ok(Event::Model(model))
-                    if self.stage == Stage::Connecting && self.completion.is_none() =>
-                {
+                Ok(Event::Home(url)) if connecting => {
+                    self.home = Some(url);
+                }
+                Ok(Event::Model(model)) if connecting => {
                     self.models.push(model);
                 }
-                Ok(Event::Prompt { secret, text })
-                    if self.stage == Stage::Connecting && self.completion.is_none() =>
+                Ok(Event::Prompt {
+                    secret: false,
+                    text,
+                }) if self.claude_pending
+                    && text == "Claude sign-in complete."
+                    && matches!(self.stage, Stage::ClaudeCode | Stage::Connecting) =>
                 {
+                    // A callback and a pasted code can arrive together. Clear the field
+                    // and acknowledge the login before accepting any model input.
+                    self.claude_pending = false;
+                    self.secret.set_text("")?;
+                    self.send_answer("continue".into())?;
+                }
+                Ok(Event::Prompt { secret, text }) if connecting => {
                     self.prompt(secret, &text)?;
                     changed = true;
                 }
@@ -1352,9 +1595,7 @@ impl Wizard {
                     self.guide = Some(guide);
                     self.update_link()?;
                 }
-                Ok(Event::Notice(notice))
-                    if self.stage == Stage::Connecting && self.completion.is_none() =>
-                {
+                Ok(Event::Notice(notice)) if connecting => {
                     self.append_log(&notice);
                     if self.notice.len() < LOG_LIMIT {
                         if !self.notice.is_empty() {
@@ -1364,9 +1605,7 @@ impl Wizard {
                     }
                     changed = true;
                 }
-                Ok(Event::Completion(completion))
-                    if self.stage == Stage::Connecting && self.completion.is_none() =>
-                {
+                Ok(Event::Completion(completion)) if connecting => {
                     self.completion = Some(completion);
                 }
                 Ok(Event::Fault(fault)) => {
@@ -1374,6 +1613,7 @@ impl Wizard {
                 }
                 Ok(
                     Event::Model(_)
+                    | Event::Home(_)
                     | Event::Report(_)
                     | Event::Fresh { .. }
                     | Event::Installed(_)
@@ -1406,7 +1646,7 @@ impl Wizard {
     fn request_close(&mut self) -> win::AnyResult<bool> {
         if matches!(
             self.stage,
-            Stage::Installing | Stage::Checking { recover: true }
+            Stage::Installing | Stage::Checking { recover: true } | Stage::Removing
         ) || self.stage == Stage::Stopping && self.session.is_some()
         {
             return Ok(false);
@@ -1537,7 +1777,11 @@ fn confirm_close(window: &gui::WindowMain, wizard: &RefCell<Wizard>) -> win::Any
     // MessageBox runs a nested event loop; drop the borrow before it pumps WM_TIMER.
     let ask = {
         let state = wizard.borrow();
-        state.session.is_some() && !matches!(state.stage, Stage::Stopping | Stage::Checking { .. })
+        state.session.is_some()
+            && !matches!(
+                state.stage,
+                Stage::Stopping | Stage::Checking { .. } | Stage::Removing
+            )
     };
     Ok(!ask
         || window.hwnd().MessageBox(
@@ -1567,22 +1811,22 @@ fn setup_window() -> gui::WindowMain {
     })
 }
 
-pub(super) fn run() -> win::AnyResult<Option<Installation>> {
-    let window = setup_window();
-    let wizard = Wizard::new(&window);
-    let (action, close, link, update) = (
-        wizard.action.clone(),
-        wizard.close.clone(),
-        wizard.link.clone(),
-        wizard.update.clone(),
-    );
-    let wizard = Rc::new(RefCell::new(wizard));
-    bind_choices(&wizard);
-    wizard.borrow().monitor.bind(&wizard);
-    action.on().bn_clicked({
+fn bind_primary(wizard: &Rc<RefCell<Wizard>>, window: &gui::WindowMain) {
+    wizard.borrow().action.on().bn_clicked({
         let wizard = wizard.clone();
         let window = window.clone();
         move || {
+            let home = {
+                let state = wizard.borrow();
+                match state.stage {
+                    Stage::Finish | Stage::Report(Report::Ready) => state.home.clone(),
+                    _ => None,
+                }
+            };
+            if let Some(url) = home {
+                open_link(&window, &url);
+                return Ok(());
+            }
             let recover =
                 matches!(wizard.borrow().stage, Stage::Report(r) if r.action() == Action::Recover);
             if recover && !confirm_recovery(&window)? {
@@ -1594,6 +1838,20 @@ pub(super) fn run() -> win::AnyResult<Option<Installation>> {
             Ok(())
         }
     });
+}
+
+pub(super) fn run(uninstall_requested: bool) -> win::AnyResult<Option<Installation>> {
+    let window = setup_window();
+    let wizard = Wizard::new(&window, uninstall_requested);
+    let (close, link, update) = (
+        wizard.close.clone(),
+        wizard.link.clone(),
+        wizard.update.clone(),
+    );
+    let wizard = Rc::new(RefCell::new(wizard));
+    bind_choices(&wizard);
+    bind_primary(&wizard, &window);
+    wizard.borrow().monitor.bind(&wizard);
     close.on().bn_clicked({
         let window = window.clone();
         move || {
@@ -1616,10 +1874,14 @@ pub(super) fn run() -> win::AnyResult<Option<Installation>> {
         let wizard = wizard.clone();
         move || {
             let mut wizard = wizard.borrow_mut();
-            if wizard.stage == Stage::CodexRequired {
-                wizard.send_answer("skip".into())?;
-            } else if wizard.stage.can_connect() || matches!(wizard.stage, Stage::Report(_)) {
-                wizard.offer_install()?;
+            match wizard.stage {
+                Stage::CodexRequired => wizard.send_answer("skip".into())?,
+                Stage::ConfirmRemoval => wizard.remove()?,
+                Stage::InstallFailed => wizard.check(false)?,
+                stage if stage.can_connect() || matches!(stage, Stage::Report(_)) => {
+                    wizard.offer_install(Package::Latest)?;
+                }
+                _ => {}
             }
             Ok(())
         }

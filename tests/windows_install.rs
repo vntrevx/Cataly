@@ -3,6 +3,8 @@
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+#[path = "windows_install/maintenance.rs"]
+mod maintenance;
 #[path = "windows_install/omp.rs"]
 mod omp;
 mod support;
@@ -271,6 +273,9 @@ fn setup_doctor_waits_for_consent_and_reloads_without_restarting() {
 #[derive(Clone, Copy)]
 enum WizardAction {
     StopAtInvite,
+    Login {
+        manual: bool,
+    },
     #[cfg(feature = "voice")]
     DownloadOmp,
     StartAtSignIn,
@@ -285,7 +290,7 @@ impl WizardAction {
     fn answers(self) -> (&'static str, &'static str, bool) {
         match self {
             Self::Apply(voice) => (voice, "", true),
-            Self::StopAtInvite => ("", "", false),
+            Self::StopAtInvite | Self::Login { .. } => ("", "", false),
             #[cfg(feature = "voice")]
             Self::DownloadOmp => ("Codex", "off", true),
             Self::StartAtSignIn => ("", "", true),
@@ -385,9 +390,12 @@ fn run_wizard(hub: &TestHub, runtime: &Path, action: WizardAction) -> Vec<String
     let (tx, rx) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
         let mut rechecked = false;
+        let mut accounts = ["login", "login:anthropic", "provider:anthropic"].into_iter();
         for line in output.lines() {
             let line = line.unwrap();
-            let reply = if !rechecked && line.starts_with("\x1eP Codex CLI required:") {
+            let reply = if let WizardAction::Login { manual } = action {
+                omp::reply(&line, manual, &mut accounts, &mut input)
+            } else if !rechecked && line.starts_with("\x1eP Codex CLI required:") {
                 rechecked = true;
                 Some("retry")
             } else {
@@ -449,6 +457,9 @@ fn run_wizard(hub: &TestHub, runtime: &Path, action: WizardAction) -> Vec<String
     assert!(lines.iter().all(|line| !line.contains(VOICE_KEY)));
     if stop_at_invite {
         assert!(stderr.contains("Discord setup was stopped."), "{stderr}");
+    } else if matches!(action, WizardAction::Login { .. }) {
+        assert!(!stderr.contains("private-login"));
+        assert!(lines.iter().all(|line| !line.contains("private-login")));
     } else if !apply {
         assert!(stderr.contains("Settings were not applied."), "{stderr}");
     }
@@ -961,6 +972,23 @@ fn native_onboarding_finds_stock_omp_outside_path_and_answers_in_the_home_channe
     );
     // A new OMP transcript may not exist on disk until its first turn.
     verify_chat_recovery(&hub, &runtime, wait);
+    let reopened = hub
+        .sandboxed(&runtime)
+        .env("CATALY_RELEASE_KEY", key_hex())
+        .env("CATALY_SETUP_HOME_LINK", "1")
+        .env("PATH", "")
+        .args(["--internal-windows-onboarding", "--diagnose"])
+        .creation_flags(NO_WINDOW)
+        .output()
+        .unwrap();
+    assert!(reopened.status.success(), "{}", text(&reopened));
+    let home = format!("\x1eH {GUILD}/{HOME}");
+    assert!(
+        String::from_utf8(reopened.stdout)
+            .unwrap()
+            .lines()
+            .any(|line| line == home)
+    );
     stop_installed_hub(&hub);
 }
 

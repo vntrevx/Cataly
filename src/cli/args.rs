@@ -138,9 +138,13 @@ pub(crate) const COMMANDS: [Spec; 45] = [
     Spec {
         path: &["uninstall"],
         args: &[],
-        flags: &[],
+        flags: if cfg!(windows) { &["--stop"] } else { &[] },
         values: &["--prefix"],
-        summary: "remove the program folder and both links; config and state are kept",
+        summary: if cfg!(windows) {
+            "remove Cataly and keep config and state; --stop asks this native installation's hub to stop first (never forces a busy session; cannot combine with --prefix)"
+        } else {
+            "remove the program folder and both links; config and state are kept"
+        },
     },
     Spec {
         path: &["service", "enable"],
@@ -530,6 +534,10 @@ fn invocation(words: Vec<String>) -> Result<Invocation, String> {
     {
         return Err(format!("'{}' needs <{missing}>", spec.path.join(" ")));
     }
+    #[cfg(windows)]
+    if parsed.flag("--stop") && parsed.value("--prefix").is_some() {
+        return Err("run uninstall --stop from the installed command, without --prefix".into());
+    }
     Ok(Invocation::Run(parsed))
 }
 
@@ -624,6 +632,14 @@ mod tests {
             (&["job", "run", ""][..], "empty name refused"),
             (&["job", "run", "a", "b"][..], "unexpected argument 'b'"),
             (&["status", "--verbose"][..], "unknown flag --verbose"),
+            (&["uninstall", "--force"][..], "unknown flag --force"),
+            #[cfg(unix)]
+            (&["uninstall", "--stop"][..], "unknown flag --stop"),
+            #[cfg(windows)]
+            (
+                &["uninstall", "--stop", "--prefix", "other"][..],
+                "without --prefix",
+            ),
             (&["launch"][..], "unknown command 'launch'"),
             (&["events", "--limit", " "][..], "non-empty value"),
             (
