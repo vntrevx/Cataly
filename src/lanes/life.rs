@@ -21,6 +21,35 @@ const CONFIRM_BEAT: Duration = Duration::from_secs(5);
 /// Startup supervision bounds attempts until binding. Don't start another episode for a
 /// replacement that bound successfully but immediately died again.
 const STABLE_AFTER_EXIT: Duration = Duration::from_secs(60);
+/// As for the lead, no sixth automatic replacement in ten minutes.
+const RESTART_WINDOW: Duration = Duration::from_mins(10);
+const RESTART_LIMIT: usize = 5;
+
+/// Carried from one death watch to its replacement, not shared by other runs or lanes.
+#[derive(Default)]
+pub(super) struct Restarts(Vec<tokio::time::Instant>);
+
+impl Restarts {
+    fn bound(&mut self, at: tokio::time::Instant) {
+        self.0.push(at);
+    }
+
+    fn hold(&mut self, now: tokio::time::Instant) -> Option<&'static str> {
+        self.0.retain(|at| now.duration_since(*at) < RESTART_WINDOW);
+        if self
+            .0
+            .last()
+            .is_some_and(|at| now.duration_since(*at) < STABLE_AFTER_EXIT)
+        {
+            Some("process exited again within a minute; explicit reopen required")
+        } else if self.0.len() >= RESTART_LIMIT {
+            Some("five automatic restarts within ten minutes; explicit reopen required")
+        } else {
+            None
+        }
+    }
+}
+
 /// The alert when a held lane starts a turn by itself.
 const HELD_ACTIVE: &str = "a held work session started a turn; it stays held until you continue it";
 
@@ -143,10 +172,19 @@ impl Spoken {
 /// contradicts (a pause refused while the goal reads active, a resume refused while it reads
 /// paused) is retried for [`GOAL_SETTLE`]: OMP restores a resumed session's goal after the
 /// session connects, and refuses the change until then.
-pub(super) async fn goal_to<S: Control>(
+async fn goal_to<S: Control>(
     session: &S,
     op: &str,
     ok: &[GoalStatus],
+) -> Result<GoalStatus, String> {
+    goal_to_unless(session, op, ok, || false).await
+}
+
+pub(super) async fn goal_to_unless<S: Control>(
+    session: &S,
+    op: &str,
+    ok: &[GoalStatus],
+    cancelled: impl Fn() -> bool,
 ) -> Result<GoalStatus, String> {
     let from = match op {
         "pause" => Some(GoalStatus::Active),
@@ -155,6 +193,10 @@ pub(super) async fn goal_to<S: Control>(
     };
     let until = tokio::time::Instant::now() + GOAL_SETTLE;
     loop {
+        // A stop may be waiting for this turn while the restored goal settles.
+        if cancelled() {
+            return Err("interrupted by a lane action".into());
+        }
         let (goal, refused) = match session.goal(op, None).await {
             Ok(g) => (g, None),
             Err(why) => {
@@ -368,7 +410,7 @@ impl<R: Runtime> Lanes<R> {
         {
             return;
         }
-        match goal_to(session, "resume", &GOING).await {
+        match goal_to_unless(session, "resume", &GOING, || self.starts.interrupted(key)).await {
             Ok(_) => {
                 self.alert(
                     key,
@@ -764,15 +806,22 @@ impl<R: Runtime> Lanes<R> {
     /// notice once per active stretch (LANE req. 47), inbox flushes at turn end, shortly after a user
     /// message and on a beat while a written batch is unconfirmed, oversight wakes, and the lane's
     /// last words of a turn that made no report go to its thread ([`Lanes::turn_words`]).
-    pub(super) fn watch(self: Arc<Self>, rec: &Record, session: Arc<R::Session>, after_exit: bool) {
-        let stable = after_exit.then(|| tokio::time::Instant::now() + STABLE_AFTER_EXIT);
+    pub(super) fn watch(
+        self: Arc<Self>,
+        rec: &Record,
+        session: Arc<R::Session>,
+        mut restarts: Option<Restarts>,
+    ) {
+        if let Some(restarts) = &mut restarts {
+            restarts.bound(tokio::time::Instant::now());
+        }
         let run = rec
             .pending_reopen
             .as_ref()
             .and_then(super::reopen::Pending::starting_run)
             .unwrap_or(&rec.run_id);
         let binding = (rec.key.clone(), run.to_string());
-        crate::sys::spawn_detached(self.follow(binding, session, stable));
+        crate::sys::spawn_detached(self.follow(binding, session, restarts.unwrap_or_default()));
     }
 
     #[allow(clippy::too_many_lines)]
@@ -780,7 +829,7 @@ impl<R: Runtime> Lanes<R> {
         self: Arc<Self>,
         (key, run): (String, String),
         session: Arc<R::Session>,
-        stable: Option<tokio::time::Instant>,
+        restarts: Restarts,
     ) {
         let mut events = session.subscribe();
         let mut states = session.states();
@@ -789,7 +838,7 @@ impl<R: Runtime> Lanes<R> {
         if !session.alive()
             && let Some(record) = &session.snapshot().stop
         {
-            Box::pin(self.lost(&key, &run, &session, record, stable)).await;
+            Box::pin(self.lost(&key, &run, &session, record, restarts)).await;
             return;
         }
         let mut fresh = states.borrow_and_update().fresh;
@@ -909,7 +958,7 @@ impl<R: Runtime> Lanes<R> {
                     self.flush_inbox(&key, &session, false).await;
                 }
                 SessionEvent::Stopped { record } => {
-                    Box::pin(self.lost(&key, &run, &session, &record, stable)).await;
+                    Box::pin(self.lost(&key, &run, &session, &record, restarts)).await;
                     return;
                 }
                 _ => {}
@@ -927,8 +976,7 @@ impl<R: Runtime> Lanes<R> {
             return;
         };
         let snap = session.snapshot();
-        if !self.starts.stopping.load(Ordering::Acquire)
-            && !self.starts.cancelling(key)
+        if !self.starts.interrupted(key)
             && self.session(key).is_some_and(|s| Arc::ptr_eq(&s, session))
             && matches!(rec.state, State::Running | State::Rejected | State::Claimed)
             && rec.worker.is_none()
@@ -950,9 +998,9 @@ impl<R: Runtime> Lanes<R> {
         run: &str,
         session: &Arc<R::Session>,
         stopped: &crate::host::StopRecord,
-        stable: Option<tokio::time::Instant>,
+        mut restarts: Restarts,
     ) {
-        let repeat = stable.is_some_and(|until| tokio::time::Instant::now() < until);
+        let limit = restarts.hold(tokio::time::Instant::now());
         // A fresh start may still be confirming its kickoff outside the lane turn.
         self.starts.wait(Some(key)).await;
         let Ok(_turn) = self.turn(key).await else {
@@ -981,14 +1029,8 @@ impl<R: Runtime> Lanes<R> {
         );
         rec.startup_cleanup = Some(stopped.cleanup);
         rec.lost = Some(why.clone());
-        let saved = self
-            .save(&rec, Some(rev), Some(format!("lost: {why}")))
-            .await;
-        if self.starts.stopping.load(Ordering::Acquire) || self.starts.cancelling(key) {
-            return;
-        }
-
         let mut reason = "process gone";
+        let mut restart = None;
         if rec.worker.is_none()
             && rec.runtime == crate::config::session::RuntimeKind::Headless
             && rec.desk_draft.is_none()
@@ -996,26 +1038,42 @@ impl<R: Runtime> Lanes<R> {
         {
             reason = "process gone; inspect the work session before reopening";
             // The actor emits Stopped under its lock just before it publishes the final view.
-            if repeat {
-                reason = "process exited again within a minute; inspect before reopening";
-            } else if !was_lost
+            if !was_lost
                 && rec.run_id == run
                 && rec.pending_reopen.is_none()
                 && rec.doubt.is_none()
                 && rec.start_note.is_none()
                 && stopped.cleanup == crate::host::startup::Cleanup::LocalReaped
+                && stopped.how == "exited"
                 && rec.session_id == stopped.session_id
                 && !session.alive()
-                && let Some(goal) = restart_goal(&rec, &session.snapshot())
-                && let Ok(rev) = saved
-                && let Ok(source) = self.reopen_source(&rec, None).await
-                && self.delivery_settled(key).await
-                && matches!(self.recovery_hold(&rec).await, Ok(None))
             {
-                let cause = super::recovery::Resume::AfterExit(goal);
-                let _ = self.recover_existing(key, rec, rev, source, cause).await;
-                return;
+                let snap = session.snapshot();
+                // Save the fence with the exit. A Running/lost row alone would ask the next
+                // hub to resume the goal, even if the last Active readback was stale.
+                if let Some(hold) = limit.or_else(|| exit_hold(&snap)) {
+                    reason = hold;
+                    super::cleanup::hold_failed(&mut rec, hold);
+                } else {
+                    restart = restart_goal(&rec, &snap);
+                }
             }
+        }
+        let saved = self
+            .save(&rec, Some(rev), Some(format!("lost: {why}")))
+            .await;
+        if self.starts.interrupted(key) {
+            return;
+        }
+        if let Some(goal) = restart
+            && let Ok(rev) = saved
+            && let Ok(source) = self.reopen_source(&rec, None).await
+            && self.delivery_settled(key).await
+            && matches!(self.recovery_hold(&rec).await, Ok(None))
+        {
+            let cause = super::recovery::Resume::AfterExit(goal, restarts);
+            let _ = self.recover_existing(key, rec, rev, source, cause).await;
+            return;
         }
         self.process_gone(key, reason);
         // A worker lane comes back by itself once its worker answers (docs/design/workers.md 2.4).
@@ -1052,11 +1110,24 @@ impl<R: Runtime> Lanes<R> {
     }
 }
 
+fn exit_hold(snap: &Snapshot) -> Option<&'static str> {
+    if snap.restartable_exit {
+        return None;
+    }
+    if !snap.fresh {
+        return Some("process exited without a fresh state readback; explicit reopen required");
+    }
+    Some(match snap.goal.as_ref().map(|goal| goal.status) {
+        Some(GoalStatus::Paused) => "process exited with a paused goal; explicit reopen required",
+        Some(GoalStatus::Blocked) => "process exited with a blocked goal; explicit reopen required",
+        _ => "process exited without a safe session state; explicit reopen required",
+    })
+}
+
 /// Only an ordinary local headless exit can authorize a restart, and only for the exact
 /// binding that was running. The host retained its safety checks before clearing dialogs.
 fn restart_goal(rec: &Record, snap: &Snapshot) -> Option<GoalStatus> {
-    if snap.restartable_exit
-        && snap.runtime == "headless"
+    if snap.runtime == "headless"
         && rec.handle.as_deref() == Some(snap.handle.as_str())
         && rec.session_id == snap.session_id
         && rec.session_file == snap.session_file
@@ -1070,6 +1141,24 @@ fn restart_goal(rec: &Record, snap: &Snapshot) -> Option<GoalStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restarts_just_over_a_minute_apart_stop_at_five_in_ten_minutes() {
+        let first = tokio::time::Instant::now();
+        let mut restarts = Restarts::default();
+        for n in 0..5 {
+            let at = first + Duration::from_secs(61 * n);
+            assert_eq!(restarts.hold(at), None);
+            restarts.bound(at);
+        }
+        assert!(restarts.hold(first + Duration::from_secs(305)).is_some());
+        // The first binding, but not the next, has now left the rolling window.
+        let next = first + Duration::from_secs(600);
+        assert_eq!(restarts.hold(next), None);
+        restarts.bound(next);
+        assert!(restarts.hold(next + Duration::from_secs(60)).is_some());
+        assert_eq!(restarts.hold(next + Duration::from_secs(61)), None);
+    }
 
     #[tokio::test]
     async fn a_pending_lane_wake_flushes_on_a_fresh_readback_without_a_turn_end() {
@@ -1111,7 +1200,7 @@ mod tests {
         // Subscribe while stale; the readback is the only remaining source of a wake.
         tokio::select! {
             biased;
-            () = Arc::clone(&lanes).follow((rec.key, rec.run_id), Arc::clone(&session), None) => {
+            () = Arc::clone(&lanes).follow((rec.key, rec.run_id), Arc::clone(&session), Restarts::default()) => {
                 panic!("watch ended before delivery");
             }
             command = async {

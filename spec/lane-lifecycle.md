@@ -354,10 +354,12 @@ qualifies. This grants no authority to the work session.
 
 67. Headless: when a lane's OMP process exits or its rpc channel closes while the lane is not closing, the daemon marks
     the lane lost at once (keeping its state underneath). For an ordinary running local lane, a verified exit,
-    intact stream, known goal and free lease permit resuming that same run and session without replaying the
-    kickoff. An uncertain delivery, pending dialog, blocked or paused goal, owner stop or recovery hold prevents
-    it. A fast recovery records a non-urgent event. An unsafe recovery or a second exit within a minute of
-    automatic recovery calls for attention instead of a restart loop.
+    intact stream, fresh goal and usage state and a free lease permit resuming that same run and session
+    without replaying the kickoff. An uncertain delivery, pending dialog, blocked or paused goal, owner stop
+    or recovery hold prevents it. A fast recovery records a non-urgent event. Do not infer permission to
+    resume a goal from a stale state. If the replacement exits within a minute, or a sixth automatic restart
+    would be needed within ten minutes in this hub run, hold the lane until explicitly reopened. A hub
+    restart clears the running count, not the hold.
 68. Tern: the extension keeps a connection to the daemon. If it closes, or tern reports the block gone, the lane is
     marked lost the same way. A connection that misses heartbeats for 45 s is treated as closed.
 69. A lost lane is never deleted and its worktrees are kept. Recovery is a reopen-style restart of the same session

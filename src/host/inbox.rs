@@ -2216,7 +2216,7 @@ mod tests {
         assert_eq!(session.snapshot().status, Status::Working);
         mailbox.flush_with(Some(&*session), limits).await.unwrap();
         assert_eq!(fake.seen("steer").len(), 1);
-        assert!(fake.seen("follow_up").is_empty());
+        assert_eq!(fake.seen("follow_up"), [] as [serde_json::Value; 0]);
         assert!(mailbox.waking_pending().await);
     }
 
@@ -2245,8 +2245,8 @@ mod tests {
             .unwrap();
         assert!(session.snapshot().settled_idle());
         assert!(mailbox.waking_pending().await);
-        assert!(fake.seen("follow_up").is_empty());
-        assert!(fake.seen("prompt").is_empty());
+        assert_eq!(fake.seen("follow_up"), [] as [serde_json::Value; 0]);
+        assert_eq!(fake.seen("prompt"), [] as [serde_json::Value; 0]);
     }
 
     /// A turn that gave its answer and only waits for background work streams nothing: OMP starts a

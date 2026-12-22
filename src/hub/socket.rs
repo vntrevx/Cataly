@@ -99,17 +99,26 @@ fn unlink_socket(path: &Path, identity: (u64, u64)) -> io::Result<()> {
 #[cfg(unix)]
 impl Endpoint {
     fn stage(path: &Path) -> io::Result<(tokio::net::UnixListener, std::path::PathBuf)> {
+        use std::os::unix::net::SocketAddr;
+
         use ring::rand::SecureRandom as _;
 
+        // The filesystem can publish a name too long for connect(2), notably a worker
+        // bridge in a runtime directory that only just fits hub.sock.
+        SocketAddr::from_pathname(path)?;
+        let width = path.file_name().unwrap_or_default().len();
         let rng = ring::rand::SystemRandom::new();
         for _ in 0..8 {
             let mut bytes = [0; 4];
             rng.fill(&mut bytes)
                 .map_err(|_| io::Error::other("cannot name the temporary socket"))?;
-            // Stay within the same address limit even for an explicit short socket name.
+            // A one-byte CATALY_SOCKET basename need not limit us to 16 staging names.
             let mut name = crate::sys::hex(&bytes);
-            name.truncate(path.file_name().unwrap_or_default().len());
-            let staged = path.with_file_name(name);
+            let mut staged = path.with_file_name(&name);
+            while name.len() > width && SocketAddr::from_pathname(&staged).is_err() {
+                name.pop();
+                staged.set_file_name(&name);
+            }
             if staged != path {
                 match tokio::net::UnixListener::bind(&staged) {
                     Ok(socket) => return Ok((socket, staged)),
@@ -795,6 +804,28 @@ mod tests {
             0o600
         );
         drop(second);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn short_socket_names_can_share_a_directory_with_one_digit_files() {
+        let dir = scratch("short");
+        for digit in "0123456789abcdef".chars() {
+            std::fs::write(dir.join(digit.to_string()), b"occupied").unwrap();
+        }
+        let path = dir.join("s");
+        let _listener = bind(&path).unwrap();
+        std::os::unix::net::UnixStream::connect(&path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_short_stage_cannot_publish_an_unconnectable_address() {
+        let dir = scratch("long");
+        let path = dir.join("x".repeat(108));
+        let result = bind(&path);
+        assert!(matches!(result, Err(BindError::Io(e)) if e.kind() == ErrorKind::InvalidInput));
+        assert!(!path.exists());
     }
 
     #[cfg(unix)]

@@ -933,6 +933,27 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_dropped_approval_invalidates_an_otherwise_clean_eof() {
+        let stream = concat!(
+            "{\"type\":\"ready\",\"protocolVersion\":1}\n",
+            "{\"type\":\"agent_start\"}\n",
+            "{\"type\":\"extension_ui_request\",\"method\":\"confirm\",\"id\":\"approve\"}\n"
+        );
+        let (tx, _rx) = mpsc::channel(1);
+        let mut rpc = Rpc::connect(
+            stream.as_bytes(),
+            tokio::io::sink(),
+            Duration::from_secs(5),
+            Some(tx),
+        )
+        .await
+        .unwrap();
+        (&mut rpc.reader).await.unwrap();
+        assert_eq!(rpc.dropped_events(), 1);
+        assert!(!rpc.clean_eof());
+    }
+
+    #[tokio::test]
     async fn a_cut_frame_is_not_an_ordinary_child_exit() {
         let [first, _] = chunks(br#"{"type":"agent_start"}"#, 6);
         for stream in [r#"{"type":"message"#, first.as_str()] {

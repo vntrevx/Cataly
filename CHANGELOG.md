@@ -6,8 +6,8 @@
   OMP status reply, Cataly checks again without repeating your command. Discord waits for a
   message to be accepted before announcing your return.
 - If a local headless work session exits unexpectedly, Cataly can resume that same session
-  without restarting the hub. A second quick exit stops recovery. After an update, running
-  sessions can also come back when the matching OMP bridge becomes available.
+  without restarting the hub. Repeated exits or an unconfirmed goal stop automatic recovery.
+  After an update, running sessions can also come back when the matching OMP bridge becomes available.
 - Reloading a missing or empty configuration now keeps the running settings. On Unix, the hub
   can restore a missing control socket without disconnecting existing clients.
 - On Windows, repeated chat and automatic updates can start while the hub is

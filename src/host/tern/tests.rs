@@ -555,6 +555,52 @@ async fn an_awaiting_turn_the_hub_did_not_interrupt_stays_working() {
     assert_eq!(seen.lock().unwrap().len(), 1);
 }
 
+#[tokio::test]
+async fn a_failed_refresh_does_not_authorize_a_rollover_delivery() {
+    let (session, seen) = bound(|_| json!({"refused":"busy"})).await;
+    session.port.event(&json!({ "kind": "agent_start" }));
+    session.port.event(&json!({
+        "kind": "agent_end", "will_continue": true, "awaiting": true
+    }));
+    let mut follow = delivery("[cataly:4a4a4a4a] while waiting", false);
+    follow.timing = Timing::Awaiting(Status::Working);
+    follow.fresh = session.refresh().await.is_ok();
+    assert!(matches!(
+        session.deliver(follow).await,
+        DeliverOutcome::NotReady(..)
+    ));
+    assert!(seen.lock().unwrap().iter().all(|c| c["op"] != "deliver"));
+}
+
+/// An earlier poll reporting no jobs must not release a new interrupt's background hold.
+#[tokio::test]
+async fn a_late_state_reply_cannot_settle_a_new_background_wait() {
+    let (port, attached) = port();
+    let bridge = Arc::downgrade(&port);
+    let (_seen, tx) = fake_bridge(&port, move |cmd| {
+        if cmd["op"] == "state" {
+            bridge.upgrade().unwrap().event(&json!({
+                "kind": "agent_end", "will_continue": true, "awaiting": true
+            }));
+            return json!({"idle":true, "async_pending":false});
+        }
+        json!({})
+    });
+    port.attach(&hello("s1", 42), "k1", tx, false).unwrap();
+    attached.await.unwrap();
+    port.bind(&spec("t1", None)).await.unwrap();
+    let session = Session {
+        port,
+        links: Arc::default(),
+    };
+    session.port.event(&json!({"kind":"agent_start"}));
+    session.interrupt(None).await.unwrap();
+    session.refresh().await.unwrap();
+    let waiting = session.snapshot();
+    assert!(waiting.background_pending, "{waiting:?}");
+    assert!(!waiting.settled_idle());
+}
+
 /// An interrupt that finds the bridge idle clears the working state the hub still held, instead of
 /// leaving it working with nothing to interrupt (#486).
 #[tokio::test]

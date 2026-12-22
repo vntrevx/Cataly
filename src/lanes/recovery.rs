@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use super::life::goal_to;
+use super::life::goal_to_unless;
 use super::record::{Record, State};
 use super::startup::Ownership;
 use super::{AdmissionError, Lanes, RestartNotice};
@@ -25,7 +25,7 @@ const REQUEST_NOTES: usize = 300;
 pub(super) enum Resume {
     Startup,
     RuntimeReady,
-    AfterExit(GoalStatus),
+    AfterExit(GoalStatus, super::life::Restarts),
 }
 
 impl<R: Runtime> Lanes<R> {
@@ -284,8 +284,7 @@ impl<R: Runtime> Lanes<R> {
             && (rev != expected
                 || rec.lost.is_none()
                 || !can_wait_for_runtime(&rec)
-                || self.starts.stopping.load(Ordering::Acquire)
-                || self.starts.cancelling(key))
+                || self.starts.interrupted(key))
         {
             return None;
         }
@@ -335,7 +334,7 @@ impl<R: Runtime> Lanes<R> {
         cause: Resume,
     ) -> Option<Revision> {
         let exit_goal = match cause {
-            Resume::AfterExit(goal) => Some(goal),
+            Resume::AfterExit(goal, _) => Some(goal),
             Resume::Startup | Resume::RuntimeReady => None,
         };
         let config = self.cfg();
@@ -370,10 +369,10 @@ impl<R: Runtime> Lanes<R> {
             self.save(&rec, Some(rev), None).await.ok()?
         };
         let identity = (id.clone(), PathBuf::from(file));
-        let ownership = if exit_goal.is_some() {
-            Ownership::AfterExit(identity)
-        } else {
-            Ownership::ResumeExisting(identity)
+        let startup = matches!(cause, Resume::Startup);
+        let ownership = match cause {
+            Resume::AfterExit(_, restarts) => Ownership::AfterExit(identity, restarts),
+            Resume::Startup | Resume::RuntimeReady => Ownership::ResumeExisting(identity),
         };
         let outcome = self
             .start(
@@ -399,14 +398,11 @@ impl<R: Runtime> Lanes<R> {
             }
             return None;
         }
-        if !was_active
-            || self.starts.stopping.load(Ordering::Acquire)
-            || self.starts.cancelling(key)
-        {
+        if !was_active || self.starts.interrupted(key) {
             return None;
         }
-        if let Err(e) = Self::resume_recovered_goal(&session, exit_goal).await {
-            if session.alive() && !self.starts.stopping.load(Ordering::Acquire) {
+        if let Err(e) = self.resume_recovered_goal(key, &session, exit_goal).await {
+            if session.alive() && !self.starts.interrupted(key) {
                 let why = format!("goal not resumed: {e}");
                 if exit_goal.is_some() {
                     self.keep_locked(key, |r| super::cleanup::hold_failed(r, &why))
@@ -418,11 +414,7 @@ impl<R: Runtime> Lanes<R> {
             }
             return None;
         }
-        if !matches!(cause, Resume::Startup)
-            && session.alive()
-            && !self.starts.stopping.load(Ordering::Acquire)
-            && !self.starts.cancelling(key)
-        {
+        if !startup && session.alive() && !self.starts.interrupted(key) {
             self.flush_inbox(key, &session, true).await;
             self.nudge.notify_one();
             if exit_goal.is_some() {
@@ -437,6 +429,8 @@ impl<R: Runtime> Lanes<R> {
     }
 
     async fn resume_recovered_goal(
+        &self,
+        key: &str,
         session: &R::Session,
         exit_goal: Option<GoalStatus>,
     ) -> Result<GoalStatus, String> {
@@ -455,10 +449,11 @@ impl<R: Runtime> Lanes<R> {
                 return Err("the goal changed while the session was down".into());
             }
         }
-        goal_to(
+        goal_to_unless(
             session,
             "resume",
             &[GoalStatus::Active, GoalStatus::Complete],
+            || self.starts.interrupted(key),
         )
         .await
     }
@@ -510,4 +505,50 @@ fn can_wait_for_runtime(rec: &Record) -> bool {
         && rec.pending_reopen.is_none()
         && rec.doubt.is_none()
         && rec.start_note.is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_stop_during_goal_readback_prevents_a_late_resume() {
+        use crate::host::testing::{Fake, spec};
+
+        let (store, _writer, dir) = crate::store::tests::open_temp("lane-resume-stop");
+        let (lanes, rec) = crate::lanes::tests::registration_lane(store, &dir).await;
+        let fake = Fake::start();
+        fake.set(|s| s.goal = Some("paused"));
+        let (session, _) = fake.bind(spec("handle", None)).await.unwrap();
+
+        // Start on fresh evidence. OMP refuses the first resume while restoring the goal.
+        // The stop arrives during the readback that would otherwise allow another try.
+        let reads = fake.seen("get_state").len();
+        fake.set(|s| {
+            s.goal_refusals = ["goal not restored yet"].into();
+            s.hold_states = true;
+        });
+        let resume = lanes.resume_recovered_goal(&rec.key, &session, Some(GoalStatus::Active));
+        tokio::pin!(resume);
+        tokio::select! {
+            early = &mut resume => panic!("resume returned before readback: {early:?}"),
+            _ = fake.wait_seen("get_state", reads + 1) => {}
+        }
+        let _stop = lanes.starts.cancel(&rec.key, Some(&rec.run_id));
+        fake.set(|s| s.hold_states = false);
+        fake.release_states();
+        assert!(resume.await.is_err());
+        assert_eq!(
+            fake.seen("goal")
+                .iter()
+                .filter(|op| op["op"] == "resume")
+                .count(),
+            1
+        );
+        assert_eq!(
+            session.snapshot().goal.as_ref().unwrap().status,
+            GoalStatus::Paused
+        );
+        fake.exit();
+    }
 }

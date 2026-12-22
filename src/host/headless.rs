@@ -55,6 +55,9 @@ const FORCE_IDLE_WAIT: Duration = Duration::from_secs(15);
 /// says the work is done (HOST req. 62). Nothing is read this way once it has settled.
 const SETTLE_TICK: Duration = Duration::from_secs(2);
 
+const EXTRA_USAGE: &str =
+    "the usage limit reports extra usage; fenced before a request could bill overage";
+
 /// The part of the startup deadline the model query leaves for binding after it: a bridge that
 /// has not connected by then leaves the model unverified instead of failing the start.
 const BIND_MARGIN: Duration = Duration::from_secs(2);
@@ -769,6 +772,8 @@ struct State {
     dialogs: Vec<Dialog>,
     ring: Ring,
     turn_started_ms: Option<i64>,
+    /// Only a read begun after the last state-changing event can restore freshness.
+    read_version: u64,
     /// When a readback last showed a turn over.
     turn_ended_ms: Option<i64>,
     /// A run ended since the last idle readback; `Some(true)` requires a transcript even if none
@@ -806,6 +811,11 @@ struct State {
 }
 
 impl State {
+    fn invalidate(&mut self) {
+        self.read_version = self.read_version.wrapping_add(1);
+        self.fresh = false;
+    }
+
     fn check_model_session(&self, target: ChangeTarget<'_>) -> Result<(), String> {
         let current = self.latest.as_ref().filter(|s| {
             self.bound
@@ -1259,6 +1269,10 @@ impl Session {
         };
         let first = state().await?;
         let second = state().await?;
+        // Recovery may resume a goal before any subsequent delivery readback.
+        if first.extra_usage || second.extra_usage {
+            return Err(BindFailure::Invalid(EXTRA_USAGE.into()));
+        }
         if first.session_id != second.session_id || first.session_file != second.session_file {
             return Err(BindFailure::Invalid(
                 "two get_state answers named different sessions".into(),
@@ -1737,24 +1751,35 @@ impl Inner {
             .await
     }
 
-    async fn get_state(&self) -> Result<ReadState, String> {
-        match self.call("get_state", &[]).await {
+    async fn get_state(&self, within: Duration) -> Result<ReadState, String> {
+        let result = match self.rpc.call(rpc::command("get_state", &[]), within).await {
             Ok(reply) if reply.success => read_state(reply.data.as_ref())
                 .ok_or_else(|| "get_state answered without a session identity".to_string()),
             Ok(reply) => Err(format!(
                 "OMP refused get_state: {}",
                 reply.error.unwrap_or_default()
             )),
+            // EOF is not itself a state change. Preserve the last readback if nothing invalidated
+            // it, even if an incidental refresh was outstanding when the child exited.
+            Err(e @ RpcError::Closed) => return Err(format!("get_state: {e}")),
             Err(e) => {
                 let reason = format!("get_state: {e}");
-                // EOF is handled by the exit watcher. A missing reply can be read again under a
-                // new ID, but a partial write or a corrupt stream cannot be trusted (HOST 30–33).
-                if !matches!(e, RpcError::Closed | RpcError::Timeout("response")) {
+                // A missing reply can be read again under a new ID, but a partial write or a
+                // corrupt stream cannot be trusted (HOST 30–33).
+                if !matches!(e, RpcError::Timeout("response")) {
                     self.fault(&reason);
                 }
                 Err(reason)
             }
+        };
+        if result.is_err() {
+            let mut st = self.lock();
+            if st.fresh && st.fault.is_none() && st.stop.is_none() && !st.stopping {
+                st.invalidate();
+                self.publish(&mut st);
+            }
         }
+        result
     }
 
     /// A fresh readback, shared with callers that were already waiting for one (HOST req. 5).
@@ -1774,71 +1799,85 @@ impl Inner {
         result
     }
 
-    async fn readback_locked(&self, selection: Option<&mut Resolution>) -> Result<(), String> {
-        self.readbacks.fetch_add(1, Ordering::AcqRel);
-        self.apply(self.get_state().await?, selection)
+    async fn readback_locked(&self, mut selection: Option<&mut Resolution>) -> Result<(), String> {
+        let deadline = tokio::time::Instant::now() + RESPONSE_TIMEOUT;
+        loop {
+            let within = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if within.is_zero() {
+                return Err("session state changed throughout the readback".into());
+            }
+            self.readbacks.fetch_add(1, Ordering::AcqRel);
+            let version = self.lock().read_version;
+            let state = self.get_state(within).await?;
+            if self.apply(state, selection.as_deref_mut(), version)? {
+                return Ok(());
+            }
+            // An event overtook this reply. Read its new state within the original deadline;
+            // callers already queued behind the gate will share that read.
+        }
     }
 
-    /// Compares a readback with the bound identity and the spend rules.
-    fn apply(&self, state: ReadState, selection: Option<&mut Resolution>) -> Result<(), String> {
-        let (fault, confirmed) = {
-            let mut st = self.lock();
-            let mut fault = None;
-            if let Some((id, file)) = &st.bound
-                && (id != &state.session_id || *file != self.recorded(&state.session_file))
-            {
-                fault = Some(format!(
-                    "OMP switched transcripts: bound {id}, now {} at {}",
-                    state.session_id, state.session_file
-                ));
-            } else if state.extra_usage {
-                fault = Some(
-                    "the usage limit reports extra usage; fenced before a request could bill overage"
-                        .to_string(),
-                );
-            } else if state.idle()
-                && let Some(required) = st.turn_done.take()
-                && self.worker.is_none()
-            {
-                if Path::new(&state.session_file).is_file() {
-                    st.transcript_seen = true;
-                } else if required || st.transcript_seen {
-                    fault = Some("the transcript is missing after a completed turn".into());
-                }
+    /// Check identity and spending even on an overtaken reply. `false` means it was too old
+    /// to establish current state, in particular the goal that an exit may authorize resuming.
+    fn apply(
+        &self,
+        state: ReadState,
+        selection: Option<&mut Resolution>,
+        version: u64,
+    ) -> Result<bool, String> {
+        let mut st = self.lock();
+        let mut fault = None;
+        if let Some((id, file)) = &st.bound
+            && (id != &state.session_id || *file != self.recorded(&state.session_file))
+        {
+            fault = Some(format!(
+                "OMP switched transcripts: bound {id}, now {} at {}",
+                state.session_id, state.session_file
+            ));
+        } else if state.extra_usage {
+            fault = Some(EXTRA_USAGE.to_string());
+        } else if version != st.read_version {
+            return Ok(false);
+        } else if state.idle()
+            && let Some(required) = st.turn_done.take()
+            && self.worker.is_none()
+        {
+            if Path::new(&state.session_file).is_file() {
+                st.transcript_seen = true;
+            } else if required || st.transcript_seen {
+                fault = Some("the transcript is missing after a completed turn".into());
             }
-            // A turn the hub's own interrupt ended is over even while OMP is not settled (HOST
-            // req. 62); its start time is kept in `turn_ended_ms` for delivery confirmation.
-            let over = state.idle() || (st.ended_by_interrupt() && state.quiet());
-            if over && st.turn_started_ms.take().is_some() {
-                st.turn_ended_ms = Some(now_ms());
-            }
-            if state.idle() {
-                // OMP settled, with or without a turn after the interrupt: nothing of that turn is
-                // left to protect.
-                st.interrupted = false;
-                st.awaiting = false;
-            }
-            let changed = st.latest.as_ref().is_some_and(|previous| {
-                previous.model.is_some()
-                    && (previous.model != state.model || previous.upstream != state.upstream)
-            });
-            st.latest = Some(state);
-            st.fresh = true;
-            let confirmed = match selection {
-                Some(r) if fault.is_none() => self.confirm_model(&mut st, r),
-                _ => Ok(()),
-            };
-            self.track_model(&mut st, changed);
-            self.publish(&mut st);
-            (fault, confirmed)
-        };
-        match fault {
-            Some(reason) => {
-                self.fault(&reason);
-                Err(reason)
-            }
-            None => confirmed,
         }
+        if let Some(reason) = fault {
+            // Never publish an unsafe reply as fresh or let an exit race ahead of its fault.
+            self.fault_locked(&mut st, &reason);
+            return Err(reason);
+        }
+        // A turn the hub's own interrupt ended is over even while OMP is not settled (HOST
+        // req. 62); its start time is kept in `turn_ended_ms` for delivery confirmation.
+        let over = state.idle() || (st.ended_by_interrupt() && state.quiet());
+        if over && st.turn_started_ms.take().is_some() {
+            st.turn_ended_ms = Some(now_ms());
+        }
+        if state.idle() {
+            // OMP settled, with or without a turn after the interrupt: nothing of that turn is
+            // left to protect.
+            st.interrupted = false;
+            st.awaiting = false;
+        }
+        let changed = st.latest.as_ref().is_some_and(|previous| {
+            previous.model.is_some()
+                && (previous.model != state.model || previous.upstream != state.upstream)
+        });
+        st.latest = Some(state);
+        st.fresh = true;
+        let confirmed = match selection {
+            Some(r) => self.confirm_model(&mut st, r),
+            None => Ok(()),
+        };
+        self.track_model(&mut st, changed);
+        self.publish(&mut st);
+        confirmed.map(|()| true)
     }
 
     fn before_model_write(
@@ -2084,6 +2123,7 @@ impl Inner {
             && cleanup == Cleanup::LocalReaped
             && self.rpc.clean_eof()
             && st.bound.is_some()
+            && st.fresh
             && st.fault.is_none()
             && st.pending.is_none()
             && st.dialogs.is_empty()
@@ -2262,7 +2302,7 @@ impl Inner {
             will_continue && (!awaiting || self.role == Role::Lead),
         );
         let mut st = self.lock();
-        st.fresh = false;
+        st.invalidate();
         st.awaiting = awaiting;
         st.turn_done = (!will_continue).then(|| Self::terminal_requires_file(frame));
         if !will_continue
@@ -2306,7 +2346,7 @@ impl Inner {
         match kind {
             "agent_start" => {
                 let mut st = self.lock();
-                st.fresh = false;
+                st.invalidate();
                 // A new turn is OMP's own: neither the hub's interrupt nor a wait for background
                 // work says anything about it.
                 st.interrupted = false;
@@ -2338,7 +2378,7 @@ impl Inner {
             "prompt_result" => self.on_prompt_result(frame),
             "session_settled" => {
                 let mut st = self.lock();
-                st.fresh = false;
+                st.invalidate();
                 self.emit(&mut st, SessionEvent::Quiet);
                 drop(st);
                 self.queue_readback();
@@ -2357,7 +2397,7 @@ impl Inner {
                     to: text("to"),
                     reason: text("reason"),
                 });
-                st.fresh = false;
+                st.invalidate();
                 self.settle_fallback(&mut st);
                 self.publish(&mut st);
                 drop(st);
@@ -2366,7 +2406,7 @@ impl Inner {
             "model_changed" => {
                 // OMP 19.1.1 sends this frame without the model; the readback names it.
                 let mut st = self.lock();
-                st.fresh = false;
+                st.invalidate();
                 self.publish(&mut st);
                 drop(st);
                 self.queue_readback();
@@ -2556,7 +2596,7 @@ impl Inner {
             .and_then(Value::as_str)
             .map(str::to_string);
         let mut st = self.lock();
-        st.fresh = false;
+        st.invalidate();
         if status == "error" && error.is_some_and(is_cost_cap) {
             self.cost_capped(&mut st, message.as_deref());
         } else if status == "error" && error.is_some_and(is_usage_limit) {
@@ -2930,7 +2970,7 @@ impl Control for Session {
         }
         {
             let mut st = inner.lock();
-            st.fresh = false;
+            st.invalidate();
             inner.publish(&mut st);
         }
         inner.readback().await?;
@@ -3356,6 +3396,17 @@ mod tests {
         assert!(matches!(wrong, DeliverOutcome::NotReady(..)), "{wrong:?}");
     }
 
+    #[tokio::test]
+    async fn extra_usage_fences_binding_before_a_goal_can_resume() {
+        let fake = Fake::start();
+        fake.set(|s| s.extra_usage = true);
+        let Err(error) = fake.bind(spec("h1", None)).await else {
+            panic!("bound a session reporting extra usage");
+        };
+        assert!(error.to_string().contains("extra usage"), "{error}");
+        assert!(!error.retryable());
+    }
+
     /// A paused goal refuses delivery, and the outcome names the goal, not the idle status.
     #[tokio::test]
     async fn a_paused_goal_is_named_as_the_reason() {
@@ -3422,7 +3473,7 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(60)).await;
         assert_eq!(fake.seen("get_state").len(), before + 2);
         assert!(session.snapshot().settled_idle());
-        assert!(fake.seen("abort").is_empty());
+        assert_eq!(fake.seen("abort"), [] as [serde_json::Value; 0]);
         let delivered = session
             .deliver(Delivery {
                 expected_session: fake.session_id(),
@@ -3434,6 +3485,60 @@ mod tests {
             .await;
         assert!(matches!(delivered, DeliverOutcome::Delivered { .. }));
         assert_eq!(fake.seen("prompt").len(), 1);
+    }
+
+    /// A late turn-start reply must not suppress recovery when the turn-end reply is lost.
+    #[tokio::test(start_paused = true)]
+    async fn a_missed_end_readback_recovers_even_after_a_late_working_reply() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        let before = fake.seen("get_state").len();
+        fake.set(|s| {
+            s.streaming = true;
+            s.hold_states = true;
+        });
+        fake.push(json!({"type": "agent_start"}));
+        fake.wait_seen("get_state", before + 1).await;
+        fake.set(|s| s.streaming = false);
+        session
+            .inner
+            .on_frame(&json!({"type": "agent_end", "isTerminal": false}))
+            .await;
+        fake.release_states();
+        fake.wait_seen("get_state", before + 2).await;
+        fake.set(|s| s.hold_states = false);
+        let mut states = session.states();
+        tokio::time::timeout(
+            RESPONSE_TIMEOUT + SETTLE_TICK * 2,
+            states.wait_for(|s| s.settled_idle() && s.takes_input()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_turn_start_overtakes_an_orderly_close_idle_check() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        let before = fake.seen("get_state").len();
+        fake.set(|s| s.hold_states = true);
+        let close = session.close(false);
+        let start = async {
+            fake.wait_seen("get_state", before + 1).await;
+            fake.set(|s| {
+                s.streaming = true;
+                s.hold_states = false;
+            });
+            session.inner.on_frame(&json!({"type":"agent_start"})).await;
+            fake.release_states();
+        };
+        let (result, ()) = tokio::join!(close, start);
+        assert!(result.is_err());
+        fake.wait_for(&session, |s| s.status == Status::Working)
+            .await;
+        assert!(session.alive());
+        assert_eq!(fake.seen("abort"), [] as [serde_json::Value; 0]);
     }
 
     /// An old idle readback does not authorize an orderly rollover after a missed reply.
@@ -3450,7 +3555,7 @@ mod tests {
         fake.set(|s| s.hold_states = false);
         session.refresh().await.unwrap();
         assert_eq!(session.snapshot().status, Status::Working);
-        assert!(fake.seen("abort").is_empty());
+        assert_eq!(fake.seen("abort"), [] as [serde_json::Value; 0]);
     }
 
     /// The turn-start readback still in flight when the turn ends answers `Working`; the turn-end
@@ -4899,6 +5004,78 @@ mod tests {
             let snapshot = fake.wait_for(&session, |s| s.stop.is_some()).await;
             assert!(!snapshot.restartable_exit, "{goal}: {snapshot:?}");
         }
+    }
+
+    /// The old active goal is not evidence for resuming a pause at turn end. Even a late
+    /// active readback begun before the end must not restore freshness.
+    #[tokio::test]
+    async fn an_exit_before_turn_end_readback_cannot_resume_a_paused_goal() {
+        for late in [false, true] {
+            let fake = Fake::start();
+            fake.set(|s| s.goal = Some("active"));
+            let session = started(&fake).await;
+            let before = fake.seen("get_state").len();
+            fake.set(|s| s.hold_states = true);
+            if late {
+                fake.set(|s| s.streaming = true);
+                fake.push(json!({"type":"agent_start"}));
+                fake.wait_seen("get_state", before + 1).await;
+            }
+            fake.set(|s| {
+                s.goal = Some("paused");
+                s.streaming = false;
+            });
+            let mut events = session.subscribe();
+            fake.push(json!({"type":"agent_end", "isTerminal":false}));
+            assert!(matches!(
+                events.recv().await.unwrap().1,
+                SessionEvent::TurnEnded { .. }
+            ));
+            if late {
+                fake.release_states();
+            }
+            fake.wait_seen("get_state", before + 1 + usize::from(late))
+                .await;
+            assert!(!session.snapshot().fresh);
+            fake.exit();
+            let snapshot = fake.wait_for(&session, |s| s.stop.is_some()).await;
+            assert!(!snapshot.restartable_exit, "{snapshot:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn eof_during_an_incidental_refresh_keeps_a_fresh_exit_restartable() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        let before = fake.seen("get_state").len();
+        fake.set(|s| s.hold_states = true);
+        let exit = async {
+            fake.wait_seen("get_state", before + 1).await;
+            fake.exit();
+        };
+        let (result, ()) = tokio::join!(session.refresh(), exit);
+        assert!(result.is_err());
+        let snapshot = fake.wait_for(&session, |s| s.stop.is_some()).await;
+        assert!(snapshot.fresh && snapshot.restartable_exit, "{snapshot:?}");
+    }
+
+    /// OMP accepted pause, but exited before we could confirm it. Its previous active goal
+    /// cannot authorize resuming the paused goal in a replacement process.
+    #[tokio::test]
+    async fn an_exit_with_a_stale_goal_does_not_authorize_restart() {
+        let fake = Fake::start();
+        fake.set(|s| s.goal = Some("active"));
+        let session = started(&fake).await;
+        let before = fake.seen("get_state").len();
+        fake.set(|s| s.hold_states = true);
+        let exit = async {
+            fake.wait_seen("get_state", before + 1).await;
+            fake.exit();
+        };
+        let (result, ()) = tokio::join!(session.goal("pause", None), exit);
+        assert!(result.is_err());
+        let snapshot = fake.wait_for(&session, |s| s.stop.is_some()).await;
+        assert!(!snapshot.restartable_exit, "{snapshot:?}");
     }
 
     #[tokio::test]

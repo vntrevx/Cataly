@@ -179,11 +179,14 @@ impl<R: Runtime> Lanes<R> {
 
     pub(super) async fn finish_reopen(&self, key: &str) -> Result<String, String> {
         let (mut rec, mut rev) = self.load(key).await?;
-        let (_finishing, mut cancel) = self.starts.enter(key, &rec.run_id)?;
         let pending = rec
             .pending_reopen
             .as_ref()
             .ok_or("no pending reopen intent")?;
+        // Register the run whose goal and note we are about to deliver. Once committed,
+        // its stop must reach this operation; the previous run's button must not.
+        let run = pending.starting_run().unwrap_or(&rec.run_id);
+        let (_finishing, mut cancel) = self.starts.enter(key, run)?;
         let target = format!("lane:{key}");
         let recovery = Recovery {
             store: &self.env.store,

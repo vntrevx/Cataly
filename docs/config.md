@@ -1115,10 +1115,14 @@ record, conversation, messages and worktrees. Ask Cataly to reopen it: the `work
 answers `resumed`, `recovering` (the final result follows in the work session's thread), or `held`.
 
 If a running local headless session exits unexpectedly, Cataly checks that the old process is gone,
-the conversation is the same and no approval, spending limit or uncertain delivery blocks recovery.
-It can then resume the same work without repeating the original request. A second exit within a
-minute of automatic recovery needs attention. After a hub restart, if OMP or its matching bridge is
-not ready, Cataly rechecks before starting the session. A session you stop stays stopped.
+the conversation is the same and the latest goal and spending status are known. An open approval,
+a spending limit or an uncertain delivery prevents automatic recovery. Otherwise Cataly can resume
+the same work without repeating the original request.
+
+If the replacement exits within a minute, or the same run would need a sixth automatic restart
+in ten minutes, Cataly holds the work for you to inspect and reopen. Restarting the hub does not
+clear a hold. If OMP or its matching bridge is not ready at hub startup, Cataly rechecks before
+starting the session. A session you stop stays stopped.
 
 On your own message, Cataly can close despite unsent work or failed checks, open past the
 session or worker cap, or restart a live work session now.

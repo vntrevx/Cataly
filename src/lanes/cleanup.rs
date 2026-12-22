@@ -48,14 +48,14 @@ impl<R: Runtime> Lanes<R> {
             }
             return "interrupted by hub shutdown; recovery and work retained".into();
         }
-        if matches!(ownership, Ownership::AfterExit(_)) && self.starts.cancelling(&rec.key) {
+        if ownership.automatic(&rec) && self.starts.cancelling(&rec.key) {
             // The waiting lifecycle action owns the outcome and the next owner notice.
             rec.lost = Some(why.clone());
             let _ = self.save(&rec, Some(rev), Some(why)).await;
             return "interrupted by a lane action".into();
         }
         match ownership {
-            Ownership::ResumeExisting((id, file)) | Ownership::AfterExit((id, file)) => {
+            Ownership::ResumeExisting((id, file)) | Ownership::AfterExit((id, file), _) => {
                 rec.session_id = Some(id.clone());
                 rec.session_file = Some(file.display().to_string());
                 let target = format!("lane:{}", rec.key);

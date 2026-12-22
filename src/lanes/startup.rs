@@ -8,7 +8,7 @@ use super::record::{Record, State};
 use super::{Lanes, record, supervisor};
 use crate::config::Config;
 use crate::host::inbox::ReceiptState;
-use crate::host::{Control as _, Role, Runtime, StartError, StartSpec};
+use crate::host::{Control as _, Role, Runtime, StartError, StartSpec, Started};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::omp::launch::Target;
 use crate::store::lanes::Revision;
@@ -17,16 +17,39 @@ pub(super) enum Ownership {
     FreshAttempt,
     ResumeExisting((String, PathBuf)),
     /// A replacement in the same hub and run. Its watch limits consecutive bound exits.
-    AfterExit((String, PathBuf)),
+    AfterExit((String, PathBuf), super::life::Restarts),
 }
 
 impl Ownership {
+    /// An explicit reopen owns its own cancellation guard and completion notice.
+    pub(super) fn automatic(&self, rec: &Record) -> bool {
+        self.identity().is_some() && rec.pending_reopen.is_none()
+    }
+
     fn identity(&self) -> Option<&(String, PathBuf)> {
         match self {
             Self::FreshAttempt => None,
-            Self::ResumeExisting(identity) | Self::AfterExit(identity) => Some(identity),
+            Self::ResumeExisting(identity) | Self::AfterExit(identity, _) => Some(identity),
         }
     }
+}
+
+/// Commit a fresh desk's running state or a model hold together with its exact binding.
+fn bind_record(rec: &mut Record, started: Started, resumed: bool) -> Option<String> {
+    rec.session_id = Some(started.session_id);
+    rec.session_file = Some(started.file);
+    rec.pid = started.pid;
+    rec.start_note = None;
+    if rec.desk_draft.is_some() && !resumed {
+        rec.state = State::Running;
+    }
+    if let Some(reason) = &started.held {
+        rec.state = State::Held;
+        rec.held_by = Some("hub".into());
+        rec.hold_reason = Some(reason.clone());
+        rec.start_note = Some("start held: model".into());
+    }
+    started.held
 }
 
 impl<R: Runtime> Lanes<R> {
@@ -82,8 +105,9 @@ impl<R: Runtime> Lanes<R> {
     ) -> String {
         let began = Instant::now();
         let starting = self.starts.enter(&rec.key, &rec.run_id);
-        let after_exit = matches!(ownership, Ownership::AfterExit(_));
-        if after_exit && self.starts.cancelling(&rec.key) {
+        let resumed = ownership.identity().is_some();
+        // A stop can take its cancellation guard after admission but before `enter`.
+        if ownership.automatic(&rec) && self.starts.cancelling(&rec.key) {
             return "interrupted by a lane action".into();
         }
         let launched = async {
@@ -120,32 +144,13 @@ impl<R: Runtime> Lanes<R> {
         };
         self.live_map()
             .insert(rec.key.clone(), Arc::clone(&session));
-        rec.session_id = Some(started.session_id.clone());
-        rec.session_file = Some(started.file.clone());
-        rec.pid = started.pid;
-        rec.start_note = None;
-        // A category has no kickoff and no goal. Commit the running state with its binding.
-        if rec.desk_draft.is_some() && ownership.identity().is_none() {
-            rec.state = State::Running;
-        }
-        if let Some(reason) = &started.held {
-            // Never substitute a model; keep the process for inspection (LANE req. 15f).
-            rec.state = State::Held;
-            rec.held_by = Some("hub".into());
-            rec.hold_reason = Some(reason.clone());
-            rec.start_note = Some("start held: model".into());
-        }
-        let note = started
-            .held
-            .as_ref()
-            .map(|reason| format!("start held: {reason}"));
+        let held = bind_record(&mut rec, started, resumed);
+        let note = held.as_ref().map(|reason| format!("start held: {reason}"));
         let persisted = async {
             rev = self.save(&rec, Some(rev), note).await?;
             // A start that came up fenced ends its episode like a bound one, also for a reopen
             // (which otherwise ends it once finished): a later exit gets a fresh window.
-            if ownership.identity().is_some()
-                && (rec.pending_reopen.is_none() || started.held.is_some())
-            {
+            if resumed && (rec.pending_reopen.is_none() || held.is_some()) {
                 self.end_episode(&rec.key).await?;
             }
             Ok::<(), String>(())
@@ -169,8 +174,12 @@ impl<R: Runtime> Lanes<R> {
                 )
                 .await;
         }
-        Arc::clone(self).watch(&rec, Arc::clone(&session), after_exit);
-        if let Some(reason) = started.held {
+        let restarts = match ownership {
+            Ownership::AfterExit(_, restarts) => Some(restarts),
+            _ => None,
+        };
+        Arc::clone(self).watch(&rec, Arc::clone(&session), restarts);
+        if let Some(reason) = held {
             self.alert(&rec.key, "start held: model", &reason, true)
                 .await;
             return "start held: model".into();
@@ -180,7 +189,7 @@ impl<R: Runtime> Lanes<R> {
         if let Some(reason) = session.model_check() {
             self.alert(&rec.key, "model check", &reason, false).await;
         }
-        if ownership.identity().is_some() || rec.desk_draft.is_some() {
+        if resumed || rec.desk_draft.is_some() {
             return "started".into();
         }
         self.finish_fresh_start(&mut rec, rev, &session, began, began + budget)

@@ -382,7 +382,7 @@ struct State {
     turn_started_ms: Option<i64>,
     /// When the bridge last reported a turn over.
     turn_ended_ms: Option<i64>,
-    /// `agent_start` events seen, so a wake's reply can tell whether its turn already began.
+    /// Turn boundaries seen: neither an old state reply nor a wake may replace a newer turn end.
     turns: u64,
     wake_written: Option<std::time::Instant>,
     pending: HashMap<u64, oneshot::Sender<Value>>,
@@ -883,6 +883,7 @@ impl Port {
     fn turn_end(&self, st: &mut State, params: &Value) {
         let will_continue = params.get("will_continue").and_then(Value::as_bool) == Some(true);
         let awaiting = params.get("awaiting").and_then(Value::as_bool) == Some(true);
+        st.turns = st.turns.wrapping_add(1);
         st.awaiting = awaiting;
         st.idle = !will_continue || st.background_pending();
         st.turn_started_ms = None;
@@ -1099,7 +1100,7 @@ impl Port {
 
     /// Reads the bridge's state again: its idle, the model, thinking and goal it reports, and
     /// whether async work is still pending. A late answer for another conversation changes nothing,
-    /// and one overtaken by a turn start loses its `idle`.
+    /// and one overtaken by a turn boundary cannot settle newer foreground or background work.
     async fn poll_state(&self) -> Result<(), String> {
         let (turns, revision, generation) = {
             let st = self.lock();
@@ -1117,6 +1118,7 @@ impl Port {
             && let Some(fields) = reply.as_object_mut()
         {
             fields.remove("idle");
+            fields.remove("async_pending");
         }
         if let (Some(id), Some(file)) = (text_of(&reply, "session"), text_of(&reply, "file")) {
             st.set_current((id.to_string(), file.to_string()));
@@ -1424,6 +1426,9 @@ impl Control for Session {
         }
         if let Some(why) = super::goal_block(snapshot.goal.as_ref()) {
             return DeliverOutcome::NotReady(status, why.into());
+        }
+        if matches!(d.timing, super::Timing::Awaiting(_)) && !d.fresh {
+            return DeliverOutcome::NotReady(status, "no fresh background work check".into());
         }
         if let Err(outcome) = d.check(status, snapshot.awaiting_background, None) {
             return outcome;

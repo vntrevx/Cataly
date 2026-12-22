@@ -74,6 +74,11 @@ impl Starts {
         ))
     }
 
+    /// Neither a shutdown nor a lane action may be followed by another automatic mutation.
+    pub(super) fn interrupted(&self, key: &str) -> bool {
+        self.stopping.load(Ordering::Acquire) || self.cancelling(key)
+    }
+
     pub(super) fn cancelling(&self, key: &str) -> bool {
         self.cancelling
             .lock()
