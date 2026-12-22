@@ -84,6 +84,7 @@ fn purge_cannot_follow_overrides_to_another_installations_data() {
     let hub = TestHub::new("[update]\ncheck = false\n");
     let runtime = install_for_wizard(&hub);
     let config = fs::read(hub.config_path()).unwrap();
+    support::create_private_dir(&hub.state());
     let note = hub.private_file("state/cataly/owner-note", "mine");
     let refused = remove(&hub, &runtime).arg("--purge").output().unwrap();
     assert_eq!(refused.status.code(), Some(6), "{}", text(&refused));
@@ -131,7 +132,10 @@ fn confirmed_uninstall_leaves_a_running_job_alone() {
         "-NoProfile",
         "-NonInteractive",
         "-Command",
-        "$end = [DateTime]::UtcNow.AddSeconds(30); while (!(Test-Path release)) { if ([DateTime]::UtcNow -gt $end) { exit 1 }; Start-Sleep -Milliseconds 50 }; Write-Output 'done'"
+        "$gate = [IO.Path]::Combine($env:USERPROFILE, 'release'); \
+         [IO.File]::WriteAllText([IO.Path]::Combine($env:USERPROFILE, 'ready'), 'running'); \
+         while (-not [IO.File]::Exists($gate)) { [Threading.Thread]::Sleep(50) }; \
+         [Console]::WriteLine('done')"
     ]);
     hub.write_config(&format!(
         "[jobs.owner]\nkind = 'probe'\nevery = '1h'\nargv = {argv}\ncwd = {}\n",
@@ -139,14 +143,15 @@ fn confirmed_uninstall_leaves_a_running_job_alone() {
     ));
     let runtime = install_for_wizard(&hub);
     hub.start_as(runtime.to_str().unwrap());
-    hub.until(Duration::from_secs(10), || {
-        (hub.job("owner")["state"] == "running").then_some(())
-    });
+    // Wait for the actual child, not just a scheduler claim before process creation.
+    let ready = hub.root.join("home/ready");
+    hub.until(Duration::from_secs(10), || ready.exists().then_some(()));
+    assert_eq!(hub.job("owner")["state"], "running");
     let refused = remove(&hub, &runtime).output().unwrap();
     assert_eq!(refused.status.code(), Some(6), "{}", text(&refused));
     assert!(text(&refused).contains("busy"), "{}", text(&refused));
     assert_eq!(hub.job("owner")["state"], "running");
-    fs::write(hub.root.join("release"), "").unwrap();
+    fs::write(hub.root.join("home/release"), "").unwrap();
     // The child exits before the probe commits its outcome and releases its running claim.
     let finished = hub.until(Duration::from_secs(10), || {
         let job = hub.job("owner");

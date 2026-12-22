@@ -87,9 +87,13 @@ fn pin(path: &Path) -> io::Result<File> {
 }
 
 pub(super) fn record(exe: &Path, digest: &str) -> Result<(), String> {
-    let file = pin(exe).map_err(|err| err.to_string())?;
+    // Windows may spell a profile component using its 8.3 name. Expand only the
+    // checked private directory; never canonicalize through a link at the leaf.
+    let dir = exe.parent().ok_or("Invalid OMP directory.")?;
+    let dir = private::canonical_private_directory(dir).map_err(|err| err.to_string())?;
+    let file = pin(&dir.join("omp.exe")).map_err(|err| err.to_string())?;
     let text = receipt(exe, &file, digest).map_err(|err| err.to_string())?;
-    private::create_atomic(&exe.with_file_name(RECEIPT), text.as_bytes())
+    private::create_atomic(&dir.join(RECEIPT), text.as_bytes())
         .map_err(|err| format!("Cannot record Cataly’s OMP download: {err}"))
 }
 
@@ -112,14 +116,13 @@ fn remove_empty(path: &Path) -> io::Result<()> {
 }
 
 pub(super) fn remove(tools: &Path, digest: &str, size: u64) -> io::Result<()> {
-    let Ok((_path, _parents)) = private::windows_transcript_path(tools) else {
+    let Ok(tools) = private::canonical_private_directory(tools) else {
         return Ok(());
     };
-    let Ok(root) = private::pin_workspace_dir(tools, false) else {
-        return Ok(());
-    };
+    let (_path, _parents) = private::windows_transcript_path(&tools)?;
+    let root = private::pin_workspace_dir(&tools, false)?;
     let mut removed = false;
-    for exe in copies(tools)? {
+    for exe in copies(&tools)? {
         let Some(dir) = exe.parent() else { continue };
         let Ok(pin) = private::pin_workspace_dir(dir, false) else {
             continue;
@@ -140,7 +143,7 @@ pub(super) fn remove(tools: &Path, digest: &str, size: u64) -> io::Result<()> {
     }
     drop(root);
     if removed {
-        remove_empty(tools)?;
+        remove_empty(&tools)?;
     }
     Ok(())
 }
