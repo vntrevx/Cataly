@@ -552,7 +552,7 @@ mod tests {
                 .Load(shortcut.to_str().unwrap(), co::STGM::READ)
                 .unwrap();
             assert_eq!(link.GetPath(None, co::SLGP::default()).unwrap(), target);
-            assert!(link.GetArguments().unwrap().is_empty());
+            assert_eq!(link.GetArguments().unwrap(), "");
             let key = self.key().unwrap();
             assert!(matches!(
                 key.RegQueryValueEx(Some("UninstallString")),
