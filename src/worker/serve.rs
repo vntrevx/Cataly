@@ -538,7 +538,7 @@ async fn dispatch(
         requests.spawn(async move {
             let id = request.id;
             let reply =
-                match handle(&worker, &workspace, &mux, &request.method, request.params).await {
+                match handle(&worker, &workspace, &mux, request.method, request.params).await {
                     Ok(value) => Response::ok(id, value),
                     Err(message) => Response::err(id, code::REFUSED, message),
                 };
@@ -822,7 +822,7 @@ async fn blocking_file<T: Send + 'static>(
     timeout_error: &str,
     operation: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    tokio::time::timeout(FILE_TIMEOUT, tokio::task::spawn_blocking(operation))
+    tokio::time::timeout(FILE_TIMEOUT, crate::sys::blocking(operation))
         .await
         .map_err(|_| timeout_error.to_string())?
         .map_err(|e| e.to_string())?
@@ -832,90 +832,96 @@ async fn handle(
     worker: &Arc<Worker>,
     workspace: &WorkspaceSupport,
     mux: &Mux,
-    name: &str,
+    name: String,
     params: Value,
 ) -> Result<Value, String> {
-    match name {
+    enum FileJob {
+        File(String, FileParams),
+        #[cfg(windows)]
+        SessionDir(String),
+        Workspace(Value),
+        Transcript(String, Value),
+    }
+
+    let (timeout_error, job) = match name.as_str() {
         method::HELLO => {
-            Ok(serde_json::to_value(hello(worker, workspace).await).unwrap_or_default())
+            return Ok(serde_json::to_value(hello(worker, workspace).await).unwrap_or_default());
         }
-        method::STATUS => status(worker).await,
-        method::EXEC => exec(worker, workspace, mux, parse(params)?).await,
-        method::SPAWN => spawn(worker, workspace, mux, parse(params)?).await,
+        method::STATUS => return status(worker).await,
+        method::EXEC => return exec(worker, workspace, mux, parse(params)?).await,
+        method::SPAWN => return spawn(worker, workspace, mux, parse(params)?).await,
         method::SUPERKIT_PREPARE => {
             let params =
                 serde_json::from_value(params).map_err(|e| format!("bad parameters: {e}"))?;
-            prepare_superkit(worker, params).await
+            return prepare_superkit(worker, params).await;
         }
         #[cfg(unix)]
-        method::SIGNAL => signal(worker, &parse(params)?).await,
+        method::SIGNAL => return signal(worker, &parse(params)?).await,
         #[cfg(windows)]
-        method::SIGNAL => signal(worker, &parse(params)?),
-        method::ATTEMPTS => attempts(worker, parse(params)?).await,
-        method::FORGET_ATTEMPTS => forget_attempts(worker, parse(params)?).await,
-        method::READ | method::STAT | method::WRITE => {
-            let p: FileParams = parse(params)?;
-            let (worker, name) = (Arc::clone(worker), name.to_string());
-            blocking_file("the file operation took longer than 10 s", move || {
-                file(&worker, &name, &p)
-            })
-            .await
-        }
+        method::SIGNAL => return signal(worker, &parse(params)?),
+        method::ATTEMPTS => return attempts(worker, parse(params)?).await,
+        method::FORGET_ATTEMPTS => return forget_attempts(worker, parse(params)?).await,
+        method::FORGET => return forget(&worker.hub),
+        method::READ | method::STAT | method::WRITE => (
+            "the file operation took longer than 10 s",
+            FileJob::File(name, parse(params)?),
+        ),
         #[cfg(windows)]
-        method::MKDIR_SESSION => {
-            let p: FileParams = parse(params)?;
-            let worker = Arc::clone(worker);
-            blocking_file(
-                "creating the worker session directory took longer than 10 s",
-                move || {
-                    create_session_dir(&worker, &p.path)?;
-                    Ok(json!({}))
-                },
-            )
-            .await
-        }
+        method::MKDIR_SESSION => (
+            "creating the worker session directory took longer than 10 s",
+            FileJob::SessionDir(parse::<FileParams>(params)?.path),
+        ),
         method::WORKSPACE => {
             #[cfg(windows)]
             if let WorkspaceSupport::Pinned(Err(error)) = workspace {
                 return Err(error.clone());
             }
-            let worker = Arc::clone(worker);
-            blocking_file("the workspace operation took longer than 10 s", move || {
-                if params.get("identity_only") == Some(&Value::Bool(true)) {
-                    let root_id = workspace::root_id(&worker.root)
-                        .map_err(|e| format!("worker workspace root identity: {e}"))?;
-                    return Ok(json!({ "root_id": root_id }));
-                }
-                let p: workspace::Params =
-                    serde_json::from_value(params).map_err(|e| format!("bad parameters: {e}"))?;
-                let root_id = if p.create {
-                    Some(
-                        p.root_id
-                            .as_deref()
-                            .ok_or("workspace allocation needs the worker root identity")?,
-                    )
-                } else {
-                    None
-                };
-                let directory = workspace::resolve(&worker.root, &p.identity, root_id)?;
-                let cwd = directory
-                    .cwd
-                    .to_str()
-                    .ok_or("worker workspace path is not UTF-8")?;
-                Ok(json!({ "cwd": cwd }))
-            })
-            .await
+            (
+                "the workspace operation took longer than 10 s",
+                FileJob::Workspace(params),
+            )
         }
-        method::FORGET => forget(&worker.hub),
-        method::FIND | method::VERIFY => {
-            let (worker, name) = (Arc::clone(worker), name.to_string());
-            blocking_file("the session file check took longer than 10 s", move || {
-                transcript(&worker, &name, &params)
-            })
-            .await
+        method::FIND | method::VERIFY => (
+            "the session file check took longer than 10 s",
+            FileJob::Transcript(name, params),
+        ),
+        other => return Err(format!("unknown worker method {other}")),
+    };
+    let worker = Arc::clone(worker);
+    blocking_file(timeout_error, move || match job {
+        FileJob::File(name, p) => file(&worker, &name, &p),
+        #[cfg(windows)]
+        FileJob::SessionDir(path) => {
+            create_session_dir(&worker, &path)?;
+            Ok(json!({}))
         }
-        other => Err(format!("unknown worker method {other}")),
-    }
+        FileJob::Transcript(name, params) => transcript(&worker, &name, &params),
+        FileJob::Workspace(params) => {
+            if params.get("identity_only") == Some(&Value::Bool(true)) {
+                let root_id = workspace::root_id(&worker.root)
+                    .map_err(|e| format!("worker workspace root identity: {e}"))?;
+                return Ok(json!({ "root_id": root_id }));
+            }
+            let p: workspace::Params =
+                serde_json::from_value(params).map_err(|e| format!("bad parameters: {e}"))?;
+            let root_id = if p.create {
+                Some(
+                    p.root_id
+                        .as_deref()
+                        .ok_or("workspace allocation needs the worker root identity")?,
+                )
+            } else {
+                None
+            };
+            let directory = workspace::resolve(&worker.root, &p.identity, root_id)?;
+            let cwd = directory
+                .cwd
+                .to_str()
+                .ok_or("worker workspace path is not UTF-8")?;
+            Ok(json!({ "cwd": cwd }))
+        }
+    })
+    .await
 }
 
 /// Report a verified cache hit or fetch the exact hub-selected release on this machine.

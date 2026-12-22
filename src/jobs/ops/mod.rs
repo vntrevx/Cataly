@@ -153,7 +153,7 @@ impl Ops {
         let (media, complaints) = if Media::configured(settings) {
             let settings = settings.clone();
             let kept = self.loaded().clone();
-            let read = tokio::task::spawn_blocking(move || {
+            let read = crate::sys::blocking(move || {
                 let stamp = Stamp::of(&settings);
                 match kept {
                     Some(kept) if kept.stamp == stamp => kept,

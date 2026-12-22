@@ -567,7 +567,7 @@ pub(crate) async fn fetch_release(
         // GitHub includes all notes and asset descriptions. Bound queued frames
         // instead of total bytes; dropping the request also unblocks the parser.
         let (send, frames) = tokio::sync::mpsc::channel(2);
-        let parsed = tokio::task::spawn_blocking(move || {
+        let parsed = crate::sys::blocking(move || {
             let body = BufReader::new(Metadata {
                 frames,
                 chunk: hyper::body::Bytes::new(),

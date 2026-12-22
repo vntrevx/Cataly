@@ -1,6 +1,6 @@
 //! Only the hub can acknowledge that a token is no longer referenced by durable recovery state.
 
-use super::{AttemptState, Attempts, RECORD_MAX, Record, birth, fs, token_ok};
+use super::{AttemptState, Attempts, Record, birth, token_ok};
 
 impl Attempts {
     /// Forgets a reconciled token only after proving its writer is gone. Missing is idempotent;
@@ -9,13 +9,7 @@ impl Attempts {
         if !token_ok(token) {
             return Err("invalid attempt token".into());
         }
-        let path = self.path(token);
-        let (path, bytes) = tokio::task::spawn_blocking(move || {
-            fs::read_private(&path, RECORD_MAX).map(|bytes| (path, bytes))
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+        let (path, bytes) = self.read(token).await?;
         let Some(bytes) = bytes else {
             return Ok(());
         };
@@ -34,7 +28,7 @@ impl Attempts {
                 }
             }
         }
-        match tokio::task::spawn_blocking(move || std::fs::remove_file(path))
+        match crate::sys::blocking(move || std::fs::remove_file(path))
             .await
             .map_err(|e| e.to_string())?
         {

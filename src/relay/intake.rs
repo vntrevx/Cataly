@@ -258,16 +258,38 @@ pub(crate) enum Stop {
 pub(crate) async fn supervise<F, Fut>(
     name: &'static str,
     shared: Arc<Shared>,
-    mut config_rx: watch::Receiver<Arc<Config>>,
-    mut shutdown: watch::Receiver<bool>,
+    config_rx: watch::Receiver<Arc<Config>>,
+    shutdown: watch::Receiver<bool>,
     events: Events,
-    off: impl Fn(&Config) -> Option<String>,
+    mut off: impl Fn(&Config) -> Option<String> + Send,
     mut attempt: F,
 ) -> Result<(), String>
 where
-    F: FnMut(Arc<Config>) -> Fut,
-    Fut: Future<Output = Stop>,
+    F: FnMut(Arc<Config>) -> Fut + Send,
+    Fut: Future<Output = Stop> + Send,
 {
+    // Share the loop across relays, boxing only a live connection attempt.
+    supervise_loop(
+        name,
+        shared,
+        config_rx,
+        shutdown,
+        events,
+        &mut off,
+        &mut |config| Box::pin(attempt(config)),
+    )
+    .await
+}
+
+async fn supervise_loop<'a>(
+    name: &'static str,
+    shared: Arc<Shared>,
+    mut config_rx: watch::Receiver<Arc<Config>>,
+    mut shutdown: watch::Receiver<bool>,
+    events: Events,
+    off: &mut (dyn FnMut(&Config) -> Option<String> + Send),
+    attempt: &mut (dyn FnMut(Arc<Config>) -> futures_util::future::BoxFuture<'a, Stop> + Send),
+) -> Result<(), String> {
     let mut reported: Option<String> = None;
     loop {
         if *shutdown.borrow() {
@@ -285,9 +307,7 @@ where
             None
         } else {
             shared.set(|h| h.state = "starting".into());
-            // An unconfigured relay waits for reload without keeping the whole
-            // connection attempt's state in its supervisor.
-            let (reason, retry) = match Box::pin(attempt(config)).await {
+            let (reason, retry) = match attempt(config).await {
                 Stop::Shutdown => return Ok(()),
                 Stop::Again => continue,
                 Stop::Fatal(reason) => (reason, None),
@@ -620,13 +640,13 @@ pub(crate) struct Env<T: Runtime> {
 
 impl<T: Runtime> Env<T> {
     /// Supervise an owner-gated relay, giving each start its own shutdown receiver.
-    pub(super) async fn run<F: Future<Output = Stop>>(
+    pub(super) async fn run<F: Future<Output = Stop> + Send>(
         self: Arc<Self>,
         name: &'static str,
         shared: Arc<Shared>,
         shutdown: watch::Receiver<bool>,
-        enabled: impl Fn(&Config) -> bool,
-        start: impl Fn(Arc<Shared>, Arc<Self>, Arc<Config>, watch::Receiver<bool>) -> F,
+        enabled: impl Fn(&Config) -> bool + Send,
+        start: impl Fn(Arc<Shared>, Arc<Self>, Arc<Config>, watch::Receiver<bool>) -> F + Send,
     ) -> Result<(), String> {
         let stop = shutdown.clone();
         supervise(
@@ -635,7 +655,7 @@ impl<T: Runtime> Env<T> {
             self.config.clone(),
             shutdown,
             Arc::clone(&self.events),
-            |c| (!enabled(c)).then(|| format!("set [{name}] owner to start intake")),
+            move |c| (!enabled(c)).then(|| format!("set [{name}] owner to start intake")),
             move |config| start(Arc::clone(&shared), Arc::clone(&self), config, stop.clone()),
         )
         .await
@@ -707,14 +727,14 @@ mod tests {
     async fn repeated_failures_keep_their_retry_policy_when_the_notice_is_suppressed() {
         use super::{Config, RETRY_START, Shared, Stop, supervise};
         use futures_util::FutureExt as _;
-        use std::cell::Cell;
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         use tokio::sync::watch;
 
         let shared = Arc::new(Shared::default());
         let (_reload, config) = watch::channel(Arc::new(Config::default()));
         let (stop, shutdown) = watch::channel(false);
-        let attempts = Cell::new(0);
+        let attempts = AtomicUsize::new(0);
         let (notices, mut received) = tokio::sync::mpsc::unbounded_channel();
         let task = supervise(
             "telegram",
@@ -724,8 +744,7 @@ mod tests {
             Arc::new(move |e| notices.send(e).unwrap()),
             |_| None,
             |_| {
-                attempts.set(attempts.get() + 1);
-                std::future::ready(if attempts.get() <= 2 {
+                std::future::ready(if attempts.fetch_add(1, Relaxed) < 2 {
                     Stop::Retry("same reason".into())
                 } else {
                     Stop::Fatal("same reason".into())
@@ -735,17 +754,21 @@ mod tests {
         tokio::pin!(task);
         for n in 1..=3 {
             assert!(task.as_mut().now_or_never().is_none());
-            assert_eq!(attempts.get(), n);
+            assert_eq!(attempts.load(Relaxed), n);
             tokio::time::advance(RETRY_START * 2).await;
         }
         assert!(task.as_mut().now_or_never().is_none());
-        assert_eq!(attempts.get(), 3, "fatal failure must wait for the owner");
+        assert_eq!(
+            attempts.load(Relaxed),
+            3,
+            "fatal failure must wait for the owner"
+        );
         shared.kick.notify_one();
         assert!(task.as_mut().now_or_never().is_none());
-        assert_eq!(attempts.get(), 4);
+        assert_eq!(attempts.load(Relaxed), 4);
         tokio::time::advance(RETRY_START * 2).await;
         assert!(task.as_mut().now_or_never().is_none());
-        assert_eq!(attempts.get(), 4);
+        assert_eq!(attempts.load(Relaxed), 4);
         assert_eq!(shared.health().reason.as_deref(), Some("same reason"));
         assert!(received.try_recv().is_ok());
         assert!(received.try_recv().is_err());

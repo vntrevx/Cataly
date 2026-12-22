@@ -57,7 +57,7 @@ impl Image {
             .filter(|p| !p.as_os_str().is_empty())
             .ok_or("worker root has no parent")?
             .to_owned();
-        tokio::task::spawn_blocking(move || {
+        crate::sys::blocking(move || {
             let pinned = Pinned::create(&parent, &mut captured.source)
                 .map_err(|e| format!("pinning the serving worker executable: {e}"))?;
             let path = pinned.path.clone();
