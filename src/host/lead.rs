@@ -473,13 +473,16 @@ fn binding_file(file: &Path, how: LeadStart) -> Result<PathBuf, String> {
     canonical.map_err(|error| format!("binding transcript: {error}"))
 }
 
-/// Whether a new snapshot of the lead lets what waits for it go now: it shows the lead idle (a
-/// batch that met it between states, a turn just ending, goes now, not at the next tick; that
-/// readback brings no event of its own), or taking input again (a hold accepted, a goal resumed, a
-/// dialog answered). A lead that takes no input gets nothing (#409). `taking` follows the snapshots.
-fn opens(taking: &mut bool, snapshot: &Snapshot) -> bool {
-    let was = std::mem::replace(taking, snapshot.takes_input());
-    *taking && (!was || snapshot.status == Status::Idle)
+/// Watch can coalesce the stale snapshot at turn end with its readback. A yield can leave
+/// both sides Working; wake on the opening, not on every identical delivery readback.
+fn opens(previous: &Snapshot, snapshot: &Snapshot) -> bool {
+    snapshot.takes_input()
+        && (!previous.takes_input()
+            || ((snapshot.status == Status::Idle
+                || snapshot.activity == super::Activity::Awaiting)
+                && (previous.status != snapshot.status
+                    || previous.activity != snapshot.activity
+                    || previous.last_event != snapshot.last_event)))
 }
 
 /// The owner's words when Cataly's chat reached OMP's cost cap: what stopped, and how to go on for
@@ -1858,7 +1861,7 @@ impl<R: Runtime> Lead<R> {
         mut states: watch::Receiver<Arc<Snapshot>>,
     ) {
         let mut states_open = true;
-        let mut taking = states.borrow().takes_input();
+        let mut previous = Arc::clone(&states.borrow());
         // Whether a kept quota block is in force: one this session started with, or its own.
         let mut quota = states.borrow().quota_blocked.is_some();
         let mut rechecks = inbox::Rechecks::default();
@@ -1871,9 +1874,11 @@ impl<R: Runtime> Lead<R> {
                         states_open = false;
                         continue;
                     }
-                    if opens(&mut taking, &states.borrow_and_update()) {
+                    let current = Arc::clone(&states.borrow_and_update());
+                    if opens(&previous, &current) {
                         self.wake.notify_one();
                     }
+                    previous = current;
                     continue;
                 }
                 // The batch a user-message event announced, checked again shortly after it.
@@ -2044,16 +2049,10 @@ impl<R: Runtime> Lead<R> {
     async fn flush(&self) -> Result<(), String> {
         let _one = self.flushing.lock().await;
         let session = self.current();
-        if self.rollover_due(session.as_deref()) {
-            return Ok(());
-        }
-        let blocked = session
-            .as_ref()
-            .is_some_and(|s| s.snapshot().quota_blocked.is_some());
         let sending = Instant::now();
         let notes = self
             .mailbox
-            .flush(session.as_deref(), blocked)
+            .flush_with(session.as_deref(), self.limits(session.as_deref()))
             .await
             .map_err(|e| e.to_string())?;
         self.report(notes, sending).await;
@@ -2184,18 +2183,16 @@ impl<R: Runtime> Lead<R> {
         let (receipt, stored) = {
             let _one = self.flushing.lock().await;
             let session = self.current();
-            let blocked = session
-                .as_ref()
-                .is_some_and(|s| s.snapshot().quota_blocked.is_some());
             let sending = Instant::now();
-            let (receipt, stored, notes) = if self.rollover_due(session.as_deref()) {
-                let (receipt, stored) = self.mailbox.admit(&request).await?;
-                (receipt, stored, Vec::new())
-            } else {
-                self.mailbox
-                    .deliver_as(&request, session.as_deref(), blocked, live)
-                    .await?
-            };
+            let (receipt, stored, notes) = self
+                .mailbox
+                .deliver_as(
+                    &request,
+                    session.as_deref(),
+                    self.limits(session.as_deref()),
+                    live,
+                )
+                .await?;
             self.track_wake(stored, &request, Wake { called, relay });
             self.report(notes, sending).await;
             (receipt, stored)
@@ -2388,6 +2385,7 @@ impl<R: Runtime> Lead<R> {
                 config.hub.language,
             )
         };
+        let unpinned = pin.is_none();
         let metadata = self
             .env
             .store
@@ -2439,6 +2437,17 @@ impl<R: Runtime> Lead<R> {
             model_check: current.and_then(|s| s.model_check()),
             startup: Vec::new(),
         };
+        if phase == Phase::Live
+            && view.reason.is_none()
+            && view.waiting > 0
+            && unpinned
+            && view
+                .session
+                .as_ref()
+                .is_some_and(|s| s.rollover_blocks(false))
+        {
+            view.reason = Some("transcript rollover pending; waiting messages are kept".into());
+        }
         view.startup = view.startup_lines(now_ms(), language);
         view
     }
@@ -2850,8 +2859,8 @@ mod tests {
     }
 
     /// #409: the snapshots of a lead that takes no input (its goal paused) wake no flush, however
-    /// many come; the one that shows it taking input again does, and so does each later readback
-    /// of it idle. A headless lead with an unverified model takes input from the start (O11).
+    /// many come; the one that shows it taking input again does. A headless lead with an
+    /// unverified model takes input from the start (O11).
     #[tokio::test]
     async fn only_a_lead_that_takes_input_wakes_a_flush() {
         use crate::host::testing::{Fake, spec};
@@ -2862,16 +2871,31 @@ mod tests {
         let fake = Fake::start();
         fake.set(|s| s.goal = Some("paused"));
         let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
-        let mut taking = session.snapshot().takes_input();
-        assert!(!taking);
-        for _ in 0..3 {
-            session.refresh().await.unwrap();
-            assert!(!opens(&mut taking, &session.snapshot()));
-        }
+        let paused = session.snapshot();
+        assert!(!paused.takes_input());
+        session.refresh().await.unwrap();
+        assert!(!opens(&paused, &session.snapshot()));
         fake.set(|s| s.goal = Some("active"));
         session.refresh().await.unwrap();
-        assert!(opens(&mut taking, &session.snapshot()));
+        let idle = session.snapshot();
+        assert!(opens(&paused, &idle));
         session.refresh().await.unwrap();
-        assert!(opens(&mut taking, &session.snapshot()), "idle");
+        assert!(!opens(&idle, &session.snapshot()));
+
+        fake.set(|s| s.streaming = true);
+        session.refresh().await.unwrap();
+        let running = session.snapshot();
+        fake.set(|s| {
+            s.streaming = false;
+            s.awaiting = true;
+        });
+        fake.push(serde_json::json!({"type":"agent_end", "awaitingAsyncWork":true}));
+        let waiting = fake
+            .wait_for(&session, |s| s.activity == crate::host::Activity::Awaiting)
+            .await;
+        assert_eq!(running.status, waiting.status);
+        assert!(opens(&running, &waiting));
+        session.refresh().await.unwrap();
+        assert!(!opens(&waiting, &session.snapshot()));
     }
 }

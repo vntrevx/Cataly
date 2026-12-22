@@ -543,6 +543,45 @@ async fn an_awaiting_turn_the_hub_did_not_interrupt_stays_working() {
     assert_eq!(session.snapshot().status, Status::Working);
 }
 
+/// The bridge's queue may stay full beyond a size crossing or the start of the next turn.
+#[tokio::test]
+async fn rollover_rechecks_the_lead_at_the_reserved_bridge_slot() {
+    let dir = crate::sys::fs::tests::scratch("tern-rollover");
+    let file = dir.join("lead.jsonl");
+    let transcript = std::fs::File::create(&file).unwrap();
+    let (session, seen) = bound(|_| json!({"idle":true, "async_pending":true})).await;
+    session
+        .port
+        .event(&json!({"kind":"session_switch", "session":"s1", "file":file}));
+    let wire = session.port.lock().wire.as_ref().unwrap().tx.clone();
+    for waiting in [false, true] {
+        if waiting {
+            session.port.event(&json!({"kind":"agent_start"}));
+            session
+                .port
+                .event(&json!({"kind":"agent_end","awaiting":true}));
+            session.refresh().await.unwrap();
+        }
+        let mut input = delivery("owner request", false);
+        input.timing = Timing::Unpinned(session.snapshot().status);
+        let slots = wire.reserve_many(wire.max_capacity()).await.unwrap();
+        let (outcome, ()) = tokio::join!(
+            biased;
+            session.deliver(input),
+            async {
+                if waiting {
+                    session.port.event(&json!({"kind":"agent_start"}));
+                } else {
+                    transcript.set_len(crate::omp::transcript::LEAD_ROLLOVER_BYTES).unwrap();
+                }
+                drop(slots);
+            }
+        );
+        assert!(matches!(outcome, DeliverOutcome::NotReady(..)));
+    }
+    assert!(seen.lock().unwrap().iter().all(|c| c["op"] != "deliver"));
+}
+
 /// An interrupt that finds the bridge idle clears the working state the hub still held, instead of
 /// leaving it working with nothing to interrupt (#486).
 #[tokio::test]
@@ -581,6 +620,8 @@ async fn an_interrupted_turn_awaiting_background_work_settles_when_the_bridge_re
     assert!(waiting.background_pending);
     assert!(waiting.busy().is_some());
     // Still pending: a state answer that says so changes nothing.
+    assert!(session.close(false).await.is_err());
+    assert!(session.alive());
     session.refresh().await.unwrap();
     assert!(session.snapshot().background_pending);
     // The job ends with no turn: the bridge reports it gone, and the hub lets go.

@@ -610,8 +610,11 @@ Starting and resuming Cataly. These limits are fixed, not settings:
   56 MiB. The hub waits for a running turn and any dialog to finish, saves a handoff with the
   messages still awaiting a reply, then starts a new conversation on the same runtime and in the
   same folder. The old transcript stays on disk, and the hub can make the same handoff on startup
-  if the old file is already too large to resume. New messages wait; written deliveries are not
-  replayed into a different conversation. A pinned conversation is never replaced automatically.
+  if the old file is already too large to resume. New messages wait during a foreground turn
+  or the handoff. `cataly chat status` shows when rollover is keeping messages in the inbox.
+  If only background work remains and OMP can take input, messages go to the current conversation.
+  Written deliveries are never replayed into a different conversation.
+  A pinned conversation is never replaced automatically.
 - After a fresh start you asked for fails, the old conversation stays recorded and held until you
   choose `cataly chat start --fresh` (try fresh again) or `cataly chat start` (resume the old one).
 - After a provider refusal or content filter, Discord offers **새 세션으로 재시작**

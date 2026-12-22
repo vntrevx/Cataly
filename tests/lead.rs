@@ -755,9 +755,12 @@ fn stays_awake(hub: &TestHub, pid: &Value, secs: u64) {
 
 /// User-role entries carrying `marker` in a session file.
 fn user_entries(file: &Value, marker: &str) -> usize {
-    std::fs::read_to_string(file.as_str().unwrap())
-        .unwrap()
-        .lines()
+    let text = std::fs::read_to_string(file.as_str().unwrap()).unwrap();
+    user_entries_in(&text, marker)
+}
+
+fn user_entries_in(text: &str, marker: &str) -> usize {
+    text.lines()
         .filter(|l| l.contains("\"role\":\"user\"") && l.contains(marker))
         .count()
 }
@@ -1620,14 +1623,24 @@ fn transcript_rollover_waits_for_the_active_turn_and_queues_the_next() {
     w.hub.start();
     let lead = live(&w.hub, &Value::Null);
     assert!(w.hub.cli(&["chat", "send", "LONG TURN"]).status.success());
-    w.hub.until(Duration::from_secs(20), || {
-        (lead_view(&w.hub)["session"]["status"] == "working").then_some(())
-    });
+    confirmed_while_working(&w.hub, &lead);
     grow_transcript(&lead, 56 * 1024 * 1024);
 
     let receipt = w.hub.json(&["chat", "send", "NEXT TURN", "--json"]);
     assert_eq!(receipt["state"], "waiting", "{receipt}");
-    assert_eq!(lead_view(&w.hub)["session"]["pid"], lead["session"]["pid"]);
+    let view = lead_view(&w.hub);
+    assert_eq!(view["session"]["pid"], lead["session"]["pid"]);
+    let reason = view["reason"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("rollover")
+            && (reason.contains("wait") || reason.contains("kept") || reason.contains("retain")),
+        "{view}"
+    );
+    let status = w.hub.cli(&["chat", "status"]);
+    assert!(
+        String::from_utf8_lossy(&status.stdout).contains(reason),
+        "{status:?}"
+    );
     w.hub.fixture("omp", "release", Some(""));
     let next = live(&w.hub, &lead["session"]["pid"]);
     w.hub.until(Duration::from_secs(20), || {
@@ -1640,6 +1653,248 @@ fn transcript_rollover_waits_for_the_active_turn_and_queues_the_next() {
         "{text}"
     );
     assert!(w.hub.stop().success());
+}
+
+/// Confirm the delivery before growing its entry out of the search tail or sending again.
+/// A turn awaiting background work without an interrupt still shows as working.
+fn confirmed_while_working(hub: &TestHub, lead: &Value) {
+    let view = hub.until(Duration::from_secs(20), || {
+        let v = lead_view(hub);
+        (v["session"]["status"] == "working"
+            && v["session"]["fresh"] == true
+            && v["waiting"] == 0
+            && v["sent"] == 0
+            && v["in_doubt"] == 0)
+            .then_some(v)
+    });
+    assert_eq!(view["session"]["pid"], lead["session"]["pid"], "{view}");
+    let reason = view["reason"].as_str().unwrap_or_default();
+    assert!(!reason.contains("rollover"), "{view}");
+}
+
+fn streaming_job() -> (TestHub, Value) {
+    let mut hub = sleepy_hub(&["hold-busy"], "1s", "idle_sleep = \"0s\"\n", "");
+    hub.fixture("omp", "hold", Some("START-JOB"));
+    hub.start();
+    let lead = taking_input(&hub, &Value::Null);
+    assert!(hub.cli(&["chat", "send", "START-JOB"]).status.success());
+    confirmed_while_working(&hub, &lead);
+    (hub, lead)
+}
+
+/// The fake reads progress during `get_state`. Hold that read until the owner request is
+/// committed, then grow the transcript before the steer can reach the running turn.
+#[test]
+fn transcript_rollover_crossed_during_a_send_writes_only_to_the_successor() {
+    use rustix::fs::{Mode, OFlags, open};
+
+    let (mut hub, lead) = streaming_job();
+    let data = hub.root.join("bin/omp-data");
+    let gate = data.join("progress");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let args = [
+        "chat",
+        "send",
+        "CROSSING",
+        "--request-id",
+        "cross",
+        "--json",
+    ];
+    let send = hub
+        .command(&args)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let writer = hub.until(Duration::from_secs(5), || {
+        let flags = OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        match open(&gate, flags, Mode::empty()) {
+            Err(rustix::io::Errno::NXIO) => None, // OMP has not started reading yet.
+            result => Some(result.unwrap()),
+        }
+    });
+    let receipt = || hub.call("chat.receipt", serde_json::json!({ "request_id": "cross" }));
+    hub.until(Duration::from_secs(5), || {
+        (receipt().ok()?["state"] == "sent").then_some(())
+    });
+    grow_transcript(&lead, 56 * 1024 * 1024);
+    std::fs::remove_file(gate).unwrap();
+    drop(writer);
+    let result = send.wait_with_output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let waiting: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(waiting["state"], "waiting", "{waiting}");
+    assert!(waiting["delivery_id"].is_null());
+    let prompts = std::fs::read_to_string(data.join("prompts")).unwrap();
+    assert!(!prompts.contains("CROSSING"), "{prompts}");
+
+    hub.fixture("omp", "release", Some(""));
+    let next = live(&hub, &lead["session"]["pid"]);
+    assert_ne!(next["session"]["session_id"], lead["session"]["session_id"]);
+    hub.until(Duration::from_secs(20), || {
+        (receipt().unwrap()["state"] == "delivered").then_some(())
+    });
+    let again = hub.json(&args);
+    assert_eq!(again["inbox_id"], waiting["inbox_id"]);
+    assert_eq!(again["state"], "delivered");
+    assert!(hub.stop().success());
+    assert_eq!(
+        user_entries(&next["session"]["session_file"], "CROSSING"),
+        1
+    );
+    let prompts = std::fs::read_to_string(data.join("prompts")).unwrap();
+    assert_eq!(prompts.matches("CROSSING").count(), 1, "{prompts}");
+}
+
+/// Grow to `mib` MiB + 1. End the sparse padding with a newline and keep a reader
+/// just past it so the assertions never read the padding.
+fn rollover_tail(lead: &Value, mib: u64) -> std::fs::File {
+    use std::io::Write as _;
+
+    grow_transcript(lead, mib * 1024 * 1024);
+    let mut tail = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(lead["session"]["session_file"].as_str().unwrap())
+        .unwrap();
+    tail.write_all(b"\n").unwrap();
+    tail
+}
+
+/// #939: rollover waits for background work, but the inbox must not wait with it.
+#[test]
+fn transcript_rollover_delivers_queued_and_new_input_while_awaiting_background_work() {
+    awaiting_rollover(56);
+}
+
+/// From PR #945 (betive37): even beyond the full-file search limit, a live turn can
+/// yield with work pending. Neither size permits cutting it off to deliver owner input.
+#[test]
+fn transcript_rollover_oversized_at_224_mib_delivers_before_and_after_yield() {
+    awaiting_rollover(224);
+}
+
+#[test]
+fn transcript_rollover_oversized_at_240_mib_delivers_before_and_after_yield() {
+    awaiting_rollover(240);
+}
+
+fn awaiting_rollover(mib: u64) {
+    let (mut hub, lead) = streaming_job();
+    hub.fixture("omp", "awaiting", Some(""));
+    let tail = rollover_tail(&lead, mib);
+    let starts = omp_starts(&hub);
+    let send =
+        |text: &str, id: &str| hub.json(&["chat", "send", text, "--request-id", id, "--json"]);
+    let delivered = |sent: &Value, turns: usize| {
+        // A confirmed user entry can precede its turn end. Wait for the follow-up's own
+        // yield and fresh readback before sending again or letting the job finish.
+        hub.until(Duration::from_secs(20), || {
+            let page = hub
+                .call("chat.events", serde_json::json!({ "after": 0 }))
+                .unwrap();
+            let yielded = page["events"]
+                .as_array()?
+                .iter()
+                .filter(|e| e[1]["kind"] == "turn_ended" && e[1]["awaiting"] == true)
+                .count();
+            (yielded == turns).then_some(())
+        });
+        confirmed_while_working(&hub, &lead);
+        let receipt = hub
+            .call(
+                "chat.receipt",
+                serde_json::json!({ "request_id": sent["request_id"] }),
+            )
+            .unwrap();
+        assert_eq!(receipt["inbox_id"], sent["inbox_id"], "{receipt}");
+        assert_eq!(receipt["state"], "delivered", "{receipt}");
+        assert!(receipt["delivery_id"].is_string(), "{receipt}");
+    };
+    let queued = send("WHILE-STREAMING", "queued");
+    assert_eq!(queued["state"], "waiting", "{queued}");
+    assert!(queued["delivery_id"].is_null(), "{queued}");
+    assert_eq!(lead_view(&hub)["waiting"], 1);
+    hub.fixture("omp", "release", Some(""));
+    delivered(&queued, 2);
+
+    for (text, id, turns) in [
+        ("DURING-JOB", "immediate", 3),
+        ("STILL-RUNNING", "again", 4),
+    ] {
+        let immediate = send(text, id);
+        assert!(immediate["delivery_id"].is_string(), "{immediate}");
+        delivered(&immediate, turns);
+    }
+    assert!(running(&lead["session"]["pid"]));
+    assert_eq!(omp_starts(&hub), starts);
+    let data = hub.root.join("bin/omp-data");
+    assert!(data.join("unsettled").exists());
+    assert!(!data.join("aborts").exists());
+
+    // The result must finish on A before rollover can deliver the handoff on B.
+    let id = lead["session"]["session_id"].as_str().unwrap();
+    hub.fixture("omp", "awaiting", None);
+    hub.fixture("omp", &format!("background-{id}"), Some(""));
+    let next = live(&hub, &lead["session"]["pid"]);
+    assert!(!running(&lead["session"]["pid"]));
+    assert_ne!(next["session"]["session_id"], lead["session"]["session_id"]);
+    let file = &next["session"]["session_file"];
+    assert_ne!(file, &lead["session"]["session_file"]);
+    assert!(hub.cli(&["chat", "send", "AFTER-JOB"]).status.success());
+    settled(&hub, |v| v["in_doubt"] == 0);
+    assert!(hub.stop().success());
+    assert_eq!(omp_starts(&hub), starts + 1);
+
+    let successor = std::fs::read_to_string(file.as_str().unwrap()).unwrap();
+    assert_eq!(user_entries_in(&successor, "AFTER-JOB"), 1);
+    assert_eq!(user_entries_in(&successor, "[lead handoff]"), 1);
+    assert_eq!(user_entries_in(&successor, "START-JOB"), 0);
+    let text = std::io::read_to_string(tail).unwrap();
+    assert_eq!(text.matches("background result read").count(), 1, "{text}");
+    let prompts = std::fs::read_to_string(data.join("prompts")).unwrap();
+    for marker in ["WHILE-STREAMING", "DURING-JOB", "STILL-RUNNING"] {
+        assert_eq!(user_entries_in(&text, marker), 1, "{text}");
+        assert_eq!(user_entries_in(&successor, marker), 0, "replayed {marker}");
+        assert_eq!(prompts.matches(marker).count(), 1, "{prompts}");
+        assert!(
+            prompts
+                .lines()
+                .any(|l| l.contains(marker) && l.contains("\"type\":\"follow_up\"")),
+            "{prompts}"
+        );
+    }
+    assert!(!data.join("aborts").exists());
+}
+
+/// #486: after an interrupt, the background job still prevents rollover, not a fresh prompt.
+#[test]
+fn transcript_rollover_takes_input_while_interrupted_background_work_is_pending() {
+    let (mut hub, lead) = streaming_job();
+    hub.fixture("omp", "awaiting", Some(""));
+    let tail = rollover_tail(&lead, 56);
+    assert!(hub.cli(&["chat", "interrupt"]).status.success());
+    settled(&hub, |v| v["session"]["background_pending"] == true);
+    assert!(hub.cli(&["chat", "send", "AFTER-ABORT"]).status.success());
+    confirmed_while_working(&hub, &lead);
+    let text = std::io::read_to_string(tail).unwrap();
+    assert_eq!(user_entries_in(&text, "AFTER-ABORT"), 1, "{text}");
+    let data = hub.root.join("bin/omp-data");
+    let prompts = std::fs::read_to_string(data.join("prompts")).unwrap();
+    assert!(
+        prompts
+            .lines()
+            .any(|l| l.contains("AFTER-ABORT") && l.contains("\"type\":\"prompt\"")),
+        "{prompts}"
+    );
+    let aborts = std::fs::read_to_string(data.join("aborts")).unwrap();
+    assert_eq!(aborts.lines().count(), 1, "{aborts}");
+    assert!(hub.stop().success());
 }
 
 #[test]
@@ -1749,16 +2004,50 @@ fn transcript_rollover_recovers_an_already_oversized_transcript_at_boot() {
     assert!(w.hub.stop().success());
 }
 
+fn pin_lead(hub: &TestHub, lead: &Value) {
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    let id = lead["session"]["session_id"].as_str().unwrap();
+    hub.write_config(&config.replace("[lead]\n", &format!("[lead]\nsession_id = \"{id}\"\n")));
+}
+
+/// A live pin has no successor to queue for. Steering must still reach the running turn.
+#[test]
+fn transcript_rollover_preserves_steering_on_a_live_pinned_conversation() {
+    let mut w = wrapped("", None);
+    let first = original(&mut w);
+    settled(&w.hub, |v| v["in_doubt"] == 0);
+    assert!(w.hub.stop().success());
+    pin_lead(&w.hub, &first);
+    w.hub.fixture("omp", "hold", Some("LONG TURN"));
+    w.hub.fixture("omp", "hold-busy", Some(""));
+    w.hub.start();
+    let lead = taking_input(&w.hub, &Value::Null);
+    assert_eq!(
+        lead["session"]["session_id"],
+        first["session"]["session_id"]
+    );
+    assert!(w.hub.cli(&["chat", "send", "LONG TURN"]).status.success());
+    confirmed_while_working(&w.hub, &lead);
+    let tail = rollover_tail(&lead, 56);
+    let sent = w.hub.json(&["chat", "send", "PINNED-STEER", "--json"]);
+    assert!(sent["delivery_id"].is_string(), "{sent}");
+    confirmed_while_working(&w.hub, &lead);
+    w.hub.fixture("omp", "release", Some(""));
+    let after = settled(&w.hub, |v| v["in_doubt"] == 0);
+    assert_eq!(after["session"]["pid"], lead["session"]["pid"]);
+    assert!(w.hub.stop().success());
+    let text = std::io::read_to_string(tail).unwrap();
+    assert_eq!(user_entries_in(&text, "PINNED-STEER"), 1, "{text}");
+    assert_eq!(session_files(&first["session"]["session_file"]), 1);
+}
+
 #[test]
 fn transcript_rollover_never_replaces_a_pinned_conversation() {
     let mut w = wrapped("", None);
     let first = original(&mut w);
     assert!(w.hub.stop().success());
     grow_transcript(&first, 64 * 1024 * 1024 + 1);
-    let mut config = std::fs::read_to_string(w.hub.config_path()).unwrap();
-    let id = first["session"]["session_id"].as_str().unwrap();
-    config = config.replace("[lead]\n", &format!("[lead]\nsession_id = \"{id}\"\n"));
-    w.hub.write_config(&config);
+    pin_lead(&w.hub, &first);
 
     w.hub.start();
     let view = held(&w.hub, 20);

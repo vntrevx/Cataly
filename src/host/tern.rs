@@ -34,7 +34,7 @@ use super::model::{
     supports_change_proof,
 };
 use super::{
-    Control, DeliverOutcome, Delivery, EventPage, Role, Runtime, SessionEvent, Snapshot,
+    Activity, Control, DeliverOutcome, Delivery, EventPage, Role, Runtime, SessionEvent, Snapshot,
     StartError, StartSpec, Started, StopRecord,
 };
 use crate::config::session::RuntimeKind;
@@ -354,9 +354,9 @@ struct State {
     current: Option<(String, String)>,
     /// Changes whenever the bridge moves to a different conversation.
     current_revision: u64,
-    /// The bridge reported its state since the link came up.
-    known: bool,
-    idle: bool,
+    /// The bridge's own facts. Its idle alone does not establish settlement.
+    idle: Option<bool>,
+    async_pending: Option<bool>,
     /// The hub's own interrupt ended the current turn.
     interrupted: bool,
     /// The last turn ended while OMP still ran background work (`awaiting`): OMP starts a turn for
@@ -406,6 +406,8 @@ enum CommandGuard<'a> {
     Current,
     Bound(ModelCommand<'a>),
     Form(&'a super::DialogOpening),
+    Delivery(u64, super::Timing, bool),
+    Shutdown(u64),
 }
 
 impl State {
@@ -419,8 +421,9 @@ impl State {
     /// What the bridge's `idle` means for the hub: OMP's `isIdle` is true while a turn only awaits
     /// background work it starts a turn for later (#434), so that is idle only after the hub's own
     /// interrupt ended the turn.
-    fn idle_from(&self, idle: bool) -> bool {
-        idle && (!self.awaiting || self.background_pending())
+    fn idle(&self) -> bool {
+        self.idle == Some(true)
+            && (self.background_pending() || (!self.awaiting && self.async_pending != Some(true)))
     }
 
     fn current_id(&self) -> Option<&str> {
@@ -434,6 +437,9 @@ impl State {
         self.current = Some(current);
         // A new view for each conversation, also after a switch back (HOST req. 78).
         self.current_revision = super::next_view();
+        self.awaiting = false;
+        self.interrupted = false;
+        self.async_pending = None;
         self.model = None;
         self.upstream = None;
         self.thinking = None;
@@ -563,7 +569,7 @@ impl Port {
         let read = st
             .current
             .as_ref()
-            .filter(|_| st.wire.is_some() && st.known)
+            .filter(|_| st.wire.is_some() && st.idle.is_some())
             .map(|(id, file)| ReadState {
                 session_id: id.clone(),
                 session_file: file.clone(),
@@ -571,9 +577,10 @@ impl Port {
                     status: GoalStatus::None,
                     objective: None,
                 }),
-                settled: st.idle,
-                foreground: !st.idle,
-                streaming: !st.idle,
+                settled: st.idle(),
+                async_pending: st.async_pending,
+                foreground: st.idle == Some(false),
+                streaming: st.idle == Some(false) && st.turn_started_ms.is_some(),
                 queued: 0,
                 model: st.model.clone(),
                 thinking: st.thinking.clone(),
@@ -608,7 +615,7 @@ impl Port {
             updated_ms: st.updated_ms,
             status,
             input_blocked,
-            fresh: st.wire.is_some() && st.known,
+            fresh: st.wire.is_some() && st.idle.is_some(),
             pid: st.pid.filter(|_| st.stop.is_none()),
             session_id: current.map(|(id, _)| id.clone()),
             session_file: current.map(|(_, file)| file.clone()),
@@ -621,7 +628,13 @@ impl Port {
             turn_started_ms: st.turn_started_ms,
             turn_ended_ms: st.turn_ended_ms,
             // The bridge steers only a turn OMP streams: between its start and its end.
-            streaming: !st.idle && st.turn_started_ms.is_some(),
+            activity: if st.idle == Some(false) && st.turn_started_ms.is_some() {
+                Activity::Streaming
+            } else if st.awaiting && st.idle == Some(true) && st.async_pending == Some(true) {
+                Activity::Awaiting
+            } else {
+                Activity::Other
+            },
             background_pending: st.background_pending(),
             reason: st.fault.clone().or_else(|| st.held.clone()).or_else(|| {
                 st.lost
@@ -756,7 +769,7 @@ impl Port {
         st.generation += 1;
         st.last_rx = Some(Instant::now());
         // A new link needs its own state facts, even if it replaces a link that has not closed yet.
-        st.known = false;
+        st.idle = None;
         let version = model_version(hello);
         st.unresolvable = version
             .is_none()
@@ -787,17 +800,16 @@ impl Port {
     /// session's background work is still pending (`async_pending`, from the extension's job
     /// snapshot). A bridge without that answer leaves the wait to the turn events.
     fn read_facts(st: &mut State, v: &Value) {
-        if v.get("async_pending").and_then(Value::as_bool) == Some(false) {
+        st.async_pending = v.get("async_pending").and_then(Value::as_bool);
+        if st.async_pending == Some(false) {
             // OMP holds no background work: the turn that waited for it is over for good.
             st.awaiting = false;
             st.interrupted = false;
         }
         if let Some(idle) = v.get("idle").and_then(Value::as_bool) {
-            let idle = st.idle_from(idle);
-            st.idle = idle;
-            st.known = true;
+            st.idle = Some(idle);
             // A turn whose end the bridge did not report (it ended while the link was down).
-            if idle && st.turn_started_ms.take().is_some() {
+            if st.idle() && st.turn_started_ms.take().is_some() {
                 st.turn_ended_ms = Some(now_ms());
             }
         }
@@ -820,7 +832,7 @@ impl Port {
                 return;
             }
             st.wire = None;
-            st.known = false;
+            st.idle = None;
             for (_, waiter) in st.pending.drain() {
                 drop(waiter);
             }
@@ -882,7 +894,8 @@ impl Port {
         let will_continue = params.get("will_continue").and_then(Value::as_bool) == Some(true);
         let awaiting = params.get("awaiting").and_then(Value::as_bool) == Some(true);
         st.awaiting = awaiting;
-        st.idle = !will_continue || st.background_pending();
+        st.idle = st.idle.map(|_| !will_continue || awaiting);
+        st.async_pending = Some(awaiting);
         st.turn_started_ms = None;
         st.turn_ended_ms = Some(now_ms());
         self.emit(
@@ -893,7 +906,7 @@ impl Port {
                 at_ms: now_ms(),
             },
         );
-        if st.idle {
+        if st.idle() {
             self.emit(st, SessionEvent::Quiet);
         }
     }
@@ -932,7 +945,8 @@ impl Port {
                 Self::read_facts(&mut st, params);
             }
             "agent_start" => {
-                st.idle = false;
+                st.idle = st.idle.map(|_| false);
+                st.async_pending = None;
                 // A new turn is OMP's own: neither the hub's interrupt nor a wait for background
                 // work says anything about it.
                 st.interrupted = false;
@@ -1097,24 +1111,25 @@ impl Port {
 
     /// Reads the bridge's state again: its idle, the model, thinking and goal it reports, and
     /// whether async work is still pending. A late answer for another conversation changes nothing,
-    /// and one overtaken by a turn start loses its `idle`.
+    /// nor may one overtaken by a turn boundary establish idle or end a background hold.
     async fn poll_state(&self) -> Result<(), String> {
-        let (turns, revision, generation) = {
+        let (since, revision, generation) = {
             let st = self.lock();
-            (st.turns, st.current_revision, st.generation)
+            (st.log.last(), st.current_revision, st.generation)
         };
-        let mut reply = self.command("state", json!({})).await?;
+        let reply = self.command("state", json!({})).await?;
         let mut st = self.lock();
-        if st.current_revision != revision || st.generation != generation {
+        if st.current_revision != revision
+            || st.generation != generation
+            || st.log.turn_changed(since)
+        {
             return Err("the session changed".into());
         }
         if let Some(reason) = text_of(&reply, "refused").map(str::to_string) {
             return Err(reason);
         }
-        if st.turns != turns
-            && let Some(fields) = reply.as_object_mut()
-        {
-            fields.remove("idle");
+        if reply.get("idle").and_then(Value::as_bool).is_none() {
+            return Err("the bridge did not report idle".into());
         }
         if let (Some(id), Some(file)) = (text_of(&reply, "session"), text_of(&reply, "file")) {
             st.set_current((id.to_string(), file.to_string()));
@@ -1151,9 +1166,20 @@ impl Port {
     async fn command_for(
         &self,
         op: &str,
-        mut fields: Value,
+        fields: Value,
         guard: CommandGuard<'_>,
     ) -> Result<Value, String> {
+        let (n, rx) = self.dispatch(op, fields, guard).await?;
+        self.wait_reply(op, n, rx).await
+    }
+
+    /// Only a dispatched command can leave a delivery in doubt.
+    async fn dispatch(
+        &self,
+        op: &str,
+        mut fields: Value,
+        guard: CommandGuard<'_>,
+    ) -> Result<(u64, oneshot::Receiver<Value>), String> {
         let (tx, rx) = oneshot::channel();
         let (wire, n) = {
             let mut st = self.lock();
@@ -1198,6 +1224,30 @@ impl Port {
                     st.form(opening)?;
                     permit.send(response);
                 }
+                CommandGuard::Delivery(view, timing, steer) => {
+                    let st = self.lock();
+                    let current = self.snapshot.borrow();
+                    if st.current_revision != view
+                        || st.wire.as_ref().is_none_or(|w| !w.tx.same_channel(&wire))
+                        || !current.takes_input()
+                        || !timing.permits(&current, steer)
+                    {
+                        return Err("the session no longer takes this input".into());
+                    }
+                    permit.send(response);
+                }
+                CommandGuard::Shutdown(view) => {
+                    let st = self.lock();
+                    if st.current_revision != view
+                        || st.wire.as_ref().is_none_or(|w| !w.tx.same_channel(&wire))
+                        || !st.idle()
+                        || st.background_pending()
+                        || !st.dialogs.is_empty()
+                    {
+                        return Err("the session is working".into());
+                    }
+                    permit.send(response);
+                }
             }
             Ok(())
         })
@@ -1207,6 +1257,15 @@ impl Port {
             self.lock().pending.remove(&n);
             return Err(reason);
         }
+        Ok((n, rx))
+    }
+
+    async fn wait_reply(
+        &self,
+        op: &str,
+        n: u64,
+        rx: oneshot::Receiver<Value>,
+    ) -> Result<Value, String> {
         if let Ok(Ok(reply)) = timeout(COMMAND_WAIT, rx).await {
             return Ok(reply);
         }
@@ -1413,6 +1472,9 @@ impl Control for Session {
         if snapshot.input_blocked {
             return DeliverOutcome::NotReady(status, "input is blocked".into());
         }
+        if matches!(d.timing, super::Timing::Unpinned(_)) && !d.fresh {
+            return DeliverOutcome::NotReady(status, "no fresh readback".into());
+        }
         if snapshot.session_id.as_deref() != Some(d.expected_session.as_str()) {
             return DeliverOutcome::NotReady(
                 status,
@@ -1441,7 +1503,15 @@ impl Control for Session {
             st.turns
         };
         let fields = json!({ "id": id, "text": text, "mode": mode, "session": d.expected_session });
-        let outcome = match self.port.command("deliver", fields).await {
+        let guard = CommandGuard::Delivery(snapshot.view, d.timing, d.steer);
+        let (n, rx) = match self.port.dispatch("deliver", fields, guard).await {
+            Ok(sent) => sent,
+            Err(why) => {
+                self.port.lock().wake_written = None;
+                return DeliverOutcome::NotReady(self.snapshot().status, why);
+            }
+        };
+        let outcome = match self.port.wait_reply("deliver", n, rx).await {
             Ok(reply) => match Self::refused(&reply) {
                 // The user is switching or another session is current: kept pending (PATCH-01 rule 7).
                 Some(r) if r == "not current" => DeliverOutcome::NotReady(status, r),
@@ -1460,7 +1530,7 @@ impl Control for Session {
             DeliverOutcome::Delivered {
                 turn_started: true, ..
             } if st.turns == turns => {
-                st.idle = false;
+                st.idle = st.idle.map(|_| false);
                 self.port.publish(&mut st);
             }
             DeliverOutcome::Delivered { .. } => {}
@@ -1502,7 +1572,7 @@ impl Control for Session {
             st.interrupted = was;
             if !st.awaiting {
                 st.interrupted = false;
-                st.idle = true;
+                st.idle = Some(true);
                 if st.turn_started_ms.take().is_some() {
                     st.turn_ended_ms = Some(now_ms());
                 }
@@ -1744,9 +1814,16 @@ impl Control for Session {
             return Ok(record);
         }
         let _busy = self.begin()?;
+        let guard = if !force && self.port.lock().wire.is_some() {
+            let view = self.snapshot().view;
+            self.port.poll_state().await?;
+            CommandGuard::Shutdown(view)
+        } else {
+            CommandGuard::Current
+        };
         let reply = self
             .port
-            .command("shutdown", json!({ "force": force }))
+            .command_for("shutdown", json!({ "force": force }), guard)
             .await;
         match reply {
             Ok(r) => {

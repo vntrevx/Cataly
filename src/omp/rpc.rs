@@ -36,6 +36,8 @@ pub(crate) enum RpcError {
     Timeout(&'static str),
     /// A command would exceed the advertised frame limit.
     TooLarge,
+    /// The caller withdrew the command before its first byte.
+    Withdrawn,
 }
 
 impl fmt::Display for RpcError {
@@ -46,6 +48,7 @@ impl fmt::Display for RpcError {
             Self::Closed => f.write_str("OMP closed its rpc output"),
             Self::Timeout(what) => write!(f, "no {what} from OMP in time"),
             Self::TooLarge => f.write_str("rpc command exceeds OMP's frame limit"),
+            Self::Withdrawn => f.write_str("command withdrawn before writing"),
         }
     }
 }
@@ -441,16 +444,17 @@ impl Rpc {
         command: Map<String, Value>,
         within: Duration,
     ) -> Result<Reply, RpcError> {
-        self.call_at(command, within).await.0
+        self.call_at(command, within, || true).await.0
     }
 
     /// Like [`Rpc::call`], and also returns when the command line was completely written, which is
     /// `None` when nothing reached OMP's stdin. A reply whose echoed command differs from the one
-    /// sent ends in a protocol error (HOST req. 30).
+    /// sent ends in a protocol error (HOST req. 30). `before_write` runs under the writer lock.
     pub(crate) async fn call_at(
         &self,
         mut command: Map<String, Value>,
         within: Duration,
+        before_write: impl FnOnce() -> bool,
     ) -> (Result<Reply, RpcError>, Option<Instant>) {
         let deadline = tokio::time::Instant::now() + within;
         let id = format!(
@@ -482,7 +486,7 @@ impl Rpc {
             forget();
             return (Err(RpcError::Closed), None);
         }
-        if let Err(e) = timeout(within, self.write(&line, within))
+        if let Err(e) = timeout(within, self.write(&line, within, before_write))
             .await
             .unwrap_or(Err(RpcError::Timeout("write to stdin")))
         {
@@ -515,7 +519,7 @@ impl Rpc {
             return Err(RpcError::Closed);
         }
         let line = encode_line(frame, self.physical)?;
-        self.write(&line, WRITE_TIMEOUT).await
+        self.write(&line, WRITE_TIMEOUT, || true).await
     }
 
     /// Whether OMP's output ended (the reader task stopped).
@@ -523,9 +527,17 @@ impl Rpc {
         self.reader.is_finished()
     }
 
-    async fn write(&self, line: &[u8], within: Duration) -> Result<(), RpcError> {
+    async fn write(
+        &self,
+        line: &[u8],
+        within: Duration,
+        before_write: impl FnOnce() -> bool,
+    ) -> Result<(), RpcError> {
         let mut guard = self.writer.lock().await;
         let writer = guard.as_mut().ok_or(RpcError::Closed)?;
+        if !before_write() {
+            return Err(RpcError::Withdrawn);
+        }
         timeout(within, async {
             writer.write_all(line).await?;
             writer.flush().await
@@ -538,16 +550,23 @@ impl Rpc {
     /// Closes stdin, OMP's signal to drain and exit. The reader task keeps draining stdout until OMP
     /// closes it.
     pub(crate) async fn end_input(&self) {
-        let close = async {
-            let mut guard = self.writer.lock().await;
-            if let Some(mut writer) = guard.take() {
-                writer.shutdown().await?;
-            }
-            Ok::<(), std::io::Error>(())
+        let _ = self.end_input_if(|| true).await;
+    }
+
+    /// A failed guard or a busy writer leaves stdin open. Once taken, cleanup owns the process
+    /// even if the pipe or remote connection cannot finish its shutdown.
+    pub(crate) async fn end_input_if(&self, ready: impl FnOnce() -> bool) -> bool {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        let Ok(mut guard) = tokio::time::timeout_at(deadline, self.writer.lock()).await else {
+            return false;
         };
-        // Includes waiting for a concurrent writer. Process termination, not this write, is the
-        // cleanup authority if a pipe or remote connection cannot finish its shutdown.
-        let _ = timeout(Duration::from_secs(1), close).await;
+        if !ready() {
+            return false;
+        }
+        if let Some(mut writer) = guard.take() {
+            let _ = tokio::time::timeout_at(deadline, writer.shutdown()).await;
+        }
+        true
     }
 }
 
@@ -884,6 +903,34 @@ pub(crate) mod tests {
             .unwrap();
         assert!(!refused.success && refused.error.unwrap().contains("Unknown"));
         assert_eq!(rx.recv().await.unwrap()["type"], "agent_start");
+    }
+
+    #[tokio::test]
+    async fn withdrawing_while_waiting_for_the_writer_sends_no_command() {
+        let (client, server) = duplex(1 << 16);
+        tokio::spawn(fake_omp(server, ready(), answer));
+        let (read, write) = tokio::io::split(client);
+        let (tx, mut events) = mpsc::channel(8);
+        let rpc = Rpc::connect(read, write, RESPONSE_TIMEOUT, Some(tx))
+            .await
+            .unwrap();
+        // The fake emits agent_start for each line, including negotiation.
+        events.recv().await.unwrap();
+        let writer = rpc.writer.lock().await;
+        let ready = std::cell::Cell::new(true);
+        let (result, ()) = tokio::join!(
+            biased;
+            rpc.call_at(command("follow_up", &[]), RESPONSE_TIMEOUT, || ready.get()),
+            async {
+                ready.set(false);
+                drop(writer);
+            }
+        );
+        assert_eq!(result, (Err(RpcError::Withdrawn), None));
+        rpc.call(command("get_state", &[]), RESPONSE_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(events.len(), 1, "only get_state reached OMP");
     }
 
     #[tokio::test]

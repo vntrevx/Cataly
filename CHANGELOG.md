@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Long chats can take new messages while waiting for background work. Cataly keeps that work
+  running and waits until the conversation settles before switching to a new transcript.
 - On Windows, repeated chat and automatic updates can start while the hub is
   still reading `update.log`. A late result stays with the previous update.
 - Ask Cataly to review its standing guidance, once or every week. It proposes what to remove, merge

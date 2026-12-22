@@ -28,7 +28,9 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use super::{Control, DeliverOutcome, Delivery, Snapshot, Status, TEXT_MAX, Timing, Workflow};
+use super::{
+    Activity, Control, DeliverOutcome, Delivery, Snapshot, Status, TEXT_MAX, Timing, Workflow,
+};
 use crate::omp::transcript::{self, Found};
 use crate::store::host::{
     Admit, Admitted, DeliveryRow, HANDOFF_PREFIX, HostDone, HostWrite, IN_DOUBT_NOTICE,
@@ -416,6 +418,25 @@ pub(crate) struct Mailbox {
     pub(crate) store: Store,
 }
 
+/// Only the unpinned lead retires large transcripts. Neither limit blocks confirmation.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Limits {
+    pub(super) quota_blocked: bool,
+    pub(super) unpinned: bool,
+}
+
+impl Limits {
+    fn timing(self, snapshot: &Snapshot, normal: Timing) -> Option<Timing> {
+        if !self.unpinned {
+            return Some(normal);
+        }
+        let timing = Timing::Unpinned(snapshot.status);
+        timing
+            .permits(snapshot, snapshot.activity == Activity::Streaming)
+            .then_some(timing)
+    }
+}
+
 /// A batch ready to be recorded and written.
 struct Batch {
     delivery: DeliveryRow,
@@ -448,7 +469,16 @@ impl Mailbox {
         session: Option<&S>,
         quota_blocked: bool,
     ) -> Result<(Receipt, Option<i64>, Vec<Note>), String> {
-        self.deliver_as(req, session, quota_blocked, false).await
+        self.deliver_as(
+            req,
+            session,
+            Limits {
+                quota_blocked,
+                ..Limits::default()
+            },
+            false,
+        )
+        .await
     }
 
     /// Stores a message and delivers what may go now (COORD req. 15, 24). When the target can take
@@ -457,11 +487,11 @@ impl Mailbox {
     /// that goes alone is written while that commit runs (decision 15, [`Mailbox::wake_early`]);
     /// anything else after it. Otherwise it is stored and the inbox is flushed as usual. `Err` is a
     /// refusal; nothing was stored.
-    pub(crate) async fn deliver_as<S: Control>(
+    pub(super) async fn deliver_as<S: Control>(
         &self,
         req: &Message,
         session: Option<&S>,
-        quota_blocked: bool,
+        limits: Limits,
         live: bool,
     ) -> Result<(Receipt, Option<i64>, Vec<Note>), String> {
         let admit = self.offer(req)?;
@@ -497,7 +527,7 @@ impl Mailbox {
             (Some(s), Some((rows, at_once))) => self
                 .batch(
                     s,
-                    quota_blocked,
+                    limits,
                     Some(req),
                     early.as_ref().map(|(id, _)| id.as_str()),
                     Some(rows),
@@ -516,7 +546,7 @@ impl Mailbox {
                 .map_err(|e| e.to_string())?;
             let (receipt, stored) = self.admitted(req.request_id.clone(), done).await?;
             let notes = match stored {
-                Some(_) => self.flush(session, quota_blocked).await,
+                Some(_) => self.flush_with(session, limits).await,
                 None => Ok(Vec::new()),
             };
             return Ok((receipt, stored, self.stored_anyway(notes)));
@@ -805,6 +835,21 @@ impl Mailbox {
         session: Option<&S>,
         quota_blocked: bool,
     ) -> Result<Vec<Note>, StoreError> {
+        self.flush_with(
+            session,
+            Limits {
+                quota_blocked,
+                ..Limits::default()
+            },
+        )
+        .await
+    }
+
+    pub(super) async fn flush_with<S: Control>(
+        &self,
+        session: Option<&S>,
+        limits: Limits,
+    ) -> Result<Vec<Note>, StoreError> {
         let mut notes = Vec::new();
         let target = self.target.clone();
         let sent = self.store.read(move |r| r.sent_deliveries(&target)).await?;
@@ -815,7 +860,7 @@ impl Mailbox {
                     notes.push(Note::Confirmed { after_ms });
                 }
                 Check::Wait => return Ok(notes),
-                Check::Resend => match self.resend(&delivery, session).await? {
+                Check::Resend => match self.resend(&delivery, session, limits).await? {
                     Some(note) => {
                         notes.push(note);
                         return Ok(notes);
@@ -862,7 +907,7 @@ impl Mailbox {
                 }
             }
         }
-        if let Some(note) = self.send(session, quota_blocked).await? {
+        if let Some(note) = self.send(session, limits).await? {
             notes.push(note);
         }
         Ok(notes)
@@ -1056,12 +1101,19 @@ impl Mailbox {
         &self,
         d: &DeliveryRow,
         session: Option<&S>,
+        limits: Limits,
     ) -> Result<Option<Note>, StoreError> {
         let workflow = batch_workflow(&d.text);
-        let Some(session) = session.filter(|s| {
-            let status = s.snapshot().status;
-            status == Status::Idle || (workflow.is_none() && status == Status::Working)
-        }) else {
+        let Some(session) = session else {
+            return Ok(None);
+        };
+        let snapshot = session.snapshot();
+        let normal = match (snapshot.status, workflow) {
+            (Status::Idle, Some(_)) => Timing::Idle,
+            (Status::Idle | Status::Working, None) => Timing::Any,
+            _ => return Ok(None),
+        };
+        let Some(timing) = limits.timing(&snapshot, normal) else {
             return Ok(None);
         };
         let record = |handle: String, sent_ms: i64, resent: bool| HostWrite::Resend {
@@ -1070,7 +1122,7 @@ impl Mailbox {
             sent_ms,
             resent,
         };
-        let into = session.snapshot().handle.clone();
+        let into = snapshot.handle.clone();
         let (done, refreshed) = tokio::join!(
             self.store.host(record(into, now_ms(), true)),
             session.refresh()
@@ -1079,13 +1131,9 @@ impl Mailbox {
         let delivery = Delivery {
             expected_session: d.session_id.clone(),
             text: d.text.clone(),
-            timing: if workflow.is_some() {
-                Timing::Idle
-            } else {
-                Timing::Any
-            },
+            timing,
             // A streaming turn takes an ordinary message at its next tool boundary.
-            steer: workflow.is_none() && session.snapshot().streaming,
+            steer: workflow.is_none() && session.snapshot().activity == Activity::Streaming,
             fresh: refreshed.is_ok(),
         };
         let outcome = match workflow {
@@ -1121,7 +1169,7 @@ impl Mailbox {
     async fn send<S: Control>(
         &self,
         session: Option<&S>,
-        quota_blocked: bool,
+        limits: Limits,
     ) -> Result<Option<Note>, StoreError> {
         let Some(session) = session.filter(|s| s.alive()) else {
             return Ok(None);
@@ -1131,7 +1179,7 @@ impl Mailbox {
             inbox,
             timing,
             ..
-        }) = self.batch(session, quota_blocked, None, None, None).await?
+        }) = self.batch(session, limits, None, None, None).await?
         else {
             return Ok(None);
         };
@@ -1154,7 +1202,7 @@ impl Mailbox {
     async fn batch<S: Control>(
         &self,
         session: &S,
-        quota_blocked: bool,
+        limits: Limits,
         extra: Option<&Message>,
         early: Option<&str>,
         open: Option<Vec<InboxRow>>,
@@ -1176,12 +1224,17 @@ impl Mailbox {
         // for background work streams nothing, and a follow-up starts its run at once.
         let (kind, timing) = match snapshot.status {
             Status::Idle => ("wake", Timing::Idle),
-            Status::Working if snapshot.streaming => ("steer", Timing::Working),
+            Status::Working if snapshot.activity == Activity::Streaming => {
+                ("steer", Timing::Working)
+            }
             Status::Working => ("follow_up", Timing::Working),
             _ => return Ok(None),
         };
+        let Some(timing) = limits.timing(&snapshot, timing) else {
+            return Ok(None);
+        };
         let may_go = |owner: bool, identity: Option<&str>| {
-            !quota_blocked || owner || identity.is_some_and(|i| i.starts_with(QUOTA_PREFIX))
+            !limits.quota_blocked || owner || identity.is_some_and(|i| i.starts_with(QUOTA_PREFIX))
         };
         let extra = extra.filter(|m| may_go(m.owner, m.identity.as_deref()));
         let open = if let Some(rows) = open {
@@ -1219,7 +1272,7 @@ impl Mailbox {
             .iter()
             .position(|(sender, _, _)| sender_workflow(sender).is_some())
         {
-            if at == 0 && timing != Timing::Idle {
+            if at == 0 && snapshot.status != Status::Idle {
                 return Ok(None);
             }
             parts.truncate(at.max(1));
@@ -2155,6 +2208,51 @@ mod tests {
         );
     }
 
+    /// A turn can resume without changing Working. Both a live early write and a queued batch
+    /// must keep their receipt pending when the delivery readback reveals that race.
+    #[tokio::test]
+    async fn rollover_does_not_write_after_a_background_wait_resumes() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-rollover-race").await;
+        let limits = Limits {
+            unpinned: true,
+            quota_blocked: false,
+        };
+        std::fs::File::create(fake.file())
+            .unwrap()
+            .set_len(transcript::LEAD_ROLLOVER_BYTES)
+            .unwrap();
+        fake.set(|s| s.awaiting = true);
+        fake.push(serde_json::json!({"type":"agent_end","awaitingAsyncWork":true}));
+        fake.wait_for(&session, |s| s.activity == Activity::Awaiting)
+            .await;
+        fake.set(|s| s.streaming = true);
+        let req = owner("while waiting", Some("race"));
+        let (_, stored, _) = mailbox
+            .deliver_as(&req, Some(&*session), limits, true)
+            .await
+            .unwrap();
+        let id = stored.unwrap();
+        assert_eq!(mailbox.receipt(None, id).await.state, ReceiptState::Waiting);
+        fake.set(|s| s.streaming = false);
+        session.refresh().await.unwrap();
+        fake.set(|s| s.follow_ups.push("already queued".into()));
+        mailbox.flush_with(Some(&*session), limits).await.unwrap();
+        assert_eq!(mailbox.receipt(None, id).await.state, ReceiptState::Waiting);
+        assert_eq!(fake.seen("follow_up").len(), 0);
+        assert_eq!(fake.seen("steer").len(), 0);
+        fake.set(|s| s.follow_ups.clear());
+        session.refresh().await.unwrap();
+        mailbox.flush_with(Some(&*session), limits).await.unwrap();
+        let sent = fake.seen("follow_up");
+        assert_eq!(sent.len(), 1);
+        assert!(
+            sent[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("while waiting")
+        );
+    }
+
     /// A turn that gave its answer and only waits for background work streams nothing: OMP starts a
     /// run for a follow-up (or a steer) at once, and the terminal runtime's bridge steers only a
     /// streaming turn, so it gets a follow-up, confirmed by the run it starts. Once a run streams
@@ -2346,6 +2444,43 @@ mod tests {
         });
         let (session, _) = next.bind(spec(handle, None)).await.unwrap();
         (next, session)
+    }
+
+    /// Absence authorizes only one resend. Crossing the threshold before its first byte must
+    /// put the original delivery back, not consume the retry or mark the batch in doubt.
+    #[tokio::test]
+    async fn rollover_during_a_proven_resend_preserves_the_retry() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-rollover-resend").await;
+        fake.set(|s| s.write_entries = false);
+        transcript(&fake, "");
+        mailbox.admit(&owner("missing", None)).await.unwrap();
+        mailbox.flush(Some(&*session), false).await.unwrap();
+        let original = fake.seen("prompt").pop().unwrap()["message"].clone();
+        fake.exit();
+        fake.wait_for(&session, |s| s.stop.is_some()).await;
+        let (next, after) = resumed(&fake, "h2", true).await;
+        let limits = Limits {
+            unpinned: true,
+            quota_blocked: false,
+        };
+        let reads = next.seen("get_state").len();
+        next.set(|s| s.hold_states = true);
+        let (notes, ()) = tokio::join!(mailbox.flush_with(Some(&*after), limits), async {
+            next.wait_seen("get_state", reads + 1).await;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(next.file())
+                .unwrap()
+                .set_len(transcript::LEAD_ROLLOVER_BYTES)
+                .unwrap();
+            next.set(|s| s.hold_states = false);
+            next.release_states();
+        });
+        assert!(notes.unwrap().is_empty());
+        assert_eq!(next.seen("prompt").len(), 0);
+        transcript(&next, "");
+        mailbox.flush_with(Some(&*after), limits).await.unwrap();
+        assert_eq!(next.seen("prompt").pop().unwrap()["message"], original);
     }
 
     /// A batch whose entry is older than the newest 8 MiB of a long transcript is delivered, not
@@ -2954,7 +3089,7 @@ mod tests {
                 .text
                 .push_str(&"x".repeat(TEXT_MAX - size));
             let batch = mailbox
-                .batch(&*session, false, None, None, Some(rows.clone()))
+                .batch(&*session, Limits::default(), None, None, Some(rows.clone()))
                 .await
                 .unwrap()
                 .unwrap();
@@ -2962,7 +3097,7 @@ mod tests {
             assert_eq!(batch.delivery.text.len(), TEXT_MAX);
             rows.last_mut().unwrap().text.push('x');
             let batch = mailbox
-                .batch(&*session, false, None, None, Some(rows))
+                .batch(&*session, Limits::default(), None, None, Some(rows))
                 .await
                 .unwrap()
                 .unwrap();

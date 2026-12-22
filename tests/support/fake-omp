@@ -534,6 +534,11 @@ rpc() {
                     sleep 0.3
                     background=$((background + 1))
                     finish_quiet "$said" "background-$background"
+                    # The last job has finished. Never advertise settlement in get_state
+                    # between its agent_start and the answer being written to the file.
+                    if [ -f "$dir/unsettled" ] && [ ! -f "$dir/awaiting" ]; then
+                        rm -f "$dir/unsettled"
+                    fi
                     echo '{"type":"session_settled"}'
                 fi
                 sleep 0.2

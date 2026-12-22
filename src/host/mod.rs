@@ -188,6 +188,30 @@ pub(crate) enum Timing {
     Idle,
     Working,
     Any,
+    /// An unpinned lead can reach rollover even while a write waits for the transport.
+    Unpinned(Status),
+}
+
+impl Timing {
+    /// Used both when choosing a batch and immediately before writing it.
+    fn permits(self, snapshot: &Snapshot, steer: bool) -> bool {
+        let Self::Unpinned(status) = self else {
+            return true;
+        };
+        snapshot.status == status
+            && snapshot.fresh
+            && snapshot.takes_input()
+            && !snapshot.rollover_blocks(steer)
+    }
+}
+
+/// The distinction within a working readback that matters to inbox delivery. An interrupted
+/// background wait is idle for input, but still awaiting for rollover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Activity {
+    Streaming,
+    Awaiting,
+    Other,
 }
 
 /// A managed Superkit workflow selected by the lead, never inferred from delivery text.
@@ -289,6 +313,7 @@ impl Delivery {
             Timing::Idle => status == Status::Idle,
             Timing::Working => status == Status::Working,
             Timing::Any => matches!(status, Status::Idle | Status::Working),
+            Timing::Unpinned(expected) => status == expected,
         };
         if !timing_ok || (workflow.is_some() && status != Status::Idle) {
             return Err(DeliverOutcome::wrong_timing(status));
@@ -530,10 +555,8 @@ pub(crate) struct Snapshot {
     /// behind the running turn, from there (`host::inbox`).
     #[serde(skip)]
     pub(crate) turn_ended_ms: Option<i64>,
-    /// A model run streams now (OMP's `isStreaming`): a steer reaches it at its next tool boundary.
-    /// A turn that only waits for background work does not stream.
     #[serde(skip)]
-    pub(crate) streaming: bool,
+    activity: Activity,
     /// The hub's own interrupt ended a turn that still awaits background work: OMP starts no turn
     /// for that work, so the session takes input and its inbox goes out, while stop, update,
     /// idle-sleep, rollover and a work session's close wait for OMP to settle (HOST req. 62).
@@ -661,7 +684,7 @@ impl Snapshot {
             requested_model: spec.model.clone(),
             turn_started_ms: None,
             turn_ended_ms: None,
-            streaming: false,
+            activity: Activity::Other,
             background_pending: false,
             reason: None,
             quota_blocked: match runtime {
@@ -757,27 +780,42 @@ const EVENT_KEEP: usize = 256;
 const EVENT_PAGE: usize = 40;
 
 #[derive(Default)]
-struct EventLog(std::collections::VecDeque<(u64, SessionEvent)>);
+struct EventLog {
+    events: std::collections::VecDeque<(u64, SessionEvent)>,
+    last_turn: u64,
+}
 
 impl EventLog {
     fn last(&self) -> u64 {
-        self.0.back().map_or(0, |(n, _)| *n)
+        self.events.back().map_or(0, |(n, _)| *n)
+    }
+
+    /// A state request overtaken by a turn boundary cannot establish quiet or settlement.
+    fn turn_changed(&self, since: u64) -> bool {
+        self.last_turn > since
     }
 
     fn emit(&mut self, tx: &broadcast::Sender<(u64, SessionEvent)>, event: SessionEvent) {
-        let item = (self.last() + 1, event);
-        if self.0.len() == EVENT_KEEP {
-            self.0.pop_front();
+        let n = self.last() + 1;
+        if matches!(
+            event,
+            SessionEvent::TurnStarted | SessionEvent::TurnEnded { .. }
+        ) {
+            self.last_turn = n;
         }
-        self.0.push_back(item.clone());
+        let item = (n, event);
+        if self.events.len() == EVENT_KEEP {
+            self.events.pop_front();
+        }
+        self.events.push_back(item.clone());
         let _ = tx.send(item);
     }
 
     fn page(&self, after: u64, limit: usize) -> EventPage {
         EventPage {
-            missed: self.0.front().is_some_and(|(n, _)| after < n - 1),
+            missed: self.events.front().is_some_and(|(n, _)| after < n - 1),
             events: self
-                .0
+                .events
                 .iter()
                 .filter(|(n, _)| *n > after)
                 .take(limit.clamp(1, EVENT_PAGE))

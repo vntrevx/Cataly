@@ -32,8 +32,8 @@ use super::dialogs::{
 use super::model::{ChangeTarget, ModelState, Proof, Resolution, Selection};
 use super::startup::{Cleanup, STARTUP_BUDGET, StartupOutcome, StartupStage};
 use super::{
-    Control, DeliverOutcome, Delivery, EventPage, OnFallback, Role, Runtime, SessionEvent,
-    Snapshot, StartError, StartSpec, Started, StopRecord, Workflow,
+    Activity, Control, DeliverOutcome, Delivery, EventPage, OnFallback, Role, Runtime,
+    SessionEvent, Snapshot, StartError, StartSpec, Started, StopRecord, Workflow,
 };
 use crate::config::session::RuntimeKind;
 use crate::log;
@@ -1410,9 +1410,18 @@ impl Session {
         } else {
             rpc::command("follow_up", &[("message", json!(text))])
         };
-        // Counted before the write: OMP may end the run it starts before the reply is read here.
-        inner.lock().inputs += 1;
-        let (result, written) = inner.rpc.call_at(command, RESPONSE_TIMEOUT).await;
+        let (result, written) = inner
+            .rpc
+            .call_at(command, RESPONSE_TIMEOUT, || {
+                let mut st = inner.lock();
+                if !d.timing.permits(&inner.snapshot.borrow(), d.steer) {
+                    return false;
+                }
+                // OMP may end the run it starts before the reply is read here.
+                st.inputs += 1;
+                true
+            })
+            .await;
         match result {
             Ok(reply) if reply.success => {
                 if idle && !d.steer {
@@ -1428,6 +1437,7 @@ impl Session {
                     .error
                     .unwrap_or_else(|| "OMP refused the input".into()),
             ),
+            Err(RpcError::Withdrawn) => DeliverOutcome::wrong_timing(self.snapshot().status),
             Err(RpcError::TooLarge) => DeliverOutcome::TooLarge("over OMP's frame limit".into()),
             Err(e) if written.is_none() && matches!(e, RpcError::Closed) => {
                 DeliverOutcome::NotReady(Status::Error, format!("nothing was written: {e}"))
@@ -1663,7 +1673,13 @@ impl Inner {
             requested_model: self.requested_model.clone(),
             turn_started_ms: st.turn_started_ms,
             turn_ended_ms: st.turn_ended_ms,
-            streaming: st.fresh && latest.is_some_and(|s| s.streaming),
+            activity: match latest.filter(|_| st.fresh) {
+                Some(s) if s.streaming => Activity::Streaming,
+                Some(s) if st.awaiting && s.quiet() && s.async_pending != Some(false) => {
+                    Activity::Awaiting
+                }
+                _ => Activity::Other,
+            },
             background_pending: st.background_pending(),
             reason: st
                 .fault
@@ -1713,8 +1729,8 @@ impl Inner {
             .await
     }
 
-    async fn get_state(&self) -> Result<ReadState, String> {
-        match self.call("get_state", &[]).await {
+    async fn get_state(&self, within: Duration) -> Result<ReadState, String> {
+        match self.rpc.call(rpc::command("get_state", &[]), within).await {
             Ok(reply) if reply.success => read_state(reply.data.as_ref())
                 .ok_or_else(|| "get_state answered without a session identity".to_string()),
             Ok(reply) => Err(format!(
@@ -1738,22 +1754,34 @@ impl Inner {
         self.readback_locked(None).await
     }
 
-    async fn readback_locked(&self, selection: Option<&mut Resolution>) -> Result<(), String> {
-        self.readbacks.fetch_add(1, Ordering::AcqRel);
-        let result = self.get_state().await;
-        match result {
-            Ok(state) => self.apply(state, selection),
-            Err(e) => {
+    async fn readback_locked(&self, mut selection: Option<&mut Resolution>) -> Result<(), String> {
+        // An agent_end can reach the event task after the abort reply. When a turn
+        // overtakes get_state, take the event's readback here under the same gate
+        // and deadline. The waiting event task shares it; RPC errors aren't retried.
+        let start = Instant::now();
+        while let Some(within) = RESPONSE_TIMEOUT.checked_sub(start.elapsed()) {
+            let since = self.lock().log.last();
+            self.readbacks.fetch_add(1, Ordering::AcqRel);
+            let state = self.get_state(within).await.inspect_err(|e| {
                 if self.rpc.closed() || e.contains("rpc protocol") {
-                    self.fault(&e);
+                    self.fault(e);
                 }
-                Err(e)
+            })?;
+            if self.apply(state, selection.as_deref_mut(), since)? {
+                return Ok(());
             }
         }
+        Err("get_state: the turn kept changing".into())
     }
 
-    /// Compares a readback with the bound identity and the spend rules.
-    fn apply(&self, state: ReadState, selection: Option<&mut Resolution>) -> Result<(), String> {
+    /// Compares a readback with the bound identity and the spend rules. False
+    /// means a turn boundary superseded this reply before we could publish it.
+    fn apply(
+        &self,
+        state: ReadState,
+        selection: Option<&mut Resolution>,
+        since: u64,
+    ) -> Result<bool, String> {
         let (fault, confirmed) = {
             let mut st = self.lock();
             let mut fault = None;
@@ -1769,6 +1797,8 @@ impl Inner {
                     "the usage limit reports extra usage; fenced before a request could bill overage"
                         .to_string(),
                 );
+            } else if st.log.turn_changed(since) {
+                return Ok(false);
             } else if state.idle()
                 && let Some(required) = st.turn_done.take()
                 && self.worker.is_none()
@@ -1810,7 +1840,7 @@ impl Inner {
                 self.fault(&reason);
                 Err(reason)
             }
-            None => confirmed,
+            None => confirmed.map(|()| true),
         }
     }
 
@@ -1974,6 +2004,10 @@ impl Inner {
         }
         self.lock().stopping = true;
         self.rpc.end_input().await;
+        self.reap(how, detail).await
+    }
+
+    async fn reap(&self, how: &str, detail: Option<String>) -> StopRecord {
         let proc = self.proc.lock().await.take();
         // A remote session keeps its worker connection in use until its end is recorded below:
         // a worker counts as idle only once the hub holds no unproven attempt on it.
@@ -2288,6 +2322,7 @@ impl Inner {
                 let mut st = self.lock();
                 st.fresh = false;
                 self.emit(&mut st, SessionEvent::Quiet);
+                self.publish(&mut st);
                 drop(st);
                 self.queue_readback();
             }
@@ -2947,7 +2982,29 @@ impl Control for Session {
         }
         let faulted = inner.lock().fault.is_some();
         if !faulted {
-            let _ = inner.readback().await;
+            let refreshed = inner.readback().await;
+            if !force {
+                refreshed?;
+                let closed = inner
+                    .rpc
+                    .end_input_if(|| {
+                        let mut st = inner.lock();
+                        if !st.fresh || !st.settled() || !st.dialogs.is_empty() {
+                            return false;
+                        }
+                        st.stopping = true;
+                        true
+                    })
+                    .await;
+                if !closed {
+                    return Err(if inner.lock().dialogs.is_empty() {
+                        "the session is working; close with force to interrupt it".into()
+                    } else {
+                        "a dialog is pending; answer it first".into()
+                    });
+                }
+                return Ok(inner.reap("clean", None).await);
+            }
             let (idle, dialogs) = {
                 let st = inner.lock();
                 (st.settled(), !st.dialogs.is_empty())
@@ -2956,9 +3013,6 @@ impl Control for Session {
                 return Err("a dialog is pending; answer it first".into());
             }
             if !idle {
-                if !force {
-                    return Err("the session is working; close with force to interrupt it".into());
-                }
                 // The hub's own interrupt (HOST req. 62): a turn it ends that only waits for
                 // background work is over.
                 inner.lock().interrupted = true;
@@ -2980,8 +3034,7 @@ impl Control for Session {
                 }
             }
         }
-        let how = if force || faulted { "forced" } else { "clean" };
-        Ok(inner.end(how, None).await)
+        Ok(inner.end("forced", None).await)
     }
 }
 
@@ -3366,6 +3419,38 @@ mod tests {
         let snap = fake.wait_for(&session, |s| s.status == Status::Idle).await;
         assert!(snap.busy().is_none(), "{snap:?}");
         assert_eq!(fake.seen("get_state").len(), asked + 2);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_overtaken_by_a_yield_confirms_the_new_state() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        let mut events = session.subscribe();
+        let asked = fake.seen("get_state").len();
+        fake.set(|s| {
+            s.streaming = true;
+            s.hold_states = true;
+        });
+        let yield_turn = async {
+            fake.wait_seen("get_state", asked + 1).await;
+            fake.set(|s| {
+                s.streaming = false;
+                s.awaiting = true;
+                s.hold_states = false;
+            });
+            fake.push(json!({"type":"agent_end", "awaitingAsyncWork":true}));
+            while !matches!(
+                events.recv().await.unwrap().1,
+                SessionEvent::TurnEnded { .. }
+            ) {}
+            fake.release_states();
+        };
+        let (result, ()) = tokio::join!(session.refresh(), yield_turn);
+        result.unwrap();
+        let snapshot = session.snapshot();
+        assert_eq!(snapshot.activity, Activity::Awaiting);
+        assert_eq!(snapshot.status, Status::Working);
+        assert!(snapshot.fresh && !snapshot.settled_idle());
     }
 
     #[tokio::test]

@@ -104,6 +104,8 @@ pub(crate) struct ReadState {
     pub(crate) session_file: String,
     pub(crate) goal: Goal,
     pub(crate) settled: bool,
+    /// Wake sources are not proof that the current turn yielded. Older replies can omit this.
+    pub(crate) async_pending: Option<bool>,
     /// Streaming or compacting.
     pub(crate) foreground: bool,
     pub(crate) streaming: bool,
@@ -226,6 +228,7 @@ pub(crate) fn read_state(data: Option<&Value>) -> Option<ReadState> {
         session_file: session_file.to_owned(),
         goal,
         settled,
+        async_pending: data.get("hasPendingAsyncWork").and_then(Value::as_bool),
         foreground: flag("isStreaming") || flag("isCompacting"),
         streaming: flag("isStreaming"),
         queued: data

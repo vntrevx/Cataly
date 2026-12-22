@@ -306,7 +306,9 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
 81. The lead resumes its resume anchor (103): the last proven binding, whatever attempts failed since. It starts
     fresh on its first use, on an explicit fresh request or on automatic rollover of a proven unpinned transcript
     at 56 MiB. Rollover waits for an idle lead and verified process exit, then saves a durable handoff before
-    launch; it keeps the original transcript, runtime and working folder. A missing, unsafe or unverified
+    launch; it keeps the original transcript, runtime and working folder. Reaching the threshold does
+    not suspend receipt checks. New input may still reach the old conversation if a fresh check at
+    delivery confirms that only background work remains and input is allowed. A missing, unsafe or unverified
     transcript, an ambiguous history or unproven ownership still holds the lead with the precise check named.
     A history is ambiguous only when the anchored session id was bound to more than one transcript file; a changed
     working folder or runtime is not. The owner's plain start lifts that hold once the anchor verifies.
