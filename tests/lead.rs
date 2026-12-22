@@ -1674,8 +1674,21 @@ fn transcript_rollover_crossed_during_a_send_writes_only_to_the_successor() {
 
     let data = hub.root.join("bin/omp-data");
     let gate = data.join("progress");
-    assert!(Command::new("mkfifo").arg(&gate).status().unwrap().success());
-    let args = ["chat", "send", "CROSSING", "--request-id", "cross", "--json"];
+    assert!(
+        Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let args = [
+        "chat",
+        "send",
+        "CROSSING",
+        "--request-id",
+        "cross",
+        "--json",
+    ];
     let send = hub
         .command(&args)
         .stdout(std::process::Stdio::piped())
@@ -1713,7 +1726,10 @@ fn transcript_rollover_crossed_during_a_send_writes_only_to_the_successor() {
     assert_eq!(again["inbox_id"], waiting["inbox_id"]);
     assert_eq!(again["state"], "delivered");
     assert!(hub.stop().success());
-    assert_eq!(user_entries(&next["session"]["session_file"], "CROSSING"), 1);
+    assert_eq!(
+        user_entries(&next["session"]["session_file"], "CROSSING"),
+        1
+    );
     let prompts = std::fs::read_to_string(data.join("prompts")).unwrap();
     assert_eq!(prompts.matches("CROSSING").count(), 1, "{prompts}");
 }

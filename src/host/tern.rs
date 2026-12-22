@@ -1486,7 +1486,10 @@ impl Control for Session {
             }
             super::Timing::Awaiting(_) => {
                 if !d.fresh || self.port.lock().checked != Some(Quiet::Background) {
-                    return DeliverOutcome::NotReady(status, "no fresh background work check".into());
+                    return DeliverOutcome::NotReady(
+                        status,
+                        "no fresh background work check".into(),
+                    );
                 }
                 CommandGuard::Checked(&snapshot, Quiet::Background)
             }
