@@ -22,6 +22,8 @@ mod tern_recovery;
 #[path = "lanes/reopen.rs"]
 mod reopen;
 
+#[path = "lanes/guidance.rs"]
+mod guidance;
 #[path = "lanes/pr_follow.rs"]
 mod pr_follow;
 

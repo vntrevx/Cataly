@@ -455,7 +455,7 @@ pub(crate) async fn serve<R, W>(
             port.is_some(),
         );
     }
-    let writer_task = tokio::spawn(pump(writer, rx));
+    let writer_task = crate::sys::spawn(pump(writer, rx));
     loop {
         let line = match tokio::time::timeout(SILENT, read_line(reader)).await {
             Ok(Line::Text(line)) => line,
@@ -1125,7 +1125,7 @@ mod tests {
                 target: "lead".into(),
                 request_id: "telegram:c:12".into(),
                 digest: "d".into(),
-                owed: Some("hi".into()),
+                words: Some("hi".into()),
             })
             .await
             .unwrap();
@@ -1188,7 +1188,7 @@ mod tests {
             target: "lead".into(),
             request_id: "discord:c:12".into(),
             digest: "d".into(),
-            owed: Some("restart, then check".into()),
+            words: Some("restart, then check".into()),
         })
         .await
         .unwrap();

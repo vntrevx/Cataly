@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tokio::sync::{Notify, RwLock, broadcast, oneshot, watch};
 
-use super::pipeline::{Arrival, Pipeline, Step};
+use super::pipeline::{Arrival, HandoffSource, Pipeline, Step};
 use super::{Inbound, Relay};
 use crate::config::Config;
 use crate::host::lead::{Events, Lead};
@@ -445,7 +445,7 @@ impl<R: Relay, T: Runtime> Round<R, T> {
                 return Stop::Again;
             }
             let (halt, halted) = watch::channel(false);
-            (current.clone(), halt, tokio::spawn(source(halted)))
+            (current.clone(), halt, crate::sys::spawn(source(halted)))
         };
         drop(started);
         let _notices = self.pipeline.promise_notices();
@@ -557,7 +557,7 @@ impl<R: Relay, T: Runtime> Round<R, T> {
             std::ops::ControlFlow::Continue((inbound, read_at)) => {
                 self.pipeline
                     .core
-                    .hand_off(row, &inbound, read_at, None)
+                    .hand_off(row, &inbound, read_at, HandoffSource::Room)
                     .await
             }
         }
