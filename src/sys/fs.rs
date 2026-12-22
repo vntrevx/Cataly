@@ -26,6 +26,43 @@ pub(crate) use windows::{
     set_owner_only, windows_no_reparse, windows_transcript_path, workspace_stream,
 };
 
+/// The Windows drive spelling used with Git and OMP, including on a Unix hub.
+/// Preserve the exact drive, case and components; never resolve an alias on the hub.
+pub(crate) fn windows_drive_path(path: &str) -> Option<&str> {
+    let drive = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let [letter, b':', b'\\', ..] = drive.as_bytes() else {
+        return None;
+    };
+    let tail = drive.get(3..)?;
+    (letter.is_ascii_alphabetic() && (tail.is_empty() || tail.split('\\').all(windows_name)))
+        .then_some(drive)
+}
+
+fn windows_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.ends_with(['.', ' '])
+        || name
+            .chars()
+            .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+    {
+        return false;
+    }
+    let stem = name
+        .split_once('.')
+        .map_or(name, |(stem, _)| stem)
+        .trim_end_matches(' ');
+    !["CON", "CONIN$", "CONOUT$", "PRN", "AUX", "NUL"]
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device))
+        && !stem.split_at_checked(3).is_some_and(|(device, n)| {
+            (device.eq_ignore_ascii_case("COM") || device.eq_ignore_ascii_case("LPT"))
+                && matches!(
+                    n,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+        })
+}
+
 /// A file-system operation failed or found a file that is not safely the owner's.
 #[derive(Debug)]
 pub(crate) enum FsError {

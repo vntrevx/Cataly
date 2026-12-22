@@ -824,6 +824,38 @@ impl Link {
         super::worker_absolute(path, &self.hello.os)
     }
 
+    /// Git for Windows cannot use a verbatim drive path, even with a pre-upgrade worker.
+    pub(crate) fn git_path(&self, components: &[&OsStr]) -> Result<PathBuf, String> {
+        let path = self.root_path(components);
+        if self.hello.os != "windows" {
+            return Ok(path);
+        }
+        let drive = path
+            .to_str()
+            .and_then(crate::sys::fs::windows_drive_path)
+            .ok_or("invalid Windows worker Git path")?;
+        if path.as_os_str() == drive {
+            Ok(path)
+        } else {
+            Ok(PathBuf::from(drive))
+        }
+    }
+
+    /// A Windows checkout may differ from the requested name only by Rust's drive prefix.
+    /// Older workers return that prefix from `stat`; never adopt a redirected checkout.
+    pub(crate) fn checkout_path<'a>(
+        &self,
+        requested: &str,
+        real: &'a str,
+    ) -> Result<&'a str, String> {
+        if self.hello.os != "windows" {
+            return Ok(real);
+        }
+        crate::sys::fs::windows_drive_path(real)
+            .filter(|&drive| crate::sys::fs::windows_drive_path(requested) == Some(drive))
+            .ok_or_else(|| format!("invalid or redirected Windows checkout: {requested}"))
+    }
+
     /// Create the private directory where the worker's OMP writes a fresh session. Existing Unix
     /// workers use their original command, including those that predate this RPC.
     pub(crate) async fn create_session_dir(&self, path: &Path) -> Result<(), String> {
@@ -2631,6 +2663,31 @@ pub(crate) mod tests {
         link.mux.close();
     }
 
+    #[tokio::test]
+    async fn windows_checkout_identity_does_not_depend_on_the_hubs_os() {
+        let (mut link, _worker) = unanswered();
+        let hello = &mut Arc::get_mut(&mut link).unwrap().hello;
+        hello.os = "windows".into();
+        hello.root = r"\\?\D:\worker".into();
+        let cwd = r"D:\worker\lanes\fix";
+        let old = r"\\?\D:\worker\lanes\fix";
+        let lane = link.git_path(&["lanes".as_ref(), "fix".as_ref()]).unwrap();
+        assert_eq!(lane.to_str(), Some(cwd));
+        assert_eq!(link.checkout_path(cwd, old).unwrap(), cwd);
+        assert_eq!(link.checkout_path(old, cwd).unwrap(), cwd);
+        for wrong in [
+            r"\\?\D:\worker\lanes\other",
+            r"D:\worker\lanes\FIX",
+            r"D:\worker\lanes\fix\..\fix",
+            r"\\?\UNC\server\share\fix",
+            "/worker/lanes/fix",
+        ] {
+            assert!(link.checkout_path(cwd, wrong).is_err(), "{wrong}");
+            assert!(link.checkout_path(wrong, cwd).is_err(), "{wrong}");
+        }
+        link.mux.close();
+    }
+
     pub(super) fn test_table() -> Arc<Workers> {
         let (store, _writer, dir) = crate::store::tests::open_temp("worker-retirement");
         let config = crate::config::parse("[workers.box]\ndestination = \"dev@box\"\n").unwrap();
@@ -2871,7 +2928,7 @@ pub(crate) mod tests {
         }
         assert_eq!(
             std::env::current_dir().unwrap().canonicalize().unwrap(),
-            PathBuf::from(mode)
+            PathBuf::from(mode).canonicalize().unwrap()
         );
         let mut input = String::new();
         std::io::stdin().read_to_string(&mut input).unwrap();
@@ -2890,6 +2947,7 @@ pub(crate) mod tests {
         tokio::task::JoinHandle<u8>,
         mpsc::Receiver<Accepted>,
     ) {
+        let root = &super::super::serve::drive_path(root).unwrap();
         let bridge_exe = std::env::current_exe().unwrap();
         let worker = Arc::new(super::super::serve::Worker {
             hub: "123456".into(),
@@ -3149,6 +3207,51 @@ pub(crate) mod tests {
         next.mux.close();
         assert_eq!(serving.await.unwrap(), crate::cli::exit::OK);
         std::fs::rename(&cwd, root.join("released")).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_worker_reopens_a_drive_checkout_but_not_another_directory() {
+        use std::io::Write as _;
+
+        let dir = crate::sys::fs::tests::scratch("worker-windows-resume");
+        let root = dir.canonicalize().unwrap();
+        let (link, serving, _channels) = windows_worker(&root);
+        let cwd = link.root_path(&["lanes".as_ref(), "fix".as_ref()]);
+        let sessions = link.root_path(&["sessions".as_ref(), "fix".as_ref()]);
+        let other = cwd.with_file_name("other");
+        crate::sys::fs::ensure_private_dir(&cwd).unwrap();
+        crate::sys::fs::ensure_private_dir(&other).unwrap();
+        link.create_session_dir(&sessions).await.unwrap();
+        link.write("settings/overlay.json", b"{}").await.unwrap();
+        crate::sys::fs::check_private_dir(&root.join("settings")).unwrap();
+        let old = cwd.canonicalize().unwrap();
+        let stat = link
+            .call(method::STAT, json!({"path": old}), STATUS)
+            .await
+            .unwrap();
+        assert_eq!(stat["real"], cwd.to_str().unwrap());
+        assert!(!cwd.to_str().unwrap().starts_with(r"\\?\"));
+        let id = "01a21383-7906-7055-a149-9cb73150b636";
+        let file = sessions.join(format!("2026-11-25T16-21-53-030Z_{id}.jsonl"));
+        let header = json!({"type": "session", "id": id, "cwd": cwd});
+        writeln!(crate::sys::fs::create_private(&file).unwrap(), "{header}").unwrap();
+        let alias = cwd.with_file_name("FIX");
+        for expected in [&cwd, &old, &other, &alias] {
+            let answer = link
+                .verify(json!({
+                    "path": file, "root": sessions, "session": id, "exactly": expected,
+                }))
+                .await
+                .unwrap();
+            if expected == &other || expected == &alias {
+                assert!(answer.is_null(), "{answer}");
+            } else {
+                assert_eq!(answer["cwd"], cwd.to_str().unwrap());
+            }
+        }
+        link.mux.close();
+        assert_eq!(serving.await.unwrap(), crate::cli::exit::OK);
     }
 
     #[cfg(windows)]

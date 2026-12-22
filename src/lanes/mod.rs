@@ -1089,14 +1089,20 @@ impl<R: Runtime> Lanes<R> {
         if !rec.open() || rec.handle.as_deref() != Some(handle) {
             return Err("no open work session holds this session".into());
         }
-        let file = if rec.worker.is_none() {
+        let file = if let Some(worker) = &rec.worker {
+            let link = crate::worker::link::registry()
+                .and_then(|workers| workers.live(worker))
+                .ok_or("worker disconnected during session switch")?;
+            if !link.path_is_absolute(file) {
+                return Err("the worker transcript path is not absolute".into());
+            }
+            crate::worker::remote_path(worker, file)
+        } else {
             crate::sys::fs::canonical_file(std::path::Path::new(file))
                 .map_err(|error| error.to_string())?
                 .into_os_string()
                 .into_string()
                 .map_err(|_| "session transcript path is not UTF-8")?
-        } else {
-            file.into()
         };
         rec.session_id = Some(session.into());
         rec.session_file = Some(file);
@@ -1667,8 +1673,24 @@ impl<R: Runtime> Lanes<R> {
         self.row(key)
             .await?
             .map(|row| {
-                let rec = serde_json::from_str(&row.record)
+                let mut rec: Record = serde_json::from_str(&row.record)
                     .map_err(|e| format!("work session {key} record damaged: {e}"))?;
+                // Older Windows workers returned verbatim checkout names from stat. A bridge
+                // switch could also leave just the worker's native filename in the record.
+                if let Some(worker) = &rec.worker {
+                    for path in std::iter::once(&mut rec.cwd).chain(&mut rec.worktrees) {
+                        if path.starts_with(r"\\?\")
+                            && crate::sys::fs::windows_drive_path(path).is_some()
+                        {
+                            path.drain(..4);
+                        }
+                    }
+                    if let Some(file) = &mut rec.session_file
+                        && crate::sys::fs::windows_drive_path(file).is_some()
+                    {
+                        *file = crate::worker::remote_path(worker, file);
+                    }
+                }
                 Ok((rec, (row.opened_ms, row.revision)))
             })
             .transpose()
@@ -2939,6 +2961,29 @@ mod tests {
         });
         lanes.save(&rec, None, Some("opened".into())).await.unwrap();
         (lanes, rec)
+    }
+
+    #[tokio::test]
+    async fn old_windows_worker_records_reopen_with_the_same_checkout_and_remote_file() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("worker-record");
+        let (lanes, mut rec) = registration_lane(store, &dir).await;
+        let (_, rev) = lanes.load(&rec.key).await.unwrap();
+        rec.worker = Some("box".into());
+        rec.cwd = r"\\?\C:\worker\lanes\fix".into();
+        rec.worktrees.push(rec.cwd.clone());
+        rec.session_file = Some(r"C:\worker\sessions\fix\live.jsonl".into());
+        lanes.save(&rec, Some(rev), None).await.unwrap();
+        let (saved, _) = lanes.load(&rec.key).await.unwrap();
+        assert_eq!(saved.cwd, r"C:\worker\lanes\fix");
+        assert_eq!(saved.worktrees, [r"C:\worker\lanes\fix"]);
+        assert_eq!(
+            saved.session_file.as_deref(),
+            Some(r"worker:box:C:\worker\sessions\fix\live.jsonl")
+        );
+        assert_eq!(
+            lanes.session_root(&saved).to_str(),
+            Some(r"worker:box:C:\worker\sessions\fix")
+        );
     }
 
     #[tokio::test]

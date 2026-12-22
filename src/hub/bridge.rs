@@ -160,14 +160,14 @@ async fn switched(hub: &Hub, params: &Value, worker: Option<&str>) -> Option<(St
     let session = id.to_string();
     let from = worker.map(str::to_owned);
     let local = worker.is_none();
-    let file = if local {
+    let file = if let Some(worker) = worker {
+        crate::worker::remote_path(worker, raw_file)
+    } else {
         crate::sys::fs::canonical_file(std::path::Path::new(raw_file))
             .ok()?
             .into_os_string()
             .into_string()
             .ok()?
-    } else {
-        raw_file.to_string()
     };
     let (exact, moves) = hub
         .store

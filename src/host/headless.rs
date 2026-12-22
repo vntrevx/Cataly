@@ -604,7 +604,9 @@ impl Headless {
                 Target::Fresh(remote)
             }
             Target::Resume(file) => match crate::worker::split_remote(file) {
-                Some((w, path)) if w == worker => Target::Resume(PathBuf::from(path)),
+                Some((w, path)) if w == worker && link.path_is_absolute(path) => {
+                    Target::Resume(PathBuf::from(path))
+                }
                 _ => return Err(refused("the session file is not on this worker".into())),
             },
         };
@@ -1254,7 +1256,8 @@ impl Session {
         }
         let absolute = match inner.proc.lock().await.as_ref() {
             Some(Proc::Remote(remote)) => remote.hold.link().path_is_absolute(&first.session_file),
-            _ => Path::new(&first.session_file).is_absolute(),
+            Some(_) => Path::new(&first.session_file).is_absolute(),
+            None => return Err(BindFailure::Rpc(RpcError::Closed)),
         };
         if !absolute {
             return Err(BindFailure::Invalid(
@@ -1274,8 +1277,10 @@ impl Session {
         // A worker's session file is recorded with its worker; the worker resolved its paths.
         let reported_file = inner.recorded(&first.session_file);
         if let (Some(expected), Target::Resume(file)) = (&spec.expected_id, &spec.target) {
-            let same = if inner.worker.is_some() {
-                Path::new(&reported_file) == file.as_path()
+            let same = if let Some(worker) = &inner.worker {
+                let reported = crate::worker::split_remote(Path::new(&reported_file));
+                crate::worker::split_remote(file)
+                    .is_some_and(|(name, path)| name == worker && reported == Some((name, path)))
             } else {
                 let reported = std::fs::canonicalize(&first.session_file).ok();
                 reported.is_some() && reported == std::fs::canonicalize(file).ok()

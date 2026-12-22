@@ -44,6 +44,24 @@ pub(super) async fn git(
     ))
 }
 
+/// Windows locks a process's working directory. Run removal from the checkout's parent,
+/// naming its own Git metadata explicitly, without changing the non-forced removal policy.
+pub(super) async fn remove_windows_checkout(
+    place: &Place,
+    drive: &str,
+    limit: Duration,
+) -> Result<(bool, String), String> {
+    let (parent, _) = drive.rsplit_once('\\').ok_or("missing checkout parent")?;
+    let git_dir = format!(r"--git-dir={drive}\.git");
+    git(
+        place,
+        Path::new(parent),
+        &[&git_dir, "worktree", "remove", drive],
+        limit,
+    )
+    .await
+}
+
 /// Whether a Git repository of its own lies anywhere below the checkout `dir`: a `.git` entry
 /// other than the checkout's own, or a bare repository (a `HEAD` file beside `objects` and
 /// `refs`). Git lists such a repository as one folder and never looks at its commits. A search
@@ -202,6 +220,27 @@ mod tests {
             ],
         );
         (dir, repo)
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_checkout_removal_refuses_edits_then_releases_a_clean_tree() {
+        let (dir, repo) = init_repo("lanes-git-remove");
+        let tree = dir.join("linked checkout");
+        add_worktree(&repo, tree.to_str().unwrap(), "feat/remove", "HEAD")
+            .await
+            .unwrap();
+        let old = tree.canonicalize().unwrap();
+        let drive = crate::sys::fs::windows_drive_path(old.to_str().unwrap()).unwrap();
+        let keep = tree.join("untracked");
+        std::fs::write(&keep, "unsent").unwrap();
+        let remove = || remove_windows_checkout(&Place::Local, drive, LOCAL);
+        assert!(!remove().await.unwrap().0);
+        assert_eq!(std::fs::read_to_string(&keep).unwrap(), "unsent");
+        std::fs::remove_file(keep).unwrap();
+        assert!(remove().await.unwrap().0);
+        assert!(!tree.exists());
+        assert!(repo.join("README.md").is_file());
     }
 
     #[tokio::test]

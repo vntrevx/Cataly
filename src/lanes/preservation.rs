@@ -21,20 +21,35 @@ pub(super) async fn canonical_path(place: &Place, path: &str) -> Result<PathBuf,
     match place {
         Place::Local => std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}")),
         Place::Worker(worker) => {
-            let answer: serde_json::Value = crate::worker::link::connect(worker)
-                .await?
+            let link = crate::worker::link::connect(worker).await?;
+            let answer = link
                 .call(
                     crate::worker::method::STAT,
                     serde_json::json!({ "path": path }),
                     Duration::from_secs(10),
                 )
                 .await?;
-            answer
+            let real = answer
                 .get("real")
                 .and_then(serde_json::Value::as_str)
-                .map(PathBuf::from)
-                .ok_or_else(|| format!("cannot resolve {path} on worker {worker}"))
+                .ok_or_else(|| format!("cannot resolve {path} on worker {worker}"))?;
+            Ok(PathBuf::from(link.checkout_path(path, real)?))
         }
+    }
+}
+
+/// A Unix hub's `Path::starts_with` cannot see Windows components. Closed records and
+/// published paths may still have the verbatim prefix even after the worker was upgraded.
+fn inside(path: &Path, tree: &Path) -> bool {
+    if path.starts_with(tree) {
+        return true;
+    }
+    let drive = crate::sys::fs::windows_drive_path;
+    match (path.to_str().and_then(drive), tree.to_str().and_then(drive)) {
+        (Some(path), Some(tree)) => path
+            .strip_prefix(tree)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\')),
+        _ => false,
     }
 }
 
@@ -270,7 +285,14 @@ impl<R: Runtime> Lanes<R> {
         if !ok || commits.trim() != "0" {
             return Err("unpushed commits exist or commit preservation is unknown".into());
         }
-        match git::git(&place, dir, &["worktree", "remove", path], limit).await {
+        let removed = if let Place::Worker(_) = place
+            && let Some(drive) = tree.to_str().and_then(crate::sys::fs::windows_drive_path)
+        {
+            git::remove_windows_checkout(&place, drive, limit).await
+        } else {
+            git::git(&place, dir, &["worktree", "remove", path], limit).await
+        };
+        match removed {
             Ok((true, _)) => Ok(ignored),
             Ok((false, _)) => Err("git worktree remove refused; retained".into()),
             Err(e) if ignored.is_empty() => Err(e),
@@ -336,7 +358,7 @@ impl<R: Runtime> Lanes<R> {
                         .await
                         .map_err(|e| format!("work session {key} path unreadable: {e}"))?
                 };
-                if real.starts_with(tree) || closed && Path::new(used).starts_with(path) {
+                if inside(&real, tree) || closed && inside(Path::new(used), Path::new(path)) {
                     return Err(format!("in use by work session {key}"));
                 }
             }
@@ -354,7 +376,7 @@ impl<R: Runtime> Lanes<R> {
                 !damaged.is_empty()
                     || all.iter().any(|(d, _)| {
                         let path = Path::new(&d.path);
-                        path.starts_with(worktree) || path.starts_with(real)
+                        inside(path, Path::new(worktree)) || inside(path, real)
                     })
             })
     }
@@ -383,6 +405,18 @@ impl<R: Runtime> Lanes<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_windows_checkout_covers_old_and_new_records_at_component_boundaries() {
+        let old = Path::new(r"\\?\C:\work\lane");
+        let plain = Path::new(r"C:\work\lane");
+        assert!(inside(old, plain));
+        assert!(inside(plain, old));
+        assert!(inside(Path::new(r"\\?\C:\work\lane\report"), plain));
+        assert!(inside(Path::new(r"C:\work\lane\report"), old));
+        assert!(!inside(Path::new(r"C:\work\lane-other"), old));
+        assert!(!inside(Path::new(r"D:\work\lane"), plain));
+    }
 
     #[test]
     fn a_listing_is_ignored_only_when_every_entry_is_ignored() {

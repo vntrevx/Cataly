@@ -129,8 +129,9 @@ impl Place {
 /// The prefix of a path on a worker as the hub records it: `worker:<name>:<absolute path>`.
 const REMOTE: &str = "worker:";
 
-/// A worker's path as the hub records it.
+/// A worker's path as the hub records it, independent of Rust's Windows verbatim prefix.
 pub(crate) fn remote_path(worker: &str, path: &str) -> String {
+    let path = crate::sys::fs::windows_drive_path(path).unwrap_or(path);
     format!("{REMOTE}{worker}:{path}")
 }
 
@@ -138,37 +139,19 @@ pub(crate) fn remote_path(worker: &str, path: &str) -> String {
 pub(crate) fn split_remote(path: &std::path::Path) -> Option<(&str, &str)> {
     let text = path.to_str()?.strip_prefix(REMOTE)?;
     let (worker, rest) = text.split_once(':')?;
-    (rest.starts_with('/') || windows_absolute(rest)).then_some((worker, rest))
-}
-
-fn windows_absolute(path: &str) -> bool {
-    let (path, verbatim) = path
-        .strip_prefix(r"\\?\")
-        .map_or((path, false), |path| (path, true));
-    let mut bytes = path.bytes();
-    let drive = bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
-        && bytes.next() == Some(b':')
-        && matches!(bytes.next(), Some(b'\\' | b'/'));
-    let unc = if verbatim {
-        path.strip_prefix(r"UNC\")
+    let file = if rest.starts_with('/') {
+        rest
     } else {
-        path.strip_prefix(r"\\")
+        crate::sys::fs::windows_drive_path(rest)?
     };
-    drive
-        || unc.is_some_and(|unc| {
-            let mut parts = unc.split('\\');
-            parts
-                .next()
-                .is_some_and(|server| !server.is_empty() && !matches!(server, "." | "?" | ".."))
-                && parts.next().is_some_and(|share| !share.is_empty())
-        })
+    Some((worker, file))
 }
 
 fn worker_absolute(path: &str, os: &str) -> bool {
     if os == "windows" {
-        windows_absolute(path)
+        crate::sys::fs::windows_drive_path(path).is_some()
     } else {
-        path.starts_with('/')
+        path.starts_with('/') && !path.split('/').any(|part| part == "..")
     }
 }
 
@@ -181,7 +164,7 @@ pub(crate) fn remote_parent(path: &std::path::Path) -> Option<std::path::PathBuf
         file.rfind(['/', '\\'])
     }?;
     let parent = file.get(..slash)?;
-    // Preserve the separator of a filesystem root (`/`, `C:\`, or `\\?\C:\`).
+    // Preserve the separator of a filesystem root (`/` or `C:\`).
     let end = if parent.is_empty() || parent.ends_with(':') {
         slash + 1
     } else {
@@ -200,7 +183,7 @@ mod remote_path_tests {
         for (file, parent) in [
             ("/var/sessions/live.jsonl", "/var/sessions"),
             (r"/var/sessions/a\b.jsonl", "/var/sessions"),
-            (r"\\?\C:\data\sessions\live.jsonl", r"\\?\C:\data\sessions"),
+            (r"C:\data\sessions\live.jsonl", r"C:\data\sessions"),
             (r"C:\live.jsonl", r"C:\"),
         ] {
             let recorded = remote_path("box", file);
@@ -211,6 +194,40 @@ mod remote_path_tests {
             );
         }
         assert_eq!(split_remote(Path::new("worker:box:C:relative")), None);
+        let old = Path::new(r"worker:box:\\?\C:\data\sessions\live.jsonl");
+        let plain = r"C:\data\sessions\live.jsonl";
+        assert_eq!(split_remote(old), Some(("box", plain)));
+        assert_eq!(
+            remote_parent(old).unwrap().to_str(),
+            Some(r"worker:box:C:\data\sessions")
+        );
+        assert_eq!(
+            remote_path("box", r"\\?\C:\data\sessions\live.jsonl"),
+            remote_path("box", plain)
+        );
+    }
+
+    #[test]
+    fn windows_worker_paths_only_equate_the_verbatim_drive_prefix() {
+        assert!(worker_absolute(r"C:\work folder\live.jsonl", "windows"));
+        assert!(worker_absolute(r"\\?\C:\work folder\live.jsonl", "windows"));
+        assert!(!worker_absolute(r"C:\work\live.jsonl", "linux"));
+        for path in [
+            "/tmp/live.jsonl",
+            r"\\server\share\live.jsonl",
+            r"\\?\UNC\server\share\live.jsonl",
+            r"\\.\C:\work\live.jsonl",
+            r"\\?\C:relative",
+            r"\\?\C:\work\..\live.jsonl",
+            r"C:\work\.\live.jsonl",
+            r"C:\work\\live.jsonl",
+            r"C:\work.\live.jsonl",
+            r"C:\work\live.jsonl:stream",
+            r"C:\work\cOn.txt",
+            r"C:\work\LPT¹",
+        ] {
+            assert!(!worker_absolute(path, "windows"), "{path}");
+        }
     }
 }
 

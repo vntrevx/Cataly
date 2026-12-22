@@ -141,6 +141,32 @@ pub(crate) fn socket(paths: &Paths, hub: &str) -> PathBuf {
     paths.runtime_dir.join(format!("worker-{hub}.sock"))
 }
 
+/// Use one ordinary drive spelling for Git, OMP and the hub. Dropping `\\?\` is
+/// legitimate only for an unambiguous local drive path that resolves back to this object.
+#[cfg(windows)]
+pub(super) fn drive_path(real: &Path) -> Result<PathBuf, String> {
+    let drive = real
+        .to_str()
+        .and_then(crate::sys::fs::windows_drive_path)
+        .ok_or("ambiguous Windows path")?;
+    let path = Path::new(drive);
+    if path
+        .canonicalize()
+        .is_ok_and(|p| p.as_os_str() == real.as_os_str())
+    {
+        Ok(path.to_path_buf())
+    } else {
+        Err("ambiguous Windows path".into())
+    }
+}
+
+fn resolved_path(path: &Path) -> Result<PathBuf, String> {
+    let real = path.canonicalize().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let real = drive_path(&real)?;
+    Ok(real)
+}
+
 /// `cataly worker serve --hub <id>`; returns the exit status.
 pub(crate) fn run(hub: &str, paths: &Paths) -> u8 {
     let refuse = |m: &str| {
@@ -184,15 +210,10 @@ pub(crate) fn run(hub: &str, paths: &Paths) -> u8 {
         Ok(root) => root,
         Err(e) => return refuse(&format!("worker root: {e}")),
     };
-    // Use one spelling for the verified local drive root in session checks and
-    // on the wire. Git for Windows cannot create worktrees with a verbatim prefix.
     #[cfg(windows)]
-    let root = match root.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
-        Some(drive) => match crate::sys::fs::windows_local_path(Path::new(drive)) {
-            Ok(path) if path.canonicalize().as_ref().ok() == Some(&root) => path,
-            _ => return refuse("worker root: ambiguous Windows path"),
-        },
-        None => root,
+    let root = match drive_path(&root) {
+        Ok(root) => root,
+        Err(e) => return refuse(&format!("worker root: {e}")),
     };
     let attempts = Attempts::new(&root);
     if let Err(e) = crate::sys::fs::ensure_private_dir(attempts.dir()) {
@@ -1548,7 +1569,7 @@ fn file(worker: &Worker, name: &str, p: &FileParams) -> Result<Value, String> {
                 "kind": if m.is_dir() { "dir" } else if m.is_file() { "file" } else { "other" },
                 "size": m.len(),
                 "path": path.display().to_string(),
-                "real": std::fs::canonicalize(&path).ok().map(|r| r.display().to_string()),
+                "real": resolved_path(&path).ok().and_then(|r| r.into_os_string().into_string().ok()),
             }),
             Err(_) => json!({ "exists": false, "path": path.display().to_string() }),
         });
@@ -1659,6 +1680,8 @@ fn transcript(worker: &Worker, name: &str, params: &Value) -> Result<Value, Stri
         let moved = crate::omp::transcript::moved_from(&path, text("session"), &previous)
             .map_err(|e| e.to_string())?;
         return Ok(if moved {
+            #[cfg(windows)]
+            let path = drive_path(&path)?;
             json!({"file":path})
         } else {
             Value::Null
@@ -1671,10 +1694,25 @@ fn transcript(worker: &Worker, name: &str, params: &Value) -> Result<Value, Stri
         _ => return Err("verify needs exactly or recorded".into()),
     };
     let verified = exact(&path, &root, text("session"), &folder).map_err(|e| e.to_string())?;
-    Ok(verified.map_or(
-        Value::Null,
-        |t| json!({ "model": t.model, "cwd": t.cwd.display().to_string() }),
-    ))
+    let Some(verified) = verified else {
+        return Ok(Value::Null);
+    };
+    #[cfg(windows)]
+    let cwd = {
+        let drive = drive_path(&verified.cwd)?;
+        if let Folder::Exactly(expected) = &folder
+            && expected
+                .to_str()
+                .and_then(crate::sys::fs::windows_drive_path)
+                != drive.to_str()
+        {
+            return Ok(Value::Null);
+        }
+        drive
+    };
+    #[cfg(not(windows))]
+    let cwd = verified.cwd;
+    Ok(json!({ "model": verified.model, "cwd": cwd.display().to_string() }))
 }
 
 #[cfg(all(test, unix))]

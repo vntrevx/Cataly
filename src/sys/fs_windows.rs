@@ -245,26 +245,6 @@ fn set_dacl(file: &mut File, sddl: &str) -> io::Result<()> {
     )
 }
 
-fn reserved_name(name: &str) -> bool {
-    let stem = name
-        .split_once('.')
-        .map_or(name, |(stem, _)| stem)
-        .trim_end_matches(' ');
-    let stem = stem.to_ascii_uppercase();
-    matches!(
-        stem.as_str(),
-        "CON" | "CONIN$" | "CONOUT$" | "PRN" | "AUX" | "NUL"
-    ) || stem
-        .strip_prefix("COM")
-        .or_else(|| stem.strip_prefix("LPT"))
-        .is_some_and(|n| {
-            matches!(
-                n,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        })
-}
-
 fn unambiguous_components(path: &Path) -> bool {
     path.components().all(|component| match component {
         Component::Prefix(prefix) => {
@@ -272,13 +252,7 @@ fn unambiguous_components(path: &Path) -> bool {
         }
         Component::RootDir => path.is_absolute(),
         Component::ParentDir => false,
-        Component::Normal(name) => name.to_str().is_some_and(|name| {
-            !name.ends_with(['.', ' '])
-                && !name
-                    .chars()
-                    .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
-                && !reserved_name(name)
-        }),
+        Component::Normal(name) => name.to_str().is_some_and(super::windows_name),
         Component::CurDir => true,
     })
 }
@@ -413,6 +387,17 @@ fn pinned_private_dir(path: &Path, create: bool, access: Access) -> io::Result<V
     Ok(pins)
 }
 
+/// A pinned object must have its exact canonical name. Paths sent to Git and OMP
+/// omit the verbatim drive prefix that Windows adds during canonicalization.
+fn canonical_name(path: &Path) -> io::Result<bool> {
+    let real = path.canonicalize()?;
+    Ok(real.as_os_str() == path.as_os_str()
+        || real
+            .to_str()
+            .and_then(super::windows_drive_path)
+            .is_some_and(|drive| path.as_os_str() == drive))
+}
+
 /// Pin one private component beneath an already pinned parent. Publishers need write sharing
 /// on the destination parent; no component permits removal or renaming while it is in use.
 pub(crate) fn pin_workspace_dir(path: &Path, publish_into: bool) -> io::Result<File> {
@@ -427,7 +412,7 @@ pub(crate) fn pin_workspace_dir(path: &Path, publish_into: bool) -> io::Result<F
         sharing,
     )?;
     check_private_handle(&file)?;
-    if path.canonicalize()?.as_os_str() != path.as_os_str() {
+    if !canonical_name(path)? {
         return Err(refused("workspace directory uses a Windows path alias"));
     }
     Ok(file)
@@ -457,7 +442,7 @@ pub(crate) fn open_workspace_file(path: &Path) -> io::Result<File> {
         .share_mode(FILE_SHARE_READ)
         .open(&path)?;
     check_regular_file(&file)?;
-    if path.canonicalize()?.as_os_str() != path.as_os_str() {
+    if !canonical_name(&path)? {
         return Err(refused("workspace file uses a Windows path alias"));
     }
     Ok(file)

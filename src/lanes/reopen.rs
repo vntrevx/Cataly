@@ -147,6 +147,12 @@ impl<R: Runtime> Lanes<R> {
         let (Some(id), Some(file)) = (rec.session_id.clone(), rec.session_file.clone()) else {
             return Err("no recorded session ID".into());
         };
+        if let Some(worker) = &rec.worker
+            && crate::worker::split_remote(std::path::Path::new(&file))
+                .is_none_or(|(name, _)| name != worker)
+        {
+            return Err("the saved session file is not on this worker".into());
+        }
         let verified = crate::omp::transcript::verify(
             PathBuf::from(&file),
             self.session_root(rec),

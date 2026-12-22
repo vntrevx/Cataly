@@ -246,14 +246,14 @@ impl<R: Runtime> Lanes<R> {
         }
         let (ok, status) = local(&["status", "--porcelain"]).await?;
         let link = self.worker_up(worker).await?;
-        let root = PathBuf::from(&link.hello.root);
+        let root = link.git_path(&[])?;
         // Keep IPv6 brackets for the URL, but not its colons in a Windows directory name.
         let mut repo = format!("{origin}.git");
         if link.hello.os == "windows" && origin.starts_with('[') {
             repo = repo.replace(':', "-");
         }
-        let clone = link.root_path(&["repos".as_ref(), repo.as_ref()]);
-        let lane = link.root_path(&["lanes".as_ref(), key.as_ref()]);
+        let clone = link.git_path(&["repos".as_ref(), repo.as_ref()])?;
+        let lane = link.git_path(&["lanes".as_ref(), key.as_ref()])?;
         let there = Place::Worker(worker.to_string());
         let run = |argv: Vec<String>, cwd: PathBuf, limit: Duration| {
             let there = there.clone();
@@ -331,7 +331,16 @@ impl<R: Runtime> Lanes<R> {
             &commit,
         ];
         run(argv.map(str::to_string).to_vec(), clone.clone(), STEP).await?;
-        let cwd = stat(&link, &lane).await?.1.unwrap_or_else(|| text(&lane));
+        let real = stat(&link, &lane)
+            .await?
+            .1
+            .ok_or_else(|| format!("cannot resolve {} on {worker}", lane.display()))?;
+        let checked = link.checkout_path(lane.to_str().ok_or("non-UTF-8 worker path")?, &real)?;
+        let cwd = if checked == real {
+            real
+        } else {
+            checked.to_owned()
+        };
         let machine = format!("{worker} ({} {})", capital(&link.hello.os), link.hello.arch);
         let config = self.cfg();
         let settings = config
