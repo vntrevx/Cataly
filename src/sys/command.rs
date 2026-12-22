@@ -587,7 +587,6 @@ impl Attached {
         mut on_signal: impl FnMut(Option<u32>, rustix::process::Signal),
     ) -> (Exit, Step, Instant) {
         let mut step = Step::Input;
-        let mut killed = false;
         let mut reaped = None;
         {
             let mut closing = std::pin::pin!(closing);
@@ -605,7 +604,6 @@ impl Attached {
                         let _ = reply.send(result);
                         if ok && signal == rustix::process::Signal::KILL {
                             step = Step::Kill;
-                            killed = true;
                             break;
                         }
                         if ok && signal == rustix::process::Signal::TERM {
@@ -620,22 +618,15 @@ impl Attached {
         let (status, step) = if let Some(status) = reaped {
             (status, step)
         } else {
-            reaped_with_signals(
-                &mut self.child,
-                wait,
-                grace,
-                step,
-                killed,
-                &mut signals,
-                &mut on_signal,
-            )
-            .await
+            let child = &mut self.child;
+            reaped_with_signals(child, wait, grace, step, &mut signals, &mut on_signal).await
         };
         drop(signals);
         let drain_until = Instant::now() + PIPE_DRAIN;
         let mut held = false;
         let _ = join_sink(&mut self.stderr, drain_until, &mut held).await;
-        (status.map_or(Exit::Unknown, exit_of), step, drain_until)
+        let exit = status.map_or(Exit::Unknown, exit_of);
+        (exit, final_step(step, exit), drain_until)
     }
 }
 
@@ -715,11 +706,10 @@ async fn reaped_with_signals(
     wait: Duration,
     grace: Duration,
     mut step: Step,
-    mut killed: bool,
     signals: &mut SignalReceiver,
     on_signal: &mut impl FnMut(Option<u32>, rustix::process::Signal),
 ) -> (Option<ExitStatus>, Step) {
-    if !killed {
+    if step != Step::Kill {
         let deadline = Instant::now() + wait;
         let status = loop {
             tokio::select! {
@@ -731,7 +721,7 @@ async fn reaped_with_signals(
                     let ok = result.is_ok();
                     let _ = reply.send(result);
                     if ok && signal == rustix::process::Signal::KILL {
-                        killed = true;
+                        step = Step::Kill;
                         break None;
                     }
                     if ok && signal == rustix::process::Signal::TERM {
@@ -744,7 +734,7 @@ async fn reaped_with_signals(
             return (status, step);
         }
     }
-    if !killed {
+    if step != Step::Kill {
         let _ = signal_unreaped(child, rustix::process::Signal::TERM, on_signal);
         let deadline = Instant::now() + grace;
         let status = loop {
@@ -757,7 +747,7 @@ async fn reaped_with_signals(
                     let ok = result.is_ok();
                     let _ = reply.send(result);
                     if ok && signal == rustix::process::Signal::KILL {
-                        killed = true;
+                        step = Step::Kill;
                         break None;
                     }
                 }
@@ -767,7 +757,7 @@ async fn reaped_with_signals(
             return (status, Step::Term);
         }
     }
-    if !killed {
+    if step != Step::Kill {
         let _ = signal_unreaped(child, rustix::process::Signal::KILL, on_signal);
     }
     let deadline = Instant::now() + grace;
@@ -798,7 +788,6 @@ fn signal_unreaped(
 #[cfg(unix)]
 async fn terminate(child: &mut Child, grace: Duration) -> (Option<ExitStatus>, Step) {
     use rustix::process::Signal;
-    use std::os::unix::process::ExitStatusExt;
     cleanup_signal(child.signal(Signal::TERM, grace));
     let status = if let Ok(Ok(status)) = timeout(grace, child.wait()).await {
         Some(status)
@@ -806,9 +795,16 @@ async fn terminate(child: &mut Child, grace: Duration) -> (Option<ExitStatus>, S
         cleanup_signal(child.signal(Signal::KILL, grace));
         timeout(grace, child.wait()).await.ok().and_then(Result::ok)
     };
-    match status {
-        Some(s) if s.signal() != Some(9) => (status, Step::Term),
-        _ => (status, Step::Kill),
+    let exit = status.map_or(Exit::Unknown, exit_of);
+    (status, final_step(Step::Term, exit))
+}
+
+// Group wait can escalate on its own. Count KILL only if needed for the leader.
+#[cfg(unix)]
+fn final_step(step: Step, exit: Exit) -> Step {
+    match (step, exit) {
+        (Step::Term, Exit::Signal(9) | Exit::Unknown) => Step::Kill,
+        _ => step,
     }
 }
 
@@ -1350,6 +1346,34 @@ mod tests {
             assert_eq!(got.is_ok(), answered, "{got:?}");
             assert!(handle.send(Signal::KILL).await.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn attached_group_reports_kill_when_its_leader_ignores_term() {
+        // The daemon's group policy is process-wide. Keep it out of parallel tests.
+        const FIXTURE: &str = "CATALY_TEST_GROUPED_ATTACH";
+        if std::env::var_os(FIXTURE).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env(FIXTURE, "1")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && log.contains("running 1 test"),
+                "{log}"
+            );
+            return;
+        }
+        let _groups = daemon_groups();
+        let (_, _stdin, handle, _, _close, closing) =
+            spawn_observed_close("trap '' TERM; printf ready; exec sleep 30").await;
+        handle.send(Signal::TERM).await.unwrap();
+        let result = timeout(KILL_GRACE + Duration::from_secs(5), closing)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, (Exit::Signal(9), Step::Kill));
     }
 
     #[tokio::test]
