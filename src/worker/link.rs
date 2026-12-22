@@ -2947,20 +2947,21 @@ pub(crate) mod tests {
         tokio::task::JoinHandle<u8>,
         mpsc::Receiver<Accepted>,
     ) {
-        let root = &super::super::serve::drive_path(root).unwrap();
+        let root = super::super::serve::drive_path(root).unwrap();
+        let root_name = root.display().to_string();
         let bridge_exe = std::env::current_exe().unwrap();
         let worker = Arc::new(super::super::serve::Worker {
             hub: "123456".into(),
-            root: root.to_path_buf(),
             socket: root.join("w.sock"),
             omp: bridge_exe.to_str().unwrap().to_owned(),
             path: None,
-            attempts: super::super::attempt::Attempts::new(root),
+            attempts: super::super::attempt::Attempts::new(&root),
+            root,
             children: Mutex::new(HashMap::new()),
             bridge_exe,
         });
         crate::sys::fs::ensure_private_dir(worker.attempts.dir()).unwrap();
-        crate::sys::fs::ensure_private_dir(&root.join("logs")).unwrap();
+        crate::sys::fs::ensure_private_dir(&worker.root.join("logs")).unwrap();
         let (hub_end, worker_end) = tokio::io::duplex(256 * 1024);
         let (wr, ww) = tokio::io::split(worker_end);
         let serving = tokio::spawn(super::super::serve::serve(
@@ -2975,7 +2976,7 @@ pub(crate) mod tests {
         let hello = Hello {
             protocol: PROTOCOL,
             bridge: crate::hub::bridge::PROTOCOL,
-            root: root.display().to_string(),
+            root: root_name,
             os: "windows".into(),
             empty_workspace: true,
             ..Hello::default()
