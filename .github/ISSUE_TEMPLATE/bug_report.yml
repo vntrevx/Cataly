@@ -8,7 +8,7 @@ body:
     attributes:
       value: |
         Please do **not** report security vulnerabilities in a public issue.
-        Redact bot tokens, API keys, phone numbers, and personal hostnames before pasting logs.
+        Remove personal information and secrets from your report and any attachments.
 
   - type: textarea
     id: summary
@@ -74,9 +74,22 @@ body:
   - type: textarea
     id: logs
     attributes:
-      label: Relevant logs or `cataly health --json` output
-      description: Paste redacted logs or diagnostic output.
-      render: text
+      label: Diagnostics and logs (optional)
+      description: |
+        If you can, paste relevant logs or command output in a code block or attach a text file.
+        You can skip any command or leave this field blank.
+
+        ```sh
+        cataly status
+        cataly health
+        cataly status discord
+        cataly chat status --json
+        cataly status work --json
+        ```
+
+        **Before pasting or uploading**, replace personal information and secrets with `[REDACTED]`.
+        Check for names, email addresses, phone numbers, user and channel IDs, hostnames, private
+        paths, message contents, bot tokens, and API keys.
     validations:
       required: false
 
@@ -85,7 +98,7 @@ body:
     attributes:
       label: Pre-submission checks
       options:
-        - label: I have redacted all tokens, API keys, credentials, and private paths.
+        - label: My report and any attachments contain no personal information, credentials, or private paths.
           required: true
         - label: I checked existing open issues to avoid duplicates.
           required: true
