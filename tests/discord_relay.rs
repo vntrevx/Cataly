@@ -4173,6 +4173,99 @@ fn a_deferred_return_waits_for_the_lead_before_sending_one_digest() {
     assert!(hub.stop().success());
 }
 
+/// The first acceptance can be a resend, or the receipt of the original send. Neither
+/// crash may turn the durable hand-off into proof that the interval was already applied.
+#[test]
+fn a_restart_on_either_side_of_lead_acceptance_recovers_one_digest() {
+    for point in ["owner_before_acceptance", "owner_after_acceptance"] {
+        let fake = FakeDiscord::start();
+        let mut hub = relay_hub(&fake, &[], "");
+        let id = 800_000_000_000_000_087;
+        hub.env.push(("CATALY_FAULT".into(), PathBuf::from(point)));
+        hub.start();
+        ready(&hub);
+        let lead = hub.json(&["chat", "status", "--json"]);
+        let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+        db.execute(
+            "INSERT INTO meta (key, value) VALUES ('owner_last_ms', '1')",
+            [],
+        )
+        .unwrap();
+        fake.say(FakeDiscord::message(CH, id, OWNER, "back after a break"));
+        assert!(!hub.wait_exit(WAIT).success());
+        gone(&hub, &lead["session"]["pid"].to_string());
+        assert_eq!(queued(&hub, id), 1);
+        let accepted: bool = db
+            .query_row(
+                "SELECT EXISTS (SELECT 1 FROM receipts r WHERE r.target = h.target \
+                 AND r.request_id = h.request_id) FROM handoffs h \
+                 WHERE h.relay = 'discord' AND h.room = ?1 AND h.message = ?2",
+                rusqlite::params![CH, id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(accepted, point == "owner_after_acceptance");
+        drop(db);
+        hub.env.clear();
+        hub.start();
+        ready(&hub);
+        hub.until(WAIT, || (queued(&hub, id) == 0).then_some(()));
+        hub.until(WAIT, || {
+            hub.events()
+                .into_iter()
+                .find(|e| e["kind"] == "owner.digest")
+        });
+        assert_eq!(requests(&hub).len(), 1, "{point}");
+        assert_eq!(
+            hub.events()
+                .iter()
+                .filter(|e| e["kind"] == "owner.digest")
+                .count(),
+            1,
+            "{point}"
+        );
+        assert!(hub.stop().success());
+    }
+}
+
+/// Recovery confirms a message that was already accepted before the crash. Even after
+/// a long outage, that confirmation is not a second return.
+#[test]
+fn a_restart_after_the_owner_interval_does_not_repeat_the_digest() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    hub.start();
+    ready(&hub);
+    startup_notice_delivered(&hub, "warm up");
+    hub.fixture("omp", "noentry", Some(""));
+    let id = 800_000_000_000_000_088;
+    fake.say(FakeDiscord::message(CH, id, OWNER, "before the outage"));
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    let last = || {
+        db.query_row(
+            "SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'owner_last_ms'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+    };
+    hub.until(WAIT, || last().ok());
+    hub.crash();
+    assert_eq!(queued(&hub, id), 1);
+    db.execute(
+        "UPDATE meta SET value = '1' WHERE key = 'owner_last_ms'",
+        [],
+    )
+    .unwrap();
+    hub.fixture("omp", "noentry", None);
+    hub.start();
+    ready(&hub);
+    bot_reply(&fake, id);
+    hub.until(WAIT, || (queued(&hub, id) == 0).then_some(()));
+    assert_eq!(last().unwrap(), 1, "confirmation must preserve the absence");
+    assert!(!hub.events().iter().any(|e| e["kind"] == "owner.digest"));
+    assert!(hub.stop().success());
+}
+
 /// Acceptance check 10: the owner's first message after the away time brings a digest to the lead
 /// as one urgent event.
 #[test]

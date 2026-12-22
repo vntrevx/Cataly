@@ -2178,9 +2178,7 @@ impl<T: Runtime> Core<T> {
                 Ok(Some(true)) => {
                     self.store.relay(handed).await.map_err(|e| e.to_string())?;
                     self.mark_seen(&row.room, &row.message);
-                    self.finish(&row.room, &row.message, Some("delivered"))
-                        .await?;
-                    return Ok(Step::Done);
+                    return self.owner_seen(row, true).await;
                 }
                 Ok(Some(false)) => {}
             }
@@ -2193,31 +2191,19 @@ impl<T: Runtime> Core<T> {
         let record = async {
             let result = self.store.relay(handed).await;
             drop(pending);
+            #[cfg(debug_assertions)]
+            crate::sys::fault::point("owner_before_acceptance");
             result
         };
         let (recorded, receipt) = tokio::join!(record, self.to_lead(text, request_id, read_at));
-        let recorded = recorded.map_err(|e| e.to_string())?;
+        recorded.map_err(|e| e.to_string())?;
         let receipt = match receipt {
             Ok(r) => r,
             Err(refused) => return self.hold(&row.room, &row.message, &refused).await,
         };
-        let step = self.apply(row, &receipt, inbox::LEAD).await?;
-        // Recording races the wake, so a new record alone does not prove acceptance.
-        // A duplicate or a hand-off given up in doubt also finishes its queue item.
-        if recorded == RelayDone::NewLeadHandoff
-            && matches!(
-                receipt.state,
-                ReceiptState::Waiting | ReceiptState::Sent | ReceiptState::Delivered
-            )
-            && let RelayDone::OwnerInterval { previous_ms, at_ms } = self
-                .store
-                .relay(RelayWrite::OwnerSeen)
-                .await
-                .map_err(|e| e.to_string())?
-        {
-            return Ok(Step::OwnerInterval { previous_ms, at_ms });
-        }
-        Ok(step)
+        #[cfg(debug_assertions)]
+        crate::sys::fault::point("owner_after_acceptance");
+        self.apply(row, &receipt, inbox::LEAD).await
     }
 
     /// Delivers a handed-off owner message to the lead. The lead may write
@@ -2229,6 +2215,10 @@ impl<T: Runtime> Core<T> {
         request_id: String,
         read_at: Option<Instant>,
     ) -> Result<Receipt, String> {
+        #[cfg(debug_assertions)]
+        if crate::sys::fault::named("owner_before_acceptance") {
+            std::future::pending::<()>().await;
+        }
         self.lead
             .deliver_live(
                 Message {
@@ -2265,10 +2255,37 @@ impl<T: Runtime> Core<T> {
         }
     }
 
+    /// Both a live acceptance and its recovery claim the same durable interval.
+    async fn owner_seen(&self, row: &QueueRow, delivered: bool) -> Result<Step, String> {
+        let done = self
+            .store
+            .relay(RelayWrite::OwnerSeen {
+                relay: self.name.into(),
+                room: row.room.clone(),
+                message: row.message.clone(),
+                delivered,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(match done {
+            RelayDone::OwnerInterval { previous_ms, at_ms } => {
+                Step::OwnerInterval { previous_ms, at_ms }
+            }
+            _ if delivered => Step::Done,
+            _ => Step::Waiting,
+        })
+    }
+
     /// Acts on the receipt of a hand-off to `target`, the lead or a lane key.
     async fn apply(&self, row: &QueueRow, r: &Receipt, target: &str) -> Result<Step, String> {
         let (room, message) = (row.room.as_str(), row.message.as_str());
         match r.state {
+            ReceiptState::Delivered | ReceiptState::Waiting | ReceiptState::Sent
+                if target == inbox::LEAD =>
+            {
+                self.owner_seen(row, r.state == ReceiptState::Delivered)
+                    .await
+            }
             ReceiptState::Delivered | ReceiptState::Duplicate => {
                 self.finish(room, message, Some("delivered")).await?;
                 Ok(Step::Done)
