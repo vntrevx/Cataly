@@ -425,6 +425,102 @@ fn wait_lead(hub: &TestHub, pred: impl Fn(&Value) -> bool) -> Value {
     })
 }
 
+/// Keep both RPC pipe ends open to model a surviving stock writer, not a
+/// canned lease reply. Only the first session needs the extra pipe handles.
+#[cfg(unix)]
+#[test]
+fn a_surviving_writer_blocks_resume_after_hub_sigkill() {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+    use std::os::unix::fs::PermissionsExt;
+    if !enabled() {
+        return;
+    }
+    let sandbox = Sandbox::new("survivor");
+    let pipe = |name: &str| {
+        let path = sandbox.root.join(name);
+        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).unwrap();
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap()
+    };
+    let input = pipe("input");
+    let output = pipe("output");
+    let real = installed_omp();
+    let wrapper = sandbox.root.join("omp");
+    let starts = sandbox.root.join("starts");
+    std::fs::write(
+        &wrapper,
+        format!(
+            r#"#!/bin/sh
+d='{dir}'
+case " $* " in
+*' --no-session '*) ;;
+*' --mode rpc-ui '*)
+    if [ ! -f "$d/starts" ]; then
+        exec 3<&0
+        cat <&3 > "$d/input" &
+        cat < "$d/output" 3<&- &
+        exec 3<&- < "$d/input" > "$d/output"
+    fi
+    echo $$ >> "$d/starts" ;;
+esac
+exec '{real}' "$@"
+"#,
+            dir = sandbox.root.display(),
+            real = real.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut hub = lead_hub(&sandbox, "fake/primary", "");
+    let config = lead_config("fake/primary", Some(&sandbox.root.join("work")), "")
+        .replace(&toml_path(&real), &toml_path(&wrapper));
+    hub.write_config(&config);
+    hub.start();
+    wait_lead(&hub, |v| v["phase"] == "live");
+    assert!(
+        hub.cli(&["chat", "send", "before the crash"])
+            .status
+            .success()
+    );
+    let live = wait_lead(&hub, |v| {
+        v["sent"] == 0 && v["waiting"] == 0 && v["session"]["status"] == "idle"
+    });
+    let id = live["session"]["session_id"].as_str().unwrap();
+    let file = live["session"]["session_file"].as_str().unwrap();
+    let pid = live["session"]["pid"].as_u64().unwrap();
+    hub.crash();
+    hub.start();
+    let held = wait_lead(&hub, |v| v["phase"] == "held" || v["phase"] == "live");
+    assert_eq!(held["phase"], "held", "{held}");
+    assert_eq!(held["attempt"]["lease"]["session_id"], id, "{held}");
+    assert_eq!(held["attempt"]["lease"]["lease"], "held", "{held}");
+    assert_eq!(held["anchor"]["session_file"], file, "{held}");
+    assert!(!hub.cli(&["chat", "start"]).status.success());
+    assert_eq!(
+        std::fs::read_to_string(&starts).unwrap(),
+        format!("{pid}\n")
+    );
+    drop((input, output));
+    hub.until(CASE, || {
+        let out = hub
+            .sandboxed(&real)
+            .args(["session", "lease", "--json", "--", id])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let state: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (state["held"] == json!([]) && state["unknown"] == json!([])).then_some(())
+    });
+    assert!(hub.cli(&["chat", "start"]).status.success());
+    let resumed = wait_lead(&hub, |v| v["phase"] == "live");
+    assert_eq!(resumed["session"]["session_id"], id);
+    assert_eq!(resumed["session"]["session_file"], file);
+    assert!(hub.stop().success());
+}
+
 /// Every saved-reset auto-redeem key of OMP 19.1.1.
 const RESET_KEYS: [&str; 5] = [
     "codexResets.autoRedeem5h",
