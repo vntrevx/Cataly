@@ -391,8 +391,8 @@ impl Client {
             .map_err(|_| CallError::Unanswered(expired()))?
             .map_err(|_| CallError::Unanswered(ended()))?;
         match (reply.ok, reply.err) {
-            (Some(v), _) => Ok(v),
-            (None, Some(e)) => Err(CallError::Refused(e.message)),
+            (_, Some(e)) => Err(CallError::Refused(e.message)),
+            (Some(v), None) => Ok(v),
             (None, None) => Err(CallError::Unanswered("an empty answer".into())),
         }
     }
@@ -2735,6 +2735,39 @@ pub(crate) mod tests {
         assert!(workers.live("box").is_none());
         assert!(replacement.mux.is_closed());
         assert!(replacement.begin().is_err());
+    }
+
+    #[tokio::test]
+    async fn a_negative_verification_is_not_a_missing_or_refused_reply() {
+        use tokio::io::AsyncBufReadExt as _;
+
+        let (socket, peer) = tokio::io::duplex(1024);
+        let client = Client::start(socket);
+        let mut peer = BufReader::new(peer);
+        for (mut reply, expected) in [
+            (json!({"ok": null}), Ok(Value::Null)),
+            (
+                json!({}),
+                Err(CallError::Unanswered("an empty answer".into())),
+            ),
+            (
+                json!({"ok": null, "err": {"code": "refused", "message": "outside root"}}),
+                Err(CallError::Refused("outside root".into())),
+            ),
+        ] {
+            let respond = async {
+                let mut line = String::new();
+                peer.read_line(&mut line).await.unwrap();
+                let request: Value = serde_json::from_str(&line).unwrap();
+                reply["id"] = request["id"].clone();
+                reply["v"] = request["v"].clone();
+                let line = format!("{reply}\n");
+                peer.get_mut().write_all(line.as_bytes()).await.unwrap();
+            };
+            let call = client.call(method::VERIFY, json!({}), STATUS);
+            let (answer, ()) = tokio::join!(call, respond);
+            assert_eq!(answer, expected);
+        }
     }
 
     #[tokio::test(start_paused = true)]

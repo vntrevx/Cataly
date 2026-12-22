@@ -136,12 +136,22 @@ pub(crate) struct ErrorBody {
 pub(crate) struct Response {
     pub(crate) v: u32,
     pub(crate) id: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "present_result",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub(crate) ok: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) err: Option<ErrorBody>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) item: Option<Value>,
+}
+
+/// `verify` answers `ok: null` when a transcript does not match. Only an absent
+/// `ok` means the peer sent no result; the usual `Option` decoder loses that distinction.
+fn present_result<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 
 impl Response {
