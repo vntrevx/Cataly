@@ -459,7 +459,7 @@ fn a_surviving_writer_blocks_resume_after_hub_sigkill() {
     std::fs::write(
         &wrapper,
         format!(
-            r#"#!/bin/sh
+            r#"#!/bin/bash
 d='{dir}'
 case " $* " in
 *' --no-session '*) ;;
@@ -468,7 +468,9 @@ case " $* " in
         exec 3<&0
         cat <&3 > "$d/input" &
         cat < "$d/output" 3<&- &
-        exec 3<&- < "$d/input" > "$d/output"
+        # macOS kqueue misses the last FIFO writer closing under Bun (oven-sh/bun#40099).
+        # Relay into an anonymous pipe, as the hub does for real RPC stdin.
+        exec 3<&- < <(cat < "$d/input") > "$d/output"
     fi
     echo $$ >> "$d/starts" ;;
 esac
@@ -510,21 +512,36 @@ exec '{real}' "$@"
         format!("{pid}\n")
     );
     drop((input, output));
-    hub.until(CASE, || {
-        let out = hub
-            .sandboxed(&real)
-            .args(["session", "lease", "--json", "--", id])
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        let state: Value = serde_json::from_slice(&out.stdout).unwrap();
-        (state["held"] == json!([]) && state["unknown"] == json!([])).then_some(())
-    });
+    wait_for_lease_release(&hub, &real, id);
     assert!(hub.cli(&["chat", "start"]).status.success());
     let resumed = wait_lead(&hub, |v| v["phase"] == "live");
     assert_eq!(resumed["session"]["session_id"], id);
     assert_eq!(resumed["session"]["session_file"], file);
     assert!(hub.stop().success());
+}
+
+#[cfg(unix)]
+fn wait_for_lease_release(hub: &TestHub, real: &Path, id: &str) {
+    let deadline = Instant::now() + support::patience(CASE);
+    loop {
+        let out = hub
+            .sandboxed(real)
+            .args(["session", "lease", "--json", "--", id])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let state: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if state["held"] == json!([]) && state["unknown"] == json!([]) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "writer lease not released: held={} unknown={}",
+            state["held"],
+            state["unknown"]
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Every saved-reset auto-redeem key of OMP 19.1.1.
