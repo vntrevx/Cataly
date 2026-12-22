@@ -290,6 +290,28 @@ fn browser_replacement_and_delayed_mcp_inventory_reach_real_status() {
 }
 
 #[test]
+fn catalog_keeps_unknown_optional_tools_but_not_cli_examples() {
+    let names = hosted_controls::catalog_names(
+        "Built-in Tools (names accepted by --tools):
+  # Enabled by default
+  eval - Run a cell
+
+  # Optional:
+  future_tool - Requires a policy decision
+
+Useful Commands:
+  omp agents unpack           - Export agents
+  omp agents unpack --project - Export project agents
+Plugin Options:
+  plugin_option - Not a tool",
+    );
+    assert_eq!(
+        names.into_iter().collect::<Vec<_>>(),
+        ["eval", "future_tool"]
+    );
+}
+
+#[test]
 fn public_stock_catalog_has_no_unclassified_optional_name() {
     if !enabled() {
         return;

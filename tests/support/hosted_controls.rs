@@ -138,18 +138,22 @@ impl Hosted {
 
     /// The installed stock's public built-in catalog (`--help`), the names `--tools` accepts.
     pub(crate) fn catalog(&self) -> std::collections::BTreeSet<String> {
-        let help = self.stock(&["--help"]);
-        let catalog = help
-            .split("Built-in Tools (names accepted by --tools):")
-            .nth(1)
-            .expect("public built-in catalog");
-        catalog
-            .lines()
-            .take_while(|line| !line.starts_with("Plugin Options:"))
-            .filter_map(|line| line.trim().split_once(" - "))
-            .map(|(name, _)| name.trim().to_owned())
-            .collect()
+        catalog_names(&self.stock(&["--help"]))
     }
+}
+
+pub(crate) fn catalog_names(help: &str) -> std::collections::BTreeSet<String> {
+    let (_, catalog) = help
+        .split_once("Built-in Tools (names accepted by --tools):")
+        .expect("public built-in catalog");
+    catalog
+        .lines()
+        // Stop at the next top-level heading. In 19.8.9, Useful Commands precedes
+        // any Plugin Options and uses the same name - description layout as tools.
+        .take_while(|line| line.starts_with(char::is_whitespace) || !line.trim_end().ends_with(':'))
+        .filter_map(|line| line.trim().split_once(" - "))
+        .map(|(name, _)| name.trim().to_owned())
+        .collect()
 }
 
 pub(crate) fn eval_call(marker: &std::path::Path, language: &str) -> String {
