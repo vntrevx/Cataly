@@ -241,16 +241,16 @@ does not see your shell's environment, so it:
   repeats and folders with `:`, `"`, `\` or control characters are left out. The line is printed;
 - keeps absolute `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `XDG_DATA_HOME` values from the current
   environment in both the systemd unit and launchd agent, so the hub uses the same config, store
-  and program folder. OMP child processes also follow these XDG homes from the shell. On Unix they
-  additionally inherit `XDG_RUNTIME_DIR` (when absolute) and `DBUS_SESSION_BUS_ADDRESS` (when
-  non-empty) when those are present in the hub's environment, so OMP can reach its stored keyring
-  sign-in for providers without an environment key. The generated unit and agent do not write
-  those two session variables: a foreground hub gets them from the login shell, while a managed
-  service relies on the service manager (on Linux, `systemd --user` normally supplies
-  `XDG_RUNTIME_DIR`, and `dbus.socket` sets `DBUS_SESSION_BUS_ADDRESS` in the user manager). If the
-  manager lacks them, add them to the unit or a drop-in for keyring-backed sign-in.
-  Unset, empty and relative values are ignored; explicit service commands refuse absolute non-UTF-8
-  values before writing the definition. Refresh captures these values again;
+  and program folder. Unset, empty and relative values are ignored; explicit service commands
+  refuse absolute non-UTF-8 values before writing the definition. Refresh captures these values
+  again. OMP child processes also follow these XDG homes from the shell. On Unix they additionally
+  inherit `XDG_RUNTIME_DIR` (when absolute) and `DBUS_SESSION_BUS_ADDRESS` (when non-empty) when
+  those are present in the hub's environment, so OMP can reach its stored keyring sign-in for
+  providers without an environment key. The generated unit and agent do not write those two
+  session variables: a foreground hub gets them from the login shell, while a managed service
+  relies on the service manager (on Linux, `systemd --user` normally supplies `XDG_RUNTIME_DIR`,
+  and `dbus.socket` sets `DBUS_SESSION_BUS_ADDRESS` in the user manager). If the manager lacks
+  them, add them to the unit or a drop-in for keyring-backed sign-in;
 - reads provider keys from `secrets/service.env` next to the config file (owner-only, mode `600`).
   A new file gets each `[sessions] credentials` name found in your current environment as
   `NAME=value`, and the others as commented lines to fill in. An existing file is never changed;
