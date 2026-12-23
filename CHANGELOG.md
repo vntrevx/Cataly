@@ -2,8 +2,9 @@
 
 ## Unreleased
 
-- On Unix, OMP sessions inherit `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` so a provider
-  credential stored in OMP's keyring works instead of falling back to an expired environment key.
+- On Unix, OMP sessions inherit `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` when the hub's
+  environment has them, so a provider credential stored in OMP's keyring works instead of falling
+  back to an expired environment key. The generated service unit or agent does not add them.
 - After a restart, local work sessions wait for OMP and the bridge to be ready, then resume on
   their original conversations. A missing goal no longer blocks recovery or marks a live session lost.
 - Reloading a missing or blank config keeps the current settings and message intake running.
