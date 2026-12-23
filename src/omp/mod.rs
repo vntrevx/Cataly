@@ -73,13 +73,14 @@ impl fmt::Display for Version {
 
 /// Environment for OMP children beyond the runner's pass-through list: notifications off, profile
 /// overrides and absolute XDG config/state/data homes from the hub's environment. Empty or relative
-/// XDG homes are ignored, as they are when resolving the hub's own paths.
+/// XDG homes are ignored, as they are when resolving the hub's own paths. On Unix the runtime
+/// folder and session bus address are kept so OMP can reach the user's stored provider sign-in.
 pub(crate) fn child_env() -> Vec<(&'static str, String)> {
     child_env_with(|key| std::env::var(key).ok())
 }
 
 fn child_env_with(lookup: impl Fn(&str) -> Option<String>) -> Vec<(&'static str, String)> {
-    let mut env = Vec::with_capacity(6);
+    let mut env = Vec::with_capacity(8);
     env.push(("PI_NOTIFICATIONS", "off".to_string()));
     for key in ["PI_CODING_AGENT_DIR", "PI_CONFIG_DIR"] {
         if let Some(value) = lookup(key) {
@@ -87,6 +88,15 @@ fn child_env_with(lookup: impl Fn(&str) -> Option<String>) -> Vec<(&'static str,
         }
     }
     env.extend(crate::sys::xdg_homes(&lookup));
+    #[cfg(unix)]
+    {
+        if let Some(value) = lookup("XDG_RUNTIME_DIR").filter(|v| Path::new(v).is_absolute()) {
+            env.push(("XDG_RUNTIME_DIR", value));
+        }
+        if let Some(value) = lookup("DBUS_SESSION_BUS_ADDRESS").filter(|v| !v.is_empty()) {
+            env.push(("DBUS_SESSION_BUS_ADDRESS", value));
+        }
+    }
     env
 }
 
@@ -292,7 +302,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn launched_omp_child_keeps_absolute_xdg_homes() {
+    async fn launched_omp_child_keeps_absolute_xdg_homes_and_session_bus() {
         use crate::sys::command::{KILL_GRACE, Output, Spec, run};
 
         let values = child_env_with(|key| {
@@ -302,7 +312,9 @@ mod tests {
                 "XDG_DATA_HOME" => Some("/h/data"),
                 "PI_CODING_AGENT_DIR" => Some("/h/agent"),
                 "PI_CONFIG_DIR" => Some("relative-pi-config"),
-                "XDG_CACHE_HOME" | "XDG_RUNTIME_DIR" | "CATALY_TEST_SECRET" => Some("not-passed"),
+                "XDG_RUNTIME_DIR" => Some("/run/user/1000"),
+                "DBUS_SESSION_BUS_ADDRESS" => Some("unix:path=/run/user/1000/bus"),
+                "XDG_CACHE_HOME" | "CATALY_TEST_SECRET" => Some("not-passed"),
                 _ => None,
             }
             .map(str::to_string)
@@ -312,7 +324,7 @@ mod tests {
         let argv = [
             "/bin/sh".to_string(),
             "-c".into(),
-            r#"printf '%s\n' "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME" "$PI_CODING_AGENT_DIR" "$PI_CONFIG_DIR" "$PI_NOTIFICATIONS" "${XDG_CACHE_HOME-unset}" "${XDG_RUNTIME_DIR-unset}" "${CATALY_TEST_SECRET-unset}""#.into(),
+            r#"printf '%s\n' "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" "$XDG_DATA_HOME" "$PI_CODING_AGENT_DIR" "$PI_CONFIG_DIR" "$PI_NOTIFICATIONS" "${XDG_CACHE_HOME-unset}" "$XDG_RUNTIME_DIR" "$DBUS_SESSION_BUS_ADDRESS" "${CATALY_TEST_SECRET-unset}""#.into(),
         ];
         let done = run(&Spec {
             argv: &argv,
@@ -328,7 +340,26 @@ mod tests {
         assert!(done.success(), "{done:?}");
         assert_eq!(
             done.stdout,
-            b"/h/config home\n/h/state\n/h/data\n/h/agent\nrelative-pi-config\noff\nunset\nunset\nunset\n"
+            b"/h/config home\n/h/state\n/h/data\n/h/agent\nrelative-pi-config\noff\nunset\n/run/user/1000\nunix:path=/run/user/1000/bus\nunset\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_env_ignores_relative_runtime_dir_and_empty_session_bus() {
+        let values = child_env_with(|key| {
+            match key {
+                "XDG_RUNTIME_DIR" => Some("relative/runtime"),
+                "DBUS_SESSION_BUS_ADDRESS" => Some(""),
+                _ => None,
+            }
+            .map(str::to_string)
+        });
+        assert!(!values.iter().any(|(key, _)| *key == "XDG_RUNTIME_DIR"));
+        assert!(
+            !values
+                .iter()
+                .any(|(key, _)| *key == "DBUS_SESSION_BUS_ADDRESS")
         );
     }
 
