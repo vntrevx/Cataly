@@ -8,8 +8,8 @@ use std::io;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{OnceLock, RwLock};
 
 use cigar_windows_ipc::PrivateStorageDirectory;
 use win_security_identifier::{GetCurrentSid, SecurityIdentifier};
@@ -288,6 +288,18 @@ fn directory(path: &Path, access: u32, sharing: u32) -> io::Result<File> {
     Ok(file)
 }
 
+// PrivateStorageDirectory::open temporarily pins *every* ancestor with FILE_LIST_DIRECTORY
+// but no FILE_SHARE_WRITE. MoveFileEx needs write access to its destination directory even
+// for a different child. Keep those calls apart, not the staging writes or parallel moves.
+static DIRECTORY_ACCESS: RwLock<()> = RwLock::new(());
+
+fn create_private_component(path: &Path) -> io::Result<()> {
+    let _creating = DIRECTORY_ACCESS
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    PrivateStorageDirectory::open(path, true).map(drop)
+}
+
 fn pin_directories(path: &Path, create: bool) -> io::Result<Vec<File>> {
     let mut ancestors: Vec<_> = path.ancestors().collect();
     ancestors.reverse();
@@ -298,7 +310,7 @@ fn pin_directories(path: &Path, create: bool) -> io::Result<Vec<File>> {
             Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
                 // Supply the protected inheritable DACL at CreateDirectoryW, not after a window
                 // in which an inherited public DACL could admit someone else's write handles.
-                PrivateStorageDirectory::open(dir, true)?;
+                create_private_component(dir)?;
                 open()?
             }
             result => result?,
@@ -499,8 +511,8 @@ pub(crate) fn create_private_dir(path: &Path) -> Result<(), FsError> {
             Err(e) => return Err(e),
             Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
         }
-        PrivateStorageDirectory::open(&temporary, true)?;
-        if let Err(e) = atomicwrites::move_atomic(&temporary, &path) {
+        create_private_component(&temporary)?;
+        if let Err(e) = publish_move(&temporary, &path, Publication::Create) {
             let _ = fs::remove_dir(&temporary);
             return Err(e);
         }
@@ -647,6 +659,9 @@ pub(super) fn publication_path(
 }
 
 pub(super) fn publish_move(src: &Path, dst: &Path, mode: Publication) -> io::Result<()> {
+    let _publishing = DIRECTORY_ACCESS
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     match mode {
         Publication::Create => atomicwrites::move_atomic(src, dst),
         Publication::Replace => atomicwrites::replace_atomic(src, dst),
@@ -823,6 +838,37 @@ pub(crate) mod tests {
         )
         .unwrap_err();
         assert_eq!(denied.raw_os_error(), Some(32));
+    }
+
+    #[test]
+    fn windows_sibling_publication_survives_private_directory_creation() {
+        use super::super::{publish, read_private, write_atomic};
+
+        let state = scratch("win-pin-sibling");
+        let overlay = state.join("overlay.yml");
+        let probe = state.join("probe");
+        write_atomic(&probe, b"probe").unwrap();
+        std::thread::scope(|scope| {
+            // Hold the dependency's actual ancestor pins across staging, as if a concurrent
+            // startup paused inside create_private_component just before dropping them.
+            let creating = DIRECTORY_ACCESS.write().unwrap();
+            let pins = PrivateStorageDirectory::open(&state.join("startup"), true).unwrap();
+            let (staged, ready) = std::sync::mpsc::channel();
+            let writer = scope.spawn(|| {
+                publish(&overlay, b"settings", Publication::Replace, move |file| {
+                    drop(file);
+                    staged.send(()).unwrap();
+                })
+            });
+            ready.recv().unwrap();
+            // A direct NTFS rename into the same parent really does conflict at this point.
+            let error = atomicwrites::replace_atomic(&probe, &overlay).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(32));
+            drop(pins);
+            drop(creating);
+            writer.join().unwrap().unwrap();
+        });
+        assert_eq!(read_private(&overlay, 32).unwrap().unwrap(), b"settings");
     }
 
     #[test]

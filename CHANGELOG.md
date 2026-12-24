@@ -10,6 +10,8 @@
   It switches after the turn, or interrupts just that turn and continues the same work when you
   explicitly ask for an immediate change (`cataly work model KEY provider/id --now`). Status
   separates a queued selection from the verified live model.
+- Work sessions opening or recovering together now wait for one complete set of OMP settings
+  instead of competing to replace the same files, which could leave a session offline on Windows.
 - Hosted sessions no longer start a language server for each session or file write.
   This avoids loading the same workspace in several lanes just to save files. Automatic
   LSP diagnostics and formatting are off in hosted sessions; explicit LSP tools remain available

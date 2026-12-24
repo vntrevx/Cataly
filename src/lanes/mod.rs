@@ -46,7 +46,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard, RwLock, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, OnceCell, OwnedMutexGuard, RwLock, watch};
 
 use crate::config::{Config, Language};
 use crate::host::inbox::{HUB_SENDER, Mailbox, Message, Note, Receipt, ReceiptState};
@@ -312,7 +312,7 @@ pub(crate) struct Lanes<R: Runtime> {
     /// it alone, so no path is reserved while a removal checks and removes it, and reservations
     /// never wait on each other. When both locks are needed, acquire the lane's turn first.
     worktree_use: RwLock<()>,
-    overlay: OnceLock<()>,
+    overlay: OnceCell<()>,
     spend: Mutex<HashMap<String, crate::omp::transcript::SpendTree>>,
     /// Each lane's latest report post in flight: the next one waits for it, so reports reach the
     /// thread in their order while the tool answers at once.
@@ -360,7 +360,7 @@ impl<R: Runtime> Lanes<R> {
             proof_queue: AsyncMutex::default(),
             closing: AsyncMutex::new(()),
             worktree_use: RwLock::new(()),
-            overlay: OnceLock::new(),
+            overlay: OnceCell::new(),
             spend: Mutex::new(HashMap::new()),
             posts: Mutex::new(HashMap::new()),
             nudge: Notify::new(),
@@ -773,28 +773,27 @@ impl<R: Runtime> Lanes<R> {
         .await;
     }
 
-    /// Both lane profiles, written once per hub run with the configured eval and memory settings;
-    /// workers use these same files.
-    fn overlay(&self, config: &Config) -> Result<(), String> {
-        if self.overlay.get().is_some() {
-            return Ok(());
-        }
-        for role in [
-            crate::omp::tools::Role::Lane,
-            crate::omp::tools::Role::LookOnly,
-        ] {
-            crate::omp::launch::write_overlay(
-                &self.env.state_dir,
-                config.omp.retry.as_ref(),
-                role,
-                config.lanes.eval,
-                config.sessions.memory_backend,
-                None,
-            )
-            .map_err(|e| e.to_string())?;
-        }
-        self.overlay.get_or_init(|| ());
-        Ok(())
+    /// Parallel local and worker starts share one pair of profiles. Publish both before
+    /// admitting a reader; a failed write leaves initialization open for the next start.
+    async fn overlay(&self, config: &Config) -> Result<(), String> {
+        use crate::omp::tools::Role;
+        self.overlay
+            .get_or_try_init(|| async {
+                for role in [Role::Lane, Role::LookOnly] {
+                    crate::omp::launch::write_overlay(
+                        &self.env.state_dir,
+                        config.omp.retry.as_ref(),
+                        role,
+                        config.lanes.eval,
+                        config.sessions.memory_backend,
+                        None,
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            })
+            .await
+            .copied()
     }
 
     fn local_runtime(&self, config: &Config) -> Result<PathBuf, String> {
@@ -831,7 +830,7 @@ impl<R: Runtime> Lanes<R> {
                 Ok(())
             })
             .map_err(Refusal::LocalRuntime)?;
-        self.overlay(config).map_err(Refusal::Denied)?;
+        self.overlay(config).await.map_err(Refusal::Denied)?;
         Ok(Admission { exe, _slot: slot })
     }
 
@@ -2860,6 +2859,9 @@ struct OpenChecked {
     kickoff: Option<String>,
     owner_tag: Option<String>,
 }
+
+#[cfg(test)]
+mod overlay_tests;
 
 #[cfg(test)]
 mod thread_owner_tests;

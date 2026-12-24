@@ -205,7 +205,7 @@ impl<R: Runtime> Lanes<R> {
             }
             Ok(())
         })?;
-        self.overlay(config)?;
+        self.overlay(config).await?;
         Ok(super::Admission { exe, _slot: slot })
     }
 
