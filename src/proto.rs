@@ -386,6 +386,9 @@ pub(crate) struct Resumed {
     /// Why the hub did not start the lead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) lead_reason: Option<String>,
+    /// Machine-readable hold category; older hubs only supplied `lead_reason`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) lead_cause: Option<crate::host::lead::notice::Cause>,
     /// The lead sleeps, since this time (ms): it is not running and wakes when it is needed. A hub
     /// before 0.2.4 never sends it; an older CLI reads the lead as not running with
     /// `lead_reason`.

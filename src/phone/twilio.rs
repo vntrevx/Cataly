@@ -2,7 +2,6 @@
 //! call with inline `TwiML`, reading its state and ending it. Every request uses the hub's one HTTP
 //! client and policy (`relay::http`); errors never carry the credentials.
 
-use std::fmt::Write as _;
 use std::path::Path;
 
 use hyper::Method;
@@ -107,28 +106,8 @@ impl Credentials {
     }
 }
 
-/// `application/x-www-form-urlencoded`.
-pub(crate) fn form(pairs: &[(&str, &str)]) -> String {
-    let enc = |s: &str| {
-        let mut out = String::with_capacity(s.len());
-        for b in s.bytes() {
-            match b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                    out.push(char::from(b));
-                }
-                b' ' => out.push('+'),
-                _ => {
-                    let _ = write!(out, "%{b:02X}");
-                }
-            }
-        }
-        out
-    };
-    pairs
-        .iter()
-        .map(|(k, v)| format!("{}={}", enc(k), enc(v)))
-        .collect::<Vec<_>>()
-        .join("&")
+fn form(pairs: &[(&str, &str)]) -> Result<String, String> {
+    serde_urlencoded::to_string(pairs).map_err(|_| "could not encode Twilio form".into())
 }
 
 /// What the account check found.
@@ -237,7 +216,7 @@ impl Twilio {
     pub(crate) async fn owns(&self, number: &str) -> Result<Option<bool>, String> {
         let path = format!(
             "/IncomingPhoneNumbers.json?{}",
-            form(&[("PhoneNumber", number.trim())])
+            form(&[("PhoneNumber", number.trim())])?
         );
         let v = self.send(Method::GET, &path, None, Kind::Read).await?;
         Ok(v.get("incoming_phone_numbers")
@@ -266,7 +245,7 @@ impl Twilio {
             ("Twiml", twiml),
             ("TimeLimit", &limit),
             ("Timeout", &ring),
-        ]);
+        ])?;
         let v = self
             .send(Method::POST, "/Calls.json", Some(body), Kind::Once)
             .await?;
@@ -306,7 +285,7 @@ impl Twilio {
     /// Ends the call (an absolute change, safe to repeat).
     pub(crate) async fn hang_up(&self, call: &str) -> Result<(), String> {
         let path = Self::call_path(call)?;
-        let body = form(&[("Status", "completed")]);
+        let body = form(&[("Status", "completed")])?;
         self.send(Method::POST, &path, Some(body), Kind::Idempotent)
             .await
             .map(|_| ())
@@ -350,13 +329,32 @@ mod tests {
         assert!(api.file_text().contains("api_key=SK"));
     }
 
-    #[test]
-    fn forms_encode_plus_signs_and_markup() {
-        assert_eq!(form(&[("To", "+15555550100")]), "To=%2B15555550100");
-        assert_eq!(
-            form(&[("Twiml", "<a b=\"c\">")]),
-            "Twiml=%3Ca+b%3D%22c%22%3E"
+    #[tokio::test]
+    async fn create_preserves_phone_numbers_and_utf8_twiml() {
+        let sid = format!("CA{}", "0".repeat(32));
+        let body = format!(r#"{{"sid":"{sid}"}}"#);
+        let reply = format!(
+            "HTTP/1.1 201 Created\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
         );
+        let (base, seen) = http::tests::canned(vec![reply]).await;
+        let creds = Credentials::new(SID, Some("fedcba9876543210fedcba9876543210"), None).unwrap();
+        let client = Twilio::new(base, creds);
+        let twiml = "<Response><Say>안녕하세요 + 50% &amp; café</Say></Response>";
+        let call = client
+            .create("+821000000100", "+15555550111", twiml, 180, 30)
+            .await
+            .unwrap();
+        assert_eq!(call, sid);
+        let requests = seen.lock().unwrap();
+        let (_, body) = requests.first().unwrap().split_once("\r\n\r\n").unwrap();
+        let fields: std::collections::BTreeMap<String, String> =
+            serde_urlencoded::from_str(body).unwrap();
+        assert_eq!(fields["To"], "+821000000100");
+        assert_eq!(fields["From"], "+15555550111");
+        assert_eq!(fields["Twiml"], twiml);
+        assert_eq!(fields["TimeLimit"], "180");
+        assert_eq!(fields["Timeout"], "30");
     }
 
     #[test]

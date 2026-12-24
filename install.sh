@@ -4,7 +4,8 @@
 # key compiled into it, checks the executable format and the binary's version report, and only then
 # switches. Nothing is started, no configuration is written, no service is enabled.
 #
-#   sh install.sh             the newest stable Cataly release
+#   sh install.sh             newest stable release; keeps the installed edition (new: Full)
+#   CATALY_EDITION=core sh install.sh  without voice, phone or the live ops panel
 #   sh install.sh v1.2.3      that release (prereleases included)
 #   sh install.sh <folder>    release assets already in a local folder
 #
@@ -27,6 +28,37 @@ case "$(uname -s) $(uname -m)" in
 "Darwin arm64") target=darwin-arm64 ;;
 "Darwin x86_64") target=darwin-x64 ;;
 *) fail "this host is $(uname -s) $(uname -m); Cataly runs on Linux and macOS, on x86_64 and arm64" ;;
+esac
+
+case "${XDG_DATA_HOME:-}" in
+/*) root="$XDG_DATA_HOME/cataly" ;;
+*) root="${HOME:-}/.local/share/cataly" ;;
+esac
+installed="$root/current/cataly"
+edition=${CATALY_EDITION:-}
+if [ -z "$edition" ] && [ -L "$root/current" ]; then
+	# Follow the selected version, not a role which may lag a switch or rollback.
+	active=$(readlink "$root/current")
+	if [ "$active" = "versions/${active##*/}" ]; then
+		receipt="$root/records/${active##*/}.json"
+		if [ -f "$receipt" ]; then
+			# Pre-Core rollback rewrites the flat receipt without edition. Only a
+			# matching binary digest distinguishes that rewrite from a legacy Full.
+			edition=$(LC_ALL=C sed -n 's/.*"edition"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$receipt")
+			core="${receipt%.json}.core"
+			if [ -z "$edition" ] && [ -f "$core" ] && [ ! -L "$core" ]; then
+				digest=$(LC_ALL=C sed -n 's/.*"binary_sha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p' "$receipt")
+				if [ -n "$digest" ] && printf '%s' "$digest" | cmp -s - "$core"; then
+					edition=core
+				fi
+			fi
+		fi
+	fi
+fi
+case "${edition:-full}" in
+full) ;;
+core) target="$target-core" ;;
+*) fail "CATALY_EDITION must be full or core" ;;
 esac
 
 if command -v sha256sum >/dev/null 2>&1; then
@@ -172,10 +204,6 @@ chmod 700 "$tmp/cataly-$version-$target"
 # hub that cannot read it refuses to start. It exits 6 when it refuses; nothing has changed then.
 # A binary from before this check does not know --preflight (a usage error), and one that cannot
 # run leaves the repair to this install, so only its refusal stops here.
-case "${XDG_DATA_HOME:-}" in
-/*) installed="$XDG_DATA_HOME/cataly/current/cataly" ;;
-*) installed="${HOME:-}/.local/share/cataly/current/cataly" ;;
-esac
 if [ -x "$installed" ]; then
 	checked=0
 	"$installed" install --preflight "$tmp/cataly-$version-$target" || checked=$?

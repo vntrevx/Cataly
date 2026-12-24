@@ -4,54 +4,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use twilight_model::channel::message::MessageFlags;
+use twilight_model::http::interaction::InteractionResponseType;
 
 use super::super::{ChannelRef, Snowflake, intake::Intake, types::Press};
 use crate::config::{Config, Destination, Language};
 use crate::host::{Runtime, Snapshot, inbox::LEAD};
-use crate::jobs::ops::render::{self, models as ui};
+use crate::jobs::ops::render::{
+    self, models as ui,
+    models::{Action, SessionAction},
+};
 use crate::{log, sys::secrets};
 
 mod choices;
 mod desk;
-
-pub(super) use ui::{OPEN, desk::OPEN as DESK};
-
-enum Action<'a> {
-    Open,
-    Page(usize),
-    Session(&'a str, SessionAction<'a>),
-}
-
-enum SessionAction<'a> {
-    Choose,
-    Type,
-    Apply(&'a str),
-}
-
-impl<'a> Action<'a> {
-    fn parse(press: &'a Press) -> Option<Self> {
-        let id = press.custom_id.as_str();
-        let selected = || match press.values.as_slice() {
-            [value] => Some(value.as_str()),
-            _ => None,
-        };
-        if id == OPEN {
-            Some(Self::Open)
-        } else if id == ui::TARGET {
-            Some(Self::Session(selected()?, SessionAction::Choose))
-        } else if let Some(page) = id.strip_prefix(ui::PAGE) {
-            Some(Self::Page(page.parse().ok()?))
-        } else if let Some(handle) = id.strip_prefix(ui::TYPE) {
-            Some(Self::Session(handle, SessionAction::Type))
-        } else if let Some(handle) = id.strip_prefix(ui::PICK) {
-            Some(Self::Session(handle, SessionAction::Apply(selected()?)))
-        } else {
-            let handle = id.strip_prefix(ui::SUBMIT)?;
-            let (_, value) = press.inputs.iter().find(|(name, _)| name == ui::INPUT)?;
-            Some(Self::Session(handle, SessionAction::Apply(value.trim())))
-        }
-    }
-}
 
 fn target(key: String, snapshot: &Snapshot) -> Option<ui::Target> {
     let session_id = snapshot.session_id.as_ref()?;
@@ -101,7 +67,7 @@ fn channel_refusal(room: &Result<bool, String>, lang: Language) -> Option<&'stat
 
 fn line(content: &str) -> Value {
     // At most two UTF-16 units per scalar, including the ellipsis added by cut.
-    let text = render::cut(content, crate::relay::text::DISCORD_LIMIT / 2);
+    let text = crate::jobs::ops::status::cut(content, crate::relay::text::DISCORD_LIMIT / 2);
     json!({"content": text, "components": [], "allowed_mentions": {"parse": []}})
 }
 
@@ -157,24 +123,24 @@ impl<T: Runtime> Intake<T> {
         press: &Press,
         config: &Config,
         destination: Option<&Destination>,
+        desk: bool,
     ) -> bool {
         let active = self.jobs.ctx().config.borrow();
         press.by_owner(self.application, &active.discord.owners())
-            && (!press.custom_id.starts_with(DESK)
-                || (press.guild.is_some() && press.guild == active.discord.guild))
+            && (!desk || (press.guild.is_some() && press.guild == active.discord.guild))
             && active.discord.guild == config.discord.guild
             && active.ops.destination == config.ops.destination
             && ops_destination(&active).as_ref() == destination
     }
 
     /// Called after the application and owner check, including for a modal submission.
-    pub(super) async fn model_press(&self, press: &Press, lang: Language) {
+    pub(super) async fn model_press(&self, press: &Press, action: Action<'_>, lang: Language) {
         let reply = |body| self.reply(press, body);
         let refuse = |text: &str| reply(render::private(text));
         let config = Arc::clone(&self.jobs.ctx().config.borrow());
         let destination = ops_destination(&config);
-        let desk = press.custom_id.starts_with(DESK);
-        let authorized = || self.authorized_model_press(press, &config, destination.as_ref());
+        let desk = matches!(action, Action::Desk(_));
+        let authorized = || self.authorized_model_press(press, &config, destination.as_ref(), desk);
         let room = if authorized() {
             self.is_model_channel(press, destination.as_ref(), config.discord.guild)
                 .await
@@ -186,31 +152,29 @@ impl<T: Runtime> Intake<T> {
             refuse(if desk { desk::retry(lang) } else { text }).await;
             return;
         }
-        if desk {
-            return self.desk_press(press, &config, lang).await;
-        }
-        let targets = self.model_targets();
-        let Some(action) = Action::parse(press) else {
-            let text = match lang {
-                Language::Korean => "모델 또는 세션을 다시 선택해 주세요.",
-                Language::English => "Choose the session or model again.",
-            };
-            refuse(text).await;
-            return;
-        };
         let (handle, requested) = match action {
+            Action::Desk(suffix) => return self.desk_press(press, suffix, &config, lang).await,
+            Action::Invalid => {
+                let text = match lang {
+                    Language::Korean => "모델 또는 세션을 다시 선택해 주세요.",
+                    Language::English => "Choose the session or model again.",
+                };
+                return refuse(text).await;
+            }
             Action::Open => {
-                let mut data = ui::targets(&targets, 0, lang);
-                data.insert("flags".into(), json!(64));
-                reply(json!({"type": 4, "data": data})).await;
+                let mut data = ui::targets(&self.model_targets(), 0, lang);
+                data.insert("flags".into(), json!(MessageFlags::EPHEMERAL));
+                reply(json!({"type": InteractionResponseType::ChannelMessageWithSource, "data": data})).await;
                 return;
             }
             Action::Page(page) => {
-                reply(json!({"type": 7, "data": ui::targets(&targets, page, lang)})).await;
+                reply(json!({"type": InteractionResponseType::UpdateMessage, "data": ui::targets(&self.model_targets(), page, lang)}))
+                    .await;
                 return;
             }
             Action::Session(handle, requested) => (handle, requested),
         };
+        let targets = self.model_targets();
         let Some(chosen) = targets.iter().find(|t| t.binding() == handle) else {
             let text = match lang {
                 Language::Korean => {
@@ -226,7 +190,7 @@ impl<T: Runtime> Intake<T> {
         let data = match requested {
             SessionAction::Choose => {
                 // A deferred channel message gives this selection its own private original.
-                let deferred = json!({"type": 5, "data": {"flags": 64}});
+                let deferred = crate::relay::discord::private_response(None);
                 let retry = match lang {
                     Language::Korean => {
                         "Discord의 접수 확인이 오지 않았어요. 세션을 다시 선택해 주세요."

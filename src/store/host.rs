@@ -130,7 +130,7 @@ pub(crate) struct SessionUpdate {
 }
 
 /// A message offered to a target's inbox.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Admit {
     pub(crate) target: String,
     pub(crate) request_id: Option<String>,
@@ -848,7 +848,7 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
 }
 
 /// The current or last input to the target, including an uncertain write that may have reached it.
-pub(super) const NEWEST_DELIVERY: &str = "SELECT id FROM deliveries \
+const NEWEST_DELIVERY: &str = "SELECT id FROM deliveries \
     WHERE target = ?1 AND state IN ('sent', 'delivered', 'in_doubt') \
     ORDER BY sent_ms DESC, rowid DESC LIMIT 1";
 

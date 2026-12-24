@@ -29,7 +29,7 @@ pub(crate) const TESTED: Version = Version(19, 8, 6);
 /// How often the executable's identity is compared with the probed one.
 const RECHECK: Duration = Duration::from_secs(60);
 /// Waits before probing again after one, two and three failed probes in a row.
-pub(crate) const RETRY: [Duration; 3] = [
+const RETRY: [Duration; 3] = [
     Duration::from_secs(5),
     Duration::from_secs(15),
     Duration::from_secs(45),

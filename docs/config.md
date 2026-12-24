@@ -68,9 +68,9 @@ with `cataly status work <key> --dialog <id>` (JSON, read in bounded pages), the
 `cataly work answer <key> <dialog-id> '<JSON answer>'` when a question card is unavailable.
 If the prompt changes during a paged read, the read is refused rather than mixing versions.
 
-Run `cataly work subagents <key>` to see the IDs, agent names and states OMP reports for
-active subagents in a live headless work session. Use `--json` for structured output.
-Only the owner can run this command. It does not start or cancel any agents.
+Ask Cataly which subagents are running in a work session, or run `cataly work subagents <key>`
+to see the IDs, agent names and states OMP reports for a live headless session. Use `--json`
+for structured output. This owner-only request does not start or cancel any agents.
 
 Separate relay status, job/worker list, and stats commands became `cataly status` areas. Ask
 Cataly to manage jobs, follow pull requests, restart voice, or manage a work session. The `cataly chat`
@@ -163,11 +163,10 @@ asks only what Discord forces, then fills in defaults without asking:
    only after approval (`PATCH /applications/@me`, for bots in fewer than 100 servers).
    If Discord refuses, setup names the place: Developer
    Portal, your application, **Bot**, **Privileged Gateway Intents**, **Message Content Intent**.
-3. **Invite link**: `https://discord.com/oauth2/authorize?client_id=<application>&scope=bot&permissions=2252126234414160`,
-   exactly the permissions Cataly uses (Manage Channels, View Channels, Send Messages, Read Message
-   History, Add Reactions, Connect and Speak for voice calls, Create Public Threads, Send Messages
-   in Threads, Manage Threads, Pin Messages; the ops panel pins its message with it and works
-   unpinned without). Setup
+3. **Invite link**: setup asks the bot to manage channels and threads, view and send messages,
+   read message history, add reactions, embed links, attach files and create public threads.
+   Voice builds also request Connect and Speak. Builds with the live ops panel ask for Pin
+   Messages; the panel works unpinned if the permission is refused. Setup
    reads the bot's servers every 3 s until it joins (10 minutes at a terminal; `--wait 5m` in a
    script, none by default). With several servers it asks which (`--guild <id>`).
 
@@ -331,10 +330,26 @@ path = "/home/me/.bun/bin/omp"
 
 Settings for every OMP session the hub starts, including Cataly and work sessions.
 
-Cataly sets `lsp.shared: false` for hosted sessions. An enabled language server belongs to
-the OMP process that uses it, so it does not stay warm in the project daemon after chat sleeps
-or a work session closes. This does not enable a disabled LSP or change standalone OMP.
-Concurrent sessions can each run their own server.
+Hosted sessions start a language server only on an explicit LSP request. Opening a session,
+writing a file or applying an edit no longer starts a separate workspace index in every lane.
+Cataly sets `lsp.lazy` to `true` and `lsp.shared`, `lsp.diagnosticsOnWrite`,
+`lsp.diagnosticsOnEdit` and `lsp.formatOnWrite` to `false` in hosted OMP. This overrides
+automatic diagnostics and formatting even when enabled in your OMP profile. Explicit LSP
+tools still follow your enablement and approval settings. Standalone OMP is unchanged.
+
+Active sessions have separate servers and document state. OMP can release an idle language
+server after two minutes and start it again on demand. Rust analysis skips workspace cache
+priming, uses two worker threads and retains up to 32 parsed syntax trees by default. These
+are plugin defaults, not edits to your project or OMP profile. Your own `lsp.json` takes
+precedence. Closing a session does not leave its server warm in the project daemon.
+
+On Linux the default `rust-analyzer` found on `PATH` runs with a per-process data limit:
+one quarter of the smaller of physical RAM and the cgroup memory ceiling, up to 4 GiB, without
+raising an inherited limit. This bounds private data allocations, not total resident memory
+or the combined size of all sessions. Analyzer children inherit the limit; OMP, the hub
+and unrelated shell commands do not. A custom server command replaces this launcher.
+An allocation failure can end analysis; the next LSP request can start a new server without
+restarting the session. SSH workers use their own paths and memory limits.
 
 When `memory_backend` is unset or set to `"omp"`, chat and work sessions keep OMP's existing
 settings, including an explicit `off` or a project-selected backend. To opt in to Mnemopi or
@@ -435,15 +450,9 @@ conversation. Discord offers the command in its command picker when the app take
 the Gateway. Telegram also accepts `/superkit@your_bot on`. In Slack, mention the bot with
 `/superkit on` or `/superkit off` in an admitted conversation. For a native Slack slash command,
 configure `/superkit` on the Slack app, grant the `commands` bot scope, and reinstall the app in
-the workspace. You can also ask the lead directly, for example, “Turn off Superkit for Cataly” or
-“카탈리 슈퍼킷 꺼 줘.” Only the configured owner can change the setting, even on a relay that
-admits messages from other members.
-
-The hub verifies that the owner's original, standalone message requests the specific setting
-for Cataly, is recent and belongs to the current conversation. It accepts `슈퍼킷`, `슈퍼키트`,
-`수퍼킷`, and `수퍼키트` in Korean requests. A question, mention, negation, or quote is not
-permission to change the setting. For requests mixed with other topics, use `/superkit on`
-or `/superkit off` to confirm the change explicitly.
+the workspace. `/superkit status` shows the current policy without changing it. Only the
+configured owner can change the setting. Asking the lead in prose, even in an otherwise
+trusted room, no longer changes it.
 
 Managed Superkit is off until the owner enables it. Upgrading an unchanged installation does
 not contact GitHub for Superkit or load a cached copy. An explicit on or off choice survives
@@ -505,7 +514,6 @@ has no chat session to answer messages.
 | `answers` | string | `"final"` | `final`, `tool` | How Cataly answers your messages. `final`: the hub posts the final message from the turn your message started and the text of later turns after it. `tool`: Cataly posts no turn text by itself; each message handed to Cataly says to answer it with its tool (`cataly` op `answer`), which posts it the same way (split, into the thread started from your message), settles the owed reply and can add follow-ups. An `answer` is final by default; `progress: true` posts a nonfinal progress report that leaves the owed reply open, and only a successfully delivered final answer settles it. Unanswered messages still bring reminders. A change applies from your next message: a message already handed keeps the way it was handed with, so the turn text of one handed with `tool` is never posted, also after a change back to `final`. Either way, a turn started only by notices (a work session report or alert, a watched job's line) answers none of your messages, and its text is not posted: Cataly tells you with its tool, in the room the matter belongs to. |
 | `eval` | string | `"on"` | `on`, `ask`, `deny` | Cataly's OMP `eval` tool (browser and computer use). `on`: offered, and it asks only when your OMP approval settings ask. `ask`: offered, and every cell waits for your approval. `deny`: hidden and refused. Applies after a hub restart. See [`[sessions]`](#sessions) for what each sets and the risk. |
 | `stop_words` | list of strings | `[]` (off) | at most 16, each 1–32 characters on one line; matched whole, ignoring case and surrounding blanks | A message of yours that is exactly one of these, with no file, stops the turn under way instead of reaching anyone: in a work session's thread that work session's, elsewhere Cataly's. It is not handed on, it is taken once however often the messenger delivers it, and a reply says what was stopped or that nothing was running. It stops only a turn that was already running when you sent it (one waiting on a question or approval included), and only when it reaches Cataly less than a minute after you sent it, also when it comes late over a lost connection; a turn that started after you sent it (after a restart, for one), or a stop that comes over a minute late, stops nothing, and the reply asks you to send it again. A session in a terminal (`runtime = "tern"`) is not stopped this way; stop it at its terminal. Nothing else is stripped: on Telegram `/stop@your_bot` is not `/stop`. Stopping keeps the conversation; it ends only the turn under way. |
-| `promise_jev` | boolean | `false` | | Use Jev to decide which time, delay, repeat, or work condition in an answer is a promise. See [promise classification](#promise-classification). |
 
 **Assign a category without editing the file.** Tell Cataly “Have Opus handle the
 Development category”, “Who handles each category?” or “Unassign Development”.
@@ -601,12 +609,11 @@ Starting and resuming Cataly. These limits are fixed, not settings:
 - One start attempt has 60 seconds from launching OMP until its conversation is confirmed (ready,
   protocol and two matching identity readbacks), plus up to 30 seconds to close an attempt that
   failed. At 15 seconds, Cataly is not held yet: you get one message saying it is still starting.
-- Only an attempt that ran out of time, whose OMP was proven gone, is tried again, on the same
-  conversation, after 1, 2, 4, 8 and 16 seconds, within one 5-minute recovery that a hub restart
-  continues rather than restarts.
-- Anything else holds Cataly: an OMP that exits or answers wrongly before it is ready, a
-  conversation file that is missing or does not pass the resume check, an earlier OMP that may
-  still run, or the 5 minutes spent. The conversation, its work and your waiting messages are
+- After a timeout, Cataly verifies that OMP exited and checks the lease before retrying the same
+  conversation. The delay doubles from 1 second to 1 minute. A hub restart respects a pending
+  delay. A slow recovery does not stop after a set number of attempts or minutes.
+- Cataly holds if OMP exits or answers wrongly before it is ready, the conversation file is missing
+  or does not pass the resume check, or an earlier OMP may still run. Waiting messages and work are
   kept; nothing is replaced or deleted, and a hold stays over hub restarts and updates. You get
   one message in your home room, in `[hub] language`, with the reason. After fixing the cause run
   `cataly chat start` to resume the same conversation; `cataly chat start --fresh` starts a new
@@ -693,38 +700,32 @@ write these files.
 
 Before rolling back to a version without this feature, cancel the timer and remove `guidance_files`.
 
-### Promise classification
+### Follow-up watches
 
-By default Cataly reads its posted answers with local rules in Korean and English. Set
-`[cataly] promise_jev = true`, include `TYPESAFE_API_KEY` in `[sessions] credentials`, and set
-that environment variable for the hub to opt in to the [TypeSafe System One API]. The API call can
-incur charges. Cataly sends at most 20 masked candidate sentences of up to 200 characters each,
-and asks whether each time, period, or work condition in them is a follow-up promise. It sends no
-files, conversation history, or separate metadata identifying the owner or work session.
-The request includes the posting time and UTC offset, computed schedule cues, and the candidate
-sentences themselves, not just the times. Cataly masks known secrets, Basic and Bearer header
-values and URL credentials such as `scheme://user:pass@host`. Masking does not anonymize prose:
-names, project details or other private text in those sentences may still be sent. Leave this
-option off unless you want to share that text with TypeSafe. Other lines stay local. Cataly
-computes the schedule from the answer. If Jev is off, unavailable, or returns an invalid result,
-Cataly uses the local rules. The rules also cover candidates outside those limits. The rules do
-not reconsider a valid "no" from Jev, so a model that answers "no" to every candidate it reads
-creates no watch for those sentences while the setting stays on. These checks
-do not delay the answer. After creating one or more
-watches, Cataly posts one short confirmation in the actual room of that answer. If a send has an
-uncertain outcome, Cataly does not send the confirmation again.
+Cataly no longer scans new answers for deadlines or sends excerpts to a separate judge.
+`[cataly] promise_jev` is retired. Existing watches keep their deadlines or work sessions.
+If 0.2.32 confirmed an answer but had not finished reading it, the upgrade applies its local
+rules once, using the original posting time and room.
 
-[TypeSafe System One API]: https://docs.typesafe.ai/api/system-one
+After a final `answer` is confirmed, the lead can use `promise.set` with the original owner
+`message` and one of these fields:
+
+- `at`: an instant with an offset, or a delay from the post (`20m`); 1 second to 36 hours.
+- `every`: a reporting interval (`30m`); 5 minutes to 12 hours.
+- `key`: the work session whose report or completion should be followed up. A new run with
+  the same key does not inherit the watch.
+
+The watch belongs to the room where the answer was posted. A retry does not reset the
+schedule. Changing or restarting a watch requires another confirmed answer. `promise.end`
+ends watches for a request and the repeat in its room. For scheduled tasks use `timer.set`.
 
 ## `[fallback]` (moving to OMP)
 
-A 0.2.10 `[fallback]` still works in this version: the hub writes it into its OMP overlay as
-`retry.modelFallback: true`, `retry.fallbackRevertPolicy: cooldown-expiry`, and your `on` and
-`chains` as `retry.fallbackOn` and `retry.fallbackChains`, as 0.2.10 did. `cataly config check`
-warns once and names those four OMP keys. Move the values into your OMP settings and delete
-`[fallback]`; the next version no longer reads it. Without `[fallback]`, hosted sessions follow
-your OMP `retry.*` settings unchanged. `cataly setup --fallback-on` and `--fallback-chain` are
-gone; `model.set` sets only the model.
+Hosted sessions inherit your OMP `retry.*` settings. If you still have a 0.2.10 `[fallback]`
+section, Cataly uses `retry.modelFallback: true`, `retry.fallbackRevertPolicy: cooldown-expiry`
+and your `on` and `chains` as `retry.fallbackOn` and `retry.fallbackChains` for hosted sessions
+only. It does not rewrite your OMP settings. To retire this section, move those values into
+OMP and remove `[fallback]`. `model.set` sets only the model.
 
 Cataly's `NO_REDEEM` overlay still blocks automatic reset redemption. This is not a spending
 cap: an explicit reset, metered fallback, or already-enabled overage can cost money.
@@ -1026,6 +1027,8 @@ accepted and ignored, `cataly config check` warns once, and it can be deleted.
 
 ## `[phone]`
 
+Core leaves carrier calls inactive and does not use the saved credentials.
+
 `[phone]` lets Cataly phone you through Twilio or 한국AI통신 and OpenAI's GPT-Live when a blocking question goes
 unanswered. It is off unless `enabled = true`. The guide is [phone.md](phone.md); the usual way to
 fill this section is to tell Cataly "set up phone calls", which writes it with the `phone.setup`
@@ -1111,12 +1114,17 @@ with at most one line of Cataly's (`note`). Cataly writes no request of its own;
 request yourself as `request` text or an absolute `request_file` path, not both. The work session
 reports through `cataly_work`.
 
-A work session starts under the same fixed rules as Cataly: 60 seconds per attempt, one notice
-if it is still starting at 15 seconds, and retries within 5 minutes when resuming a known session
-after a timeout with proven exit. After a hub restart, update or worker reconnection, a work session
-resumes its own conversation. If it cannot come back, it is held with the reason and keeps its
-record, conversation, messages and worktrees. Ask Cataly to reopen it: the `work.reopen` operation
-answers `resumed`, `recovering` (the final result follows in the work session's thread), or `held`.
+A work session gets 60 seconds per start attempt. After 15 seconds Cataly reports that the
+session is still starting. A timeout alone does not put the work on hold. Once OMP's exit is
+confirmed, Cataly schedules another attempt on the same conversation and checks its lease before
+starting it. The delay grows from one second to one minute. During the delay the work session
+uses no launch slot, and you can stop it. The same rule applies after an update or a reopen.
+
+`cataly status work <key>` distinguishes automatic recovery from a hold. You don't need to ask
+again during recovery. If the conversation cannot be verified or the previous process might
+still be writing to it, Cataly keeps the conversation, messages and worktrees and reports the
+reason for the hold. An explicit `work.reopen` answers `resumed`, `recovering` (the final result
+follows in the work session's thread), or `held`.
 
 On your own message, Cataly can close despite unsent work or failed checks, open past the
 session or worker cap, or restart a live work session now.
@@ -1308,7 +1316,9 @@ ignore = ["bridge"]
 
 Each newer stable release is announced once, never one you rolled back from. The notice only
 tells you; say "update" to Cataly, or run `cataly update`, and it installs (it restarts a running
-hub on the new version; see the README). A build without a compiled-in release key checks the
+hub on the new version; see the README). If the requested release is already installed but the
+hub still runs an older version, the same command finishes the restart. `--no-restart` leaves
+the running hub alone. A build without a compiled-in release key checks the
 release's signature with the public key in `CATALY_RELEASE_KEY` (64 hex digits). An update you ask
 Cataly for gets the hub's own value, so set it where the hub runs (for a service, in
 `secrets/service.env`).
@@ -1372,9 +1382,9 @@ After an update and after a rollback, `{sessions}` says how Cataly came back and
 sessions run again, such as `Cataly를 이어서 열었습니다. 작업 세션 2개를 이어서 열었습니다: a, b.`.
 If Cataly is held, the notice says why and how to resume it. The message waits up to a minute
 for the sessions. A session still recovering is reported as recovering, not as a final result,
-such as `Cataly는 이전 대화를 복구하는 중입니다(대화와 작업은 보존됨).`; once it settles (at most
-one 5-minute recovery later) a second message to the same
-place gives the final result: `{latest} 업데이트 후 세션 최종 결과: {sessions}` (in English,
+such as `Cataly는 이전 대화를 복구하는 중입니다(대화와 작업은 보존됨).` A second message reports the
+result once known, or points to status if recovery still continues after another seven minutes:
+`{latest} 업데이트 후 세션 최종 결과: {sessions}` (in English,
 `After the update to {latest}: {sessions}`). `cataly update` itself prints the same recovering or
 final line.
 
@@ -1407,6 +1417,8 @@ check = true
 ---
 
 ## `[ops]`
+
+In Core there is no live panel. A job routed to this destination posts an ordinary notice.
 
 The ops room, `#cataly-ops` after setup: one status panel and the few alerts worth a ping, kept
 apart from your talks with Cataly. Events a job routes to this destination are not posted as
@@ -1487,7 +1499,25 @@ configures Cataly.
 For a headless Cataly chat, Models and `cataly chat model` wait up to 15 seconds for a busy
 session to become idle. You can still interrupt the turn or answer a dialog. If OMP still
 reports work at the final check, nothing is scheduled: retry once the work has finished.
-Work sessions and terminal sessions still require an idle session at submission.
+The private Models picker still requires an idle work session or terminal session.
+
+For a running **work session**, tell Cataly which session and model you want, or ask in the
+session's own thread. “Switch the parser session to provider/id:high” lets the current turn
+finish. “Stop this turn and switch to provider/id:high right now” asks OMP to check the model
+first, interrupt that turn only and continue the work in the same conversation. The CLI forms are
+`cataly work model KEY provider/id:high` and `cataly work model KEY provider/id:high --now`.
+
+You can also say “Let Astra take over the parser” or “Keep this model and turn reasoning up to
+high.” Cataly checks the model list in that live session, including sessions on a worker, not a
+Discord category or the hub's default provider. A short name must identify a single choice; if
+it matches several, Cataly asks which one without stopping the turn. You can ask what is available
+without changing anything. An exact `provider/id` needs no list lookup.
+
+A queued change is not a completed switch. The latest selection replaces an earlier pending
+one. New follow-ups wait for the switch; messages already accepted by OMP may finish first.
+`cataly status work KEY` distinguishes the pending selection from the current model. Cataly
+saves the new pin only after OMP confirms it and reports the result. A pending choice survives
+a hub restart on the same conversation, not a stop and reopen or a different conversation.
 
 **📡 Watched channels** opens a private channel picker (text and forum channels, up to 25) with
 the watched channels already chosen. On submit the hub first asks Discord, once per newly picked

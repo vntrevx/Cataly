@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::{Card, Intake, Kind, Language, NAME, Press, Runtime, Snowflake, State, buttons, nonce};
 use crate::host::inbox::LEAD;
@@ -122,22 +122,16 @@ impl<T: Runtime> Intake<T> {
             "content": "…",
             "nonce": nonce(&format!("{}:{dialog}", self.bot), 0),
         });
-        let posted = match self.rest.create(channel, create).await {
-            Ok(posted) => posted,
+        let message = match self.rest.create(channel, create).await {
+            Ok(posted) => posted.id,
             Err(e) => {
-                // The next round tries again under the same nonce.
+                // Only confirmed non-delivery can be tried again by a later round.
+                if e.uncertain {
+                    self.cards.lock().skipped.insert(dialog);
+                }
                 log::warn("restart offer not posted", &[("error", &e)]);
                 return;
             }
-        };
-        let Some(message) = posted
-            .get("id")
-            .and_then(Value::as_str)
-            .and_then(Snowflake::parse)
-        else {
-            log::warn("restart offer posted without an ID", &[]);
-            self.cards.lock().skipped.insert(dialog);
-            return;
         };
         let w = words(self.language);
         let (action, stamp, choices) = if self.buttons {

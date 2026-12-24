@@ -1,0 +1,80 @@
+//! Private CLI → Setup records. Each O carries one localized-label key and the exact
+//! stdin reply; Q ends the list and requests input. Even a large catalog fits the
+//! existing per-line limit. Neither record ever carries a credential.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Choice<T>(pub(crate) Label<T>, pub(crate) T);
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Label<T> {
+    UseOmp,
+    SkipOmp,
+    KeepChat(T),
+    DefaultChat(T),
+    Provider(T),
+    Login,
+    Manual,
+    PanelOnly,
+    Model,
+    Start,
+    LeaveOff,
+    KeepVoice,
+    Codex,
+    OpenAi,
+    Gemini,
+    Off,
+    KeepJoin,
+    Automatic,
+    ManualJoin,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) enum Title {
+    LocalOmp,
+    DownloadOmp,
+    Chat,
+    NoAccounts,
+    Model,
+    StartChat,
+    Voice,
+    AutoJoin,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) enum Field {
+    ChatModel,
+    DiscordServer,
+    DiscordOwner,
+    VoiceChannel,
+    DailyMinutes,
+    DailySpending,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) enum Credential {
+    DiscordToken { rejected: bool },
+    OpenAiKey,
+    GeminiKey,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(crate) enum Prompt<T> {
+    Menu {
+        title: Title,
+        selected: Option<usize>,
+    },
+    Field(Field),
+    Secret(Credential),
+    Apply {
+        yes: T,
+        no: T,
+    },
+    CodexRequired {
+        retry: T,
+        skip: T,
+    },
+    CodexSignIn(T),
+    MessageContent(T),
+}

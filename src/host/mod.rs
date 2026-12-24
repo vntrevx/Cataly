@@ -101,8 +101,6 @@ pub(crate) struct StartSpec {
     pub(crate) target: Target,
     /// The OMP session ID a resume must bind (HOST req. 10).
     pub(crate) expected_id: Option<String>,
-    /// The current persisted recovery episode's end on the monotonic clock; absent for a fresh start.
-    pub(crate) recovery_deadline: Option<tokio::time::Instant>,
     pub(crate) instructions: Option<PathBuf>,
     /// The inspection profile of a review lane (OPC-46), rendered by the hosted-tool policy.
     pub(crate) look_only: bool,
@@ -177,6 +175,10 @@ impl StartError {
                 outcome: startup::StartupOutcome::Timeout,
                 cleanup: startup::Cleanup::LocalReaped | startup::Cleanup::WorkerReaped,
                 ..
+            } | Self::Startup {
+                outcome: startup::StartupOutcome::LeaseUnavailable,
+                cleanup: startup::Cleanup::NotSpawned,
+                ..
             }
         )
     }
@@ -202,6 +204,69 @@ impl Timing {
             && snapshot.fresh
             && snapshot.takes_input()
             && !snapshot.rollover_blocks(steer)
+    }
+}
+
+/// One OMP turn. An interrupt affects only the turn it ended: OMP folds in that
+/// turn's background results silently, without starting a new turn (HOST req. 62).
+#[derive(Default)]
+struct Turn {
+    started_ms: Option<i64>,
+    last_start_ms: i64,
+    ended_ms: Option<i64>,
+    wake_written: Option<Instant>,
+    awaiting: bool,
+    interrupted: bool,
+    polling: bool,
+}
+
+impl Turn {
+    fn start(&mut self, continuing: bool, latency: &crate::sys::latency::Latency) {
+        self.settled();
+        // The timestamp is also an interrupt token. Two runs can start in one clock tick.
+        if !continuing || self.started_ms.is_none() {
+            self.last_start_ms = crate::sys::now_ms().max(self.last_start_ms + 1);
+            self.started_ms = Some(self.last_start_ms);
+        }
+        if let Some(written) = self.wake_written.take() {
+            latency.record(written.elapsed());
+        }
+    }
+
+    fn idle(&mut self) {
+        if self.started_ms.take().is_some() {
+            self.ended_ms = Some(crate::sys::now_ms());
+        }
+    }
+
+    fn settled(&mut self) {
+        self.awaiting = false;
+        self.interrupted = false;
+    }
+
+    fn background(&self) -> bool {
+        self.interrupted && self.awaiting
+    }
+}
+
+/// Only poll for work that can finish without an event. Admission and retirement
+/// both happen under the session lock, so a new wait cannot miss the last tick.
+trait Settle: Send + Sync + 'static {
+    fn poll_background(&self) -> impl Future<Output = bool> + Send;
+
+    fn watch_settle(self: &Arc<Self>, turn: &mut Turn) {
+        if !turn.background() || std::mem::replace(&mut turn.polling, true) {
+            return;
+        }
+        let owner = Arc::clone(self);
+        crate::sys::spawn_detached(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                if !owner.poll_background().await {
+                    break;
+                }
+            }
+        });
     }
 }
 
@@ -847,6 +912,21 @@ pub(crate) trait Control: Send + Sync + 'static {
     /// Follows the snapshot: changes when a readback or an event moves the state.
     fn states(&self) -> tokio::sync::watch::Receiver<Arc<Snapshot>>;
     fn subscribe(&self) -> broadcast::Receiver<(u64, SessionEvent)>;
+
+    /// Subscribe first: an earlier exit is in the snapshot, a later one belongs to this receiver
+    /// even if it happens while the binding is being committed.
+    fn binding_events(&self) -> Result<broadcast::Receiver<(u64, SessionEvent)>, StartError> {
+        let events = self.subscribe();
+        if let Some(stop) = &self.snapshot().stop {
+            return Err(StartError::Startup {
+                stage: startup::StartupStage::Binding,
+                outcome: startup::StartupOutcome::Rejected,
+                cleanup: stop.cleanup,
+                detail: format!("OMP exited before binding: {}", stop.how),
+            });
+        }
+        Ok(events)
+    }
     fn events_after(&self, after: u64, limit: usize) -> EventPage;
     /// Whether the child is still running.
     fn alive(&self) -> bool;
@@ -879,11 +959,30 @@ pub(crate) trait Control: Send + Sync + 'static {
     /// Interrupts the running turn; with `turn`, only while the turn running is still that one
     /// ([`running_turn`]), checked once the state is read back, right before the abort.
     fn interrupt(&self, turn: Option<i64>) -> impl Future<Output = Result<String, String>> + Send;
+    /// Checks an exact change with OMP without waiting for idle or moving the pin.
+    fn check_model_switch(
+        &self,
+        selector: &str,
+    ) -> impl Future<Output = Result<model::CheckedChange, String>> + Send;
+    /// Apply this conversation's just-checked choice, without resolving a second time.
+    fn set_checked_model(
+        &self,
+        checked: model::CheckedChange,
+    ) -> impl Future<Output = Result<model::Resolution, String>> + Send;
+    /// Aborts only the named turn. False means it is gone, not permission to abort another.
+    fn interrupt_for_model(&self, turn: i64) -> impl Future<Output = Result<bool, String>> + Send;
+    /// Exact selectors from this conversation's OMP catalog. Never resolves or applies a choice.
+    fn model_choices(
+        &self,
+        query: &str,
+    ) -> impl Future<Output = Result<model::Choices, String>> + Send;
     /// Ranked live suggestions when the runtime exposes OMP's RPC picker.
+    #[cfg(feature = "ops")]
     fn model_picker(&self, _limit: usize) -> impl Future<Output = Vec<model::PickerModel>> + Send {
         std::future::ready(Vec::new())
     }
     /// Resolves a selector against this session's OMP without changing its model or saved pin.
+    #[cfg(feature = "ops")]
     fn resolve_model(
         &self,
         selector: &str,

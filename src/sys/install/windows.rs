@@ -333,6 +333,7 @@ fn repair_version(layout: &Layout, old: &Record, staged: &Staged) -> Result<(), 
     let candidate = &staged.record;
     if old.version != candidate.version
         || old.target != TARGET
+        || old.edition != candidate.edition
         || old.commit != candidate.commit
         || old.binary_sha256 != candidate.binary_sha256
         || old.extension_sha256 != candidate.extension_sha256
@@ -383,11 +384,68 @@ fn repair_version(layout: &Layout, old: &Record, staged: &Staged) -> Result<(), 
     verify_files(layout, old)
 }
 
+/// After rolling back from B to A, updating A can select B's other edition. Replace only
+/// that inactive image, and only when the same signed manifest authenticates both images.
+fn replace_retained_edition(
+    layout: &Layout,
+    old: &Record,
+    staged: &mut Staged,
+) -> Result<(), String> {
+    let candidate = &mut staged.record;
+    let version = &old.version;
+    let suffix = match (old.edition.as_str(), candidate.edition.as_str()) {
+        ("core", "full") => "-core",
+        ("full", "core") => "",
+        _ => return Err(format!("unknown edition of version {version}")),
+    };
+    let other = format!("cataly-{version}-{TARGET}{suffix}");
+    if old.target != TARGET
+        || old.commit != candidate.commit
+        || old.extension_sha256 != candidate.extension_sha256
+        || staged.sums.one(&other)? != old.binary_sha256
+        || !current(layout)?.is_some_and(|active| {
+            !active.eq_ignore_ascii_case(version)
+                && release::Version::parse(&active) < release::Version::parse(version)
+        })
+    {
+        return Err(format!(
+            "version {version} does not match an inactive release; nothing changed"
+        ));
+    }
+
+    check_private_dir(&layout.records()).map_err(|e| e.to_string())?;
+    let versions = canonical_private_directory(&layout.versions()).map_err(|e| e.to_string())?;
+    let _parent = pin_workspace_dir(&versions, true).map_err(|e| e.to_string())?;
+    let dir = versions.join(version);
+    let _pin = pin_workspace_dir(&dir, true).map_err(|e| e.to_string())?;
+    verify_files(layout, old)?;
+    let source = staged.dir.join(BINARY);
+    if hash_if_present(&source, BINARY_MAX)?.as_deref() != Some(candidate.binary_sha256.as_str()) {
+        return Err(format!("{} does not match its record", source.display()));
+    }
+
+    // Keep the rollback role until activation. Publishing the receipt first also leaves
+    // ordinary signed repair able to finish the copy after an interruption.
+    candidate.role.clone_from(&old.role);
+    layout.write_record(candidate)?;
+    let dest = dir.join(BINARY);
+    if let Err(error) = atomicwrites::replace_atomic(&source, &dest) {
+        layout.write_record(old)?;
+        return Err(format!("{}: {error}", dest.display()));
+    }
+    Ok(())
+}
+
 /// Reuse a receipt without changing its role or provenance. An interruption after a fresh
 /// rename but before its receipt can leave an unclaimed folder: adopt only an exact copy.
-pub(crate) fn place(layout: &Layout, staged: Staged) -> Result<Record, String> {
+pub(crate) fn place(layout: &Layout, mut staged: Staged) -> Result<Record, String> {
     let version = &staged.record.version;
     if let Some(old) = layout.record(version) {
+        if old.edition != staged.record.edition {
+            let result = replace_retained_edition(layout, &old, &mut staged);
+            let _ = make_writable_and_remove(&staged.dir);
+            return result.map(|()| staged.record);
+        }
         let result = repair_version(layout, &old, &staged);
         staged.discard();
         return result.map(|()| old);
@@ -887,11 +945,10 @@ mod tests {
     };
     use crate::sys::fs::ensure_private_dir;
     use crate::sys::fs::tests::scratch;
-    use crate::sys::release::sha256;
+    use crate::sys::install::{Staged, fresh_staging, settle_records};
+    use crate::sys::release::{self, Sums, sha256};
 
-    #[test]
-    fn activation_and_rollback_keep_the_facade_and_repair_the_selected_extension() {
-        let dir = scratch("windows-activation");
+    fn two_releases(dir: &std::path::Path) -> Layout {
         let root = dir.join("program");
         let layout = Layout {
             command: root.join("bin").join(BINARY),
@@ -901,7 +958,7 @@ mod tests {
         };
         ensure_private_dir(&layout.root).unwrap();
         claim_native_root(&layout).unwrap();
-        for version in ["1.0.0", "2.0.0"] {
+        for (version, edition) in [("1.0.0", "core"), ("2.0.0", "full")] {
             let dir = layout.version_dir(version);
             ensure_private_dir(&dir).unwrap();
             let bin = format!("binary {version}");
@@ -913,6 +970,7 @@ mod tests {
                     version: version.into(),
                     commit: "test".into(),
                     target: TARGET.into(),
+                    edition: edition.into(),
                     binary_sha256: sha256(bin.as_bytes()),
                     extension_sha256: sha256(ext.as_bytes()),
                     source: "test".into(),
@@ -921,6 +979,86 @@ mod tests {
                 })
                 .unwrap();
         }
+        layout
+    }
+
+    #[test]
+    fn rollback_allows_only_the_authenticated_other_edition_of_an_inactive_release() {
+        let dir = scratch("windows-retained-edition");
+        let layout = two_releases(&dir);
+        let activate = |version| {
+            let was = current(&layout).unwrap();
+            switch(&layout, version).unwrap();
+            settle_records(&layout, was.as_deref()).unwrap();
+        };
+        let stage_core = |full: &[u8]| {
+            let dir = fresh_staging(&layout, "core").unwrap();
+            let core = b"Core 2.0.0";
+            let bridge = b"extension 2.0.0";
+            write_atomic(&dir.join(BINARY), core).unwrap();
+            write_atomic(&dir.join(EXTENSION), bridge).unwrap();
+            let sums = Sums::parse(&format!(
+                "{}  cataly-2.0.0-{TARGET}\n{}  cataly-2.0.0-{TARGET}-core\n{}  cataly-2.0.0.ts\n",
+                sha256(full),
+                sha256(core),
+                sha256(bridge)
+            ))
+            .unwrap();
+            let mut report = release::report();
+            report.version = "2.0.0".into();
+            report.commit = "test".into();
+            report.edition = Some("core".into());
+            Staged {
+                dir,
+                record: Record {
+                    version: report.version.clone(),
+                    commit: report.commit.clone(),
+                    target: TARGET.into(),
+                    edition: "core".into(),
+                    binary_sha256: sha256(core),
+                    extension_sha256: sha256(bridge),
+                    source: "update".into(),
+                    installed_ms: 1,
+                    role: "kept".into(),
+                },
+                report,
+                sums,
+            }
+        };
+
+        let full = b"binary 2.0.0";
+        activate("1.0.0");
+        activate("2.0.0");
+        assert!(super::place(&layout, stage_core(full)).is_err());
+        assert_eq!(fs::read(layout.runtime()).unwrap(), full);
+
+        activate("1.0.0");
+        let retained = layout.binary_of("2.0.0");
+        let previous = layout.record("2.0.0").unwrap();
+        assert!(super::place(&layout, stage_core(b"another build")).is_err());
+        let locked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&retained)
+            .unwrap();
+        assert!(super::place(&layout, stage_core(full)).is_err());
+        assert_eq!(layout.record("2.0.0").unwrap(), previous);
+        assert_eq!(fs::read(&retained).unwrap(), full);
+        drop(locked);
+
+        super::place(&layout, stage_core(full)).unwrap();
+        activate("2.0.0");
+        assert_eq!(fs::read(layout.runtime()).unwrap(), b"Core 2.0.0");
+        assert_eq!(layout.record("2.0.0").unwrap().edition, "core");
+        activate("1.0.0");
+        assert_eq!(fs::read(layout.runtime()).unwrap(), b"binary 1.0.0");
+        assert_eq!(layout.record("1.0.0").unwrap().edition, "core");
+    }
+
+    #[test]
+    fn activation_and_rollback_keep_the_facade_and_repair_the_selected_extension() {
+        let dir = scratch("windows-activation");
+        let layout = two_releases(&dir);
         switch(&layout, "1.0.0").unwrap();
         let facade = fs::read(&layout.command).unwrap();
         let bridge_in_use = fs::OpenOptions::new()

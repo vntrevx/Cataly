@@ -20,9 +20,10 @@ use serde_json::Value;
 use super::Hub;
 use super::owner::{self, CHILD_ENV};
 use crate::config::Language;
-use crate::jobs::update::{AUTO_HEAD, report_auto};
+use crate::jobs::update::report_auto;
 use crate::sys::command::{self, CommandError, Exit, Finished, KILL_GRACE, Output, PASS_ENV, Spec};
 use crate::sys::install::Layout;
+use crate::sys::install::attempt::{self, Request};
 use crate::sys::package::{MANAGER_ENV, Package, check_env_value, mask_output};
 use crate::sys::release::RELEASE_KEY_ENV;
 use crate::sys::{lock, now_ms};
@@ -129,13 +130,15 @@ pub(crate) async fn install(hub: &Arc<Hub>, input: &Value) -> Result<String, Str
                 word.tag(),
                 word.text
             );
-            run(&head, &plan, None).await
+            run(&head, plan, Request::Owner(word.tag()), None).await
         } else {
-            Ended::NoReply
+            Some(Ended::NoReply)
         };
         hub.ending.clear();
-        let ended = ended.words(hub.config().hub.language);
-        owner::record(&hub, "update.install", &word, &ended, true).await;
+        if let Some(ended) = ended {
+            let ended = ended.words(hub.config().hub.language);
+            owner::record(&hub, "update.install", &word, &ended, true).await;
+        }
     });
     Ok(said)
 }
@@ -151,13 +154,15 @@ pub(crate) fn auto(hub: &Arc<Hub>, latest: &str) -> Result<(), String> {
     let plan = claim(hub, format!("an automatic update to {latest}"), true)?;
     // Pin the checked release. A second "latest" lookup could select a rolled-back version.
     let tag = format!("v{latest}");
-    let head = format!("{AUTO_HEAD}{latest}: cataly update --tag {tag}\n");
+    let head = format!("update started by [update] auto for {latest}: cataly update --tag {tag}\n");
     let (hub, latest) = (Arc::clone(hub), latest.to_string());
     crate::sys::spawn_detached(async move {
-        let ended = run(&head, &plan, Some(&tag)).await;
+        let ended = run(&head, plan, Request::Auto(latest.clone()), Some(&tag)).await;
         hub.ending.clear();
-        let result = ended.words(hub.config().hub.language);
-        report_auto(&hub.jobs, &latest, &result).await;
+        if let Some(ended) = ended {
+            let result = ended.words(hub.config().hub.language);
+            report_auto(&hub.jobs, &latest, &result).await;
+        }
     });
     Ok(())
 }
@@ -265,30 +270,57 @@ impl Ended {
     }
 }
 
-/// Runs the update to its end after the log's first line `head`, and says how it ended; reached
-/// only while this hub still runs.
-async fn run(head: &str, plan: &Plan, tag: Option<&str>) -> Ended {
-    #[cfg(unix)]
-    let executable = crate::sys::install::running_exe();
-    #[cfg(windows)]
-    let executable = crate::sys::install::restart_exe();
-    let exe = match executable {
+/// A live hub reports launch failures and ordinary exits. Only the release task reports
+/// failed switches, even if the hub happened to stay up.
+async fn run(head: &str, mut plan: Plan, request: Request, tag: Option<&str>) -> Option<Ended> {
+    let exe = match crate::sys::install::restart_exe() {
         Ok(exe) => exe,
-        Err(e) => return Ended::NotStarted(e),
+        Err(e) => return Some(Ended::NotStarted(e)),
     };
     if let Err(e) = crate::sys::fs::start_private_log(&plan.log, head.as_bytes()) {
-        return Ended::NotStarted(e.to_string());
+        return Some(Ended::NotStarted(e.to_string()));
     }
+    let id = match attempt::start(&plan.log, request) {
+        Ok(id) => id,
+        Err(e) => return Some(Ended::NotStarted(e)),
+    };
+    let receipt = attempt::directory(&plan.log).join(format!("{id}.json"));
+    plan.env.push((attempt::ENV, id.into()));
     let ended = if plan.service {
         let units = Units::system(&plan.runtime, plan.lock.as_deref());
         systemd(&exe, &plan.log, &plan.env, plan.package, tag, &units).await
     } else {
         plain(&exe, &plan.log, &plan.env, plan.package, tag).await
     };
-    match ended {
+    match attempt::read(&receipt) {
+        Ok(Some(a))
+            if a.result
+                .as_ref()
+                .and_then(attempt::Completion::failure)
+                .is_some() =>
+        {
+            return None;
+        }
+        // The release task may already have committed and removed the receipt.
+        Ok(None) => {
+            if let Ok(code) | Err(Ended::Failed(code, _)) = ended
+                && let Ok(status) = u8::try_from(code)
+                && attempt::Completion::from_status(status, "")
+                    .failure()
+                    .is_some()
+            {
+                return None;
+            }
+        }
+        Ok(Some(_)) if !matches!(ended, Err(Ended::Unseen(_) | Ended::NoEnd(_))) => {
+            let _ = std::fs::remove_file(receipt);
+        }
+        _ => {}
+    }
+    Some(match ended {
         Ok(code) => Ended::KeptRunning(code, last_line(&plan.log, &plan.env, plan.package)),
         Err(e) => e,
-    }
+    })
 }
 
 fn package_setting(name: &str) -> bool {

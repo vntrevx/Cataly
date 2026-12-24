@@ -39,6 +39,64 @@ fn a_missing_goal_does_not_block_recovery_or_lose_the_live_session() {
     hub.stop();
 }
 
+/// Crash boundary after the pin and continuation committed together, before the watch sent them.
+#[test]
+fn a_committed_model_continuation_wakes_the_exact_session_once_without_a_goal() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    open(&hub, "switch", &json!({"brief":"initial briefing"}));
+    let before = record(&hub, "switch");
+    hub.stop();
+    let id = before["session_id"].as_str().unwrap();
+    std::fs::remove_file(data(&hub).join(format!("goal-{id}"))).unwrap();
+    db(&hub)
+        .execute_batch(
+            "UPDATE lanes SET record=json_set(record, '$.model', 'fake/second') WHERE key='switch';
+             INSERT INTO inbox(target,sender,text,urgent,owner,state,created_ms,updated_ms) VALUES
+                ('switch','lead','prior follow-up',1,0,'pending',unixepoch()*1000,unixepoch()*1000),
+                ('switch','lead','continue interrupted work',1,0,'pending',unixepoch()*1000,unixepoch()*1000);",
+        )
+        .unwrap();
+
+    for _ in 0..2 {
+        start(&mut hub);
+        hub.until(WAIT, || {
+            hub.json(&["status", "--json"])["resumed"]
+                .is_object()
+                .then_some(())
+        });
+        let after = record(&hub, "switch");
+        assert_eq!(after["live"], true);
+        for field in ["session_id", "session_file", "run_id"] {
+            assert_eq!(after[field], before[field]);
+        }
+        assert_eq!(after["model"], "fake/second");
+        assert!(after["pending_model"].is_null());
+        let conn = db(&hub);
+        hub.until(WAIT, || {
+            let delivered: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM inbox WHERE target='switch' AND state='delivered'
+                     AND text IN ('prior follow-up', 'continue interrupted work')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (delivered == 2).then_some(())
+        });
+        hub.stop();
+    }
+    let prompts = std::fs::read_to_string(data(&hub).join("prompts")).unwrap();
+    for text in [
+        "initial briefing",
+        "prior follow-up",
+        "continue interrupted work",
+    ] {
+        assert_eq!(prompts.matches(text).count(), 1, "{prompts}");
+    }
+    assert!(prompts.find("prior follow-up") < prompts.find("continue interrupted work"));
+}
+
 #[test]
 fn restoring_the_bridge_resumes_only_the_waiting_run_without_another_kickoff() {
     let (mut hub, _) = lane_hub("");
@@ -89,6 +147,198 @@ fn restoring_the_bridge_resumes_only_the_waiting_run_without_another_kickoff() {
 }
 
 #[test]
+fn a_lane_waiting_for_a_lease_does_not_block_other_lanes() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    open(&hub, "alpha", &json!({"brief": "first kickoff"}));
+    open(&hub, "beta", &json!({}));
+    let first = record(&hub, "alpha");
+    let second = record(&hub, "beta");
+    hub.stop();
+    let id = &first["session_id"];
+    let unknown = format!(r#"{{"held":[],"unknown":[{id}]}}"#);
+    hub.fixture("omp", "lease.json", Some(&unknown));
+    start(&mut hub);
+    hub.until(WAIT, || {
+        let pending = record(&hub, "alpha");
+        let ready = record(&hub, "beta");
+        (pending["live"] == false
+            && pending["lost"].as_str()?.contains("lease is unknown")
+            && ready["live"] == true
+            && ready["session_id"] == second["session_id"]
+            && hub.json(&["status", "--json"])["resumed"].is_object())
+        .then_some(())
+    });
+    hub.fixture("omp", "lease.json", None);
+    hub.until(WAIT, || {
+        let rec = record(&hub, "alpha");
+        (rec["live"] == true && rec["session_id"] == *id && rec["run_id"] == first["run_id"])
+            .then_some(())
+    });
+    let prompts = std::fs::read_to_string(data(&hub).join("prompts")).unwrap();
+    assert_eq!(prompts.matches("first kickoff").count(), 1);
+    hub.stop();
+}
+
+#[test]
+fn a_stalled_start_does_not_block_a_siblings_lease_retry() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    open(&hub, "alpha", &json!({}));
+    open(&hub, "beta", &json!({"brief": "beta kickoff"}));
+    let before = record(&hub, "beta");
+    hub.stop();
+
+    // Only alpha can launch until beta's lease clears. Its process stalls before hello.
+    let id = &before["session_id"];
+    hub.fixture("omp", "slow-resume", Some(""));
+    hub.fixture(
+        "omp",
+        "lease.json",
+        Some(&format!(r#"{{"held":[],"unknown":[{id}]}}"#)),
+    );
+    start(&mut hub);
+    hub.until(WAIT, || {
+        (data(&hub).join("slow-resume.used").exists()
+            && record(&hub, "beta")["lost"]
+                .as_str()?
+                .contains("lease is unknown"))
+        .then_some(())
+    });
+    hub.fixture("omp", "lease.json", None);
+    let after = hub.until(WAIT, || {
+        let rec = record(&hub, "beta");
+        (rec["live"] == true && rec["lost"].is_null() && goal(&hub, id) == "active").then_some(rec)
+    });
+    for field in ["session_id", "session_file", "run_id"] {
+        assert_eq!(after[field], before[field]);
+    }
+    assert_eq!(record(&hub, "alpha")["live"], false);
+    assert!(hub.json(&["status", "--json"])["resumed"].is_null());
+    lane(
+        &hub,
+        "stop",
+        &json!({"key": "alpha", "reason": "park while recovering"}),
+    )
+    .unwrap();
+    hub.until(WAIT, || {
+        (hub.json(&["status", "--json"])["resumed"]["lanes"] == 1).then_some(())
+    });
+    assert_eq!(record(&hub, "alpha")["state"], "closed");
+    let prompts = std::fs::read_to_string(data(&hub).join("prompts")).unwrap();
+    assert_eq!(prompts.matches("beta kickoff").count(), 1);
+    let launches = std::fs::read_to_string(data(&hub).join("launch")).unwrap();
+    assert_eq!(launches.matches(id.as_str().unwrap()).count(), 2);
+    hub.stop();
+}
+
+#[test]
+fn a_pending_reopen_with_a_different_episode_stays_visible_and_does_not_launch() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    open(&hub, "mismatch", &json!({}));
+    let before = record(&hub, "mismatch");
+    hub.stop();
+    let conn = db(&hub);
+    conn.execute(
+        "INSERT INTO startup_episodes(target,session_id,started_ms,deadline_ms,state) \
+         VALUES ('lane:mismatch',?1,1,2,'active')",
+        [before["session_id"].as_str().unwrap()],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE lanes SET record = json_set(record, '$.pending_reopen', json(?1)) \
+         WHERE key = 'mismatch'",
+        [r#"{"episode_ms":3,"note":null,"step":"run_committed"}"#],
+    )
+    .unwrap();
+    start(&mut hub);
+    let refused = hub.until(WAIT, || {
+        let rec = record(&hub, "mismatch");
+        rec["lost"]
+            .as_str()?
+            .contains("different or missing recovery episode")
+            .then_some(rec)
+    });
+    assert_eq!(refused["live"], false);
+    assert_eq!(refused["run_id"], before["run_id"]);
+    assert_eq!(
+        stored_record(&hub, "mismatch")["pending_reopen"]["episode_ms"],
+        3
+    );
+    let launches = std::fs::read_to_string(data(&hub).join("launch")).unwrap();
+    assert_eq!(
+        launches
+            .matches(before["session_id"].as_str().unwrap())
+            .count(),
+        1
+    );
+    hub.stop();
+}
+
+#[test]
+fn an_exited_local_child_rechecks_an_unknown_lease_and_resumes_once() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    open(&hub, "resume", &json!({"brief": "local kickoff"}));
+    let before = record(&hub, "resume");
+    let id = &before["session_id"];
+    let unknown = format!(r#"{{"held":[],"unknown":[{id}]}}"#);
+    hub.fixture("omp", "lease-once.json", Some(&unknown));
+    assert!(
+        Command::new("kill")
+            .args(["-KILL", &before["pid"].to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let after = hub.until(WAIT, || {
+        let rec = record(&hub, "resume");
+        (rec["live"] == true && rec["pid"] != before["pid"]).then_some(rec)
+    });
+    for field in ["session_id", "session_file", "run_id"] {
+        assert_eq!(after[field], before[field]);
+    }
+    let prompts = std::fs::read_to_string(data(&hub).join("prompts")).unwrap();
+    assert_eq!(prompts.matches("local kickoff").count(), 1);
+    hub.stop();
+}
+
+#[test]
+fn a_local_exit_waiting_for_the_cap_stays_recovering_until_stopped() {
+    let (mut hub, _) = lane_hub("[sessions]\ncap = 1\n");
+    start(&mut hub);
+    open(&hub, "alpha", &json!({}));
+    let before = record(&hub, "alpha");
+    assert!(
+        Command::new("kill")
+            .args(["-KILL", &before["pid"].to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    hub.until(WAIT, || {
+        (record(&hub, "alpha")["recovering"] == true).then_some(())
+    });
+    open(&hub, "beta", &json!({}));
+    let waiting = hub.until(WAIT, || {
+        let row = record(&hub, "alpha");
+        row["lost"].as_str()?.contains("session cap").then_some(row)
+    });
+    assert_eq!(waiting["run_id"], before["run_id"]);
+    assert_eq!(waiting["recovering"], true);
+    assert_eq!(waiting["agent"], "recovering");
+    assert!(waiting["continue_with"].is_null());
+    lane(&hub, "stop", &json!({"key":"alpha"})).unwrap();
+    lane(&hub, "stop", &json!({"key":"beta"})).unwrap();
+    let stopped = record(&hub, "alpha");
+    assert_eq!(stopped["state"], "closed");
+    assert_eq!(stopped["recovering"], false);
+    assert_eq!(stopped["continue_with"], "reopen");
+    assert!(hub.stop().success());
+}
+
+#[test]
 fn legacy_lane_resumes_without_a_startup_journal() {
     let (mut hub, _) = lane_hub("");
     start(&mut hub);
@@ -115,10 +365,10 @@ fn shutdown_during_recovery_leaves_the_episode_resumable() {
     open(&hub, "interrupted", &json!({}));
     let before = record(&hub, "interrupted");
     hub.stop();
-    stall_resumes(&hub);
+    hub.fixture("omp", "slow-resume", Some(""));
     start(&mut hub);
     hub.until(WAIT, || {
-        data(&hub).join("resume-started").exists().then_some(())
+        data(&hub).join("slow-resume.used").exists().then_some(())
     });
     let deadline: i64 = db(&hub)
         .query_row(
@@ -136,7 +386,6 @@ fn shutdown_during_recovery_leaves_the_episode_resumable() {
         )
         .unwrap();
     assert_eq!(episode, ("active".into(), deadline));
-    std::fs::rename(hub.root.join("bin/omp-real"), hub.root.join("bin/omp")).unwrap();
     start(&mut hub);
     let after = hub.until(WAIT, || {
         let rec = record(&hub, "interrupted");
@@ -162,10 +411,10 @@ fn an_interrupted_recovery_found_past_its_window_resumes_in_a_fresh_episode() {
     open(&hub, "late", &json!({}));
     let before = record(&hub, "late");
     hub.stop();
-    stall_resumes(&hub);
+    hub.fixture("omp", "slow-resume", Some(""));
     start(&mut hub);
     hub.until(WAIT, || {
-        data(&hub).join("resume-started").exists().then_some(())
+        data(&hub).join("slow-resume.used").exists().then_some(())
     });
     hub.stop();
     let aged = db(&hub)
@@ -176,7 +425,6 @@ fn an_interrupted_recovery_found_past_its_window_resumes_in_a_fresh_episode() {
         )
         .unwrap();
     assert_eq!(aged, 1);
-    std::fs::rename(hub.root.join("bin/omp-real"), hub.root.join("bin/omp")).unwrap();
     start(&mut hub);
     let after = hub.until(WAIT, || {
         let rec = record(&hub, "late");
@@ -251,11 +499,11 @@ fn a_reopen_on_another_model_ends_its_episode_and_a_later_exit_recovers() {
     assert!(status.success());
     let lost = hub.until(WAIT, || {
         let rec = record(&hub, "fenced");
-        (!rec["lost"].is_null()).then_some(rec)
+        (!rec["lost"].is_null() && rec["recovering"] == true).then_some(rec)
     });
     assert_eq!(lost["state"], "running", "{lost}");
     assert_eq!(lost["live"], false, "{lost}");
-    assert_eq!(lost["continue_with"], "reopen", "{lost}");
+    assert!(lost["continue_with"].is_null(), "{lost}");
     hub.stop();
     // Four minutes into that window: one minute left, less than an attempt and its cleanup. The
     // start time stays, since the pending reopen names its episode by it.
@@ -288,17 +536,45 @@ fn a_reopen_on_another_model_ends_its_episode_and_a_later_exit_recovers() {
 
 #[test]
 fn held_recovery_keeps_its_first_reason_without_starting_or_alerting_again() {
-    let (mut hub, _) = lane_hub("");
+    let (mut hub, work) = lane_hub("");
+    let repo = pushed_repo(&work);
+    let tree = work.join("held-tree");
     start(&mut hub);
-    open(&hub, "held", &json!({}));
-    stall_resumes(&hub);
-    std::fs::write(hub.root.join("bin/omp"),
-        "#!/bin/sh\nfor arg do\n case \"$arg\" in --resume=*) exit 1;; esac\ndone\nexec \"$(dirname \"$0\")/omp-real\" \"$@\"\n").unwrap();
+    open(
+        &hub,
+        "held",
+        &json!({"cwd":repo,"worktree":{"path":tree,"branch":"held","base":"HEAD"}}),
+    );
+    let original = record(&hub, "held");
+    std::fs::write(tree.join("ignored.txt"), "irreplaceable").unwrap();
     lane(&hub, "stop", &json!({"key":"held", "reason":"test"})).unwrap();
+    // A process exiting before ready is a rejection, not a slow start. Restoring the
+    // executable's capability must not retry that rejection without an owner request.
+    hub.fixture("omp", "rpc", None);
     lane(&hub, "reopen", &json!({"key":"held"})).unwrap();
+    hub.fixture("omp", "rpc", Some(""));
     let before = record(&hub, "held");
     assert_eq!(before["state"], "held");
     assert_eq!(before["live"], false);
+    assert_eq!(before["recovering"], false);
+    assert_eq!(before["continue_with"], "reopen");
+    assert!(
+        before["lost"].as_str().unwrap().contains("Rejected"),
+        "{before}"
+    );
+    assert!(
+        before["status"]
+            .as_str()
+            .unwrap()
+            .contains("start failed; work retained")
+    );
+    assert_eq!(
+        stored_record(&hub, "held")["startup_cleanup"],
+        "local_reaped"
+    );
+    assert_recovery_identity(&original, &before);
+    assert_eq!(before["run_id"], original["run_id"]);
+    assert_eq!(goal(&hub, &original["session_id"]), "paused");
     let alerts = hub.until(WAIT, || {
         let alerts = events_of(&hub, "work.alert");
         (!alerts.is_empty()).then_some(alerts)
@@ -319,6 +595,14 @@ fn held_recovery_keeps_its_first_reason_without_starting_or_alerting_again() {
         "no new startup attempt"
     );
     assert_eq!(after["pid"], before["pid"]);
+    assert_recovery_identity(&original, &after);
+    assert_eq!(after["worktrees"], json!([tree]));
+    assert_eq!(
+        std::fs::read(tree.join("ignored.txt")).unwrap(),
+        b"irreplaceable"
+    );
+    assert_eq!(reopen::reopen_count(&hub, "held"), 0);
+    assert_eq!(reopen::prompt_count(&hub, "Do the work."), 1);
     assert_eq!(events_of(&hub, "work.alert"), alerts);
     hub.stop();
 }
@@ -389,12 +673,11 @@ fn refused_reopen_leaves_closed_and_parked_lanes_unchanged() {
         assert_eq!(record(&hub, "closed"), before);
         std::fs::write(file, contents).unwrap();
         hub.stop();
-        stall_resumes(&hub);
         start(&mut hub);
         // A new lane completes startup after recover() inspected the retained closed record.
         open(&hub, "witness", &json!({}));
         assert_eq!(record(&hub, "closed"), before);
-        assert!(!data(&hub).join("resume-started").exists());
+        assert!(!data(&hub).join("resume-pids").exists());
         hub.stop();
     }
 }

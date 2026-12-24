@@ -3,8 +3,10 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
 
 use super::Lanes;
 use crate::host::{Control as _, Runtime};
@@ -16,6 +18,9 @@ pub(super) struct Starts {
     active: Mutex<HashMap<String, (String, watch::Sender<bool>)>>,
     /// From admission (before thread creation) until the live session takes over.
     pending: Mutex<HashMap<Arc<str>, Place>>,
+    /// Keep the run visible after its deadline, through admission and any wait for a slot.
+    /// A fresh deadline supersedes the attempt still finishing in the pass.
+    scheduled: Mutex<HashMap<String, (String, Option<Instant>)>>,
     finished: Notify,
 }
 
@@ -35,6 +40,13 @@ impl Drop for Slot<'_> {
 }
 
 impl<R: Runtime> Lanes<R> {
+    /// Publish the deadline before waking the pass, including when the requester was a command.
+    pub(super) fn schedule_retry(&self, rec: &super::record::Record, delay: Duration) {
+        self.starts
+            .schedule(&rec.key, rec.run_id.clone(), Some(delay));
+        self.nudge.notify_one();
+    }
+
     /// Check and claim under one lock. A probe has no key and claims nothing. Count the
     /// union by key: an owner restart replaces a live session, and a successful start
     /// publishes its session before dropping its slot.
@@ -90,6 +102,68 @@ impl Drop for Starting<'_> {
 }
 
 impl Starts {
+    /// No delay means the run awaits admission on the next pass, not a timer.
+    pub(super) fn schedule(&self, key: &str, run: String, delay: Option<Duration>) {
+        let due = delay.map(|delay| Instant::now() + delay);
+        self.scheduled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.into(), (run, due));
+    }
+
+    /// Only an accepted manual reopen replaces the old clock. A refused command leaves it alone.
+    pub(super) fn unschedule(&self, key: &str) {
+        self.scheduled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
+    }
+
+    /// A worker change must not bypass or duplicate this run's scheduled startup retry.
+    pub(super) fn scheduled(&self, key: &str, run: &str) -> bool {
+        self.scheduled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+            .is_some_and(|(current, _)| current == run)
+    }
+
+    /// Hand due runs to the pass without losing their identity while admission is pending.
+    pub(super) fn due(&self, mut start: impl FnMut(&str, &str) -> bool) -> Option<Instant> {
+        let mut retries = self
+            .scheduled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        let mut next = None;
+        for (key, (run, deadline)) in &mut *retries {
+            if let Some(at) = *deadline
+                && at > now
+            {
+                next = Some(next.map_or(at, |other: Instant| other.min(at)));
+            } else if start(key, run) {
+                *deadline = None;
+            }
+        }
+        next
+    }
+
+    /// Never retire a newer clock, even for the same run. Tell the pass if that clock
+    /// already expired while the old task was finishing.
+    pub(super) fn retry_done(&self, key: &str, deferred: bool) -> bool {
+        let mut retries = self
+            .scheduled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, Some(at))) = retries.get(key) {
+            return *at <= Instant::now();
+        }
+        if !deferred {
+            retries.remove(key);
+        }
+        false
+    }
+
     pub(super) fn enter(
         &self,
         key: &str,

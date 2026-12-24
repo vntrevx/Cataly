@@ -216,14 +216,6 @@ pub(crate) fn parse<T: DeserializeOwned>(input: &Value) -> Result<T, String> {
     serde_json::from_value(value).map_err(|e| e.to_string())
 }
 
-/// `superkit.set` has one global scope: a call naming any other field is refused.
-#[derive(Debug, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SuperkitInput {
-    pub(crate) enabled: bool,
-    pub(crate) message: String,
-}
-
 /// The `checks` item: one completion signal; `kind` fixes which fields apply.
 pub(crate) const CHECK_FIELDS: &[Prop] = &[
     Prop {
@@ -307,9 +299,10 @@ pub(crate) const SIGNAL_KINDS: &[&str] = &["command", "owner"];
 
 /// Declares the parameters: name, JSON type, description, tools, and whether it is required.
 macro_rules! params {
-    ($($(#[$doc:meta])* $const:ident: $key:literal, $ty:expr, $about:literal, [$($tool:ident),*], $req:literal;)*) => {
+    ($($(#[$doc:meta])* $const:ident: $key:literal, $ty:expr, $about:literal, [$($tool:ident),*], $req:literal $(, $feature:literal)?;)*) => {
         $(
             $(#[$doc])*
+            $(#[cfg(feature = $feature)])?
             pub(crate) const $const: Param = Param {
                 name: $key,
                 ty: $ty,
@@ -320,11 +313,11 @@ macro_rules! params {
         )*
 
         /// Every parameter of both tools, in declaration order.
-        pub(crate) const PARAMS: &[&Param] = &[$(&$const),*];
+        pub(crate) const PARAMS: &[&Param] = &[$( $(#[cfg(feature = $feature)])? &$const ),*];
 
         /// Every parameter by the name the operations call it, for the tests that walk them.
         #[cfg(test)]
-        pub(crate) const BY_NAME: &[(&str, &Param)] = &[$((stringify!($const), &$const)),*];
+        pub(crate) const BY_NAME: &[(&str, &Param)] = &[$( $(#[cfg(feature = $feature)])? (stringify!($const), &$const) ),*];
     };
 }
 
@@ -345,22 +338,24 @@ params! {
     /// The text of the operation.
     TEXT: "text", Type::Text, "the report or answer text; timer.set: the note handed back when it fires; decision.open: a short summary of what the owner must decide", [Lead, Lane], false;
     /// Another room to answer in.
-    ROOM: "room", Type::Text, "answer: Discord channel or thread ID without the discord: prefix, or Telegram chat[:topic]; omit on Slack; relay.recover: the held room as <relay>:<id>; phone.call: where you asked the question; decision.open: discord:<room> where you asked it, if not the message's room", [Lead], false;
+    ROOM: "room", Type::Text, "answer: Discord channel or thread ID without the discord: prefix, or Telegram chat[:topic]; omit on Slack; relay.recover: the held room as <relay>:<id>; decision.open: discord:<room> where you asked it, if not the message's room", [Lead], false;
     /// Files posted as Discord attachments.
     ATTACH: "attach", Type::Texts, "files to show as Discord attachments (images inline): at most 10, 24 MiB together; relative to your working directory", [Lead, Lane], false;
     /// A message ID.
-    MESSAGE: "message", Type::Text, "the owner's message as received (discord:<room>/<message>), or the announcing message ID; decision.open: an existing Discord message to link; decision.close: the original Discord owner message that settles it", [Lead], false;
+    MESSAGE: "message", Type::Text, "the owner's message as received (discord:<room>/<message>), or the announcing message ID; work.model: his original switch request; op model: his direct switch request in this thread; decision.open: an existing Discord message to link; decision.close: the original Discord owner message that settles it", [Lead, Lane], false;
     FOLLOW_UP: "follow_up", Type::Text, "hub.restart: the one check or report the owner asked for after restart", [Lead], false;
     /// Why.
-    REASON: "reason", Type::Text, "why; phone.call with urgent: what is lost by waiting; timer.cancel: why a timer that answers an owner message goes while nothing was posted there since it was set", [Lead], false;
+    REASON: "reason", Type::Text, "why; timer.cancel: why a timer that answers an owner message goes while nothing was posted there since it was set", [Lead], false;
     /// A name or Discord category ID.
     NAME: "name", Type::Text, "a job, timer, integration or worker name; persona.set: Cataly's name; category.set or category.clear: exact category name or decimal ID", [Lead], false;
-    /// When a one-shot timer fires.
-    AT: "at", Type::Text, "timer.set: an instant with its offset (2026-12-06T09:00:00+09:00) or a delay from now (20m, 1h30m, 2d)", [Lead], false;
+    /// A one-shot timer or follow-up deadline.
+    AT: "at", Type::Text, "timer.set or promise.set: an instant with its offset (2026-12-06T09:00:00+09:00) or a delay (20m, 1h30m)", [Lead], false;
+    /// The period of a follow-up.
+    EVERY: "every", Type::Text, "promise.set: the interval between updates, 5m to 12h", [Lead], false;
     /// A repeating timer's schedule.
     CRON: "cron", Type::Text, "timer.set: five-field cron expression of a repeating timer; with zone", [Lead], false;
     /// The time zone of a cron timer.
-    ZONE: "zone", Type::Text, "timer.set: the IANA time zone of cron, such as Asia/Seoul; phone.setup: the zone of the call hours; phone.call: the zone of the person called when abroad", [Lead], false;
+    ZONE: "zone", Type::Text, "timer.set: the IANA time zone of cron, such as Asia/Seoul", [Lead], false;
     /// A job's command.
     ARGV: "argv", Type::Texts, "the command and its arguments, run without a shell", [Lead], false;
     /// A line filter.
@@ -376,7 +371,7 @@ params! {
     /// Where the digest starts.
     SINCE: "since", Type::Text, "ISO instant the digest starts at", [Lead], false;
     /// The work session's key.
-    KEY: "key", Type::Text, "the work session's key; decision.open and decision.close: the decision's key", [Lead], false;
+    KEY: "key", Type::Text, "the work session's key (omit in its own thread); decision.open and decision.close: the decision's key", [Lead, Lane], false;
     /// The request, from callers before 0.2.11.
     REQUEST: "request", Type::Text, "deprecated for one version: give origin instead", [Lead], false;
     /// A request file, from callers before 0.2.11.
@@ -390,7 +385,9 @@ params! {
     /// The working directory.
     CWD: "cwd", Type::Text, "the working directory", [Lead], false;
     /// The model.
-    MODEL: "model", Type::Text, "model provider/id; category.set also accepts a unique model ID", [Lead], false;
+    MODEL: "model", Type::Text, "work.models or models: optional search; work.model or model: exact provider/id[:effort], unique hint[:effort] or :effort for the live model; work.open: exact provider/id[:effort]; category.list: substring filter; category.set also accepts a unique model ID", [Lead, Lane], false;
+    /// Whether to interrupt the current turn for a requested model change.
+    IMMEDIATE: "immediate", Type::Flag, "work.model or model: true only for the owner's explicit request to interrupt and switch now; omit for next turn or future conditions", [Lead, Lane], false;
     /// The owner's message a work session comes from; its words start the session.
     ORIGIN: "origin", Type::Text, "the owner's Discord, Telegram or Slack message the work comes from: his words start the session", [Lead], false;
     /// A read-only work session.
@@ -446,46 +443,46 @@ params! {
     /// Resolve the worker through Tailscale.
     TAILSCALE: "tailscale", Type::Flag, "worker.add: resolve the host with tailscale ip", [Lead], false;
     /// A phone call's question.
-    QUESTION: "question", Type::Text, "phone.call: the question and the few facts Cataly needs on the phone", [Lead], false;
+    QUESTION: "question", Type::Text, "phone.call: the question and the few facts Cataly needs on the phone", [Lead], false, "phone";
     /// Someone else's number, for a call on the owner's request.
-    NUMBER: "number", Type::Text, "phone.call: someone else's number, matching the cited owner's APPROVE PHONE message and exact purpose in question", [Lead], false;
+    NUMBER: "number", Type::Text, "phone.call: someone else's number, matching the cited owner's APPROVE PHONE message and exact purpose in question", [Lead], false, "phone";
     /// A phone call's options.
-    OPTIONS: "options", Type::Texts, "phone.call: numbered options such as \"1 ship now\", at most 9", [Lead], false;
+    OPTIONS: "options", Type::Texts, "phone.call: numbered options such as \"1 ship now\", at most 9", [Lead], false, "phone";
     /// An urgent call in avoid hours.
-    URGENT: "urgent", Type::Flag, "phone.call: truly urgent; needs reason (what is lost by waiting)", [Lead], false;
+    URGENT: "urgent", Type::Flag, "phone.call: truly urgent; needs reason (what is lost by waiting)", [Lead], false, "phone";
     /// The phone carrier.
-    PROVIDER: "provider", Type::Text, "phone.setup: the carrier, twilio or koreaaitel (한국AI통신, Korean 070 numbers)", [Lead], false;
+    PROVIDER: "provider", Type::Text, "phone.setup: the carrier, twilio or koreaaitel (한국AI통신, Korean 070 numbers)", [Lead], false, "phone";
     /// 한국AI통신's account ID.
-    ACCOUNT_ID: "account_id", Type::Text, "phone.setup: the 한국AI통신 Account ID (console, Developer, API keys)", [Lead], false;
+    ACCOUNT_ID: "account_id", Type::Text, "phone.setup: the 한국AI통신 Account ID (console, Developer, API keys)", [Lead], false, "phone";
     /// 한국AI통신's API key.
-    API_KEY: "api_key", Type::Text, "phone.setup: the 한국AI통신 API key", [Lead], false;
+    API_KEY: "api_key", Type::Text, "phone.setup: the 한국AI통신 API key", [Lead], false, "phone";
     /// Twilio's account SID.
-    ACCOUNT_SID: "account_sid", Type::Text, "phone.setup: the Twilio Account SID (AC…)", [Lead], false;
+    ACCOUNT_SID: "account_sid", Type::Text, "phone.setup: the Twilio Account SID (AC…)", [Lead], false, "phone";
     /// Twilio's auth token.
-    AUTH_TOKEN: "auth_token", Type::Text, "phone.setup: the Twilio Auth Token", [Lead], false;
+    AUTH_TOKEN: "auth_token", Type::Text, "phone.setup: the Twilio Auth Token", [Lead], false, "phone";
     /// The `OpenAI` key of phone calls.
-    OPENAI_KEY: "openai_key", Type::Text, "phone.setup: the OpenAI API key (sk-…)", [Lead], false;
+    OPENAI_KEY: "openai_key", Type::Text, "phone.setup: the OpenAI API key (sk-…)", [Lead], false, "phone";
     /// The owner's phone.
-    TO: "to", Type::Text, "phone.setup: the owner's phone number with its country code", [Lead], false;
+    TO: "to", Type::Text, "phone.setup: the owner's phone number with its country code", [Lead], false, "phone";
     /// The Twilio number.
-    FROM: "from", Type::Text, "phone.setup: the carrier number Cataly calls from (Twilio number or 한국AI통신 070)", [Lead], false;
+    FROM: "from", Type::Text, "phone.setup: the carrier number Cataly calls from (Twilio number or 한국AI통신 070)", [Lead], false, "phone";
     /// Hours Cataly may call.
-    CALL_HOURS: "call_hours", Type::Texts, "phone.setup: windows Cataly may call, such as \"mon-fri 09:00-21:00\"", [Lead], false;
+    CALL_HOURS: "call_hours", Type::Texts, "phone.setup: windows Cataly may call, such as \"mon-fri 09:00-21:00\"", [Lead], false, "phone";
     /// Hours to avoid.
-    AVOID_HOURS: "avoid_hours", Type::Texts, "phone.setup: windows only for truly urgent calls", [Lead], false;
+    AVOID_HOURS: "avoid_hours", Type::Texts, "phone.setup: windows only for truly urgent calls", [Lead], false, "phone";
     /// Hours never to call.
-    NEVER_HOURS: "never_hours", Type::Texts, "phone.setup: windows Cataly never calls", [Lead], false;
+    NEVER_HOURS: "never_hours", Type::Texts, "phone.setup: windows Cataly never calls", [Lead], false, "phone";
     /// How long a question waits before the call.
-    ESCALATE_AFTER: "escalate_after", Type::Text, "phone.setup: how long a channel question waits before the call (30m, 1h, 0s)", [Lead], false;
+    ESCALATE_AFTER: "escalate_after", Type::Text, "phone.setup: how long a channel question waits before the call (30m, 1h, 0s)", [Lead], false, "phone";
     /// When to call.
-    CALL_FOR: "call_for", Type::Texts, "phone.setup: the owner's own lines for when to call", [Lead], false;
+    CALL_FOR: "call_for", Type::Texts, "phone.setup: the owner's own lines for when to call", [Lead], false, "phone";
     /// When never to call.
-    SKIP_FOR: "skip_for", Type::Texts, "phone.setup: the owner's own lines for what never makes a call", [Lead], false;
-    INBOUND: "inbound", Type::Flag, "phone.setup: 한국AI통신 only: keep the number's line and answer the owner's calls to Cataly", [Lead], false;
+    SKIP_FOR: "skip_for", Type::Texts, "phone.setup: the owner's own lines for what never makes a call", [Lead], false, "phone";
+    INBOUND: "inbound", Type::Flag, "phone.setup: 한국AI통신 only: keep the number's line and answer the owner's calls to Cataly", [Lead], false, "phone";
     /// A saved reset.
     RESET: "reset", Type::Text, "omp.reset: the saved reset to spend, <provider>/<credential id> as listed", [Lead], false;
-    /// An explicit on/off setting.
-    ENABLED: "enabled", Type::Flag, "phone.setup: turn phone calls on or off; superkit.set: load or omit managed Superkit on future Cataly-hosted OMP starts", [Lead], false;
+    /// Enable or disable phone calls.
+    ENABLED: "enabled", Type::Flag, "phone.setup: turn phone calls on or off", [Lead], false, "phone";
 }
 
 /// The `parameters` object of one tool's schema.
@@ -551,6 +548,7 @@ mod tests {
         "src/hub/updater.rs",
         "src/lanes/board.rs",
         "src/lanes/mod.rs",
+        "src/lanes/model.rs",
         "src/lanes/oversight.rs",
         "src/lanes/queue.rs",
         "src/lanes/remote.rs",
@@ -950,6 +948,9 @@ mod tests {
             let Some(found) = index.iter().find(|f| f.key() == key) else {
                 panic!("{tool:?}: no function {} in {}", key.1, key.0);
             };
+            if !cfg!(feature = "phone") && found.file == "src/hub/phone.rs" {
+                continue;
+            }
             for callee in scan(found.file, &found.body, &mut reads) {
                 let candidates: Vec<&Func> = index
                     .iter()
@@ -1017,13 +1018,6 @@ mod tests {
                         .map(|f| (f.clone(), param_for(tool, f).ty()))
                         .collect()
                 }
-                "SuperkitInput" => serde_fields::<SuperkitInput>("SuperkitInput")
-                    .into_iter()
-                    .map(|field| {
-                        let ty = param_for(tool, &field).ty();
-                        (field, ty)
-                    })
-                    .collect(),
                 other => panic!(
                     "{other} is parsed from a tool input but the test does not know its fields; \
                      add it to parsed_types()"
@@ -1229,10 +1223,6 @@ mod tests {
         let report = serde_fields::<crate::lanes::evidence::ReportInput>("ReportInput");
         check_struct::<crate::lanes::evidence::ReportInput>("ReportInput", &report, &|f| {
             param_for(Tool::Lane, f).ty()
-        });
-        let superkit = serde_fields::<SuperkitInput>("SuperkitInput");
-        check_struct::<SuperkitInput>("SuperkitInput", &superkit, &|f| {
-            param_for(Tool::Lead, f).ty()
         });
         let worktree = serde_fields::<crate::lanes::record::Worktree>("Worktree");
         check_props("Worktree", &worktree, WORKTREE_FIELDS);

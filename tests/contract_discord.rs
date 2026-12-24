@@ -23,6 +23,7 @@ use support::{TestHub, toml_path};
 const OWNER: &str = "400000000000000001";
 const OTHER: &str = "400000000000000002";
 const CH: &str = "600000000000000001";
+#[cfg(feature = "ops")]
 const OPS: &str = "600000000000000002";
 const WAIT: Duration = Duration::from_secs(120);
 
@@ -216,6 +217,7 @@ fn discord_requests_against_stock_omp() {
 /// A missing literal tag must not fall back to a different catalog entry. Check what OMP actually
 /// sends to the provider after each panel submission, including a valid tag on the same model.
 #[test]
+#[cfg(feature = "ops")]
 fn model_picker_requires_an_exact_catalog_id_in_stock_omp() {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
@@ -313,6 +315,7 @@ fn model_picker_requires_an_exact_catalog_id_in_stock_omp() {
 /// A model selected before the first turn must survive a restart even when stock OMP
 /// has not created a transcript yet. Assigning a category must not send a dummy prompt.
 #[test]
+#[cfg(feature = "ops")]
 fn category_assignment_starts_on_the_selected_model_in_stock_omp() {
     use support::discord::GUILD;
     use support::panel_models::{callback, original_edit};

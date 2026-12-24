@@ -8,6 +8,7 @@ rust-version = "1.100"
 license = "MIT"
 
 [workspace.dependencies]
+base64 = { version = "0.23.1", default-features = false, features = ["alloc"] }
 audiopus = { version = "0.3.0-rc.0", default-features = false, features = ["coder"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto"] }
@@ -47,6 +48,10 @@ path = "src/main.rs"
 workspace = true
 
 [features]
+# Keep ordinary local builds compatible; --no-default-features selects the core edition.
+default = ["phone", "ops"]
+phone = []
+ops = []
 # Voice calls (DESIGN 5.2, 10.1): libopus, DAVE/MLS and WebRTC link only into builds with it.
 voice = ["dep:cataly-voice", "dep:audiopus", "dep:str0m"]
 
@@ -56,6 +61,16 @@ flate2.workspace = true
 
 [dependencies]
 cataly-voice = { path = "crates/voice", optional = true }
+base64.workspace = true
+serde_urlencoded = { version = "0.7.1", default-features = false }
+# SDK wire contracts; all relays share one HTTP transport and delivery policy.
+twilight-model = { version = "0.18.0", default-features = false }
+slack-morphism = { version = "2.35.0", default-features = false }
+telers-methods = { version = "10.5.1", default-features = false, features = ["serde"] }
+telers-types = { version = "10.5.1", default-features = false, features = ["serde"] }
+# Upstream OMP v19.8.11. The unrelated crate published under this name is not OMP's SDK.
+omp-rpc = { version = "0.1.0", git = "https://github.com/can1357/oh-my-pi", rev = "6259f6795b7c0f28665ff973957047270044e850" }
+tern-sdk = { version = "1.0.2", default-features = false }
 # The fake servers in tests/voice_hub.rs need these only with voice. Cargo builds
 # unconditional dev-dependencies even when the test file is gated out.
 audiopus = { workspace = true, optional = true }
@@ -71,7 +86,7 @@ regex = { version = "1.13", default-features = false, features = ["std", "unicod
 ring = { version = "0.17.14", default-features = false }
 rusqlite = { version = "0.41.1", default-features = false, features = ["bundled", "backup", "cache"] }
 serde = { version = "1.0.229", default-features = false, features = ["std", "derive"] }
-serde_json = { version = "1.0.154", default-features = false, features = ["std"] }
+serde_json = { version = "1.0.154", default-features = false, features = ["std", "raw_value"] }
 # `io-std`: worker mode speaks its stream on stdin and stdout (docs/design/workers.md 2.2).
 tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "process", "time", "signal", "sync", "io-util", "io-std", "macros"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
@@ -144,6 +159,7 @@ jiff.opt-level = "z"
 jiff-core.opt-level = "z"
 memchr.opt-level = "z"
 miniz_oxide.opt-level = "z"
+omp-rpc.opt-level = "z"
 mio.opt-level = "z"
 regex.opt-level = "z"
 regex-automata.opt-level = "z"
@@ -157,9 +173,13 @@ sctp-proto.opt-level = "z"
 serde.opt-level = "z"
 serde_core.opt-level = "z"
 serde_json.opt-level = "z"
+slack-morphism.opt-level = "z"
 socket2.opt-level = "z"
 str0m.opt-level = "s"
 sysctl.opt-level = "z"
+telers-methods.opt-level = "z"
+telers-types.opt-level = "z"
+tern-sdk.opt-level = "z"
 tokio.opt-level = "z"
 tokio-rustls.opt-level = "z"
 tokio-tungstenite.opt-level = "z"
@@ -167,6 +187,7 @@ toml.opt-level = "z"
 toml_datetime.opt-level = "z"
 toml_parser.opt-level = "z"
 tungstenite.opt-level = "z"
+twilight-model.opt-level = "z"
 winnow.opt-level = "z"
 zip.opt-level = "z"
 zmij.opt-level = "z"

@@ -1,41 +1,33 @@
 //! Watch follow-ups from confirmed lead posts, never from pending deliveries. The durable receipt
 //! identifies the room the owner actually read, and orders follow-ups even at the same timestamp.
 
-mod judge;
-mod parse;
-mod work;
-
-use std::collections::HashSet;
-use std::fmt::Write as _;
 use std::time::Duration;
 
 use jiff::{Timestamp, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, watch};
-use tokio::task::JoinSet;
 
-use self::judge::{Disclosed, Judge};
-use self::parse::{Kind, Promise};
 use crate::config::Language;
 use crate::jobs::Jobs;
 use crate::jobs::event::{Emit, EventKind, Severity, one_line};
-use crate::log;
 use crate::store::coord::{CoordDone, CoordWrite, Doc, PROMISE};
-use crate::store::promise::{PostedPart, WorkRun};
+use crate::store::promise::{END, PostedPart, WorkRun};
 use crate::store::relay::{RelayDone, RelayWrite};
 use crate::store::{Reads, Store};
 use crate::sys::now_ms;
+
+mod legacy;
 
 const GRACE_MS: i64 = 10 * 60_000;
 const WATCH_MS: i64 = 24 * 3_600_000;
 const UNKNOWN_WAIT_MS: i64 = 3_600_000;
 const MISSED_MAX: u8 = 2;
 const CHECK: Duration = Duration::from_secs(5);
-const PAGE: u32 = 128;
-const END: &str = "promise-end";
+const EVERY_MS: std::ops::RangeInclusive<i64> = 5 * 60_000..=12 * 3_600_000;
+const AHEAD_MAX_MS: i64 = 36 * 3_600_000;
 
-// Serialize state changes, including ending a watch while a model is still reading. Do not hold
-// this across the model call or any relay post. The confirmed-post ledger has its own writer.
+// Serialize registration, cancellation and firing. Posts can still arrive during registration;
+// the writer rechecks the receipt before committing.
 static WATCH: Mutex<()> = Mutex::const_new(());
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -64,8 +56,6 @@ enum Schedule {
         told: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         run: Option<WorkRun>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        find: Option<work::Find>,
     },
 }
 
@@ -94,16 +84,13 @@ impl Kept {
         }
     }
 
-    fn new(anchor: &PostedPart, said: &str, watch: Schedule) -> Self {
-        Self {
-            anchor: anchor.clone(),
-            said: said.into(),
-            watch,
+    fn same_schedule(&self, other: &Self) -> bool {
+        match (&self.watch, &other.watch) {
+            (Schedule::By { at: a }, Schedule::By { at: b })
+            | (Schedule::Every { period: a, .. }, Schedule::Every { period: b, .. }) => a == b,
+            (Schedule::When { key, .. }, Schedule::When { key: other, .. }) => key == other,
+            _ => false,
         }
-    }
-
-    fn discovery_only(&self) -> bool {
-        matches!(&self.watch, Schedule::When { find: Some(find), .. } if find.linked())
     }
 }
 
@@ -116,17 +103,6 @@ fn origin_id(relay: &str, room: &str, message: &str) -> String {
 }
 
 async fn barrier(store: &Store, id: String, mark: i64) -> Result<(), String> {
-    let read_id = id.clone();
-    let stored = store
-        .read(move |r| r.coord(END, &read_id))
-        .await
-        .map_err(|e| e.to_string())?;
-    if stored
-        .and_then(|d| d.body.parse::<i64>().ok())
-        .is_some_and(|end| end >= mark)
-    {
-        return Ok(());
-    }
     store
         .coord(CoordWrite::Put {
             kind: END.into(),
@@ -139,48 +115,169 @@ async fn barrier(store: &Store, id: String, mark: i64) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-/// Prepares a new watch under WATCH; the writer commits it with the answer receipt and notice.
-async fn put(store: &Store, kept: &Kept) -> Result<Option<(String, String)>, String> {
-    let p = &kept.anchor;
+/// Register exactly one follow-up for the latest posted answer, not its words. Delays and
+/// periods start at the receipt, so retries don't shift the deadline.
+pub(crate) async fn set(
+    store: &Store,
+    reference: &str,
+    at: Option<&str>,
+    every: Option<&str>,
+    key: Option<&str>,
+    language: Language,
+) -> Result<String, String> {
+    let Some((relay, room, message)) = crate::hub::owner::cited(reference) else {
+        return Err("message: the owner message as <relay>:<room>/<message>".into());
+    };
+    let _guard = WATCH.lock().await;
+    let (relay, room, message) = (relay.to_owned(), room.to_owned(), message.to_owned());
+    let anchor = store
+        .read(move |r| r.promise_anchor(&relay, &room, &message))
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| {
+            format!("no fully confirmed lead answer to {reference}; post the answer first")
+        })?;
+    let watch = match (at, every, key) {
+        (Some(at), None, None) => {
+            let at = crate::hub::timers::at_ms(at, anchor.at_ms)?;
+            if at > anchor.at_ms.saturating_add(AHEAD_MAX_MS) {
+                return Err("at: at most 36h from the answer".into());
+            }
+            Schedule::By { at }
+        }
+        (None, Some(every), None) => {
+            let period = crate::config::parse_duration(every)
+                .map(crate::jobs::duration_ms)
+                .filter(|p| EVERY_MS.contains(p))
+                .ok_or("every: a duration from 5m to 12h")?;
+            Schedule::Every {
+                period,
+                due: anchor.at_ms.saturating_add(period),
+                cursor: anchor.id,
+                missed: 0,
+                key: None,
+            }
+        }
+        (None, None, Some(key)) => {
+            let key = key.to_owned();
+            let since = anchor.at_ms;
+            let (run, key) = store
+                .read(move |r| Ok((r.promise_run(&key, since)?, key)))
+                .await
+                .map_err(|e| e.to_string())?;
+            Schedule::When {
+                key: Some(key),
+                run: Some(run.ok_or("key: no such work session active since this answer")?),
+                told: false,
+            }
+        }
+        _ => return Err("give exactly one of at, every or key".into()),
+    };
+    let said = notice_label(&watch, language);
+    let kept = Kept {
+        anchor,
+        said,
+        watch,
+    };
+    register(store, kept, reference, language).await
+}
+
+fn target(r: &Reads, kept: &Kept) -> rusqlite::Result<Option<(String, Option<Doc>)>> {
     let mut id = kept.base_id();
-    // Two answers can name different lanes before either has started. Keep discovery per
-    // receipt; only the resulting lane watches replace one another.
-    if matches!(kept.watch, Schedule::When { find: Some(_), .. }) {
-        let _ = write!(id, "@{}", p.id);
-    }
-    let lane = kept.work_key().map(str::to_owned);
-    let end_id = origin_id(&p.relay, &p.room, &p.message);
+    let lane = kept.work_key();
+    let origin = origin_id(&kept.anchor.relay, &kept.anchor.room, &kept.anchor.message);
     let repeating = matches!(kept.watch, Schedule::Every { .. });
-    let mark = p.id;
-    let save = store
-        .read(move |r| {
-            let ended = |id: &str| -> rusqlite::Result<bool> {
-                Ok(r.coord(END, id)?
-                    .and_then(|d| d.body.parse::<i64>().ok())
-                    .is_some_and(|end| end >= mark))
-            };
-            if ended(&end_id)? || (repeating && ended(&id)?) {
-                return Ok(None);
+    let mark = kept.anchor.id;
+    let ended = |id: &str| -> rusqlite::Result<bool> {
+        Ok(r.coord(END, id)?
+            .and_then(|d| d.body.parse::<i64>().ok())
+            .is_some_and(|end| end >= mark))
+    };
+    if ended(&origin)? || (repeating && ended(&id)?) {
+        return Ok(None);
+    }
+    let mut old = r.coord(PROMISE, &id)?;
+    // An older work watch can live at the unsuffixed ID. Renew only the same lane.
+    if let Some(key) = lane
+        && !old.as_ref().is_some_and(|doc| {
+            serde_json::from_str::<Kept>(&doc.body).is_ok_and(|p| p.work_key() == Some(key))
+        })
+    {
+        id.push(':');
+        id.push_str(key);
+        old = r.coord(PROMISE, &id)?;
+    }
+    Ok(Some((id, old)))
+}
+
+fn registration_notice(language: Language, label: &str) -> String {
+    let heading = match language {
+        Language::Korean => "약속이 등록되었습니다",
+        Language::English => "Follow-up registered",
+    };
+    format!("{heading} · {label}")
+}
+
+async fn register(
+    store: &Store,
+    kept: Kept,
+    reference: &str,
+    language: Language,
+) -> Result<String, String> {
+    let mark = kept.anchor.id;
+    let ((id, old), kept) = store
+        .read(move |r| Ok(target(r, &kept)?.map(|slot| (slot, kept))))
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("follow-up ended; post a fresh answer first")?;
+    if let Some(doc) = old {
+        match serde_json::from_str::<Kept>(&doc.body) {
+            Ok(old) if old.anchor.id >= mark => {
+                return if old.anchor.id == mark && kept.same_schedule(&old) {
+                    Ok(format!("follow-up to {reference} already registered"))
+                } else {
+                    Err("a follow-up is already registered; post a fresh answer first".into())
+                };
             }
-            let current = |id: &str| -> rusqlite::Result<Option<Kept>> {
-                Ok(r.coord(PROMISE, id)?
-                    .and_then(|d| serde_json::from_str(&d.body).ok()))
-            };
-            let mut old = current(&id)?;
-            // A pre-upgrade watch may have no lane suffix.
-            // Replace it only for that lane; keep all other lanes independently addressable.
-            if old.as_ref().and_then(Kept::work_key) != lane.as_deref() {
-                id.push(':');
-                id.push_str(lane.as_deref().unwrap_or_default());
-                old = current(&id)?;
+            Err(_) if !replace(store, PROMISE, doc, None).await? => {
+                return Err("follow-up changed during registration".into());
             }
-            Ok(old.is_none_or(|old| old.anchor.id < mark).then_some(id))
+            _ => {}
+        }
+    }
+    let lifetime = if matches!(kept.watch, Schedule::By { .. }) {
+        AHEAD_MAX_MS
+    } else {
+        WATCH_MS
+    };
+    if now_ms().saturating_sub(kept.anchor.at_ms) >= lifetime {
+        return Err("answer too old; post a fresh answer first".into());
+    }
+    let notice = registration_notice(language, &kept.said);
+    let watch = CoordWrite::Put {
+        kind: PROMISE.into(),
+        id,
+        doc: serde_json::to_string(&kept).map_err(|e| e.to_string())?,
+        expect: None,
+    };
+    let done = store
+        .relay(RelayWrite::SetPromise {
+            anchor: kept.anchor,
+            watch,
+            notice,
         })
         .await
         .map_err(|e| e.to_string())?;
-    save.map(|id| serde_json::to_string(kept).map(|doc| (id, doc)))
-        .transpose()
-        .map_err(|e| e.to_string())
+    if done != RelayDone::PromiseSet(true) {
+        return Err(
+            "answer changed or already used for a follow-up; a fresh confirmed answer is required"
+                .into(),
+        );
+    }
+    Ok(format!(
+        "follow-up to {reference} registered · {}",
+        kept.said
+    ))
 }
 
 async fn replace(store: &Store, kind: &str, doc: Doc, next: Option<&Kept>) -> Result<bool, String> {
@@ -224,6 +321,7 @@ pub(crate) async fn end(store: &Store, reference: &str) -> Result<String, String
     let mut count = 0;
     for doc in docs {
         let Ok(p) = serde_json::from_str::<Kept>(&doc.body) else {
+            replace(store, PROMISE, doc, None).await?;
             continue;
         };
         let anchor = &p.anchor;
@@ -233,14 +331,20 @@ pub(crate) async fn end(store: &Store, reference: &str) -> Result<String, String
                 || (matches!(p.watch, Schedule::Every { .. }) && anchor.destination == room))
             && replace(store, PROMISE, doc, None).await?
         {
-            count += usize::from(!p.discovery_only());
+            count += usize::from(!matches!(
+                p.watch,
+                Schedule::When {
+                    key: None,
+                    told: true,
+                    ..
+                }
+            ));
         }
     }
     Ok(format!("{count} watched follow-up(s) to {reference} ended"))
 }
 
-/// A cancellation needs a confirmed follow-up newer than the timer and the last promise on the
-/// request. A latest post still being classified cannot be the proof that a promise was kept.
+/// Cancellation needs a confirmed follow-up newer than both the timer and the last promise.
 pub(crate) async fn timer_followed(
     store: &Store,
     relay: String,
@@ -250,130 +354,18 @@ pub(crate) async fn timer_followed(
 ) -> Result<bool, String> {
     let _guard = WATCH.lock().await;
     store
-        .read(move |r| {
-            if r.timer_latest_pending(&relay, &room, &message)? {
-                return Ok(false);
-            }
-            r.timer_follow_up(&relay, &room, &message, mark)
-        })
+        .read(move |r| r.timer_follow_up(&relay, &room, &message, mark))
         .await
         .map_err(|e| e.to_string())
 }
 
-fn lane_words(text: &str) -> impl Iterator<Item = &str> {
-    // A period can end a sentence or be part of a key. Never split an internal period.
-    text.split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '_' | '-'))
-        .flat_map(|word| std::iter::once(word).chain(word.strip_suffix('.')))
-        .filter(|word| !word.is_empty())
-}
-
-fn named(text: &str, key: &str) -> bool {
-    lane_words(text).any(|word| word == key)
-}
-
-async fn repeat_key(store: &Store, text: &str) -> Result<Option<String>, String> {
-    let keys = store
-        .read(Reads::open_lane_keys)
-        .await
-        .map_err(|e| e.to_string())?;
-    Ok(keys
-        .into_iter()
-        .filter(|k| named(text, k))
-        .max_by_key(String::len))
-}
-
-struct Candidates {
-    post: PostedPart,
-    text: String,
-    sentences: Disclosed,
-    zone: TimeZone,
-}
-
-fn note(mut post: PostedPart, model: bool) -> Candidates {
-    let raw = post.text.take().unwrap_or_default();
-    let text = crate::sys::secrets::mask_all(&raw);
-    let sentences = if model {
-        Disclosed::of(&raw)
-    } else {
-        Disclosed::none()
-    };
-    Candidates {
-        post,
-        text,
-        sentences,
-        zone: TimeZone::system(),
-    }
-}
-
-async fn register(
-    store: &Store,
-    candidate: Candidates,
-    promises: Vec<Promise>,
-    language: Language,
-) -> Result<(), String> {
-    let Candidates { post, text, .. } = candidate;
-    let needs_follow_up = !promises.is_empty();
-    let _guard = WATCH.lock().await;
-    if parse::stops(&text) {
-        let id = repeat_id(&post.relay, &post.destination);
-        let read_id = id.clone();
-        if let Some(doc) = store
-            .read(move |r| r.coord(PROMISE, &read_id))
-            .await
-            .map_err(|e| e.to_string())?
-            && serde_json::from_str::<Kept>(&doc.body).is_ok_and(|p| p.anchor.id <= post.id)
-        {
-            replace(store, PROMISE, doc, None).await?;
-        }
-        barrier(store, id, post.id).await?;
-    }
-    let mut watches = Vec::new();
-    let mut labels = Vec::new();
-    for promise in promises {
-        let kind = promise.kind;
-        let before = watches.len();
-        let watch = match kind {
-            Kind::When => work::register(store, &post, &text, &promise.said, &mut watches).await?,
-            Kind::Every(period) => Schedule::Every {
-                period,
-                due: post.at_ms.saturating_add(period),
-                cursor: post.id,
-                missed: 0,
-                key: repeat_key(store, &text).await?,
-            },
-            Kind::By(at) => Schedule::By { at },
-        };
-        if let Some(watch) = put(store, &Kept::new(&post, &promise.said, watch)).await? {
-            watches.push(watch);
-        }
-        if watches.len() != before {
-            labels.push(notice_label(kind, language));
-        }
-    }
-    let heading = match language {
-        Language::Korean => "약속이 등록되었습니다",
-        Language::English => "Follow-up registered",
-    };
-    let notice = (!labels.is_empty()).then(|| format!("{heading} · {}", labels.join(" / ")));
-    store
-        .relay(RelayWrite::PromiseRead {
-            anchor: post,
-            watches,
-            notice,
-            promised: needs_follow_up,
-        })
-        .await
-        .map(drop)
-        .map_err(|e| e.to_string())
-}
-
-fn notice_label(kind: Kind, language: Language) -> String {
-    match (kind, language) {
-        (Kind::By(at), _) => when(at),
-        (Kind::Every(period), Language::Korean) if period % 3_600_000 == 0 => {
+fn notice_label(watch: &Schedule, language: Language) -> String {
+    match (watch, language) {
+        (Schedule::By { at }, _) => when(*at),
+        (Schedule::Every { period, .. }, Language::Korean) if period % 3_600_000 == 0 => {
             format!("{}시간마다", period / 3_600_000)
         }
-        (Kind::Every(period), language) => {
+        (Schedule::Every { period, .. }, language) => {
             let minutes = period / 60_000;
             let seconds = (period % 60_000) / 1000;
             match (language, seconds) {
@@ -383,98 +375,31 @@ fn notice_label(kind: Kind, language: Language) -> String {
                 (Language::English, _) => format!("every {minutes} min {seconds} s"),
             }
         }
-        (Kind::When, Language::Korean) => "작업 보고 또는 종료 시".into(),
-        (Kind::When, Language::English) => "when work reports or ends".into(),
+        (Schedule::When { .. }, Language::Korean) => "작업 보고 또는 종료 시".into(),
+        (Schedule::When { .. }, Language::English) => "when work reports or ends".into(),
     }
 }
 
-async fn classify(
-    store: &Store,
-    candidate: Candidates,
-    judge: Option<Judge>,
-    language: Language,
-) -> Result<(), String> {
-    let decide = || parse::read(&candidate.text, candidate.post.at_ms, &candidate.zone);
-    let promises = if let Some(judge) = judge {
-        match judge
-            .read(&candidate.sentences, candidate.post.at_ms, &candidate.zone)
-            .await
-        {
-            Ok(Some(promises)) => promises,
-            Ok(None) => decide(),
-            Err(e) => {
-                log::warn("promise judge unavailable; using rules", &[("error", &e)]);
-                decide()
-            }
-        }
-    } else {
-        decide()
-    };
-    register(store, candidate, promises, language).await
-}
-
-/// Drain the durable confirmed-post receipts before examining deadlines. Rules run in receipt
-/// order; optional model work may finish later, but cannot overwrite a newer watch or stop mark.
+/// Drain only receipts left by a previous automatic reader. Once those turns settle,
+/// this hub never queries the legacy queue again.
 pub(crate) async fn run(
     store: Store,
     jobs: Jobs,
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let mut tasks = JoinSet::new();
-    let mut running = HashSet::new();
-    loop {
-        if *stop.borrow() {
-            return Ok(());
+    let mut importing = true;
+    while !*stop.borrow() {
+        if importing {
+            let language = jobs.ctx().config.borrow().hub.language;
+            importing = legacy::drain(&store, language).await?;
         }
-        let (judge, language) = {
-            let config = jobs.ctx().config.borrow();
-            (Judge::of(&config), config.hub.language)
-        };
-        let (pending, watching) = store
-            .read(|r| r.promise_poll(PAGE, END, now_ms().saturating_sub(WATCH_MS * 2)))
-            .await
-            .map_err(|e| e.to_string())?;
-        // A rule or an in-flight judge can register a watch after the probe. Check those
-        // under WATCH as usual, and always join finished judges even on an idle turn.
-        let inspect = watching || !pending.is_empty() || !tasks.is_empty();
-        for post in pending {
-            let id = post.id;
-            if running.contains(&id) {
-                continue;
-            }
-            let candidate = note(post, judge.is_some());
-            if let Some(judge) = judge
-                .clone()
-                .filter(|_| !candidate.sentences.sentences().is_empty())
-            {
-                let Ok(permit) = Judge::try_acquire() else {
-                    continue;
-                };
-                running.insert(id);
-                let store = store.clone();
-                tasks.spawn(async move {
-                    let _permit = permit;
-                    (id, classify(&store, candidate, Some(judge), language).await)
-                });
-            } else {
-                Box::pin(classify(&store, candidate, None, language)).await?;
-            }
-        }
-        if inspect {
-            Box::pin(check(&store, &jobs, now_ms())).await?;
-        }
+        check(&store, &jobs, now_ms()).await?;
         tokio::select! {
             () = tokio::time::sleep(CHECK) => {}
-            result = tasks.join_next(), if !tasks.is_empty() => {
-                if let Some(result) = result {
-                    let (id, result) = result.map_err(|e| e.to_string())?;
-                    running.remove(&id);
-                    result?;
-                }
-            }
-            _ = stop.changed() => return Ok(()),
+            _ = stop.changed() => break,
         }
     }
+    Ok(())
 }
 
 enum Step {
@@ -490,7 +415,15 @@ enum Step {
 
 async fn check(store: &Store, jobs: &Jobs, now: i64) -> Result<(), String> {
     let _guard = WATCH.lock().await;
-    for (doc, mut kept) in work::resolved(store).await? {
+    let watches = store
+        .read(|r| r.coord_all(PROMISE))
+        .await
+        .map_err(|e| e.to_string())?;
+    for doc in watches {
+        let Ok(mut kept) = serde_json::from_str::<Kept>(&doc.body) else {
+            replace(store, PROMISE, doc, None).await?;
+            continue;
+        };
         match step(store, &mut kept, now).await? {
             Step::Wait => {}
             Step::Done => {
@@ -529,15 +462,6 @@ async fn check(store: &Store, jobs: &Jobs, now: i64) -> Result<(), String> {
             }
         }
     }
-    for doc in store
-        .read(|r| r.coord_all(END))
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        if now.saturating_sub(doc.at_ms) > WATCH_MS * 2 {
-            replace(store, END, doc, None).await?;
-        }
-    }
     Ok(())
 }
 
@@ -553,16 +477,12 @@ async fn latest_update(
         .map_err(|e| e.to_string())
 }
 
-async fn linked(store: &Store, a: &PostedPart, key: &mut Option<String>) -> Result<bool, String> {
-    if key.is_some() {
-        return Ok(false);
-    }
+async fn answered(store: &Store, a: &PostedPart, since: Option<i64>) -> Result<bool, String> {
     let a = a.clone();
-    *key = store
-        .read(move |r| r.lane_for(&a.relay, &a.destination, &a.room, &a.message, a.at_ms))
+    store
+        .read(move |r| r.followed_answer(&a, since))
         .await
-        .map_err(|e| e.to_string())?;
-    Ok(key.is_some())
+        .map_err(|e| e.to_string())
 }
 
 async fn step(store: &Store, kept: &mut Kept, now: i64) -> Result<Step, String> {
@@ -577,7 +497,7 @@ async fn step(store: &Store, kept: &mut Kept, now: i64) -> Result<Step, String> 
     }
     match &mut kept.watch {
         Schedule::By { at } if now >= at.saturating_add(GRACE_MS) => {
-            Ok(if work::answered(store, a, None).await? {
+            Ok(if answered(store, a, None).await? {
                 Step::Done
             } else {
                 Step::Wake {
@@ -595,15 +515,14 @@ async fn step(store: &Store, kept: &mut Kept, now: i64) -> Result<Step, String> 
             missed,
             key,
         } => {
-            if !(parse::EVERY_MIN_MS..=parse::EVERY_MAX_MS).contains(period) {
-                return Ok(Step::Done);
-            }
-            let found = linked(store, a, key).await?;
-            if now.saturating_sub(a.at_ms) >= WATCH_MS || closed(store, key.clone()).await? {
+            if !EVERY_MS.contains(period)
+                || now.saturating_sub(a.at_ms) >= WATCH_MS
+                || closed(store, key.clone()).await?
+            {
                 return Ok(Step::Done);
             }
             if now < due.saturating_add(GRACE_MS) {
-                return Ok(if found { Step::Save } else { Step::Wait });
+                return Ok(Step::Wait);
             }
             if let Some((row, at)) = latest_update(store, a, *cursor).await? {
                 *cursor = row;
@@ -632,10 +551,66 @@ async fn step(store: &Store, kept: &mut Kept, now: i64) -> Result<Step, String> 
                 slot,
             })
         }
-        Schedule::When { key, told, run, .. } => {
-            work::step(store, a, key.as_deref(), run.as_ref(), told, now).await
+        // Legacy unbound watches get their original one-hour reminder. A linked discovery
+        // record was already told and has separate durable watches for each bound lane.
+        Schedule::When {
+            key: None, told, ..
+        } => {
+            let age = now.saturating_sub(a.at_ms);
+            if *told || age >= WATCH_MS {
+                return Ok(Step::Done);
+            }
+            if age < UNKNOWN_WAIT_MS {
+                return Ok(Step::Wait);
+            }
+            Ok(if answered(store, a, None).await? {
+                Step::Done
+            } else {
+                Step::Wake {
+                    why: "no work session linked and no follow-up to this request for an hour"
+                        .into(),
+                    again: false,
+                    slot: "when:check".into(),
+                }
+            })
         }
+        Schedule::When {
+            key: Some(lane),
+            run,
+            ..
+        } => work_step(store, a, lane, run.clone(), now).await,
     }
+}
+
+async fn work_step(
+    store: &Store,
+    a: &PostedPart,
+    lane: &str,
+    run: Option<WorkRun>,
+    now: i64,
+) -> Result<Step, String> {
+    let since = a.at_ms;
+    let until = since.saturating_add(WATCH_MS);
+    let key = lane.to_owned();
+    let trigger = store
+        .read(move |r| r.work_end_after(&key, run.as_ref(), since, until))
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some((at, how)) = trigger.filter(|(at, _)| *at <= now) else {
+        return Ok(if now >= until { Step::Done } else { Step::Wait });
+    };
+    Ok(if answered(store, a, Some(at)).await? {
+        Step::Done
+    } else {
+        Step::Wake {
+            why: format!(
+                "work session {lane}: {how} at {}, with no follow-up",
+                when(at)
+            ),
+            again: false,
+            slot: format!("when:report:{lane}"),
+        }
+    })
 }
 
 async fn closed(store: &Store, key: Option<String>) -> Result<bool, String> {

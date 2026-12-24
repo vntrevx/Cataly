@@ -55,7 +55,7 @@ pub(crate) mod exit {
     pub(crate) const SWITCHED_BACK: u8 = 7;
     /// The installation differs from both before and after; the message says what to do.
     pub(crate) const NEEDS_ATTENTION: u8 = 8;
-    /// Internal failure: supervision gave up, the store writer failed, or the main loop stalled.
+    /// Internal failure: the store writer failed or the main loop stalled.
     pub(crate) const INTERNAL: u8 = 70;
 }
 
@@ -573,18 +573,11 @@ fn config_check(file: Option<&Path>, default_file: &Path, as_json: bool) -> Resu
                     )
                 }
             }));
-            if c.fallback.is_some() {
-                soon.push(
-                    "fallback still reaches OMP in this version only: move it to OMP's \
-                     retry.modelFallback, retry.fallbackOn, retry.fallbackChains and \
-                     retry.fallbackRevertPolicy, then delete [fallback]"
-                        .to_string(),
-                );
-            }
-            soon.extend(c.alias_warnings);
+            soon.extend(c.warnings);
             soon.extend(c.sessions.limit_warning());
             // A panel image the hub cannot use falls back to the embedded one; the file is still
             // valid configuration.
+            #[cfg(feature = "ops")]
             soon.extend(crate::jobs::ops::media::warnings(&c.ops));
             if let config::voice::VoiceConfig::Refused(errors) = &c.voice {
                 soon.push(format!("voice stays off: {}", config::describe(errors)));
@@ -740,39 +733,46 @@ fn status(p: &Parsed, hub: &mut Client, paths: &Paths, as_json: bool) -> Result<
 }
 
 fn print_status(s: &Status, language: config::Language) {
-    out::line(&format!(
+    let heading = format!(
         "hub {} running, pid {}, up {}",
         s.version,
         s.pid,
         duration_text(s.uptime_s)
-    ));
-    out::line(&format!("socket   {}", s.socket));
-    out::line(&format!("state    {}", s.state_dir));
-    match &s.config_error {
-        None => out::line(&format!("config   {}", s.config_file)),
-        Some(e) => out::line(&format!(
-            "config   {} NOT APPLIED (previous config in force): {e}",
+    );
+    let config = s.config_error.as_ref().map(|e| {
+        format!(
+            "{} NOT APPLIED (previous config in force): {e}",
             s.config_file
-        )),
-    }
-    out::line(&format!(
-        "jobs     {} configured, {} running",
-        s.jobs, s.jobs_running
-    ));
-    if let Some(intake) = &s.discord_intake {
-        let next = intake
-            .next
-            .as_deref()
-            .map_or_else(String::new, |n| format!("; {n}"));
-        out::line(&format!(
-            "discord  {}: {}{next}",
-            intake.level, intake.detail
-        ));
-    }
-    out::line(&format!("events   last id {}", s.last_event_id));
-    match &s.omp {
-        Some(r) => out::line(&format!("omp      {}", r.summary())),
-        None => out::line("omp      not probed yet"),
+        )
+    });
+    let config = config.as_deref().unwrap_or(&s.config_file);
+    let jobs = format!("{} configured, {} running", s.jobs, s.jobs_running);
+    let discord = s.discord_intake.as_ref().map(|intake| {
+        let mut value = format!("{}: {}", intake.level, intake.detail);
+        if let Some(next) = &intake.next {
+            let _ = write!(value, "; {next}");
+        }
+        value
+    });
+    let events = format!("last id {}", s.last_event_id);
+    let omp = s.omp.as_ref().map(crate::omp::probe::Report::summary);
+    let rows = [
+        ("socket", s.socket.as_str()),
+        ("state", &s.state_dir),
+        ("config", config),
+        ("jobs", &jobs),
+    ]
+    .into_iter()
+    .chain(discord.as_deref().map(|v| ("discord", v)))
+    .chain([
+        ("events", events.as_str()),
+        ("omp", omp.as_deref().unwrap_or("not probed yet")),
+    ]);
+    if !out::card(&heading, rows.clone()) {
+        out::line(&heading);
+        for (key, value) in rows {
+            out::line(&format!("{key:<8} {value}"));
+        }
     }
     if let Some(why) = &s.sessions_refused {
         out::line(&format!("sessions refused: {why}"));
@@ -809,6 +809,33 @@ fn print_status(s: &Status, language: config::Language) {
     }
 }
 
+fn work_model_line(row: &Value) -> String {
+    let mut line = String::from("  ");
+    if row["live_model"].is_string() {
+        let _ = write!(line, "live model {}", lead::text(row, "live_model"));
+        if row["live_thinking"].is_string() {
+            let _ = write!(line, ":{}", lead::text(row, "live_thinking"));
+        }
+        line.push_str(" | ");
+    } else if row["live_thinking"].is_string() {
+        let _ = write!(line, "live effort {} | ", lead::text(row, "live_thinking"));
+    }
+    let _ = write!(line, "saved model {}", lead::text(row, "model"));
+    if row["thinking"].is_string() {
+        let _ = write!(line, ":{}", lead::text(row, "thinking"));
+    }
+    if row["pending_model"].is_string() {
+        let when = if row["pending_immediate"] == Value::Bool(true) {
+            "immediate switch requested"
+        } else {
+            "after this turn"
+        };
+        let pending = lead::text(row, "pending_model");
+        let _ = write!(line, " | pending model {pending} ({when})");
+    }
+    line
+}
+
 fn print_lanes(rows: &[Value]) {
     let now = crate::sys::now_ms();
     let suffix = if rows.len() == 1 { "" } else { "s" };
@@ -842,6 +869,7 @@ fn print_lanes(rows: &[Value]) {
             field("goal"),
             field("approvals"),
         ));
+        out::line(&work_model_line(row));
         for line in lead::wait_lines(row) {
             out::line(&format!("  {line}"));
         }
@@ -864,19 +892,16 @@ fn print_lanes(rows: &[Value]) {
     }
 }
 
-/// Work-session controls for when the owner cannot reach Cataly or use a question card.
+/// Direct owner controls for a work session, including recovery without chat or a question card.
 fn lane_recovery(hub: &mut Client, p: &Parsed, op: &str, as_json: bool) -> Result<(), Failure> {
     let key = p.args.first();
     let params = if op == "interrupt" {
         json!({ "op": op, "key": key, "revision": p.value("--revision") })
     } else if op == "model" {
-        let selector = p.args.get(1).map_or("", String::as_str);
-        if crate::host::model::Recovery::parse(selector).is_none() {
-            return Err(Failure::Usage(
-                "use a model recovery selector from cataly status work <key>".into(),
-            ));
-        }
-        json!({ "op": op, "key": key, "model": selector, "revision": p.value("--revision") })
+        json!({
+            "op": op, "key": key, "model": p.args.get(1),
+            "revision": p.value("--revision"), "immediate": p.flag("--now")
+        })
     } else {
         let text = p
             .args
@@ -1024,30 +1049,43 @@ fn show<T: serde::de::DeserializeOwned>(
 
 fn health(hub: &mut Client, as_json: bool) -> Result<(), Failure> {
     let reply = hub.call(method::HEALTH, json!({}), CALL_TIMEOUT)?;
-    let report: proto::Health = decode(reply.clone())?;
-    if as_json {
-        out::json(&reply);
-    } else {
-        for c in &report.checks {
-            let ignored = if report.ignored.contains(&c.name) {
-                " (ignored)"
-            } else {
-                ""
-            };
-            let next = c
-                .next
-                .as_deref()
-                .map_or_else(String::new, |n| format!("; next: {n}"));
-            let name = if c.name == "lead" { "Cataly" } else { &c.name };
-            out::line(&format!(
-                "{:<5} {:<24} {}{next}{ignored}",
-                c.level.to_uppercase(),
-                name,
-                c.detail
-            ));
+    let warn = reply
+        .get("warn")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| Failure::Refused("unexpected reply: missing health warning flag".into()))?;
+    show(reply, as_json, |mut report: proto::Health| {
+        use tern_sdk::ui::{Token, span};
+
+        for c in &mut report.checks {
+            if let Some(next) = &c.next {
+                let _ = write!(c.detail, "; next: {next}");
+            }
+            if report.ignored.contains(&c.name) {
+                c.detail.push_str(" (ignored)");
+            }
+            if c.name == "lead" {
+                "Cataly".clone_into(&mut c.name);
+            }
+            c.level.make_ascii_uppercase();
         }
-    }
-    if report.warn {
+        let rows = report.checks.iter().map(|c| {
+            let tone = match c.level.as_str() {
+                "WARN" => Token::Warning,
+                "OK" => Token::Success,
+                _ => Token::Info,
+            };
+            (
+                [span(&c.level).style(tone), span(format!("  {}", c.name))],
+                &c.detail,
+            )
+        });
+        if !out::card("Cataly health", rows) {
+            for c in &report.checks {
+                out::line(&format!("{:<5} {:<24} {}", c.level, c.name, c.detail));
+            }
+        }
+    })?;
+    if warn {
         return Err(Failure::Refused("health: warnings remain".into()));
     }
     Ok(())
@@ -1171,4 +1209,36 @@ fn write_event(output: &mut impl std::io::Write, e: &EventRecord) -> std::io::Re
         out::write_line(output, &format!("    body: {path}"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_work_model_is_not_shown_as_the_current_selection() {
+        let mut row = json!({
+            "model": "provider/pin", "thinking": "low",
+            "live_model": "provider/fallback", "live_thinking": "medium",
+            "pending_model": "provider/next:high", "pending_immediate": false
+        });
+        let line = work_model_line(&row);
+        assert!(
+            line.contains("live model provider/fallback:medium"),
+            "{line}"
+        );
+        assert!(line.contains("saved model provider/pin:low"), "{line}");
+        assert!(
+            line.contains("pending model provider/next:high (after this turn)"),
+            "{line}"
+        );
+        row["pending_immediate"] = Value::Bool(true);
+        row["live_model"] = Value::Null;
+        row["live_thinking"] = Value::Null;
+        let line = work_model_line(&row);
+        assert!(!line.contains("live model"), "{line}");
+        assert!(line.contains("saved model provider/pin:low"), "{line}");
+        assert!(line.contains("immediate switch requested"), "{line}");
+        assert!(!line.contains("after this turn"), "{line}");
+    }
 }

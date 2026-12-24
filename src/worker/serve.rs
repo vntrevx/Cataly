@@ -1182,6 +1182,14 @@ impl ChildCommand {
         p: &SpawnParams,
     ) -> Result<Self, String> {
         let mut command = Self::new(worker, &p.argv, &p.env);
+        // Never send a hub-local executable, path or RAM budget across SSH.
+        if p.env.contains_key("CATALY_LAUNCH") {
+            crate::omp::launch::analyzer::attach(
+                &mut command.argv,
+                &worker.root,
+                worker.path.as_deref(),
+            );
+        }
         if let Some(identity) = &p.workspace {
             command =
                 Self::in_workspace(command, worker, workspace, p.cwd.as_deref(), identity).await?;

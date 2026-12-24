@@ -3,9 +3,9 @@ name: release
 # Releases come only from here (DESIGN 11.4; IR req. 41-48): a pushed tag v<version> whose commit is
 # on main. The four required platforms must pass CI on that exact commit (main push or dispatch).
 # Intel Mac CI is optional, but its signed release artifact is still required.
-# Then each target builds twice on its native runner, the two
-# binaries must be identical, and the job uploads the binary and its notices as the artifact
-# binary-<target> and reports its SHA-256 as the annotation "sha256 cataly-<version>-<target>".
+# Each native runner builds full and core twice. Both pairs must match byte for byte.
+# The artifact binary-<target> contains both editions and their shared notices.
+# Each final executable gets its own "sha256 <asset name>" check-run annotation.
 # The Windows artifact also contains the native graphical Setup and reports its digest separately.
 # macOS builds are Developer ID signed and notarized after the reproducibility check. With no
 # Apple setting at all, the signing script warns that both macOS builds are unsigned and continues;
@@ -100,13 +100,18 @@ jobs:
             triple: x86_64-pc-windows-msvc
             exe: ".exe"
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     outputs:
       linux-x64: ${{ steps.hash.outputs.linux-x64 }}
       linux-arm64: ${{ steps.hash.outputs.linux-arm64 }}
       darwin-arm64: ${{ steps.hash.outputs.darwin-arm64 }}
       darwin-x64: ${{ steps.hash.outputs.darwin-x64 }}
       windows-x64: ${{ steps.hash.outputs.windows-x64 }}
+      linux-x64-core: ${{ steps.hash.outputs.linux-x64-core }}
+      linux-arm64-core: ${{ steps.hash.outputs.linux-arm64-core }}
+      darwin-arm64-core: ${{ steps.hash.outputs.darwin-arm64-core }}
+      darwin-x64-core: ${{ steps.hash.outputs.darwin-x64-core }}
+      windows-x64-core: ${{ steps.hash.outputs.windows-x64-core }}
       windows-setup: ${{ steps.hash.outputs.windows-setup }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -156,17 +161,23 @@ jobs:
               elif [ "$RUNNER_OS" = macOS ]; then
                 export RUSTFLAGS="--remap-path-prefix=$dir=/cataly --remap-path-prefix=$CARGO_HOME_REMAP=/cargo --remap-path-prefix=$rustc_sysroot=/rustc"
               fi
-              if [ "$RUNNER_OS" = Linux ]; then
-                bash scripts/build-linux-release.sh "${{ matrix.triple }}"
-              else
-                cargo build --locked --release --features voice --target ${{ matrix.triple }} \
-                  --config 'profile.release.incremental=false'
-              fi )
-            cp "$dir/target/${{ matrix.triple }}/release/cataly$exe" "$RUNNER_TEMP/cataly-$n$exe"
+              for edition in full core; do
+                features=(--features voice)
+                if [ "$edition" = core ]; then features=(--no-default-features); fi
+                if [ "$RUNNER_OS" = Linux ]; then
+                  bash scripts/build-linux-release.sh "${{ matrix.triple }}" "${features[@]}"
+                else
+                  cargo build --locked --release "${features[@]}" --target ${{ matrix.triple }} \
+                    --config 'profile.release.incremental=false'
+                fi
+                cp "target/${{ matrix.triple }}/release/cataly$exe" "$RUNNER_TEMP/cataly-$edition-$n$exe"
+              done )
           done
-          cmp "$RUNNER_TEMP/cataly-1$exe" "$RUNNER_TEMP/cataly-2$exe"
-          echo "reproducible: two builds are identical"
-      - name: Sign and notarize the macOS executable
+          for edition in full core; do
+            cmp "$RUNNER_TEMP/cataly-$edition-1$exe" "$RUNNER_TEMP/cataly-$edition-2$exe"
+            echo "reproducible: both $edition builds are identical"
+          done
+      - name: Sign and notarize both macOS executables
         if: runner.os == 'macOS'
         shell: bash
         env:
@@ -176,30 +187,40 @@ jobs:
           CATALY_MACOS_NOTARY_KEY: ${{ secrets.CATALY_MACOS_NOTARY_KEY }}
           CATALY_MACOS_NOTARY_KEY_ID: ${{ secrets.CATALY_MACOS_NOTARY_KEY_ID }}
           CATALY_MACOS_NOTARY_ISSUER_ID: ${{ secrets.CATALY_MACOS_NOTARY_ISSUER_ID }}
-        run: bash scripts/macos-code-sign.sh "$RUNNER_TEMP/cataly-1"
+        run: |
+          for edition in full core; do
+            bash scripts/macos-code-sign.sh "$RUNNER_TEMP/cataly-$edition-1"
+          done
       - name: Executable format and version report (IR req. 23, 44)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
-          b="$RUNNER_TEMP/cataly-1"
-          file "$b" | grep -Eq "${{ matrix.format }}"
-          "$b" version --json | tee "$RUNNER_TEMP/report.json"
-          grep -q '"target":"${{ matrix.target }}"' "$RUNNER_TEMP/report.json"
-          grep -q "\"version\":\"${{ needs.gate.outputs.version }}\"" "$RUNNER_TEMP/report.json"
-          echo "binary bytes (${{ matrix.target }}): $(wc -c < "$b" | tr -d ' ')"
           mkdir -p out
-          cp "$b" "out/cataly-${{ needs.gate.outputs.version }}-${{ matrix.target }}"
+          for edition in full core; do
+            b="$RUNNER_TEMP/cataly-$edition-1"
+            file "$b" | grep -Eq "${{ matrix.format }}"
+            "$b" version --json | jq -e --arg t "${{ matrix.target }}" --arg e "$edition" \
+              --arg v "${{ needs.gate.outputs.version }}" --arg c "$GITHUB_SHA" \
+              'select(.target == $t and .edition == $e and .version == $v and .commit == $c)'
+            echo "$edition binary bytes (${{ matrix.target }}): $(wc -c < "$b" | tr -d ' ')"
+            suffix=""
+            if [ "$edition" = core ]; then suffix=-core; fi
+            cp "$b" "out/cataly-${{ needs.gate.outputs.version }}-${{ matrix.target }}$suffix"
+          done
       - name: Windows executable, runtime and version report (IR req. 23, 44)
         if: runner.os == 'Windows'
         shell: pwsh
         env:
           VERSION: ${{ needs.gate.outputs.version }}
         run: |
-          $binary = Join-Path $env:RUNNER_TEMP 'cataly-1.exe'
-          ./scripts/windows-smoke.ps1 -Binary $binary -Version $env:VERSION -Commit $env:GITHUB_SHA
           New-Item -ItemType Directory -Path out | Out-Null
-          Copy-Item -LiteralPath $binary -Destination "out/cataly-${env:VERSION}-windows-x64"
+          foreach ($edition in 'full', 'core') {
+            $binary = Join-Path $env:RUNNER_TEMP "cataly-$edition-1.exe"
+            ./scripts/windows-smoke.ps1 -Binary $binary -Version $env:VERSION -Commit $env:GITHUB_SHA -Edition $edition
+            $suffix = if ($edition -eq 'core') { '-core' } else { '' }
+            Copy-Item -LiteralPath $binary -Destination "out/cataly-${env:VERSION}-windows-x64$suffix"
+          }
       - name: Build the tagged per-user Windows Setup
         if: runner.os == 'Windows'
         shell: pwsh
@@ -221,10 +242,12 @@ jobs:
           sha256() {
             if command -v sha256sum > /dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
           }
-          name="cataly-${{ needs.gate.outputs.version }}-${{ matrix.target }}"
-          h=$(sha256 "out/$name")
-          echo "::notice title=sha256 $name::$h"
-          echo "${{ matrix.target }}=$h" >> "$GITHUB_OUTPUT"
+          for suffix in '' -core; do
+            name="cataly-${{ needs.gate.outputs.version }}-${{ matrix.target }}$suffix"
+            h=$(sha256 "out/$name")
+            echo "::notice title=sha256 $name::$h"
+            echo "${{ matrix.target }}$suffix=$h" >> "$GITHUB_OUTPUT"
+          done
           if [ "$RUNNER_OS" = Windows ]; then
             setup="cataly-windows-x64-setup.exe"
             h=$(sha256 "out/$setup")
@@ -248,27 +271,19 @@ jobs:
       - shell: bash
         env:
           V: ${{ needs.gate.outputs.version }}
-          LINUX_X64: ${{ needs.build.outputs.linux-x64 }}
-          LINUX_ARM64: ${{ needs.build.outputs.linux-arm64 }}
-          DARWIN_ARM64: ${{ needs.build.outputs.darwin-arm64 }}
-          DARWIN_X64: ${{ needs.build.outputs.darwin-x64 }}
-          WINDOWS_X64: ${{ needs.build.outputs.windows-x64 }}
-          WINDOWS_SETUP: ${{ needs.build.outputs.windows-setup }}
+          DIGESTS: ${{ toJSON(needs.build.outputs) }}
         run: |
           set -euo pipefail
           next="sh scripts/publish.sh $V"
           case "$V" in *-*) next="$next --prerelease" ;; esac
           {
-            echo "### Cataly $V: five verified binaries and Windows Setup"
+            echo "### Cataly $V: verified full and core binaries and Windows Setup"
             echo
             echo "| asset | SHA-256 |"
             echo "| --- | --- |"
-            echo "| cataly-$V-linux-x64 | \`$LINUX_X64\` |"
-            echo "| cataly-$V-linux-arm64 | \`$LINUX_ARM64\` |"
-            echo "| cataly-$V-darwin-arm64 | \`$DARWIN_ARM64\` |"
-            echo "| cataly-$V-darwin-x64 | \`$DARWIN_X64\` |"
-            echo "| cataly-$V-windows-x64 | \`$WINDOWS_X64\` |"
-            echo "| cataly-windows-x64-setup.exe | \`$WINDOWS_SETUP\` |"
+            jq -r --arg v "$V" 'to_entries | sort_by(.key)[] |
+              (if .key == "windows-setup" then "cataly-windows-x64-setup.exe" else "cataly-\($v)-\(.key)" end) as $name |
+              "| \($name) | `\(.value)` |"' <<< "$DIGESTS"
             echo
             echo "Next, on the owner's machine in a clean checkout of v$V: \`$next\`"
           } >> "$GITHUB_STEP_SUMMARY"

@@ -16,7 +16,7 @@ pub(crate) mod update;
 use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
@@ -122,8 +122,11 @@ pub(crate) struct Ctx {
     commands_tx: mpsc::Sender<Command>,
     commands: AsyncMutex<mpsc::Receiver<Command>>,
     route_wake: Arc<Notify>,
-    /// The ops room: the panel and its alerts.
-    pub(crate) ops: ops::Ops,
+    /// Serializes category changes and panel configuration edits through reload.
+    config_edit: AsyncMutex<()>,
+    people: OnceLock<ops::PeopleFn>,
+    #[cfg(feature = "ops")]
+    pub(crate) ops: ops::panel::Ops,
 }
 
 /// Owns exclusive execution permission without keeping the registry locked.
@@ -175,7 +178,10 @@ impl Ctx {
             commands_tx,
             commands: AsyncMutex::new(commands),
             route_wake,
-            ops: ops::Ops::default(),
+            config_edit: AsyncMutex::new(()),
+            people: OnceLock::new(),
+            #[cfg(feature = "ops")]
+            ops: ops::panel::Ops::default(),
         })
     }
 
@@ -309,8 +315,11 @@ impl Jobs {
         supervisor.spawn("scheduler", move || schedule::scheduler(Arc::clone(&sched)));
         let router = Arc::clone(&ctx);
         supervisor.spawn("router", move || route::router(Arc::clone(&router)));
-        let panel = Arc::clone(&ctx);
-        supervisor.spawn("ops", move || ops::run(Arc::clone(&panel)));
+        #[cfg(feature = "ops")]
+        {
+            let panel = Arc::clone(&ctx);
+            supervisor.spawn("ops", move || ops::panel::run(Arc::clone(&panel)));
+        }
         Ok(Self { ctx })
     }
 

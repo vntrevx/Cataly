@@ -6,7 +6,8 @@
 //! <root>/versions/<v>/{cataly, cataly.ts}   read-only after verification
 //! <root>/current -> versions/<v>
 //! <root>/runtime/cataly                    the runtime: a verified copy of current's binary
-//! <root>/records/<v>.json                    version, commit, target, hashes, source, time, role
+//! <root>/records/<v>.json                   version, commit, target, edition, hashes, source, time, role
+//! <root>/records/<v>.core                   Core binary digest, preserved by pre-Core rollbacks
 //! <root>/lock, <root>/staging/, <root>/silenced, <root>/service
 //! ```
 //!
@@ -48,6 +49,8 @@ use super::release::{
     self, BINARY_MAX, EXTENSION_MAX, SIGNATURE, SIGNATURE_MAX, SUMS, SUMS_MAX, Sums, TARGET,
 };
 use super::tree::make_writable_and_remove;
+
+pub(crate) mod attempt;
 
 #[cfg(windows)]
 mod windows;
@@ -145,6 +148,32 @@ fn versions_root(exe: &Path) -> Option<&Path> {
     } else {
         None
     }
+}
+
+/// A manually started Linux hub can still run from a retained version folder. The updater's
+/// own build selects its asset family, so launch the verified active version, not that hub.
+#[cfg(unix)]
+pub(crate) fn restart_exe() -> Result<PathBuf, String> {
+    update_exe(running_exe()?)
+}
+
+#[cfg(unix)]
+fn update_exe(exe: PathBuf) -> Result<PathBuf, String> {
+    let Some(root) = versions_root(&exe)
+        .map(Path::to_path_buf)
+        .or_else(|| runtime_root(&exe))
+    else {
+        return Ok(exe); // Package or standalone binary.
+    };
+    check_root(&root)?;
+    let layout = Layout::from_env(Some(&root))?;
+    let active = layout.current_version().ok_or("no version is active")?;
+    let record = layout
+        .record(&active)
+        .filter(|r| r.target == TARGET)
+        .ok_or_else(|| format!("version {active} has no record for {TARGET}"))?;
+    verify_files(&layout, &record)?;
+    Ok(layout.binary_of(&active))
 }
 
 impl Layout {
@@ -326,13 +355,25 @@ impl Layout {
         };
         dir.filter_map(Result::ok)
             .filter_map(|e| {
-                let bytes = super::fs::read_private(&e.path(), 64 * 1024).ok()??;
-                let record = serde_json::from_slice::<Record>(&bytes).ok()?;
+                let path = e.path();
+                if path.extension()? != "json" {
+                    return None;
+                }
+                let bytes = super::fs::read_private(&path, 64 * 1024).ok()??;
+                let mut record = serde_json::from_slice::<Record>(&bytes).ok()?;
                 #[cfg(windows)]
                 if release::Version::parse(&record.version).is_none()
-                    || e.path() != self.record_file(&record.version)
+                    || path != self.record_file(&record.version)
                 {
                     return None;
+                }
+                if record.edition.is_empty() {
+                    record.edition = if record.has_core_digest(&path) {
+                        "core"
+                    } else {
+                        "full"
+                    }
+                    .into();
                 }
                 Some(record)
             })
@@ -347,8 +388,18 @@ impl Layout {
 
     pub(crate) fn write_record(&self, record: &Record) -> Result<(), String> {
         ensure_dir(&self.records(), 0o700)?;
+        let path = self.record_file(&record.version);
+        // A pre-Core CLI rewrites the JSON without edition when settling rollback roles.
+        // Publish the digest first; a stale marker cannot identify another build as Core.
+        if record.edition == "core" && !record.has_core_digest(&path) {
+            write_atomic(
+                &path.with_extension("core"),
+                record.binary_sha256.as_bytes(),
+            )
+            .map_err(|e| e.to_string())?;
+        }
         let bytes = serde_json::to_vec_pretty(record).map_err(|e| e.to_string())?;
-        write_atomic(&self.record_file(&record.version), &bytes).map_err(|e| e.to_string())
+        write_atomic(&path, &bytes).map_err(|e| e.to_string())
     }
 }
 
@@ -358,6 +409,9 @@ pub(crate) struct Record {
     pub(crate) version: String,
     pub(crate) commit: String,
     pub(crate) target: String,
+    /// Signed asset family. `read_records` resolves legacy receipts without this field.
+    #[serde(default)]
+    pub(crate) edition: String,
     pub(crate) binary_sha256: String,
     pub(crate) extension_sha256: String,
     /// The release URL or the local folder.
@@ -368,6 +422,14 @@ pub(crate) struct Record {
 }
 
 impl Record {
+    fn has_core_digest(&self, receipt: &Path) -> bool {
+        self.binary_sha256.len() == 64
+            && matches!(
+                super::fs::read_private(&receipt.with_extension("core"), 64),
+                Ok(Some(hash)) if hash == self.binary_sha256.as_bytes()
+            )
+    }
+
     fn files(&self) -> [(&'static str, &str, u64); 2] {
         [
             (BINARY, &self.binary_sha256, BINARY_MAX),
@@ -434,8 +496,9 @@ fn read_small(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
             };
             format!(
                 "{name}: {e}. {setup}point --from at a complete signed release folder: \
-                 {SUMS}, {SIGNATURE}, cataly-<version>-{TARGET} and cataly-<version>.ts \
-                 from the same release. The executable alone is not enough."
+                 {SUMS}, {SIGNATURE}, {} and cataly-<version>.ts \
+                 from the same release. The executable alone is not enough.",
+                release::binary_asset("<version>")
             )
         })?
         .take(cap + 1)
@@ -492,13 +555,14 @@ fn copy_hashed(src: &Path, dst: &Path, cap: u64) -> Result<String, String> {
 pub(crate) struct Staged {
     pub(crate) dir: PathBuf,
     pub(crate) record: Record,
+    /// The report from this signed copy, never another candidate or the installed version.
+    pub(crate) report: release::Report,
+    /// Also authenticates the other edition when replacing an inactive Windows release.
+    #[cfg(windows)]
+    sums: Sums,
 }
 
 impl Staged {
-    pub(crate) fn binary(&self) -> PathBuf {
-        self.dir.join(BINARY)
-    }
-
     /// Drops the staged files.
     pub(crate) fn discard(self) {
         let _ = make_writable_and_remove(&self.dir);
@@ -571,20 +635,33 @@ pub(crate) async fn stage(layout: &Layout, from: &Path, source: &str) -> Result<
                 report.version, report.target
             ));
         }
-        Ok(Record {
-            version: version.clone(),
-            commit: report.commit,
-            target: report.target,
-            binary_sha256: bin_hash.clone(),
-            extension_sha256: ext_hash.clone(),
-            source: source.to_string(),
-            installed_ms: super::now_ms(),
-            role: "kept".into(),
-        })
+        let edition = match report.edition.as_deref() {
+            Some("core") if release::CORE => "core",
+            // Local builds with a custom feature set use the unsuffixed asset as well.
+            None | Some("full" | "custom") if !release::CORE => "full",
+            _ => return Err(format!("{bin_name} does not contain the requested edition")),
+        };
+        Ok((report, edition))
     }
     .await;
     match staged {
-        Ok(record) => Ok(Staged { dir, record }),
+        Ok((report, edition)) => Ok(Staged {
+            dir,
+            #[cfg(windows)]
+            sums,
+            record: Record {
+                version,
+                commit: report.commit.clone(),
+                target: report.target.clone(),
+                edition: edition.into(),
+                binary_sha256: bin_hash,
+                extension_sha256: ext_hash,
+                source: source.to_string(),
+                installed_ms: super::now_ms(),
+                role: "kept".into(),
+            },
+            report,
+        }),
         Err(e) => {
             let _ = make_writable_and_remove(&dir);
             Err(e)
@@ -937,7 +1014,10 @@ pub(crate) fn retain(layout: &Layout) -> Result<(), String> {
                 #[cfg(unix)]
                 make_writable_and_remove(&dir)?;
             }
-            let _ = fs::remove_file(layout.record_file(&r.version));
+            let receipt = layout.record_file(&r.version);
+            if fs::remove_file(&receipt).is_ok() {
+                let _ = fs::remove_file(receipt.with_extension("core"));
+            }
         }
     }
     if let Ok(dir) = fs::read_dir(layout.versions()) {
@@ -1184,6 +1264,7 @@ mod tests {
             version: v.into(),
             commit: "c".into(),
             target: TARGET.into(),
+            edition: "full".into(),
             binary_sha256: release::sha256(format!("bin {v}").as_bytes()),
             extension_sha256: release::sha256(format!("ext {v}").as_bytes()),
             source: "test".into(),
@@ -1214,6 +1295,43 @@ mod tests {
     }
 
     #[test]
+    fn retained_hub_updates_only_the_verified_active_edition() {
+        let dir = scratch("install-active-edition");
+        let l = layout(&dir);
+        prepare_root(&l).unwrap();
+        fake_version(&l, "1.0.0");
+        fake_version(&l, "2.0.0");
+        let mut core = l.record("2.0.0").unwrap();
+        core.edition = "core".into();
+        l.write_record(&core).unwrap();
+        switch(&l, "1.0.0").unwrap();
+        settle_records(&l, None).unwrap();
+        let running = l.binary_of("1.0.0");
+        switch(&l, "2.0.0").unwrap();
+        // The active link wins even before the old Full hub's receipt changes role.
+        assert_eq!(update_exe(running.clone()).unwrap(), l.binary_of("2.0.0"));
+        settle_records(&l, Some("1.0.0")).unwrap();
+        switch(&l, "1.0.0").unwrap();
+        settle_records(&l, Some("2.0.0")).unwrap();
+
+        // Rolling back again with the pre-Core CLI rewrites Core's role but drops edition.
+        switch(&l, "2.0.0").unwrap();
+        let mut legacy = serde_json::to_value(&core).unwrap();
+        legacy.as_object_mut().unwrap().remove("edition");
+        legacy["role"] = "current".into();
+        let file = l.record_file("2.0.0");
+        fs::write(&file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(l.record("2.0.0").unwrap().edition, "core");
+        fs::write(l.binary_of("2.0.0"), b"unverified").unwrap();
+        assert!(update_exe(running).unwrap_err().contains("does not match"));
+
+        // A different build installed at the same version cannot inherit that identity.
+        legacy["binary_sha256"] = release::sha256(b"another build").into();
+        fs::write(file, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(l.record("2.0.0").unwrap().edition, "full");
+    }
+
+    #[test]
     fn switch_settle_retain_and_repair() {
         let dir = scratch("install-layout");
         let l = layout(&dir);
@@ -1221,6 +1339,14 @@ mod tests {
         for v in ["1.0.0", "1.1.0", "1.2.0"] {
             fake_version(&l, v);
         }
+        // A legacy receipt and a Core upgrade must keep their own editions across rollback.
+        let old = l.record_file("1.0.0");
+        let mut legacy = serde_json::to_value(l.record("1.0.0").unwrap()).unwrap();
+        legacy.as_object_mut().unwrap().remove("edition");
+        fs::write(old, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let mut core = l.record("1.1.0").unwrap();
+        core.edition = "core".into();
+        l.write_record(&core).unwrap();
         let orphan = l.version_dir("0.2.12");
         fs::create_dir(&orphan).unwrap();
         fs::write(orphan.join(BINARY), "no install record").unwrap();
@@ -1252,6 +1378,8 @@ mod tests {
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(role(&l, "current").unwrap().version, "1.0.0");
         assert_eq!(role(&l, "previous").unwrap().version, "1.1.0");
+        assert_eq!(role(&l, "current").unwrap().edition, "full");
+        assert_eq!(role(&l, "previous").unwrap().edition, "core");
 
         // The runtime followed every switch, and a link put there is replaced by a copy again.
         assert_eq!(fs::read(l.runtime()).unwrap(), b"bin 1.0.0");
@@ -1333,6 +1461,7 @@ mod tests {
             version: v.into(),
             commit: "c".into(),
             target: TARGET.into(),
+            edition: "full".into(),
             binary_sha256: release::sha256(&bytes),
             extension_sha256: release::sha256(b"ext"),
             source: "test".into(),

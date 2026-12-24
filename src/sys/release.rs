@@ -37,6 +37,16 @@ pub(crate) const TARGET: &str = if cfg!(all(target_os = "linux", target_arch = "
 pub(crate) const REPOSITORY: &str = "vntrevx/Cataly";
 /// GitHub's API, unless the config points the check at a loopback fake.
 pub(crate) const GITHUB_API: &str = "https://api.github.com";
+/// Match the installed asset family, independently of the host platform.
+pub(crate) const CORE: bool = !cfg!(any(feature = "voice", feature = "phone", feature = "ops"));
+const ASSET_SUFFIX: &str = if CORE { "-core" } else { "" };
+const EDITION: &str = if CORE {
+    "core"
+} else if cfg!(all(feature = "voice", feature = "phone", feature = "ops")) {
+    "full"
+} else {
+    "custom"
+};
 /// The checksum list and its signature, named the same in every release (DESIGN 11.1).
 pub(crate) const SUMS: &str = "SHA256SUMS";
 pub(crate) const SIGNATURE: &str = "SHA256SUMS.sig";
@@ -67,9 +77,9 @@ const STAMP_KEY: &str = match RELEASE_KEY {
 };
 const STAMP_PREFIX: &str = "cataly-build:";
 const STAMP_LEN: usize =
-    STAMP_PREFIX.len() + VERSION.len() + 1 + COMMIT.len() + 1 + STAMP_KEY.len();
+    STAMP_PREFIX.len() + VERSION.len() + 1 + COMMIT.len() + 1 + STAMP_KEY.len() + 1 + EDITION.len();
 
-/// `cataly-build:<version>:<commit>:<key>` as one run of bytes in the binary, so that
+/// `cataly-build:<version>:<commit>:<key>:<edition>` as one run of bytes in the binary, so that
 /// `scripts/release.sh --add` can check a binary built for another target, which it cannot run,
 /// with `grep`. The constants alone are split up by the compiler (into instruction immediates), so
 /// they are not found whole. `#[used]` and the reference in [`report`] keep it through LTO and
@@ -81,7 +91,16 @@ static BUILD_STAMP: [u8; STAMP_LEN] = build_stamp();
 /// error, never a panic.
 #[allow(clippy::indexing_slicing)]
 const fn build_stamp() -> [u8; STAMP_LEN] {
-    let parts = [STAMP_PREFIX, VERSION, ":", COMMIT, ":", STAMP_KEY];
+    let parts = [
+        STAMP_PREFIX,
+        VERSION,
+        ":",
+        COMMIT,
+        ":",
+        STAMP_KEY,
+        ":",
+        EDITION,
+    ];
     let mut out = [0u8; STAMP_LEN];
     let mut at = 0;
     let mut p = 0;
@@ -122,6 +141,9 @@ pub(crate) struct Report {
     pub(crate) version: String,
     pub(crate) commit: String,
     pub(crate) target: String,
+    /// Absent on releases before the separate core build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) edition: Option<String>,
     pub(crate) omp_minimum: String,
     /// The bridge protocol the extension file speaks.
     pub(crate) extension_protocol: u64,
@@ -142,6 +164,7 @@ pub(crate) fn report() -> Report {
         version: VERSION.into(),
         commit: COMMIT.into(),
         target: TARGET.into(),
+        edition: Some(EDITION.into()),
         omp_minimum: crate::omp::MINIMUM.to_string(),
         extension_protocol: crate::hub::bridge::PROTOCOL,
         service_refresh: true,
@@ -151,7 +174,7 @@ pub(crate) fn report() -> Report {
 
 /// The binary asset of `version` for this target.
 pub(crate) fn binary_asset(version: &str) -> String {
-    format!("cataly-{version}-{TARGET}")
+    format!("cataly-{version}-{TARGET}{ASSET_SUFFIX}")
 }
 
 /// The extension asset of `version`, the same file for every target.
@@ -308,7 +331,7 @@ impl Sums {
 
     /// The version whose binary for this target the list names; exactly one must be listed.
     pub(crate) fn version(&self) -> Result<String, String> {
-        let suffix = format!("-{TARGET}");
+        let suffix = format!("-{TARGET}{ASSET_SUFFIX}");
         let mut versions = self.0.iter().filter_map(|(n, _)| {
             n.strip_prefix("cataly-")
                 .and_then(|rest| rest.strip_suffix(suffix.as_str()))
@@ -316,8 +339,10 @@ impl Sums {
         });
         match (versions.next(), versions.next()) {
             (Some(v), None) => Ok(v.to_string()),
-            (None, _) => Err(format!("{SUMS} lists no binary for {TARGET}")),
-            (Some(_), Some(_)) => Err(format!("{SUMS} lists more than one binary for {TARGET}")),
+            (None, _) => Err(format!("{SUMS} lists no binary for {TARGET}{ASSET_SUFFIX}")),
+            (Some(_), Some(_)) => Err(format!(
+                "{SUMS} lists more than one binary for {TARGET}{ASSET_SUFFIX}"
+            )),
         }
     }
 }
@@ -798,6 +823,19 @@ mod tests {
     }
 
     #[test]
+    fn signed_editions_do_not_substitute_for_each_other() {
+        let h = "ab".repeat(32);
+        let other = if CORE { "" } else { "-core" };
+        let wrong = format!("{h}  cataly-1.3.0-{TARGET}{other}\n");
+        assert!(Sums::parse(&wrong).unwrap().version().is_err());
+        let paired = format!("{wrong}{h}  {}\n", binary_asset("1.2.0-rc.1"));
+        assert_eq!(
+            Sums::parse(&paired).unwrap().version().unwrap(),
+            "1.2.0-rc.1"
+        );
+    }
+
+    #[test]
     fn sums_need_exactly_one_line() {
         let h = "ab".repeat(32);
         let text = format!(
@@ -882,7 +920,7 @@ mod tests {
 
     #[test]
     fn build_stamp_holds_version_commit_and_key() {
-        let want = format!("cataly-build:{VERSION}:{COMMIT}:{STAMP_KEY}");
+        let want = format!("cataly-build:{VERSION}:{COMMIT}:{STAMP_KEY}:{EDITION}");
         assert_eq!(BUILD_STAMP.as_slice(), want.as_bytes());
         let own = std::fs::read(std::env::current_exe().unwrap()).unwrap();
         assert!(own.windows(want.len()).any(|w| w == want.as_bytes()));

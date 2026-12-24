@@ -22,23 +22,32 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use omp_rpc::{
+    AbortCommand, AvailableCommandsUpdateEvent, AvailableSlashCommand, Command, CommandOutputEvent,
+    FollowUpCommand, GetStateCommand, GoalCommand, GoalOp, NoticeEvent, NotifyType, PromptCommand,
+    PromptResultEvent, PromptStatus, RetryFallbackAppliedEvent, SetAskDialogCommand,
+    SetEventFilterCommand, SetModelCommand, SetThinkingLevelCommand, SlashCommandSource,
+    SteerCommand, StopReason, StreamingBehavior,
+};
+use serde::Deserialize;
+use serde::de::value::StrDeserializer;
+use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, watch};
 
 use super::bridge::Links;
 use super::dialogs::{
-    self, AnswerFrame, Dialog, Facts, ReadState, Ring, Status, UiFrame, read_state, spend_offer,
+    self, Dialog, EntryKind, Facts, ReadState, Ring, Status, UiFrame, read_state, spend_offer,
 };
-use super::model::{ChangeTarget, ModelState, Proof, Resolution, Selection};
+use super::model::{ChangeTarget, CheckedChange, ModelState, Proof, Resolution, Selection};
 use super::startup::{Cleanup, STARTUP_BUDGET, StartupOutcome, StartupStage};
 use super::{
     Activity, Control, DeliverOutcome, Delivery, EventPage, OnFallback, Role, Runtime,
-    SessionEvent, Snapshot, StartError, StartSpec, Started, StopRecord, Workflow,
+    SessionEvent, Settle, Snapshot, StartError, StartSpec, Started, StopRecord, Workflow,
 };
 use crate::config::session::RuntimeKind;
 use crate::log;
 use crate::omp::launch::{Launch, Target, session_env};
-use crate::omp::rpc::{self, RESPONSE_TIMEOUT, Rpc, RpcError};
+use crate::omp::rpc::{RESPONSE_TIMEOUT, Rpc, RpcError, frame_type};
 use crate::omp::superkit;
 use crate::store::Store;
 use crate::sys::command::{self, Attached, Exit, KILL_GRACE, Step};
@@ -49,11 +58,6 @@ use crate::sys::now_ms;
 const CLOSE_WAIT: Duration = Duration::from_secs(15);
 /// A forced close waits this long for the interrupted turn to stop (HOST req. 66).
 const FORCE_IDLE_WAIT: Duration = Duration::from_secs(15);
-
-/// How often a session whose interrupted turn left background work running re-reads OMP's state
-/// until it settles: OMP folds a finished job's result in without starting a turn, so no event
-/// says the work is done (HOST req. 62). Nothing is read this way once it has settled.
-const SETTLE_TICK: Duration = Duration::from_secs(2);
 
 /// The part of the startup deadline the model query leaves for binding after it: a bridge that
 /// has not connected by then leaves the model unverified instead of failing the start.
@@ -75,10 +79,7 @@ const SESSION_EVENTS: &[&str] = &[
     "notice",
 ];
 
-fn advertised_workflows(frame: &Value, allowed: &[Workflow]) -> Vec<Workflow> {
-    let Some(commands) = frame.get("commands").and_then(Value::as_array) else {
-        return Vec::new();
-    };
+fn advertised_workflows(commands: &[AvailableSlashCommand], allowed: &[Workflow]) -> Vec<Workflow> {
     let registered = |w: Workflow| {
         let name = w.name();
         let description = match w {
@@ -90,9 +91,9 @@ fn advertised_workflows(frame: &Value, allowed: &[Workflow]) -> Vec<Workflow> {
             _ => format!("Run the {name} workflow"),
         };
         commands.iter().any(|command| {
-            command["name"] == name
-                && command["source"] == "extension"
-                && command["description"] == description
+            command.name == name
+                && command.source == SlashCommandSource::Extension
+                && command.description.as_ref() == Some(&description)
         })
     };
     allowed
@@ -193,7 +194,7 @@ impl Runtime for Headless {
         cancel: watch::Receiver<bool>,
     ) -> Result<(Arc<Session>, Started), StartError> {
         super::startup::check_spawn_cancel(&cancel)?;
-        let deadline = super::startup::stock_deadline(spec.recovery_deadline)?;
+        let deadline = super::startup::stock_deadline();
         let token = super::random_hex(16);
         self.links.issue(&token, &spec);
         if let Some(worker) = spec.worker.clone() {
@@ -245,6 +246,16 @@ impl Headless {
         }
     }
 
+    /// Do not spend the child's startup deadline scanning old diagnostics.
+    fn prune_session_logs(&self) {
+        let (state, logs) = (self.state.clone(), self.logs.clone());
+        drop(crate::sys::blocking(move || {
+            if let Err(error) = super::lead::ownership::prune_stderr(&state, &logs) {
+                log::warn("session stderr cleanup failed", &[("error", &error)]);
+            }
+        }));
+    }
+
     /// The start on this machine: OMP as the hub's own child, with its stderr logged and its PID
     /// adopted by the session's role. Spawn, the rpc stream and binding spend the one deadline.
     async fn start_local(
@@ -262,7 +273,7 @@ impl Headless {
             .await?;
         super::startup::check_spawn_cancel(&cancel)?;
         pins.push(crate::omp::launch::superkit_pin(package.is_some()));
-        let argv = Launch {
+        let mut argv = Launch {
             exe: &self.exe,
             model: &spec.model,
             thinking: spec.thinking.as_deref(),
@@ -274,6 +285,7 @@ impl Headless {
             role,
         }
         .argv();
+        crate::omp::launch::analyzer::attach(&mut argv, &self.state, None);
         let env = session_env(&self.credentials, &self.socket, token, pins);
         let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
         crate::sys::fs::ensure_private_dir(&self.logs)
@@ -284,6 +296,7 @@ impl Headless {
         ownership
             .identify(spec.expected_id.as_deref(), None)
             .map_err(StartError::Refused)?;
+        self.prune_session_logs();
         let mut child =
             match command::attach(&argv, Some(&spec.cwd), &env, Some(&stderr), STDERR_CAP) {
                 Ok(child) => child,
@@ -509,21 +522,16 @@ impl Headless {
             mut pins,
         } = prepared?;
         let role = spec.tool_role();
-        let (superkit, deadline) = super::startup::outside_stock_budget(
-            deadline,
-            spec.recovery_deadline,
-            superkit::WORKER_PREPARE_LIMIT,
-            async {
-                tokio::select! {
-                    biased;
-                    () = super::startup::cancelled(cancel) => Err(not_spawned(
-                        StartupOutcome::Cancelled,
-                        "startup cancelled before spawn".into(),
-                    )),
-                    package = self.prepare_remote_superkit(&link, role) => Ok(package),
-                }
-            },
-        )
+        let (superkit, deadline) = super::startup::outside_stock_budget(deadline, async {
+            tokio::select! {
+                biased;
+                () = super::startup::cancelled(cancel) => Err(not_spawned(
+                    StartupOutcome::Cancelled,
+                    "startup cancelled before spawn".into(),
+                )),
+                package = self.prepare_remote_superkit(&link, role) => Ok(package),
+            }
+        })
         .await?;
         super::startup::check_spawn_cancel(cancel)?;
         let argv = Launch {
@@ -628,8 +636,6 @@ impl Headless {
     ) -> Result<(Option<superkit::Package>, tokio::time::Instant), StartError> {
         super::startup::outside_stock_budget(
             deadline,
-            spec.recovery_deadline,
-            superkit::LOCAL_PREPARE_LIMIT,
             superkit::selected_for_omp(
                 &self.store,
                 &self.state,
@@ -743,12 +749,12 @@ pub(crate) struct Settings {
 
 impl Settings {
     /// An OMP that refuses the filter keeps sending every event, which the session ignores.
-    fn events(&self) -> Value {
-        let mut events = SESSION_EVENTS.to_vec();
+    fn events(&self) -> Vec<String> {
+        let mut events: Vec<_> = SESSION_EVENTS.iter().map(|e| (*e).to_owned()).collect();
         if self.workflow_store.is_some() {
-            events.push("available_commands_update");
+            events.push("available_commands_update".into());
         }
-        json!(events)
+        events
     }
 }
 
@@ -761,21 +767,15 @@ struct State {
     fault: Option<String>,
     /// What the model check at binding found, until a model change is confirmed (O11).
     model_check: Option<String>,
-    pending: Option<changes::Pending>,
+    pending: Option<Box<changes::Pending>>,
     stopping: bool,
     stop: Option<StopRecord>,
     dialogs: Vec<Dialog>,
     ring: Ring,
-    turn_started_ms: Option<i64>,
-    /// When a readback last showed a turn over.
-    turn_ended_ms: Option<i64>,
+    turn: super::Turn,
     /// A run ended since the last idle readback; `Some(true)` requires a transcript even if none
     /// has existed yet. OMP can leave a first run with no durable assistant message as a draft.
     turn_done: Option<bool>,
-    /// The last turn ended while OMP still ran background work (`awaitingAsyncWork`).
-    awaiting: bool,
-    /// The hub's own interrupt ended the current turn.
-    interrupted: bool,
     transcript_seen: bool,
     quota_blocked: Option<String>,
     /// OMP refused a request at the cost cap and it was told, until a model answer comes after it.
@@ -791,35 +791,29 @@ struct State {
     /// The fallback OMP moved to and the hub reported, until the requested model is back.
     fallback: Option<ActiveFallback>,
     /// OMP's latest fallback report, until a readback shows its model in use.
-    fallback_report: Option<FallbackReport>,
+    fallback_report: Option<RetryFallbackAppliedEvent>,
     /// What OMP resolved the expected selector to, as the bridge proved it.
     resolution: Option<Resolution>,
     /// The unexpected model already reported, so one model is reported once (DESIGN 6.1).
     unexpected: Option<String>,
-    /// When the last delivery's line was written, until its turn starts.
-    wake_written: Option<Instant>,
     workflows: Vec<Workflow>,
     log: super::EventLog,
-    updated_ms: i64,
 }
 
 impl State {
-    fn check_model_session(&self, target: ChangeTarget<'_>) -> Result<(), String> {
-        let current = self.latest.as_ref().filter(|s| {
+    fn model_session(&self) -> Option<&ReadState> {
+        self.latest.as_ref().filter(|s| {
             self.bound
                 .as_ref()
                 .is_some_and(|(id, _)| id == &s.session_id)
                 && self.fault.is_none()
                 && !self.stopping
                 && self.stop.is_none()
-        });
-        target.check_session(current.map(|s| s.session_id.as_str()))
+        })
     }
 
-    /// A turn the hub's own interrupt ended, which only waited for background work: OMP folds that
-    /// work's result in without starting a turn, so it never resumes this one (HOST req. 62).
-    fn ended_by_interrupt(&self) -> bool {
-        self.interrupted && self.awaiting
+    fn check_model_session(&self, target: ChangeTarget<'_>) -> Result<(), String> {
+        target.check_session(self.model_session().map(|s| s.session_id.as_str()))
     }
 
     /// Whether the session is idle as the hub reads it: OMP's readback, or a turn its own interrupt
@@ -827,7 +821,7 @@ impl State {
     fn idle(&self) -> bool {
         self.latest
             .as_ref()
-            .is_some_and(|s| s.idle() || (self.ended_by_interrupt() && s.quiet()))
+            .is_some_and(|s| s.quiet() && (s.settled || self.turn.background()))
     }
 
     /// OMP's own reading: nothing runs, nothing is queued and OMP is settled. A turn the hub's own
@@ -837,12 +831,8 @@ impl State {
         self.latest.as_ref().is_some_and(ReadState::idle)
     }
 
-    /// The hub's own interrupt ended a turn whose background work OMP still runs: OMP starts no
-    /// turn for that work, so the session takes input, while stop, update, idle-sleep, rollover and
-    /// a close wait for OMP to settle (HOST req. 62). A settled readback ends it, whether or not a
-    /// turn followed.
     fn background_pending(&self) -> bool {
-        self.ended_by_interrupt() && !self.settled()
+        self.turn.background() && !self.settled()
     }
 
     fn idle_for_model(&self, target: Option<ChangeTarget<'_>>) -> Result<&ReadState, String> {
@@ -874,13 +864,6 @@ impl State {
             "the session is not idle ({reason}); retry the model change when the current turn and queued work have finished"
         ))
     }
-}
-
-/// One `retry_fallback_applied` report.
-struct FallbackReport {
-    from: String,
-    to: String,
-    reason: String,
 }
 
 /// The readback that confirmed a fallback, with base ID and upstream compared separately.
@@ -980,8 +963,6 @@ struct Inner {
     readback_gate: AsyncMutex<()>,
     readbacks: AtomicU64,
     readback_queued: AtomicBool,
-    /// A task waits for OMP to settle after the hub's interrupt left background work running.
-    settling: AtomicBool,
     settings: Settings,
 }
 
@@ -992,6 +973,14 @@ pub(crate) struct Session {
 
 /// How OMP and providers word a usage limit.
 const USAGE_LIMIT: [&str; 4] = ["usage limit", "quota", "limit reached", "limit exceeded"];
+
+fn wire_name<'a, T: Deserialize<'a>>(name: &'a str) -> Result<T, serde_json::Error> {
+    T::deserialize(StrDeserializer::new(name))
+}
+
+fn stop_reason(message: &Value) -> Option<StopReason> {
+    wire_name(message["stopReason"].as_str()?).ok()
+}
 
 /// How a run OMP ended for good failed: its last assistant message stopped on an error (OMP's
 /// retries and fallbacks are over once the run ends). `.0` is OMP's error, masked and on one line;
@@ -1005,7 +994,7 @@ fn run_failure(frame: &Value) -> Option<(String, Vec<String>, bool)> {
         .iter()
         .rev()
         .find(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))?;
-    if last.get("stopReason").and_then(Value::as_str) != Some("error") {
+    if stop_reason(last)? != StopReason::Error {
         return None;
     }
     let why = last
@@ -1073,24 +1062,11 @@ fn filtered(message: &Value, why: &str) -> bool {
     FILTERED.iter().any(|p| why.contains(p))
 }
 
-/// OMP's cost cap (`session.maxCost`): not a usage limit, and no fallback model lifts it.
-fn is_cost_cap(error: &Value) -> bool {
-    error.get("code").and_then(Value::as_str) == Some("cost_cap")
-}
-
-fn is_usage_limit(error: &Value) -> bool {
-    let code = error
-        .get("code")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let message = error
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_lowercase();
+fn is_usage_limit(code: Option<&str>, message: Option<&str>) -> bool {
+    let message = message.unwrap_or_default().to_lowercase();
     matches!(
         code,
-        "usage_limit" | "usage_limit_exceeded" | "quota_exceeded" | "insufficient_quota"
+        Some("usage_limit" | "usage_limit_exceeded" | "quota_exceeded" | "insufficient_quota")
     ) || USAGE_LIMIT.iter().any(|p| message.contains(p))
 }
 
@@ -1103,6 +1079,17 @@ fn limit_reached(reason: &str) -> bool {
         .iter()
         .chain(&["rate limit", "too many requests"])
         .any(|p| reason.contains(p))
+}
+
+fn state_reply(reply: omp_rpc::RpcResponse) -> Result<ReadState, String> {
+    if !reply.success {
+        return Err(format!(
+            "OMP refused get_state: {}",
+            reply.error.unwrap_or_default()
+        ));
+    }
+    read_state(reply.data.as_ref())
+        .ok_or_else(|| "get_state answered without a session identity".into())
 }
 
 enum BindFailure {
@@ -1140,7 +1127,6 @@ impl Session {
             rpc,
             proc: AsyncMutex::new(Some(proc)),
             state: Mutex::new(State {
-                updated_ms: now,
                 quota_blocked: spec.quota_blocked.clone(),
                 ..State::default()
             }),
@@ -1151,7 +1137,6 @@ impl Session {
             readback_gate: AsyncMutex::new(()),
             readbacks: AtomicU64::new(0),
             readback_queued: AtomicBool::new(false),
-            settling: AtomicBool::new(false),
             settings,
         });
         crate::sys::spawn_detached(event_loop(Arc::clone(&inner), events));
@@ -1222,25 +1207,27 @@ impl Session {
         deadline: tokio::time::Instant,
     ) -> Result<ReadState, BindFailure> {
         let inner = &self.inner;
-        let call = |kind, fields: &[(&str, Value)]| {
-            inner.rpc.call(
-                rpc::command(kind, fields),
-                deadline.saturating_duration_since(tokio::time::Instant::now()),
+        let remaining = || deadline.saturating_duration_since(tokio::time::Instant::now());
+        let _ = inner
+            .rpc
+            .call(SetAskDialogCommand { enabled: true }, remaining())
+            .await;
+        let _ = inner
+            .rpc
+            .call(
+                SetEventFilterCommand {
+                    events: Some(inner.settings.events()),
+                },
+                remaining(),
             )
-        };
-        let _ = call("set_ask_dialog", &[("enabled", json!(true))]).await;
-        let _ = call("set_event_filter", &[("events", inner.settings.events())]).await;
+            .await;
         let state = async || {
-            let reply = call("get_state", &[]).await.map_err(BindFailure::Rpc)?;
-            if !reply.success {
-                return Err(BindFailure::Invalid(format!(
-                    "OMP refused get_state: {}",
-                    reply.error.unwrap_or_default()
-                )));
-            }
-            read_state(reply.data.as_ref()).ok_or_else(|| {
-                BindFailure::Invalid("get_state answered without a session identity".into())
-            })
+            let reply = inner
+                .rpc
+                .call(GetStateCommand {}, remaining())
+                .await
+                .map_err(BindFailure::Rpc)?;
+            state_reply(reply).map_err(BindFailure::Invalid)
         };
         let first = state().await?;
         let second = state().await?;
@@ -1275,7 +1262,7 @@ impl Session {
         let inner = &self.inner;
         let first = self.initial_state(deadline).await?;
         // A worker's session file is recorded with its worker; the worker resolved its paths.
-        let reported_file = inner.recorded(&first.session_file);
+        let reported_file = inner.recorded(&first.session_file).into_owned();
         if let (Some(expected), Target::Resume(file)) = (&spec.expected_id, &spec.target) {
             let same = if let Some(worker) = &inner.worker {
                 let reported = crate::worker::split_remote(Path::new(&reported_file));
@@ -1319,10 +1306,17 @@ impl Session {
                 }
             })?;
         let pending = inner
-            .pending_at_start(spec, &first, &proof)
+            .pending_at_start(spec, &first, &reported_file, &proof)
             .await
             .map_err(BindFailure::Invalid)?;
-        let model_check = proof.hold(first.model_state());
+        let started = Started {
+            session_id: first.session_id.clone(),
+            file: reported_file,
+            model: first.model.clone(),
+            pid: inner.pid,
+            // A headless session keeps working on the model OMP runs; the check is status (O11).
+            held: None,
+        };
         {
             let mut st = inner.lock();
             // The proof and a stream failure may have become ready on the same poll.
@@ -1332,27 +1326,20 @@ impl Session {
             if inner.rpc.closed() {
                 return Err(BindFailure::Rpc(RpcError::Closed));
             }
-            st.bound = Some((first.session_id.clone(), reported_file.clone()));
+            st.bound = Some((first.session_id.clone(), started.file.clone()));
             st.transcript_seen = inner.worker.is_none() && Path::new(&first.session_file).is_file();
-            st.model_check.clone_from(&model_check);
+            st.model_check = proof.hold(first.model_state());
             st.pending = pending;
             if let Proof::Resolved(mut r) = proof {
                 r.record_headless_start(&spec.model, first.model_state());
                 inner.settings.links.resolved(&inner.handle, r.clone());
                 st.resolution = Some(r);
             }
-            st.latest = Some(first.clone());
+            st.latest = Some(first);
             st.fresh = true;
             inner.publish(&mut st);
         }
-        Ok(Started {
-            session_id: first.session_id,
-            file: reported_file,
-            model: first.model,
-            pid: inner.pid,
-            // A headless session keeps working on the model OMP runs; the check is status (O11).
-            held: None,
-        })
+        Ok(started)
     }
 
     fn begin(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
@@ -1365,26 +1352,24 @@ impl Session {
     async fn deliver_now(&self, d: Delivery, workflow: Option<Workflow>) -> DeliverOutcome {
         let inner = &self.inner;
         // A readback the caller made after asking stands unless an event made it stale since.
-        let fresh = if d.fresh && inner.lock().fresh {
-            Ok(())
-        } else {
-            inner.readback().await
-        };
-        let (status, checks) = {
+        let fresh = d.fresh && inner.lock().fresh;
+        if !fresh && let Err(why) = inner.readback().await {
+            return DeliverOutcome::NotReady(
+                Inner::status_of(&inner.lock()).0,
+                format!("no fresh readback: {why}"),
+            );
+        }
+        let idle = {
             let st = inner.lock();
-            (Inner::status_of(&st).0, ready_for(&st, &d.expected_session))
+            let status = Inner::status_of(&st).0;
+            if let Err(why) = ready_for(&st, &d.expected_session) {
+                return DeliverOutcome::NotReady(status, why);
+            }
+            if let Err(outcome) = d.check(status, workflow) {
+                return outcome;
+            }
+            status == Status::Idle
         };
-        if let Err(why) = fresh.map_err(|e| format!("no fresh readback: {e}")) {
-            return DeliverOutcome::NotReady(status, why);
-        }
-        if let Err(why) = checks {
-            return DeliverOutcome::NotReady(status, why);
-        }
-        if let Err(outcome) = d.check(status, workflow) {
-            return outcome;
-        }
-        let text = delivery_text(d.text, workflow, inner.settings.workflow_store.is_some());
-        let idle = status == Status::Idle;
         if idle && !d.steer {
             if let Err(reason) = self.leave_fallback().await {
                 return DeliverOutcome::NotReady(self.snapshot().status, reason);
@@ -1397,19 +1382,25 @@ impl Session {
                 return DeliverOutcome::wrong_timing(Inner::status_of(&st).0);
             }
         }
+        let text = delivery_text(d.text, workflow, inner.settings.workflow_store.is_some());
         let command = if d.steer {
-            rpc::command("steer", &[("message", json!(text))])
+            inner.rpc.prepare(&SteerCommand {
+                message: text,
+                images: None,
+            })
         } else if idle {
-            rpc::command(
-                "prompt",
-                &[
-                    ("message", json!(text)),
-                    ("streamingBehavior", json!("followUp")),
-                ],
-            )
+            inner.rpc.prepare(&PromptCommand {
+                message: text,
+                images: None,
+                streaming_behavior: Some(StreamingBehavior::FollowUp),
+            })
         } else {
-            rpc::command("follow_up", &[("message", json!(text))])
+            inner.rpc.prepare(&FollowUpCommand {
+                message: text,
+                images: None,
+            })
         };
+        let prompt = command.kind == PromptCommand::NAME;
         let (result, written) = inner
             .rpc
             .call_at(command, RESPONSE_TIMEOUT, || {
@@ -1422,21 +1413,31 @@ impl Session {
                 true
             })
             .await;
-        match result {
-            Ok(reply) if reply.success => {
-                if idle && !d.steer {
-                    inner.lock().wake_written = written;
-                }
-                DeliverOutcome::Delivered {
-                    turn_started: idle && !d.steer,
-                    written,
-                }
+        let outcome = result.and_then(|reply| {
+            if !reply.success {
+                return Ok(DeliverOutcome::Refused(
+                    reply
+                        .error
+                        .unwrap_or_else(|| "OMP refused the input".into()),
+                ));
             }
-            Ok(reply) => DeliverOutcome::Refused(
-                reply
-                    .error
-                    .unwrap_or_else(|| "OMP refused the input".into()),
-            ),
+            // Local dispatch is admitted but starts no turn. Older OMP acknowledges
+            // ordinary prompts without data; a malformed ack is never safe to resend.
+            let turn_started = prompt
+                && PromptCommand::decode(reply.data)
+                    .map_err(|_| RpcError::Protocol("malformed OMP prompt acknowledgement".into()))?
+                    .agent_invoked
+                    != Some(false);
+            if turn_started {
+                inner.lock().turn.wake_written = written;
+            }
+            Ok(DeliverOutcome::Delivered {
+                turn_started,
+                written,
+            })
+        });
+        match outcome {
+            Ok(outcome) => outcome,
             Err(RpcError::Withdrawn) => DeliverOutcome::wrong_timing(self.snapshot().status),
             Err(RpcError::TooLarge) => DeliverOutcome::TooLarge("over OMP's frame limit".into()),
             Err(e) if written.is_none() && matches!(e, RpcError::Closed) => {
@@ -1450,11 +1451,65 @@ impl Session {
         }
     }
 
-    async fn prepare_model(&self, selector: &str) -> Result<(), String> {
-        if selector.len() > 256 || !crate::omp::transcript::model_selector(selector) {
-            return Err("expected provider/id without spaces, at most 256 characters".into());
+    async fn interrupt_turn(&self, turn: Option<i64>) -> Result<bool, String> {
+        let _busy = self.begin()?;
+        let inner = &self.inner;
+        inner.readback().await?;
+        {
+            let mut st = inner.lock();
+            if !st.latest.as_ref().is_some_and(|s| s.foreground)
+                || turn.is_some_and(|t| st.turn.started_ms != Some(t))
+            {
+                return Ok(false);
+            }
+            st.turn.interrupted = true;
         }
+        match inner.rpc.call(AbortCommand {}, RESPONSE_TIMEOUT).await {
+            Ok(reply) if reply.success => {}
+            Ok(reply) => {
+                inner.lock().turn.interrupted = false;
+                return Err(reply.error.unwrap_or_else(|| "OMP refused abort".into()));
+            }
+            Err(e) => {
+                inner.fault(&format!("abort unconfirmed: {e}"));
+                return Err("abort sent, outcome unknown".into());
+            }
+        }
+        let stopped = inner.readback().await.is_ok()
+            && !inner.lock().latest.as_ref().is_some_and(|s| s.foreground);
+        if stopped {
+            Ok(true)
+        } else {
+            let mut st = inner.lock();
+            inner.emit(&mut st, SessionEvent::InterruptUnconfirmed);
+            Err("abort sent, stop unconfirmed".into())
+        }
+    }
+
+    async fn prepare_model(&self, selector: &str) -> Result<(), String> {
+        super::model::validate_selector(selector)?;
         self.inner.readback().await
+    }
+
+    fn model_commands(
+        r: &Resolution,
+        live: ModelState<'_>,
+    ) -> Result<(bool, Option<SetThinkingLevelCommand>), String> {
+        let switch_model = !r.matches_model(live);
+        if switch_model {
+            r.check_headless_switch()?;
+        }
+        let effort = if let Some(level) = r.requested.as_deref().filter(|level| {
+            switch_model
+                || live.configured != Some(*level)
+                || live.reported_effort(level) != Some(*level)
+        }) {
+            let level = wire_name(level).map_err(|_| format!("unsupported OMP effort: {level}"))?;
+            Some(SetThinkingLevelCommand { level })
+        } else {
+            None
+        };
+        Ok((switch_model, effort))
     }
 
     /// Moves the session to what OMP resolves `selector` to (HOST req. 27): the base model, then
@@ -1469,22 +1524,11 @@ impl Session {
         let inner = &self.inner;
         let exact = target.is_some() || matches!(switch, Switch::Recover { .. });
         inner.lock().idle_for_model(target)?;
-        let until = tokio::time::Instant::now() + RESPONSE_TIMEOUT;
-        let r = match inner
-            .settings
-            .links
-            .resolve_model(
-                &inner.handle,
-                Selection::Change { selector, exact },
-                (until, until),
-            )
+        let r = inner
+            .model_proof(Selection::Change { selector, exact })
             .await?
-        {
-            Proof::Resolved(r) => r,
-            Proof::Unverified(why) => {
-                return Err(format!("model unverified: {why}; nothing was changed"));
-            }
-        };
+            .require()
+            .map_err(|why| format!("{why}; nothing was changed"))?;
         // A turn can start while the bridge resolves even a CLI selector.
         inner.readback().await?;
         self.apply_model(r, target, switch).await
@@ -1502,25 +1546,17 @@ impl Session {
         let gate = inner.readback_gate.lock().await;
         let current = inner.lock().idle_for_model(target)?.clone();
         let live = current.model_state();
-        let switch_model = !r.matches_model(live);
-        if switch_model {
-            r.check_headless_switch()?;
-        }
-        let mut calls = Vec::new();
-        if switch_model {
-            calls.push((
-                "set_model",
-                vec![("provider", json!(r.provider)), ("modelId", json!(r.id))],
-            ));
-        }
-        if let Some(level) = r.requested.as_deref().filter(|level| {
-            switch_model
-                || live.configured != Some(*level)
-                || live.reported_effort(level) != Some(*level)
-        }) {
-            calls.push(("set_thinking_level", vec![("level", json!(level))]));
-        }
-        if switch.accepting() && !calls.is_empty() {
+        let (switch_model, effort) = Self::model_commands(&r, live)?;
+        let model = switch_model.then(|| {
+            inner.rpc.prepare(&SetModelCommand {
+                provider: r.provider.clone(),
+                model_id: r.id.clone(),
+                thinking_level: None,
+                role: None,
+            })
+        });
+        let effort = effort.map(|command| inner.rpc.prepare(&command));
+        if switch.accepting() && (model.is_some() || effort.is_some()) {
             return Err("the current model changed before confirmation".into());
         }
         if let Some(target) = target {
@@ -1529,7 +1565,8 @@ impl Session {
         let change = inner
             .journal(&current, &r, switch, target.is_some())
             .await?;
-        for (index, (kind, fields)) in calls.into_iter().enumerate() {
+        for (index, request) in model.into_iter().chain(effort).enumerate() {
+            let kind = request.kind;
             if let Err(e) = inner.before_model_write(index == 0, target) {
                 // A frame can invalidate the readback while the intent commits. No RPC
                 // was attempted yet on the first check, so retire a new intent rather
@@ -1544,7 +1581,7 @@ impl Session {
                 return Err(e);
             }
             let mut wait = changes::InFlight(Some(inner));
-            let result = inner.call(kind, &fields).await;
+            let (result, _) = inner.rpc.call_at(request, RESPONSE_TIMEOUT, || true).await;
             wait.0 = None;
             match result {
                 Ok(reply) if reply.success => {}
@@ -1628,27 +1665,37 @@ impl Inner {
     }
 
     /// A session file OMP reported, as the hub records it: a worker's carries its name.
-    fn recorded(&self, file: &str) -> String {
+    fn recorded<'a>(&self, file: &'a str) -> std::borrow::Cow<'a, str> {
         match &self.worker {
-            Some(worker) => crate::worker::remote_path(worker, file),
-            None => file.to_string(),
+            Some(worker) => crate::worker::remote_path(worker, file).into(),
+            None => file.into(),
         }
     }
 
+    async fn model_proof(&self, selection: Selection<'_>) -> Result<Proof, String> {
+        let until = tokio::time::Instant::now() + RESPONSE_TIMEOUT;
+        self.settings
+            .links
+            .resolve_model(&self.handle, selection, (until, until))
+            .await
+    }
+
     fn status_of(st: &State) -> (Status, bool) {
-        dialogs::status(&Facts {
+        dialogs::status(Facts {
             bound: st.bound.is_some(),
-            state: st.latest.as_ref().filter(|_| st.fresh),
+            state: st
+                .latest
+                .as_ref()
+                .filter(|_| st.fresh)
+                .map(|s| s.activity(st.turn.background())),
             fault: st.fault.is_some(),
             held: st.pending.is_some(),
             stopping: st.stopping || st.stop.is_some(),
             dialogs: !st.dialogs.is_empty(),
-            ended: st.ended_by_interrupt(),
         })
     }
 
     fn publish(&self, st: &mut State) {
-        st.updated_ms = now_ms();
         let (status, input_blocked) = Self::status_of(st);
         let identity = st.bound.as_ref().filter(|_| st.fault.is_none());
         let latest = st.latest.as_ref().filter(|_| identity.is_some());
@@ -1658,7 +1705,7 @@ impl Inner {
             runtime: "headless",
             cwd: self.cwd.clone(),
             started_ms: self.started_ms,
-            updated_ms: st.updated_ms,
+            updated_ms: now_ms(),
             status,
             input_blocked,
             fresh: st.fresh,
@@ -1671,11 +1718,11 @@ impl Inner {
             thinking: latest.and_then(|s| s.thinking.clone()),
             progress: latest.and_then(|s| s.progress.clone()),
             requested_model: self.requested_model.clone(),
-            turn_started_ms: st.turn_started_ms,
-            turn_ended_ms: st.turn_ended_ms,
+            turn_started_ms: st.turn.started_ms,
+            turn_ended_ms: st.turn.ended_ms,
             activity: match latest.filter(|_| st.fresh) {
                 Some(s) if s.streaming => Activity::Streaming,
-                Some(s) if st.awaiting && s.quiet() && s.async_pending != Some(false) => {
+                Some(s) if st.turn.awaiting && s.quiet() && s.async_pending != Some(false) => {
                     Activity::Awaiting
                 }
                 _ => Activity::Other,
@@ -1723,24 +1770,6 @@ impl Inner {
         self.publish(st);
     }
 
-    async fn call(&self, kind: &str, fields: &[(&str, Value)]) -> Result<rpc::Reply, RpcError> {
-        self.rpc
-            .call(rpc::command(kind, fields), RESPONSE_TIMEOUT)
-            .await
-    }
-
-    async fn get_state(&self, within: Duration) -> Result<ReadState, String> {
-        match self.rpc.call(rpc::command("get_state", &[]), within).await {
-            Ok(reply) if reply.success => read_state(reply.data.as_ref())
-                .ok_or_else(|| "get_state answered without a session identity".to_string()),
-            Ok(reply) => Err(format!(
-                "OMP refused get_state: {}",
-                reply.error.unwrap_or_default()
-            )),
-            Err(e) => Err(format!("get_state: {e}")),
-        }
-    }
-
     /// A fresh readback, shared with callers that were already waiting for one (HOST req. 5).
     async fn readback(&self) -> Result<(), String> {
         let seen = self.readbacks.load(Ordering::Acquire);
@@ -1762,11 +1791,17 @@ impl Inner {
         while let Some(within) = RESPONSE_TIMEOUT.checked_sub(start.elapsed()) {
             let since = self.lock().log.last();
             self.readbacks.fetch_add(1, Ordering::AcqRel);
-            let state = self.get_state(within).await.inspect_err(|e| {
-                if self.rpc.closed() || e.contains("rpc protocol") {
-                    self.fault(e);
-                }
-            })?;
+            let state = self
+                .rpc
+                .call(GetStateCommand {}, within)
+                .await
+                .map_err(|e| format!("get_state: {e}"))
+                .and_then(state_reply)
+                .inspect_err(|e| {
+                    if self.rpc.closed() || e.contains("rpc protocol") {
+                        self.fault(e);
+                    }
+                })?;
             if self.apply(state, selection.as_deref_mut(), since)? {
                 return Ok(());
             }
@@ -1785,8 +1820,9 @@ impl Inner {
         let (fault, confirmed) = {
             let mut st = self.lock();
             let mut fault = None;
+            let settled = state.idle();
             if let Some((id, file)) = &st.bound
-                && (id != &state.session_id || *file != self.recorded(&state.session_file))
+                && (id != &state.session_id || self.recorded(&state.session_file) != file.as_str())
             {
                 fault = Some(format!(
                     "OMP switched transcripts: bound {id}, now {} at {}",
@@ -1799,7 +1835,7 @@ impl Inner {
                 );
             } else if st.log.turn_changed(since) {
                 return Ok(false);
-            } else if state.idle()
+            } else if settled
                 && let Some(required) = st.turn_done.take()
                 && self.worker.is_none()
             {
@@ -1809,17 +1845,11 @@ impl Inner {
                     fault = Some("the transcript is missing after a completed turn".into());
                 }
             }
-            // A turn the hub's own interrupt ended is over even while OMP is not settled (HOST
-            // req. 62); its start time is kept in `turn_ended_ms` for delivery confirmation.
-            let over = state.idle() || (st.ended_by_interrupt() && state.quiet());
-            if over && st.turn_started_ms.take().is_some() {
-                st.turn_ended_ms = Some(now_ms());
+            if settled || (st.turn.background() && state.quiet()) {
+                st.turn.idle();
             }
-            if state.idle() {
-                // OMP settled, with or without a turn after the interrupt: nothing of that turn is
-                // left to protect.
-                st.interrupted = false;
-                st.awaiting = false;
+            if settled {
+                st.turn.settled();
             }
             let changed = st.latest.as_ref().is_some_and(|previous| {
                 previous.model.is_some()
@@ -1898,23 +1928,21 @@ impl Inner {
     /// fallback (DESIGN 6.1; OMP reports a fallback during the turn, so judging at the turn's end
     /// never mistakes a move whose report is still on its way).
     fn track_model(&self, st: &mut State, changed: bool) {
-        let live = st.latest.as_ref().map_or_default(ReadState::model_state);
-        let Some(model) = live.routed_model() else {
-            return;
-        };
-        if changed {
-            self.emit(
-                st,
-                SessionEvent::ModelChanged {
-                    model: model.clone(),
-                },
-            );
+        if changed
+            && let Some(model) = st
+                .latest
+                .as_ref()
+                .and_then(|s| s.model_state().routed_model())
+        {
+            self.emit(st, SessionEvent::ModelChanged { model });
         }
-        self.settle_fallback(st);
-        if !st.idle() {
-            return;
+        if st.fallback.is_some() || st.fallback_report.is_some() {
+            self.settle_fallback(st);
         }
         let live = st.latest.as_ref().map_or_default(ReadState::model_state);
+        if live.model.is_none() || !st.idle() {
+            return;
+        }
         // The requested route is not a surprise while its pin is being saved. An
         // unexpected-model alert would itself wake the lead as soon as the hold lifts.
         let expected = self.expects(st, live)
@@ -1922,7 +1950,9 @@ impl Inner {
             || st.fallback.as_ref().is_some_and(|f| f.matches(live));
         if expected {
             st.unexpected = None;
-        } else if st.unexpected.as_deref() != Some(model.as_str()) {
+        } else if let Some(model) = live.routed_model()
+            && st.unexpected.as_deref() != Some(model.as_str())
+        {
             let requested = st
                 .resolution
                 .as_ref()
@@ -1976,13 +2006,14 @@ impl Inner {
         if st.fallback.as_ref().is_some_and(|f| f.matches(live)) {
             return;
         }
-        let limit = limit_reached(&report.reason);
+        let reason = report.reason.unwrap_or_default();
+        let limit = limit_reached(&reason);
         st.fallback = Some(ActiveFallback {
             base: base.to_owned(),
             upstream: live.upstream.map(str::to_owned),
             notice: OnFallback {
                 model,
-                reason: report.reason.clone(),
+                reason: reason.clone(),
                 limit,
             },
         });
@@ -1991,7 +2022,7 @@ impl Inner {
             SessionEvent::Fallback {
                 from: report.from,
                 to: report.to,
-                reason: report.reason,
+                reason,
                 limit,
             },
         );
@@ -2109,30 +2140,6 @@ impl Inner {
         });
     }
 
-    /// Waits for OMP to settle while the hub's own interrupt has left background work running: no
-    /// event says a finished job's result was folded in without a turn, so the state is re-read at
-    /// [`SETTLE_TICK`] until the readback shows it settled, or the session stops or faults. One
-    /// task at a time, and none at all for a session that has nothing pending.
-    fn watch_settle(self: &Arc<Self>) {
-        if self.settling.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let me = Arc::clone(self);
-        crate::sys::spawn_detached(async move {
-            loop {
-                tokio::time::sleep(SETTLE_TICK).await;
-                {
-                    let st = me.lock();
-                    if !st.background_pending() || st.stop.is_some() || st.fault.is_some() {
-                        break;
-                    }
-                }
-                let _ = me.readback().await;
-            }
-            me.settling.store(false, Ordering::Release);
-        });
-    }
-
     fn terminal_requires_file(frame: &Value) -> bool {
         // OMP defers its first file until it has a durable assistant message.
         // Unknown/legacy events still require the transcript.
@@ -2143,8 +2150,8 @@ impl Inner {
                 messages.iter().any(|message| {
                     message.get("role").and_then(Value::as_str) == Some("assistant")
                         && !matches!(
-                            message.get("stopReason").and_then(Value::as_str),
-                            Some("error" | "aborted")
+                            stop_reason(message),
+                            Some(StopReason::Error | StopReason::Aborted)
                         )
                 })
             })
@@ -2157,11 +2164,9 @@ impl Inner {
         let Some(store) = &self.settings.model_store else {
             return;
         };
-        let file = self.lock().bound.as_ref().map(|(_, path)| path.clone());
-        let Some(file) = file.filter(|file| crate::worker::split_remote(Path::new(file)).is_none())
-        else {
+        if self.worker.is_some() {
             return;
-        };
+        }
         let Some(last) = frame
             .get("messages")
             .and_then(Value::as_array)
@@ -2185,6 +2190,9 @@ impl Inner {
         if crate::omp::transcript::final_text(last).is_some() {
             return;
         }
+        let Some(file) = self.lock().bound.as_ref().map(|(_, path)| path.clone()) else {
+            return;
+        };
         let pending = store.recording_turn(&file);
         let store = store.clone();
         crate::sys::spawn_detached(async move {
@@ -2244,7 +2252,7 @@ impl Inner {
         );
         let mut st = self.lock();
         st.fresh = false;
-        st.awaiting = awaiting;
+        st.turn.awaiting = awaiting;
         st.turn_done = (!will_continue).then(|| Self::terminal_requires_file(frame));
         if !will_continue
             && let Some((message, inputs, filtered)) = run_failure(frame)
@@ -2270,98 +2278,107 @@ impl Inner {
                 at_ms: now_ms(),
             },
         );
-        self.publish(&mut st);
-        let waiting = st.background_pending();
-        drop(st);
-        self.queue_readback();
-        if waiting {
-            self.watch_settle();
+        if !st.settled() {
+            self.watch_settle(&mut st.turn);
         }
+        self.publish_and_read_back(st);
     }
 
-    async fn on_frame(self: &Arc<Self>, frame: &Value) {
-        let kind = frame
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        match kind {
+    async fn on_frame(self: &Arc<Self>, frame: Value) {
+        // Decode only the events we subscribe to, with their generated OMP payloads.
+        // Preserve journal roles, exact timestamps and unknown dialogs on older servers.
+        match frame_type(&frame) {
+            "agent_end" => self.on_agent_end(&frame),
+            "message_end" => self.on_message(&frame),
+            "extension_ui_request" => self.on_ui(&frame).await,
+            "rpc_frame_error" => {
+                self.fault("OMP lost a frame (rpc_frame_error); trust in the stream ended");
+            }
             "agent_start" => {
                 let mut st = self.lock();
                 st.fresh = false;
-                // A new turn is OMP's own: neither the hub's interrupt nor a wait for background
-                // work says anything about it.
-                st.interrupted = false;
-                st.awaiting = false;
-                st.turn_started_ms.get_or_insert_with(now_ms);
-                if let Some(written) = st.wake_written.take() {
-                    self.settings.agent_start.record(written.elapsed());
-                }
+                // Only a retry keeps its interrupt token. After a yield the next run
+                // can start without an intervening settled readback.
+                let continuing = st.turn_done.is_none() && !st.turn.awaiting;
+                st.turn.start(continuing, &self.settings.agent_start);
                 self.emit(&mut st, SessionEvent::TurnStarted);
-                self.publish(&mut st);
-                drop(st);
-                // Read the state back so the turn shows as fresh `Working` (not `Unknown`) for
-                // follow-ups, steering and the busy guards.
-                self.queue_readback();
+                self.publish_and_read_back(st);
             }
-            "agent_end" => self.on_agent_end(frame),
-            "message_end" => self.on_message(frame),
             "available_commands_update" if self.settings.workflow_store.is_some() => {
-                self.lock().workflows = advertised_workflows(frame, &self.settings.workflow_flags);
+                if let Ok(update) = AvailableCommandsUpdateEvent::deserialize(frame) {
+                    self.lock().workflows =
+                        advertised_workflows(&update.commands, &self.settings.workflow_flags);
+                }
             }
             "command_output" => {
-                if let Some(entry) = dialogs::entry_of(frame) {
+                if let Ok(output) = CommandOutputEvent::deserialize(frame)
+                    && let Some(entry) = dialogs::ring_entry(EntryKind::Output, &output.text)
+                {
                     let mut st = self.lock();
                     st.ring.push(entry);
                     self.publish(&mut st);
                 }
             }
-            "extension_ui_request" => self.on_ui(frame).await,
-            "prompt_result" => self.on_prompt_result(frame),
+            "prompt_result" => {
+                if let Ok(result) = PromptResultEvent::deserialize(&frame) {
+                    let code = result
+                        .error
+                        .as_ref()
+                        .and_then(|e| e.code.as_ref())
+                        .map(|_| "cost_cap");
+                    self.on_prompt_result(result.status, result.error.map(|e| e.message), code);
+                } else if let Some(status) = frame
+                    .get("status")
+                    .and_then(|s| PromptStatus::deserialize(s).ok())
+                {
+                    // Pre-v2 responses can omit settlement flags and carry provider quota codes.
+                    self.on_prompt_result(
+                        status,
+                        frame
+                            .pointer("/error/message")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        frame.pointer("/error/code").and_then(Value::as_str),
+                    );
+                }
+            }
             "session_settled" => {
                 let mut st = self.lock();
                 st.fresh = false;
                 self.emit(&mut st, SessionEvent::Quiet);
-                self.publish(&mut st);
-                drop(st);
-                self.queue_readback();
+                self.publish_and_read_back(st);
             }
             "retry_fallback_applied" => {
-                let text = |k: &str| {
-                    frame.get(k).map_or_else(String::new, |v| {
-                        v.as_str().map_or_else(|| v.to_string(), str::to_string)
-                    })
-                };
-                // The report is checked against the model in use: OMP may repeat it for one move,
-                // and its advisors report their own fallbacks, which do not move the session.
-                let mut st = self.lock();
-                st.fallback_report = Some(FallbackReport {
-                    from: text("from"),
-                    to: text("to"),
-                    reason: text("reason"),
-                });
-                st.fresh = false;
-                self.settle_fallback(&mut st);
-                self.publish(&mut st);
-                drop(st);
-                self.queue_readback();
+                if let Ok(report) = RetryFallbackAppliedEvent::deserialize(frame) {
+                    let mut st = self.lock();
+                    st.fallback_report = Some(report);
+                    st.fresh = false;
+                    self.settle_fallback(&mut st);
+                    self.publish_and_read_back(st);
+                }
             }
             "model_changed" => {
                 // OMP 19.1.1 sends this frame without the model; the readback names it.
                 let mut st = self.lock();
                 st.fresh = false;
-                self.publish(&mut st);
-                drop(st);
-                self.queue_readback();
+                self.publish_and_read_back(st);
             }
-            "notice" => self.on_notice(frame),
-            "rpc_frame_error" => {
-                self.fault("OMP lost a frame (rpc_frame_error); trust in the stream ended");
+            "notice" => {
+                if let Ok(notice) = NoticeEvent::deserialize(frame) {
+                    self.on_notice(&notice);
+                }
             }
             _ => {}
         }
         if self.rpc.dropped_events() > 0 {
             self.fault("session events were dropped; trust in the stream ended");
         }
+    }
+
+    fn publish_and_read_back(self: &Arc<Self>, mut st: MutexGuard<'_, State>) {
+        self.publish(&mut st);
+        drop(st);
+        self.queue_readback();
     }
 
     fn on_message(&self, frame: &Value) {
@@ -2378,8 +2395,8 @@ impl Inner {
         // A model answer proves requests go out again: the cost cap, if any, was raised.
         let answered = role == "assistant"
             && matches!(
-                message.get("stopReason").and_then(Value::as_str),
-                Some("stop" | "toolUse" | "length")
+                stop_reason(message),
+                Some(StopReason::Stop | StopReason::ToolUse | StopReason::Length)
             );
         if answered {
             let mut st = self.lock();
@@ -2392,14 +2409,15 @@ impl Inner {
             None
         };
         let final_answer = final_text.is_some();
-        let Some(text) = final_text
-            .or_else(|| dialogs::message_text(message).map(Into::into))
-            .filter(|t| !t.trim().is_empty())
-        else {
+        let Some(visible) = dialogs::message_text(message).filter(|t| !t.trim().is_empty()) else {
             return;
         };
-        let (text, truncated) = super::cut_message(&text);
-        let entry = dialogs::entry_of(frame);
+        let (text, truncated) = super::cut_message(final_text.as_deref().unwrap_or(&visible));
+        let entry = if role == "assistant" && message["content"].is_array() {
+            dialogs::ring_entry(EntryKind::Assistant, &visible)
+        } else {
+            None
+        };
         let mut st = self.lock();
         if let Some(entry) = entry {
             st.ring.push(entry);
@@ -2441,12 +2459,10 @@ impl Inner {
                     self.publish(&mut st);
                 }
             }
-            UiFrame::Notice(_) => {
-                if let Some(entry) = dialogs::entry_of(frame) {
-                    let mut st = self.lock();
-                    st.ring.push(entry);
-                    self.publish(&mut st);
-                }
+            UiFrame::Notice(entry) => {
+                let mut st = self.lock();
+                st.ring.push(entry);
+                self.publish(&mut st);
             }
             UiFrame::Ignore => {}
         }
@@ -2455,10 +2471,7 @@ impl Inner {
     /// Cancels a spend offer at once (DESIGN 9.2): never "no", never a remembered choice. A repeat of a
     /// cancelled dialog, or the third offer in 10 minutes, fences the session.
     async fn cancel_offer(&self, dialog: Dialog) {
-        let sent = self
-            .rpc
-            .send(&AnswerFrame::cancel(&dialog.id).to_map())
-            .await;
+        let sent = self.rpc.send(&dialogs::cancel(&dialog.id)).await;
         let now = now_ms();
         let (count, repeat) = {
             let mut st = self.lock();
@@ -2495,21 +2508,18 @@ impl Inner {
     }
 
     /// OMP's cost gate warns separately from a refusal, including in a goal's own turn.
-    fn on_notice(&self, frame: &Value) {
-        if frame.get("source").and_then(Value::as_str) != Some(COST_GATE) {
+    fn on_notice(&self, notice: &NoticeEvent) {
+        if notice.source.as_deref() != Some(COST_GATE) {
             return;
         }
-        let message = frame.get("message").and_then(Value::as_str);
-        match frame.get("level").and_then(Value::as_str) {
-            Some("error") => self.cost_capped(&mut self.lock(), message),
-            Some("warning") if self.role == Role::Lane => {
-                if let Some(text) = message {
-                    let message = crate::jobs::event::one_line(
-                        &crate::sys::secrets::mask(text),
-                        crate::jobs::event::TEXT_MAX,
-                    );
-                    self.emit(&mut self.lock(), SessionEvent::CostWarning { message });
-                }
+        match notice.level {
+            NotifyType::Error => self.cost_capped(&mut self.lock(), Some(&notice.message)),
+            NotifyType::Warning if self.role == Role::Lane => {
+                let message = crate::jobs::event::one_line(
+                    &crate::sys::secrets::mask(&notice.message),
+                    crate::jobs::event::TEXT_MAX,
+                );
+                self.emit(&mut self.lock(), SessionEvent::CostWarning { message });
             }
             _ => {}
         }
@@ -2526,30 +2536,26 @@ impl Inner {
         }
     }
 
-    fn on_prompt_result(self: &Arc<Self>, frame: &Value) {
-        let status = frame
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown")
-            .to_string();
-        let error = frame.get("error");
-        let message = error
-            .and_then(|e| e.get("message"))
-            .and_then(Value::as_str)
-            .map(str::to_string);
+    fn on_prompt_result(
+        self: &Arc<Self>,
+        status: PromptStatus,
+        message: Option<String>,
+        code: Option<&str>,
+    ) {
         let mut st = self.lock();
         st.fresh = false;
-        if status == "error" && error.is_some_and(is_cost_cap) {
+        if status == PromptStatus::Error && code == Some("cost_cap") {
             self.cost_capped(&mut st, message.as_deref());
-        } else if status == "error" && error.is_some_and(is_usage_limit) {
+        } else if status == PromptStatus::Error
+            && st.quota_blocked.is_none()
+            && is_usage_limit(code, message.as_deref())
+        {
             let text = message
                 .clone()
                 .unwrap_or_else(|| "usage limit reached".into());
-            if st.quota_blocked.is_none() {
-                st.quota_blocked = Some(text.clone());
-                self.emit(&mut st, SessionEvent::QuotaBlocked { message: text });
-            }
-        } else if status == "completed" {
+            st.quota_blocked = Some(text.clone());
+            self.emit(&mut st, SessionEvent::QuotaBlocked { message: text });
+        } else if status == PromptStatus::Completed {
             // Not the cost cap's end: a prompt answered locally (a slash command) or a late result
             // of a turn answered before the cap completes too. Only a model answer re-arms it.
             st.quota_blocked = None;
@@ -2557,13 +2563,25 @@ impl Inner {
         self.emit(
             &mut st,
             SessionEvent::Settled {
-                status,
+                status: status.as_str().into(),
                 error: message,
             },
         );
-        self.publish(&mut st);
-        drop(st);
-        self.queue_readback();
+        self.publish_and_read_back(st);
+    }
+}
+
+impl Settle for Inner {
+    async fn poll_background(&self) -> bool {
+        {
+            let mut st = self.lock();
+            if !st.background_pending() || st.stop.is_some() || st.fault.is_some() {
+                st.turn.polling = false;
+                return false;
+            }
+        }
+        let _ = self.readback().await;
+        true
     }
 }
 
@@ -2597,7 +2615,7 @@ fn ready_for(st: &State, expected: &str) -> Result<(), String> {
 /// reaped and the stop record reports an exit (HOST req. 70). It may still be finishing its session.
 async fn event_loop(inner: Arc<Inner>, mut events: mpsc::Receiver<Value>) {
     while let Some(frame) = events.recv().await {
-        inner.on_frame(&frame).await;
+        inner.on_frame(frame).await;
     }
     {
         let mut st = inner.lock();
@@ -2699,7 +2717,6 @@ impl Control for Session {
             .inspect_workflows(
                 &inner.handle,
                 &session,
-                &inner.requested_model,
                 package,
                 tokio::time::Instant::now() + Duration::from_secs(2),
             )
@@ -2734,92 +2751,130 @@ impl Control for Session {
     }
 
     async fn interrupt(&self, turn: Option<i64>) -> Result<String, String> {
-        let _busy = self.begin()?;
-        let inner = &self.inner;
-        inner.readback().await?;
-        let running = {
-            let st = inner.lock();
-            st.latest.as_ref().is_some_and(|s| s.foreground)
-                && turn.is_none_or(|t| st.turn_started_ms == Some(t))
-        };
-        if !running {
-            return Err(super::NOTHING_TO_INTERRUPT.into());
-        }
-        // The abort is the hub's own interrupt: a turn it ends that only waits for background work
-        // is over, and OMP will not resume it for that work (HOST req. 62).
-        inner.lock().interrupted = true;
-        match inner.call("abort", &[]).await {
-            Ok(reply) if reply.success => {}
-            Ok(reply) => {
-                inner.lock().interrupted = false;
-                return Err(reply.error.unwrap_or_else(|| "OMP refused abort".into()));
-            }
-            Err(e) => {
-                inner.fault(&format!("abort unconfirmed: {e}"));
-                return Err("abort sent, outcome unknown".into());
-            }
-        }
-        let stopped = inner.readback().await.is_ok()
-            && !inner.lock().latest.as_ref().is_some_and(|s| s.foreground);
-        if stopped {
+        if self.interrupt_turn(turn).await? {
             Ok("interrupted; background jobs are not targeted".into())
         } else {
-            let mut st = inner.lock();
-            inner.emit(&mut st, SessionEvent::InterruptUnconfirmed);
-            Err("abort sent, stop unconfirmed".into())
+            Err(super::NOTHING_TO_INTERRUPT.into())
         }
+    }
+
+    async fn interrupt_for_model(&self, turn: i64) -> Result<bool, String> {
+        if super::running_turn(&self.snapshot()) != Some(turn) {
+            return Ok(false);
+        }
+        self.interrupt_turn(Some(turn)).await
+    }
+
+    async fn check_model_switch(&self, selector: &str) -> Result<CheckedChange, String> {
+        let inner = &self.inner;
+        super::model::validate_selector(selector)?;
+        let r = inner
+            .model_proof(Selection::Change {
+                selector,
+                exact: true,
+            })
+            .await?
+            .require()?;
+        // The current route can change while OMP resolves the selector. An effort-only
+        // change on the live route need not be selectable by the headless model command.
+        inner.readback().await?;
+        let st = inner.lock();
+        let current = st
+            .latest
+            .as_ref()
+            .filter(|_| st.fresh && !st.stopping && st.stop.is_none() && st.fault.is_none())
+            .ok_or("the session changed during model preflight")?;
+        Self::model_commands(&r, current.model_state())?;
+        Ok(CheckedChange {
+            resolution: r,
+            view: inner.view,
+            generation: None,
+        })
+    }
+
+    async fn set_checked_model(&self, checked: CheckedChange) -> Result<Resolution, String> {
+        let inner = &self.inner;
+        if checked.view != inner.view {
+            return Err("the session changed".into());
+        }
+        let _switch = inner
+            .model_change
+            .try_lock()
+            .map_err(|_| super::CHANGE_IN_FLIGHT)?;
+        let _busy = self.begin()?;
+        inner.readback().await?;
+        self.apply_model(checked.resolution, None, &Switch::Explicit)
+            .await
     }
 
     fn place(&self) -> crate::worker::Place {
         crate::worker::Place::of(self.inner.worker.as_deref())
     }
 
+    async fn model_choices(&self, query: &str) -> Result<super::model::Choices, String> {
+        let inner = &self.inner;
+        let (session, cmd) = {
+            let st = inner.lock();
+            let current = st.model_session().ok_or("the session changed")?;
+            // The extension sees the worker's own path, not the hub's worker: prefix.
+            let cmd = serde_json::Map::from_iter([
+                ("op".into(), "model.resolve".into()),
+                ("catalog".into(), true.into()),
+                ("file".into(), current.session_file.as_str().into()),
+            ]);
+            (current.session_id.clone(), cmd)
+        };
+        let until = tokio::time::Instant::now() + RESPONSE_TIMEOUT;
+        let reply = inner
+            .settings
+            .links
+            .inspect(&inner.handle, &session, cmd, until)
+            .await?;
+        inner.lock().model_session().ok_or("the session changed")?;
+        super::model::Choices::from_reply(&reply, query)
+    }
+
+    #[cfg(feature = "ops")]
     async fn model_picker(&self, limit: usize) -> Vec<super::model::PickerModel> {
-        let command = rpc::command("get_model_picker", &[("limit", json!(limit))]);
+        let command = omp_rpc::GetModelPickerCommand {
+            query: None,
+            limit: i64::try_from(limit).ok(),
+        };
         let reply = self.inner.rpc.call(command, Duration::from_secs(2)).await;
-        let Some(data) = reply.ok().filter(|r| r.success).and_then(|r| r.data) else {
+        let Some(picker) = reply
+            .ok()
+            .filter(|r| r.success)
+            .and_then(|r| omp_rpc::GetModelPickerCommand::decode(r.data).ok())
+        else {
             return Vec::new();
         };
-        data.get("rows")
-            .and_then(Value::as_array)
+        picker
+            .rows
             .into_iter()
-            .flatten()
             .take(limit)
-            .filter(|row| row.get("overContext") != Some(&Value::Bool(true)))
-            .filter_map(|row| {
-                let provider = row.get("provider")?.as_str()?;
-                let id = row.get("id")?.as_str()?;
-                let thinking = row
-                    .get("thinking")
-                    .and_then(Value::as_array)
+            .filter(|row| row.over_context != Some(true))
+            .map(|row| super::model::PickerModel {
+                selector: format!("{}/{}", row.provider, row.id),
+                thinking: row
+                    .thinking
                     .into_iter()
                     .flatten()
-                    .filter_map(Value::as_str)
+                    .map(omp_rpc::ConfiguredThinkingLevel::as_str)
                     .filter(|level| crate::config::session::THINKING.contains(level))
                     .map(str::to_owned)
-                    .collect();
-                Some(super::model::PickerModel {
-                    selector: format!("{provider}/{id}"),
-                    thinking,
-                })
+                    .collect(),
             })
             .collect()
     }
 
+    #[cfg(feature = "ops")]
     async fn resolve_model(
         &self,
         selector: &str,
         thinking: Option<&str>,
     ) -> Result<Resolution, String> {
-        let until = tokio::time::Instant::now() + RESPONSE_TIMEOUT;
         self.inner
-            .settings
-            .links
-            .resolve_model(
-                &self.inner.handle,
-                Selection::Resolve { selector, thinking },
-                (until, until),
-            )
+            .model_proof(Selection::Resolve { selector, thinking })
             .await?
             .require()
     }
@@ -2894,14 +2949,20 @@ impl Control for Session {
     async fn goal(&self, op: &str, objective: Option<&str>) -> Result<dialogs::Goal, String> {
         let _busy = self.begin()?;
         let inner = &self.inner;
-        if !matches!(op, "get" | "pause" | "drop") && inner.lock().pending.is_some() {
+        let operation =
+            wire_name::<GoalOp>(op).map_err(|_| format!("unsupported OMP goal operation: {op}"))?;
+        if operation == GoalOp::Get {
+            return dialogs::refresh_goal(self).await;
+        }
+        if !matches!(operation, GoalOp::Pause | GoalOp::Drop) && inner.lock().pending.is_some() {
             return Err("model change pending; goal paused".into());
         }
-        let mut fields = vec![("op", json!(op))];
-        if let Some(objective) = objective {
-            fields.push(("objective", json!(objective)));
-        }
-        match inner.call("goal", &fields).await {
+        let command = GoalCommand {
+            op: operation,
+            objective: objective.map(str::to_owned),
+            token_budget: None,
+        };
+        match inner.rpc.call(command, RESPONSE_TIMEOUT).await {
             Ok(reply) if reply.success => {}
             Ok(reply) => {
                 return Err(reply
@@ -2915,13 +2976,7 @@ impl Control for Session {
             st.fresh = false;
             inner.publish(&mut st);
         }
-        inner.readback().await?;
-        inner
-            .lock()
-            .latest
-            .as_ref()
-            .map(|s| s.goal.clone())
-            .ok_or_else(|| "no goal readback".to_string())
+        dialogs::refresh_goal(self).await
     }
 
     async fn answer_at(
@@ -2957,7 +3012,7 @@ impl Control for Session {
             inner.publish(&mut st);
             frame
         };
-        if let Err(e) = inner.rpc.send(&frame.to_map()).await {
+        if let Err(e) = inner.rpc.send(&frame).await {
             inner.fault(&format!("answer unconfirmed: {e}"));
             return Err("ambiguous; do not resend".into());
         }
@@ -3014,8 +3069,8 @@ impl Control for Session {
             if !idle {
                 // The hub's own interrupt (HOST req. 62): a turn it ends that only waits for
                 // background work is over.
-                inner.lock().interrupted = true;
-                let _ = inner.call("abort", &[]).await;
+                inner.lock().turn.interrupted = true;
+                let _ = inner.rpc.call(AbortCommand {}, RESPONSE_TIMEOUT).await;
                 let deadline = Instant::now() + FORCE_IDLE_WAIT;
                 loop {
                     let _ = inner.readback().await;
@@ -3065,6 +3120,7 @@ mod tests {
     use super::*;
     use crate::host::testing::{Fake, spec};
     use crate::host::{DialogOpening, MESSAGE_CUT, Timing, cut_message};
+    use serde_json::json;
 
     /// A run the provider refused or its content filter blocked is told as filtered, in each way
     /// OMP words or marks it; any other model error is not.
@@ -3353,6 +3409,53 @@ mod tests {
         assert!(matches!(wrong, DeliverOutcome::NotReady(..)), "{wrong:?}");
     }
 
+    #[tokio::test]
+    async fn local_prompt_ack_does_not_start_a_turn_and_bad_ack_is_ambiguous() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        fake.set(|s| s.answer_prompts = false);
+        for (n, invoked) in [(1, json!(false)), (2, json!("false"))] {
+            let delivery = session.deliver(Delivery {
+                expected_session: fake.session_id(),
+                text: "input".into(),
+                timing: Timing::Any,
+                steer: false,
+                fresh: false,
+            });
+            let ack = async {
+                let prompt = fake.wait_seen("prompt", n).await;
+                fake.push(
+                    json!({"type":"response","command":"prompt","id":prompt["id"],
+                    "success":true,"data":{"agentInvoked":invoked}}),
+                );
+            };
+            let (outcome, ()) = tokio::join!(delivery, ack);
+            if n == 1 {
+                assert!(matches!(
+                    outcome,
+                    DeliverOutcome::Delivered {
+                        turn_started: false,
+                        written: Some(_)
+                    }
+                ));
+            } else {
+                assert!(matches!(outcome, DeliverOutcome::InDoubt(_)));
+                assert_eq!(session.snapshot().status, Status::Error);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn goal_get_reads_the_live_state_without_a_goal_command() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        fake.set(|s| s.goal = Some("paused"));
+        let goal = session.goal("get", None).await.unwrap();
+        assert_eq!(goal.status, dialogs::GoalStatus::Paused);
+        assert_eq!(fake.seen("goal"), Vec::<Value>::new());
+        assert!(session.close(false).await.is_ok());
+    }
+
     /// A paused goal refuses delivery, and the outcome names the goal, not the idle status.
     #[tokio::test]
     async fn a_paused_goal_is_named_as_the_reason() {
@@ -3453,6 +3556,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_model_interrupt_survives_a_retry_but_not_an_async_yield() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        fake.set(|s| s.streaming = true);
+        let start = json!({"type": "agent_start"});
+        session.inner.on_frame(start.clone()).await;
+        let original = session.snapshot().turn_started_ms.unwrap();
+
+        fake.set(|s| {
+            s.streaming = false;
+            s.awaiting = true;
+        });
+        session
+            .inner
+            .on_frame(json!({"type":"agent_end", "isTerminal":false, "awaitingAsyncWork":true}))
+            .await;
+        session.refresh().await.unwrap();
+        assert_eq!(session.snapshot().activity, Activity::Awaiting);
+
+        fake.set(|s| {
+            s.awaiting = false;
+            s.streaming = true;
+        });
+        session.inner.on_frame(start.clone()).await;
+        session.refresh().await.unwrap();
+        let resumed = session.snapshot().turn_started_ms.unwrap();
+        assert!(!session.interrupt_for_model(original).await.unwrap());
+        assert_eq!(fake.seen("abort"), Vec::<Value>::new());
+
+        session
+            .inner
+            .on_frame(json!({"type":"agent_end", "isTerminal":false}))
+            .await;
+        session.inner.on_frame(start).await;
+        assert!(session.interrupt_for_model(resumed).await.unwrap());
+        assert_eq!(fake.seen("abort").len(), 1);
+    }
+
+    #[tokio::test]
     async fn a_nonterminal_end_does_not_fence_a_session_whose_first_turn_is_still_a_draft() {
         let fake = Fake::start();
         let session = started(&fake).await;
@@ -3460,14 +3602,14 @@ mod tests {
 
         session
             .inner
-            .on_frame(&json!({"type": "agent_end", "isTerminal": false}))
+            .on_frame(json!({"type": "agent_end", "isTerminal": false}))
             .await;
         session.refresh().await.unwrap();
         assert_eq!(session.snapshot().status, Status::Idle);
 
         session
             .inner
-            .on_frame(&json!({"type": "agent_end", "isTerminal": true}))
+            .on_frame(json!({"type": "agent_end", "isTerminal": true}))
             .await;
         fake.wait_for(&session, |s| s.status == Status::Error).await;
     }
@@ -3482,15 +3624,15 @@ mod tests {
             "messages": [{"role": "assistant", "stopReason": "error"}]
         });
         assert!(!fake.file().exists());
-        session.inner.on_frame(&failed).await;
+        session.inner.on_frame(failed.clone()).await;
         session.refresh().await.unwrap();
         assert_eq!(session.snapshot().status, Status::Idle);
 
         std::fs::write(fake.file(), "{\"type\":\"session\"}\n").unwrap();
-        session.inner.on_frame(&failed).await;
+        session.inner.on_frame(failed.clone()).await;
         session.refresh().await.unwrap();
         std::fs::remove_file(fake.file()).unwrap();
-        session.inner.on_frame(&failed).await;
+        session.inner.on_frame(failed).await;
         fake.wait_for(&session, |s| s.status == Status::Error).await;
     }
 
@@ -4129,9 +4271,9 @@ mod tests {
         fake.set(|s| s.model = ("fake".into(), "backup".into()));
         session
             .inner
-            .on_frame(&json!({
+            .on_frame(json!({
                 "type": "retry_fallback_applied", "from": "fake/primary",
-                "to": "fake/backup", "reason": "Request failed: temporary error"
+                "to": "fake/backup", "role": "default", "reason": "Request failed: temporary error"
             }))
             .await;
         fake.wait_for(&session, |s| s.fresh && s.fallback.is_some())
@@ -4151,7 +4293,7 @@ mod tests {
             session.deliver(delivery()),
             async {
                 assert!(session.inner.lock().pending.is_some());
-                session.inner.on_frame(&json!({"type": "session_settled"})).await;
+                session.inner.on_frame(json!({"type": "session_settled"})).await;
             }
         );
         assert!(matches!(first, DeliverOutcome::NotReady(..)), "{first:?}");
@@ -4269,6 +4411,56 @@ mod tests {
         assert_eq!(kinds, ["prompt"], "{sent:?}");
         fake.wait_for(&session, |s| s.status == Status::Idle).await;
         assert_eq!(session.snapshot().model.as_deref(), Some("fake/backup"));
+    }
+
+    #[tokio::test]
+    async fn provider_quota_code_without_quota_words_still_blocks_until_completion() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        let mut events = session.subscribe();
+        for _ in 0..2 {
+            session.inner.on_frame(json!({"type":"prompt_result", "status":"error", "agentInvoked":true,
+                "sessionSettled":true, "error":{"code":"insufficient_quota", "message":"Not available", "retryable":false}})).await;
+        }
+        assert_eq!(
+            session.snapshot().quota_blocked.as_deref(),
+            Some("Not available")
+        );
+        session
+            .inner
+            .on_frame(json!({"type":"prompt_result", "status":"completed",
+            "agentInvoked":true, "sessionSettled":true}))
+            .await;
+        assert!(session.snapshot().quota_blocked.is_none());
+        let mut blocked = 0;
+        while let Ok((_, event)) = events.try_recv() {
+            if matches!(event, SessionEvent::QuotaBlocked { .. }) {
+                blocked += 1;
+            }
+        }
+        assert_eq!(blocked, 1);
+    }
+
+    #[tokio::test]
+    async fn output_ring_distinguishes_command_output_from_other_text() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        for frame in [
+            json!({"type":"message_end","message":{"role":"user","content":[{"type":"text","text":"user"}]}}),
+            json!({"type":"message_end","message":{"role":"assistant","content":"legacy"}}),
+            json!({"type":"agent_start"}),
+            json!({"type":"command_output","text":" \n"}),
+            json!({"type":"command_output","text":"done"}),
+        ] {
+            session.inner.on_frame(frame).await;
+        }
+        let snapshot = session.snapshot();
+        let shown: Vec<_> = snapshot
+            .recent
+            .iter()
+            .map(|entry| (entry.kind, entry.text.as_str()))
+            .collect();
+        assert_eq!(shown, [(EntryKind::Output, "done")]);
     }
 
     #[tokio::test]
@@ -4725,6 +4917,99 @@ mod tests {
         assert_eq!(fake.seen("set_model")[0]["modelId"], "other");
         assert_eq!(fake.seen("set_thinking_level")[0]["level"], "low");
         assert_eq!(session.snapshot().thinking.as_deref(), Some("low"));
+    }
+
+    #[tokio::test]
+    async fn model_choices_require_a_live_catalog_and_do_not_touch_the_pin() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        let links = &session.inner.settings.links;
+        let pin = links.resolution("h1");
+        assert!(
+            session
+                .model_choices("fake")
+                .await
+                .unwrap_err()
+                .contains("extension")
+        );
+
+        let (tx, mut rx) = mpsc::channel(1);
+        let hello = json!({"session":fake.session_id(), "model_catalog":true});
+        links.connect("h1", Role::Lead, "new", &fake.session_id());
+        links.open_query("h1", "new", &hello, tx);
+        let bridge = async {
+            let cmd = rx.recv().await.unwrap().item.unwrap()["cmd"].clone();
+            assert_eq!(cmd["session"], fake.session_id());
+            assert_eq!(cmd["file"], json!(fake.file()));
+            links.answer(
+                "h1",
+                "new",
+                &json!({
+                    "n":cmd["n"], "model_catalog":[["fake/primary",null],["fake/second",null]]
+                }),
+            );
+        };
+        let (found, ()) = tokio::join!(session.model_choices("fake"), bridge);
+        assert_eq!(found.unwrap().models, ["fake/primary", "fake/second"]);
+        let moved = async {
+            let cmd = rx.recv().await.unwrap().item.unwrap()["cmd"].clone();
+            links.observe(
+                "h1",
+                "new",
+                &json!({"session":"other", "kind":"session_switch"}),
+            );
+            links.observe(
+                "h1",
+                "new",
+                &json!({"session":fake.session_id(), "kind":"session_switch"}),
+            );
+            links.answer(
+                "h1",
+                "new",
+                &json!({
+                    "n":cmd["n"], "model_catalog":[["fake/second",null]]
+                }),
+            );
+        };
+        let (stale, ()) = tokio::join!(session.model_choices("fake"), moved);
+        assert_eq!(stale.unwrap_err(), "the session changed");
+        assert_eq!(links.resolution("h1"), pin);
+        assert_eq!(fake.seen("set_model"), Vec::<Value>::new());
+        assert_eq!(fake.seen("abort"), Vec::<Value>::new());
+    }
+
+    #[tokio::test]
+    async fn live_model_preflight_checks_routes_without_writing_or_aborting() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        fake.set(|s| {
+            s.streaming = true;
+            s.catalog
+                .insert("openrouter/base".into(), Some("first".into()));
+        });
+        fake.push(json!({"type": "agent_start"}));
+        let running = fake
+            .wait_for(&session, |s| s.status == Status::Working)
+            .await;
+        let turn = running.turn_started_ms.unwrap();
+        let refused = session
+            .check_model_switch("openrouter/base@second:high")
+            .await
+            .unwrap_err();
+        assert!(refused.contains("upstream"), "{refused}");
+        session
+            .check_model_switch("openrouter/base@first:high")
+            .await
+            .unwrap();
+        assert_eq!(session.snapshot().model, running.model);
+        assert_eq!(session.snapshot().turn_started_ms, Some(turn));
+        assert_eq!(fake.seen("set_model"), Vec::<Value>::new());
+        assert_eq!(fake.seen("set_thinking_level"), Vec::<Value>::new());
+        assert!(!session.interrupt_for_model(turn - 1).await.unwrap());
+        assert_eq!(fake.seen("abort"), Vec::<Value>::new());
+        assert!(session.interrupt_for_model(turn).await.unwrap());
+        assert!(!session.interrupt_for_model(turn).await.unwrap());
+        assert_eq!(fake.seen("abort").len(), 1);
     }
 
     #[tokio::test]

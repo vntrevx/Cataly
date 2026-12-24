@@ -68,6 +68,8 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
    process exists.
 2. The daemon talks to each headless child only through the child's stdin (commands) and stdout (responses and
    events). The child's stderr goes to a per-session log file capped at 1 MiB (oldest half dropped when full).
+   On local headless starts, the hub keeps the 16 most recently modified inactive session logs across
+   the lead and lanes, in addition to all active logs.
 3. Per session, at most one state-changing operation (deliver, answer, goal change, interrupt, model change, close)
    runs at a time. A second one arriving meanwhile is refused at once with "busy: another change is in flight";
    it is not queued.
@@ -259,6 +261,9 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
     It releases the change slot meanwhile, so the owner can interrupt. If idle is published before that
     interrupt completes, reacquiring the slot shares the same deadline. Recheck the live session before
     applying the switch. A second switch is refused, and a refused switch is never replayed.
+    Work sessions schedule a requested selection at the lane boundary (LANE req. 33), not in the
+    host's mutation lock. The host still requires idle before switching. An interrupt for an immediate
+    selection must target the same active turn and conversation, never a later turn.
 64. Goal start requires an idle session with no goal, a non-blank objective, and a matched launch model (step 27).
     OMP must answer with an active goal. Pause on a working session also interrupts the turn and must read back
     idle. Resume must read back active. A goal blocked by budget needs the owner and is refused here.
@@ -332,11 +337,9 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
     is checked again when someone tries to start it.
 87. Not held: the record is marked lost (host exited) and becomes eligible for resume. Lanes are not resumed
     automatically (the lane-lifecycle spec decides); role sessions follow step 81.
-88. Each automatic lead restart uses the same single lease check as a normal resume, under the
-    start lock. Only if the read-only command times out and is confirmed reaped, repeat it once
-    for the same id (10 s per read). This is not a startup attempt.
-    A second timeout, a failed check, or an explicit unknown answer holds the record for the owner.
-    Report a timeout separately from confirmed use. Never start on a transcript not proven free.
+88. Automatic lead restarts check the exact transcript's lease under the start lock. A timeout or
+    unavailable result delays the next read-only check; it is neither a startup attempt nor evidence
+    of ownership. A confirmed owner stops recovery. Never start on a transcript not proven free.
 
 ### Capacity (HOST-29)
 
@@ -390,16 +393,14 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
      same commit that binds a start (24-27) and never by a failed attempt. It is kept apart from the attempt log and
      its retention. After a failed explicit fresh start the old conversation stays the anchor, held, until the
      owner chooses `cataly lead start` (resume old) or `cataly lead start --fresh` (retry fresh).
-104. Retry: only a startup timeout whose child exit is verified may be retried, on the same exact identity, after a
-     fresh lease check, with 1, 2, 4, 8 and 16 s backoff, at most five retries, inside one 300 s recovery episode
-     that counts cleanup and waits and survives hub restarts without rolling its deadline forward. Anything else
-     (a rejection such as an early exit or a protocol or identity mismatch, an unknown cleanup or lease, the spent
-     episode) holds the lead. An automatic start, wake or restart continues an episode only while it is active
-     and its window is open; one that ended (bound, or a startup recorded fenced) or whose window closed is
-     nobody's recovery, and that start begins a fresh episode. A held or cancelled episode is a hold (105).
+104. Retry a timed-out startup only after verifying the child's exit and checking the lease again, on the
+     exact same identity. An inconclusive lease check defers an automatic resume without starting a child.
+     Retry delays double from 1 s to 60 s; neither an attempt count nor total elapsed time ends recovery.
+     A hub restart honours the pending delay. Binding or a long inactive gap resets the delay, not a hold.
+     An early exit during startup, protocol or identity mismatch, or unverified cleanup holds the lead (105).
 105. A hold stays across hub restarts and updates until the owner acts: a restart finds the hold, names its first
-     cause, and starts nothing. This includes the hold after more than five child restarts within ten minutes,
-     even with autostart enabled; only an explicit `cataly lead start` clears that hold. `cataly lead start` after
+     cause, and starts nothing. Repeated exits of a previously bound child use backoff (1 s doubling
+     to 60 s), not a permanent hold based on the number of exits. `cataly lead start` after
      fixing the cause resumes the anchor; stop, shutdown and a target change cancel a planned retry and wait
      for owned cleanup. Every owner-facing hold text (the hold notice, the update result, `lead status`, `health`)
      names the cause in plain words in `[hub] language` with what to do; the raw reason stays in the log and
@@ -466,7 +467,7 @@ flag on turn end. The old tree also pinned OMP 19.0.1 built from source with a l
   and transcript path, lifecycle state (starting, live, stopped, lost, orphan-held, failed) and stop details.
 - Per session: the submission receipts and their states.
 - The lead's resume anchor, the owner's fresh or resume intent, the recovery episode (attempt count, next retry,
-  deadline, state and first cause), the crash restart-limit hold and its reason, and what the owner was last
+  deadline, state and first cause), any unresolved hold and its reason, and what the owner was last
   told about a slow start and a hold.
 - Any required lead session id.
 - Config: OMP executable, minimum version, allowed extra flags, capacity cap, default runtime.

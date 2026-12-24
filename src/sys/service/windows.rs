@@ -577,6 +577,34 @@ fn wait_hub(handle: &HPROCESS) -> Result<i32, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Package recovery holds the hub lock while waiting up to five seconds for us to exit;
+/// disable revokes the registration. Poll without holding the service lock. Only the
+/// normal launch path, under that lock, can authorize a retry when the delay expires.
+fn wait_for_retry(
+    layout: &Layout,
+    startup: &Startup,
+    delay: Duration,
+    mut sleep: impl FnMut(Duration),
+) -> Result<bool, String> {
+    const POLL: Duration = Duration::from_secs(1);
+    if delay.is_zero() {
+        return Ok(true);
+    }
+    let until = Instant::now() + delay;
+    let path = hub_lock(startup)?;
+    let mut left = delay;
+    while left > POLL {
+        sleep(POLL);
+        if running(&path)? {
+            return Ok(false);
+        }
+        registered(layout, Some(&startup.activation))?;
+        left = until.saturating_duration_since(Instant::now());
+    }
+    sleep(left);
+    Ok(true)
+}
+
 /// The launcher never waits here. Only this detached supervisor owns the child's handle,
 /// and no command retaining the hub's credential values survives the spawn.
 pub(crate) fn supervise() -> Result<(), String> {
@@ -606,7 +634,9 @@ pub(crate) fn supervise() -> Result<(), String> {
         let Some(delay) = recovery_delay(code, started.elapsed(), &mut retries) else {
             return Ok(());
         };
-        std::thread::sleep(delay);
+        if !wait_for_retry(&layout, &startup, delay, std::thread::sleep)? {
+            return Ok(());
+        }
     }
 }
 
@@ -726,12 +756,25 @@ mod tests {
         std::fs::remove_file(&startup.env_file).unwrap();
         assert!(hub_environment(&startup).is_err());
         ensure_private_dir(&state.join("cataly")).unwrap();
-        let LockOutcome::Acquired(_hub) = lock::acquire(&hub_lock(&startup).unwrap()).unwrap()
-        else {
-            unreachable!();
-        };
+        // Recovery takes the hub lock during the longest crash delay. The supervisor
+        // must stand down before the updater's wait ends, without attempting a launch.
+        let delay = Duration::from_mins(1);
+        let mut held = None;
+        let retry = wait_for_retry(&layout, &startup, delay, |wait| {
+            assert!(wait < Duration::from_secs(5));
+            held = Some(lock::acquire_hub(&hub_lock(&startup).unwrap()).unwrap());
+        })
+        .unwrap();
+        assert!(!retry);
+        assert!(matches!(held, Some(LockOutcome::Acquired(_))));
         assert!(spawn_hub(&layout, &startup).unwrap().is_none());
-        std::fs::remove_file(layout.service_marker()).unwrap();
+        drop(held);
+
+        let revoked = wait_for_retry(&layout, &startup, delay, |wait| {
+            assert!(wait < Duration::from_secs(7));
+            std::fs::remove_file(layout.service_marker()).unwrap();
+        });
+        assert!(revoked.is_err());
         assert!(registered(&layout, Some("10:20")).is_err());
     }
 
@@ -757,6 +800,7 @@ mod tests {
                     version: version.into(),
                     commit: "test".into(),
                     target: TARGET.into(),
+                    edition: "full".into(),
                     binary_sha256: sha256(version.as_bytes()),
                     extension_sha256: sha256(b"bridge"),
                     source: "test".into(),

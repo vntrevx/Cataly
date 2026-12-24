@@ -29,9 +29,13 @@ pub(crate) struct Inbound {
     pub(crate) message: String,
     /// Orders messages within the room.
     pub(crate) seq: i64,
+    /// Original platform send time in epoch milliseconds, even for an edit.
+    pub(crate) sent_ms: Option<i64>,
     pub(crate) reply_to: Option<String>,
     /// The owner's own text, exactly.
     pub(crate) text: String,
+    /// Byte offset after any bot address. Quoted or code examples have no control text.
+    control_start: Option<usize>,
     /// Lines the owner did not write (reply context): passed as data, never as the request
     /// (OPC-08, OPC-11).
     pub(crate) data: Vec<String>,
@@ -46,6 +50,13 @@ pub(crate) struct Inbound {
     pub(crate) edited: bool,
     /// The same message with expiring URL parts removed, for the hand-off digest (DISC-IN req. 47).
     pub(crate) stable: String,
+}
+
+impl Inbound {
+    /// The same words for direct commands and for citations, without copying the message.
+    fn control_text(&self) -> Option<&str> {
+        self.text.get(self.control_start?..)
+    }
 }
 
 /// How posting one part ended (MSG-05; DISC-OUT req. 5-6, 16, 26).
@@ -79,13 +90,13 @@ pub(crate) trait Relay: Send + Sync + 'static {
     const NAME: &'static str;
     /// A part whose post ended uncertain may be posted again: the platform enforces the nonce
     /// (Discord). Elsewhere an uncertain part is never repeated (MSG req. 8, DESIGN 5.1).
-    const REPEATABLE: bool;
+    const REPEATABLE: bool = false;
     /// A live message is never received live again once the hub restarts: one whose arrival did
     /// not commit before a crash comes back only through the catch-up read, as a message not read
     /// live, so the lead's transcript is searched before any send (Discord: a new Gateway session
     /// replays nothing). The round may then hand it off while its arrival commits (decision 15).
     /// Telegram and Slack redeliver what was not acknowledged as live messages: they commit first.
-    const LIVE_ONCE: bool;
+    const LIVE_ONCE: bool = false;
     /// A first part refused in the answer room ([`Relay::answer_room`]) is posted as the linked
     /// reply in the request's room instead (Discord). Slack's answer room is the thread that reply
     /// would open anyway, and a refusal there is mostly a rate limit: it keeps the room and retries.
@@ -99,33 +110,17 @@ pub(crate) trait Relay: Send + Sync + 'static {
     fn parts(&self, text: &str) -> Result<Vec<text::SplitPart>, String>;
 
     /// The deterministic nonce of part `index` of the reply to `source` in `room`.
-    fn nonce(&self, room: &str, source: &str, index: usize) -> String;
+    fn nonce(&self, room: &str, source: &str, index: usize) -> String {
+        format!("{room}/{source}/{index}")
+    }
 
     /// The queued raw message as the normalised owner message (MSG-01).
     fn normalise(&self, row: &crate::store::relay::QueueRow) -> Result<Inbound, String>;
 
-    /// Recognizes local control text after the transport admitted and normalized a message.
-    fn superkit_command(
-        &self,
-        row: &crate::store::relay::QueueRow,
-        inbound: &Inbound,
-    ) -> Option<superkit::Command> {
-        superkit::Command::message(self.control_text(row, &inbound.text)?, None)
+    /// Telegram accepts `/superkit@username` for this bot alone.
+    fn bot_username(&self) -> Option<&str> {
+        None
     }
-
-    /// The message's own text without an address to this bot, when the relay uses one.
-    /// `None` means the text cannot establish authority for either form of control.
-    fn control_text<'a>(
-        &self,
-        _row: &crate::store::relay::QueueRow,
-        text: &'a str,
-    ) -> Option<&'a str> {
-        Some(text)
-    }
-
-    /// When the platform says the queued message was first sent, in epoch milliseconds (an edit
-    /// keeps the time of the message it edits); `None` when it does not say.
-    fn sent_ms(&self, row: &crate::store::relay::QueueRow) -> Option<i64>;
 
     /// Another room bound to `source` that takes the whole answer to it instead of a reply in `room`
     /// (Discord: the thread started from that message). `None` keeps the reply in `room`; `Err`
@@ -181,9 +176,6 @@ pub(crate) trait Relay: Send + Sync + 'static {
     /// the done mark first, then the seen mark removed, so the request never shows neither.
     fn done(&self, room: &str, message: &str) -> impl Future<Output = Result<(), String>> + Send;
 
-    /// Shows that an answer is being written; relays without such a signal say so.
-    fn typing(&self, room: &str) -> impl Future<Output = Result<(), String>> + Send;
-
     /// The room's name, topic and kind, one bounded lookup (DISC-IN req. 53).
     fn facts(&self, room: &str) -> impl Future<Output = Result<Facts, String>> + Send;
 }
@@ -197,19 +189,7 @@ pub(crate) trait AnyRelay: Send + Sync {
 
     fn normalise(&self, row: &crate::store::relay::QueueRow) -> Result<Inbound, String>;
 
-    fn superkit_command(
-        &self,
-        row: &crate::store::relay::QueueRow,
-        inbound: &Inbound,
-    ) -> Option<superkit::Command>;
-
-    fn sent_ms(&self, row: &crate::store::relay::QueueRow) -> Option<i64>;
-
-    fn control_text<'a>(
-        &self,
-        row: &crate::store::relay::QueueRow,
-        text: &'a str,
-    ) -> Option<&'a str>;
+    fn bot_username(&self) -> Option<&str>;
 
     fn answer_room<'a>(
         &'a self,
@@ -257,24 +237,8 @@ impl<R: Relay> AnyRelay for R {
         Relay::normalise(self, row)
     }
 
-    fn superkit_command(
-        &self,
-        row: &crate::store::relay::QueueRow,
-        inbound: &Inbound,
-    ) -> Option<superkit::Command> {
-        Relay::superkit_command(self, row, inbound)
-    }
-
-    fn sent_ms(&self, row: &crate::store::relay::QueueRow) -> Option<i64> {
-        Relay::sent_ms(self, row)
-    }
-
-    fn control_text<'a>(
-        &self,
-        row: &crate::store::relay::QueueRow,
-        text: &'a str,
-    ) -> Option<&'a str> {
-        Relay::control_text(self, row, text)
+    fn bot_username(&self) -> Option<&str> {
+        Relay::bot_username(self)
     }
 
     fn answer_room<'a>(

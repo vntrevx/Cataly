@@ -172,6 +172,7 @@ async fn codex_result_returns_a_rate_limit_without_retrying_the_post() {
         .unwrap()
         .unwrap_err();
     assert!(limited.contains("rate limited"), "{limited}");
+    assert_eq!(posts(&seen).len(), 1);
     result.post(REQUEST, "", "Retry after limit").await.unwrap();
     assert_eq!(posts(&seen).len(), 2);
     drop(store);

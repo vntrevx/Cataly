@@ -358,6 +358,7 @@ impl<R: Runtime> Lanes<R> {
         };
         if !matches!(rec.state, State::Running | State::Rejected | State::Claimed)
             || rec.intent.is_some()
+            || rec.model_request.is_some()
             || rec.pending_reopen.is_some()
             || rec.runtime != crate::config::session::RuntimeKind::Headless
             || !paused()
@@ -420,11 +421,11 @@ impl<R: Runtime> Lanes<R> {
             step: "intent".into(),
             receipt: vec![format!("reason: {reason}"), "worktrees kept".into()],
             quiescence: crate::host::startup::Cleanup::Unknown,
-            lesson: None,
         });
         rec.prev = Some(rec.state);
         rec.state = State::Held;
         rec.pending_reopen = None;
+        rec.model_request = None;
         let rev = self
             .save(&rec, Some(rev), Some(format!("stop requested: {reason}")))
             .await?;
@@ -556,7 +557,6 @@ impl<R: Runtime> Lanes<R> {
             checks: lines.clone(),
             step: "intent".into(),
             receipt: lines,
-            lesson: None,
             quiescence: crate::host::startup::Cleanup::Unknown,
         });
         rec.prev = Some(rec.state);
@@ -700,6 +700,7 @@ impl<R: Runtime> Lanes<R> {
             }
         }
         rec.state = State::Closed;
+        rec.model_request = None;
         rec.outcome = Some(intent.outcome.clone());
         rec.closed_ms = Some(now_ms());
         rec.receipt = intent.receipt.clone();
@@ -733,6 +734,9 @@ impl<R: Runtime> Lanes<R> {
             },
         )
         .await?;
+        self.starts.unschedule(&rec.key);
+        // A different recovery may be waiting for the slot this run released.
+        self.nudge.notify_one();
         self.env.event_stream.wake_after_commit();
         self.spend
             .lock()
@@ -773,12 +777,16 @@ impl<R: Runtime> Lanes<R> {
     /// message and on a beat while a written batch is unconfirmed, oversight wakes, and the lane's
     /// last words not covered by a report go to its thread ([`Lanes::turn_words`]).
     #[allow(clippy::too_many_lines)]
-    pub(super) async fn watch(self: Arc<Self>, key: String, session: Arc<R::Session>) {
-        let mut events = session.subscribe();
+    pub(super) async fn watch(
+        self: Arc<Self>,
+        key: String,
+        session: Arc<R::Session>,
+        mut events: tokio::sync::broadcast::Receiver<(u64, SessionEvent)>,
+        inbox: Arc<super::InboxGate>,
+    ) {
         // An accepted write need not produce a session event. Its inbox wakes this lane's
         // confirmation beat even after an empty beat stopped it. The first beat covers writes
         // made before this watch began; later wakes never postpone a check already due.
-        let inbox = self.inboxes.gate(&key);
         let mut beat = std::pin::pin!(tokio::time::sleep(CONFIRM_BEAT));
         let mut armed = true;
         let mut rechecks = crate::host::inbox::Rechecks::default();
@@ -788,9 +796,12 @@ impl<R: Runtime> Lanes<R> {
                 got = events.recv() => Some(got),
                 () = inbox.sent.notified() => None,
                 () = &mut beat, if armed => {
-                    armed = self.mailbox(&key).unconfirmed().await;
-                    if armed {
+                    let changed = self.drive_model(&key, &session, &inbox, false).await;
+                    armed = *inbox.writer.lock().await || self.mailbox(&key).unconfirmed().await;
+                    if changed || armed {
                         self.flush_inbox(&key, &session, false).await;
+                    }
+                    if armed {
                         beat.as_mut().reset(tokio::time::Instant::now() + CONFIRM_BEAT);
                     }
                     continue;
@@ -810,7 +821,12 @@ impl<R: Runtime> Lanes<R> {
             }
             let event = match got {
                 Some(Ok((_, e))) => e,
-                None | Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                None | Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    if self.drive_model(&key, &session, &inbox, false).await {
+                        self.flush_inbox(&key, &session, false).await;
+                    }
+                    continue;
+                }
                 Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return,
             };
             rechecks.follow(&event);
@@ -842,6 +858,7 @@ impl<R: Runtime> Lanes<R> {
                 | SessionEvent::Settled { .. } => {
                     let idle = idle_after_readback(&*session).await;
                     if idle {
+                        self.drive_model(&key, &session, &inbox, false).await;
                         self.keep_if(&key, |r| {
                             std::mem::replace(&mut r.watch.active_noticed, false)
                         })
@@ -877,6 +894,7 @@ impl<R: Runtime> Lanes<R> {
                         false,
                     )
                     .await;
+                    self.drive_model(&key, &session, &inbox, false).await;
                     self.flush_inbox(&key, &session, false).await;
                 }
                 SessionEvent::Stopped { record } => {
@@ -914,9 +932,21 @@ impl<R: Runtime> Lanes<R> {
         );
         rec.lost = Some(why.clone());
         rec.startup_cleanup = Some(stopped.cleanup);
-        let _ = self
+        let saved = self
             .save(&rec, Some(rev), Some(format!("lost: {why}")))
             .await;
+        if saved.is_ok()
+            && stopped.how == "exited"
+            && stopped.cleanup == crate::host::startup::Cleanup::LocalReaped
+            && rec.worker.is_none()
+            && rec.runtime == crate::config::session::RuntimeKind::Headless
+            && matches!(rec.state, State::Running | State::Rejected | State::Claimed)
+        {
+            self.starts
+                .schedule(key, rec.run_id, Some(Duration::from_secs(5)));
+            self.nudge.notify_one();
+            return;
+        }
         self.emit(
             Emit::new(EventKind::WorkEnded, Severity::Warning, true, key)
                 .with("lane", key)
@@ -952,6 +982,53 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_exit_during_binding_reaches_the_lane_even_if_the_watcher_starts_late() {
+        use crate::host::startup::{Cleanup, StartupStage};
+        use crate::host::testing::{Fake, spec};
+
+        let (store, _writer, dir) = crate::store::tests::open_temp("lane-exit-at-binding");
+        let (lanes, rec) = super::super::tests::registration_lane(store, &dir).await;
+        let fake = Fake::start();
+        let (session, _) = fake.bind(spec("handle", None)).await.unwrap();
+        let events = session.binding_events().unwrap();
+        lanes
+            .live_map()
+            .insert(rec.key.clone(), Arc::clone(&session));
+        let mut states = session.states();
+        fake.exit();
+        let limit = Duration::from_secs(5);
+        tokio::time::timeout(limit, states.wait_for(|s| s.stop.is_some()))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // A new binding must reject the dead child, but the existing one must see its exit.
+        assert!(matches!(
+            session.binding_events(),
+            Err(crate::host::StartError::Startup {
+                stage: StartupStage::Binding,
+                cleanup: Cleanup::LocalReaped,
+                ..
+            })
+        ));
+        tokio::time::timeout(
+            limit,
+            Arc::clone(&lanes).watch(
+                rec.key.clone(),
+                session,
+                events,
+                lanes.inboxes.gate(&rec.key),
+            ),
+        )
+        .await
+        .unwrap();
+        let (lost, _) = lanes.load(&rec.key).await.unwrap();
+        assert_eq!(lost.run_id, rec.run_id);
+        assert_eq!(lost.startup_cleanup, Some(Cleanup::LocalReaped));
+        assert!(lost.lost.unwrap().starts_with("exited"));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_idle_lane_confirms_a_silent_write_after_an_empty_beat() {
         use crate::host::inbox::{Message, ReceiptState};
@@ -963,7 +1040,10 @@ mod tests {
         let mailbox = lanes.mailbox(&rec.key);
         let fake = Fake::start();
         let (session, _) = fake.bind(spec("handle", None)).await.unwrap();
-        let watch = tokio::spawn(Arc::clone(&lanes).watch(rec.key, Arc::clone(&session)));
+        let events = session.binding_events().unwrap();
+        let inbox = lanes.inboxes.gate(&rec.key);
+        let watch =
+            tokio::spawn(Arc::clone(&lanes).watch(rec.key, Arc::clone(&session), events, inbox));
         // Let the watch find an empty inbox and stop its confirmation timer.
         tokio::time::sleep(CONFIRM_BEAT * 2).await;
 
@@ -1114,17 +1194,19 @@ mod tests {
             s.goal_refusals = ["busy: another change is in flight"].into();
         });
         let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
-        let before = fake.seen("goal").len();
+        let reads = fake.seen("get_state").len();
+        fake.set(|s| s.hold_states = true);
+        let resume = tokio::spawn(async move { goal_to(&*session, "resume", &GOING).await });
+        fake.wait_seen("get_state", reads + 1).await;
         assert_eq!(
-            goal_to(&*session, "resume", &GOING).await,
-            Ok(GoalStatus::Active)
+            changes(&fake, "resume"),
+            1,
+            "retried before reading the goal"
         );
-        let commands = fake.seen("goal");
-        let operations: Vec<_> = commands[before..]
-            .iter()
-            .map(|c| c["op"].as_str())
-            .collect();
-        assert_eq!(operations, [Some("resume"), Some("get"), Some("resume")]);
+        fake.set(|s| s.hold_states = false);
+        fake.release_states();
+        assert_eq!(resume.await.unwrap(), Ok(GoalStatus::Active));
+        assert_eq!(changes(&fake, "resume"), 2);
     }
 
     /// After contention, check what the other operation left before attempting another resume.

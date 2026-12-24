@@ -49,7 +49,7 @@ impl<R: Runtime> Lead<R> {
 
     /// A lead that was running will wake after retirement even if autostart is disabled.
     pub(super) fn rotation_pending(&self) -> bool {
-        self.phase().0 == Phase::NotStarted && self.current().is_some()
+        self.phase().kind == Phase::NotStarted && self.current().is_some()
     }
 
     pub(super) async fn rollover_if_idle(&self) {
@@ -101,7 +101,7 @@ impl<R: Runtime> Lead<R> {
                 log::warn("lead rollover hold not recorded", &[("error", &error)]);
             }
             *self.current.lock().unwrap_or_else(PoisonError::into_inner) = None;
-            self.set_phase(Phase::Held, Some(reason.into()));
+            self.set_hold(super::Hold::new(super::Cause::Ownership, reason.into()));
             return;
         }
         self.set_phase(Phase::NotStarted, None);

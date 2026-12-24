@@ -109,7 +109,9 @@ fn view_lines(v: &Value) -> Vec<String> {
         .map_or_else(String::new, |r| {
             // A hold says why in plain words, as its notice does; the raw reason is in `--json`.
             let r = if held {
-                crate::host::lead::notice::Cause::of(r)
+                v.get("hold_cause")
+                    .and_then(|v| crate::host::lead::notice::Cause::deserialize(v).ok())
+                    .unwrap_or_else(|| crate::host::lead::notice::Cause::legacy(r))
                     .text(crate::config::Language::English)
                     .0
             } else {

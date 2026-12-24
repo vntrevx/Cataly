@@ -8,11 +8,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use hyper::Method;
 use serde_json::{Value, json};
 use tokio::sync::watch;
+use twilight_model::channel::{ChannelFlags, ChannelType, thread::AutoArchiveDuration};
 
-use super::{ChannelRef, Rest, Sent, Snowflake, Upload};
+use super::{Body, ChannelRef, Rest, Route, Sent, Snowflake, Upload, channel_kind};
 use crate::config::Config;
 use crate::lanes::attach::File;
 use crate::lanes::{BoxFut, Category, NewThread, Posted, ThreadStatus, Threads};
@@ -120,7 +120,7 @@ pub(crate) fn work_forum(watched: &[Snowflake], listed: &[Value]) -> Option<Snow
                     == Some(*w)
             })?;
             let tags = status_tags(l);
-            (l.get("type").and_then(Value::as_u64) == Some(15)
+            (channel_kind(l) == Some(ChannelType::GuildForum)
                 && ThreadStatus::ALL
                     .iter()
                     .all(|s| tags.iter().any(|(_, t)| t == s)))
@@ -177,7 +177,7 @@ async fn source(
     };
     // The source channel's type is always looked up, listed or not.
     let channel = rest.channel(room).await.map_err(|e| (false, e.why))?;
-    if matches!(channel.get("type").and_then(Value::as_u64), Some(10..=12)) {
+    if channel_kind(&channel).is_some_and(ChannelType::is_thread) {
         let parent = channel
             .get("parent_id")
             .and_then(Value::as_str)
@@ -194,8 +194,12 @@ async fn source(
 
 /// The type of a thread started without a message in a channel of type `kind`: an announcement
 /// channel takes announcement threads (10), others public threads (11).
-fn sibling(kind: Option<u64>) -> u64 {
-    if kind == Some(5) { 10 } else { 11 }
+fn sibling(kind: Option<ChannelType>) -> ChannelType {
+    if kind == Some(ChannelType::GuildAnnouncement) {
+        ChannelType::AnnouncementThread
+    } else {
+        ChannelType::PublicThread
+    }
 }
 
 /// Where a lane thread from a message in `room` goes, with the source's server: `None` for a
@@ -207,7 +211,7 @@ async fn beside(
     config: &Config,
     room: Snowflake,
     alone: bool,
-) -> Result<(Option<(Snowflake, Option<u64>)>, Option<String>), (bool, String)> {
+) -> Result<(Option<(Snowflake, Option<ChannelType>)>, Option<String>), (bool, String)> {
     let (channel, parent) = source(rest, config, room).await?;
     let guild = channel
         .get("guild_id")
@@ -218,14 +222,23 @@ async fn beside(
     // media parent takes a post with a starter message instead. Discord gives a message one
     // thread, so a second from a message in a listed channel starts beside it there.
     let Some(parent) = parent else {
-        let kind = channel.get("type").and_then(Value::as_u64);
+        let kind = channel_kind(&channel);
         return Ok((alone.then_some((room, Some(sibling(kind)))), guild));
     };
     let home = rest.channel(parent).await.map_err(|e| (false, e.why))?;
-    let kind = home.get("type").and_then(Value::as_u64);
-    let forum = matches!(kind, Some(15 | 16));
-    // REQUIRE_TAG (1 << 4): the product never picks a tag itself.
-    if forum && home.get("flags").and_then(Value::as_u64).unwrap_or(0) & (1 << 4) != 0 {
+    let kind = channel_kind(&home);
+    let forum = matches!(
+        kind,
+        Some(ChannelType::GuildForum | ChannelType::GuildMedia)
+    );
+    if forum
+        && home
+            .get("flags")
+            .and_then(Value::as_u64)
+            .is_some_and(|bits| {
+                ChannelFlags::from_bits_retain(bits).contains(ChannelFlags::REQUIRE_TAG)
+            })
+    {
         return Err((
             false,
             "the forum requires a tag on every post; no work session thread was made".into(),
@@ -305,15 +318,15 @@ impl DiscordThreads {
                 .ok_or_else(|| "invalid Discord parent ID".to_string()),
         };
         let channel = rest.channel(room).await.map_err(|e| e.why)?;
-        let Some(kind) = channel.get("type").and_then(Value::as_u64) else {
+        let Some(kind) = channel_kind(&channel) else {
             return Err("missing Discord channel type".into());
         };
-        if !matches!(kind, 10..=12) {
+        if !kind.is_thread() {
             return parent(&channel);
         }
         let container = parent(&channel)?.ok_or("missing Discord thread parent")?;
         let container = rest.channel(container).await.map_err(|e| e.why)?;
-        if container.get("type").and_then(Value::as_u64).is_none() {
+        if channel_kind(&container).is_none() {
             return Err("missing Discord parent channel type".into());
         }
         parent(&container)
@@ -373,7 +386,7 @@ impl DiscordThreads {
         let Some(guild) = channel.get("guild_id").and_then(Value::as_str) else {
             return Ok(None);
         };
-        if channel.get("type").and_then(Value::as_u64) == Some(12) {
+        if channel_kind(&channel) == Some(ChannelType::PrivateThread) {
             return Ok(None);
         }
         let container = match parent {
@@ -453,22 +466,22 @@ impl DiscordThreads {
         // Only a post in the work-session forum carries its status; elsewhere the panel shows it.
         let work = self.work_forum(&rest, &config).await?;
         if let Some(forum) = parent.filter(|p| Some(*p) == work) {
-            let applied: Vec<String> = channel
+            let applied: Vec<&str> = channel
                 .get("applied_tags")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .filter_map(|t| t.as_str().map(str::to_string))
+                .filter_map(Value::as_str)
                 .collect();
             let tags = status_tags(&rest.channel(forum).await.map_err(|e| e.why)?);
             if let Some((want, _)) = tags.iter().find(|(_, s)| *s == status) {
                 // The owner's own tags stay; one status tag replaces the others.
-                let mut next: Vec<String> = applied
+                let mut next: Vec<&str> = applied
                     .iter()
+                    .copied()
                     .filter(|a| !tags.iter().any(|(t, _)| t == *a))
-                    .cloned()
                     .collect();
-                next.push(want.clone());
+                next.push(want);
                 if next != applied {
                     body.insert("applied_tags".into(), json!(next));
                 }
@@ -485,16 +498,9 @@ impl DiscordThreads {
         {
             body.insert("archived".into(), json!(false));
         }
-        rest.call(
-            "PATCH channels",
-            Method::PATCH,
-            &format!("/channels/{thread}"),
-            Some(Value::Object(body)),
-            Kind::Idempotent,
-        )
-        .await
-        .map(drop)
-        .map_err(|e| e.why)
+        rest.update_thread(thread, Value::Object(body))
+            .await
+            .map_err(|e| e.why)
     }
 
     async fn create_now(
@@ -529,6 +535,12 @@ impl DiscordThreads {
             None => Some(beside(&rest, &config, room, alone).await?),
         };
         proven(&rest, room, message, &owners).await?;
+        let threads = |channel| route!(POST, "/channels/{channel}/threads", Some(channel));
+        let post = |content: &str| {
+            json!({ "name": title, "auto_archive_duration": AutoArchiveDuration::Week,
+                "message": { "content": content,
+                    "allowed_mentions": { "parse": [], "replied_user": false } } })
+        };
         if let Some((f, tags, guild)) = forum {
             // A forum post starts with a link to its source.
             let working: Vec<&str> = tags
@@ -537,20 +549,10 @@ impl DiscordThreads {
                 .map(|(t, _)| t.as_str())
                 .into_iter()
                 .collect();
-            let body = json!({ "name": title, "auto_archive_duration": 10080,
-                "applied_tags": working,
-                "message": {
-                    "content": link(&guild, room, message),
-                    "allowed_mentions": { "parse": [], "replied_user": false } } });
-            let path = format!("/channels/{f}/threads");
+            let mut body = post(&link(&guild, room, message));
+            super::put(&mut body, "applied_tags", json!(working));
             match rest
-                .call(
-                    "POST channels/threads",
-                    Method::POST,
-                    &path,
-                    Some(body),
-                    Kind::Once,
-                )
+                .call(threads(f), Some(Body::Json(body)), Kind::Once)
                 .await
             {
                 Ok(created) => return Self::made(rest, &config, &created, f, owner, None),
@@ -567,34 +569,33 @@ impl DiscordThreads {
             None => beside(&rest, &config, room, alone).await?,
         };
         // A DM has no server; its link names `@me`.
-        let link = link(place.1.as_deref().unwrap_or("@me"), room, message);
-        let (home, call, path, body) = match place.0 {
+        let link = || link(place.1.as_deref().unwrap_or("@me"), room, message);
+        let (home, route, body) = match place.0 {
             None => (
                 room,
-                "POST channels/messages/threads",
-                format!("/channels/{room}/messages/{message}/threads"),
-                json!({ "name": title, "auto_archive_duration": 10080 }),
+                route!(
+                    POST,
+                    "/channels/{room}/messages/{message}/threads",
+                    Some(room)
+                ),
+                json!({ "name": title, "auto_archive_duration": AutoArchiveDuration::Week }),
             ),
             Some((p, None)) => (
                 p,
-                "POST channels/threads",
-                format!("/channels/{p}/threads"),
-                json!({ "name": title, "auto_archive_duration": 10080,
-                    "message": { "content": if alone { &link } else { title },
-                    "allowed_mentions": { "parse": [], "replied_user": false } } }),
+                threads(p),
+                if alone { post(&link()) } else { post(title) },
             ),
             Some((p, Some(sibling))) => (
                 p,
-                "POST channels/threads",
-                format!("/channels/{p}/threads"),
-                json!({ "name": title, "auto_archive_duration": 10080, "type": sibling }),
+                threads(p),
+                json!({ "name": title, "auto_archive_duration": AutoArchiveDuration::Week, "type": sibling }),
             ),
         };
         let created = rest
-            .call(call, Method::POST, &path, Some(body), Kind::Once)
+            .call(route, Some(Body::Json(body)), Kind::Once)
             .await
             .map_err(|e| (e.uncertain, e.why))?;
-        let opener = (alone && matches!(place.0, Some((_, Some(_))))).then_some(link);
+        let opener = (alone && matches!(place.0, Some((_, Some(_))))).then(link);
         Self::made(rest, &config, &created, home, owner, opener)
     }
 
@@ -625,9 +626,11 @@ impl DiscordThreads {
             Box::pin(async move {
                 let _ = rest
                     .call(
-                        "PUT channels/thread-members",
-                        Method::PUT,
-                        &format!("/channels/{thread}/thread-members/{owner}"),
+                        route!(
+                            PUT,
+                            "/channels/{thread}/thread-members/{owner}",
+                            Some(thread)
+                        ),
                         None,
                         Kind::Idempotent,
                     )

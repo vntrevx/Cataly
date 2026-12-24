@@ -40,6 +40,7 @@ const SWEEP: Duration = Duration::from_secs(30);
 /// time, so that a restart does not check every worker at once.
 const CHECK_FIRST: Duration = Duration::from_secs(30);
 /// A check the owner asks for is not repeated within this time of the last one.
+#[cfg(feature = "ops")]
 const CHECK_FRESH_MS: i64 = 30_000;
 /// `status` answers within this time.
 const STATUS: Duration = Duration::from_secs(5);
@@ -1705,6 +1706,7 @@ impl Workers {
     /// The owner asked about `name`: its check now, unless one is queued or running, it ended within
     /// [`CHECK_FRESH_MS`], a connection to it failed within [`RETRY`], or the hub stops. The handle
     /// ends with the check.
+    #[cfg(feature = "ops")]
     pub(crate) fn check_now(self: &Arc<Self>, name: &str) -> Option<tokio::task::JoinHandle<()>> {
         if self.stopped.load(Ordering::Acquire)
             || !self.config.borrow().workers.contains_key(name)
@@ -1763,7 +1765,7 @@ impl Workers {
         let resources = match live {
             Some(link) => link.resources().await,
             None => {
-                if let Ok((link, made)) = self.open(name).await {
+                if let Ok((link, made)) = self.open(name, None).await {
                     let resources = link.resources().await;
                     if let Some(mark) = made {
                         self.release(&link, Release::Unused(mark)).await;
@@ -1822,7 +1824,7 @@ impl Workers {
                 let at = crate::jobs::instant_text(now_ms());
                 (State::Offline, Some(format!("connection lost at {at}")))
             };
-            (state, self.transition(name, state, reason, None))
+            (state, self.transition(name, state, reason, None, None))
         };
         if matches!(cause, Release::Ended) {
             if state == State::Idle {
@@ -1861,6 +1863,7 @@ impl Workers {
         state: State,
         reason: Option<String>,
         hello: Option<Hello>,
+        verifying: Option<&Update>,
     ) -> Option<Emit> {
         let now = now_ms();
         let mut records = self.records();
@@ -1872,10 +1875,11 @@ impl Workers {
         record.state = state;
         record.reason = reason;
         if let Some(h) = hello {
+            if state == State::Online {
+                record.seen_ms = Some(now);
+                record.settle(&h.version, verifying);
+            }
             record.hello = Some(h);
-        }
-        if state == State::Online {
-            record.seen_ms = Some(now);
         }
         // One event per change, never repeated while the state holds (design 2.9).
         match (before, state) {
@@ -1924,11 +1928,16 @@ impl Workers {
 
     /// The live connection to `name`, connecting when there is none.
     pub(crate) async fn connect(self: &Arc<Self>, name: &str) -> Result<Arc<Link>, String> {
-        self.open(name).await.map(|(link, _)| link)
+        self.open(name, None).await.map(|(link, _)| link)
     }
 
     /// [`Workers::connect`] and, only for a new connection, its initial generation.
-    async fn open(self: &Arc<Self>, name: &str) -> Result<(Arc<Link>, Option<u64>), String> {
+    /// `verifying` identifies the installed update whose idle wait just ended.
+    async fn open(
+        self: &Arc<Self>,
+        name: &str,
+        verifying: Option<&Update>,
+    ) -> Result<(Arc<Link>, Option<u64>), String> {
         let config = Arc::clone(&self.config.borrow());
         let settings = config
             .workers
@@ -1946,6 +1955,14 @@ impl Workers {
             return Err(format!("{name}: the hub is stopping"));
         }
         if let Some(link) = self.live(name) {
+            // A replacement may have arrived before the installation was recorded.
+            let changed = self
+                .records()
+                .get_mut(name)
+                .is_some_and(|record| record.settle(&link.hello.version, verifying));
+            if changed {
+                self.store_record(name).await;
+            }
             return Ok((link, None));
         }
         let target = Target::of(name, settings, &self.config_dir, &self.logs)?;
@@ -1958,7 +1975,13 @@ impl Workers {
                         None
                     } else {
                         links.insert(name.to_string(), Arc::clone(&link));
-                        Some(self.transition(name, State::Online, None, Some(link.hello.clone())))
+                        Some(self.transition(
+                            name,
+                            State::Online,
+                            None,
+                            Some(link.hello.clone()),
+                            verifying,
+                        ))
                     }
                 };
                 let Some(event) = registered else {
@@ -1968,7 +1991,6 @@ impl Workers {
                 self.emit(event);
                 self.store_record(name).await;
                 log::info("worker connected", &[("worker", &name)]);
-                self.settle(name, &link.hello.version).await;
                 self.reached(name, true);
                 self.changed.send_modify(|n| *n += 1);
                 crate::sys::spawn_detached(Arc::clone(self).watch(Arc::clone(&link), accepted));
@@ -1987,7 +2009,7 @@ impl Workers {
                     "worker connection failed",
                     &[("worker", &name), ("reason", &text)],
                 );
-                self.emit(self.transition(name, state, Some(text.clone()), hello));
+                self.emit(self.transition(name, state, Some(text.clone()), hello, None));
                 self.store_record(name).await;
                 Err(format!("{name}: {text}"))
             }

@@ -80,8 +80,8 @@ limits view and health report of the watch-schedule area (WS-xx), on dialogs and
    a problem counts (health: N = 2 by default, 1 to 5).
 5. First run: a tick with no stored state records a baseline and reports nothing that already existed, except
    problems found by health and the spend-offer guard, which report at once.
-6. State is saved atomically after the tick's events have entered the stream. A crash may repeat an event; it never
-   loses one. State for subjects that no longer exist (a closed session, a removed repository) is deleted.
+6. The tick's state and events are committed together before the stream wakes its readers. A crash cannot
+   publish an event without its new state. State for subjects that no longer exist is deleted.
 7. Targets: the lead (urgent or deferred, per event kind), one or more messenger destinations (Discord channel or
    thread, Telegram chat, Slack channel), and the subject's own thread when the subject is a session that has one.
    Every event also goes to the daemon's event log, whatever the targets. Messenger posts never mention anyone.

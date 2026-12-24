@@ -2,6 +2,42 @@
 
 use std::io::{ErrorKind, IoSlice, Write};
 
+use tern_sdk::{Options, Session, SurfaceOptions, ui, wire::kind};
+
+/// Don't probe unrelated terminals or the wizard. The SDK checks the tty, multiplexer and
+/// negotiated kinds. `print` cannot disable `TERN_TSP_RECORD` or preserve our plain columns.
+pub(super) fn card<K: Into<ui::Text>, V: Into<ui::Text>>(
+    title: &str,
+    rows: impl Iterator<Item = (K, V)>,
+) -> bool {
+    if wizard_active()
+        || std::env::var_os("TERM_PROGRAM").as_deref() != Some(std::ffi::OsStr::new("tern"))
+    {
+        return false;
+    }
+    let options = Options::new()
+        .app("cataly")
+        .version(env!("CARGO_PKG_VERSION"))
+        .record(None)
+        .bracketed_paste(false)
+        .kitty_keyboard(false);
+    let Ok(Some(mut session)) = Session::<()>::connect(options) else {
+        return false;
+    };
+    if !session.caps().has_kind(kind::CARD) || !session.caps().has_kind(kind::KV) {
+        return false;
+    }
+    let Ok(surface) = session.open(SurfaceOptions::flow().listen(false)) else {
+        return false;
+    };
+    let body = rows.fold(ui::kv(), |kv, (key, value)| kv.item(key, value));
+    // Session drop closes the surface and restores the tty even on error. A cleanup failure
+    // after a successful frame must not print the report a second time.
+    session
+        .render(surface, ui::card().head(title).child(body))
+        .is_ok()
+}
+
 /// Writes text to stdout as it is.
 pub(crate) fn text(s: &str) {
     let _ = std::io::stdout().lock().write_all(s.as_bytes());
@@ -49,6 +85,15 @@ pub(super) fn enable_wizard() {
 pub(super) fn wizard_frame(kind: char, text: &str) -> std::io::Result<()> {
     let text = text.replace(['\r', '\n', '\x1e'], " ");
     write_line(&mut std::io::stdout().lock(), &format!("\x1e{kind} {text}"))
+}
+
+/// JSON escapes newlines, NUL and the record separator even inside external model names.
+pub(super) fn wizard_record(kind: char, record: &impl serde::Serialize) -> std::io::Result<()> {
+    let mut out = std::io::stdout().lock();
+    write!(out, "\x1e{kind} ")?;
+    serde_json::to_writer(&mut out, record)?;
+    out.write_all(b"\n")?;
+    out.flush()
 }
 
 #[cfg(windows)]

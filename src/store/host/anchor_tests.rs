@@ -214,7 +214,13 @@ fn a_changed_folder_is_history_and_a_second_transcript_holds_a_pinned_id() {
     tx.commit().unwrap();
     let selected = Reads(db).lead_target(Some("A")).unwrap();
     assert!(selected.row.is_none());
-    assert!(selected.hold.unwrap().contains("2 proven transcripts"));
+    assert!(
+        selected
+            .hold
+            .unwrap()
+            .reason
+            .contains("2 proven transcripts")
+    );
 }
 
 #[test]
@@ -493,7 +499,7 @@ fn two_transcripts_for_the_anchored_id_hold_until_its_anchored_transcript_binds(
     upgrade(&mut db, "anchor-two-files");
     let mut reads = Reads(db);
     let current = reads.lead_target(None).unwrap();
-    let hold = current.hold.clone().unwrap();
+    let hold = current.hold.unwrap().reason;
     assert!(hold.starts_with("ambiguous lead binding history"), "{hold}");
     assert!(
         hold.contains("`cataly lead start` resumes") && hold.contains("/sessions/B.jsonl"),
@@ -502,7 +508,7 @@ fn two_transcripts_for_the_anchored_id_hold_until_its_anchored_transcript_binds(
     assert!(!hold.contains("--fresh"), "{hold}");
     assert_eq!(current.row.unwrap().handle, "b");
     let pinned = reads.lead_target(Some("B")).unwrap();
-    assert_eq!(pinned.hold.as_deref(), Some(hold.as_str()));
+    assert_eq!(pinned.hold.unwrap().reason, hold);
     assert_eq!(pinned.row.unwrap().handle, "b");
     attempt(&mut reads.0, "copy", "resume", 10);
     let tx = reads.0.transaction().unwrap();

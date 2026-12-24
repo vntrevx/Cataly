@@ -1,13 +1,14 @@
 //! `[sessions]`, `[cataly]` and `[fallback]` (HOST req. 17-18, 21, 89; DESIGN 4.2, 9.2): the
 //! session cap, the provider credentials and extra flags OMP children get, the owner's spend-offer
-//! phrases, the standing chat session, and the 0.2.10 model fallback carried to OMP for one more
-//! version.
+//! phrases, the standing chat session, and legacy model fallback settings for hosted OMP.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use super::{CATALY_SECTION, ConfigError, Section, WORK_THREADS};
+use serde_json::{Value, json};
+
+use super::{CATALY_SECTION, Config, ConfigError, Section, WORK_THREADS};
 use crate::omp::tools::Eval;
 use crate::omp::transcript::model_selector;
 use crate::relay::discord::Snowflake;
@@ -233,14 +234,7 @@ pub(crate) struct LeadSettings {
     /// Owner messages that stop the current turn of the room's session instead of reaching it,
     /// lowercased; empty (the default) turns the stop off.
     pub(crate) stop_words: Vec<String>,
-    /// Whether the Jev model decides which follow-ups an answer promises (`relay::promise`), with
-    /// [`PROMISE_JEV_KEY`] listed in `[sessions] credentials`; `false` (the default): the rules
-    /// alone, with no model call.
-    pub(crate) promise_jev: bool,
 }
-
-/// The environment variable holding the System One API key `[cataly] promise_jev` uses.
-pub(crate) const PROMISE_JEV_KEY: &str = "TYPESAFE_API_KEY";
 
 /// `[cataly] stop_words`: at most this many, each at most this many characters.
 const STOP_WORDS_MAX: usize = 16;
@@ -439,49 +433,48 @@ pub(super) fn eval(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> Eval {
     }
 }
 
-/// `[fallback]` of a 0.2.10 file (DESIGN 9.2). This version still writes it into the overlay as
-/// OMP's `retry.*` settings, and `config check` asks to move it there; the next drops it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct FallbackSettings {
-    /// `retry.fallbackOn`.
-    pub(crate) on: Option<String>,
-    /// `retry.fallbackChains`: role -> ordered `provider/id` list.
-    pub(crate) chains: BTreeMap<String, Vec<String>>,
-}
-
-/// `[fallback]`, read as 0.2.10 read it: `None` when the file has no such section.
-pub(super) fn fallback(
+/// Translate `[fallback]` once. Even an empty section pinned these two settings in 0.2.10;
+/// omitted triggers and chains must still come from OMP.
+fn retry(
     errors: &mut Vec<ConfigError>,
     root: &mut Section<'_>,
-) -> Option<FallbackSettings> {
+    warnings: &mut Vec<String>,
+) -> Option<Value> {
     let mut f = root.table(errors, "fallback")?;
-    let mut fallback = FallbackSettings::default();
+    warnings.push(
+        "[fallback] overrides OMP only for hosted sessions: retry.modelFallback, \
+         retry.fallbackRevertPolicy and, when set, retry.fallbackOn and retry.fallbackChains"
+            .into(),
+    );
+    let mut retry = serde_json::Map::new();
+    retry.insert("modelFallback".into(), true.into());
+    retry.insert("fallbackRevertPolicy".into(), "cooldown-expiry".into());
     if let Some(on) = f.string(errors, "on") {
         if FALLBACK_ON.contains(&on) {
-            fallback.on = Some(on.to_string());
+            retry.insert("fallbackOn".into(), on.into());
         } else {
             errors.push(f.error("on", &format!("expected one of {}", FALLBACK_ON.join(", "))));
         }
     }
-    if let Some(mut chains) = f.table(errors, "chains") {
-        for (role, value) in chains.entries() {
-            let path = chains.child(role);
-            let list: Option<Vec<String>> = value
-                .as_array()
-                .and_then(|a| a.iter().map(|v| v.as_str().map(str::to_string)).collect());
-            match list {
-                Some(list) if list.iter().all(|m| model_selector(m)) => {
-                    fallback.chains.insert(role.clone(), list);
-                }
-                _ => errors.push(ConfigError {
-                    path,
-                    message: "expected a list of provider/id models".into(),
-                }),
+    if let Some(chains) = f.table(errors, "chains") {
+        let mut by_role = serde_json::Map::new();
+        for (role, value) in chains.table {
+            if let Some(models) = value.as_array()
+                && models
+                    .iter()
+                    .all(|model| model.as_str().is_some_and(model_selector))
+            {
+                by_role.insert(role.clone(), json!(models));
+            } else {
+                errors.push(chains.error(role, "expected a list of provider/id models"));
             }
+        }
+        if !by_role.is_empty() {
+            retry.insert("fallbackChains".into(), Value::Object(by_role));
         }
     }
     f.finish(errors);
-    Some(fallback)
+    Some(Value::Object(retry))
 }
 
 fn absolute(
@@ -638,7 +631,6 @@ fn lead_section(
     let categories = categories(errors, &mut l);
     let eval = eval(errors, &mut l);
     let stop_words = stop_words(errors, &mut l);
-    let promise_jev = l.bool(errors, "promise_jev").unwrap_or(false);
     l.finish(errors);
     let model = model.filter(|m| model_selector(m))?;
     Some(LeadSettings {
@@ -656,17 +648,13 @@ fn lead_section(
         categories,
         eval,
         stop_words,
-        promise_jev,
     })
 }
 
-pub(super) fn parse(
-    errors: &mut Vec<ConfigError>,
-    root: &mut Section<'_>,
-    sessions: &mut SessionSettings,
-    lead: &mut Option<LeadSettings>,
-    warnings: &mut Vec<String>,
-) {
+pub(super) fn parse(errors: &mut Vec<ConfigError>, root: &mut Section<'_>, config: &mut Config) {
+    let warnings = &mut config.warnings;
+    config.omp.retry = retry(errors, root, warnings);
+    let sessions = &mut config.sessions;
     if let Some(mut s) = root.table(errors, "sessions") {
         sessions.superkit_auto_update = s.bool(errors, "superkit_auto_update").unwrap_or(true);
         match s.string(errors, "memory_backend") {
@@ -706,9 +694,12 @@ pub(super) fn parse(
         s.finish(errors);
     }
     if let Some(key) = root.aliased_key(errors, warnings, CATALY_SECTION)
-        && let Some(l) = root.table(errors, key)
+        && let Some(mut l) = root.table(errors, key)
     {
-        *lead = lead_section(errors, l, warnings, sessions.memory_backend);
+        if l.bool(errors, "promise_jev").is_some() {
+            config.retired.push(l.child("promise_jev"));
+        }
+        config.lead = lead_section(errors, l, warnings, sessions.memory_backend);
     }
 }
 
@@ -955,17 +946,16 @@ mod tests {
         }
     }
 
-    /// Jev is off by default and set only as a boolean; whether its key may be read is decided
-    /// where it is used, so a missing credential never refuses the file.
     #[test]
-    fn promise_jev_is_an_off_by_default_boolean() {
-        let jev = |extra: &str| {
-            crate::config::parse(&format!("[cataly]\nmodel = \"p/m\"\n{extra}"))
-                .map(|c| c.lead.unwrap().promise_jev)
-        };
-        assert!(!jev("").unwrap());
-        assert!(!jev("promise_jev = false").unwrap());
-        assert!(jev("promise_jev = true").unwrap());
+    fn retired_promise_jev_warns_for_either_boolean_without_changing_the_lead() {
+        let jev = |extra: &str| crate::config::parse(&format!("[cataly]\nmodel = 'p/m'\n{extra}"));
+        let plain = jev("").unwrap();
+        assert_eq!(plain.retired, Vec::<String>::new());
+        for setting in ["promise_jev = true", "promise_jev = false"] {
+            let c = jev(setting).unwrap();
+            assert_eq!(c.retired, ["cataly.promise_jev"]);
+            assert_eq!(c.lead, plain.lead);
+        }
         for bad in ["promise_jev = \"yes\"", "promise_jev = 1"] {
             let errors = jev(bad).unwrap_err();
             assert!(

@@ -212,9 +212,9 @@ logic can move to Rust, leaving the extension as a forwarder.
     the background-job tool, 10 s for the report tool, 5 s when none is given), except that an operation the
     daemon lists with its own wait (`op_timeout_ms`) gets that wait: `answer` waits for the messenger's post,
     up to 150 s; `omp.reset` waits up to 200 s for OMP and cleanup. The daemon records every call
-    by its tool call ID for its run: the same call ID again gets the
-    first call's answer and runs nothing twice. If a result is unreadable, report that the
-    call already ran rather than repeating it. When the daemon cannot retain a new call,
+    by its tool call ID for its run. A duplicate gets the first answer while retained and never
+    runs twice. When the answer archive fills, the oldest answers expire, not their IDs. Report
+    expired or unreadable answers rather than repeating a call. When the daemon cannot retain a new call,
     refuse it before execution. Work sessions cannot use up the lead's capacity.
     A stop of the turn (OMP's abort signal) ends the wait at once, so an interrupt is never
     held up by the daemon. On timeout, stop or disconnect the call may still

@@ -161,21 +161,14 @@ impl Workers {
                 updating.insert(name.to_string(), rx.clone());
                 let (workers, name, tag) = (Arc::clone(self), name.to_string(), tag.to_string());
                 crate::sys::spawn_detached(async move {
-                    let outcome = workers.update_once(&name, &tag, &tx).await;
+                    let update = workers.update_once(&name, &tag, &tx).await;
                     crate::log::info(
                         "worker update",
                         &[
                             ("worker", &name),
-                            ("result", &outcome.text(Language::English)),
+                            ("result", &update.outcome.text(Language::English)),
                         ],
                     );
-                    // Pending was stored at installation. A new connection could already
-                    // have settled it; never write the old pending result over that.
-                    let update = if matches!(outcome, Outcome::Pending { .. }) {
-                        workers.last(&name)
-                    } else {
-                        workers.keep(&name, outcome).await
-                    };
                     let _ = tx.send(Some(update));
                     workers
                         .updating
@@ -204,56 +197,69 @@ impl Workers {
         name: &str,
         tag: &str,
         tx: &watch::Sender<Option<Update>>,
-    ) -> Outcome {
+    ) -> Update {
         let hub = release::VERSION;
+        // A retained install may settle during this very connection. Resume that update,
+        // rather than replacing its result with "already current" or installing it again.
+        let pending_for_hub = matches!(
+            self.records().get(name).and_then(|r| r.update.as_ref()),
+            Some(Update { outcome: Outcome::Pending { to, .. }, .. }) if to == hub
+        );
         let link = match self.connect(name).await {
             Ok(link) => link,
-            Err(reason) => return self.unreached(name, tag, reason),
+            Err(reason) => return self.unreached(name, tag, reason).await,
         };
-        let from = link.hello.version.clone();
-        match Version::parse(&from).zip(Version::parse(hub)) {
-            // Never past the hub: a newer worker may speak a newer bridge than this hub.
-            Some((worker, hub)) if worker >= hub => return Outcome::Current { version: from },
-            Some(_) => {}
-            None => {
-                return Outcome::Failed {
-                    reason: format!("its version {from} cannot be compared with this hub's {hub}"),
-                };
-            }
+        if pending_for_hub {
+            return self.apply(&link, tx).await;
         }
-        if self.pending(name).is_none_or(|(_, to)| to != hub) {
-            if let Err(outcome) = install(&link, tag).await {
-                return outcome;
-            }
-            self.keep(
-                name,
-                Outcome::Pending {
+        let from = &link.hello.version;
+        let outcome = match Version::parse(from).zip(Version::parse(hub)) {
+            // Never past the hub: a newer worker may speak a newer bridge than this hub.
+            Some((worker, hub)) if worker >= hub => Outcome::Current {
+                version: from.clone(),
+            },
+            Some(_) => match install(&link, tag).await {
+                Ok(()) => Outcome::Pending {
                     from: from.clone(),
                     to: hub.to_string(),
                 },
-            )
-            .await;
+                Err(outcome) => outcome,
+            },
+            None => Outcome::Failed {
+                reason: format!("its version {from} cannot be compared with this hub's {hub}"),
+            },
+        };
+        let update = self.keep(name, outcome).await;
+        if matches!(update.outcome, Outcome::Pending { .. }) {
+            self.apply(&link, tx).await
+        } else {
+            update
         }
-        self.apply(&link, tx).await
     }
 
-    /// The result for a worker the hub could not connect to: an installed update still waits for
-    /// its next connection; one that speaks another protocol needs the owner on it.
-    fn unreached(&self, name: &str, tag: &str, reason: String) -> Outcome {
-        if let Some((from, to)) = self.pending(name) {
-            return Outcome::Pending { from, to };
-        }
-        let record = self.records().get(name).cloned().unwrap_or_default();
-        if record.state == State::Incompatible {
-            let program = record
-                .hello
-                .and_then(|h| h.command)
-                .unwrap_or_else(|| "cataly".into());
-            return Outcome::Incompatible {
-                command: format!("{program} update --tag {tag}"),
-            };
-        }
-        Outcome::Offline { reason }
+    /// An outage cannot disprove an install. An incompatible hello needs an owner action.
+    async fn unreached(&self, name: &str, tag: &str, reason: String) -> Update {
+        let outcome = {
+            let records = self.records();
+            let record = records.get(name);
+            if let Some(r) = record.filter(|r| r.state == State::Incompatible) {
+                let program = r
+                    .hello
+                    .as_ref()
+                    .and_then(|h| h.command.as_deref())
+                    .unwrap_or("cataly");
+                Outcome::Incompatible {
+                    command: format!("{program} update --tag {tag}"),
+                }
+            } else if let Some(update) = record.and_then(|r| r.update.as_ref())
+                && matches!(update.outcome, Outcome::Pending { .. })
+            {
+                return update.clone();
+            } else {
+                Outcome::Offline { reason }
+            }
+        };
+        self.keep(name, outcome).await
     }
 
     /// Keep a single owner of the installed update through the idle wait. Callers can
@@ -262,10 +268,11 @@ impl Workers {
         self: &Arc<Self>,
         link: &Arc<Link>,
         tx: &watch::Sender<Option<Update>>,
-    ) -> Outcome {
+    ) -> Update {
         let name = &link.name;
-        let Some((from, to)) = self.pending(name) else {
-            return self.last(name).outcome;
+        let pending = self.last(name);
+        let Outcome::Pending { to, .. } = &pending.outcome else {
+            return pending;
         };
         loop {
             let quiet = link.quiet.notified();
@@ -303,21 +310,12 @@ impl Workers {
             }
         }
         // An explicit disconnect (notably `worker remove`) must not be undone by this waiter.
-        if link.activity().admission == Admission::Disconnected {
-            return Outcome::Pending { from, to };
+        if link.activity().admission != Admission::Disconnected
+            && let Err(reason) = self.open(name, Some(&pending)).await
+        {
+            return self.unreached(name, &format!("v{to}"), reason).await;
         }
-        match self.connect(name).await {
-            Ok(link) => {
-                applied(&from, &to, &link.hello.version).unwrap_or_else(|| Outcome::Failed {
-                    reason: format!(
-                        "{to} was installed, but worker mode still runs {}",
-                        link.hello.version
-                    ),
-                })
-            }
-            // The next connection runs the installed binary and settles the record.
-            Err(_) => Outcome::Pending { from, to },
-        }
+        self.last(name)
     }
 
     /// A lost lane or a journal whose attempt has no proven end also prevents a reconnect.
@@ -340,25 +338,6 @@ impl Workers {
             Ok(0) => None,
             Ok(n) => Some(format!("{n} attempts on it have no proven end")),
             Err(e) => Some(format!("its attempt journals cannot be read: {e}")),
-        }
-    }
-
-    /// A new connection to a worker whose installed update waited runs that binary: its record
-    /// says it is updated once the worker reports the version.
-    pub(super) async fn settle(&self, name: &str, version: &str) {
-        if let Some(outcome) = self
-            .pending(name)
-            .and_then(|(from, to)| applied(&from, &to, version))
-        {
-            self.keep(name, outcome).await;
-        }
-    }
-
-    /// The installed update `name` waits to apply: from and to.
-    fn pending(&self, name: &str) -> Option<(String, String)> {
-        match self.records().get(name)?.update.as_ref()?.outcome.clone() {
-            Outcome::Pending { from, to } => Some((from, to)),
-            _ => None,
         }
     }
 
@@ -387,15 +366,40 @@ impl Workers {
     }
 }
 
-/// Updated, once the worker reports `to` or newer.
-fn applied(from: &str, to: &str, now: &str) -> Option<Outcome> {
-    let reached = Version::parse(now)
-        .zip(Version::parse(to))
-        .is_some_and(|(now, to)| now >= to);
-    reached.then(|| Outcome::Updated {
-        from: from.to_string(),
-        to: now.to_string(),
-    })
+impl super::Record {
+    /// Settle an install with the accepted hello, in the same write as the connection.
+    /// An older version is a failure only on the reconnect for this exact install.
+    pub(super) fn settle(&mut self, version: &str, verifying: Option<&Update>) -> bool {
+        let Some(update) = &mut self.update else {
+            return false;
+        };
+        if verifying.is_some_and(|expected| expected != update) {
+            return false;
+        }
+        let Outcome::Pending { from, to } = &mut update.outcome else {
+            return false;
+        };
+        let outcome = if Version::parse(version)
+            .zip(Version::parse(to))
+            .is_some_and(|(running, target)| running >= target)
+        {
+            Outcome::Updated {
+                from: std::mem::take(from),
+                to: version.to_string(),
+            }
+        } else if verifying.is_some() {
+            Outcome::Failed {
+                reason: format!("{to} was installed, but worker mode still runs {version}"),
+            }
+        } else {
+            return false;
+        };
+        *update = Update {
+            at_ms: now_ms(),
+            outcome,
+        };
+        true
+    }
 }
 
 /// Runs the worker's own `cataly update --tag <tag> --no-restart` with worker mode's layout
@@ -506,6 +510,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_retained_install_uses_the_live_hello_instead_of_reporting_current() {
+        let workers = test_table();
+        let (mut link, _peer) = unanswered();
+        Arc::get_mut(&mut link).unwrap().hello.version = release::VERSION.into();
+        installed(&workers, &link).await;
+        let _active = link.begin().unwrap();
+
+        let result = workers
+            .update("box", &format!("v{}", release::VERSION))
+            .await;
+        assert_eq!(
+            result.outcome,
+            Outcome::Updated {
+                from: "0.2.8".into(),
+                to: release::VERSION.into(),
+            }
+        );
+        assert_eq!(workers.last("box"), result);
+        assert!(Arc::ptr_eq(&workers.live("box").unwrap(), &link));
+        link.mux.close();
+    }
+
+    #[tokio::test]
+    async fn an_old_waiter_cannot_fail_a_different_install() {
+        let workers = test_table();
+        let (mut link, _peer) = unanswered();
+        Arc::get_mut(&mut link).unwrap().hello.version = "0.2.8".into();
+        let old = installed(&workers, &link).await;
+        let next = workers
+            .keep(
+                "box",
+                Outcome::Pending {
+                    from: "0.2.8".into(),
+                    to: "99.0.0".into(),
+                },
+            )
+            .await;
+
+        workers.open("box", Some(&old)).await.unwrap();
+        assert_eq!(workers.last("box"), next);
+        link.mux.close();
+    }
+
+    #[tokio::test]
     async fn a_waiting_update_wakes_on_cancellation_and_keeps_the_replacement() {
         use std::task::{Context, Waker};
 
@@ -531,12 +579,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            result,
+            result.outcome,
             Outcome::Updated {
                 from: "0.2.8".into(),
                 to: release::VERSION.into(),
             }
         );
+        assert_eq!(workers.last("box"), result);
         assert!(Arc::ptr_eq(&workers.live("box").unwrap(), &next));
         assert!(!next.mux.is_closed());
         link.mux.close();
@@ -575,7 +624,7 @@ mod tests {
                 tokio::time::timeout(Duration::from_secs(1), applying)
                     .await
                     .unwrap(),
-                pending.outcome
+                pending
             );
             assert!(workers.live("box").is_none());
             assert_eq!(workers.records().get("box").unwrap().state, State::Idle);

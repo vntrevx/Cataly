@@ -15,6 +15,7 @@ mod maintenance_tests;
 mod memory;
 pub(crate) mod owner;
 mod persona;
+#[cfg(feature = "phone")]
 mod phone;
 pub(crate) mod setup_completion;
 pub(crate) mod shell_rule;
@@ -23,7 +24,7 @@ pub(crate) mod socket;
 mod stream_cwd_tests;
 mod streams;
 pub(crate) mod supervisor;
-mod timers;
+pub(crate) mod timers;
 mod to_lead;
 mod tool;
 mod updater;
@@ -63,7 +64,7 @@ use crate::sys::paths::Paths;
 use crate::sys::stall::{self, Heartbeat};
 use crate::sys::{host, now_ms};
 use dispatch::Dedupe;
-use supervisor::{Policy, Supervisor};
+use supervisor::Supervisor;
 
 /// The main loop must advance within this time (OJ req. 47).
 const STALL_LIMIT: Duration = Duration::from_secs(60);
@@ -98,6 +99,7 @@ pub(crate) struct Hub {
     timers: Arc<timers::Timers>,
     decisions: Arc<decisions::Decisions>,
     guidance: tokio::sync::Mutex<Vec<guidance::Proposal>>,
+    #[cfg(feature = "phone")]
     phone: Arc<phone::Phone>,
     #[cfg(feature = "voice")]
     pub(crate) voice: Arc<voice::Voice<Hosted>>,
@@ -160,7 +162,7 @@ impl Hub {
                 panel_people(&view, &self.lanes, workers.clone(), &self.jobs),
                 self.store.read(crate::store::Reads::owed_reply_count),
             );
-            Some(crate::jobs::ops::render::people_value(
+            Some(crate::jobs::ops::status::people_value(
                 &people,
                 unanswered.ok(),
                 config.hub.language,
@@ -226,6 +228,10 @@ impl Hub {
                 })
                 .filter(|_| not_running)
         };
+        let lead_cause = self
+            .lead
+            .hold_cause()
+            .filter(|_| not_running && !lead_recovering);
         Some(crate::proto::Resumed {
             lead: lead_start == Some(crate::proto::LeadStart::Resumed),
             lanes: lane_names.len(),
@@ -234,7 +240,8 @@ impl Hub {
             lead_reason,
             lead_asleep_ms,
             lead_recovering,
-            lead_held: not_running && !lead_recovering && self.lead.held(),
+            lead_held: lead_cause.is_some(),
+            lead_cause,
             ..crate::proto::Resumed::default()
         })
     }
@@ -626,7 +633,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         Err(code) => return code,
     };
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let (supervisor, mut exit_rx) = Supervisor::new(Policy::HUB, shutdown_rx.clone());
+    let (supervisor, mut exit_rx) = Supervisor::new(shutdown_rx.clone());
     let job_count = config.jobs.len();
     let (config_tx, config_rx) = watch::channel(config.applied());
     let omp = Omp::new();
@@ -726,7 +733,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     release_doubt_holds(&store).await;
     // Debug builds only: the hub wires the panel's people once the panel waits for them, as a
     // loaded host may.
-    #[cfg(debug_assertions)]
+    #[cfg(all(feature = "ops", debug_assertions))]
     if crate::sys::fault::named("people_late") {
         jobs.ctx().ops.asked().await;
     }
@@ -734,7 +741,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     {
         let (jobs, state, stop) = (jobs.clone(), paths.state_dir.clone(), shutdown_rx.clone());
         let activation = superkit_activation.clone();
-        supervisor.spawn_optional("superkit", move || {
+        supervisor.spawn("superkit", move || {
             crate::omp::superkit::run(
                 jobs.clone(),
                 state.clone(),
@@ -778,6 +785,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         timers,
         decisions,
         guidance: tokio::sync::Mutex::new(Vec::new()),
+        #[cfg(feature = "phone")]
         phone: phone::Phone::new(&paths.state_dir),
         #[cfg(feature = "voice")]
         voice: relays.voice,
@@ -803,6 +811,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
             socket::serve(Arc::clone(&hub), Arc::clone(&listener))
         });
     }
+    #[cfg(feature = "phone")]
     {
         let (hub, stop) = (Arc::clone(&hub), shutdown_rx.clone());
         supervisor.spawn("phone", move || {
@@ -1046,11 +1055,14 @@ fn voice_task(
         },
     );
     let tap = voice.tap(ops);
-    let panel_voice = Arc::clone(&voice);
-    jobs.ctx().ops.set_voice(Arc::new(move || {
-        let voice = Arc::clone(&panel_voice);
-        Box::pin(async move { voice.summary().await })
-    }));
+    #[cfg(feature = "ops")]
+    {
+        let panel_voice = Arc::clone(&voice);
+        jobs.ctx().ops.set_voice(Arc::new(move || {
+            let voice = Arc::clone(&panel_voice);
+            Box::pin(async move { voice.summary().await })
+        }));
+    }
     let (task, stop) = (Arc::clone(&voice), shutdown.clone());
     supervisor.spawn("voice", move || Arc::clone(&task).run(stop.clone()));
     (voice, Some(tap))
@@ -1140,7 +1152,7 @@ fn lanes(
     })
 }
 
-/// The lead and the lanes as the ops panel shows them.
+/// Live session facts for scheduled quota checks and the optional ops panel.
 fn ops_people(
     jobs: &Jobs,
     lead: &Arc<Lead<Hosted>>,
@@ -1149,7 +1161,7 @@ fn ops_people(
 ) {
     let (lead, lanes, workers) = (Arc::clone(lead), Arc::clone(lanes), Arc::clone(workers));
     let wired = jobs.clone();
-    jobs.ctx().ops.set_people(Arc::new(move || {
+    jobs.ctx().set_people(Arc::new(move || {
         let (lead, lanes, jobs) = (Arc::clone(&lead), Arc::clone(&lanes), wired.clone());
         let views = workers.list();
         Box::pin(async move { panel_people(&lead.view().await, &lanes, views, &jobs).await })
@@ -1162,8 +1174,8 @@ async fn panel_people(
     lanes: &crate::lanes::Lanes<Hosted>,
     workers: Vec<crate::worker::link::View>,
     jobs: &Jobs,
-) -> crate::jobs::ops::render::People {
-    use crate::jobs::ops::render::{LeadState, People, WorkerLine};
+) -> crate::jobs::ops::status::People {
+    use crate::jobs::ops::status::{LeadState, People, WorkerLine};
     let counts = lanes.ops_counts().await;
     let board = jobs.ctx().config.borrow().decisions.is_some();
     let decisions = if board {
@@ -1343,7 +1355,7 @@ fn spawn_release_tasks(
     let resumed: crate::jobs::update::ResumedView = Arc::new(move || view.resumed());
     let hub = Arc::clone(hub);
     let auto: crate::jobs::update::AutoStart = Arc::new(move |latest| updater::auto(&hub, latest));
-    supervisor.spawn_optional("update", move || {
+    supervisor.spawn("update", move || {
         crate::jobs::update::run(
             jobs.clone(),
             layout.clone(),

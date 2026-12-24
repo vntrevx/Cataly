@@ -107,8 +107,6 @@ const OWNER_USED: &str = "that owner message was already used for this, or is ol
 const SUPERKIT_EXPIRED: &str = "that Superkit request is no longer fresh";
 const SUPERKIT_SUPERSEDED: &str =
     "that Superkit request was superseded by a newer or simultaneous setting change";
-const SUPERKIT_NOT_CURRENT: &str =
-    "that Superkit request is not an unanswered request in the lead's current input";
 const SUPERKIT_UNORDERABLE: &str =
     "could not order that Slack command safely; send a new /superkit command";
 
@@ -199,7 +197,6 @@ pub(crate) enum LeadWrite {
         source: SuperkitSource,
         sent_ms: i64,
         enabled: bool,
-        cited: bool,
     },
     /// An opaque Slack native trigger and envelope: an identified retry has no usable issue time.
     /// Admission is terminal for both IDs, even if it could not change the setting.
@@ -242,7 +239,7 @@ pub(crate) struct OwnerAdmission {
     pub(crate) admitted_ms: i64,
 }
 
-/// Stable platform coordinates, identical for a direct command and a citation of that message.
+/// Stable platform coordinates of an owner command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SuperkitSource {
     pub(crate) relay: String,
@@ -360,8 +357,7 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LeadWrite, now: i64) -> rusqlite::
             source,
             sent_ms,
             enabled,
-            cited,
-        } => set_superkit(tx, source, *sent_ms, *enabled, *cited, now)?,
+        } => set_superkit(tx, source, *sent_ms, *enabled, now)?,
         LeadWrite::SlackSuperkit {
             source,
             envelope_id,
@@ -464,7 +460,6 @@ pub(super) fn set_superkit(
     source: &SuperkitSource,
     sent_ms: i64,
     enabled: bool,
-    cited: bool,
     now: i64,
 ) -> rusqlite::Result<LeadDone> {
     if !superkit_fresh(sent_ms, now) {
@@ -473,11 +468,6 @@ pub(super) fn set_superkit(
     let identity = superkit_identity(source);
     if owner_remembered(tx, &identity)? {
         return Ok(LeadDone::Refused(OWNER_USED.into()));
-    }
-    // Both these checks belong in the writer: the lead can answer or be given another input,
-    // and another relay can commit a newer command, while the tool is parsing the citation.
-    if cited && !super::relay::superkit_current(tx, source, sent_ms)? {
-        return Ok(LeadDone::Refused(SUPERKIT_NOT_CURRENT.into()));
     }
     let done = apply_superkit(tx, sent_ms, enabled)?;
     if done == LeadDone::Done {

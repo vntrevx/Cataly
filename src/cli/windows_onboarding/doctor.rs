@@ -13,6 +13,7 @@ use super::{
 };
 use crate::cli::client::{ClientError, launch_token};
 use crate::cli::lead::LIFECYCLE_TIMEOUT;
+use crate::cli::setup::prompt::{Choice, Label, Title};
 use crate::config::{self, Config, Language};
 use crate::host::startup::Cleanup;
 use crate::omp::extension;
@@ -134,7 +135,7 @@ pub(super) async fn completion(
     let Some(lead) = &cfg.lead else {
         return frame(
             'N',
-            "Chat unavailable: panel only. Reopen Setup to choose a chat account.",
+            "Chat unavailable: no account selected. Reopen Setup to choose a chat account.",
         );
     };
     out::line("Checking whether chat can receive messages…");
@@ -162,7 +163,19 @@ pub(super) async fn completion(
         let prompt = format!(
             "Start chat? {waiting} waiting. Resuming may process queued messages and use your account."
         );
-        match input.ask(&prompt).as_deref() {
+        out::line(&prompt);
+        match input
+            .menu(
+                Title::StartChat,
+                None,
+                &[
+                    Choice(Label::Start, "start"),
+                    Choice(Label::LeaveOff, "skip"),
+                ],
+                &prompt,
+            )
+            .as_deref()
+        {
             Some("start") => {
                 out::line("Starting chat without discarding your previous session…");
                 // The owner can leave the prompt open while jobs, work or settings change.
@@ -179,7 +192,7 @@ pub(super) async fn completion(
     }
     let notice = match result {
         Ok(Finding::Ready) => {
-            "Chat ready: send messages in the home channel (normally #cataly), not the status panel in #cataly-ops."
+            "Chat ready: send messages in the home channel (normally #cataly), not #cataly-ops."
         }
         Err("starting") => {
             "Chat is starting. Check `cataly chat status` and use the Discord home channel (normally #cataly), not #cataly-ops."

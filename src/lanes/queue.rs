@@ -43,7 +43,7 @@ pub(crate) struct Queued {
     pub(super) request_id: Option<String>,
     /// Written empty for rollback; a pre-upgrade dependency launch stays held until cancelled.
     pub(crate) after: Vec<String>,
-    /// No longer used; written for one version so 0.2.10 still reads the entry after a rollback.
+    /// Required on the wire by 0.2.31 and 0.2.32. Scheduling is FIFO.
     pub(crate) priority: u8,
     pub(crate) created_ms: i64,
     pub(crate) expires_ms: i64,
@@ -138,7 +138,7 @@ impl<R: Runtime> Lanes<R> {
             workspace_digest: open.workspace.map(|_| digest.to_string()),
             request_id: open.workspace.and(open.request_id.clone()),
             after: Vec::new(),
-            priority: record::default_priority(),
+            priority: 5,
             created_ms: now,
             expires_ms: expires_ms(now, hours),
             state: PENDING.into(),

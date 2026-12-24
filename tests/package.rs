@@ -646,7 +646,7 @@ mod update_safety {
         let assets = [
             "SHA256SUMS".to_string(),
             "SHA256SUMS.sig".to_string(),
-            format!("cataly-{version}-{}", target()),
+            crate::support::release::binary_name(version),
             format!("cataly-{version}.ts"),
         ];
         for name in assets {
@@ -679,6 +679,55 @@ mod update_safety {
         let reply = hub.try_request(r#"{"v":1,"id":1,"method":"status","params":{}}"#)?;
         let v: Value = serde_json::from_str(&reply).ok()?;
         v["ok"]["pid"].as_u64()
+    }
+
+    #[test]
+    fn a_files_only_update_restarts_without_reinstalling_the_package() {
+        let v2 = bump(V1, 1);
+        let github = FakeGithub::start();
+        let mut hub = TestHub::new(&format!(
+            "[update]\napi_base = \"{}\"\ncheck = false\n",
+            github.base()
+        ));
+        trust_test_key(&mut hub);
+        publish_metadata(&github, &hub.root, &v2);
+        let (prefix, dir, binary) = package_layout(&hub);
+        let next = crate::support::release::variant(&v2, false);
+        super::fake_manager(
+            &hub,
+            "npm",
+            &format!("install --global --prefix {}", prefix.display()),
+            &dir,
+            &[(&v2, &next)],
+        );
+        let mut first = Reaped(spawn_hub(&hub, &binary, &[]));
+        hub.until(Duration::from_secs(30), || {
+            (hub_version(&hub).as_deref() == Some(V1)).then_some(())
+        });
+        let update = |args: &[&str]| {
+            let out = super::run_with(&hub, &binary, args);
+            assert!(out.status.success(), "{}", text(&out));
+        };
+        update(&["update", "--no-restart"]);
+        update(&["update", "--no-restart"]);
+        assert_eq!(hub_pid(&hub), Some(u64::from(first.0.id())));
+        assert_eq!(hub_version(&hub).as_deref(), Some(V1));
+        update(&["update"]);
+        assert_eq!(hub_version(&hub).as_deref(), Some(v2.as_str()));
+        assert!(first.0.wait().unwrap().success());
+        let pid = hub_pid(&hub).unwrap();
+        update(&["update"]);
+        assert_eq!(hub_pid(&hub), Some(pid));
+        stop_hub(&hub);
+        update(&["update"]);
+        assert_eq!(hub_pid(&hub), None);
+        assert_eq!(
+            lines_of(&hub.root.join("npm.log")),
+            [format!(
+                "install --global --prefix {} cataly@{v2} BUN_INSTALL=",
+                prefix.display()
+            )]
+        );
     }
 
     fn lines_of(path: &Path) -> Vec<String> {
@@ -1837,7 +1886,7 @@ mod update_safety {
     }
 
     /// An update the hub starts, whose npm fails after it broke the install: the earlier version is
-    /// put back, and the hub started again tells the owner from `update.log` why.
+    /// put back, and the hub started again tells the owner why from the updater's receipt.
     fn run_told_case(setting: Setting, said: Said) {
         let (name, value, login) = setting;
         let (_github, _discord, hub, binary) = discord_package_hub(false, Trigger::Auto);

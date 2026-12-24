@@ -443,13 +443,22 @@ fn each_decision_is_one_message_kept_across_restarts() {
 /// found there: the decision ends up with one message, edited, never a second one.
 #[test]
 fn a_post_in_doubt_is_found_again_not_posted_twice() {
+    recover_unconfirmed_post(&[500, 500, 500, 500]);
+}
+
+#[test]
+fn a_success_without_a_message_receipt_requires_reconciliation_before_another_create() {
+    // The server stored the message but returned a 200 body with no channel or message ID.
+    recover_unconfirmed_post(&[200]);
+}
+
+fn recover_unconfirmed_post(statuses: &[u16]) {
     let fake = FakeDiscord::start();
     let mut hub = board_hub(&fake, Some(BOARD));
     hub.start();
     ready(&hub);
     let (mut lead, _) = LeadBridge::connect(&hub);
-    // Every attempt of the create posts it and then fails: the hub cannot tell.
-    fake.script_in(BOARD, &[500, 500, 500, 500]);
+    fake.script_in(BOARD, statuses);
     let history = fake.hold_history(BOARD);
     let (said, error) = open(&mut lead, "db", "Pick a database", "SQLite or Postgres");
     assert!(error && said.contains("may have been posted"), "{said}");
@@ -463,6 +472,11 @@ fn a_post_in_doubt_is_found_again_not_posted_twice() {
         (!listed.contains("in doubt") && !listed.contains("not ")).then_some(())
     });
     assert_eq!(shown(&fake, BOARD).len(), 1, "{:?}", shown(&fake, BOARD));
+    assert_eq!(
+        fake.calls("POST", &format!("/channels/{BOARD}/messages"))
+            .len(),
+        statuses.len()
+    );
     assert_eq!(
         fake.calls("PATCH", &format!("/messages/{}", posts[0].0))
             .len(),

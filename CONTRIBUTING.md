@@ -8,7 +8,9 @@ You need the Rust toolchain from `rust-toolchain.toml` and [Bun](https://bun.sh)
 extension in `extension/`.
 
 ```sh
-cargo build --release                    # add --features voice for Discord voice
+cargo build --release                        # phone and the Discord operations panel
+cargo build --release --features voice       # full release
+cargo build --release --no-default-features  # core release; add --features voice,phone,ops as needed
 ```
 
 The binary lands in `target/release/cataly`. `sh scripts/third-party-notices.sh` writes the
@@ -226,8 +228,9 @@ reproducibility comparison apply either way.
    version such as `1.2.0-rc.1`, `--notes <file>` for notes kept elsewhere). It checks the run and
    the digests, signs with `scripts/release.sh` into `release-local/v<version>`, checks all npm
    tarballs are present before publishing anything, installs and
-   upgrades in empty homes, then drafts, uploads, reads back and publishes the GitHub release and
-   publishes the npm packages. A failed step is fixed and the same command run again; it continues
+   upgrades in empty homes, then uploads and reads back the GitHub draft. It publishes and
+   verifies the platform packages before the launcher on npm, then publishes the GitHub release.
+   Fix a failed step and run the same command again; it continues
    where it stopped. `--dry-run` shows every change to GitHub and npm without making it, and
    `cargo test --test publish` runs both scripts against the fake `gh` and `npm`.
 

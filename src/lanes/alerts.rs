@@ -15,6 +15,20 @@ use crate::jobs::event::{Emit, EventKind, Severity, TEXT_MAX, one_line};
 use crate::log;
 use crate::sys::now_ms;
 
+const MODEL_CHECK_WORDS: (&str, &str) = (
+    "OMP가 지정한 모델과 다른 모델로 시작했거나 모델을 확인하지 못했습니다. 작업은 계속합니다.",
+    "OMP runs it on another model than the one set, or the model could not be checked; it keeps working.",
+);
+const MODEL_CONFIRMED: &str = "model change confirmed";
+const MODEL_CONFIRMED_WORDS: (&str, &str) = (
+    "작업 세션에서 다음 모델을 사용 중인 것을 확인했습니다.",
+    "The work session is now using this model:",
+);
+const MODEL_UNCONFIRMED: &str = "model change unconfirmed";
+const MODEL_UNCONFIRMED_WORDS: (&str, &str) = (
+    "모델 변경이 완료됐는지 확인하지 못했습니다. 작업 세션 상태를 확인하세요. 요청한 모델:",
+    "I couldn't confirm the model change. Check the work session status. Requested model:",
+);
 const COST_WARNING: &str = "cost warning";
 const COST_WARNING_WORDS: (&str, &str) = (
     "OMP 비용 경고 기준에 도달했습니다. 작업은 계속합니다.",
@@ -100,10 +114,7 @@ fn said(key: &str, what: &str) -> Said {
             "지정한 모델과 다른 모델이 잡혀 이번 턴을 멈췄습니다.",
             "This turn is on hold: OMP is on another model than the one set.",
         ),
-        "model check" => (
-            "OMP가 지정한 모델과 다른 모델로 시작했거나 모델을 확인하지 못했습니다. 작업은 계속합니다.",
-            "OMP runs it on another model than the one set, or the model could not be checked; it keeps working.",
-        ),
+        "model check" => MODEL_CHECK_WORDS,
         "goal not set" => (
             "OMP가 목표를 받지 않아 목표 없이 진행합니다.",
             "OMP did not take its goal; it goes on without one.",
@@ -116,6 +127,8 @@ fn said(key: &str, what: &str) -> Said {
             "보류 중에 턴을 시작했습니다. 계속하라고 하실 때까지 보류 상태입니다.",
             "It started a turn while on hold; it stays on hold until you continue it.",
         ),
+        MODEL_CONFIRMED => MODEL_CONFIRMED_WORDS,
+        MODEL_UNCONFIRMED => MODEL_UNCONFIRMED_WORDS,
         COST_WARNING => COST_WARNING_WORDS,
         TURN_FAILED => TURN_FAILED_WORDS,
         // Short first line; the ways to go on follow on lines of their own, so a post that cuts
@@ -185,6 +198,17 @@ impl<R: Runtime> Lanes<R> {
     /// A notice for the owner or the lead, as `[work] owner_alerts` directs.
     pub(super) async fn alert(&self, key: &str, what: &str, detail: &str, urgent: bool) {
         self.raise(key, Alert::new(what, detail, urgent)).await;
+    }
+
+    /// A failed change may already be live but not saved. Don't quote provider errors or
+    /// claim the old model is still running; identify the request instead.
+    pub(super) async fn model_result(&self, key: &str, selector: &str, result: Result<&str, &str>) {
+        let (what, model) = match result {
+            Ok(verified) => (MODEL_CONFIRMED, verified),
+            Err(_) => (MODEL_UNCONFIRMED, selector),
+        };
+        let detail = super::evidence::thread_text(model);
+        self.alert(key, what, &detail, result.is_err()).await;
     }
 
     pub(super) async fn cost_warning(&self, key: &str, detail: &str) {
@@ -306,11 +330,19 @@ impl<R: Runtime> Lanes<R> {
                 alert.detail
             );
         }
-        if alert.what == COST_WARNING || alert.what == TURN_FAILED {
+        if matches!(
+            alert.what,
+            COST_WARNING | TURN_FAILED | MODEL_CONFIRMED | MODEL_UNCONFIRMED
+        ) {
             words.push('\n');
             words.push_str(alert.detail);
         }
-        let emit = Emit::new(EventKind::LaneAlert, Severity::Warning, alert.urgent, key)
+        let severity = if alert.what == MODEL_CONFIRMED {
+            Severity::Info
+        } else {
+            Severity::Warning
+        };
+        let emit = Emit::new(EventKind::LaneAlert, severity, alert.urgent, key)
             .with("lane", key)
             .with("what", alert.what)
             .with("detail", alert.detail)
@@ -547,18 +579,19 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let episode = recovery.read().await.unwrap().unwrap();
-            let (first, answer) = tokio::sync::oneshot::channel();
-            let mut reply = Reply::new(first);
-            reply.begun = true;
-            reply.recovering("a-1", &episode, delay).unwrap();
-            assert!(answer.await.unwrap().starts_with("recovering:"));
+            let answer = Reply::Deferred(delay)
+                .finish(&rig.lanes, "a-1", Ok("recovering".into()))
+                .await;
+            assert!(answer.starts_with("recovering:"));
+            assert_eq!(rig.posts(), Vec::<(String, String)>::new());
 
+            let mut reply = Reply::Continuing;
             let reason = "resume refused";
-            let why = if startup {
+            let result = if startup {
                 let ownership =
                     Ownership::ResumeExisting(("session-id".into(), "session-file".into()));
-                rig.lanes
+                Ok(rig
+                    .lanes
                     .start_failed(
                         rec,
                         rev,
@@ -566,11 +599,11 @@ mod tests {
                         StartError::Refused(reason.into()),
                         &mut reply,
                     )
-                    .await
+                    .await)
             } else {
-                reason.to_string()
+                Err(reason.to_string())
             };
-            reply.finish(&rig.lanes, "a-1", Err(why)).await;
+            reply.finish(&rig.lanes, "a-1", result).await;
             let posts = rig.posts();
             assert_eq!(posts.len(), 1, "{posts:?}");
             assert_eq!(posts[0].0, THREAD);
@@ -606,6 +639,43 @@ mod tests {
         assert_eq!(event.text, "a-1: Its start is on hold.");
         let detail = crate::jobs::event::field(event.fields.as_deref(), "detail");
         assert_eq!(detail.as_deref(), Some("pinned x"));
+    }
+
+    #[tokio::test]
+    async fn a_partial_model_change_does_not_disclose_the_error_or_claim_success() {
+        let (rig, _keep) = lane("alert-model", EN, Some(THREAD), None, Posted::Confirmed).await;
+        rig.lanes
+            .model_result(
+                "a-1",
+                "fake/next:high",
+                Err("live model changed but saving failed: private diagnostic"),
+            )
+            .await;
+        let posted = &rig.posts()[0].1;
+        assert!(posted.contains("couldn't confirm"));
+        assert!(posted.contains("fake/next:high"));
+        assert!(!posted.contains("private diagnostic"));
+        assert!(!rig.event().fields.unwrap().contains("private diagnostic"));
+    }
+
+    #[tokio::test]
+    async fn a_verified_model_notice_names_the_readback_even_when_the_thread_fails() {
+        let (rig, _keep) = lane(
+            "alert-model-home",
+            "[hub]\nlanguage = \"ko\"\n",
+            Some(THREAD),
+            None,
+            Posted::Rejected("missing access".into()),
+        )
+        .await;
+        rig.lanes
+            .model_result("a-1", "fake/request", Ok("fake/actual:high"))
+            .await;
+        let event = rig.event();
+        assert_eq!(event.destinations, [HOME_DESTINATION]);
+        assert!(event.text.contains("사용 중"));
+        assert!(event.text.contains("fake/actual:high"));
+        assert!(!event.text.contains("fake/request"));
     }
 
     #[tokio::test]

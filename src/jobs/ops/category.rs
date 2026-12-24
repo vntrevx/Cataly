@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
-use super::{Config, Destination, Jobs, Language, Runtime, Snowflake, file};
+use super::{Config, Jobs, Language, Snowflake};
+use crate::config::{Destination, file};
+use crate::host::Runtime;
 use crate::hub::owner;
 use crate::lanes::Lanes;
 use crate::relay::discord::ChannelRef;
@@ -163,7 +165,7 @@ impl Jobs {
         } else {
             "Settings changed or are busy. Select the assignment again."
         };
-        let _edit = self.ctx.ops.config_edit.try_lock().map_err(|_| retry)?;
+        let _edit = self.ctx.config_edit.try_lock().map_err(|_| retry)?;
         let path = &self.ctx.config_file;
         let current = || Arc::ptr_eq(config, &self.ctx.config());
         let old = config.answer_work(id);

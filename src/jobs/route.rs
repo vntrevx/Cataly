@@ -4,6 +4,7 @@
 //! Only a direct Discord post has proof: its bot, endpoint, nonce and resolved channel must still
 //! match. A missing or legacy receipt, including an ops-panel handoff, never authorizes a replay.
 
+#[cfg(feature = "ops")]
 use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -139,6 +140,7 @@ async fn deliver_waiting(ctx: &Arc<Ctx>) -> Result<(), JobsError> {
 
 /// The actual effect, not just a destination name. Only a direct Discord post can have a proof.
 enum Target {
+    #[cfg(feature = "ops")]
     Panel,
     Command(Vec<String>),
     Telegram(i64, Option<i64>),
@@ -187,7 +189,7 @@ fn target(
 ) -> Result<(Target, Option<String>), String> {
     let name = &pending.destination;
     let dest = config.destination(name);
-    let panel = config.ops.destination.as_ref() == Some(name);
+    let panel = cfg!(feature = "ops") && config.ops.destination.as_ref() == Some(name);
     let proof = pending
         .proof
         .as_deref()
@@ -204,6 +206,7 @@ fn target(
     }
     let target = match dest {
         None => return Err("destination no longer configured".into()),
+        #[cfg(feature = "ops")]
         Some(_) if panel => Target::Panel,
         Some(Destination::Command { argv }) => Target::Command(argv),
         Some(Destination::Telegram { chat, topic }) => Target::Telegram(chat, topic),
@@ -268,6 +271,7 @@ async fn attempt(
         Either::Right(event) => event.as_ref(),
     };
     let result = match target {
+        #[cfg(feature = "ops")]
         Target::Panel => {
             let owned = match record {
                 Either::Left(event) => Ok(event),
@@ -791,14 +795,17 @@ mod tests {
             };
             let id = record.id;
             let rows = ctx.store.read(move |r| r.deliveries(id)).await.unwrap();
-            let panel = record.job == "first-job";
-            assert_eq!(rows.len(), names.len() + usize::from(panel));
-            if panel {
-                assert!(rows.iter().any(|(d, state, detail)| {
-                    d == "cataly-ops"
-                        && state == "sent"
-                        && detail.as_deref() == Some("to the ops panel")
-                }));
+            let has_room = record.job == "first-job";
+            assert_eq!(rows.len(), names.len() + usize::from(has_room));
+            if has_room {
+                let (_, state, detail) = rows.iter().find(|(d, _, _)| d == "cataly-ops").unwrap();
+                if cfg!(feature = "ops") {
+                    assert_eq!(state, "sent");
+                    assert_eq!(detail.as_deref(), Some("to the ops panel"));
+                } else {
+                    // Direct delivery has no bot token in this fixture.
+                    assert_eq!(state, "failed");
+                }
             }
             for &name in names {
                 assert!(

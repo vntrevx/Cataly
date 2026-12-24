@@ -83,8 +83,9 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 1. A release is a GitHub release on the product's canonical repository, tagged `v` followed by the product version
    (`MAJOR.MINOR.PATCH`). A tag with a semver pre-release suffix (for example `-rc.1`) is published as a GitHub
    prerelease; any other tag as a normal release.
-2. Release assets: one executable per target across all five build targets (`cataly-<version>-<target>` for
-   `linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `windows-x64`), one shared extension file
+2. Release assets: a full executable `cataly-<version>-<target>` and a core executable
+   `cataly-<version>-<target>-core` for each of `linux-x64`, `linux-arm64`, `darwin-arm64`,
+   `darwin-x64` and `windows-x64`, one shared extension file
    (`cataly-<version>.ts`), the bootstrap installers (`install.sh` for the four POSIX targets, `install.ps1`
    and `cataly-windows-x64-setup.exe` for Windows x64), `LICENSE` and per-target third-party notices
    (`THIRD-PARTY-NOTICES-<target>.txt`), the six npm/Bun tarballs (`cataly-<version>.tgz` and
@@ -95,7 +96,7 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 4. The extension file is a single self-contained TypeScript file importing only OMP's public extension API. It is the
    same file for all five targets.
 5. The binary reports, on a machine-readable version command that needs no configuration and starts nothing: product
-   version, commit, target, minimum supported OMP version, and extension protocol version. The extension file carries
+   version, commit, target, edition, minimum supported OMP version, and extension protocol version. The extension file carries
    the same product version and protocol version as constants.
 6. The version in the Rust package manifest is the single source of the product version. The extension's version
    constant is generated from it at build time, never edited by hand.
@@ -110,6 +111,10 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
    (excluding prereleases and drafts). An exact tag selects that release including
    prereleases; a local folder selects the assets in it. If no stable release exists yet, the script says so
    and suggests an exact tag.
+   `CATALY_EDITION=core` (shell) or `-Edition core` (PowerShell) selects Core. Fresh installs default
+   to Full, as do records predating Core. Unless explicitly overridden, both scripts and graphical
+   Setup follow the active installation's edition. npm and Bun install Full. A missing matching
+   asset is not permission to silently switch editions.
 9. Downloads use HTTPS only, follow redirects only to HTTPS, and have bounds: 10 s to connect, 120 s per asset,
    checksum list at most 64 KiB, extension at most 1 MiB, binary at most 128 MiB. Exceeding any bound fails the
    install with the asset named.
@@ -194,9 +199,10 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 32. Check reports the latest stable release (or the given tag) against the current version: newer, same, or older.
     It reads only the GitHub release metadata (15 s total) and changes nothing. The list and exact-tag
     checks stream the response without a fixed byte limit, skipping notes and unrelated fields. `cataly update`
-    acts only on a newer version (IR-20): when the latest release or the given `--tag` is the current version or
-    older, it installs nothing and ends with status done, saying the current version is up to date; it does not
-    refuse or downgrade. A local `--from` folder holding an older version is held.
+    installs only a newer release. An older remote release is not a downgrade request; an older local
+    `--from` folder is held. When the requested version is already installed and an older daemon is
+    running, finish the restart below without reinstalling the files. Do nothing to an absent or
+    matching daemon, or when `--no-restart` was requested.
 33. Restart and failure recovery (IR-27): the default behaviour of `cataly update` and `cataly rollback` when a
     daemon is running (skipped with `--no-restart`). Steps: ask the daemon for orderly shutdown (it refuses while a
     session is busy or waits for a voice call's wind-down bound; if still busy after 60 s, hold with nothing changed
@@ -275,7 +281,7 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
     `rust-toolchain.toml`, locked dependencies, no user or runner build configuration, build paths remapped to fixed
     prefixes, fixed timestamp (`SOURCE_DATE_EPOCH`), incremental compilation off, single codegen unit. The Windows
     job also builds `cataly-windows-x64-setup.exe`, and every target generates `THIRD-PARTY-NOTICES-<target>.txt`.
-44. Each runner builds twice in two separate fresh folders and compares the binaries byte for byte. A difference
+44. Each runner builds both editions twice in separate fresh folders and compares each pair byte for byte. A difference
     fails the release. The runner also checks the executable format (requirement 23) and runs the version report.
     On macOS the runner signs after the comparison with Developer ID Application, Hardened Runtime
     and a secure timestamp, verifies the fixed identifier and team, and requires Apple to accept
@@ -283,7 +289,7 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
     setting is configured does it instead warn that both macOS builds lack a Developer ID signature and
     Apple notarization and keep the compared build, which the release notes must disclose; any Apple
     setting requires all of them, and an incomplete setting or failed signing or notarization fails the release.
-45. Each of the five build jobs uploads `binary-<target>` and records the SHA-256 of its binary (and, on Windows,
+45. Each of the five build jobs uploads `binary-<target>` and records the SHA-256 of both binaries (and, on Windows,
     `cataly-windows-x64-setup.exe`) as a `sha256 <asset>` check-run annotation and job output for the workflow
     summary. The maintainer runs `sh scripts/publish.sh <version>` on Linux x64 in a clean checkout of the tag,
     which verifies the completed release run, downloads all five artifacts, and recomputes every digest against the
@@ -292,13 +298,12 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
     `scripts/release.sh` to verify formats and build stamps, write `cataly-<version>.ts`, pack the six npm/Bun
     tarballs, and write and sign `SHA256SUMS` (`SHA256SUMS.sig`), checks that every asset and tarball is present,
     runs isolated fresh-install and upgrade smoke checks, then creates or continues the GitHub draft release,
-    uploads missing assets, downloads every asset back to verify hashes, count and signature, marks the GitHub
-    release published (prerelease with `--prerelease`), and publishes the npm packages (`cataly-<target>` first,
-    then `cataly`).
-47. Re-running `scripts/publish.sh` is safe: an existing local signed folder and an existing draft with matching
-    assets are re-verified and continued; any differing asset stops publication and is never replaced; an already
-    published GitHub release is only read back and verified, and npm package versions already on the registry are
-    skipped.
+    uploads missing assets and verifies the downloaded hashes, count and signature. Publish and verify
+    each npm platform package before the `cataly` launcher. Only after the registry serves the signed
+    tarballs with the intended tags (`latest`, or `next` for `--prerelease`) publish the GitHub release.
+47. Re-running `scripts/publish.sh` continues a matching release without replacing assets. Verify existing
+    package bytes before repairing a missing or older tag. Never promote a stale stable release over a
+    newer one. A published GitHub release is only read back, never overwritten.
 48. The release workflow runs with read-only permissions (`contents: read`, `actions: read` on the gate job) and
     holds neither release-signing keys nor registry credentials; GitHub release writes and npm publication happen
     only from the maintainer's `scripts/publish.sh`. Third-party actions are pinned by commit hash.

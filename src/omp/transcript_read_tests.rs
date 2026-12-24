@@ -306,10 +306,7 @@ fn an_entry_passed_over_is_one_that_spends_nothing() {
 /// [`BranchStep`] of the line parsed whole, as every version before read it; `None` for a line
 /// that ends the read as malformed.
 fn step_whole(line: &[u8]) -> Option<BranchStep> {
-    serde_json::from_slice::<Value>(line)
-        .ok()
-        .filter(Value::is_object)
-        .map(|entry| branch_step(&entry))
+    BranchLine::whole(line).map(BranchLine::step)
 }
 
 /// The fields read from a line give the branch step the whole entry gives, or the line is left to
@@ -389,6 +386,28 @@ fn the_fields_of_a_line_give_the_branch_step_of_its_entry() {
             "{malformed}"
         );
     }
+}
+
+#[test]
+fn irregular_branch_fields_keep_last_keys_and_ignore_invalid_types() {
+    let line = br#"{"type":"model_change","id":"x","parentId":"old","parentId":null,"model":"p/m","role":7,"activeLeafId":[]}"#;
+    assert_eq!(
+        step_whole(line),
+        Some(BranchStep::Entry {
+            id: "x".into(),
+            entry: BranchEntry {
+                parent: None,
+                model: Some(("default".into(), "p/m".into())),
+                assistant_model: None,
+            },
+            leaf: Leaf::Own,
+        })
+    );
+    assert_eq!(
+        step_whole(br#"{"id":"x","parentId":7}"#),
+        Some(BranchStep::Skip)
+    );
+    assert_eq!(step_whole(br#"{"type":"custom_message","customType":"session-transfer","details":{"kind":"departed"},"parentId":[]}"#), Some(BranchStep::Departed));
 }
 
 /// The saved model of a file is the one reading every entry whole finds.

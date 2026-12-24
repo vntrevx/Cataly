@@ -82,11 +82,9 @@ the hub (**light**: the old product ran a dozen resident processes).
   changes one at a time (HOST-21). Its latest snapshot is published on a watch channel, so status reads never
   wait. Each work session is an actor that serialises lifecycle actions (LANE req. 31). Each relay is a task. The scheduler
   is one task holding a min-heap of due times. There are no file locks between parts.
-- **Supervision.** Every long-lived task is started by a supervisor that logs its exit reason and restarts it
-  with backoff (1 s doubling to 60 s). More than 5 failures of one task in 10 minutes, or any failure of the
-  store-writer thread, makes the hub exit with status 70 so the service manager restarts it cleanly.
-  Errors returned by the update or Superkit service restart only that service and do not count toward
-  this limit. Panics, cancellation and unexpected normal exits still count for every task.
+- **Supervision.** Each long-lived task restarts independently after an exit or panic. Delays double
+  from 1 s to 60 s and reset after a minute of uptime. One task's repeated failures do not restart
+  the hub. A failed store writer still requires the hub to exit with status 70.
 - **Liveness.** A stall detector thread watches a counter the main loop advances every second. Under systemd
   the hub sends `WATCHDOG=1` every 10 s only while the counter moves (unit `WatchdogSec=30`); under launchd it
   exits after 60 s without progress (OJ requirement 47). The next start posts one note.
@@ -257,10 +255,8 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
 - Chat and ordinary work keep OMP's profile and project memory settings unless the owner
   explicitly selects `mnemopi` or `off` through `[sessions] memory_backend`. The selector
   overlays only `memory.backend`; look-only work always disables it.
-- Overlay file (written once per hub run, mode 0600): `ask.timeout: 0`; `goal.continuationModes` including
-  `rpc`; all five saved-reset keys `no`; `retry.modelFallback: true` and `retry.fallbackRevertPolicy:
-  cooldown-expiry` (both OMP's defaults, pinned so an owner config cannot silently differ); `retry.fallbackOn`
-  and `retry.fallbackChains` only when set in Cataly's `[fallback]` config (9.2).
+- Overlay file (mode 0600): `ask.timeout: 0`, `goal.continuationModes` including `rpc` and all five
+  saved-reset keys `no`. Retry settings belong to OMP unless imported at config load (9.2).
 - One hosted-tool policy table generates hiding settings and execution denial across hosted roles.
   `eval` follows `[cataly] eval` and `[work] eval`: `on` (default) sets `eval.py: true` and
   `eval.js: true` and leaves eval's approval to the owner's OMP settings; `ask` also sets
@@ -275,14 +271,21 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
   inherits the terminal's environment) and a worker's spawn. Removing the variable would not do: `.env`
   would refill it. `contract_hosted_env` fails when stock OMP binds a pinned setting the table omits.
   Debug and LSP remain offered when owner-enabled; offered tools retain owner approvals.
+  Hosted language servers are private and start on demand: neither session startup nor
+  automatic diagnostics or formatting on file changes should allocate a workspace index.
+  The machine starting OMP supplies a private, low-priority LSP profile. OMP owns idle
+  shutdown and recovery. Linux limits the default Rust analyzer's data allocations at exec,
+  never the hub, OMP or the lane's other commands.
   Owner-installed MCP and extensions are trusted, and their live non-stock tools are reported at startup.
 - Child environment starts empty: `PATH`, `HOME`, `TMPDIR`, `LANG`, listed provider credentials,
   `PI_NOTIFICATIONS=off`, `CATALY_LAUNCH=<single-use token>`, `CATALY_SOCKET=<path>`, then the policy's
   pins, which a listed credential of the same name never replaces. No relay token, no Cataly secret,
   nothing secret in argv (HOST-06, req. 21).
 - Start sequence: record first, then spawn. Cataly and work sessions have 60 s per attempt to confirm
-  readiness and identity, a notice at 15 s, and a 5-minute window for exact-session retry after a
-  timeout with proven exit. A headless process that closes its output before binding fails
+  readiness and identity, a notice at 15 s, and exact-session retries after a timeout with proven
+  exit. The five-minute inactivity window resets backoff; it does not cut off a live recovery.
+  Work sessions release the turn and admission slot between attempts, including explicit reopens.
+  A headless process that closes its output before binding fails
   that attempt even if it already reported its identity twice. See the startup rules in
   [configuration](docs/config.md#cataly).
 - Close: end stdin, wait 15 s, SIGTERM, up to 5 s, SIGKILL. Each Unix headless session leads its
@@ -361,7 +364,9 @@ word is recorded as a hand-off to no session and interrupts the room's session's
 that was running when the stop was sent (DISC-IN req. 43a), and only within 60 s of its sending, so a stop
 caught up or redelivered can meet only the turn the owner saw, and never one after a restart. One HTTP client and policy for all relays (MSG-06, DISC-OUT-23): 5 s connect,
 10 s per ordinary call (15 s for Telegram and Slack per MSG requirement 9), no redirects, 2 MiB body cap,
-reads retried with backoff, writes never retried after an uncertain outcome. Tokens never appear in logs.
+reads retried with backoff, non-idempotent writes never retried after an uncertain outcome. Each configured
+endpoint can reuse one idle Hyper connection. A long poll never blocks a reply, and a cancelled request
+is not replayed. Tokens never appear in logs.
 
 **Hand-off confirmation.** A headless delivery's text starts with a short Cataly envelope line carrying the
 delivery ID and, for requests, the room and message IDs. The delivery is confirmed when that line appears in a
@@ -466,7 +471,7 @@ Every timed or watching behaviour is a row in one `jobs` table plus a built-in *
 | --- | --- | --- | --- |
 | `cron`, `once`, `probe`, `stream` | WS-26 to WS-30, WS-02 | trigger / 30 s for probes | per WS requirements 52-75 |
 | Cataly's timers (`hub::timers`, set by Cataly's tool) | WS req. 75a-75e | trigger | urgent `timer.fired` once per occurrence; late ones fire once |
-| Promise watch (`relay::promise`, from confirmed relay posts) | WS req. 75f-75k | 5 s | urgent `promise.due` on a missed follow-up |
+| Promise watch (`relay::promise`, explicit `promise.set` on a confirmed post) | WS req. 75f-75k | 5 s | urgent `promise.due` on a missed follow-up |
 | `pr` (follower) | WS-24, WS-25 | 3 min | new item, state difference |
 | `github` (owner PRs + notifications) | OJ-05, OJ-06 | 3 min / 1 min | new item |
 | `quota` (+ limits view) | OJ-07, OJ-09, WS-23 | 5 min / 2 min | level crossing |
@@ -515,8 +520,8 @@ relay destinations, or kept locally. Messenger posts never mention anyone and pa
 - First tick takes a baseline and reports nothing that already existed, except health and spend problems.
 - Owner ticks commit their events, transition memory and next due time together, then publish the events
   to live followers. A crash before that commit rechecks the tick; after it, the next due time wins.
-  Command jobs still commit state after their events enter the stream: a crash may repeat an event,
-  never lose one.
+  A finished command commits its events, transition memory and applied marker together. A restart
+  applies an uncommitted result without running the command again or publishing a second event.
 - Per-tick deadline; an overrun cancels the tick, is reported once, and the next tick runs on schedule.
 - Commands: argument vector only, no shell; one per job, four across the hub; timeout, output cap, TERM then
   KILL within 5 s to the job's own Unix process group (same grace rule as sessions); stdin closed; output to private files
@@ -719,15 +724,15 @@ not establish a hard no-spend guarantee:
   alerted. Three offers in 10 minutes fence the session.
 - `get_state.usageLimit` reporting `extraUsage` fences the session before its next request, because that
   request could bill overage.
-- **Fallback is OMP's, not Cataly's.** The overlay sets `retry.modelFallback: true`. Which errors walk a chain
-  (`retry.fallbackOn`) and the chains themselves (`retry.fallbackChains`) come from the owner's OMP config,
-  or from Cataly's `[fallback]` config section when the owner sets it there (`cataly setup`, or Cataly's
-  `model.set` on his word), in which case the overlay carries
-  it. Cataly never invents a chain. OMP only falls back along a configured chain, so with none configured,
-  "on" changes nothing and health shows that as INFO.
-- The hub itself changes a session's model only back to that session's requested model, with readback; it has
-  no code path that picks another provider, account or model. Only `model.set` on the owner's word changes
-  the requested model, as the owner names it.
+- **Fallback is OMP's, not Cataly's.** Without a legacy `[fallback]` section the hub sends no
+  retry override. When present, configuration loading normalizes it to the hosted-only `retry`
+  object once; launching a session does not rebuild a chain or change global OMP settings.
+- Cataly does not pick another provider, account or model to escape a limit. The owner can name
+  a model for future chats (`model.set`) or a particular live work session (`work.model`). The
+  work tool resolves shorthand against that OMP session's model list; an ambiguous name never
+  chooses a provider. A switch replaces one pending choice, not the running model, until OMP confirms it.
+  The lane's inbox holds follow-ups during that interval. An explicit immediate switch targets
+  only the observed turn; its confirmed pin and continuation commit together.
 - A fallback to a metered (API-key) model bills per token. An owner-set OMP cost limit is a
   session backstop, not a provider billing firewall. OMP's limits reach every hosted session,
   Cataly's long-lived chat included, from its settings or from `[sessions] extra_flags`: only the
@@ -770,10 +775,9 @@ not establish a hard no-spend guarantee:
   receipts or moves their answers between rooms. Tools may already have acted or posted an
   answer before a later model call failed. The owner reviews the old messages and submits
   any work still wanted as a new request.
-- Guidance text for Cataly and work sessions says: never redeem a reset, buy credits, enable overage or switch
-  account, provider or model yourself; OMP's configured fallback may change the model for you; when it is
-  exhausted, stop, save progress and report. This replaces the stricter "no switching" wording in LANE req. 13
-  and OPC-63/64.
+- Cataly and work sessions can pass on the owner's explicit model selection, never choose a
+  substitute themselves. They must not redeem resets, buy credits, enable overage or switch
+  accounts to bypass a limit. At exhaustion, stop, save progress and report.
 - Usage never holds a session start (OJ-08 dropped in 0.2.4): the `quota` job only warns once per level.
   Leftover: a quota job's `hold` key is accepted and ignored (`cataly config check` warns about it).
 - Voice has its own paid budget: explicit opt-in, owner-entered prices, daily, total and spending caps
@@ -915,6 +919,10 @@ checked on crates.io on 2026-11-25.
 | --- | --- | --- |
 | tokio | MIT | An async runtime, child-process pipes, Unix sockets, signal handling and worker standard I/O |
 | serde, serde_json | MIT OR Apache-2.0 | Correct JSON for every wire format and the store's JSON columns |
+| base64, serde_urlencoded | MIT OR Apache-2.0 | Padded base64 for RPC, workers and voice, and Slack query encoding from SDK request types. Already used by the SDKs. |
+| omp-rpc | MIT | OMP command names, field conventions, ID encoding and response validation. Cataly still owns the asynchronous pipes, cancellation and process lifetime. |
+| twilight-model, slack-morphism, telers-methods, telers-types | [Per-crate licences](docs/third-party.md) | Discord Gateway, Slack and Telegram wire contracts. REST calls use the same HTTP transport and delivery policy. |
+| tern-sdk | MIT | Terminal handshake, layout and cleanup for status and health cards. Pane creation and closure use the Tern CLI, not the surface protocol. |
 | rusqlite (bundled) | MIT; SQLite public domain | A crash-safe transactional store (section 7) |
 | hyper, hyper-util, http-body-util, tokio-rustls, webpki-roots | [Per-crate licences](docs/third-party.md) | HTTP/1.1 and TLS for `relay::http`. The [measured comparison](docs/measurements.md) justified using hyper directly instead of reqwest. |
 | ring (as the rustls crypto provider, also used directly) | Apache-2.0 AND ISC | Already in the tree for TLS, so it also supplies SHA-256, secure random tokens and nonces, ed25519 release-signature verification and AES-GCM for Discord voice transport. Replaces sha2, getrandom and ed25519-dalek. |
@@ -1054,8 +1062,11 @@ implementation). Reused modules meet sections 9 and 10.3 and have the same tests
 
 ### 11.1 Single binary
 
-One executable per target: `linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64` and `windows-x64`
-(static musl on Linux, native MSVC on Windows). One extension file, the same for all.
+Each edition is one executable per target: `linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`
+and `windows-x64` (static musl on Linux, native MSVC on Windows). Full includes Discord voice,
+carrier calls and the operations panel. Core omits those features, not chat, approvals, task
+routing or status. Both use the same extension. The signed asset suffix `-core` distinguishes
+Core throughout installation and update, without changing the platform identifier.
 Release assets include the target binaries, `cataly.ts`, `install.sh`, `install.ps1`, the native
 Windows setup wizard, `SHA256SUMS` and `SHA256SUMS.sig` (IR-02, plus 11.4). Windows uses stock OMP headless or in Tern, with an optional
 per-user supervisor at sign-in, and runs on GitHub-hosted `windows-latest`.
@@ -1117,8 +1128,8 @@ rest on the registry's own integrity check, not on the release signature (11.4).
   Generated frontend references and data (including model-readable instructions) rely on publisher
   trust and the official ZIP digest, not an independently reproduced build. Cataly admits the staged
   package only if an isolated stock OMP loads it without extension errors.
-  Installation makes no model request. The owner-only `/superkit on|off` and the lead's owner-bound
-  `superkit.set` share a durable launch policy. The gateway leaves running OMP processes and old package
+  Installation makes no model request. Only the owner's `/superkit on|off` changes the durable
+  policy; `/superkit status` reads it. The gateway leaves running OMP processes and old package
   directories untouched; the next process start observes the new policy and active revision.
 - The hub checks GitHub's newest stable Cataly release once per 24 h (first check 10 min after start, 15 s
   for the check) and posts one owner notice per new version, never for a version the owner rolled back from. The
@@ -1198,8 +1209,9 @@ rest on the registry's own integrity check, not on the release signature (11.4).
   or restore the copy the hub made before that migration (`<state>/backup/cataly-v<N>.db`, named when one the
   candidate reads exists; conversation since then is not in it). Updates themselves keep no store copy; the
   only copies are those the hub writes before migrating. `cataly update` never goes back a version: when the
-  latest release or the `--tag` it is given is the current version or older, it installs nothing and ends with
-  status done, saying the current version is up to date (not a refusal); an older `--from` folder is held.
+  requested version is already installed, it reconciles an older running hub with those files
+  through the same orderly restart, unless `--no-restart` was requested. No hub is started if
+  none was running. An older remote release installs nothing; an older `--from` folder is held.
   An npm or Bun install keeps no previous version for `cataly rollback`; it goes back only in automatic
   recovery when a package update fails: a pre-start failure reinstalls the prior version through the same
   package manager. After a failed 30 s startup check, unlike a native switch-back, the package update first
@@ -1222,9 +1234,9 @@ rest on the registry's own integrity check, not on the release signature (11.4).
   or a dispatch: targets, cargo deny, both feature builds, release build, both OMP contract jobs and
   signed release smoke on Linux x64 and arm64, macOS arm64 and Windows x64. Only Intel Mac CI failures
   are optional. With no matching run, the gate fails before starting
-  the native builds and never invokes CI itself. Each build job uploads its binary and
-  notices as the artifact `binary-<target>` and reports the final binary's SHA-256 as the check-run annotation
-  `sha256 cataly-<version>-<target>`. The macOS jobs sign with Developer ID Application, Hardened
+  the native builds and never invokes CI itself. Each job uploads both binaries and shared
+  notices as `binary-<target>` and records each final SHA-256 as a check-run annotation named
+  `sha256 <asset>`. The macOS jobs sign with Developer ID Application, Hardened
   Runtime and a secure timestamp after the reproducibility comparison. Their designated requirement
   binds the identifier `dev.cataly.hub` to the Apple team, not to a per-build hash. They submit the
   signed executable inside a ZIP to Apple and require an `Accepted` result before hashing or uploading.
@@ -1242,9 +1254,9 @@ rest on the registry's own integrity check, not on the release signature (11.4).
   `scripts/release.sh`, installs the folder with `install.sh` into an empty home and upgrades the newest
   earlier stable release to it (each under `env -i` with temporary `HOME` and `XDG_*`), creates or continues the
   draft, uploads only missing assets (never replacing one, never adding to a published release), reads every
-  asset back and checks the hashes, the count and the signature, publishes, then publishes the npm packages
-  (platforms first, then `cataly`; dist-tag `latest`, `next` for a prerelease) and waits until the registry
-  reports them. Every step can run again; `--dry-run` prints each change to GitHub or npm instead.
+  asset back and checks the hashes, count and signature. It publishes the npm packages (platforms first,
+  then `cataly`; dist-tag `latest`, `next` for a prerelease) and verifies the versions, tarballs and tags
+  before publishing the GitHub release. Every step can run again; `--dry-run` prints each change instead.
 - `install.sh` (POSIX sh, curl, sha256sum or shasum) checks hashes, then runs the downloaded binary's
   `cataly install --from <dir>`, which re-checks hashes, verifies the signature with the compiled-in key, checks
   the executable format and the candidate's `version --json`, and only then switches.
@@ -1256,9 +1268,9 @@ rest on the registry's own integrity check, not on the release signature (11.4).
 - From then on every update is verified by the running, already-trusted binary, so only the very first download
   rests on HTTPS alone.
 - `scripts/release.sh <version> --setup <windows-setup-exe> --add <target>=<binary>` (all five targets) only signs: clean tree, Cargo
-  version, the key pair in `~/.config/cataly-release` matching `install.sh`. Each binary must show its target's
-  executable format (`file`) and hold the build stamp of this version, commit and key; the linux-x64 binary also
-  reports them in `version --json` and writes the extension. The notices beside each binary must be those of its
+  version, the key pair in `~/.config/cataly-release` matching `install.sh`. Each full binary must have
+  a sibling at `<binary>-core`. Both must match the target format and carry the version, commit,
+  key and edition in the build stamp. Both Linux x64 reports are checked. Notices must be those of the
   target's triple. It packs the npm packages with `scripts/npm-pack.sh`, writes `SHA256SUMS`, signs it and
   verifies the signature.
 

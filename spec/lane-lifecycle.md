@@ -122,15 +122,15 @@ qualifies. This grants no authority to the work session.
 13. The instruction block tells the lane: its key, thread and completion condition; where its brief is; that the
     lead owns the thread's title and finished state; to keep to the recorded repository, branch and acceptance; to
     ask the lead about missing or conflicting facts instead of inventing them; never to redeem coupons, spend or buy
-    credits, enable overage or switch account, provider or model, and to stop and report when a quota is reached;
+    credits, enable overage or change account, provider or model to evade limits; to relay an explicit
+    model selection from the owner to the hub and to stop and report when a quota is reached;
     how to report and claim completion through the extension's tools; its ceilings; and the git identity to use
     per repository when one is configured. It must not contain secrets or channel/user IDs beyond the thread
     reference. Changed in 0.2.11: no ceilings or git identity in the block.
 14. Model rule: the model must be one exact provider/model pair, optionally with one of OMP's thinking-level
     suffixes. Aliases, lists and wildcards are refused before any process starts.
-15. Start sequence for a headless lane, all within one start deadline (default 180 s, configurable). Changed in
-    0.2.11: lanes use the lead's start rule (a 60 s attempt, one notice at 15 s, exact-session retries after a
-    timeout with a proven exit, within five minutes):
+15. A headless lane uses the lead's start rule (a 60 s attempt, one notice at 15 s, exact-session retries
+    after a timeout with a proven exit):
     a. check admission (LANE-08); on hold, refuse with the reasons and change nothing;
     b. create the git worktree if requested (refuse if the path exists) and record it as owned by the lane;
     c. write the lane record in a "starting" state before spawning anything;
@@ -214,6 +214,15 @@ qualifies. This grants no authority to the work session.
     (default 20, at most 40); follow events from a cursor, with an explicit gap marker when events were lost; send a
     message with a caller ID, either queued for the next turn or as steering of the current turn, and look up its
     receipt by ID (a lost reply is never answered by sending again); interrupt the current turn; switch model.
+    `work.models` and the work session's own `models` read its live OMP catalog. Resolve an owner
+    shorthand to a single qualified selector before recording a switch. An effort-only request uses
+    the live route; missing and ambiguous names neither interrupt the turn nor claim the citation.
+    For interrupt and model selection the lead cites the owner's message. A lane may relay a selection
+    only for itself, on a confirmed owner message in its own thread. The latest pending selection belongs
+    to this run and conversation; it survives an exact restart. Hold new follow-ups until OMP settles and
+    verifies the requested model or reports failure. An explicit immediate selection first verifies the
+    selector, interrupts only the named turn, and only if interrupted admits a continuation in the same
+    transaction as the confirmed model pin. Never present a queued choice as the live model.
     Steering records its receipt and in-doubt fence in one commit before submission. Reusing its ID with
     different text is refused. Only a definite result clears the fence; refusal also removes the receipt so
     the ID can be retried. An uncertain result, including a restart before settlement, retains the receipt
@@ -344,18 +353,18 @@ qualifies. This grants no authority to the work session.
 64. Refusals: no recorded session ID; saved session file missing, or its header names a different session or working
     directory (the header is read from at most the first 1 MiB of the file, skipping OMP's optional title line); the
     old session or any other live session already runs this session ID; admission holds.
-65. Sequence: write a new revision in held state (new open time, new run ID, claim, objection, receipt and intent
-    cleared, report-tracking fields reset, thread, completion condition and history kept); start OMP resuming the exact
-    session file; confirm within the start deadline that the live session ID and file equal the saved ones; then
-    continue (45); then, if a note was given, send it once. An unconfirmed note is reported and never resent.
-    Persist the reopen's `{episode_ms, note, step}` with that revision before starting. A hub stop cancels its
-    current attempt; restart continues the same episode, run and completed step rather than creating another
-    revision or repeating the note. Preflight refusal leaves the original record unchanged.
-66. If the start or identity check fails, the lane stays registered in held state with the new revision and its
-    session, run, thread, mailbox, goal and worktree ownership, the reason is reported, and the lead must inspect
-    before continuing. A failed resume never removes a record or a worktree. Removed worktrees are not recreated.
-    Reopen answers once it knows: resumed, recovering (a timed-out attempt retries within its recovery episode,
-    which then reports its final result to the owner and the lane's thread), or held.
+65. Persist the reopen intent with a reserved run ID and note. Keep the current run and its proof
+    until OMP resumes the exact session file and confirms the saved session ID. Only then commit the
+    reserved run and reset claim, objection, receipt and report tracking. Keep the thread, completion
+    condition and history. Continue (45); send the optional note once, retaining its receipt even if
+    unconfirmed. Hub shutdown cancels the active attempt. A restart continues the same episode from
+    its recorded step without creating another run or repeating the note. A preflight refusal leaves
+    the original record unchanged.
+66. After a non-retryable start or identity failure, the lane stays registered in held state with its
+    session, run, thread, mailbox, goal and worktree ownership. The reason is reported for inspection.
+    A failed resume never removes a record or a worktree. Removed worktrees are not recreated.
+    Reopen answers once it knows: resumed, recovering (the result later reaches the owner and lane
+    thread), or held.
 
 ### Death, crash and reconciliation (LANE-26, LANE-27)
 
@@ -366,9 +375,13 @@ qualifies. This grants no authority to the work session.
     marked lost the same way. A connection that misses heartbeats for 45 s is treated as closed.
 69. A lost lane is never deleted and its worktrees are kept. Recovery is a reopen-style restart of the same session
     (65), with the start supervision of the session-host spec: one 60 s deadline per attempt from spawn to binding,
-    a still-starting notice at 15 s, retries only of a timed-out attempt whose exit is verified (on a worker, by the
-    worker), and a 300 s recovery episode per lane that survives hub restarts. Anything else holds the lane with its
-    diagnostics and everything it owns.
+    a still-starting notice at 15 s and a retry delay per lane that survives hub restarts. Automatic recovery
+    schedules a delayed lane for a later pass instead of making other lanes wait for its retry.
+    An explicit reopen uses that same scheduler, releasing its turn and launch slot between attempts.
+    Report `recovering` rather than an owner action while a retry is pending or underway.
+    An unavailable pre-launch lease check can be repeated; a timed-out launch requires confirmed exit
+    (on a worker, by the worker). A confirmed unexpected exit of a running local headless child schedules
+    recovery of that run after 5 s. Never undo a pause, stop, close, change of run or terminal close.
 70. At daemon start, before taking any new work, reconcile every open lane: live and identical identity, re-attach;
     process gone, finish a recorded close or park intent (52 and 62), else resume a lane that was running on its
     exact session once its lease is free (69), keeping active goals and never replaying its kickoff; a "starting"
@@ -379,8 +392,8 @@ qualifies. This grants no authority to the work session.
     If local OMP or the bridge was unavailable before launch, resume the same active run once it is ready,
     subject to normal admission and ownership checks. A failed goal resume does not make a live session lost.
     Owner-paused or held lanes without a pending explicit reopen intent stay down. A pending reopen continues
-    its recorded episode and step (65), not a new reopen; once that episode's window closed, or a fenced start
-    ended it, the same reopen continues in a fresh episode (session-host 104). Legacy records without startup
+    its recorded episode and step (65), not a new reopen. An idle gap resets the retry delay, not the
+    identity of the accepted reopen. A fenced start stays held for the owner. Legacy records without startup
     journals may resume only when no attempt ownership was recorded and a fresh lease check proves the saved
     session free; recorded unknown ownership holds instead.
 71. On demand the lead can ask for a drift report: lanes whose session is gone, lanes whose live session ID differs
@@ -390,7 +403,7 @@ qualifies. This grants no authority to the work session.
 ### Per-lane shell command rules (LANE-30)
 
 72.–75. Per-lane deny, allow and grant were removed in 0.2.9. Settings stay accepted and ignored; old record
-    fields stay written for one version. The hub's rule 0 still vetoes spending commands, without taking the
+    fields are ignored on read and no longer written. The hub's rule 0 still vetoes spending commands, without taking the
     lane's lifecycle turn. A concurrent lifecycle operation no longer causes a spurious shell "busy" refusal.
 
 ## Third-party interfaces used

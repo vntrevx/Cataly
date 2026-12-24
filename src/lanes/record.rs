@@ -47,15 +47,6 @@ impl State {
     }
 }
 
-/// No longer used; written because the 0.2.11 and 0.2.12 readers fail without it. This reader
-/// does not need it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Ceilings {
-    pub(crate) minutes: Option<f64>,
-    pub(crate) tokens: Option<f64>,
-    pub(crate) cost: Option<f64>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Claim {
     pub(crate) at_ms: i64,
@@ -73,51 +64,17 @@ pub(crate) struct Intent {
     pub(crate) checks: Vec<String>,
     pub(crate) step: String,
     pub(crate) receipt: Vec<String>,
-    /// No longer used; written for one version so 0.2.10 still reads the record after a rollback.
-    pub(crate) lesson: Option<String>,
     /// Durable exit evidence; legacy close intents have no authority to discard work.
     #[serde(default)]
     pub(super) quiescence: crate::host::startup::Cleanup,
 }
 
-/// A one-attempt grant for one rule of one command (LANE req. 75).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Grant {
-    pub(crate) rule: usize,
-    pub(crate) digest: String,
-    pub(crate) reason: String,
-    pub(crate) used: bool,
-}
-
 /// The lane pass's memory of one run (WS req. 18, 24-27, LANE req. 47).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Watch {
-    /// No longer used; written because the 0.2.11 and 0.2.12 readers fail without it. This reader
-    /// does not need it.
-    #[serde(default)]
-    pub(crate) round_ms: i64,
-    /// As `round_ms`.
-    #[serde(default)]
-    pub(crate) reminders: u8,
-    /// As `round_ms`.
-    #[serde(default)]
-    pub(crate) alerted: bool,
-    /// As `round_ms`.
-    #[serde(default)]
-    pub(crate) stuck: bool,
-    /// As `round_ms`.
-    #[serde(default)]
-    pub(crate) active_ms: i64,
-    /// No longer used; written for one version so 0.2.10 still reads the record after a rollback.
-    pub(crate) ceiling: Option<String>,
-    /// As `round_ms`.
-    #[serde(default)]
-    pub(crate) ceiling_warned: Vec<String>,
     pub(crate) dialogs: Vec<String>,
     /// A held lane started a turn and the lead heard it for this active stretch (LANE req. 47).
     pub(crate) active_noticed: bool,
-    /// As `ceiling`.
-    pub(crate) thread_post_ms: Option<i64>,
     /// Why the owner's or the lead's messages wait undelivered, once the lead heard it.
     #[serde(default)]
     pub(crate) held_back: Option<String>,
@@ -152,10 +109,6 @@ pub(crate) struct Record {
     pub(crate) look_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) workflow: Option<crate::host::Workflow>,
-    /// No longer used; written because the 0.2.11 and 0.2.12 readers fail without it. This reader
-    /// does not need it.
-    #[serde(default)]
-    pub(crate) ceilings: Ceilings,
     pub(crate) worktrees: Vec<String>,
     pub(crate) state: State,
     pub(crate) prev: Option<State>,
@@ -176,6 +129,8 @@ pub(crate) struct Record {
     /// An accepted reopen's episode, new-run checkpoint and note; absent in older records.
     #[serde(default)]
     pub(super) pending_reopen: Option<super::reopen::Pending>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) model_request: Option<super::model::Request>,
     pub(crate) held_by: Option<String>,
     pub(crate) hold_reason: Option<String>,
     pub(crate) claim: Option<Claim>,
@@ -185,23 +140,11 @@ pub(crate) struct Record {
     pub(crate) intent: Option<Intent>,
     pub(crate) receipt: Vec<String>,
     pub(crate) lost: Option<String>,
-    /// Retired shell fields. `deny`, `allow` and `grants` are written because the 0.2.11 and 0.2.12
-    /// readers fail without them; this reader does not need them.
-    #[serde(default)]
-    pub(crate) deny: Vec<String>,
-    #[serde(default)]
-    pub(crate) allow: Vec<String>,
-    #[serde(default)]
-    pub(crate) grants: Vec<Grant>,
-    pub(crate) last_block: Option<(String, Vec<usize>)>,
     /// An uncertain delivery, retained for status and worktree preservation.
     pub(crate) doubt: Option<String>,
     pub(crate) watch: Watch,
     /// Final spend reading of the run: tokens and cost (WS req. 29).
     pub(crate) spend: Option<(f64, f64)>,
-    /// No longer used; written for one version so 0.2.10 still reads the record after a rollback.
-    #[serde(default = "default_priority")]
-    pub(crate) priority: u8,
     /// The runtime the lane's session was started with; a resume or reopen stays on it (HOST req. 91).
     #[serde(default)]
     pub(crate) runtime: crate::config::session::RuntimeKind,
@@ -225,10 +168,6 @@ pub(crate) struct Record {
     /// admitting any input: OMP may not create the transcript until its first turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) desk_draft: Option<bool>,
-}
-
-pub(crate) const fn default_priority() -> u8 {
-    5
 }
 
 impl Record {
@@ -656,6 +595,8 @@ pub(super) fn open_digest(
             list.push(serde_json::json!({ "workflow": workflow }));
         }
     }
+    // The Tern SDK enables serde_json's insertion-order maps. Existing open IDs used sorted keys.
+    doc.sort_all_objects();
     crate::config::sha256_hex(doc.to_string().as_bytes())
 }
 
@@ -680,9 +621,12 @@ pub(crate) fn kickoff(rec: &Record, steps: &[(String, String)]) -> String {
          report text with optional attachments. Set needs to owner or cataly when you need a \
          reply. When the work is complete, submit it. A failed proof comes back to this session \
          with the item that needs fixing.\n\
+         - Use models for read-only lookup. Only on the owner's direct switch request in this \
+         thread, call model with his message and exact provider/id[:effort], unique hint[:effort] \
+         or :effort on the live model. Set immediate only for explicit interruption to switch now. \
+         Queued is not confirmed. Never substitute.\n\
          - Never redeem coupons or resets, spend or buy credits, enable overage, or switch account, \
-         provider or model yourself. OMP's configured fallback may change the model for you; when \
-         it is exhausted, stop, save progress and report.\n\
+         provider or model to bypass a limit. At exhaustion stop, save progress and report.\n\
          - Merging, deploying, publishing, spending and destroying data need an explicit owner grant.\n",
         key = rec.key,
         thread = rec.thread.as_deref().unwrap_or("none"),
@@ -731,6 +675,17 @@ mod tests {
             model: Some("p/m".into()),
             ..OpenInput::default()
         }
+    }
+
+    #[test]
+    fn a_reordered_check_keeps_the_same_open_receipt() {
+        let mut i = input();
+        let v = validate(&i, &LaneSettings::default()).unwrap();
+        let original = open_digest(&i, &v, None, None, None);
+        i.checks = json!([{"argv": ["true"], "kind": "command"}]);
+        assert_eq!(open_digest(&i, &v, None, None, None), original);
+        i.checks = json!([{"argv": ["false"], "kind": "command"}]);
+        assert_ne!(open_digest(&i, &v, None, None, None), original);
     }
 
     #[test]

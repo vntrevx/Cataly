@@ -164,6 +164,14 @@ bun add --global cataly
 signature, and puts `cataly` in `~/.local/bin`. npm and Bun install the same
 binary from the `cataly` package.
 
+For a smaller install, use `CATALY_EDITION=core sh install.sh` with the downloaded script,
+or `./install.ps1 -Edition core` on Windows. Core keeps chat, work sessions, approvals and
+job notices but omits voice, phone calls and the live Discord operations panel. New installs
+use Full by default. The scripts, Windows Setup and `cataly update` keep your installed
+edition. npm and Bun install Full.
+To change editions, select the other one when installing a **newer** release: the installer
+will not replace a different binary under the same version.
+
 **macOS:** The optional [login service](docs/config.md#cataly-service-enable) requires Bun, installed
 in its default location, through Homebrew, or on `PATH`.
 If a headless session needs Accessibility or Screen Recording, macOS checks Bun's permissions.
@@ -172,7 +180,8 @@ You can run `cataly hub` in your terminal without installing the service.
 **Windows:** [Download Cataly Setup](https://github.com/vntrevx/Cataly/releases/latest/download/cataly-windows-x64-setup.exe), double-click it,
 and choose **Install**, then **Connect Discord**. The wizard helps you connect your bot, starts
 Cataly in the background, and offers **Open Discord Panel** once it sees the panel in your
-server. If you skip Discord, open Cataly Setup again when you're ready. Start at sign-in is
+server (Full). Core offers **Open Discord Home Channel** instead.
+If you skip Discord, open Cataly Setup again when you're ready. Start at sign-in is
 optional. Setup installs just for your Windows account and adds `cataly` to your user `Path`.
 No WSL, administrator account, npm, or PowerShell commands are needed.
 
@@ -193,9 +202,9 @@ For chat, click **Use my OMP default** to keep the model shown, or click a servi
 such as **Claude (Anthropic)** to choose a model for an account linked to OMP. If you don't
 see the option you want, check the next page for more cards. OMP keeps your login and
 manages multiple accounts for the same provider. API accounts can incur separate charges.
-Click **Sign in to ChatGPT** to sign in through your browser, or **Discord panel only**
-to set up the panel without chat.
-After **Apply**, check chat separately from the panel. Send messages in the home channel
+Click **Sign in to ChatGPT** to sign in through your browser. To connect Discord without
+chat, choose **Discord panel only** (Full) or **Leave chat off** (Core).
+After **Apply**, check whether chat is ready. Send messages in the home channel
 (usually `#cataly`). Starting stopped chat can process waiting messages.
 
 If Cataly stops responding, reopen Setup for a read-only check of the installed files, hub
@@ -214,7 +223,7 @@ headless by default. To watch them in Tern, open Tern and set `runtime = "tern"`
 `[sessions]`. If `tern.exe` is not on the hub's `Path`, set `tern` to its absolute path
 in that section. Windows SSH workers support both checkouts and isolated empty workspaces.
 
-For optional voice calls, choose a provider during **Connect Discord**, a channel and a
+For optional voice calls in Full, choose a provider during **Connect Discord**, a channel and a
 daily minute limit. The default keeps the current settings. Choose **Off** to disable calls.
 OpenAI and Gemini bill your API key: enter it in the masked field and set a daily USD limit.
 **Codex subscription** needs a ChatGPT account with voice access. Install the

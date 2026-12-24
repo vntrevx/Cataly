@@ -14,6 +14,8 @@
     clippy::indexing_slicing
 )]
 
+#[path = "install/edition.rs"]
+mod edition;
 mod support;
 
 use std::io::{BufRead as _, Write as _};
@@ -27,8 +29,9 @@ use serde_json::Value;
 use support::discord::FakeDiscord;
 use support::github::FakeGithub;
 use support::release::{
-    SEED, V1, bump, command_link, copy_tree, hub_version, installed_hub, release, root, run,
-    sha256, sign_folder, stop_hub, target, text, trust_test_key, variant, with_env,
+    EDITION, SEED, V1, binary_name, bump, command_link, copy_tree, hub_version, installed_hub,
+    release, root, run, sha256, sign_folder, stop_hub, target, text, trust_test_key, variant,
+    with_env,
 };
 use support::{ADMISSION, BIN, TestHub};
 
@@ -102,6 +105,7 @@ fn status_install(hub: &TestHub) -> (Output, Value) {
 fn install_sh(hub: &TestHub, folder: &Path) -> Output {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh");
     with_env(hub, Path::new("sh"))
+        .env("CATALY_EDITION", EDITION)
         .arg(script)
         .arg(folder)
         .output()
@@ -170,7 +174,7 @@ fn install_reinstall_and_refusals() {
     assert_eq!(s.get("previous"), Some(&Value::Null));
     assert_eq!(
         s["current"]["binary_sha256"],
-        sha256(&std::fs::read(r1.join(format!("cataly-{V1}-{}", target()))).unwrap())
+        sha256(&std::fs::read(r1.join(binary_name(V1))).unwrap())
     );
 
     let before = snapshot(&hub);
@@ -193,7 +197,7 @@ fn install_reinstall_and_refusals() {
         assert_eq!(snapshot(&hub), before, "{why}: nothing changed");
         String::from_utf8_lossy(&out.stderr).into_owned()
     };
-    let bin_name = format!("cataly-{V1}-{}", target());
+    let bin_name = binary_name(V1);
     let ext_name = format!("cataly-{V1}.ts");
     let copy = |tag: &str| {
         let dir = hub.root.join(tag);
@@ -258,7 +262,7 @@ fn install_from_an_incomplete_release_explains_the_signed_folder() {
             &assets.join(missing).display().to_string(),
             "--from",
             "SHA256SUMS.sig",
-            &format!("cataly-<version>-{}", target()),
+            &binary_name("<version>"),
             "cataly-<version>.ts",
         ] {
             assert!(error.contains(expected), "{error}");
@@ -828,6 +832,80 @@ fn status_repairs_an_interrupted_switch(hub: &TestHub, v2: &str) {
     );
 }
 
+/// The release can be current on disk but not on the socket. Neither finishing
+/// the restart nor repeating the update should switch the files a second time.
+#[test]
+fn a_files_only_update_is_finished_by_the_next_update() {
+    let v2 = bump(V1, 1);
+    let tag = format!("v{v2}");
+    let github = FakeGithub::start();
+    let releases = sandbox("");
+    let r1 = release(&releases.root.join("r1"), &variant(V1, false), V1);
+    let r2 = release(&releases.root.join("r2"), &variant(&v2, false), &v2);
+    github.publish(&tag, r2.clone());
+    let (one, two) = (r1.to_str().unwrap(), r2.to_str().unwrap());
+
+    for local in [true, false] {
+        let hub = sandbox(&format!(
+            "[update]\ncheck = false\napi_base = \"{}\"\n",
+            github.base()
+        ));
+        let out = run(&hub, BIN.as_ref(), &["install", "--from", one]);
+        assert!(out.status.success(), "{}", text(&out));
+        let mut old = installed_hub(&hub);
+        hub.until(Duration::from_secs(20), || {
+            (hub_version(&hub).as_deref() == Some(V1)).then_some(())
+        });
+        let pid = rollback_hub_pid(&hub).unwrap();
+        let cli = |args: &[&str]| {
+            let out = run(&hub, &command_link(&hub), args);
+            assert!(out.status.success(), "{}", text(&out));
+        };
+        if local {
+            cli(&["update", "--no-restart", "--from", two]);
+        } else {
+            cli(&["install", "--from", two]);
+        }
+        assert_eq!(status_install(&hub).1["current"]["version"], v2);
+        cli(&["install", "--from", two]);
+        cli(&["update", "--no-restart"]);
+        assert_eq!(rollback_hub_pid(&hub), Some(pid));
+        assert_eq!(hub_version(&hub).as_deref(), Some(V1));
+
+        if local {
+            cli(&["update", "--from", two]);
+        } else {
+            // The online path must verify the installed files before stopping A.
+            let bridge = root(&hub).join("current/cataly.ts");
+            std::fs::set_permissions(&bridge, std::fs::Permissions::from_mode(0o600)).unwrap();
+            append(&bridge, b"changed");
+            let held = run(&hub, &command_link(&hub), &["update"]);
+            assert_eq!(held.status.code(), Some(6), "{}", text(&held));
+            assert_eq!(rollback_hub_pid(&hub), Some(pid));
+            std::fs::copy(r2.join(format!("cataly-{v2}.ts")), &bridge).unwrap();
+            std::fs::set_permissions(&bridge, std::fs::Permissions::from_mode(0o444)).unwrap();
+            cli(&["update", "--tag", &tag]);
+        }
+        assert_eq!(hub_version(&hub).as_deref(), Some(v2.as_str()));
+        assert!(old.wait().unwrap().success());
+        assert_hub_runs_from_runtime(&hub);
+        let current_pid = rollback_hub_pid(&hub).unwrap();
+        let (_, status) = status_install(&hub);
+        assert_eq!(status["current"]["version"], v2);
+        assert_eq!(status["previous"]["version"], V1);
+        cli(&["update"]);
+        assert_eq!(rollback_hub_pid(&hub), Some(current_pid));
+        // A files-only rollback is not permission to downgrade the newer live hub.
+        cli(&["rollback", "--no-restart"]);
+        cli(&["update", "--from", one]);
+        assert_eq!(rollback_hub_pid(&hub), Some(current_pid));
+        stop_hub(&hub);
+        cli(&["update", "--from", one]);
+        assert_eq!(hub_version(&hub), None);
+    }
+    assert!(!github.seen().iter().any(|p| p.starts_with("/download/")));
+}
+
 /// Check 4: a plain `cataly update` restarts a running hub on the new version, switches back when
 /// the new hub does not report healthy within 30 s, and holds while a session is busy.
 #[test]
@@ -1213,7 +1291,7 @@ fn check_orders_numbered_prereleases() {
         for name in [
             "SHA256SUMS".to_string(),
             "SHA256SUMS.sig".to_string(),
-            format!("cataly-{available}-{}", target()),
+            binary_name(available),
             format!("cataly-{available}.ts"),
         ] {
             std::fs::write(folder.join(name), []).unwrap();
@@ -1279,7 +1357,7 @@ fn install_sh_picks_the_newest_stable_cataly_release() {
             "install.sh".into(),
         ];
         if binary {
-            names.push(format!("cataly-{v}-{}", target()));
+            names.push(binary_name(v));
         }
         names
             .into_iter()
@@ -1304,6 +1382,7 @@ fn install_sh_picks_the_newest_stable_cataly_release() {
         with_env(&hub, Path::new("sh"))
             .env("PATH", &path)
             .env("CHUNKED", if chunked { "1" } else { "0" })
+            .env("CATALY_EDITION", EDITION)
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh"))
             .args(tag)
             .output()
@@ -1353,10 +1432,7 @@ fn install_sh_picks_the_newest_stable_cataly_release() {
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(
-        said.contains(&format!(
-            "release v50.0.0 has no cataly-50.0.0-{}",
-            target()
-        )),
+        said.contains(&format!("release v50.0.0 has no {}", binary_name("50.0.0"))),
         "{said}"
     );
 

@@ -192,7 +192,7 @@ impl Report {
         match self {
             Self::Ready => (
                 "채팅할 준비가 됐어요",
-                "상황판이 아닌 대화방(보통 #cataly)에 말을 걸어 보세요.\n설치 프로그램은 확인용 메시지를 보내지 않았어요.",
+                "대화방(보통 #cataly)에 말을 걸어 보세요.\n설치 프로그램은 확인용 메시지를 보내지 않았어요.",
             ),
             Self::Setup => (
                 "연결 설정이 필요해요",
@@ -269,7 +269,7 @@ impl Report {
         match self {
             Self::Ready => (
                 "Chat is ready",
-                "Try your home channel (usually #cataly), not the status panel.\nSetup didn’t send a test message.",
+                "Try your home channel (usually #cataly).\nSetup didn’t send a test message.",
             ),
             Self::Setup => (
                 "Finish connecting Cataly",

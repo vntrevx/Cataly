@@ -52,6 +52,7 @@ fn new_run(rec: &mut Record, now: i64, run_id: String) {
     rec.opened_ms = now;
     rec.closed_ms = None;
     rec.run_id = run_id;
+    rec.model_request = None;
     rec.claim = None;
     rec.objection.clear();
     rec.receipt.clear();

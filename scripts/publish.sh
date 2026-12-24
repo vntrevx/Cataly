@@ -12,8 +12,8 @@
 #      existing folder from an earlier run is kept and checked instead: both installers as in this
 #      checkout, every file listed in SHA256SUMS with its hash, the signature against the key in
 #      install.sh, each executable with its reported SHA-256, and all six npm tarballs.
-#   3. Two installs, each under `env -i` with its own temporary HOME and XDG_* folders: install.sh
-#      from the folder, then `cataly status --install`; and the newest earlier stable release, its
+#   3. Installs under `env -i` with separate temporary HOME and XDG_* folders: both editions via
+#      install.sh, then `cataly status --install`; and the newest earlier stable release, its
 #      hub started and stopped with a minimal config, `cataly update --from` the folder, the hub
 #      started again and reporting this version.
 #   4. The GitHub release: a draft is created (notes from release-notes/v<version>.md or
@@ -21,10 +21,10 @@
 #      are uploaded; an asset already there is never replaced, and a published release gets
 #      nothing. Every asset is downloaded back and must equal the folder's file; the count must
 #      match and the downloaded SHA256SUMS must carry a valid signature by the key in install.sh.
-#   5. The draft is published, marked latest (or as a prerelease with --prerelease).
-#   6. npm: cataly-<target> for each target, then cataly, with the dist-tag latest (next with
-#      --prerelease); a version already on the registry is skipped. Then it waits for the registry
-#      and checks each package's version and dist-tag.
+#   5. npm: cataly-<target> for each target, then cataly. Each exact version must be downloadable
+#      byte for byte and tagged latest (next with --prerelease) before continuing. Existing versions
+#      are checked, not republished; an interrupted tag change can be resumed.
+#   6. Only then is the draft published, marked latest (or as a prerelease with --prerelease).
 #
 # Every step can run again: a rerun after a failure continues where it stopped. --dry-run changes
 # nothing on GitHub or npm and prints each such command instead; the local steps (downloads,
@@ -192,9 +192,11 @@ for target in $targets; do
 	job=$(raw "$jobs" | jq -r --arg n "build twice ($target)" '[.jobs[] | select(.name == $n and .conclusion == "success") | .id] | first // empty')
 	[ -n "$job" ] || fail "the release run $run_url has no successful job 'build twice ($target)'"
 	annotations=$(gh api "repos/$repo_slug/check-runs/$job/annotations") || fail "the annotations of the $target build job could not be read"
-	hash=$(annotated_digest "cataly-$version-$target")
-	digests="$digests $target=$hash"
-	say "  $target: $hash"
+	for asset in "$target" "$target-core"; do
+		hash=$(annotated_digest "cataly-$version-$asset")
+		digests="$digests $asset=$hash"
+		say "  $asset: $hash"
+	done
 	if [ "$target" = windows-x64 ]; then
 		setup_digest=$(annotated_digest "$setup")
 		say "  $setup: $setup_digest"
@@ -210,12 +212,15 @@ else
 	for target in $targets; do
 		gh run download "$run_id" -R "$repo_slug" -n "binary-$target" --dir "$work/$target" >/dev/null ||
 			fail "the artifact binary-$target of $run_url could not be downloaded (artifacts expire after 90 days)"
-		binary="$work/$target/cataly-$version-$target"
-		[ -f "$binary" ] || fail "the artifact binary-$target holds no cataly-$version-$target"
-		got=$(sha256 "$binary")
-		[ "$got" = "$(digest "$target")" ] ||
-			fail "cataly-$version-$target from $run_url has SHA-256 $got; its build job reported $(digest "$target")"
-		set -- "$@" --add "$target=$binary"
+		for asset in "$target" "$target-core"; do
+			binary="$work/$target/cataly-$version-$asset"
+			[ -f "$binary" ] || fail "the artifact binary-$target holds no cataly-$version-$asset"
+			got=$(sha256 "$binary")
+			expected=$(digest "$asset")
+			[ "$got" = "$expected" ] ||
+				fail "cataly-$version-$asset from $run_url has SHA-256 $got; its build job reported $expected"
+		done
+		set -- "$@" --add "$target=$work/$target/cataly-$version-$target"
 	done
 	[ -f "$work/windows-x64/$setup" ] || fail "the artifact binary-windows-x64 holds no $setup"
 	got=$(sha256 "$work/windows-x64/$setup")
@@ -235,8 +240,10 @@ files=$(names "$out" | grep -v '^SHA256SUMS')
 [ "$listed" = "$files" ] || fail "SHA256SUMS in $out does not list exactly the files there"
 verify_signature "$out/SHA256SUMS" "$out/SHA256SUMS.sig"
 for target in $targets; do
-	[ "$(sha256 "$out/cataly-$version-$target")" = "$(digest "$target")" ] ||
-		fail "$out/cataly-$version-$target is not the binary the $target build job reported"
+	for asset in "$target" "$target-core"; do
+		[ "$(sha256 "$out/cataly-$version-$asset")" = "$(digest "$asset")" ] ||
+			fail "$out/cataly-$version-$asset is not the binary the $target build job reported"
+	done
 done
 if [ ! -f "$out/$setup" ] || [ "$(sha256 "$out/$setup")" != "$setup_digest" ]; then
 	fail "$out/$setup is not the Setup executable the windows-x64 build job reported"
@@ -291,35 +298,66 @@ hub_status() {
 }
 
 say "3/6 installs in empty homes"
-new_sandbox fresh
-(isolated sh "$out/install.sh" "$out") || fail "install.sh from $out failed in an empty home"
-(isolated "$sandbox/home/.local/bin/cataly" status --install) || fail "cataly status --install failed after a fresh install"
-releases=$(gh api "repos/$repo_slug/releases?per_page=100") || fail "the release list could not be read"
-previous=$(raw "$releases" | jq -r --arg v "${version%%-*}" '
-	($v | split(".") | map(tonumber)) as $this
-	| [.[] | select((.draft | not) and (.prerelease | not) and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))
-	  | {tag: .tag_name, n: (.tag_name | ltrimstr("v") | split(".") | map(tonumber))}
-	  | select(.n < $this)]
-	| sort_by(.n) | last | .tag // empty')
+for edition in full core; do
+	new_sandbox "$edition"
+	(isolated env CATALY_EDITION="$edition" sh "$out/install.sh" "$out") || fail "install.sh failed for $edition"
+	c="$sandbox/home/.local/bin/cataly"
+	(isolated "$c" status --install) || fail "cataly status --install failed for $edition"
+	(isolated "$c" version --json) | jq -e --arg e "$edition" '.edition == $e' >/dev/null ||
+		fail "install.sh did not install $edition"
+done
+releases=$(gh api --paginate "repos/$repo_slug/releases?per_page=100") || fail "the release list could not be read"
+previous=$(raw "$releases" | jq -sr --arg v "${version%%-*}" --argjson pre "$pre" '
+	def components: split(".") | map(tonumber);
+	($v | components) as $this
+	| [.[][] | select((.draft | not) and (.prerelease | not) and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))
+	  | (.tag_name | ltrimstr("v")) as $version
+	  | select(any(.assets[]?; .name == "SHA256SUMS")
+	           and any(.assets[]?; .name == "cataly-\($version).ts"))
+	  | {tag: .tag_name, n: ($version | components)}]
+	| sort_by(.n)
+	| if ($pre | not) and (.[-1].n > $this) then error("newer stable release \(.[-1].tag) is already published")
+	  else map(select(.n < $this)) | .[-1].tag // empty end')
 if [ -z "$previous" ]; then
 	say "  no earlier stable release: the upgrade check starts with the second release"
 else
 	say "  upgrade from $previous"
-	new_sandbox upgrade
 	prev=${previous#v}
-	gh release download "$previous" -R "$repo_slug" --dir "$sandbox/prev" --pattern SHA256SUMS --pattern SHA256SUMS.sig \
-		--pattern install.sh --pattern "cataly-$prev-linux-x64" --pattern "cataly-$prev.ts" >/dev/null ||
+	editions=full
+	set -- --pattern "cataly-$prev-linux-x64"
+	core="cataly-$prev-linux-x64-core"
+	if raw "$releases" | jq -se --arg tag "$previous" --arg core "$core" \
+		'any(.[][] | select(.tag_name == $tag) | .assets[]?; .name == $core)' >/dev/null; then
+		editions="full core"
+		set -- "$@" --pattern "$core"
+	fi
+	gh release download "$previous" -R "$repo_slug" --dir "$work/prev" --pattern SHA256SUMS --pattern SHA256SUMS.sig \
+		--pattern install.sh "$@" --pattern "cataly-$prev.ts" >/dev/null ||
 		fail "release $previous could not be downloaded"
-	(isolated sh "$sandbox/prev/install.sh" "$sandbox/prev") || fail "install.sh of $previous failed in an empty home"
-	printf '[update]\ncheck = false\n\n[omp]\npath = "%s"\n' "$sandbox/no-omp" >"$sandbox/config/cataly/config.toml"
-	chmod 600 "$sandbox/config/cataly/config.toml"
-	hub_start "$previous"
-	hub_status "$previous" "$prev"
-	hub_stop
-	(isolated "$sandbox/home/.local/bin/cataly" update --from "$out") || fail "cataly update --from $out failed over $previous"
-	hub_start "$tag"
-	hub_status "$tag" "$version"
-	hub_stop
+	verify_signature "$work/prev/SHA256SUMS" "$work/prev/SHA256SUMS.sig"
+	# The previous installer itself runs here. Check the downloaded subset before executing it.
+	for name in $(names "$work/prev"); do
+		case "$name" in SHA256SUMS | SHA256SUMS.sig) continue ;; esac
+		grep -Fxq "$(sha256 "$work/prev/$name")  $name" "$work/prev/SHA256SUMS" ||
+			fail "$name of $previous does not match its signed SHA256SUMS"
+	done
+	for edition in $editions; do
+		new_sandbox "upgrade-$edition"
+		(isolated env CATALY_EDITION="$edition" sh "$work/prev/install.sh" "$work/prev") ||
+			fail "install.sh of $previous failed for $edition"
+		printf '[update]\ncheck = false\n\n[omp]\npath = "%s"\n' "$sandbox/no-omp" >"$sandbox/config/cataly/config.toml"
+		chmod 600 "$sandbox/config/cataly/config.toml"
+		hub_start "$previous"
+		hub_status "$previous" "$prev"
+		hub_stop
+		c="$sandbox/home/.local/bin/cataly"
+		(isolated "$c" update --from "$out") || fail "cataly update --from $out failed over $previous ($edition)"
+		(isolated "$c" version --json) | jq -e --arg e "$edition" '.edition == $e' >/dev/null ||
+			fail "cataly update changed edition from $edition"
+		hub_start "$tag"
+		hub_status "$tag" "$version"
+		hub_stop
+	done
 fi
 
 say "4/6 the GitHub release $tag"
@@ -379,7 +417,69 @@ else
 	say "  read back all $total assets; SHA256SUMS is signed by $key"
 fi
 
-say "5/6 publish $tag"
+say "5/6 npm ($dist)"
+# on_npm <package>: whether <package>@<version> is on the registry.
+on_npm() {
+	if got=$(npm view "$1@$version" version 2>"$work/npm.err"); then
+		[ "$got" = "$version" ]
+	else
+		grep -q E404 "$work/npm.err" || fail "npm view $1@$version failed: $(cat "$work/npm.err")"
+		return 1
+	fi
+}
+
+# Both npm publish and npm dist-tag add can move latest. Check it before either write.
+read_tag() {
+	if tags=$(npm view "$1" dist-tags --json 2>"$work/npm.err"); then
+		tagged_version=$(raw "$tags" | jq -r --arg t "$dist" '.[$t] // empty')
+	else
+		if [ "${2:-}" != unpublished ] || ! grep -q E404 "$work/npm.err"; then
+			fail "npm view $1 dist-tags failed: $(cat "$work/npm.err")"
+		fi
+		tagged_version=""
+	fi
+	if [ "$dist" = latest ] && [ -n "$tagged_version" ]; then
+		printf '%s\n' "${tagged_version%%-*}" "$version" | sort -VC ||
+			fail "npm latest of $1 is already $tagged_version, newer than $version"
+	fi
+}
+
+# The launcher depends on the exact platform versions. A visible version alone is not enough:
+# fetch the registry tarball into a fresh cache, even when resuming an earlier publication.
+mkdir "$work/npm"
+for package in $packages; do
+	archive="$package-$version.tgz"
+	if on_npm "$package"; then
+		existing=true
+		say "  $package@$version is already on npm"
+	else
+		existing=false
+		read_tag "$package" unpublished
+		if [ "$tagged_version" != "$version" ]; then
+			act npm publish "$out/$archive" --tag "$dist"
+		fi
+		[ "$dry" = false ] || continue
+		tries=0
+		until on_npm "$package"; do
+			tries=$((tries + 1))
+			[ "$tries" -le 60 ] || fail "$package@$version did not appear on npm within 5 minutes"
+			sleep 5
+		done
+	fi
+	npm pack "$package@$version" --pack-destination "$work/npm" --cache "$work/npm-cache" \
+		--ignore-scripts --silent >/dev/null || fail "npm could not download $package@$version"
+	cmp -s "$work/npm/$archive" "$out/$archive" || fail "$package@$version on npm differs from $out/$archive"
+	read_tag "$package"
+	if [ "$existing" = true ] && [ "$tagged_version" != "$version" ]; then
+		act npm dist-tag add "$package@$version" "$dist"
+		[ "$dry" = false ] || continue
+		read_tag "$package"
+	fi
+	[ "$tagged_version" = "$version" ] ||
+		fail "npm's dist-tag $dist of $package is '$tagged_version', not $version"
+done
+
+say "6/6 publish $tag"
 if [ "$draft" = true ]; then
 	if [ "$pre" = true ]; then
 		act gh release edit "$tag" -R "$repo_slug" --draft=false --prerelease
@@ -393,40 +493,7 @@ if [ "$draft" = true ]; then
 else
 	say "  already published"
 fi
-
-say "6/6 npm ($dist)"
-# on_npm <package>: whether <package>@<version> is on the registry.
-on_npm() {
-	if got=$(npm view "$1@$version" version 2>"$work/npm.err"); then
-		[ "$got" = "$version" ]
-	else
-		grep -q E404 "$work/npm.err" || fail "npm view $1@$version failed: $(cat "$work/npm.err")"
-		return 1
-	fi
-}
-published=""
-for package in $packages; do
-	if on_npm "$package"; then
-		say "  $package@$version is already on npm"
-		published="$published $package"
-		continue
-	fi
-	act npm publish "$out/$package-$version.tgz" --tag "$dist"
-	[ "$dry" = true ] || published="$published $package"
-done
-for package in $published; do
-	tries=0
-	until on_npm "$package"; do
-		tries=$((tries + 1))
-		[ "$tries" -le 60 ] || fail "$package@$version did not appear on npm within 5 minutes"
-		sleep 5
-	done
-	tagged_version=$(npm view "$package" dist-tags --json | jq -r --arg t "$dist" '.[$t] // empty')
-	[ "$tagged_version" = "$version" ] ||
-		fail "npm's dist-tag $dist of $package is '$tagged_version', not $version (npm dist-tag add $package@$version $dist)"
-done
 if [ "$dry" = false ]; then
-	[ "$(npm view "cataly@$version" version)" = "$version" ] || fail "npm view cataly@$version does not report $version"
 	say "Cataly $version is published: $run_url, npm $dist"
 else
 	say "dry run done: nothing on GitHub or npm was changed"

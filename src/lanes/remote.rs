@@ -15,6 +15,7 @@ use super::Lanes;
 use super::checks::{CLEAN_ENV, Outcome};
 use super::git::git;
 use super::record::{Checkout, Record, State, Validated};
+use super::recovery::Resume;
 use crate::config::Config;
 use crate::host::startup::Cleanup;
 use crate::host::{Control as _, Runtime};
@@ -498,54 +499,26 @@ impl<R: Runtime> Lanes<R> {
         super::checks::run_all(&rec.checks, &place, Path::new(&rec.cwd), workspace.as_ref()).await
     }
 
-    /// Brings back every lane a dropped worker connection lost, once its worker answers again
-    /// (design 2.4, Option B): through the same restart as after a hub restart, on the exact
-    /// session file. A delivery the drop left unconfirmed is then found in that file or ends in
-    /// doubt; it is never resent (DESIGN 9.3).
-    pub(super) async fn reattach(self: &Arc<Self>) {
-        if self
-            .starts
-            .stopping
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return;
+    /// A worker reconnect either proves a pending close or resumes its exact session, never both.
+    pub(super) fn worker_recovery(&self, rec: &Record) -> Option<Resume> {
+        let worker = rec.worker.as_ref()?;
+        if self.pending_worker_close(rec) {
+            Some(Resume::WorkerClose(worker.clone()))
+        } else if self.can_reattach(rec) && !self.starts.scheduled(&rec.key, &rec.run_id) {
+            Some(Resume::Reattach(worker.clone()))
+        } else {
+            None
         }
-        // Only an open lane is brought back (`rec.open()` below).
-        let Ok(rows) = self.env.store.read(|r| r.lanes(true)).await else {
-            return;
-        };
-        for row in rows {
-            let Ok(rec) = serde_json::from_str::<Record>(&row.record) else {
-                continue;
-            };
-            let Some(worker) = rec.worker.clone() else {
-                continue;
-            };
-            if self.pending_worker_close(&rec) {
-                if self.worker_up(&worker).await.is_ok() {
-                    Box::pin(self.finish_worker_close(&rec.key, &worker)).await;
-                }
-                continue;
-            }
-            if rec.lost.is_none()
-                || !rec.open()
-                || rec.intent.is_some()
-                || rec.state == State::Starting
-                || rec.session_id.is_none()
-                || self.session(&rec.key).is_some()
-                || rec.start_note.as_deref() == Some("start failed; work retained")
-                || self.worker_up(&worker).await.is_err()
-            {
-                continue;
-            }
-            Box::pin(self.recover_one(&rec.key, None)).await;
-            let back = self.session(&rec.key).is_some_and(|s| s.alive());
-            if let Some(session) = self.session(&rec.key).filter(|_| back) {
-                self.flush_inbox(&rec.key, &session, false).await;
-                self.worker_note(&rec, &worker, true).await;
-            }
-        }
-        self.prune_attempts().await;
+    }
+
+    pub(super) fn can_reattach(&self, rec: &Record) -> bool {
+        rec.lost.is_some()
+            && rec.open()
+            && rec.intent.is_none()
+            && rec.state != State::Starting
+            && rec.session_id.is_some()
+            && self.session(&rec.key).is_none()
+            && rec.start_note.as_deref() != Some("start failed; work retained")
     }
 
     /// An empty-workspace worker lane whose recorded close or stop waits for the worker's exit
@@ -561,8 +534,8 @@ impl<R: Runtime> Lanes<R> {
 
     /// Finishes a pending empty-workspace close on `worker` under the lane's turn once exit proof
     /// exists, without repeating failure history on sweeps or mixing with ordinary resume.
-    async fn finish_worker_close(&self, key: &str, worker: &str) {
-        self.finish_worker_close_with(key, worker, async |rec| self.previous_exit(rec).await)
+    pub(super) async fn finish_worker_close(&self, key: &str, run: &str, worker: &str) {
+        self.finish_worker_close_with(key, run, worker, async |rec| self.previous_exit(rec).await)
             .await;
     }
 
@@ -572,23 +545,24 @@ impl<R: Runtime> Lanes<R> {
     async fn finish_worker_close_with(
         &self,
         key: &str,
+        run: &str,
         worker: &str,
         exit: impl AsyncFnOnce(&Record) -> Result<Option<Cleanup>, String>,
     ) {
-        if self
-            .starts
-            .stopping
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            return;
-        }
         let Ok(_turn) = self.turn(key).await else {
             return;
         };
         let Ok((mut rec, rev)) = self.load(key).await else {
             return;
         };
-        if !self.pending_worker_close(&rec) || rec.worker.as_deref() != Some(worker) {
+        if self
+            .starts
+            .stopping
+            .load(std::sync::atomic::Ordering::Acquire)
+            || rec.run_id != run
+            || !self.pending_worker_close(&rec)
+            || rec.worker.as_deref() != Some(worker)
+        {
             return;
         }
         if rec.intent.as_ref().is_some_and(|i| i.step == "intent") {
@@ -817,7 +791,6 @@ mod tests {
             checks: Vec::new(),
             step: step.into(),
             receipt: vec!["prior".into()],
-            lesson: None,
             quiescence,
         };
         match intent_case {
@@ -930,7 +903,9 @@ mod tests {
                 );
             }
             for case in &cases {
-                lanes.finish_worker_close(&case.key, "box").await;
+                lanes
+                    .finish_worker_close(&case.key, &case.initial.run_id, "box")
+                    .await;
             }
             let ended_after_first = store
                 .read(crate::store::Reads::last_event_id)
@@ -938,10 +913,14 @@ mod tests {
                 .unwrap();
             // Repeated sweeps (in both orders) must neither re-save held failures nor re-close.
             for case in &cases {
-                lanes.finish_worker_close(&case.key, "box").await;
+                lanes
+                    .finish_worker_close(&case.key, &case.initial.run_id, "box")
+                    .await;
             }
             for case in cases.iter().rev() {
-                lanes.finish_worker_close(&case.key, "box").await;
+                lanes
+                    .finish_worker_close(&case.key, &case.initial.run_id, "box")
+                    .await;
             }
             assert_eq!(starts.load(Ordering::SeqCst), 0);
             assert_eq!(
@@ -984,7 +963,9 @@ mod tests {
 
         owner.identify(session, Some("other")).unwrap();
         lanes
-            .finish_worker_close_with(&case.key, "box", async |_| Ok(Some(Cleanup::WorkerReaped)))
+            .finish_worker_close_with(&case.key, &case.initial.run_id, "box", async |_| {
+                Ok(Some(Cleanup::WorkerReaped))
+            })
             .await;
         assert_eq!(held_on(&dir, "other").unwrap(), 1);
         assert_eq!(held_on(&dir, "box").unwrap(), 1);
@@ -993,7 +974,9 @@ mod tests {
         owner.identify(session, Some("box")).unwrap();
         drop(owner);
         assert_eq!(held_on(&dir, "box").unwrap(), 2);
-        lanes.finish_worker_close(&case.key, "box").await;
+        lanes
+            .finish_worker_close(&case.key, &case.initial.run_id, "box")
+            .await;
         case.expected_outcome = Some("completed");
         assert_case_outcome(&lanes, &store, &case).await;
         assert_eq!(held_on(&dir, "box").unwrap(), 1);
@@ -1038,9 +1021,15 @@ mod tests {
             assert_eq!(held_on(&dir, "box").unwrap(), 1);
             // The reconnect's lookup proves the exit; the link then drops: this process has no
             // worker table, so any further lookup for `box` is unknown and would hold the close.
+            lanes
+                .finish_worker_close_with(&case.key, "earlier-run", "box", async |_| {
+                    Ok(Some(Cleanup::WorkerReaped))
+                })
+                .await;
+            assert_eq!(lanes.load(&case.key).await.unwrap().0, case.initial);
             let lookups = AtomicUsize::new(0);
             lanes
-                .finish_worker_close_with(&case.key, "box", async |_| {
+                .finish_worker_close_with(&case.key, &case.initial.run_id, "box", async |_| {
                     lookups.fetch_add(1, Ordering::SeqCst);
                     Ok(Some(Cleanup::WorkerReaped))
                 })

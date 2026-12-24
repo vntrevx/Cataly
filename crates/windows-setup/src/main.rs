@@ -8,6 +8,11 @@ use std::process::ExitCode;
 mod choices;
 #[cfg(any(windows, test))]
 mod guide;
+#[cfg(any(windows, test))]
+#[path = "../../../src/cli/windows_onboarding/prompt.rs"]
+mod prompt;
+#[cfg(any(windows, test))]
+mod protocol;
 
 #[cfg(windows)]
 mod status;

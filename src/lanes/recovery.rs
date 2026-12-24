@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 
 use super::life::goal_to;
 use super::record::{Record, State};
+use super::replies::Reply;
 use super::{Lanes, Refusal, RestartNotice};
 use crate::host::dialogs::GoalStatus;
 use crate::host::lead::ownership;
@@ -20,6 +21,14 @@ use crate::store::lanes::Revision;
 const REQUESTS_HANDED_OVER: &str = "requests_handed_over";
 /// Characters of a handed-over request's notes.
 const REQUEST_NOTES: usize = 300;
+
+/// Why this exact run was selected by the lane pass.
+pub(super) enum Resume {
+    Restart,
+    Retry,
+    Reattach(String),
+    WorkerClose(String),
+}
 
 impl<R: Runtime> Lanes<R> {
     async fn admit_restart(
@@ -84,18 +93,12 @@ impl<R: Runtime> Lanes<R> {
         .await
     }
 
-    pub(super) async fn recovery_hold(&self, rec: &Record) -> Result<Option<String>, String> {
+    async fn recovery_ready(&self, rec: &Record) -> Result<bool, String> {
         if rec.state == State::Held
             && (rec.pending_reopen.is_none()
                 || rec.start_note.as_deref() == Some("start held: model"))
         {
-            return Ok(Some(
-                rec.lost
-                    .as_ref()
-                    .or(rec.hold_reason.as_ref())
-                    .cloned()
-                    .unwrap_or_else(|| "startup held for inspection".into()),
-            ));
+            return Ok(false);
         }
         let target = format!("lane:{}", rec.key);
         let episode = Recovery {
@@ -105,19 +108,26 @@ impl<R: Runtime> Lanes<R> {
         .read()
         .await?;
         if let Some(pending) = &rec.pending_reopen
-            && episode
-                .as_ref()
-                .is_none_or(|episode| episode.started_ms != pending.episode_ms)
+            && episode.as_ref().is_none_or(|episode| {
+                episode.started_ms != pending.episode_ms
+                    || rec.session_id.as_ref() != Some(&episode.session_id)
+            })
         {
             return Err("pending reopen belongs to a different or missing recovery episode".into());
         }
-        Ok(episode
-            .filter(|episode| episode.state == "held")
-            .map(|episode| {
-                episode
-                    .detail
-                    .unwrap_or_else(|| "explicit owner retry required".into())
-            }))
+        if let Some(episode) = episode {
+            if matches!(episode.state.as_str(), "held" | "cancelled") {
+                return Ok(false);
+            }
+            if let Some(next) = episode.next_ms
+                && let Ok(ms) = u64::try_from(next.saturating_sub(crate::sys::now_ms()))
+                && ms > 0
+            {
+                self.schedule_retry(rec, std::time::Duration::from_millis(ms));
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub(super) async fn prune_attempts(&self) {
@@ -126,30 +136,8 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    /// Hub start (LANE req. 70; decision 9): finish recorded intents, bring every lane that was
-    /// running back on its exact file once the lease is free, resume goals that were active, leave
-    /// held lanes held, then report the resumed-session and unanswered-message counts.
-    pub(super) async fn recover(
-        self: &Arc<Self>,
-        restart_notice: RestartNotice,
-    ) -> Vec<(String, String)> {
-        let mut waiting = Vec::new();
-        let rows = match self.env.store.read(|r| r.lanes(true)).await {
-            Ok(rows) => rows,
-            Err(e) => {
-                log::warn("lane recovery skipped", &[("error", &e)]);
-                return waiting;
-            }
-        };
-        let mut had_work = false;
-        for row in rows {
-            had_work |= row.state == State::Running.name() || row.state == State::Starting.name();
-            if let Some(run) = Box::pin(self.recover_one(&row.key, None)).await {
-                waiting.push((row.key.clone(), run));
-            }
-            let (this, key) = (Arc::clone(self), row.key);
-            crate::sys::spawn_detached(async move { this.unposted_progress(&key).await });
-        }
+    /// Report the resumed sessions only once all first attempts have settled (LANE req. 70).
+    pub(super) async fn report_recovery(&self, restart_notice: RestartNotice, had_work: bool) {
         let mut resumed: Vec<String> = self
             .live_map()
             .iter()
@@ -202,23 +190,6 @@ impl<R: Runtime> Lanes<R> {
             Err(error) => log::warn("restart counts unavailable", &[("error", &error)]),
         }
         self.nudge.notify_one();
-        self.prune_attempts().await;
-        waiting
-    }
-
-    /// Only startup can put a run on this list. A later process exit is not a request to start it.
-    pub(super) async fn resume_waiting(self: &Arc<Self>, waiting: &mut Vec<(String, String)>) {
-        if waiting.is_empty() || self.local_runtime(&self.cfg()).is_err() {
-            return;
-        }
-        for (key, run) in std::mem::take(waiting) {
-            if self.starts.stopping.load(Ordering::Acquire) {
-                return;
-            }
-            if let Some(run) = Box::pin(self.recover_one(&key, Some(&run))).await {
-                waiting.push((key, run));
-            }
-        }
     }
 
     /// The requests a 0.2.10 lead left open, once: nothing reads the request log since 0.2.11, so
@@ -278,35 +249,84 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    /// Returns the run still waiting for a local runtime, never a failed launch.
-    pub(super) async fn recover_one(
-        self: &Arc<Self>,
-        key: &str,
-        waiting: Option<&str>,
-    ) -> Option<String> {
-        let Ok(_turn) = self.turn(key).await else {
-            return waiting.map(str::to_owned);
-        };
-        let Ok((mut rec, rev)) = self.load(key).await else {
-            return waiting.map(str::to_owned);
-        };
-        // A reopen has its own persisted episode, even between resuming and delivering its note.
-        let reopening = rec.pending_reopen.is_some();
-        let was_active =
-            !reopening && matches!(rec.state, State::Running | State::Rejected | State::Claimed);
-        if let Some(run) = waiting
-            && (run != rec.run_id || !was_active || rec.intent.is_some() || rec.lost.is_none())
+    /// Only a deferred local runtime or an already scheduled retry can remain waiting.
+    pub(super) async fn recover_one(self: &Arc<Self>, key: &str, run: &str, why: Resume) -> bool {
+        if self.starts.stopping.load(Ordering::Acquire) {
+            return false;
+        }
+        if let Resume::Reattach(worker) | Resume::WorkerClose(worker) = &why
+            && self.worker_up(worker).await.is_err()
         {
-            return None;
+            return false;
+        }
+        if let Resume::WorkerClose(worker) = &why {
+            self.finish_worker_close(key, run, worker).await;
+            return false;
+        }
+        let retry = matches!(why, Resume::Retry);
+        let Ok(turn) = self.turn(key).await else {
+            return retry;
+        };
+        let Ok((rec, rev)) = self.load(key).await else {
+            return retry;
+        };
+        if self.starts.stopping.load(Ordering::Acquire) || rec.run_id != run || !rec.open() {
+            return false;
+        }
+        if let Resume::Reattach(worker) = &why
+            && (rec.worker.as_ref() != Some(worker) || !self.can_reattach(&rec))
+        {
+            return false;
+        }
+        let resumable = rec.pending_reopen.is_some()
+            || matches!(rec.state, State::Running | State::Rejected | State::Claimed);
+        if retry && (!resumable || rec.intent.is_some() || rec.lost.is_none()) {
+            return false;
         }
         if rec.intent.is_some() {
             let _ = self.finish_close(rec, rev).await;
-            return None;
+            return false;
         }
-        if !rec.open() || self.session(key).is_some() || self.recovery_hold(&rec).await != Ok(None)
+        if self.session(key).is_some() {
+            return false;
+        }
+        let worker_back = rec.worker.is_some() && !matches!(why, Resume::Restart);
+        if let Some(run) = self.restart_locked(key, rec, rev, resumable).await {
+            // A first restart can also defer. Publish under the turn so a later stop
+            // or reopen can cancel it without the task's completion putting it back.
+            if !retry {
+                self.starts.schedule(key, run, None);
+            }
+            return true;
+        }
+        if worker_back
+            && self.session(key).is_some()
+            && let Ok((rec, _)) = self.load(key).await
+            && let Some(worker) = &rec.worker
         {
-            return None;
+            drop(turn);
+            self.worker_note(&rec, worker, true).await;
         }
+        false
+    }
+
+    async fn restart_locked(
+        self: &Arc<Self>,
+        key: &str,
+        mut rec: Record,
+        rev: Revision,
+        resumable: bool,
+    ) -> Option<String> {
+        match self.recovery_ready(&rec).await {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(why) => {
+                log::warn("lane recovery refused", &[("lane", &key), ("error", &why)]);
+                self.not_restarted(&mut rec, rev, &why).await?;
+                return None;
+            }
+        }
+        let reopening = rec.pending_reopen.is_some();
         if self.unassigned_desk(&rec)
             && let Ok(_change) = self.desk_change.try_lock()
             && self.retire_unused(rec.clone(), rev).await
@@ -327,45 +347,57 @@ impl<R: Runtime> Lanes<R> {
         let admission = match self.admit_restart(&config, &rec).await {
             Ok(admission) => admission,
             Err(refusal) => {
-                let defer = was_active && matches!(refusal, Refusal::LocalRuntime(_));
+                let defer = resumable && matches!(refusal, Refusal::LocalRuntime(_));
                 let why = String::from(refusal);
-                rec.lost = Some(format!("not restarted: {why}"));
-                self.save(&rec, Some(rev), Some(format!("lost: {why}")))
-                    .await
-                    .ok()?;
+                // An offline worker is retried on reconnect; a local policy denial is final.
+                if reopening && !defer && rec.worker.is_none() {
+                    Reply::Continuing.finish(self, key, Err(why)).await;
+                    return None;
+                }
+                self.not_restarted(&mut rec, rev, &why).await?;
                 return defer.then_some(rec.run_id);
             }
         };
-        rec.lost = None;
         let desk = rec.desk_draft.is_some() && !reopening;
-        if reopening {
+        let switching = rec.model_request.is_some();
+        let mut reply = if reopening {
             rec.prev = Some(State::Running);
             rec.state = State::Held;
-        }
-        let rev = self.save(&rec, Some(rev), None).await.ok()?;
+            Reply::Continuing
+        } else {
+            Reply::Direct
+        };
         let outcome = self
             .start(
                 rec,
                 rev,
                 admission,
                 &config,
-                super::startup::Ownership::ResumeExisting((id.clone(), PathBuf::from(&file))),
-                &mut super::replies::Reply::default(),
+                super::startup::Ownership::ResumeExisting((id.clone(), PathBuf::from(file))),
+                &mut reply,
             )
             .await;
-        // A managed desk never has a goal to resume. Its verified binding may be a new draft.
-        if outcome != "started" || desk {
-            return None;
-        }
-        let session = self.session(key)?;
-        if session.snapshot().session_id.as_deref() != Some(id.as_str()) {
-            return None;
-        }
         if reopening {
-            if let Err(why) = self.finish_reopen(key).await {
-                self.reopen_failed_locked(key, &why).await;
+            if !matches!(reply, Reply::Deferred(_)) {
+                reply.finish(self, key, Ok(outcome)).await;
             }
-        } else if was_active
+            return None;
+        }
+        // A managed desk may have a new draft. Only restore input on the exact session.
+        if outcome != "started" {
+            return None;
+        }
+        let session = self
+            .session(key)
+            .filter(|s| s.snapshot().session_id.as_ref() == Some(&id))?;
+        if switching {
+            let inbox = self.inboxes.gate(key);
+            if !self.drive_model(key, &session, &inbox, true).await {
+                return None;
+            }
+        }
+        if resumable
+            && !desk
             && let Err(e) = goal_to(
                 &*session,
                 "resume",
@@ -376,10 +408,21 @@ impl<R: Runtime> Lanes<R> {
             // The session is live. A missing or paused goal is not a lost session.
             log::warn("lane goal not resumed", &[("lane", &key), ("error", &e)]);
         }
-        if waiting.is_some() {
-            self.flush_inbox(key, &session, true).await;
-        }
+        // A committed switch can leave a pending continuation but no model request.
+        // The watcher checks sent batches; release unsent wakes here after goal restore.
+        self.flush_inbox(key, &session, true).await;
         None
+    }
+
+    async fn not_restarted(&self, rec: &mut Record, rev: Revision, why: &str) -> Option<()> {
+        let reason = format!("not restarted: {why}");
+        if rec.lost.as_ref() != Some(&reason) {
+            rec.lost = Some(reason);
+            self.save(rec, Some(rev), Some(format!("lost: {why}")))
+                .await
+                .ok()?;
+        }
+        Some(())
     }
 
     /// Hub shutdown: lanes are closed with end of input so their files stay theirs; the next hub

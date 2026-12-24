@@ -97,8 +97,6 @@ pub(crate) struct Config {
     pub(crate) health: HealthSettings,
     pub(crate) sessions: session::SessionSettings,
     pub(crate) lead: Option<session::LeadSettings>,
-    /// A 0.2.10 `[fallback]`, still passed to OMP for this version.
-    pub(crate) fallback: Option<session::FallbackSettings>,
     pub(crate) lanes: lanes::LaneSettings,
     pub(crate) coord: coord::CoordSettings,
     pub(crate) update: release::UpdateSettings,
@@ -110,13 +108,14 @@ pub(crate) struct Config {
     pub(crate) jobs: BTreeMap<String, Arc<Job>>,
     pub(crate) voice: voice::VoiceConfig,
     /// `[phone]`: calls to the owner's phone.
+    #[cfg(feature = "phone")]
     pub(crate) phone: phone::PhoneConfig,
     /// `[workers.<name>]`: machines that run lanes for this hub.
     pub(crate) workers: BTreeMap<String, workers::WorkerSettings>,
     /// Settings of removed features still in the file, by path: accepted and ignored.
     pub(crate) retired: Vec<String>,
-    /// Functional compatibility aliases in the file, distinct from ignored or retired settings.
-    pub(crate) alias_warnings: Vec<String>,
+    /// Compatibility and build notices shown on config check and on publication.
+    pub(crate) warnings: Vec<String>,
 }
 
 impl Default for Config {
@@ -131,6 +130,7 @@ impl Default for Config {
             omp: OmpSettings {
                 path: "omp".into(),
                 journals: BTreeMap::new(),
+                retry: None,
             },
             discord: DiscordSettings::default(),
             telegram: relays::TelegramSettings::default(),
@@ -144,15 +144,15 @@ impl Default for Config {
             health: HealthSettings::default(),
             sessions: session::SessionSettings::default(),
             lead: None,
-            fallback: None,
             lanes: lanes::LaneSettings::default(),
             coord: coord::CoordSettings::default(),
             destinations: BTreeMap::new(),
             jobs: BTreeMap::new(),
             voice: voice::VoiceConfig::default(),
+            #[cfg(feature = "phone")]
             phone: phone::PhoneConfig::default(),
             retired: Vec::new(),
-            alias_warnings: Vec::new(),
+            warnings: Vec::new(),
             workers: BTreeMap::new(),
         }
     }
@@ -196,6 +196,8 @@ impl Default for SetupSettings {
 pub(crate) struct OmpSettings {
     pub(crate) path: String,
     pub(crate) journals: BTreeMap<String, journals::Journal>,
+    /// Validated OMP `retry` for hosted sessions only; absent inherits OMP's own settings.
+    pub(crate) retry: Option<serde_json::Value>,
 }
 
 /// `[discord]`: where the bot token is, the guild for channel names, the loopback-only test
@@ -298,6 +300,9 @@ pub(crate) fn retired_notice(path: &str) -> String {
 
 impl Config {
     pub(crate) fn applied(mut self) -> Arc<Self> {
+        for warning in &self.warnings {
+            crate::log::warn(warning, &[]);
+        }
         self.applied_ms = crate::sys::now_ms();
         Arc::new(self)
     }
@@ -628,6 +633,18 @@ pub(crate) fn parse(text: &str) -> Result<Config, Vec<ConfigError>> {
         &config.destinations,
         &mut config.ops,
     );
+    #[cfg(not(feature = "ops"))]
+    if let Some(ops) = table.get("ops").and_then(Value::as_table)
+        && ops.keys().any(|key| match key.as_str() {
+            "accounts" => false,
+            "destination" => config.ops.destination.is_some(),
+            _ => true,
+        })
+    {
+        config.warnings.push(
+            "[ops] panel settings are inactive in this build; ordinary destination messages still work".into(),
+        );
+    }
     config.decisions = decisions::parse(&mut errors, &mut root, &config.destinations);
     for name in config.update.destinations.iter().flatten() {
         if !config.destinations.contains_key(name) {
@@ -826,24 +843,17 @@ fn sections(errors: &mut Vec<ConfigError>, root: &mut Section<'_>, config: &mut 
         o.finish(errors);
     }
     root.retired("limits", &mut config.retired);
-    config.fallback = session::fallback(errors, root);
     if let Some(mut h) = root.table(errors, "health") {
         config.health.ignore = h.strings(errors, "ignore").unwrap_or_default();
         h.finish(errors);
     }
-    session::parse(
-        errors,
-        root,
-        &mut config.sessions,
-        &mut config.lead,
-        &mut config.alias_warnings,
-    );
+    session::parse(errors, root, config);
     lanes::parse(
         errors,
         root,
         &mut config.lanes,
         &mut config.retired,
-        &mut config.alias_warnings,
+        &mut config.warnings,
     );
     coord::parse(errors, root, &mut config.coord, &mut config.retired);
     relays::parse(
@@ -856,14 +866,9 @@ fn sections(errors: &mut Vec<ConfigError>, root: &mut Section<'_>, config: &mut 
     );
     release::parse(errors, root, &mut config.update);
     config.voice = voice::parse(errors, root, &config.discord);
-    config.phone = phone::parse(errors, root);
+    phone::parse(errors, root, config);
     root.retired("transcribe", &mut config.retired);
-    workers::parse(
-        errors,
-        root,
-        &mut config.workers,
-        &mut config.alias_warnings,
-    );
+    workers::parse(errors, root, &mut config.workers, &mut config.warnings);
 }
 
 fn job(
@@ -1518,7 +1523,7 @@ dry_run = true
             assert!(!canonical.lane_threads_by_category());
             assert_eq!(canonical.lanes.model.as_deref(), Some("fake/work"));
             assert_eq!(canonical.workers["box"].lanes, 3);
-            assert_eq!(canonical.alias_warnings, Vec::<String>::new());
+            assert_eq!(canonical.warnings, Vec::<String>::new());
             assert_eq!(legacy.retired, Vec::<String>::new());
         }
     }
@@ -1779,7 +1784,7 @@ dry_run = true
     }
 
     #[test]
-    fn removed_limits_warn_once_and_fallback_is_read_for_one_more_version() {
+    fn removed_limits_warn_once() {
         for text in [
             "limits = false",
             "[limits]\nenabled = 'yes'\nwarn_percent = -1\ncache = []",
@@ -1787,11 +1792,40 @@ dry_run = true
             let config = parse(text).unwrap();
             assert_eq!(config.retired, ["limits"]);
         }
-        let c =
-            parse("[fallback]\non = 'usage-limit'\n[fallback.chains]\ndefault = ['p/b']").unwrap();
-        let fallback = c.fallback.unwrap();
-        assert_eq!(fallback.on.as_deref(), Some("usage-limit"));
-        assert_eq!(fallback.chains["default"], ["p/b"]);
+    }
+
+    #[cfg(not(feature = "ops"))]
+    #[test]
+    fn panel_warning_distinguishes_explicit_settings_from_account_names_and_destinations() {
+        let room = "[destinations.cataly-ops]\nkind = 'discord'\nchannel = '100000000000000012'\n";
+        for settings in ["", "[ops.accounts]\na = 'work'", "[ops]\ndestination = ''"] {
+            let config = parse(&format!("{room}{settings}")).unwrap();
+            assert!(config.warnings.is_empty(), "{settings}");
+        }
+        for settings in [
+            "destination = 'cataly-ops'",
+            "mute = '5m'",
+            "alerts.quota = false",
+        ] {
+            let config = parse(&format!("{room}[ops]\n{settings}")).unwrap();
+            assert!(
+                config.warnings.iter().any(|w| w.contains("[ops]")),
+                "{settings}"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_validates_models_and_preserves_chain_order_without_inventing_a_trigger() {
+        let c = parse("[fallback.chains]\ndefault = ['p/b', 'q/c']\nfast = []").unwrap();
+        assert_eq!(
+            c.omp.retry,
+            Some(serde_json::json!({
+                "modelFallback": true,
+                "fallbackRevertPolicy": "cooldown-expiry",
+                "fallbackChains": {"default": ["p/b", "q/c"], "fast": []},
+            }))
+        );
         assert_eq!(c.retired, Vec::<String>::new());
         let errors =
             parse("[fallback]\non = 'never'\n[fallback.chains]\ndefault = ['x']").unwrap_err();

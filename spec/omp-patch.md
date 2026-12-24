@@ -103,7 +103,8 @@ it by kind. These rules extend the extension's delivery rules in the extension s
     changed), every record for that session that was sent but not yet found in the file is resent once. This
     replaces the patch's carry-over of queued passive notices on an unchanged reload.
 13. Session left: when the current session ID changes away from a record's target, the record stays pending for
-    that target. If the target becomes current again within 24 h, it is delivered then; otherwise it expires with a
+    that target without blocking deliveries to the new conversation. If the target becomes current
+    again within 24 h, it is handled there; otherwise it expires with a
     log line.
 14. Clear: OMP's session_clear event keeps the session ID but starts a fresh transcript. Records for that session
     that were sent but not found in the file before the event become "superseded". Wakes that carry an unanswered

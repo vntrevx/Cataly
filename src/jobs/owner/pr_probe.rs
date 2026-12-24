@@ -91,7 +91,9 @@ pub(super) async fn read(
         let refs: Vec<(&str, &str, i32)> = chunk.iter().map(|(_, p)| *p).collect();
         let field = format!("query={}", query(&refs));
         // The endpoint goes last, as in every other `gh api` call.
-        let answer = gh.json(&["api", "-f", &field, "graphql"]).await?;
+        let mut answer = gh.json(&["api", "-f", &field, "graphql"]).await?;
+        // A different JSON object order is not a pull request change.
+        answer.sort_all_objects();
         for (i, (pr, _)) in chunk.iter().enumerate() {
             let found = answer
                 .pointer(&format!("/data/p{i}/pullRequest"))

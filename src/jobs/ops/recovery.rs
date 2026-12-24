@@ -2,7 +2,8 @@
 
 use serde_json::Value;
 
-use super::{Messages, channel_id, render};
+use super::panel::{Messages, channel_id};
+use super::render;
 use crate::lanes::board::Found;
 use crate::relay::discord::Snowflake;
 

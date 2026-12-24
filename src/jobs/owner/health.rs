@@ -67,7 +67,10 @@ fn hub_checks(ctx: &Ctx, config: &Config) -> Vec<Check> {
             Err(e) => check(
                 "omp",
                 "warn",
-                format!("{e} ({})", r.summary()),
+                match &r.path {
+                    Some(path) => format!("{e} ({path})"),
+                    None => e,
+                },
                 Some(if r.retry.is_some() {
                     "the hub probes again by itself and starts sessions once a probe works; if it keeps failing, check omp --version or set [omp] path"
                 } else {
@@ -374,7 +377,7 @@ fn host_check(low: Low, p: &Pressure) -> Check {
         HOST,
         "warn",
         host_detail(low, p),
-        Some("free some memory or disk; the ops panel shows the numbers"),
+        Some("free some memory or disk"),
     )
 }
 

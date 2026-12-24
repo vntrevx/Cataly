@@ -72,9 +72,11 @@ struct Link {
 struct Query {
     key: String,
     session: String,
+    revision: u64,
     /// `Err` with the reason when the hello lacks the model-resolution capability.
     capable: Result<(), String>,
     change_proof: bool,
+    model_catalog: bool,
     memory: bool,
     tx: mpsc::Sender<Response>,
 }
@@ -321,8 +323,12 @@ impl Links {
             link.activity.observe(event);
             link.view.last_seq = link.view.last_seq.max(seq);
         }
-        if let (Some(query), Some(s)) = (inner.queries.get_mut(handle), session) {
+        if let (Some(query), Some(s)) = (inner.queries.get_mut(handle), session)
+            && query.session != s
+        {
             s.clone_into(&mut query.session);
+            // A switch away and back must not revive an earlier conversation's catalog.
+            query.revision += 1;
         }
     }
 
@@ -354,8 +360,10 @@ impl Links {
         let query = Query {
             key: key.to_string(),
             session: text("session").to_string(),
+            revision: 0,
             capable,
             change_proof: supports_change_proof(hello),
+            model_catalog: hello["model_catalog"] == true,
             memory: hello.get("memory_version").and_then(Value::as_u64) == Some(1),
             tx,
         };
@@ -426,43 +434,9 @@ impl Links {
         &self,
         handle: &str,
         selection: Selection<'_>,
-        deadlines: (Instant, Instant),
-    ) -> Result<Proof, String> {
-        self.query_model(handle, selection, deadlines, None)
-            .await
-            .map(|(proof, _)| proof)
-    }
-
-    /// Inspects the named conversation's current live registry, including after a reconnect.
-    pub(crate) async fn inspect_workflows(
-        &self,
-        handle: &str,
-        session: &str,
-        selector: &str,
-        package: &std::path::Path,
-        until: Instant,
-    ) -> Vec<super::Workflow> {
-        self.query_model(
-            handle,
-            Selection::Resolve {
-                selector,
-                thinking: None,
-            },
-            (Instant::now(), until),
-            Some((session, package)),
-        )
-        .await
-        .map_or_else(|_| Vec::new(), |(_, workflows)| workflows)
-    }
-
-    async fn query_model(
-        &self,
-        handle: &str,
-        selection: Selection<'_>,
         (connect_by, until): (Instant, Instant),
-        managed: Option<(&str, &std::path::Path)>,
-    ) -> Result<(Proof, Vec<super::Workflow>), String> {
-        let unverified = |why| Ok((Proof::Unverified(why), Vec::new()));
+    ) -> Result<Proof, String> {
+        let unverified = |why| Ok(Proof::Unverified(why));
         let (session, key, tx) = loop {
             let arrived = self.arrived.notified();
             tokio::pin!(arrived);
@@ -483,34 +457,69 @@ impl Links {
                 return unverified(super::model::NO_BRIDGE.into());
             }
         };
-        if managed.is_some_and(|(expected, _)| expected != session) {
-            return unverified("a different conversation is current".into());
-        }
         let mut cmd = selection.resolve_fields();
         cmd.insert("op".into(), json!("model.resolve"));
         cmd.insert("session".into(), json!(session));
-        if let Some((_, package)) = managed {
-            cmd.insert("workflow_package".into(), json!(package));
-        }
-        let reply = self.ask(handle, &key, &tx, cmd, until).await?;
-        let proof = selection.proof(&reply)?;
-        let workflows = if managed.is_some()
-            && matches!(proof, Proof::Resolved(_))
-            && self
-                .lock()
+        selection.proof(&self.ask(handle, &key, &tx, cmd, until).await?)
+    }
+
+    /// Inspect a live registry only on the connection and conversation selected by the caller.
+    pub(super) async fn inspect(
+        &self,
+        handle: &str,
+        session: &str,
+        mut cmd: serde_json::Map<String, Value>,
+        until: Instant,
+    ) -> Result<Value, String> {
+        let (key, tx, revision) = {
+            let inner = self.lock();
+            let q = inner
                 .queries
                 .get(handle)
-                .is_some_and(|q| q.key == key && q.session == session)
-            && let Some(names) = reply.get("managed_workflows").and_then(Value::as_array)
-        {
-            super::Workflow::ALL
-                .into_iter()
-                .filter(|w| names.iter().any(|name| name == w.name()))
-                .collect()
-        } else {
-            Vec::new()
+                .ok_or("the bridge is not connected")?;
+            if q.session != session {
+                return Err("the session changed".into());
+            }
+            if cmd.contains_key("catalog") && !q.model_catalog {
+                return Err(super::model::NO_CATALOG.into());
+            }
+            (q.key.clone(), q.tx.clone(), q.revision)
         };
-        Ok((proof, workflows))
+        cmd.insert("session".into(), session.into());
+        let reply = self.ask(handle, &key, &tx, cmd, until).await?;
+        if !self
+            .lock()
+            .queries
+            .get(handle)
+            .is_some_and(|q| q.key == key && q.revision == revision && q.tx.same_channel(&tx))
+        {
+            return Err("the session changed".into());
+        }
+        Ok(reply)
+    }
+
+    /// Only the current connection can attest to the conversation's live skill registry.
+    pub(crate) async fn inspect_workflows(
+        &self,
+        handle: &str,
+        session: &str,
+        package: &std::path::Path,
+        until: Instant,
+    ) -> Vec<super::Workflow> {
+        let cmd = serde_json::Map::from_iter([
+            ("op".into(), json!("workflows.inspect")),
+            ("workflow_package".into(), json!(package)),
+        ]);
+        let Ok(reply) = self.inspect(handle, session, cmd, until).await else {
+            return Vec::new();
+        };
+        let Some(names) = reply.get("managed_workflows").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        super::Workflow::ALL
+            .into_iter()
+            .filter(|w| names.iter().any(|name| name == w.name()))
+            .collect()
     }
 
     async fn ask(
@@ -837,7 +846,7 @@ mod tests {
     async fn workflow_inspection_reads_the_reconnected_bridge_instead_of_a_cached_list() {
         let links = Links::default();
         let package = std::path::Path::new("/managed/omp-superkit");
-        let hello = json!({"session": "s", "model_resolution_version": 2});
+        let hello = json!({"session": "s"});
         for (key, current) in [
             ("old", super::super::Workflow::Jevify),
             ("new", super::super::Workflow::Orchestrate),
@@ -845,18 +854,24 @@ mod tests {
             let (tx, mut rx) = mpsc::channel(1);
             links.open_query("h", key, &hello, tx);
             let until = Instant::now() + std::time::Duration::from_secs(2);
-            let inspected = links.inspect_workflows("h", "s", "p/m", package, until);
-            let live =
-                async {
-                    let cmd = rx.recv().await.unwrap().item.unwrap()["cmd"].clone();
-                    assert_eq!(cmd["workflow_package"], package.to_str().unwrap());
-                    links.answer("h", key, &json!({
-                    "n": cmd["n"],
-                    "model_resolution": { "version": 2, "provider": "p", "id": "m",
-                        "upstream": null, "catalog_upstream": null, "route_collision": false },
-                    "managed_workflows": [current.name()]
-                }));
-                };
+            assert_eq!(
+                links.inspect_workflows("h", "other", package, until).await,
+                []
+            );
+            let inspected = links.inspect_workflows("h", "s", package, until);
+            let live = async {
+                let cmd = rx.recv().await.unwrap().item.unwrap()["cmd"].clone();
+                assert_eq!(cmd["op"], "workflows.inspect");
+                assert_eq!(cmd["session"], "s");
+                assert_eq!(cmd["workflow_package"], package.to_str().unwrap());
+                links.answer(
+                    "h",
+                    key,
+                    &json!({
+                        "n": cmd["n"], "managed_workflows": [current.name()]
+                    }),
+                );
+            };
             let (seen, ()) = tokio::join!(inspected, live);
             assert_eq!(seen, [current]);
             links.disconnect("h", key);

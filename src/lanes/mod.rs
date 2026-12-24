@@ -9,9 +9,11 @@
 
 mod alerts;
 pub(crate) mod attach;
+#[cfg(feature = "ops")]
 pub(crate) mod board;
 pub(crate) mod checks;
 mod cleanup;
+mod counts;
 mod desk;
 pub(crate) mod docs;
 pub(crate) mod evidence;
@@ -531,7 +533,8 @@ impl<R: Runtime> Lanes<R> {
         note: Option<String>,
         owner: Option<OwnerAdmission>,
     ) -> Result<Revision, String> {
-        self.write_record(rec, expect, note, owner, None).await
+        let save = Self::record_save(rec, expect, note, owner)?;
+        self.commit_record(rec, save).await
     }
 
     fn record_save(
@@ -552,27 +555,6 @@ impl<R: Runtime> Lanes<R> {
             note,
             owner,
         })
-    }
-
-    async fn write_record(
-        &self,
-        rec: &Record,
-        expect: Option<Revision>,
-        note: Option<String>,
-        owner: Option<OwnerAdmission>,
-        change: Option<&crate::host::model::ChangeReceipt>,
-    ) -> Result<Revision, String> {
-        let save = Self::record_save(rec, expect, note, owner)?;
-        // Commit a confirmed pin and retire only its own recovery record in one transaction.
-        let write = match change {
-            Some(change) => LaneWrite::ModelSave {
-                save: Box::new(save),
-                key: change.key.clone(),
-                id: change.id.clone(),
-            },
-            None => save,
-        };
-        self.commit_record(rec, write).await
     }
 
     async fn commit_record(&self, rec: &Record, write: LaneWrite) -> Result<Revision, String> {
@@ -803,7 +785,7 @@ impl<R: Runtime> Lanes<R> {
         ] {
             crate::omp::launch::write_overlay(
                 &self.env.state_dir,
-                config.fallback.as_ref(),
+                config.omp.retry.as_ref(),
                 role,
                 config.lanes.eval,
                 config.sessions.memory_backend,
@@ -848,7 +830,7 @@ impl<R: Runtime> Lanes<R> {
                 }
                 Ok(())
             })
-            .map_err(Refusal::Denied)?;
+            .map_err(Refusal::LocalRuntime)?;
         self.overlay(config).map_err(Refusal::Denied)?;
         Ok(Admission { exe, _slot: slot })
     }
@@ -942,23 +924,32 @@ impl<R: Runtime> Lanes<R> {
                 .await?,
             ),
             "read" => self.read(key()?, p::COUNT.uint(input)),
-            "subagents" if caller == Caller::Owner => self.subagents(key()?).await,
-            "subagents" => Err("only the owner may read a work session's subagents".into()),
+            "subagents" => {
+                let key = key()?;
+                if caller == Caller::Lead {
+                    crate::hub::owner::lifecycle_word(&self.env.store, input, key).await?;
+                }
+                self.subagents(key).await
+            }
             "interrupt" => {
                 let key = key()?;
                 let _turn = self.turn(key).await?;
                 let (_, _, session) = self.control_session(key, p::REVISION.text(input)).await?;
+                if caller == Caller::Lead {
+                    let store = &self.env.store;
+                    let word = crate::hub::owner::lifecycle_word(store, input, key).await?;
+                    crate::hub::owner::once(store, &word, &format!("work.interrupt:{key}")).await?;
+                }
                 text(session.interrupt(None).await?)
             }
-            "model" => {
-                let model = p::MODEL.some(input)?;
-                if caller != Caller::Owner && model.starts_with("recover:") {
-                    return Err("only the owner may recover a model change".into());
-                }
-                text(
-                    self.set_model(key()?, p::REVISION.text(input), model, caller)
-                        .await?,
+            "model" | "models" => {
+                self.model_control(
+                    key()?,
+                    input,
+                    p::REVISION.text(input),
+                    model::Source::Control(caller),
                 )
+                .await
             }
             "answer" => self
                 .answer(
@@ -995,7 +986,7 @@ impl<R: Runtime> Lanes<R> {
             ),
             other => Err(format!(
                 "unknown work-session op '{other}'; ops: open, status, history, reports, stop, \
-                 submit, close, reopen, send, read, interrupt, model, answer, \
+                 submit, close, reopen, send, read, subagents, interrupt, models, model, answer, \
                  drift, spend, queued, start, cancel, admission"
             )),
         }
@@ -1038,6 +1029,13 @@ impl<R: Runtime> Lanes<R> {
             && rec.intent.is_none();
         let run = current.then(|| rec.run_id.clone());
         match op {
+            "model" | "models" => {
+                if !current || p::KEY.text(input).is_some_and(|other| other != key) {
+                    return Err(crate::store::lanes::MOVED_ON.into());
+                }
+                self.model_control(&key, input, None, model::Source::Thread { handle, session })
+                    .await
+            }
             "report" => {
                 if !current {
                     return Err(crate::store::lanes::MOVED_ON.into());
@@ -1085,7 +1083,7 @@ impl<R: Runtime> Lanes<R> {
                 Ok(json!(receipt))
             }
             other => Err(format!(
-                "unknown op '{other}'; ops: report, submit, worktree"
+                "unknown op '{other}'; ops: report, submit, worktree, models, model"
             )),
         }
     }
@@ -1137,9 +1135,14 @@ impl<R: Runtime> Lanes<R> {
                 .into_string()
                 .map_err(|_| "session transcript path is not UTF-8")?
         };
+        let cancelled =
+            rec.session_id.as_deref() != Some(session) && rec.model_request.take().is_some();
         rec.session_id = Some(session.into());
         rec.session_file = Some(file);
         self.save(&rec, Some(rev), None).await?;
+        if cancelled {
+            *self.inboxes.gate(&key).writer.lock().await = false;
+        }
         Ok(())
     }
 
@@ -1337,7 +1340,7 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    /// Only the lead's stop, close and reopen may use a message delivered to this key.
+    /// Lifecycle operations can use an owner message delivered to this key.
     async fn lifecycle_word(
         &self,
         caller: &Caller,
@@ -1439,6 +1442,12 @@ impl<R: Runtime> Lanes<R> {
         p::KICKOFF.clear(&mut stored);
         p::MESSAGE.clear(&mut stored);
         p::NOTE.clear(&mut stored);
+        if matches!(
+            p::IMMEDIATE.raw(&stored),
+            Some(Value::Bool(false) | Value::Null)
+        ) {
+            p::IMMEDIATE.clear(&mut stored);
+        }
         for (param, old) in [
             (p::REQUEST, record::LEGACY_REQUEST),
             (p::REQUEST_FILE, record::LEGACY_REQUEST_FILE),
@@ -1676,7 +1685,6 @@ impl<R: Runtime> Lanes<R> {
             origin: v.origin.clone(),
             look_only: v.look_only,
             workflow: v.workflow,
-            ceilings: record::Ceilings::default(),
             worktrees: Vec::new(),
             state: State::Starting,
             prev: None,
@@ -1692,6 +1700,7 @@ impl<R: Runtime> Lanes<R> {
             start_note: None,
             startup_cleanup: Some(crate::host::startup::Cleanup::Unknown),
             pending_reopen: None,
+            model_request: None,
             held_by: None,
             hold_reason: None,
             claim: None,
@@ -1700,17 +1709,9 @@ impl<R: Runtime> Lanes<R> {
             intent: None,
             receipt: Vec::new(),
             lost: None,
-            deny: Vec::new(),
-            allow: Vec::new(),
-            grants: Vec::new(),
-            last_block: None,
             doubt: None,
-            watch: record::Watch {
-                round_ms: now,
-                ..record::Watch::default()
-            },
+            watch: record::Watch::default(),
             spend: None,
-            priority: record::default_priority(),
             runtime,
             worker: v.worker.clone(),
             empty_workspace: None,
@@ -1987,19 +1988,15 @@ impl<R: Runtime> Lanes<R> {
         let seed = format!("lane-kickoff:{key}");
         match self.env.threads.post(id, &body, &seed, &[]).await {
             Posted::Confirmed => {
-                let now = now_ms();
                 if turn.is_some() {
                     let save = async {
                         let (mut rec, rev) = self.load(key).await?;
-                        rec.watch.thread_post_ms = Some(now);
                         rec.empty_kickoff_pending = false;
                         self.save(&rec, Some(rev), None).await
                     };
                     save.await.map_err(|e| {
                         format!("Discord confirmed kickoff; recording it failed: {e}")
                     })?;
-                } else {
-                    self.keep(key, |r| r.watch.thread_post_ms = Some(now)).await;
                 }
             }
             Posted::Rejected(why) | Posted::Uncertain(why) => {
@@ -2804,7 +2801,8 @@ struct Inboxes(Mutex<HashMap<String, Arc<InboxGate>>>);
 
 #[derive(Default)]
 struct InboxGate {
-    writer: AsyncMutex<()>,
+    /// While a model request is pending, admit messages without sending them to the old model.
+    writer: AsyncMutex<bool>,
     sent: Notify,
 }
 
@@ -2827,7 +2825,10 @@ impl Inboxes {
         session: Option<&S>,
     ) -> Result<Vec<Note>, StoreError> {
         let gate = self.gate(&mailbox.target);
-        let _one = gate.writer.lock().await;
+        let waiting = gate.writer.lock().await;
+        if *waiting {
+            return Ok(Vec::new());
+        }
         let notes = mailbox.flush(session, false).await?;
         gate.wake_after_send(&notes);
         Ok(notes)
@@ -2840,7 +2841,11 @@ impl Inboxes {
         session: Option<&S>,
     ) -> Result<(Receipt, Option<i64>, Vec<Note>), String> {
         let gate = self.gate(&mailbox.target);
-        let _one = gate.writer.lock().await;
+        let waiting = gate.writer.lock().await;
+        if *waiting {
+            let (receipt, row) = mailbox.admit(message).await?;
+            return Ok((receipt, row, Vec::new()));
+        }
         let result = mailbox.deliver(message, session, false).await?;
         gate.wake_after_send(&result.2);
         Ok(result)
@@ -2969,7 +2974,7 @@ mod tests {
 
     #[tokio::test]
     async fn ops_counts_exclude_unreadable_records() {
-        use crate::jobs::ops::render::work::Line;
+        use crate::jobs::ops::work::Line;
 
         let (store, _writer, dir) = crate::store::tests::open_temp("ops-counts");
         let (lanes, running) = registration_lane(store, &dir).await;

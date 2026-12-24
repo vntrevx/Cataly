@@ -13,7 +13,7 @@
 //! target session file (OMP's answer to a steer or follow-up only says it was queued). OMP sends a
 //! user message's event before it appends the entry, so the session's owner checks the batch again
 //! 100, 300 and 700 ms after that event ([`Rechecks`]), and every 5 s while it is unconfirmed.
-//! While a written batch is unconfirmed nothing else is sent to that target. With the same OMP
+//! While a written batch is unconfirmed nothing else is sent to that conversation. With the same OMP
 //! process still running, the batch waits for as long as OMP's input queue holds it or the session
 //! is busy (in a turn or a dialog), since OMP writes a queued entry only when it takes the message
 //! in; once the session is idle, 30 s without the entry (counted from the end of the turn a steer
@@ -367,8 +367,9 @@ fn outgoing(batch: &DeliveryRow, timing: Timing) -> (String, Delivery) {
 /// What a check of a written batch found.
 enum Check {
     Delivered(i64),
-    /// Not yet: keep waiting, and send nothing else meanwhile.
+    /// Only a batch for the current conversation can block new input.
     Wait,
+    Parked,
     Resend,
     InDoubt(String),
     Failed(String),
@@ -545,7 +546,7 @@ impl Mailbox {
         let batch = match (alive, decided) {
             (Some(s), Some((rows, at_once))) => self
                 .batch(
-                    s,
+                    &s.snapshot(),
                     limits,
                     Some(req),
                     early.as_ref().map(|(id, _)| id.as_str()),
@@ -709,7 +710,7 @@ impl Mailbox {
     }
 
     /// Checks a message and turns it into its store record.
-    fn offer(&self, req: &Message) -> Result<Admit, String> {
+    pub(crate) fn offer(&self, req: &Message) -> Result<Admit, String> {
         if let Some(id) = &req.request_id
             && !valid_request_id(id)
         {
@@ -922,6 +923,28 @@ impl Mailbox {
             .unwrap_or(false)
     }
 
+    async fn sent(&self) -> Result<Vec<DeliveryRow>, StoreError> {
+        let target = self.target.clone();
+        self.store.read(move |r| r.sent_deliveries(&target)).await
+    }
+
+    /// Confirm transcript evidence for a tool called by this conversation before
+    /// the regular inbox recheck. Never send pending work during authorization.
+    pub(crate) async fn confirm_received(&self, current: &Snapshot) -> Result<(), StoreError> {
+        for delivery in self.sent().await? {
+            if delivery.handle == current.handle
+                && current.session_id.as_ref() == Some(&delivery.session_id)
+                && matches!(
+                    self.check(&delivery, Some(current)).await,
+                    Check::Delivered(_)
+                )
+            {
+                self.resolve(&delivery.id, "delivered", None).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Resolves written batches, then sends what may go now (PATCH-01 rules 4, 8-11, 16).
     /// `quota_blocked` holds back everything but owner messages and quota notes.
     pub(crate) async fn flush<S: Control>(
@@ -945,15 +968,17 @@ impl Mailbox {
         limits: Limits,
     ) -> Result<Vec<Note>, StoreError> {
         let mut notes = Vec::new();
-        let target = self.target.clone();
-        let sent = self.store.read(move |r| r.sent_deliveries(&target)).await?;
+        let sent = self.sent().await?;
+        // The check and the next batch must refer to one view, even across transcript I/O.
+        let current = session.map(Control::snapshot);
         for delivery in sent {
-            match self.check(&delivery, session).await {
+            match self.check(&delivery, current.as_deref()).await {
                 Check::Delivered(after_ms) => {
                     self.resolve(&delivery.id, "delivered", None).await?;
                     notes.push(Note::Confirmed { after_ms });
                 }
                 Check::Wait => return Ok(notes),
+                Check::Parked => {}
                 Check::Resend => match self.resend(&delivery, session, limits).await? {
                     Some(note) => {
                         notes.push(note);
@@ -1001,7 +1026,10 @@ impl Mailbox {
                 }
             }
         }
-        if let Some(note) = self.send(session, limits).await? {
+        if let (Some(session), Some(view)) = (session, current)
+            && session.alive()
+            && let Some(note) = self.send(session, &view, limits).await?
+        {
             notes.push(note);
         }
         Ok(notes)
@@ -1092,7 +1120,7 @@ impl Mailbox {
     /// entry carrying the batch, the process that took it gone, and the same session (ID and file)
     /// bound again in a new process, which a resume admits only after the old one let go of it.
     /// Anything less (a partial, unreadable or unsearched file) keeps the batch in doubt.
-    async fn check<S: Control>(&self, d: &DeliveryRow, session: Option<&S>) -> Check {
+    async fn check(&self, d: &DeliveryRow, snapshot: Option<&Snapshot>) -> Check {
         let now = now_ms();
         let age = now - d.sent_ms;
         // While the process that took the batch runs, only the entry's presence decides (its
@@ -1100,7 +1128,7 @@ impl Mailbox {
         // and parses the whole file, until that process is gone.
         let holds = |s: &Snapshot| s.handle == d.handle && s.stop.is_none();
         let mut found = None;
-        if session.is_some_and(|s| holds(&s.snapshot())) {
+        if snapshot.is_some_and(holds) {
             if transcript::present(d.session_file.clone().into(), marker(&d.id)).await == Ok(true) {
                 return Check::Delivered(age);
             }
@@ -1111,20 +1139,19 @@ impl Mailbox {
             }
             found = Some(full);
         }
-        let snapshot = session.map(Control::snapshot);
         // PATCH-01 rule 9: the ID in the file of the session now current, which is another one.
-        if let Some(s) = &snapshot
+        if let Some(s) = snapshot
             && let (Some(id), Some(file)) = (&s.session_id, &s.session_file)
             && *file != d.session_file
             && transcript::present(file.clone().into(), marker(&d.id)).await == Ok(true)
         {
             return Check::Misdelivered(id.clone());
         }
-        if let Some(s) = snapshot.as_ref().filter(|s| holds(s)) {
+        if let Some(s) = snapshot.filter(|s| holds(s)) {
             // PATCH-01 rule 13: the user left the target session; the record waits for it.
             let left = s.session_id.as_ref().is_some_and(|id| *id != d.session_id);
             return if left && age < LEFT_KEEP_MS {
-                Check::Wait
+                Check::Parked
             } else if left {
                 Check::Failed("its session was not current again within 24 h".into())
             } else {
@@ -1262,18 +1289,16 @@ impl Mailbox {
 
     async fn send<S: Control>(
         &self,
-        session: Option<&S>,
+        session: &S,
+        snapshot: &Snapshot,
         limits: Limits,
     ) -> Result<Option<Note>, StoreError> {
-        let Some(session) = session.filter(|s| s.alive()) else {
-            return Ok(None);
-        };
         let Some(Batch {
             delivery,
             inbox,
             timing,
             ..
-        }) = self.batch(session, limits, None, None, None).await?
+        }) = self.batch(snapshot, limits, None, None, None).await?
         else {
             return Ok(None);
         };
@@ -1293,15 +1318,14 @@ impl Mailbox {
     /// The batch of pending rows, and `extra` (a message being admitted), that may go to `session`
     /// now; `None` when nothing may go. A batch of `extra` alone takes the `early` ID when given.
     /// `open` is the target's open rows when the caller has just read them.
-    async fn batch<S: Control>(
+    async fn batch(
         &self,
-        session: &S,
+        snapshot: &Snapshot,
         limits: Limits,
         extra: Option<&Message>,
         early: Option<&str>,
         open: Option<Vec<InboxRow>>,
     ) -> Result<Option<Batch>, StoreError> {
-        let snapshot = session.snapshot();
         let (Some(session_id), Some(file)) = (&snapshot.session_id, &snapshot.session_file) else {
             return Ok(None);
         };
@@ -1324,7 +1348,7 @@ impl Mailbox {
             Status::Working => ("follow_up", Timing::Working),
             _ => return Ok(None),
         };
-        let Some(timing) = limits.timing(&snapshot, timing) else {
+        let Some(timing) = limits.timing(snapshot, timing) else {
             return Ok(None);
         };
         let may_go = |owner: bool, identity: Option<&str>| {
@@ -3380,7 +3404,13 @@ mod tests {
                 .text
                 .push_str(&"x".repeat(TEXT_MAX - size));
             let batch = mailbox
-                .batch(&*session, Limits::default(), None, None, Some(rows.clone()))
+                .batch(
+                    &session.snapshot(),
+                    Limits::default(),
+                    None,
+                    None,
+                    Some(rows.clone()),
+                )
                 .await
                 .unwrap()
                 .unwrap();
@@ -3388,7 +3418,13 @@ mod tests {
             assert_eq!(batch.delivery.text.len(), TEXT_MAX);
             rows.last_mut().unwrap().text.push('x');
             let batch = mailbox
-                .batch(&*session, Limits::default(), None, None, Some(rows))
+                .batch(
+                    &session.snapshot(),
+                    Limits::default(),
+                    None,
+                    None,
+                    Some(rows),
+                )
                 .await
                 .unwrap()
                 .unwrap();

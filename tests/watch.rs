@@ -56,13 +56,18 @@ fn hub(fake: &FakeDiscord, channels: &[&str], discord_extra: &str) -> TestHub {
     hub
 }
 
-/// Waits until intake is connected and caught up and the lead is live; returns the panel's ID.
-fn ready(hub: &TestHub, fake: &FakeDiscord) -> String {
+/// Waits until intake is connected and caught up and the lead is live.
+fn intake_ready(hub: &TestHub) {
     hub.until(WAIT, || {
         let s = hub.json(&["status", "discord", "--json"]);
         let lead = hub.json(&["chat", "status", "--json"]);
         (s["healthy"] == true && lead["phase"] == "live").then_some(())
     });
+}
+
+#[cfg(feature = "ops")]
+fn ready(hub: &TestHub, fake: &FakeDiscord) -> String {
+    intake_ready(hub);
     fake.wait(WAIT, |f| {
         f.bot_messages(OPS)
             .first()
@@ -82,6 +87,14 @@ fn next_answer(fake: &FakeDiscord, before: usize) -> Value {
     fake.wait(WAIT, |f| answers(f).get(before).cloned())
 }
 
+/// A press on a closed card still gets an ephemeral answer, even without an ops panel.
+fn dispatch_barrier(fake: &FakeDiscord) {
+    let before = answers(fake).len();
+    fake.press(OWNER, CH, "700000000000000001", "cy:closed:0");
+    assert_eq!(next_answer(fake, before)["type"], 4);
+}
+
+#[cfg(feature = "ops")]
 fn press(fake: &FakeDiscord, user: &str, panel: &str) -> Value {
     let before = answers(fake).len();
     fake.press(user, OPS, panel, "ops:watch");
@@ -127,6 +140,26 @@ fn fresh(n: u64) -> u64 {
     ((u64::try_from(ms).unwrap() - 1_420_070_400_000) << 22) + n
 }
 
+/// A panel left behind by a different build cannot change the running relay's watches.
+#[cfg(not(feature = "ops"))]
+#[test]
+fn stale_panel_picker_cannot_replace_watches_without_ops() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH], "");
+    hub.start();
+    intake_ready(&hub);
+    let before = config_text(&hub);
+    let refused = pick(&fake, GUILD, OWNER, "700000000000000001", &[NEW]);
+    assert_eq!(refused["type"], 4, "{refused}");
+    assert_eq!(refused["data"]["flags"], 64);
+    assert_eq!(config_text(&hub), before);
+    let id = fresh(1);
+    fake.say(FakeDiscord::message(CH, id, OWNER, "still here"));
+    answered(&fake, CH, id);
+    assert_eq!(fake.bot_messages(OPS), Vec::<Value>::new());
+    assert!(hub.stop().success());
+}
+
 /// A real owner hand-off authorizes assignment without making an ordinary task or
 /// requiring config edits. The same route resumes after restart, and clear keeps watches.
 #[test]
@@ -139,7 +172,7 @@ fn category_assignment_by_name_survives_restart_and_clears() {
     fake.in_category(CH, "home", CATEGORY);
     hub.fixture("omp", "lane-answer.json", Some("\"desk reply\""));
     hub.start();
-    ready(&hub, &fake);
+    intake_ready(&hub);
     let id = fresh(1);
     fake.say(FakeDiscord::message(
         CH,
@@ -181,7 +214,7 @@ fn category_assignment_by_name_survives_restart_and_clears() {
     drop(lead);
     assert!(hub.stop().success());
     hub.start();
-    ready(&hub, &fake);
+    intake_ready(&hub);
     let next = fresh(2);
     fake.say(FakeDiscord::message(NEW, next, OWNER, "After restart"));
     answered(&fake, NEW, next);
@@ -210,6 +243,7 @@ fn category_assignment_by_name_survives_restart_and_clears() {
 }
 
 #[test]
+#[cfg(feature = "ops")]
 fn category_panel_assigns_only_for_owner_and_rejects_stale_choices() {
     use support::panel_models::{assert_private, callback, original_edit};
     let fake = FakeDiscord::start();
@@ -286,6 +320,7 @@ fn category_panel_assigns_only_for_owner_and_rejects_stale_choices() {
 /// The strict fake rejects an archived-thread limit of 1 with Discord's 400/50035; keep this
 /// picker in Korean so a regression reports the same failure the owner saw.
 #[test]
+#[cfg(feature = "ops")]
 fn owner_adds_a_channel_then_drops_one() {
     let fake = FakeDiscord::start();
     let mut hub = hub(&fake, &[CH], &format!("others = [\"{CH}\"]\n"));
@@ -431,6 +466,7 @@ fn discord_page_limits_match_the_api() {
 /// is a pick of a channel the bot cannot read, naming the channel and the missing permission; an
 /// invalid result (the file as it is at submit time) is reported and the running config stays.
 #[test]
+#[cfg(feature = "ops")]
 fn refused_or_invalid_picks_change_nothing() {
     let fake = FakeDiscord::start();
     let mut hub = hub(&fake, &[CH], "");
@@ -498,7 +534,7 @@ fn an_unreadable_channel_drops_out_alone() {
     let mut hub = hub(&fake, &[CH, NEW, THIRD], "");
     fake.deny(THIRD, 50001);
     hub.start();
-    ready(&hub, &fake);
+    intake_ready(&hub);
     // Later: NEW loses Read Message History; the catch-up read after a reconnect meets it.
     fake.deny(NEW, 50013);
     fake.gw(Gw::Op7);
@@ -552,7 +588,7 @@ fn reload_recovers_the_last_unreadable_channel() {
     let fake = FakeDiscord::start();
     let mut hub = hub(&fake, &[CH], "");
     hub.start();
-    ready(&hub, &fake);
+    intake_ready(&hub);
     fake.deny(CH, 50013);
     fake.gw(Gw::Op7);
     fake.wait_connections(2, WAIT);
@@ -620,7 +656,10 @@ fn a_new_watch_recovers_after_reloading_to_zero_jobs() {
     let old = fresh(1);
     fake.put(FakeDiscord::message(NEW, old, OWNER, "before the watch"));
     hub.start();
+    #[cfg(feature = "ops")]
     let panel = ready(&hub, &fake);
+    #[cfg(not(feature = "ops"))]
+    intake_ready(&hub);
     let first = fresh(2);
     fake.say(FakeDiscord::message(CH, first, OWNER, "original watch"));
     answered(&fake, CH, first);
@@ -640,15 +679,20 @@ fn a_new_watch_recovers_after_reloading_to_zero_jobs() {
     fake.put(FakeDiscord::message(NEW, missed, OWNER, "during the move"));
     fake.allow_reads(&metadata);
     answered(&fake, NEW, missed);
-    ready(&hub, &fake);
+    intake_ready(&hub);
     assert_eq!(hub.json(&["status", "--json"])["pid"], hub.pid());
     assert_eq!(fake.connections().len(), 1);
     assert!(replies_to(&fake, NEW, old).is_empty());
     assert!(replies_to(&fake, CH, dropped).is_empty());
 
     // A deliberate re-add must not resume from CH's old position across the unwatched gap.
-    let done = pick(&fake, GUILD, OWNER, &panel, &[NEW, CH]);
-    assert_eq!(done["type"], 7, "{done}");
+    #[cfg(feature = "ops")]
+    {
+        let done = pick(&fake, GUILD, OWNER, &panel, &[NEW, CH]);
+        assert_eq!(done["type"], 7, "{done}");
+    }
+    #[cfg(not(feature = "ops"))]
+    reload_without_jobs(&hub, &[NEW, CH]);
     let back = fresh(5);
     fake.say(FakeDiscord::message(CH, back, OWNER, "watched again"));
     answered(&fake, CH, back);
@@ -664,7 +708,7 @@ fn a_new_watch_keeps_the_live_original_while_history_is_in_flight() {
     let fake = FakeDiscord::start();
     let mut hub = hub(&fake, &[CH], "");
     hub.start();
-    let panel = ready(&hub, &fake);
+    intake_ready(&hub);
     let history = format!("/channels/{NEW}/messages");
     let probe = fake.hold_history(NEW);
     let release = std::thread::scope(|scope| {
@@ -683,7 +727,7 @@ fn a_new_watch_keeps_the_live_original_while_history_is_in_flight() {
     let original = "owner request before edit";
     fake.say(FakeDiscord::message(NEW, id, OWNER, original));
     // The next ordered Gateway dispatch proves the original was seen before the edit.
-    assert_eq!(press(&fake, OWNER, &panel)["type"], 4);
+    dispatch_barrier(&fake);
     fake.remove(NEW, &id.to_string());
     let mut edit = FakeDiscord::message(NEW, id, OWNER, "replacement request");
     edit["edited_timestamp"] = json!("2026-01-01T00:00:00Z");
@@ -695,7 +739,7 @@ fn a_new_watch_keeps_the_live_original_while_history_is_in_flight() {
 
     fake.allow_reads(&history);
     answered(&fake, NEW, id);
-    ready(&hub, &fake);
+    intake_ready(&hub);
     let prompts = std::fs::read_to_string(hub.root.join("bin/omp-data/prompts")).unwrap();
     assert_eq!(prompts.lines().filter(|l| l.contains(original)).count(), 1);
     assert!(!prompts.contains("replacement request"));
@@ -713,7 +757,7 @@ fn a_new_watch_catches_up_its_active_threads_from_the_reload() {
     let old = fresh(1);
     fake.put(FakeDiscord::message(thread, old, OWNER, "before the watch"));
     hub.start();
-    ready(&hub, &fake);
+    intake_ready(&hub);
     fake.thread(THIRD, NEW);
     fake.thread(thread, NEW);
     let gone = format!("/channels/{THIRD}/messages");
@@ -730,7 +774,7 @@ fn a_new_watch_catches_up_its_active_threads_from_the_reload() {
         id
     });
     answered(&fake, thread, missed);
-    ready(&hub, &fake);
+    intake_ready(&hub);
     assert!(!fake.calls("GET", &gone).is_empty());
     assert_eq!(fake.connections().len(), 1);
 
@@ -739,7 +783,7 @@ fn a_new_watch_catches_up_its_active_threads_from_the_reload() {
     fake.gw(Gw::Op7);
     fake.wait_connections(2, WAIT);
     answered(&fake, CH, other);
-    ready(&hub, &fake);
+    intake_ready(&hub);
     assert!(replies_to(&fake, thread, old).is_empty());
     assert_eq!(replies_to(&fake, thread, missed).len(), 1);
     assert!(hub.stop().success());
@@ -754,7 +798,7 @@ fn a_failed_active_thread_listing_recovers_known_rooms_independently() {
     hub.tool_answers();
     fake.thread(THIRD, CH);
     hub.start();
-    let panel = ready(&hub, &fake);
+    intake_ready(&hub);
 
     let listing = format!("/guilds/{GUILD}/threads/active");
     let history = format!("/channels/{CH}/messages");
@@ -790,7 +834,7 @@ fn a_failed_active_thread_listing_recovers_known_rooms_independently() {
             FakeDiscord::message(room, id, OWNER, "live on resume"),
         ));
     }
-    assert_eq!(press(&fake, OWNER, &panel)["type"], 4);
+    dispatch_barrier(&fake);
     release.send(()).unwrap();
 
     let prompts = hub.root.join("bin/omp-data/prompts");
@@ -813,7 +857,7 @@ fn a_failed_active_thread_listing_recovers_known_rooms_independently() {
     assert_eq!(status["healthy"], false, "{status}");
 
     fake.allow_reads(&listing);
-    ready(&hub, &fake);
+    intake_ready(&hub);
     let all = through(unseen);
     let mut requests = all.split("[discord ").skip(1);
     for (room, id) in [
@@ -839,7 +883,7 @@ fn a_thread_lookup_waits_for_its_new_parent_to_finish_reloading() {
     let fake = FakeDiscord::start();
     let mut hub = hub(&fake, &[CH], "");
     hub.start();
-    ready(&hub, &fake);
+    intake_ready(&hub);
     fake.channel(THIRD, 11, Some(NEW));
     fake.channel(CATEGORY, 0, None);
     let release = fake.hold_history(NEW);
@@ -878,7 +922,7 @@ fn a_failed_thread_lookup_survives_a_live_pass_and_resume() {
     let fake = FakeDiscord::start();
     let mut hub = hub(&fake, &[CH], "");
     hub.start();
-    ready(&hub, &fake);
+    intake_ready(&hub);
     let lookup = format!("/channels/{THIRD}");
     fake.fail_reads_times(&lookup, 503, 3);
     let first = fresh(1);
@@ -897,7 +941,7 @@ fn a_failed_thread_lookup_survives_a_live_pass_and_resume() {
         f.calls("GET", &format!("{lookup}/messages")).pop()
     });
     answered(&fake, THIRD, first);
-    ready(&hub, &fake);
+    intake_ready(&hub);
     assert_eq!(replies_to(&fake, THIRD, first).len(), 1);
     assert!(replies_to(&fake, THIRD, first + 1).is_empty());
     assert!(hub.stop().success());
@@ -910,7 +954,7 @@ fn a_timed_out_thread_lookup_retries_without_discovery() {
     let fake = FakeDiscord::start();
     let mut hub = hub(&fake, &[CH], "");
     hub.start();
-    let panel = ready(&hub, &fake);
+    intake_ready(&hub);
     fake.channel(THIRD, 11, Some(CH));
     let lookup = format!("/channels/{THIRD}");
     let held = fake.hold("GET", &lookup);
@@ -924,7 +968,7 @@ fn a_timed_out_thread_lookup_retries_without_discovery() {
 
     // Discord invalidates an interaction if its initial callback takes three seconds.
     let sent = std::time::Instant::now();
-    assert_eq!(press(&fake, OWNER, &panel)["type"], 4);
+    dispatch_barrier(&fake);
     let callback = fake.calls("POST", "/callback").pop().unwrap();
     assert!(callback.received_at.duration_since(sent) < Duration::from_secs(3));
     let status = hub.until(WAIT, || {
@@ -950,7 +994,7 @@ fn a_pending_thread_lookup_survives_a_crash_without_blocking_other_rooms() {
     let fake = FakeDiscord::start();
     let mut hub = hub(&fake, &[CH], "");
     hub.start();
-    ready(&hub, &fake);
+    intake_ready(&hub);
     fake.channel(THIRD, 11, Some(CH));
     fake.channel(CATEGORY, 11, Some(NEW));
     let lookup = format!("/channels/{THIRD}");
@@ -970,7 +1014,7 @@ fn a_pending_thread_lookup_survives_a_crash_without_blocking_other_rooms() {
     fake.wait(WAIT, |f| {
         f.calls("GET", &format!("/channels/{CATEGORY}")).pop()
     });
-    ready(&hub, &fake);
+    intake_ready(&hub);
     assert!(
         fake.calls("GET", &format!("/channels/{CATEGORY}/messages"))
             .is_empty()
@@ -990,7 +1034,7 @@ fn missed_thread_owner(
     fake.thread(THIRD, CH);
     fake.put(FakeDiscord::message(THIRD, base, OTHER, "already read"));
     hub.start();
-    ready(hub, fake);
+    intake_ready(hub);
     fake.hide_thread(THIRD);
     fake.gw(Gw::Dispatch("THREAD_DELETE", json!({"id": THIRD})));
     let lookup = format!("/channels/{THIRD}");
@@ -1063,7 +1107,7 @@ fn a_resumed_lookup_cannot_finish_ahead_of_failed_history() {
     assert_eq!(cursor, base);
     assert_eq!(thread_deliveries(&db), Vec::<u64>::new());
     fake.allow_reads(&history);
-    ready(&hub, &fake);
+    intake_ready(&hub);
     let delivered = hub.until(WAIT, || {
         let delivered = thread_deliveries(&db);
         delivered.contains(&(base + 2)).then_some(delivered)
@@ -1081,7 +1125,7 @@ fn crash_with_queued_thread_owner(fake: &FakeDiscord, hub: &mut TestHub) -> (u64
     fake.thread(THIRD, CH);
     fake.put(FakeDiscord::message(THIRD, base, OTHER, "already read"));
     hub.start();
-    ready(hub, fake);
+    intake_ready(hub);
     let (a, b) = (base + 1, base + 2);
     fake.put(FakeDiscord::message(THIRD, a, OWNER, "history only"));
     fake.say(FakeDiscord::message(THIRD, b, OWNER, "queued before crash"));
@@ -1106,7 +1150,7 @@ fn a_restored_parent_recovers_missed_history_before_its_queued_thread_owner() {
 
     fake.deny(CH, 0);
     assert!(hub.cli(&["config", "reload"]).status.success());
-    ready(&hub, &fake);
+    intake_ready(&hub);
     hub.until(WAIT, || thread_deliveries(&db).contains(&b).then_some(()));
     assert_eq!(thread_deliveries(&db), [a, b]);
     assert!(hub.stop().success());
@@ -1144,7 +1188,7 @@ fn a_startup_lookup_cannot_drain_a_queued_owner_ahead_of_missed_history() {
     let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
     assert_eq!(thread_deliveries(&db), Vec::<u64>::new());
     prefix.send(()).unwrap();
-    ready(&hub, &fake);
+    intake_ready(&hub);
     hub.until(WAIT, || thread_deliveries(&db).contains(&c).then_some(()));
     assert_eq!(thread_deliveries(&db), [a, b, c]);
     let prompts = std::fs::read_to_string(hub.root.join("bin/omp-data/prompts")).unwrap();
@@ -1175,7 +1219,7 @@ fn a_crash_after_admission_needs_no_message_recovery() {
     hub.env
         .push(("CATALY_FAULT".into(), "relay_after_arrival".into()));
     hub.start();
-    ready(&hub, &fake);
+    intake_ready(&hub);
     fake.channel(THIRD, 11, Some(CH));
     let first = fresh(1);
     fake.say(FakeDiscord::message(THIRD, first, OWNER, "committed"));
@@ -1186,7 +1230,7 @@ fn a_crash_after_admission_needs_no_message_recovery() {
     fake.thread(THIRD, CH);
     fake.put(FakeDiscord::message(THIRD, first + 1, OWNER, "following"));
     hub.start();
-    ready(&hub, &fake);
+    intake_ready(&hub);
     let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
     hub.until(WAIT, || {
         thread_deliveries(&db).contains(&(first + 1)).then_some(())
@@ -1211,7 +1255,7 @@ fn a_rejected_edit_is_not_admitted_again_from_history() {
     fake.put(copy);
     fake.put(FakeDiscord::message(THIRD, base + 3, OWNER, "after edit"));
     hub.start();
-    ready(&hub, &fake);
+    intake_ready(&hub);
     let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
     hub.until(WAIT, || {
         thread_deliveries(&db).contains(&(base + 3)).then_some(())
@@ -1231,7 +1275,7 @@ fn a_lookup_retries_persistence_before_reading_the_thread() {
     let fake = FakeDiscord::start();
     let mut hub = hub(&fake, &[CH], "");
     hub.start();
-    ready(&hub, &fake);
+    intake_ready(&hub);
     let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
     db.execute_batch(
         "CREATE TRIGGER refuse_lookup BEFORE INSERT ON relay_state
@@ -1264,7 +1308,7 @@ fn a_lookup_commit_failure_does_not_abort_an_unrelated_post() {
     let fake = FakeDiscord::start();
     let mut hub = hub(&fake, &[CH], "");
     hub.start();
-    ready(&hub, &fake);
+    intake_ready(&hub);
     let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
     db.execute_batch(
         "CREATE TRIGGER refuse_retirement BEFORE UPDATE ON relay_state
@@ -1301,7 +1345,7 @@ fn the_next_resume_recovers_a_watch_after_a_history_404() {
     let baseline = 800_000_000_000_000_601;
     fake.put(FakeDiscord::message(CH, baseline, OWNER, "before startup"));
     hub.start();
-    ready(&hub, &fake);
+    intake_ready(&hub);
     let history = format!("/channels/{CH}/messages");
     fake.fail_reads(&history, 404);
     fake.gw(Gw::Op7);
@@ -1314,7 +1358,7 @@ fn the_next_resume_recovers_a_watch_after_a_history_404() {
     fake.gw(Gw::Op7);
     fake.wait_connections(3, WAIT);
     answered(&fake, CH, missed);
-    ready(&hub, &fake);
+    intake_ready(&hub);
     assert!(replies_to(&fake, CH, baseline).is_empty());
     assert_eq!(replies_to(&fake, CH, missed).len(), 1);
     let notices = hub
@@ -1332,7 +1376,7 @@ fn a_category_is_not_a_readable_message_channel() {
     let mut hub = hub(&fake, &[CATEGORY, CH], "");
     fake.channel(CATEGORY, 4, None);
     hub.start();
-    ready(&hub, &fake);
+    intake_ready(&hub);
     let status = hub.json(&["status", "discord", "--json"]);
     assert_eq!(status["health"]["watched_channels"], 1);
     let id = fresh(1);
@@ -1349,6 +1393,7 @@ fn a_category_is_not_a_readable_message_channel() {
 /// With 30 watched channels the picker shows the first 25 and says so; channels it could not show
 /// stay watched after a pick.
 #[test]
+#[cfg(feature = "ops")]
 fn channels_past_the_picker_are_kept() {
     let fake = FakeDiscord::start();
     let many: Vec<String> = (0..30)
@@ -1397,6 +1442,7 @@ fn channels_past_the_picker_are_kept() {
 /// interaction is not a message for the lead. The owner's first message in the channel picked then
 /// wakes it on the same session and is answered there.
 #[test]
+#[cfg(feature = "ops")]
 fn a_pick_while_the_lead_sleeps_leaves_it_asleep_until_a_message_in_the_new_channel() {
     let fake = FakeDiscord::start();
     let mut hub = hub(&fake, &[CH], "");
@@ -1464,7 +1510,7 @@ fn idle_rss_by_watched_channels() {
         let refs: Vec<&str> = channels.iter().map(String::as_str).collect();
         let mut hub = hub(&fake, &refs, "");
         hub.start();
-        ready(&hub, &fake);
+        intake_ready(&hub);
         std::thread::sleep(Duration::from_secs(10));
         let pid = hub.json(&["status", "--json"])["pid"].as_u64().unwrap();
         let status = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();

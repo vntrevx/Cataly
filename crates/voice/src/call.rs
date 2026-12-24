@@ -44,8 +44,10 @@ pub struct CallAudio {
     pub play: mpsc::Sender<Vec<i16>>,
 }
 
-/// Whether the owner is present: seen in the channel while output is audible (VOICE req. 55).
-pub type Presence = watch::Receiver<bool>;
+/// The owner's visit while present and audible, `None` otherwise (VOICE req. 55, 83).
+/// Keep the ID through transport outages; change it only after a confirmed departure.
+/// A watch may coalesce the absence and return into a single update.
+pub type Presence = watch::Receiver<Option<u64>>;
 
 /// Requests from the hub.
 #[derive(Debug)]
@@ -88,7 +90,7 @@ pub async fn run<H: VoiceHost>(
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let settings = Arc::new(settings);
-    let (presence_tx, presence) = watch::channel(false);
+    let (presence_tx, presence) = watch::channel(None);
     let (owner_tx, owner) = mpsc::channel(256);
     let (play, play_rx) = mpsc::channel(16);
     let discord = crate::discord::Voice::new(Arc::clone(&settings), Arc::clone(&host));
@@ -137,6 +139,8 @@ struct Core<H: VoiceHost> {
     wake: EnergyThreshold,
     /// The owner's current run above the wake level, as audio heard.
     loud_heard: Duration,
+    /// Last audible visit, retained while the connection is down.
+    visit: Option<u64>,
     present: bool,
     held: Option<String>,
     today: Option<Day>,
@@ -170,7 +174,6 @@ pub async fn run_with_audio<H: VoiceHost>(
     let mut tick = interval(Duration::from_millis(20));
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let codex = matches!(core.settings.provider, Provider::Codex);
-    let mut present_once = false;
     let result = loop {
         tokio::select! {
             _ = shutdown.changed() => break Ok(()),
@@ -178,15 +181,11 @@ pub async fn run_with_audio<H: VoiceHost>(
                 if changed.is_err() {
                     break Err("the voice connection ended".into());
                 }
-                let now_present = *presence.borrow_and_update();
-                if codex && !now_present && present_once {
+                let visit = *presence.borrow_and_update();
+                if codex && core.visit.is_some() && visit != core.visit {
                     break Ok(());
                 }
-                present_once |= now_present;
-                core.presence(now_present).await;
-                if codex && now_present && core.session.is_none() {
-                    break Ok(());
-                }
+                core.presence(visit).await;
             }
             frame = audio.owner.recv() => {
                 let Some(frame) = frame else {
@@ -205,7 +204,7 @@ pub async fn run_with_audio<H: VoiceHost>(
             // Playback is cleared when the session ends; only its summary may still need
             // completion checks. Waiting for presence or speech has no periodic work.
             _ = tick.tick(), if core.session.is_some() || core.finishing.is_some() => {
-                let now = Instant::now();
+                let now = tokio::time::Instant::now().into_std();
                 if let Some(frame) = core.playback.next_frame(now) {
                     let _ = audio.play.try_send(frame);
                 }
@@ -236,7 +235,7 @@ pub async fn run_with_audio<H: VoiceHost>(
                 }
             },
         }
-        if codex && present_once && core.session.is_none() {
+        if codex && core.visit.is_some() && core.session.is_none() {
             break Ok(());
         }
     };
@@ -280,6 +279,7 @@ impl<H: VoiceHost> Core<H> {
             playback: Playback::new(),
             lead_in: LeadIn::default(),
             loud_heard: Duration::ZERO,
+            visit: None,
             present: false,
             held,
             today: None,
@@ -312,13 +312,9 @@ impl<H: VoiceHost> Core<H> {
         }
     }
 
-    async fn presence(&mut self, present: bool) {
-        self.present = present;
-        if present {
-            if self.session.is_none() {
-                self.start(true).await;
-            }
-        } else {
+    async fn presence(&mut self, visit: Option<u64>) {
+        if self.present && visit != self.visit {
+            self.present = false;
             self.lead_in.clear();
             self.loud_heard = Duration::ZERO;
             self.playback.clear();
@@ -327,10 +323,19 @@ impl<H: VoiceHost> Core<H> {
             }
             self.effects().await;
         }
+        if visit.is_some() && !self.present {
+            self.present = true;
+            if visit != self.visit {
+                self.visit = visit;
+                self.failed = None;
+            }
+            self.start(true).await;
+        }
     }
 
     async fn owner(&mut self, frame: &[i16]) {
-        if !self.present {
+        // Audio from the same visit is never permission to retry a failed paid session.
+        if !self.present || self.failed.is_some() {
             return;
         }
         let now = Instant::now();
@@ -363,7 +368,11 @@ impl<H: VoiceHost> Core<H> {
 
     /// Whether a session may start; posts the cap notice or holds on a ledger failure.
     async fn may_start(&mut self) -> bool {
-        if self.held.is_some() || self.finishing.is_some() || self.session.is_some() {
+        if self.failed.is_some()
+            || self.held.is_some()
+            || self.finishing.is_some()
+            || self.session.is_some()
+        {
             return false;
         }
         match self.host.ledger(&self.settings.zone).await {
@@ -413,7 +422,6 @@ impl<H: VoiceHost> Core<H> {
         };
         self.lead_in.clear();
         self.capped = false;
-        self.failed = None;
         let opened = timeout(
             OPEN,
             Session::open(
@@ -435,11 +443,14 @@ impl<H: VoiceHost> Core<H> {
                 }
             }
             Ok(Err(e)) => self.fail(&format!("the session did not start: {e}")).await,
-            Err(_) => {
-                self.fail("the session did not start within 30 s (start timeout)")
-                    .await;
-            }
+            Err(_) => self.start_timed_out(),
         }
+    }
+
+    fn start_timed_out(&mut self) {
+        self.failed = Some("the session did not start within 30 s (start timeout)".into());
+        self.lead_in.clear();
+        self.loud_heard = Duration::ZERO;
     }
 
     /// Reports Codex failures; other providers stay held until restart (VOICE req. 83).
@@ -485,6 +496,7 @@ impl<H: VoiceHost> Core<H> {
                                 .await;
                         }
                     }
+                    Effect::StartTimedOut => self.start_timed_out(),
                     Effect::Fail(reason) => self.fail(&reason).await,
                     Effect::Ended => self.ended(),
                 }
@@ -754,29 +766,28 @@ fn gemini_text(v: &Value) -> String {
 fn pieces(text: &str, max: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
-    for line in text.split('\n') {
-        let mut line = line.to_string();
-        loop {
-            let room = max - current.chars().count().min(max);
-            let needed = line.chars().count() + usize::from(!current.is_empty());
-            if needed <= room {
-                if !current.is_empty() {
-                    current.push('\n');
-                }
-                current.push_str(&line);
-                break;
-            }
-            if !current.is_empty() {
+    let mut room = max;
+    for mut line in text.split('\n') {
+        let len = loop {
+            let mut chars = line.chars();
+            let len = chars.by_ref().take(max).count();
+            if !current.is_empty() && len >= room {
                 out.push(std::mem::take(&mut current));
-                continue;
+                room = max;
             }
-            let head: String = line.chars().take(max).collect();
-            line = line.chars().skip(max).collect();
-            out.push(head);
-            if line.is_empty() {
-                break;
+            let rest = chars.as_str();
+            if rest.is_empty() {
+                break len;
             }
+            out.push(line.split_at(line.len() - rest.len()).0.to_string());
+            line = rest;
+        };
+        if !current.is_empty() {
+            current.push('\n');
+            room -= 1;
         }
+        current.push_str(line);
+        room -= len;
     }
     if !current.is_empty() {
         out.push(current);
@@ -794,6 +805,11 @@ mod tests {
         let p = pieces(&text, POST_MAX);
         assert!(p.iter().all(|x| x.chars().count() <= POST_MAX));
         assert_eq!(p.concat().replace('\n', ""), text.replace('\n', ""));
+    }
+
+    #[test]
+    fn long_utf8_lines_split_without_losing_the_following_line() {
+        assert_eq!(pieces("가나다라마바사\né", 4), ["가나다라", "마바사", "é"]);
     }
 
     #[test]

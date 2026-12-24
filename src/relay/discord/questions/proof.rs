@@ -113,7 +113,7 @@ impl View {
             render,
             stop: (interactive
                 && matches!(proof.status, ProofStatus::Review | ProofStatus::Closing))
-            .then(|| crate::jobs::ops::render::work::stop(&proof.key, &proof.run, language)),
+            .then(|| crate::jobs::ops::work::stop(&proof.key, &proof.run, language)),
         }
     }
 
@@ -292,8 +292,7 @@ impl<T: Runtime> Intake<T> {
             .create_with(channel, payload, view.upload().as_slice())
             .await
             .map_err(|e| e.to_string())?;
-        let message = message_id(&posted).ok_or("invalid proof message ID")?;
-        Ok(Some((channel, message)))
+        Ok(Some((channel, posted.id)))
     }
 
     async fn search_proof(

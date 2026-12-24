@@ -165,6 +165,21 @@ fn item<'a>(report: &'a Value, name: &str) -> &'a Value {
         .unwrap()
 }
 
+fn invite_permissions(output: &str) -> bool {
+    const VOICE: u64 = (1 << 20) | (1 << 21);
+    let Some((_, query)) = output.split_once("permissions=") else {
+        return false;
+    };
+    let bits: u64 = query
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    bits & VOICE == if cfg!(feature = "voice") { VOICE } else { 0 }
+        && (bits & (1 << 51) != 0) == cfg!(feature = "ops")
+}
+
 #[test]
 fn first_run_at_a_terminal_then_a_second_run_changes_nothing() {
     let (hub, fake) = sandbox(true);
@@ -204,10 +219,7 @@ fn first_run_at_a_terminal_then_a_second_run_changes_nothing() {
         "eval is on by default, under the owner's own OMP approvals:\n{shown}"
     );
     assert_eq!(fake.app_flags(), (1 << 23) | (1 << 13) | (1 << 19));
-    assert!(
-        shown.contains("permissions=2252126234463312"),
-        "the invite link:\n{shown}"
-    );
+    assert!(invite_permissions(&shown), "the invite link:\n{shown}");
     assert_eq!(creates(&fake), ["cataly", "cataly-ops", "cataly-work"]);
     // The work-session forum, with a tag for each status in the owner's language.
     assert_eq!(made_forum_tags(&fake), TAGS);
@@ -1638,7 +1650,7 @@ fn voice_on_stops_when_the_bot_cannot_join() {
     let (ok, _, stderr) = run_with(&hub, &base, &["--voice", "on", "--yes"]);
     assert!(!ok);
     assert!(
-        stderr.contains("lacks Speak") && stderr.contains("permissions=2252126234463312"),
+        stderr.contains("lacks Speak") && invite_permissions(&stderr),
         "{stderr}"
     );
     assert!(!enabled(&hub));

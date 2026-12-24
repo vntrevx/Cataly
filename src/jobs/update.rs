@@ -25,6 +25,7 @@ use crate::log;
 use crate::proto::{LeadStart, Resumed};
 use crate::store::{Apply, NewEvent};
 use crate::sys::install::Layout;
+use crate::sys::install::attempt::{self, Attempt, Request};
 use crate::sys::now_ms;
 use crate::sys::release::{self, Release, Version};
 
@@ -44,20 +45,11 @@ const LOOK: Duration = Duration::from_secs(30);
 pub(crate) type ResumedView = Arc<dyn Fn() -> Option<Resumed> + Send + Sync>;
 /// Starts `cataly update` for this release version (`hub::updater::auto`); an error says why not.
 pub(crate) type AutoStart = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
-/// The start of the update log's first line for an update `[update] auto` started; the version
-/// follows.
-pub(crate) const AUTO_HEAD: &str = "update started by [update] auto for ";
 
 /// How long the message after an update waits for the sessions to come back.
 const RESUME_WAIT: Duration = Duration::from_mins(1);
-/// How long the final result may still take after that: one whole recovery episode with its last
-/// attempt and cleanup, and a margin.
-const FINAL_WAIT: Duration = Duration::from_secs(
-    crate::host::startup::EPISODE_BUDGET.as_secs()
-        + crate::host::startup::STARTUP_BUDGET.as_secs()
-        + crate::host::startup::STARTUP_CLEANUP_BUDGET.as_secs()
-        + 30,
-);
+/// Bound update reporting independently of ongoing session recovery.
+const FINAL_WAIT: Duration = Duration::from_mins(7);
 /// The episode target prefix of a lane.
 const LANE_TARGET: &str = "lane:";
 
@@ -74,9 +66,6 @@ pub(crate) async fn run(
     mut stop: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let started = Instant::now();
-    // Keep the old log open: a new owner request replaces it atomically and reports its own
-    // outcome. The old updater may still append its final result after this hub starts.
-    let mut outcome_log = previous_log(&jobs.ctx().update_log);
     let mut memory = load(&jobs).await?;
     // Only this task records release attempts. Keep just its deadline between polls, not
     // the notice memory: post_outcome can change that even with release checks disabled.
@@ -112,16 +101,9 @@ pub(crate) async fn run(
             .map_err(|e| e.to_string())?;
     }
     let silenced_file = layout.map(|l| l.silenced());
-    let mut seen_bytes = None;
     loop {
-        // This handle is append-only. A new attempt replaces the path, not the open file.
-        if let Some(file) = &outcome_log {
-            let bytes = file.metadata().ok().map(|m| m.len());
-            if bytes.is_none() || bytes != seen_bytes {
-                post_outcome(&jobs, &mut outcome_log).await?;
-                seen_bytes = bytes;
-            }
-        }
+        // Even with checks off, the detached updater may finish after this hub starts.
+        post_outcomes(&jobs).await?;
         let config = Arc::clone(&jobs.ctx().config.borrow());
         let wait = check_wait(&config, started.elapsed(), next, now_ms());
         if !wait.is_zero() {
@@ -131,20 +113,24 @@ pub(crate) async fn run(
                 _ = stop.changed() => return Ok(()),
             }
         }
-        let mut memory = load(&jobs).await?;
+        let memory = load(&jobs).await?;
         let attempted = now_ms();
         // Recheck the durable deadline before the request, including after a clock step.
         next = next_check(&memory);
         if attempted < next {
             continue;
         }
-        memory.transition(SUBJECT, LAST_CHECK, &attempted.to_string());
         let api = config.update.api()?;
         drop(config);
         let fetched = tokio::select! {
             r = release::fetch_release(&api, None) => r,
             _ = stop.changed() => return Ok(()),
         };
+        // A switch-back can complete during the request. Apply it before deciding to
+        // start another automatic update to that same version.
+        post_outcomes(&jobs).await?;
+        let mut memory = load(&jobs).await?;
+        memory.transition(SUBJECT, LAST_CHECK, &attempted.to_string());
         // A reload can revoke consent or change the source during the HTTP request.
         let config = jobs.ctx().config();
         if !config.update.check || config.update.api()? != api {
@@ -223,78 +209,80 @@ fn check_wait(config: &Config, elapsed: Duration, next: i64, now: i64) -> Durati
     start.max(day).min(LOOK)
 }
 
-/// Only a checked log can supply an owner notice or disable retries of an automatic update.
-fn previous_log(path: &std::path::Path) -> Option<std::fs::File> {
-    match crate::sys::fs::private_reader(path) {
-        Ok(opened) => opened.map(|(file, _)| file),
+/// Only a complete, owner-private receipt may supply a notice or change automatic policy.
+/// Never consume the diagnostic log: package output and owner text can look like a result.
+async fn post_outcomes(jobs: &Jobs) -> Result<(), String> {
+    let dir = attempt::directory(&jobs.ctx().update_log);
+    if !dir.exists() {
+        return Ok(());
+    }
+    let entries = crate::sys::fs::check_private_dir(&dir)
+        .map_err(|e| e.to_string())
+        .and_then(|()| std::fs::read_dir(&dir).map_err(|e| e.to_string()));
+    let entries = match entries {
+        Ok(entries) => entries,
         Err(e) => {
-            log::warn("previous update log not read", &[("error", &e)]);
-            None
+            log::warn("update receipts not read", &[("error", &e)]);
+            return Ok(());
+        }
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(id) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_suffix(".json"))
+            .filter(|id| attempt::valid_id(id))
+        else {
+            continue;
+        };
+        let receipt = match attempt::read(&path) {
+            Ok(Some(attempt)) => attempt,
+            Ok(None) => continue,
+            Err(e) => {
+                log::warn("update receipt not read", &[("error", &e)]);
+                continue;
+            }
+        };
+        let Attempt {
+            request,
+            result: Some(result),
+        } = receipt
+        else {
+            continue;
+        };
+        if let Some(text) = result.failure() {
+            post_outcome(jobs, id, request, text).await?;
+        }
+        // Commit before cleanup. A crash in between replays this ID, not its wording.
+        if let Err(e) = std::fs::remove_file(&path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn("update receipt not removed", &[("error", &e.to_string())]);
         }
     }
-}
-
-/// Send the old updater's failure through the existing post-update route and notice memory.
-async fn post_outcome(jobs: &Jobs, log: &mut Option<std::fs::File>) -> Result<(), String> {
-    let Some((emit, key)) = log.as_mut().and_then(stopped_outcome) else {
-        return Ok(());
-    };
-    let mut memory = load(jobs).await?;
-    // A failed switch has already interrupted the sessions. Do not repeat it every day.
-    if emit.kind == EventKind::UpdateAuto
-        && let Some((_, version)) = emit.values.iter().find(|(name, _)| *name == "latest")
-    {
-        memory.transition(version, "manual_only", "yes");
-    }
-    let notice = memory.transition(HUB, "outcome", &key).then(|| {
-        let config = jobs.ctx().config();
-        let kind = emit.kind;
-        post(emit, &kind.owner_wording(config.hub.language), &config)
-    });
-    save_notice(jobs, memory, notice).await?;
-    *log = None;
     Ok(())
 }
 
-/// A switch-back or attention outcome from the previous hub's owner-requested or `[update] auto`
-/// update, as the event to post and its memory key. Read only
-/// the header and a bounded tail, never a package manager's entire download log. These are the
-/// existing CLI outcome prefixes (`cli::install::Say`), in either language; a partial last line
-/// is not an outcome yet. The normal release-task tick also catches a result appended after start.
-fn stopped_outcome(file: &mut std::fs::File) -> Option<(Emit, String)> {
-    use std::io::{Read as _, Seek as _, SeekFrom};
-    file.seek(SeekFrom::Start(0)).ok()?;
-    let mut head = [0; 1024];
-    let count = file.read(&mut head).ok()?;
-    let head = String::from_utf8_lossy(head.get(..count)?);
-    let (owner, started) = match head.strip_prefix("update started on the owner's message ") {
-        Some(rest) => (true, rest),
-        None => (false, head.strip_prefix(AUTO_HEAD)?),
-    };
-    let (message, _) = started.split_once(": ")?;
-    let len = file.metadata().ok()?.len();
-    file.seek(SeekFrom::Start(len.saturating_sub(64 * 1024)))
-        .ok()?;
-    let mut tail = Vec::new();
-    file.take(64 * 1024).read_to_end(&mut tail).ok()?;
-    let tail = String::from_utf8_lossy(&tail);
-    let (_, result) = tail.strip_suffix('\n')?.rsplit_once("\ncataly: ")?;
-    let (outcome, _) = result.split_once(": ")?;
-    matches!(
-        outcome,
-        "switched back" | "needs attention" | "되돌림" | "확인 필요"
-    )
-    .then(|| {
-        let emit = if owner {
-            Emit::new(EventKind::OwnerOp, Severity::Warning, false, "hub")
-                .with("op", "update.install")
-                .with("message", message)
-        } else {
+async fn post_outcome(jobs: &Jobs, id: &str, request: Request, text: &str) -> Result<(), String> {
+    let mut memory = load(jobs).await?;
+    if !memory.transition(id, "outcome", "posted") {
+        return Ok(());
+    }
+    let emit = match request {
+        Request::Auto(version) => {
+            memory.transition(&version, "manual_only", "yes");
             Emit::new(EventKind::UpdateAuto, Severity::Warning, false, "hub")
-                .with("latest", message)
-        };
-        (emit.with("result", result), format!("{message}\n{result}"))
-    })
+                .with("latest", version)
+        }
+        Request::Owner(message) => Emit::new(EventKind::OwnerOp, Severity::Warning, false, "hub")
+            .with("op", "update.install")
+            .with("message", message),
+    };
+    let config = jobs.ctx().config();
+    let template = emit.kind.owner_wording(config.hub.language);
+    let event = post(emit.with("result", text), &template, &config);
+    save_notice(jobs, memory, Some(event)).await
 }
 
 async fn load(jobs: &Jobs) -> Result<Memory, String> {
@@ -626,8 +614,9 @@ fn not_running(korean: bool, resumed: &Resumed) -> String {
     }
     if resumed.lead_held {
         // The raw reason stays in `chat status --json`; the owner reads what happened in plain words.
-        let cause =
-            crate::host::lead::notice::Cause::of(resumed.lead_reason.as_deref().unwrap_or("-"));
+        let cause = resumed.lead_cause.unwrap_or_else(|| {
+            crate::host::lead::notice::Cause::legacy(resumed.lead_reason.as_deref().unwrap_or("-"))
+        });
         let (what, todo) = cause.text(if korean {
             Language::Korean
         } else {
@@ -718,6 +707,7 @@ mod tests {
     use super::*;
     use crate::config::{self, Destination, HOME_DESTINATION};
     use crate::relay::discord::ChannelRef;
+    use crate::sys::install::attempt::Completion;
 
     /// The first message with the sessions as the hub reported them.
     fn updated(previous: &str, resumed: Option<Resumed>, config: &Config) -> Option<NewEvent> {
@@ -1172,18 +1162,26 @@ mod tests {
         start_auto(&jobs, &ctx.config(), &ctx.shutdown, &busy, "99.0.0").await;
         let target = release("v99.0.0").version;
         assert!(!manual_only(&load(&jobs).await.unwrap(), &target));
-        std::fs::write(
-            &ctx.update_log,
-            format!(
-                "{AUTO_HEAD}99.0.0: cataly update --tag v99.0.0\ncataly: switched back: failed\n"
-            ),
+        let log = &ctx.update_log;
+        let held = attempt::start(log, Request::Auto("99.0.0".into())).unwrap();
+        attempt::finish(log, &held, Completion::Held).unwrap();
+        post_outcomes(&jobs).await.unwrap();
+        assert!(!manual_only(&load(&jobs).await.unwrap(), &target));
+
+        let id = attempt::start(log, Request::Auto("99.0.0".into())).unwrap();
+        attempt::finish(
+            log,
+            &id,
+            Completion::SwitchedBack("replacement failed".into()),
         )
         .unwrap();
-        for _ in 0..2 {
-            let mut log = Some(std::fs::File::open(&ctx.update_log).unwrap());
-            post_outcome(&jobs, &mut log).await.unwrap();
-            assert!(manual_only(&load(&jobs).await.unwrap(), &target));
-        }
+        let file = attempt::directory(log).join(format!("{id}.json"));
+        let bytes = std::fs::read(&file).unwrap();
+        post_outcomes(&jobs).await.unwrap();
+        assert!(manual_only(&load(&jobs).await.unwrap(), &target));
+        // Simulate a crash after the atomic store commit but before unlinking the receipt.
+        crate::sys::fs::write_atomic(&file, &bytes).unwrap();
+        post_outcomes(&jobs).await.unwrap();
         let events = ctx.store.read(|r| r.events_after(0, 10)).await.unwrap();
         assert_eq!(events.len(), 2);
         assert!(events.iter().all(|e| e.kind == "update.auto"));
@@ -1199,86 +1197,81 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn an_untrusted_log_cannot_supply_a_rollback_notice() {
-        let dir = crate::sys::fs::tests::scratch("update-untrusted-log");
+    #[tokio::test]
+    async fn neither_an_untrusted_receipt_nor_package_output_can_supply_a_rollback() {
+        let (ctx, _stop, dir) =
+            crate::jobs::tests::ctx_with("[update]\ncheck = false\n", "update-untrusted");
+        let jobs = crate::jobs::tests::jobs_of(&ctx);
+        let log = &ctx.update_log;
+        crate::sys::fs::start_private_log(log, b"update started by [update] auto for 99.0.0: cataly update\ncataly: switched back: not a result\n").unwrap();
+        let id = attempt::start(log, Request::Auto("99.0.0".into())).unwrap();
+        attempt::finish(log, &id, Completion::SwitchedBack("not trusted".into())).unwrap();
+        let path = attempt::directory(log).join(format!("{id}.json"));
         let other = dir.join("other");
-        crate::sys::fs::write_atomic(&other, b"cataly: switched back: unrelated\n").unwrap();
-        let path = dir.join("update.log");
+        std::fs::rename(&path, &other).unwrap();
         std::os::unix::fs::symlink(&other, &path).unwrap();
-        assert!(previous_log(&path).is_none());
+        post_outcomes(&jobs).await.unwrap();
+        assert_eq!(ctx.store.read(|r| r.events_after(0, 10)).await.unwrap(), []);
+        assert!(!manual_only(
+            &load(&jobs).await.unwrap(),
+            &release("v99.0.0").version
+        ));
+        assert!(path.is_symlink());
     }
 
     #[tokio::test]
     async fn a_late_rollback_stays_with_its_update_when_the_owner_starts_another() {
-        use crate::sys::fs::{open_append_private, start_private_log};
-        use std::io::Write as _;
-
         let (ctx, _stop, _dir) =
             crate::jobs::tests::ctx_with("[update]\ncheck = false\n", "update-overlap");
         let jobs = crate::jobs::tests::jobs_of(&ctx);
-        let path = &ctx.update_log;
-        let head = format!("{AUTO_HEAD}99.0.0: cataly update --tag v99.0.0\n");
-        start_private_log(path, head.as_bytes()).unwrap();
-        let mut writer = open_append_private(path).unwrap();
-        let mut old = previous_log(path);
-        post_outcome(&jobs, &mut old).await.unwrap();
-
-        let next = b"update started on the owner's message discord:7/8: update cataly\n";
-        start_private_log(path, next).unwrap();
-        writer
-            .write_all(b"cataly: switched back: failed\n")
-            .unwrap();
-        post_outcome(&jobs, &mut old).await.unwrap();
-        let events = ctx.store.read(|r| r.events_after(0, 10)).await.unwrap();
-        let [event] = events.as_slice() else {
-            panic!("expected one result: {events:?}");
-        };
-        assert_eq!(event.kind, "update.auto");
-        assert!(event.text.contains("99.0.0"), "{}", event.text);
-        let memory = load(&jobs).await.unwrap();
-        assert!(manual_only(&memory, &release("v99.0.0").version));
-        assert_eq!(std::fs::read(path).unwrap(), next);
-    }
-
-    /// A switch-back after an `auto` update is told as that update, not as an owner's request.
-    #[test]
-    fn an_auto_updates_switch_back_is_told_as_the_auto_update() {
-        let dir = crate::sys::fs::tests::scratch("update-auto-outcome");
-        let path = dir.join("update.log");
-        std::fs::write(
-            &path,
-            format!(
-                "{AUTO_HEAD}99.0.0: cataly update\ncataly: switched back: the new hub did not start\n"
-            ),
+        let log = &ctx.update_log;
+        let old = attempt::start(log, Request::Auto("99.0.0".into())).unwrap();
+        post_outcomes(&jobs).await.unwrap();
+        let next = attempt::start(log, Request::Owner("discord:7/8".into())).unwrap();
+        attempt::finish(
+            log,
+            &next,
+            Completion::NeedsAttention("same message".into()),
         )
         .unwrap();
-        let mut file = std::fs::File::open(&path).unwrap();
-        let (emit, key) = stopped_outcome(&mut file).unwrap();
-        assert_eq!(emit.kind, EventKind::UpdateAuto);
-        assert_eq!(
-            emit.values,
-            [
-                ("latest", "99.0.0".to_string()),
-                (
-                    "result",
-                    "switched back: the new hub did not start".to_string()
-                )
-            ]
-        );
-        assert_eq!(key, "99.0.0\nswitched back: the new hub did not start");
+        post_outcomes(&jobs).await.unwrap();
+        attempt::finish(log, &old, Completion::SwitchedBack("same message".into())).unwrap();
+        post_outcomes(&jobs).await.unwrap();
+        let events = ctx.store.read(|r| r.events_after(0, 10)).await.unwrap();
+        let [owner, auto] = events.as_slice() else {
+            panic!("expected both results: {events:?}");
+        };
+        assert_eq!(owner.kind, "owner.op");
+        assert!(owner.text.contains("discord:7/8"), "{}", owner.text);
+        assert_eq!(auto.kind, "update.auto");
+        assert!(auto.text.contains("99.0.0"), "{}", auto.text);
+        assert!(manual_only(
+            &load(&jobs).await.unwrap(),
+            &release("v99.0.0").version
+        ));
     }
 
     /// An update can finish only after its replacement hub answers. Even without a version
     /// change or release checks, that hub tells the owner the failure once, across restarts.
     #[tokio::test(start_paused = true)]
     async fn a_stopped_hubs_update_failure_is_posted_once_on_the_next_run() {
-        use std::io::Write as _;
         for (outcome, late) in [
-            ("switched back", false),
-            ("needs attention", false),
-            ("되돌림", true),
-            ("확인 필요", true),
+            (
+                Completion::SwitchedBack("switched back: the replacement did not start".into()),
+                false,
+            ),
+            (
+                Completion::NeedsAttention("needs attention: the replacement did not start".into()),
+                false,
+            ),
+            (
+                Completion::SwitchedBack("되돌림: 시작하지 못했습니다".into()),
+                true,
+            ),
+            (
+                Completion::NeedsAttention("확인 필요: 시작하지 못했습니다".into()),
+                true,
+            ),
         ] {
             let (ctx, _stop, _dir) = crate::jobs::tests::ctx_with(
                 &format!(
@@ -1289,16 +1282,11 @@ mod tests {
             );
             let log = &ctx.update_log;
             let message = "discord:600000000000000001/800000000000000004";
-            let header =
-                format!("update started on the owner's message {message}: update cataly\n");
-            let ending =
-                format!("cataly: {outcome}: the replacement did not start; check the service\n");
-            let text = format!("{header}{}\n", "진행".repeat(20_000));
-            crate::sys::fs::start_private_log(log, text.as_bytes()).unwrap();
-            let mut writer = crate::sys::fs::open_append_private(log).unwrap();
-            let mut appended = !late;
-            if appended {
-                writer.write_all(ending.as_bytes()).unwrap();
+            let id = attempt::start(log, Request::Owner(message.into())).unwrap();
+            let text = outcome.failure().unwrap().to_owned();
+            let mut result = Some(outcome);
+            if !late {
+                attempt::finish(log, &id, result.take().unwrap()).unwrap();
             }
             for _ in 0..2 {
                 let (tx, rx) = watch::channel(false);
@@ -1314,11 +1302,10 @@ mod tests {
                 for _ in 0..100 {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     let rows = ctx.store.read(|r| r.memory(JOB, false)).await.unwrap();
-                    if !appended && rows.iter().any(|m| m.1 == "version") {
-                        // As restart_switch does: the old updater finishes after the new hub
-                        // has started. A once-at-start log read would miss this ending.
-                        writer.write_all(ending.as_bytes()).unwrap();
-                        appended = true;
+                    if rows.iter().any(|m| m.1 == "version")
+                        && let Some(outcome) = result.take()
+                    {
+                        attempt::finish(log, &id, outcome).unwrap();
                     }
                     if rows.iter().any(|m| m.1 == "outcome") {
                         break;
@@ -1329,16 +1316,10 @@ mod tests {
             }
             let events = ctx.store.read(|r| r.events_after(0, 100)).await.unwrap();
             let failures: Vec<_> = events.iter().filter(|e| e.kind == "owner.op").collect();
-            assert_eq!(failures.len(), 1, "{outcome}: {events:?}");
+            assert_eq!(failures.len(), 1, "{text}: {events:?}");
             let event = failures[0];
             assert!(event.text.contains(message), "{}", event.text);
-            assert!(
-                event
-                    .text
-                    .contains(&format!("{outcome}: the replacement did not start")),
-                "{}",
-                event.text
-            );
+            assert!(event.text.contains(&text), "{}", event.text);
             let id = event.id;
             let deliveries = ctx.store.read(move |r| r.deliveries(id)).await.unwrap();
             assert_eq!(deliveries, [("phone".into(), "waiting".into(), None)]);
@@ -1552,16 +1533,21 @@ mod tests {
             "Cataly is still recovering its earlier conversation, which is kept with its work. \
              Recovering 1 work session(s), work and worktrees kept: build. The final result follows when it is known."
         );
-        let held = english(Resumed {
+        let mut resumed = Resumed {
             lead_start: Some(LeadStart::NotRunning),
             lead_held: true,
             lead_reason: Some("recovery is held (300 s recovery episode has no startup and cleanup budget remaining); explicit owner retry required".into()),
             lanes_held: vec!["docs".into()],
             ..Resumed::default()
-        });
+        };
+        let legacy = english(resumed.clone());
+        resumed.lead_cause = Some(crate::host::lead::notice::Cause::Exhausted);
+        resumed.lead_reason = Some("recovery is held (different wording)".into());
+        let held = english(resumed);
+        assert_eq!(held, legacy);
         assert!(
             held.starts_with(
-                "Cataly is held. Cataly tried to restart, but did not come up within the set time (5 minutes). \
+                "Cataly is held. Cataly timed out while starting the conversation. \
                  Its conversation and work are kept. Run `cataly chat start` to try again."
             ),
             "{held}"

@@ -49,6 +49,58 @@ fn work_open_advertises_model_as_optional_only_with_a_work_default() {
     }
 }
 
+/// A delayed reopen must neither reserve the last slot nor wait for the sweep's
+/// one-minute backstop when the session that borrowed that slot closes.
+#[test]
+fn a_recovering_reopen_releases_the_slot_and_resumes_when_it_is_free() {
+    let (mut hub, _) = lane_hub("[sessions]\ncap = 1\n");
+    start(&mut hub);
+    open(&hub, "alpha", &json!({}));
+    let original = record(&hub, "alpha");
+    let id = &original["session_id"];
+    lane(&hub, "stop", &json!({"key":"alpha"})).unwrap();
+    hub.fixture(
+        "omp",
+        "lease.json",
+        Some(&format!(r#"{{"held":[],"unknown":[{id}]}}"#)),
+    );
+    let reply = lane(
+        &hub,
+        "reopen",
+        &json!({"key":"alpha", "note":"Continue alpha once."}),
+    )
+    .unwrap();
+    assert!(
+        reply.as_str().unwrap().starts_with("recovering:"),
+        "{reply}"
+    );
+    let soon = Duration::from_secs(6);
+    hub.until(soon, || {
+        (lane(&hub, "admission", &json!({})).ok()?["admit"] == true).then_some(())
+    });
+    open(&hub, "beta", &json!({}));
+    let waiting = hub.until(soon, || {
+        let row = record(&hub, "alpha");
+        row["lost"].as_str()?.contains("session cap").then_some(row)
+    });
+    assert_eq!(waiting["recovering"], true);
+    assert_eq!(waiting["run_id"], original["run_id"]);
+    assert_eq!(record(&hub, "beta")["live"], true);
+    hub.fixture("omp", "lease.json", None);
+    lane(&hub, "stop", &json!({"key":"beta"})).unwrap();
+    let resumed = hub.until(soon, || {
+        let row = record(&hub, "alpha");
+        (row["live"] == true
+            && row["state"] == "running"
+            && prompt_count(&hub, "Continue alpha once.") == 1)
+            .then_some(row)
+    });
+    assert_eq!(resumed["session_id"], *id);
+    assert_ne!(resumed["run_id"], original["run_id"]);
+    assert_eq!(reopen_count(&hub, "alpha"), 1);
+    assert!(hub.stop().success());
+}
+
 /// Pause the first open after admission but before a session or even a lane row exists.
 #[test]
 fn a_pending_thread_open_owns_the_last_slot_against_open_and_reopen() {
@@ -199,7 +251,7 @@ fn concurrent_work_opens_share_only_the_first_creation_per_source() {
     hub.stop();
 }
 
-fn reopen_in_background(hub: &TestHub, key: &str, note: &str) -> UnixStream {
+pub(super) fn reopen_in_background(hub: &TestHub, key: &str, note: &str) -> UnixStream {
     let mut stream = UnixStream::connect(hub.socket()).unwrap();
     stream.set_write_timeout(Some(WAIT)).unwrap();
     writeln!(
@@ -211,7 +263,7 @@ fn reopen_in_background(hub: &TestHub, key: &str, note: &str) -> UnixStream {
     stream
 }
 
-fn reopen_count(hub: &TestHub, key: &str) -> i64 {
+pub(super) fn reopen_count(hub: &TestHub, key: &str) -> i64 {
     db(hub)
         .query_row(
             "SELECT count(*) FROM lane_history WHERE key=?1 AND note LIKE 'reopened with run %'",
@@ -221,7 +273,7 @@ fn reopen_count(hub: &TestHub, key: &str) -> i64 {
         .unwrap()
 }
 
-fn prompt_count(hub: &TestHub, note: &str) -> usize {
+pub(super) fn prompt_count(hub: &TestHub, note: &str) -> usize {
     std::fs::read_to_string(data(hub).join("prompts"))
         .unwrap_or_default()
         .lines()
@@ -236,10 +288,10 @@ fn interrupted_reopen_finishes_one_run_goal_and_note_on_the_same_episode() {
     open(&hub, "reopen-stop", &json!({}));
     lane(&hub, "stop", &json!({"key":"reopen-stop","reason":"later"})).unwrap();
     let before = record(&hub, "reopen-stop");
-    stall_resumes(&hub);
+    hub.fixture("omp", "slow-resume", Some(""));
     let request = reopen_in_background(&hub, "reopen-stop", "DURABLE-REOPEN-NOTE");
     hub.until(WAIT, || {
-        data(&hub).join("resume-started").exists().then_some(())
+        data(&hub).join("slow-resume.used").exists().then_some(())
     });
     assert_eq!(lane(&hub, "admission", &json!({})).unwrap()["admit"], false);
     let episode: i64 = db(&hub)
@@ -251,7 +303,11 @@ fn interrupted_reopen_finishes_one_run_goal_and_note_on_the_same_episode() {
         .unwrap();
     hub.stop();
     drop(request);
-    std::fs::rename(hub.root.join("bin/omp-real"), hub.root.join("bin/omp")).unwrap();
+    // A long offline gap must reset only the backoff, not the identity of the note or run.
+    db(&hub).execute(
+        "UPDATE startup_episodes SET deadline_ms = 0, retries = 4 WHERE target='lane:reopen-stop'",
+        [],
+    ).unwrap();
     start(&mut hub);
     let after = hub.until(WAIT, || {
         let rec = record(&hub, "reopen-stop");

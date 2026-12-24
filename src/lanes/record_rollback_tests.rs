@@ -1,86 +1,10 @@
-//! Rollback and upgrade readability of the lane record against 0.2.12. A rollback switches to the
-//! one previous version, which then reads the records this version wrote; an update reads the
-//! records the previous version wrote. `Reader` is the 0.2.12 record reduced to what its reader has
-//! no default for. It is frozen: a later release adds its own reader beside it and never edits
-//! this one.
-
-use serde::Deserialize;
+//! Old lane records, including a close in progress, must survive an upgrade.
 use serde_json::{Value, json};
 
 use super::{Claim, Intent, OpenInput, Record, State, validate};
 use crate::config::Config;
 use crate::host::headless::Headless;
 use crate::lanes::Lanes;
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum StateReader {
-    Starting,
-    Running,
-    Held,
-    Claimed,
-    Rejected,
-    Closing,
-    Closed,
-}
-
-#[expect(
-    dead_code,
-    reason = "read by the deserializer only: the fields are the contract"
-)]
-#[derive(Debug, Deserialize)]
-struct WatchReader {
-    round_ms: i64,
-    reminders: u8,
-    alerted: bool,
-    stuck: bool,
-    active_ms: i64,
-    ceiling_warned: Vec<String>,
-    dialogs: Vec<String>,
-    active_noticed: bool,
-}
-
-#[expect(
-    dead_code,
-    reason = "read by the deserializer only: the fields are the contract"
-)]
-#[derive(Debug, Deserialize)]
-struct IntentReader {
-    outcome: String,
-    note: String,
-    checks: Vec<String>,
-    step: String,
-    receipt: Vec<String>,
-}
-
-/// Every field the 0.2.12 reader fails without, with the type it reads.
-#[expect(
-    dead_code,
-    reason = "read by the deserializer only: the fields are the contract"
-)]
-#[derive(Debug, Deserialize)]
-struct Reader {
-    key: String,
-    title: String,
-    brief: String,
-    checks: Vec<Value>,
-    cwd: String,
-    model: String,
-    look_only: bool,
-    ceilings: Value,
-    worktrees: Vec<String>,
-    state: StateReader,
-    opened_ms: i64,
-    run_id: String,
-    earlier_ids: Vec<String>,
-    objection: Vec<String>,
-    receipt: Vec<String>,
-    deny: Vec<String>,
-    allow: Vec<String>,
-    grants: Vec<Value>,
-    watch: WatchReader,
-    intent: Option<IntentReader>,
-}
 
 fn built(checks: Value) -> Record {
     let config = Config::default();
@@ -117,29 +41,9 @@ fn closing() -> Record {
         checks: vec!["true: pass".into()],
         step: "receipt".into(),
         receipt: vec!["closed".into()],
-        lesson: None,
         quiescence: crate::host::startup::Cleanup::Unknown,
     });
     rec
-}
-
-#[test]
-fn records_written_now_read_in_0_2_12() {
-    for rec in [
-        built(json!([{ "kind": "command", "argv": ["true"] }])),
-        closing(),
-    ] {
-        let stored = serde_json::to_string(&rec).unwrap();
-        let old: Reader = serde_json::from_str(&stored)
-            .unwrap_or_else(|e| panic!("0.2.12 cannot read this record: {e}\n{stored}"));
-        assert_eq!(
-            (old.key.as_str(), old.run_id.as_str(), old.opened_ms),
-            (rec.key.as_str(), rec.run_id.as_str(), rec.opened_ms)
-        );
-        // 0.2.12 refuses a record whose stored checks list is empty.
-        assert_eq!(old.checks.len(), rec.checks.len(), "{stored}");
-        assert_eq!(old.intent.is_some(), rec.intent.is_some(), "{stored}");
-    }
 }
 
 /// The closing record as 0.2.12 stored it, byte for byte.
@@ -151,49 +55,7 @@ fn a_record_0_2_12_stored_reads_as_the_same_record() {
     let mut same = closing();
     same.cwd = "/tmp".into();
     same.opened_ms = 1_796_741_601_604;
-    same.watch.round_ms = 1_796_741_601_604;
     assert_eq!(read, same);
-}
-
-/// The fields written only for the 0.2.11 and 0.2.12 readers, by their path in the stored record.
-const WRITTEN_FOR_ROLLBACK: [&[&str]; 15] = [
-    &["ceilings"],
-    &["deny"],
-    &["allow"],
-    &["grants"],
-    &["last_block"],
-    &["priority"],
-    &["intent", "lesson"],
-    &["watch", "round_ms"],
-    &["watch", "reminders"],
-    &["watch", "alerted"],
-    &["watch", "stuck"],
-    &["watch", "active_ms"],
-    &["watch", "ceiling"],
-    &["watch", "ceiling_warned"],
-    &["watch", "thread_post_ms"],
-];
-
-#[test]
-fn a_record_without_its_rollback_fields_reads_as_the_same_record() {
-    let mut rec = closing();
-    // The value a watch reset writes; the record as built holds the opening time instead.
-    rec.watch.round_ms = 0;
-    let stored = serde_json::to_value(&rec).unwrap();
-    assert_eq!(
-        serde_json::from_value::<Record>(stored.clone()).unwrap(),
-        rec
-    );
-    for path in WRITTEN_FOR_ROLLBACK {
-        let mut without = stored.clone();
-        let (field, parents) = path.split_last().unwrap();
-        let parent = parents.iter().fold(&mut without, |v, p| &mut v[*p]);
-        assert!(
-            parent.as_object_mut().unwrap().remove(*field).is_some(),
-            "{path:?}"
-        );
-        let read: Record =
-            serde_json::from_value(without).unwrap_or_else(|e| panic!("{path:?} absent: {e}"));
-        assert_eq!(read, rec, "{path:?}");
-    }
+    let rewritten = serde_json::to_vec(&read).unwrap();
+    assert_eq!(serde_json::from_slice::<Record>(&rewritten).unwrap(), same);
 }

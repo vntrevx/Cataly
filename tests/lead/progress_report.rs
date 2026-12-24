@@ -67,7 +67,7 @@ fn progress_report_keeps_request_authority_until_final_post() {
     let id = message_id();
     let message = id.to_string();
     let reference = format!("discord:{CH}/{message}");
-    fake.say(FakeDiscord::message(CH, id, OWNER, "수퍼킷 꺼 줘."));
+    fake.say(FakeDiscord::message(CH, id, OWNER, "Reload my settings."));
     let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
     delivered(&hub, &db, &message);
     let settled = || -> bool {
@@ -99,11 +99,8 @@ fn progress_report_keeps_request_authority_until_final_post() {
             .is_some_and(|s| s.contains(&message)),
         "an unfinished request must be reminded: {notice}"
     );
-    let setting = json!({"op":"superkit.set", "message":reference, "enabled":false});
-    let (result, error) = lead.tool(&setting);
+    let (result, error) = lead.tool(&json!({"op":"config.reload", "message":reference}));
     assert!(!error, "{result}");
-    let (result, error) = lead.tool(&setting);
-    assert!(error && result.contains("already used"), "{result}");
     assert!(!settled());
 
     drop(lead);
@@ -119,7 +116,8 @@ fn progress_report_keeps_request_authority_until_final_post() {
         "restart does not duplicate progress"
     );
 
-    let final_answer = json!({"op":"answer", "message":reference, "text":"The setting is off."});
+    let final_answer =
+        json!({"op":"answer", "message":reference, "text":"The settings were reloaded."});
     let prior = fake
         .calls("POST", &format!("/channels/{CH}/messages"))
         .len();
@@ -136,7 +134,7 @@ fn progress_report_keeps_request_authority_until_final_post() {
     hub.until(WAIT, || settled().then_some(()));
     let posted = fake.bot_messages(CH);
     assert_eq!(posted.len(), 2, "{posted:?}");
-    assert_eq!(posted[1]["content"], "The setting is off.");
+    assert_eq!(posted[1]["content"], "The settings were reloaded.");
     hub.until(WAIT, || {
         let status = hub.json(&["chat", "status", "--json"]);
         (status["session"]["status"] == "idle" && status["session"]["input_blocked"] == false)

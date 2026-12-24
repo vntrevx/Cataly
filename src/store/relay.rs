@@ -331,18 +331,18 @@ pub(crate) enum RelayWrite {
         remote: String,
         linked: bool,
     },
-    /// One confirmed post was inspected for promises; its receipt remains usable for ordering.
-    #[cfg(test)]
-    PostRead { id: i64 },
-    /// One answer from [`Reads::pending_answers`](super::Reads::pending_answers) was read for
-    /// promises. Only while `anchor` is still its group's newest pending receipt and the group is
-    /// still eligible: writes the prepared `watches` (promise ID, document), queues `notice` when a
-    /// watch was written, and consumes every receipt of the group, all at once. Otherwise nothing.
-    PromiseRead {
+    /// Bind a watch and its registration notice to an unused, still-current answer receipt.
+    SetPromise {
         anchor: super::promise::PostedPart,
-        watches: Vec<(String, String)>,
-        notice: Option<String>,
+        watch: super::coord::CoordWrite,
+        notice: String,
+    },
+    /// Complete one previously automatic answer, including cancellation or multiple schedules.
+    ImportPromise {
+        anchor: super::promise::PostedPart,
+        changes: Vec<super::coord::CoordWrite>,
         promised: bool,
+        notice: Option<String>,
     },
     /// Claims a queued promise notice of this relay before it is sent, so it is sent at most once.
     TakePromiseNotice { relay: String, id: i64 },
@@ -409,9 +409,8 @@ pub(crate) enum RelayDone {
     Kept(bool),
     /// The queued command is finished, but its selected receipt could not be rendered.
     ControlUnpostable(String),
-    /// [`RelayWrite::PromiseRead`]: whether the answer's receipts were consumed (and the rest
-    /// written).
-    PromiseRead(bool),
+    /// [`RelayWrite::SetPromise`]: the receipt, watch and notice committed together.
+    PromiseSet(bool),
     /// [`RelayWrite::TakePromiseNotice`]: whether this call claimed the notice.
     PromiseNoticeTaken(bool),
     /// Only the messages transitioned by this failed run need a warning reaction.
@@ -772,15 +771,20 @@ pub(super) fn write(
         RelayWrite::Outbox { .. } | RelayWrite::PartState { .. } | RelayWrite::PartDone { .. } => {
             write_replies(tx, change, now)
         }
-        #[cfg(test)]
-        RelayWrite::PostRead { id } => super::promise::mark_read(tx, *id).map(|()| RelayDone::Done),
-        RelayWrite::PromiseRead {
+        RelayWrite::SetPromise {
             anchor,
-            watches,
+            watch,
             notice,
+        } => super::promise::register(tx, anchor, watch, notice, now).map(RelayDone::PromiseSet),
+        RelayWrite::ImportPromise {
+            anchor,
+            changes,
             promised,
-        } => super::promise::read_answer(tx, anchor, watches, notice.as_deref(), *promised, now)
-            .map(RelayDone::PromiseRead),
+            notice,
+        } => {
+            super::promise::import(tx, anchor, changes, *promised, notice.as_deref(), now)?;
+            Ok(RelayDone::Done)
+        }
         RelayWrite::TakePromiseNotice { relay, id } => {
             super::promise::take_notice(tx, relay, *id).map(RelayDone::PromiseNoticeTaken)
         }
@@ -1012,7 +1016,7 @@ fn write_superkit(
         return Ok(RelayDone::Done);
     }
     let parts = if let Some((enabled, sent_ms)) = setting {
-        match lead::set_superkit(tx, source, *sent_ms, *enabled, false, now)? {
+        match lead::set_superkit(tx, source, *sent_ms, *enabled, now)? {
             LeadDone::Done => accepted,
             LeadDone::Refused(_) => refused,
             LeadDone::Count(_) => return Err(rusqlite::Error::InvalidQuery),
@@ -1079,33 +1083,6 @@ fn write_superkit(
         now,
     )?;
     Ok(outcome)
-}
-
-/// A citation must be in the newest delivery and in the conversation bound to the lead now.
-/// Match the transcript identity, not the launch handle, so reopening that conversation works.
-pub(super) fn superkit_current(
-    tx: &Transaction<'_>,
-    source: &SuperkitSource,
-    sent_ms: i64,
-) -> rusqlite::Result<bool> {
-    tx.query_row(
-        &format!(
-            "SELECT EXISTS (SELECT 1 FROM handoffs h JOIN owed_replies o USING (relay, room, message) \
-             JOIN receipts r ON (r.target, r.request_id) = (h.target, h.request_id) \
-             JOIN inbox i ON i.id = r.inbox_id \
-             JOIN deliveries d ON d.id = i.delivery_id \
-             JOIN lead_anchor a ON a.singleton = 1 \
-             JOIN lead_bindings b ON (b.handle, b.session_id, b.session_file) = \
-                 (a.handle, d.session_id, d.session_file) \
-             WHERE h.target = ?1 AND h.relay = ?2 AND h.room = ?3 AND h.message = ?4 \
-             AND o.original_owner_sent_ms = ?5 AND o.settled_ms IS NULL \
-             AND h.state IN ('handed', 'delivered') AND h.answer = 'waiting' \
-             AND i.state IN ('sent', 'delivered') AND d.id = ({}))",
-            host::NEWEST_DELIVERY
-        ),
-        params![inbox::LEAD, source.relay, source.room, source.message, sent_ms],
-        |r| r.get(0),
-    )
 }
 
 /// The same check for the owner's status and, inside the writer's savepoint, for release.
@@ -1432,6 +1409,7 @@ fn write_replies(
                  WHERE relay = ?1 AND room = ?2 AND source = ?3 AND idx = ?4",
                 params![relay, room, source, idx, remote, linked, now],
             )?;
+            super::promise::confirm_explicit(tx, relay, room, source, *idx)?;
             if let Some((message, _)) = source.rsplit_once(FINAL_SUFFIX) {
                 settle_replacement(tx, relay, room, message, source, now)?;
             }
@@ -2248,6 +2226,7 @@ impl Reads {
 
     /// Whether an owner message in `room` was admitted after `since_ms`: a phone escalation for a
     /// question asked there is dropped once he answers in that room.
+    #[cfg(feature = "phone")]
     pub(crate) fn owner_spoke_since(
         &self,
         relay: &str,

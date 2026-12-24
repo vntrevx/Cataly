@@ -112,10 +112,34 @@ impl Control for Hosting {
         each!(self, s => s.interrupt(turn).await)
     }
 
+    async fn check_model_switch(
+        &self,
+        selector: &str,
+    ) -> Result<super::model::CheckedChange, String> {
+        each!(self, s => s.check_model_switch(selector).await)
+    }
+
+    async fn set_checked_model(
+        &self,
+        checked: super::model::CheckedChange,
+    ) -> Result<super::model::Resolution, String> {
+        each!(self, s => s.set_checked_model(checked).await)
+    }
+
+    async fn interrupt_for_model(&self, turn: i64) -> Result<bool, String> {
+        each!(self, s => s.interrupt_for_model(turn).await)
+    }
+
+    async fn model_choices(&self, query: &str) -> Result<super::model::Choices, String> {
+        each!(self, s => s.model_choices(query).await)
+    }
+
+    #[cfg(feature = "ops")]
     async fn model_picker(&self, limit: usize) -> Vec<super::model::PickerModel> {
         each!(self, s => s.model_picker(limit).await)
     }
 
+    #[cfg(feature = "ops")]
     async fn resolve_model(
         &self,
         selector: &str,

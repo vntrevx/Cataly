@@ -12,7 +12,6 @@ use super::{Lanes, replies::Reply, startup::Ownership};
 use crate::host::inbox::ReceiptState;
 use crate::host::startup::Recovery;
 use crate::host::{Control, Runtime};
-use crate::sys::now_ms;
 
 #[path = "reopen_record.rs"]
 mod record;
@@ -41,7 +40,6 @@ impl<R: Runtime> Lanes<R> {
         key: &str,
         note: Option<&str>,
         owner: Option<crate::hub::owner::Word>,
-        reply: &mut Reply,
     ) -> Result<String, String> {
         self.starts.cancel(key, None);
         self.starts.wait(Some(key)).await;
@@ -62,14 +60,26 @@ impl<R: Runtime> Lanes<R> {
         if let Some(word) = &owner {
             crate::hub::owner::once(&self.env.store, word, &format!("lane.reopen:{key}")).await?;
         }
-        reply.begun = true;
         let target = format!("lane:{key}");
-        let episode = Recovery {
+        let recovery = Recovery {
             store: &self.env.store,
             target: &target,
-        }
-        .begin(&id, crate::host::startup::Begin::Reset)
-        .await?;
+        };
+        // A manual retry may win the turn before the pass. It inherits the outstanding
+        // thread result, but a retry after a terminal hold has a new requester only.
+        let mut reply = if let Some(pending) = &rec.pending_reopen
+            && recovery.read().await?.is_some_and(|episode| {
+                episode.state == "active"
+                    && episode.started_ms == pending.episode_ms
+                    && episode.session_id == id
+            }) {
+            Reply::Continuing
+        } else {
+            Reply::Direct
+        };
+        let episode = recovery
+            .begin(&id, crate::host::startup::Begin::Reset)
+            .await?;
         let pending = rec.pending_reopen.get_or_insert_with(|| Pending {
             episode_ms: episode.started_ms,
             note: note.map(str::to_string),
@@ -79,6 +89,7 @@ impl<R: Runtime> Lanes<R> {
             owner: authorized,
         });
         pending.episode_ms = episode.started_ms;
+        pending.owner = authorized;
         // An explicit reopen of a retired conversation is a manual lane, not an orphan.
         if rec.desk_draft.is_some() {
             rec.desk_draft = self.assigned(key).then_some(false);
@@ -86,6 +97,9 @@ impl<R: Runtime> Lanes<R> {
         rec.intent = None;
         rec.prev = Some(State::Running);
         rec.state = State::Held;
+        rec.held_by = Some("reopen".into());
+        rec.hold_reason = None;
+        rec.start_note = None;
         rev = self
             .save(
                 &rec,
@@ -94,42 +108,41 @@ impl<R: Runtime> Lanes<R> {
             )
             .await?;
         drop(worktree_use);
-        // Record the recovery intent before interrupting the old writer. A crash resumes this
-        // same episode; a new allocation never races an unconfirmed old process.
-        if let Some(session) = self.session(key) {
-            let stopped = super::supervisor::stop(&*session).await;
-            rec.startup_cleanup = Some(stopped.cleanup);
-            rev = self
-                .save(
-                    &rec,
-                    Some(rev),
-                    Some(format!(
-                        "owner restart interrupted the work session: {}",
-                        stopped.detail
-                    )),
-                )
-                .await?;
-            if session.alive() || !stopped.cleanup.confirmed() {
-                return Err("the old writer's exit is unconfirmed; restart stays held".into());
+        self.starts.unschedule(key);
+        let attempt = async {
+            // Record the recovery intent before interrupting the old writer. A crash resumes
+            // the same episode; a new allocation never races an unconfirmed old process.
+            if let Some(session) = self.session(key) {
+                let stopped = super::supervisor::stop(&*session).await;
+                rec.startup_cleanup = Some(stopped.cleanup);
+                rev = self
+                    .save(
+                        &rec,
+                        Some(rev),
+                        Some(format!(
+                            "owner restart interrupted the work session: {}",
+                            stopped.detail
+                        )),
+                    )
+                    .await?;
+                if session.alive() || !stopped.cleanup.confirmed() {
+                    return Err("the old writer's exit is unconfirmed; restart stays held".into());
+                }
+                self.drop_session(key);
             }
-            self.drop_session(key);
+            Ok(self
+                .start(
+                    rec,
+                    rev,
+                    admission,
+                    &config,
+                    Ownership::ResumeExisting((id, PathBuf::from(file))),
+                    &mut reply,
+                )
+                .await)
         }
-        let outcome = self
-            .start(
-                rec,
-                rev,
-                admission,
-                &config,
-                Ownership::ResumeExisting((id, PathBuf::from(file))),
-                reply,
-            )
-            .await;
-        if outcome != "started" {
-            return Err(format!(
-                "reopen did not confirm the session ({outcome}); the work session stays held for inspection"
-            ));
-        }
-        self.finish_reopen(key).await
+        .await;
+        Ok(reply.finish(self, key, attempt).await)
     }
 
     /// Validate the saved conversation and the note already owned by any pending episode.
@@ -167,8 +180,8 @@ impl<R: Runtime> Lanes<R> {
         Ok((id, file))
     }
 
-    pub(super) async fn finish_reopen(&self, key: &str) -> Result<String, String> {
-        let (mut rec, mut rev) = self.load(key).await?;
+    pub(super) async fn finish_reopen(self: &Arc<Self>, key: &str) -> Result<String, String> {
+        let (mut rec, mut rev, session) = self.control_session(key, None).await?;
         let (_finishing, mut cancel) = self.starts.enter(key, &rec.run_id)?;
         let pending = rec
             .pending_reopen
@@ -183,24 +196,24 @@ impl<R: Runtime> Lanes<R> {
             .read()
             .await?
             .ok_or("reopen recovery episode is missing")?;
-        if episode.started_ms != pending.episode_ms || episode.state != "active" {
+        if episode.started_ms != pending.episode_ms
+            || rec.session_id.as_ref() != Some(&episode.session_id)
+            || episode.state != "active"
+        {
             return Err("the pending reopen does not own an active recovery episode".into());
         }
-        if matches!(pending.step, Step::Starting { .. }) {
+        let commit = matches!(pending.step, Step::Starting { .. });
+        if rec.model_request.is_some() {
+            let inbox = self.inboxes.gate(key);
+            if !self.drive_model(key, &session, &inbox, true).await {
+                return Err("the pending model change could not settle before reopen".into());
+            }
+            (rec, rev, _) = self.control_session(key, None).await?;
+        }
+        if commit {
             rev = self.commit_reopen(&mut rec, rev).await?;
         }
-        let reserve = i64::try_from(crate::host::startup::STARTUP_CLEANUP_BUDGET.as_millis())
-            .unwrap_or(i64::MAX);
-        let remaining = u64::try_from(
-            episode
-                .deadline_ms
-                .saturating_sub(reserve)
-                .saturating_sub(now_ms()),
-        )
-        .unwrap_or(0);
-        let deadline = Instant::now() + Duration::from_millis(remaining);
-        // Accepted note delivery is cancel-safe at this boundary: its stable request ID and the
-        // pending intent survive even if the deadline lands while its ledger commit is in flight.
+        // The note keeps the same request ID through cancellation and restart.
         let completed = async {
             self.resume_locked(rec, rev).await?;
             let (mut rec, rev) = self.load(key).await?;
@@ -220,9 +233,7 @@ impl<R: Runtime> Lanes<R> {
                         &session,
                         note,
                         &format!("reopen-note:{}", rec.run_id),
-                        deadline
-                            .min(Instant::now() + Duration::from_secs(30))
-                            .into_std(),
+                        (Instant::now() + Duration::from_secs(30)).into_std(),
                         None,
                     )
                     .await?,
@@ -253,8 +264,7 @@ impl<R: Runtime> Lanes<R> {
             biased;
             () = crate::host::startup::cancelled(&mut cancel) =>
                 Err("reopen interrupted; intent and accepted note retained".into()),
-            result = tokio::time::timeout_at(deadline, completed) =>
-                result.map_err(|_| "300 s reopen episode exhausted; intent and accepted note retained".to_string())?,
+            result = completed => result,
         }
     }
 }

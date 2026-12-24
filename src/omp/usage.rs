@@ -46,18 +46,18 @@ pub(crate) struct Identity {
     pub(crate) id: Option<String>,
 }
 
+fn text(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 impl Identity {
     fn read(at: Option<&Value>) -> Self {
-        let text = |key: &str| {
-            at.and_then(|v| v.get(key))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        };
         Self {
-            email: text("email"),
-            id: text("accountId"),
+            email: text(at.and_then(|v| v.get("email"))).map(str::to_owned),
+            id: text(at.and_then(|v| v.get("accountId"))).map(str::to_owned),
         }
     }
 
@@ -84,7 +84,11 @@ impl Identity {
 }
 
 fn same_email(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a.to_lowercase() == b.to_lowercase()
+    }
 }
 
 /// One account OMP reports usage for: one entry of `reports`, also one without limits.
@@ -176,36 +180,35 @@ impl Usage {
             if reported.len() == 1 {
                 continue;
             }
-            let mut shown: Vec<String> = reported
+            let mut shown: Vec<_> = reported
                 .iter()
                 .map(|a| {
-                    a.identity
+                    let name = a
+                        .identity
                         .alias(aliases)
-                        .map_or_else(|| format!("#{}", a.ordinal), str::to_string)
+                        .map_or_else(|| format!("#{}", a.ordinal), str::to_owned);
+                    (a.ordinal, name)
                 })
                 .collect();
-            // Each round marks every name that meets another with its account's place; an alias
-            // such as `work #1` can meet a marked name again, so the rounds repeat, one per
-            // account at most.
+            // An alias such as `work #1` can collide again after adding ordinals.
+            let mut twice = Vec::new();
             for _ in 0..reported.len() {
-                let twice: Vec<bool> = shown
-                    .iter()
-                    .map(|name| shown.iter().filter(|s| *s == name).count() > 1)
-                    .collect();
+                twice.clear();
+                twice.extend(
+                    shown
+                        .iter()
+                        .map(|(_, name)| shown.iter().filter(|(_, s)| s == name).nth(1).is_some()),
+                );
                 if !twice.contains(&true) {
                     break;
                 }
-                for ((name, a), twice) in shown.iter_mut().zip(reported).zip(twice) {
-                    if twice {
-                        let _ = write!(name, " #{}", a.ordinal);
+                for ((ordinal, name), &duplicate) in shown.iter_mut().zip(&twice) {
+                    if duplicate {
+                        let _ = write!(name, " #{ordinal}");
                     }
                 }
             }
-            for (a, name) in reported.iter().zip(shown) {
-                names
-                    .accounts
-                    .push(((provider.to_string(), a.ordinal), name));
-            }
+            names.accounts.push((provider.to_owned(), shown));
         }
         for l in &self.expired_logins {
             if let Some(name) = l.identity.alias(aliases)
@@ -228,7 +231,7 @@ impl Usage {
 /// the dropped logins it can tell apart.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct AccountNames {
-    accounts: Vec<((String, usize), String)>,
+    accounts: Vec<(String, Vec<(usize, String)>)>,
     logins: Vec<((String, u64), String)>,
 }
 
@@ -236,11 +239,15 @@ impl AccountNames {
     fn named(&self, provider: &str, ordinal: usize) -> Option<&str> {
         self.accounts
             .iter()
-            .find(|((p, n), _)| p == provider && *n == ordinal)
+            .find(|(p, _)| p == provider)?
+            .1
+            .iter()
+            .find(|(n, _)| *n == ordinal)
             .map(|(_, name)| name.as_str())
     }
 
     /// The name of a reported account; `None` when its provider has one.
+    #[cfg(feature = "ops")]
     pub(crate) fn of_account(&self, a: &Account) -> Option<&str> {
         self.named(&a.provider, a.ordinal)
     }
@@ -350,19 +357,11 @@ fn reached_fractional(used: f64, max: f64) -> u8 {
 }
 
 fn parse_limit(limit: &Value, provider: &str, account: usize) -> Result<Limit, String> {
-    let label = limit
-        .get("label")
-        .and_then(Value::as_str)
-        .map_or("", str::trim)
-        .to_string();
-    let id = limit
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| (!label.is_empty()).then(|| label.clone()))
+    let label = text(limit.get("label"));
+    let id = text(limit.get("id"))
+        .or(label)
         .ok_or("a usage limit has neither id nor label")?;
+    let label = label.unwrap_or_default();
     let (used_percent, reached_percent) =
         used_share(limit).map_or((None, 0), |(percent, reached)| (Some(percent), reached));
     let reset_ms = first(
@@ -382,12 +381,12 @@ fn parse_limit(limit: &Value, provider: &str, account: usize) -> Result<Limit, S
     )
     .and_then(Value::as_i64)
     .filter(|ms| *ms > 0)
-    .or_else(|| label_window_ms(&label));
+    .or_else(|| label_window_ms(label));
     Ok(Limit {
         provider: provider.to_string(),
         account,
-        id,
-        label,
+        id: id.to_owned(),
+        label: label.to_owned(),
         used_percent,
         reached_percent,
         reset_ms,
@@ -405,26 +404,18 @@ pub(crate) fn parse_usage(bytes: &[u8]) -> Result<Usage, String> {
         .get("reports")
         .and_then(Value::as_array)
         .ok_or("usage output has no reports list")?;
-    let mut usage = Usage::default();
-    let mut ordinals: Vec<(String, usize)> = Vec::new();
+    let mut usage = Usage {
+        accounts: Vec::with_capacity(reports.len()),
+        ..Usage::default()
+    };
+    let mut ordinals = BTreeMap::new();
     for report in reports {
-        let provider = report
-            .get("provider")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or("a usage report has no provider")?
-            .to_string();
-        let account = if let Some((_, n)) = ordinals.iter_mut().find(|(p, _)| *p == provider) {
-            *n += 1;
-            *n
-        } else {
-            ordinals.push((provider.clone(), 1));
-            1
-        };
+        let provider = text(report.get("provider")).ok_or("a usage report has no provider")?;
+        let ordinal = ordinals.entry(provider).or_insert(0);
+        *ordinal += 1;
         usage.accounts.push(Account {
-            provider: provider.clone(),
-            ordinal: account,
+            provider: provider.to_owned(),
+            ordinal: *ordinal,
             identity: Identity::read(report.get("metadata")),
         });
         let limits = report
@@ -432,17 +423,13 @@ pub(crate) fn parse_usage(bytes: &[u8]) -> Result<Usage, String> {
             .and_then(Value::as_array)
             .ok_or("a usage report has no limits list")?;
         for limit in limits {
-            usage.limits.push(parse_limit(limit, &provider, account)?);
+            usage.limits.push(parse_limit(limit, provider, *ordinal)?);
         }
     }
     // An entry without a provider or number is not one this reader knows; the list is optional.
     let dropped = root.get("disabledCredentials").and_then(Value::as_array);
     for login in dropped.into_iter().flatten() {
-        let provider = login
-            .get("provider")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let provider = text(login.get("provider"));
         let id = login.get("id").and_then(Value::as_u64);
         if let (Some(provider), Some(id)) = (provider, id) {
             usage.expired_logins.push(ExpiredLogin {
@@ -478,39 +465,20 @@ impl Lease {
 
 /// Parses `{held, unknown}` (verified against omp 19.1.1).
 pub(crate) fn parse_lease(bytes: &[u8]) -> Result<Lease, String> {
-    let root: Value =
-        serde_json::from_slice(bytes).map_err(|_| "lease output is not JSON".to_string())?;
-    let list = |key: &str| -> Result<Vec<String>, String> {
-        root.get(key)
-            .and_then(Value::as_array)
-            .ok_or_else(|| format!("lease output has no {key} list"))?
-            .iter()
-            .map(|v| {
-                v.as_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| format!("lease {key} entry is not a string"))
-            })
-            .collect()
-    };
-    Ok(Lease {
-        held: list("held")?,
-        unknown: list("unknown")?,
-    })
+    // Serde structs also accept positional arrays. Only a named OMP lease object
+    // can prove a transcript free, never an unrelated pair of lists.
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err("lease output is not a JSON object".into());
+    }
+    let omp_rpc::GetSessionLeaseResult { held, unknown } = serde_json::from_slice(bytes)
+        .map_err(|_| "invalid OMP session lease output".to_string())?;
+    Ok(Lease { held, unknown })
 }
 
 /// Runs one bounded OMP read command and returns its stdout.
 async fn read_command(omp: &Path, words: &[&str], limit: Duration) -> Result<Vec<u8>, String> {
-    read_command_on(omp, &Place::Local, None, words, limit).await
-}
-
-async fn read_command_on(
-    omp: &Path,
-    place: &Place,
-    cwd: Option<&Path>,
-    words: &[&str],
-    limit: Duration,
-) -> Result<Vec<u8>, String> {
-    read_output(run_read(omp, place, cwd, words, limit).await?, words)
+    let done = run_read(omp, &Place::Local, None, words, limit).await?;
+    read_output(done, words)
 }
 
 async fn run_read(
@@ -520,7 +488,8 @@ async fn run_read(
     words: &[&str],
     limit: Duration,
 ) -> Result<Finished, String> {
-    let mut argv = vec![omp.display().to_string()];
+    let mut argv = Vec::with_capacity(words.len() + 1);
+    argv.push(omp.display().to_string());
     argv.extend(words.iter().map(|a| (*a).to_string()));
     let env = match place {
         Place::Local => super::child_env(),
@@ -611,7 +580,8 @@ pub(crate) async fn lease(omp: &Path, ids: &[&str]) -> Result<Lease, String> {
 
 /// `None` means only that the read timed out and was reaped. OMP's own `unknown` is an answer.
 pub(crate) async fn lease_once(omp: &Path, ids: &[&str]) -> Result<Option<Lease>, String> {
-    let mut args = vec!["session", "lease", "--json", "--"];
+    let mut args = Vec::with_capacity(4 + ids.len());
+    args.extend(["session", "lease", "--json", "--"]);
     args.extend_from_slice(ids);
     let done = run_read(omp, &Place::Local, None, &args, LEASE_TIMEOUT).await?;
     if done.timed_out && done.exit != Exit::Unknown && !done.cancelled && !done.pipes_held {
@@ -676,6 +646,7 @@ fn parse_chat_models(bytes: &[u8]) -> Vec<String> {
 
 /// Configured chat selectors from OMP on the chosen session's host, in its working directory.
 /// A missing or unreadable OMP setting still permits direct input.
+#[cfg(feature = "ops")]
 pub(crate) async fn model_suggestions(omp: &Path, place: &Place, cwd: &Path) -> Vec<String> {
     async fn setting(
         omp: &Path,
@@ -684,7 +655,8 @@ pub(crate) async fn model_suggestions(omp: &Path, place: &Place, cwd: &Path) -> 
         key: &str,
     ) -> Result<Vec<String>, String> {
         let args = ["config", "get", key, "--json"];
-        let bytes = read_command_on(omp, place, Some(cwd), &args, Duration::from_secs(2)).await?;
+        let done = run_read(omp, place, Some(cwd), &args, Duration::from_secs(2)).await?;
+        let bytes = read_output(done, &args)?;
         let parsed: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         let roles = parsed
             .get("value")
@@ -1262,6 +1234,7 @@ pub(crate) mod tests {
         assert_eq!(lease.held, ["a"]);
         assert!(parse_lease(br#"{"held":[1],"unknown":[]}"#).is_err());
         assert!(parse_lease(br#"{"held":[]}"#).is_err());
+        assert!(parse_lease(b"[[],[]]").is_err());
     }
 
     #[test]

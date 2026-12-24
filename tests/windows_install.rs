@@ -5,7 +5,11 @@
 
 #[path = "windows_install/omp.rs"]
 mod omp;
+#[path = "../src/cli/windows_onboarding/prompt.rs"]
+mod prompt;
 mod support;
+
+use prompt::{Choice, Credential, Field, Label, Prompt, Title};
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt as _;
@@ -89,7 +93,7 @@ impl Install {
         let dir = TempRoot::new("cy-windows-install");
         let signed = dir.join("signed");
         std::fs::create_dir(&signed).unwrap();
-        std::fs::copy(BIN, signed.join(format!("cataly-{V1}-windows-x64"))).unwrap();
+        std::fs::copy(BIN, signed.join(support::release::binary_name(V1))).unwrap();
         let output = Self::command_in(&dir, Path::new(BIN))
             .arg("extension")
             .output()
@@ -301,7 +305,6 @@ fn start_wizard(hub: &TestHub, runtime: &Path, action: WizardAction) -> std::pro
     hub.sandboxed(runtime)
         .env("CATALY_RELEASE_KEY", key_hex())
         .env("PATH", "")
-        .env("CATALY_SETUP_MODEL_LIST", "1")
         .arg("--internal-windows-onboarding")
         .args(matches!(action, WizardAction::StartAtSignIn).then_some("--start-at-sign-in"))
         .creation_flags(NO_WINDOW)
@@ -314,53 +317,79 @@ fn start_wizard(hub: &TestHub, runtime: &Path, action: WizardAction) -> std::pro
 
 const VOICE_KEY: &str = "test-voice-key-must-not-be-logged";
 
+fn question(line: &str) -> Option<Prompt<String>> {
+    line.strip_prefix("\x1eQ ")
+        .map(|text| serde_json::from_str(text).unwrap())
+}
+
+fn option_record(line: &str) -> Option<Choice<String>> {
+    line.strip_prefix("\x1eO ")
+        .map(|text| serde_json::from_str(text).unwrap())
+}
+
 fn reply_to_prompt(
-    line: &str,
+    prompt: Prompt<String>,
     action: WizardAction,
     tools: bool,
-    input: &mut Option<std::process::ChildStdin>,
-) -> Option<&'static str> {
-    let stop_at_invite = matches!(action, WizardAction::StopAtInvite);
+    choices: &mut Vec<Choice<String>>,
+    rechecked: &mut bool,
+) -> String {
     let (voice, auto_join, apply) = action.answers();
-    if stop_at_invite && line.starts_with("\x1eL https://discord.com/oauth2/") {
-        drop(input.take());
-        None
-    } else if line.starts_with("\x1eP Install OMP?") || line.starts_with("\x1eP Repair OMP?") {
-        Some(if tools { "yes" } else { "skip" })
-    } else if line.starts_with("\x1eP OMP chat:") {
-        Some(if tools { "skip" } else { "provider:fake" })
-    } else if line.starts_with("\x1eP Current chat:") {
-        Some("keep")
-    } else if line.starts_with("\x1eP Start chat?") {
-        Some("start")
-    } else if line.starts_with("\x1eP Codex CLI required:") {
-        Some("skip")
-    } else if line.starts_with("\x1eP Codex sign-in:") {
-        Some("")
-    } else if line.starts_with("\x1eP Discord voice:") {
-        Some(voice)
-    } else if line.starts_with("\x1eP Codex auto-join:") {
-        Some(auto_join)
-    } else if line.starts_with("\x1eP Voice channel") {
-        Some("Lounge")
-    } else if line.starts_with("\x1eP Daily call limit") {
-        Some("12")
-    } else if line.starts_with("\x1eP Daily spending limit") {
-        Some("0.75")
-    } else if line.starts_with("\x1eS ") && line.contains("voice API key") {
-        Some(VOICE_KEY)
-    } else if line.starts_with("\x1eS ") {
-        Some(TEST_BOT_TOKEN)
-    } else if tools
-        && (line.starts_with("\x1eP Chat model:") || line.starts_with("\x1eP Enter a chat model"))
-    {
-        Some("")
-    } else if line.starts_with("\x1eP Chat model:") {
-        Some("fake/primary")
-    } else if line.starts_with("\x1eP Apply these changes?") {
-        Some(if apply { "yes" } else { "no" })
-    } else {
-        None
+    match prompt {
+        Prompt::Menu { title, selected } => {
+            assert!(selected.is_none_or(|index| index < choices.len()));
+            let saved = choices
+                .iter()
+                .any(|choice| matches!(choice.0, Label::KeepChat(_)));
+            let Choice(_, reply) = choices
+                .drain(..)
+                .find(|Choice(label, value)| match title {
+                    Title::LocalOmp | Title::DownloadOmp => matches!(
+                        (tools, label),
+                        (true, Label::UseOmp) | (false, Label::SkipOmp)
+                    ),
+                    Title::Chat | Title::NoAccounts if saved => matches!(label, Label::KeepChat(_)),
+                    Title::Chat | Title::NoAccounts if tools => matches!(
+                        (cfg!(feature = "ops"), label),
+                        (true, Label::PanelOnly) | (false, Label::LeaveOff)
+                    ),
+                    Title::Chat | Title::NoAccounts => {
+                        matches!(label, Label::Provider(name) if name == "fake")
+                    }
+                    Title::StartChat => {
+                        assert!(selected.is_none());
+                        matches!(label, Label::Start)
+                    }
+                    Title::Voice => value == voice,
+                    Title::AutoJoin => value == auto_join,
+                    Title::Model => value == "fake/primary",
+                })
+                .unwrap();
+            reply
+        }
+        Prompt::CodexRequired { retry, skip } => {
+            if std::mem::replace(rechecked, true) {
+                skip
+            } else {
+                retry
+            }
+        }
+        Prompt::CodexSignIn(value) | Prompt::MessageContent(value) => value,
+        Prompt::Field(Field::VoiceChannel) => "Lounge".into(),
+        Prompt::Field(Field::DailyMinutes) => "12".into(),
+        Prompt::Field(Field::DailySpending) => "0.75".into(),
+        Prompt::Field(Field::ChatModel) => "fake/primary".into(),
+        Prompt::Field(Field::DiscordServer) => "1".into(),
+        Prompt::Field(Field::DiscordOwner) => support::discord::APP_OWNER.into(),
+        Prompt::Secret(Credential::OpenAiKey | Credential::GeminiKey) => VOICE_KEY.into(),
+        Prompt::Secret(Credential::DiscordToken { .. }) => TEST_BOT_TOKEN.into(),
+        Prompt::Apply { yes, no } => {
+            if apply {
+                yes
+            } else {
+                no
+            }
+        }
     }
 }
 
@@ -385,14 +414,17 @@ fn run_wizard(hub: &TestHub, runtime: &Path, action: WizardAction) -> Vec<String
     let (tx, rx) = std::sync::mpsc::channel();
     let reader = std::thread::spawn(move || {
         let mut rechecked = false;
+        let mut choices = Vec::new();
         for line in output.lines() {
             let line = line.unwrap();
-            let reply = if !rechecked && line.starts_with("\x1eP Codex CLI required:") {
-                rechecked = true;
-                Some("retry")
-            } else {
-                reply_to_prompt(&line, action, tools, &mut input)
-            };
+            if stop_at_invite && line.starts_with("\x1eL https://discord.com/oauth2/") {
+                drop(input.take());
+            }
+            if let Some(choice) = option_record(&line) {
+                choices.push(choice);
+            }
+            let reply = question(&line)
+                .map(|prompt| reply_to_prompt(prompt, action, tools, &mut choices, &mut rechecked));
             if tx.send(line).is_err() {
                 break;
             }
@@ -491,6 +523,12 @@ fn bootstrap_selects_the_highest_stable_release_after_large_release_notes() {
     .unwrap();
     drop(file);
 
+    let result = bootstrap_selector(&hub, &list).output().unwrap();
+    assert!(result.status.success(), "{}", text(&result));
+    assert_eq!(String::from_utf8(result.stdout).unwrap().trim(), "v1.10.0");
+}
+
+fn bootstrap_selector(hub: &TestHub, list: &Path) -> Command {
     // Load the bootstrap's functions without entering the network or activation stages.
     let (functions, _) = include_str!("../install.ps1")
         .split_once("$Tmp = Join-Path")
@@ -503,8 +541,8 @@ fn bootstrap_selects_the_highest_stable_release_after_large_release_notes() {
     .unwrap();
     let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
         .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let result = hub
-        .sandboxed(shell)
+    let mut command = hub.sandboxed(shell);
+    command
         .env("OS", "Windows_NT")
         .env("PROCESSOR_ARCHITECTURE", "AMD64")
         .env("BOOTSTRAP", bootstrap)
@@ -513,12 +551,73 @@ fn bootstrap_selects_the_highest_stable_release_after_large_release_notes() {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "& ([ScriptBlock]::Create([IO.File]::ReadAllText($env:BOOTSTRAP)))",
-        ])
-        .output()
-        .unwrap();
-    assert!(result.status.success(), "{}", text(&result));
-    assert_eq!(String::from_utf8(result.stdout).unwrap().trim(), "v1.10.0");
+            r"$options = @{}
+              if ($env:TEST_PREFIX) { $options.Prefix = $env:TEST_PREFIX }
+              if ($env:TEST_EDITION) { $options.Edition = $env:TEST_EDITION }
+              & ([ScriptBlock]::Create([IO.File]::ReadAllText($env:BOOTSTRAP))) @options",
+        ]);
+    command
+}
+
+#[test]
+fn bootstrap_uses_the_selected_receipt_unless_the_owner_chooses_an_edition() {
+    let hub = TestHub::new("");
+    let list = hub.root.join("releases.json");
+    std::fs::write(
+        &list,
+        br#"[{"tag_name":"v1.0.0","assets":[{"name":"SHA256SUMS"},
+              {"name":"cataly-1.0.0-windows-x64"},{"name":"cataly-1.0.0.ts"}]},
+             {"tag_name":"v2.0.0","assets":[{"name":"SHA256SUMS"},
+              {"name":"cataly-2.0.0-windows-x64-core"},{"name":"cataly-2.0.0.ts"}]}]"#,
+    )
+    .unwrap();
+    let prefix = hub.root.join("alternate program");
+    let records = prefix.join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let current = prefix.join("current");
+    let mut select = bootstrap_selector(&hub, &list);
+    select.env("TEST_PREFIX", &prefix);
+    let selected = |cmd: &mut Command| {
+        let result = cmd.output().unwrap();
+        assert!(result.status.success(), "{}", text(&result));
+        String::from_utf8(result.stdout).unwrap().trim().to_owned()
+    };
+    assert_eq!(selected(&mut select), "v1.0.0");
+    std::fs::write(
+        records.join("1.0.0.json"),
+        br#"{"version":"1.0.0","target":"windows-x64","role":"previous"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        records.join("2.0.0.json"),
+        br#"{"version":"2.0.0","target":"windows-x64","role":"current","edition":"core"}"#,
+    )
+    .unwrap();
+    std::fs::write(prefix.join("entrypoints.json"), b"{}").unwrap();
+    std::fs::write(&current, "2.0.0").unwrap();
+    assert_eq!(selected(&mut select), "v2.0.0");
+    // A pre-Core CLI drops edition on rollback. A stale digest must not select Core.
+    let digest = "a".repeat(64);
+    let marker = records.join("2.0.0.core");
+    std::fs::write(
+        records.join("2.0.0.json"),
+        format!(
+            r#"{{"version":"2.0.0","target":"windows-x64","role":"current","binary_sha256":"{digest}"}}"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(&marker, "b".repeat(64)).unwrap();
+    assert_eq!(selected(&mut select), "v1.0.0");
+    std::fs::write(marker, digest).unwrap();
+    assert_eq!(selected(&mut select), "v2.0.0");
+    // The rollback pointer wins even before roles are settled. A legacy release is Full.
+    std::fs::write(&current, "1.0.0").unwrap();
+    assert_eq!(selected(&mut select), "v1.0.0");
+    std::fs::remove_file(&current).unwrap();
+    std::fs::create_dir(&current).unwrap();
+    assert_eq!(selected(&mut select), "v2.0.0");
+    assert_eq!(selected(select.env("CATALY_EDITION", "full")), "v1.0.0");
+    assert_eq!(selected(select.env("TEST_EDITION", "core")), "v2.0.0");
 }
 
 #[test]
@@ -552,14 +651,20 @@ fn setup_updates_a_running_native_hub_and_keeps_its_settings() {
     .unwrap();
     let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
         .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let updated = hub.sandboxed(shell)
+    let updated = hub
+        .sandboxed(shell)
         .env("OS", "Windows_NT")
         .env("PROCESSOR_ARCHITECTURE", "AMD64")
         .env("BOOTSTRAP", bootstrap)
         .env("ASSETS", assets)
-        .args(["-NoProfile", "-NonInteractive", "-Command",
-            "& ([ScriptBlock]::Create([IO.File]::ReadAllText($env:BOOTSTRAP))) -From $env:ASSETS -Update"])
-        .output().unwrap();
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "& ([ScriptBlock]::Create([IO.File]::ReadAllText($env:BOOTSTRAP))) -From $env:ASSETS -Update",
+        ])
+        .output()
+        .unwrap();
     assert!(updated.status.success(), "{}", text(&updated));
     assert!(hub.wait_exit(Duration::from_secs(15)).success());
     let new = hub.json(&["status", "--json"]);
@@ -571,7 +676,7 @@ fn setup_updates_a_running_native_hub_and_keeps_its_settings() {
 }
 
 #[test]
-fn native_onboarding_saves_the_token_starts_the_hub_and_confirms_the_real_panel() {
+fn native_onboarding_saves_the_token_and_opens_the_panel_or_home() {
     const OPS: &str = "500000000000000011";
     let fake = FakeDiscord::start();
     fake.set_token(TEST_BOT_TOKEN);
@@ -587,12 +692,32 @@ fn native_onboarding_saves_the_token_starts_the_hub_and_confirms_the_real_panel(
     let first = run_wizard(&hub, &runtime, WizardAction::Apply(""));
     let install = first
         .iter()
-        .position(|s| s.starts_with("\x1eP Install OMP?"))
+        .position(|s| {
+            matches!(
+                question(s),
+                Some(Prompt::Menu {
+                    title: Title::DownloadOmp,
+                    ..
+                })
+            )
+        })
         .unwrap();
-    assert!(install < first.iter().position(|s| s.starts_with("\x1eS ")).unwrap());
+    assert!(
+        install
+            < first
+                .iter()
+                .position(|s| matches!(
+                    question(s),
+                    Some(Prompt::Secret(Credential::DiscordToken { rejected: false }))
+                ))
+                .unwrap()
+    );
     assert!(!hub.root.join("local/omp/omp.exe").exists());
-    assert!(first.iter().any(|line| line.starts_with("\x1eS ")));
-    assert!(first.iter().any(|line| line.starts_with("\x1eP Apply")));
+    assert!(
+        first
+            .iter()
+            .any(|line| matches!(question(line), Some(Prompt::Apply { .. })))
+    );
     assert!(
         first
             .iter()
@@ -600,14 +725,19 @@ fn native_onboarding_saves_the_token_starts_the_hub_and_confirms_the_real_panel(
         "{first:?}"
     );
     let posts = fake.bot_messages(OPS);
-    let panel = posts
-        .iter()
-        .find(|post| post["components"].is_array())
-        .unwrap();
-    let url = format!(
-        "\x1eD https://discord.com/channels/{GUILD}/{OPS}/{}",
-        panel["id"].as_str().unwrap()
-    );
+    let url = if cfg!(feature = "ops") {
+        let panel = posts
+            .iter()
+            .find(|post| post["components"].is_array())
+            .unwrap();
+        format!(
+            "\x1eD https://discord.com/channels/{GUILD}/{OPS}/{}",
+            panel["id"].as_str().unwrap()
+        )
+    } else {
+        assert!(posts.iter().all(|post| !post["components"].is_array()));
+        format!("\x1eH https://discord.com/channels/{GUILD}/500000000000000010")
+    };
     assert!(first.contains(&url), "{}", first.join("\n"));
     let mut saved = std::fs::read(hub.config_path()).unwrap();
     assert!(String::from_utf8_lossy(&saved).contains("owner = \"U0123ABCD\""));
@@ -621,7 +751,11 @@ fn native_onboarding_saves_the_token_starts_the_hub_and_confirms_the_real_panel(
     saved.extend_from_slice(comment);
     let second = run_wizard(&hub, &runtime, WizardAction::Apply(""));
     assert!(second.contains(&url), "{}", second.join("\n"));
-    assert!(!second.iter().any(|line| line.starts_with("\x1eS ")));
+    assert!(
+        !second
+            .iter()
+            .any(|line| matches!(question(line), Some(Prompt::Secret(_))))
+    );
     assert_eq!(std::fs::read(hub.config_path()).unwrap(), saved);
     assert_eq!(fake.bot_messages(OPS).len(), posts.len());
     let status = hub.call("status", serde_json::json!({})).unwrap();
@@ -711,7 +845,12 @@ fn windows_setup_installs_only_omp_and_keeps_codex_manual() {
             .iter()
             .any(|s| s.contains("Downloading and verifying OMP"))
     );
-    assert!(first.iter().any(|s| s.starts_with("\x1eD ")));
+    let link = if cfg!(feature = "ops") {
+        "\x1eD "
+    } else {
+        "\x1eH "
+    };
+    assert!(first.iter().any(|s| s.starts_with(link)));
     let omp = hub.root.join("local/omp/omp.exe");
     let codex = hub.root.join("local/Programs/OpenAI/Codex/bin/codex.exe");
     let stamp = || std::fs::metadata(&omp).unwrap().modified().unwrap();
@@ -732,15 +871,20 @@ fn windows_setup_installs_only_omp_and_keeps_codex_manual() {
         assert_eq!(
             lines
                 .iter()
-                .filter(|l| l.starts_with("\x1eP Codex CLI required:"))
+                .filter(|l| matches!(question(l), Some(Prompt::CodexRequired { .. })))
                 .count(),
             2
         );
-        assert!(
-            !lines
-                .iter()
-                .any(|l| l.contains("Codex sign-in:") || l.contains("Codex auto-join:"))
-        );
+        assert!(!lines.iter().any(|l| matches!(
+            question(l),
+            Some(
+                Prompt::CodexSignIn(_)
+                    | Prompt::Menu {
+                        title: Title::AutoJoin,
+                        ..
+                    }
+            )
+        )));
     }
     stop_installed_hub(&hub);
 }
@@ -760,7 +904,9 @@ fn verify_codex_sign_in(hub: &TestHub, runtime: &Path) {
     let original = support::release::sha256(&std::fs::read(&codex).unwrap());
     let lines = run_wizard(hub, runtime, WizardAction::Codex("on"));
     assert!(
-        lines.iter().any(|l| l.starts_with("\x1eP Codex sign-in:")),
+        lines
+            .iter()
+            .any(|l| matches!(question(l), Some(Prompt::CodexSignIn(_)))),
         "{lines:?}"
     );
     assert!(
@@ -773,11 +919,15 @@ fn verify_codex_sign_in(hub: &TestHub, runtime: &Path) {
         support::release::sha256(&std::fs::read(&codex).unwrap()),
         original
     );
-    assert!(
-        lines.iter().all(|l| {
-            !l.contains("voice API key") && !l.starts_with("\x1eP Daily spending limit")
-        })
-    );
+    assert!(lines.iter().all(|l| {
+        !matches!(
+            question(l),
+            Some(
+                Prompt::Secret(Credential::OpenAiKey | Credential::GeminiKey)
+                    | Prompt::Field(Field::DailySpending)
+            )
+        )
+    }));
     let login = lines
         .iter()
         .position(|l| l.contains("codex login") && l.contains("12 minutes a day"))
@@ -786,7 +936,7 @@ fn verify_codex_sign_in(hub: &TestHub, runtime: &Path) {
     assert!(lines[login].contains("subscription quota"));
     let apply = lines
         .iter()
-        .position(|l| l.starts_with("\x1eP Apply"))
+        .position(|l| matches!(question(l), Some(Prompt::Apply { .. })))
         .unwrap();
     assert!(login < apply);
 }
@@ -819,21 +969,27 @@ fn native_voice_setup_requires_opt_in_and_keeps_separate_provider_keys() {
     assert!(!secrets.join("voice-key-openai").exists());
     for (choice, provider) in [("OpenAI", "openai"), ("Gemini", "gemini")] {
         let lines = run_wizard(&hub, &runtime, WizardAction::Apply(choice));
-        assert!(!lines.iter().any(|l| l.contains("Codex auto-join:")));
+        assert!(!lines.iter().any(|l| matches!(
+            question(l),
+            Some(Prompt::Menu {
+                title: Title::AutoJoin,
+                ..
+            })
+        )));
         let cost = lines
             .iter()
             .position(|l| l.contains("12 minutes and 0.75 USD a day"))
             .unwrap();
         let apply = lines
             .iter()
-            .position(|l| l.starts_with("\x1eP Apply"))
+            .position(|l| matches!(question(l), Some(Prompt::Apply { .. })))
             .unwrap();
         assert!(cost < apply);
-        assert!(
-            lines
-                .iter()
-                .any(|l| l.starts_with("\x1eS ") && l.contains("voice API key"))
-        );
+        assert!(lines.iter().any(|l| matches!(
+            (provider, question(l)),
+            ("openai", Some(Prompt::Secret(Credential::OpenAiKey)))
+                | ("gemini", Some(Prompt::Secret(Credential::GeminiKey)))
+        )));
         let voice = &config()["voice"];
         assert_eq!(voice["enabled"].as_bool(), Some(true));
         assert_eq!(voice["voice_channel"].as_str(), Some("500000000000000012"));
@@ -861,7 +1017,11 @@ fn native_voice_setup_requires_opt_in_and_keeps_separate_provider_keys() {
     assert!(subscription.get("key_file").is_none());
     assert!(subscription.get("spending_cap_usd").is_none());
     let again = run_wizard(&hub, &runtime, WizardAction::Codex(""));
-    assert!(!again.iter().any(|l| l.starts_with("\x1eP Codex sign-in:")));
+    assert!(
+        !again
+            .iter()
+            .any(|l| matches!(question(l), Some(Prompt::CodexSignIn(_))))
+    );
     assert!(
         again.iter().any(|l| l.contains("Auto-join is on")),
         "{again:?}"
@@ -871,7 +1031,12 @@ fn native_voice_setup_requires_opt_in_and_keeps_separate_provider_keys() {
     assert_eq!(config()["voice"]["codex_auto_join"].as_bool(), Some(false));
     assert_eq!(config()["voice"]["enabled"].as_bool(), Some(true));
     let lines = run_wizard(&hub, &runtime, WizardAction::Apply("Gemini"));
-    assert!(!lines.iter().any(|l| l.contains("voice API key")));
+    assert!(!lines.iter().any(|l| matches!(
+        question(l),
+        Some(Prompt::Secret(
+            Credential::OpenAiKey | Credential::GeminiKey
+        ))
+    )));
     assert_eq!(config()["voice"], saved);
     run_wizard(&hub, &runtime, WizardAction::Apply("Off"));
     assert_eq!(config()["voice"]["enabled"].as_bool(), Some(false));
@@ -926,14 +1091,23 @@ fn native_onboarding_finds_stock_omp_outside_path_and_answers_in_the_home_channe
     std::fs::remove_file(&bridge).unwrap();
     let lines = run_wizard(&hub, &runtime, WizardAction::Apply(""));
     assert_eq!(std::fs::read(&bridge).unwrap(), expected);
-    assert!(!lines.iter().any(|s| s.starts_with("\x1eP Install OMP?")));
+    assert!(!lines.iter().any(|s| matches!(
+        question(s),
+        Some(Prompt::Menu {
+            title: Title::DownloadOmp,
+            ..
+        })
+    )));
+    assert!(lines.iter().any(|s| matches!(option_record(s), Some(Choice(Label::DefaultChat(model), _)) if model == "fake/alternate")), "{lines:?}");
+    assert!(lines.iter().any(|s| matches!(option_record(s), Some(Choice(Label::Model, model)) if model == "fake/primary")), "{lines:?}");
     assert!(
-        lines.iter().any(|s| s == "\x1eP OMP chat: fake/alternate"),
-        "{lines:?}"
-    );
-    assert!(lines.iter().any(|s| s == "\x1eM fake/primary"), "{lines:?}");
-    assert!(
-        lines.iter().any(|s| s.starts_with("\x1eP Chat model:")),
+        lines.iter().any(|s| matches!(
+            question(s),
+            Some(Prompt::Menu {
+                title: Title::Model,
+                selected: None
+            })
+        )),
         "{lines:?}"
     );
     let saved: toml::Table = std::fs::read_to_string(hub.config_path())
@@ -991,7 +1165,11 @@ fn closing_the_native_wizard_during_the_discord_invite_does_not_start_a_hub() {
             .iter()
             .any(|line| line.starts_with("\x1eL https://discord.com/oauth2/"))
     );
-    assert!(!output.iter().any(|line| line.starts_with("\x1eD ")));
+    assert!(
+        !output
+            .iter()
+            .any(|line| line.starts_with("\x1eD ") || line.starts_with("\x1eH "))
+    );
     assert!(
         !hub.config_path()
             .parent()

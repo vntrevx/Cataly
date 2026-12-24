@@ -29,10 +29,8 @@ type Json = Record<string, unknown>;
 /** The published setting handles are optional on older stock hosts. Capture their session
  * scope from an OMP lifecycle hook, not from a later socket callback with no session scope. */
 async function keywordSettings(ctx: Ctx): Promise<((id: string) => boolean) | undefined> {
-	const [registry, settings] = await Promise.all([
-		import("@oh-my-pi/pi-coding-agent/config/registry"),
-		import("@oh-my-pi/pi-coding-agent/config/settings"),
-	]).catch(() => []);
+	const [registry, settings] = await Promise.all([import("@oh-my-pi/pi-coding-agent/config/registry"),
+		import("@oh-my-pi/pi-coding-agent/config/settings")]).catch(() => []);
 	const scope = safe(() => settings?.findScopedSettings(ctx.cwd));
 	if (scope) return id => safe(() => registry?.lookup(`magicKeywords.${id}`)?.get(scope)) === true;
 }
@@ -173,7 +171,7 @@ export class Bridge {
 	warned = false; lastAnswer = false; shell = false; fallbackTo = "";
 	jobs = new Set<string>(); pin: string | undefined;
 	// Terminal sessions (DESIGN 4.3): change mark, commands applying, order, delivery outcomes, open forms.
-	tern = false; changing = 0; applying = 0; chain = Promise.resolve();
+	tern = false; changing = 0; applying = 0; chain = Promise.resolve(); private activeTurn?: string;
 	delivered = new Map<string, { key: string; out: Json }>();
 	forms = new Map<string, (answer: unknown) => void>();
 	token: string | undefined; parent = "";
@@ -195,7 +193,7 @@ export class Bridge {
 		if (sub && (this.wired || this.parent)) return;
 		const id = String(ctx.sessionManager?.getSessionId?.() ?? ""), file = String(ctx.sessionManager?.getSessionFile?.() ?? "");
 		const switched = id !== this.session || file !== this.sessionFile;
-		if (switched) this.revision++;
+		if (switched) { this.revision++; this.activeTurn = undefined; }
 		if (this.wired && this.role !== "none") {
 			if (switched || transition?.reason === "resume") await this.anchorThinking(ctx, transition?.reason);
 			this.ctx = ctx; this.changing = 0;
@@ -209,8 +207,7 @@ export class Bridge {
 			if ((!answer || wire !== this.wire) && continuing(change.reason)) return wire?.close();
 			this.switchTo = undefined;
 			this.apply(wire === this.wire && answer ? answer : { role: "none" });
-			this.capabilities();
-			return;
+			return this.capabilities();
 		}
 		if (sub) {
 			const header = this.token ? safe(() => ctx.sessionManager.getHeader()?.parentSession) : undefined;
@@ -273,7 +270,7 @@ export class Bridge {
 		const change = this.switchTo, revision = this.revision;
 		const hello = { ext: PROTOCOL, version: VERSION, token: this.token, key: this.key, session: this.session, file: this.file(), parent: this.parent,
 			continuation: continuing(change?.reason) ? change?.reason : undefined, hello_id: this.helloId ??= crypto.randomUUID(),
-			model_resolution_version: MODEL_RESOLUTION, model_change_proof: true, renamed_tools: true, memory_version: 1,
+			model_resolution_version: MODEL_RESOLUTION, model_change_proof: true, model_catalog: true, renamed_tools: true, memory_version: 1,
 			pid: process.pid, cwd, agent, mode, marker: marked(this.ctx), managed_superkit: this.deps.env.CATALY_MANAGED_SUPERKIT === "on", ...this.facts(this.ctx) };
 		let answer = await this.request("bridge.hello", hello, TOOL_MS);
 		if (!answer || this.wire !== wire || revision !== this.revision) return this.retry();
@@ -370,7 +367,7 @@ export class Bridge {
 		// Scoped extensions may answer without Tern; normal workspace commands still require Tern.
 		if (cmd && wire) return void (this.chain = this.chain.then(async () => wire !== this.live ? undefined
 			: typeof cmd.op === "string" && cmd.op.startsWith("memory.") ? (await this.memory)?.command(cmd, wire)
-			: this.tern || cmd.op === "model.resolve" ? this.command(cmd, wire) : undefined));
+			: this.tern || cmd.op === "model.resolve" || cmd.op === "workflows.inspect" ? this.command(cmd, wire) : undefined));
 		if (typeof status === "string") this.status(status);
 	}
 
@@ -382,6 +379,8 @@ export class Bridge {
 
 	/** Buffer through hello, switch and snapshot replay, not just while the transport is down. */
 	event(kind: string, fields: Json = {}): void {
+		if (kind === "agent_start" && this.tern) fields.turn = this.activeTurn = crypto.randomUUID();
+		if (kind === "agent_end") this.activeTurn = undefined;
 		const wire = this.live, line = this.eventLine(kind, fields);
 		if (wire && wire.write(line) !== false && this.live === wire) return;
 		this.queue.push(line); this.queued += Buffer.byteLength(line);
@@ -434,8 +433,7 @@ export class Bridge {
 	private capabilities(heartbeat = false): void {
 		const wire = this.live; if (!wire || !this.key) return;
 		if (heartbeat && Date.now() - this.lastRx > SILENT_MS) return wire.close();
-		const active = new Set(this.pi.getActiveTools());
-		const nonstock = [...new Set(this.pi.getAllTools()
+		const active = new Set(this.pi.getActiveTools()), nonstock = [...new Set(this.pi.getAllTools()
 			.filter(t => active.has(t.name) && t.sourceInfo.source !== "builtin" && !this.registered.has(t.name)).map(t => t.name))].sort();
 		const line = this.line("bridge.capabilities", { session: this.session, nonstock });
 		if (line !== this.reportedCapabilities) wire.write(this.reportedCapabilities = line);
@@ -467,22 +465,19 @@ export class Bridge {
 	/** Reapply role visibility on every welcome or switch (EXT req. 17); register each tool only once. */
 	set_tools(answer: Json): void {
 		const pi = this.pi, tools = this.role !== "none" && Array.isArray(answer.tools) ? (answer.tools as Json[]).filter(def => def.name) : [];
-		const names = tools.map(def => String(def.name)); this.activeBridgeTools = new Set(names);
+		const names = this.activeBridgeTools = new Set(tools.map(def => String(def.name)));
 		for (const def of tools) {
 			const name = String(def.name); if (this.registered.has(name)) continue;
 			this.registered.add(name);
 			// The hub sets each tool's answer deadline (a lane report reads evidence files), and longer ones per op (an answer
 			// waits for its post).
 			const ms = Number(def.timeout_ms) || TOOL_MS, ops = (def.op_timeout_ms ?? {}) as Json;
-			// The op that reads back a call this bridge stopped waiting for, when the hub has one.
-			const resultOp = typeof def.result_op === "string" ? def.result_op : undefined;
-			const parameters = (def.parameters ?? { type: "object" }) as ToolDefinition["parameters"];
-			const label = String(def.label ?? name), description = String(def.description ?? "");
-			const legacyName = typeof def.legacy_name === "string" ? def.legacy_name : undefined;
-			// The hub checks every operation, so OMP need not ask (extension API `approval`; a user deny still wins). An
-			// `essential` tool stays a direct call, never a bash command, where the outer bash approval would ask.
-			pi.registerTool({ name, label, description, parameters, approval: { tier: "write", policy: "allow" }, legacyName, loadMode: "essential",
-				execute: (callId, params, signal, _u, ctx) => this.tool(name, Number(ops[String((params as Json)?.op)]) || ms, callId, params as Json, ctx, resultOp, signal) });
+			const { label = name, description = "", parameters = { type: "object" }, legacy_name, result_op } = def;
+			// OMP's explicit denials still win. The hub checks each operation, not an outer shell.
+			pi.registerTool({ name, label: String(label), description: String(description), parameters: parameters as ToolDefinition["parameters"],
+				approval: { tier: "write", policy: "allow" }, legacyName: typeof legacy_name === "string" ? legacy_name : undefined, loadMode: "essential",
+				execute: (id, args, signal, _u, ctx) => this.tool(name, Number(ops[String((args as Json)?.op)]) || ms, id, args as Json, ctx,
+					typeof result_op === "string" ? result_op : undefined, signal) });
 		}
 		this.toolsActive = this.toolsActive.then(() => safe(() => pi.setActiveTools?.([...(pi.getActiveTools?.() ?? []).filter(name => !this.registered.has(name)), ...names]))).catch(() => undefined);
 	}
@@ -495,8 +490,7 @@ export class Bridge {
 		// Lane and terminal hooks, added only once the hub said they apply (EXT req. 1, 32, 34, 38, 42).
 		if ((this.shell || this.tern) && !this.parent)
 			pi.on("tool_call", (e, ctx) => (this.tern && e.toolName === "ask" ? this.form(e, ctx) : this.shell ? this.veto(e, ctx) : undefined));
-		const guard = (_e: unknown, ctx: Ctx) => this.guard(ctx);
-		if (this.tern) [pi.on("session_before_switch", guard), pi.on("session_before_branch", guard), pi.on("session_before_tree", guard)];
+		if (this.tern) [pi.on("session_before_switch", this.guard), pi.on("session_before_branch", this.guard), pi.on("session_before_tree", this.guard)];
 		pi.on("retry_fallback_applied", e => void (this.fallbackTo = e.to));
 		pi.on("session_stop", (_e, ctx) => this.stop(ctx));
 		pi.on("session_shutdown", (_e, ctx) => this.shutdown(ctx));
@@ -529,7 +523,7 @@ export class Bridge {
 
 	/** A user's switch, branch or tree move (EXT req. 31; PATCH-01 rules 6-7): cancelled while a hub command is
 	 * applied, else marked changing until its after-event or 10 s, when the current session is reported. */
-	guard(ctx: Ctx): Json | undefined {
+	private guard = (_e: unknown, ctx: Ctx): Json | undefined => {
 		if (!this.main(ctx)) return;
 		if (this.applying > 0) {
 			safe(() => ctx?.ui?.notify?.("Cataly is applying a remote command; switch again in a moment.", "warning"));
@@ -538,7 +532,7 @@ export class Bridge {
 		this.observeThinking(ctx); // Retain the latest change before a fork can drop its journal entry.
 		const mark = (this.changing = Date.now());
 		this.timer(() => this.changing === mark && this.transition("session_current", undefined, ctx), CHANGE_MS, false);
-	}
+	};
 
 	/** One hub command (EXT req. 25-31), answered with `bridge.reply`. A command for another
 	 * session, or during a user's session change, is refused "not current" without calling OMP. */
@@ -552,10 +546,19 @@ export class Bridge {
 	}
 
 	async run(c: Json, ctx: Ctx): Promise<Json> {
-		const idle = Boolean(ctx?.isIdle?.());
+		if (c.op === "workflows.inspect") return { managed_workflows: this.managedWorkflows(ctx, c.workflow_package) };
+		const idle = Boolean(ctx?.isIdle?.()), sameSession = () => c.session === ctx.sessionManager.getSessionId() && c.file === this.file();
+		if (c.op === "model.resolve" && c.catalog) return sameSession()
+			? { model_catalog: safe(() => ctx.models.list().map(m => [modelId(m), m.name])) } : { refused: "not current" };
 		if (c.op === "state") return { ...this.facts(ctx), session: this.session, file: this.file() };
 		if (c.op === "deliver") return this.deliver(c, idle);
 		if (c.op === "interrupt") return idle ? { idle: true } : (ctx.abort(), {});
+		if (c.op === "interrupt_turn") {
+			// Check at execution; never yield before aborting this particular turn.
+			const interrupted = !idle && this.activeTurn !== undefined && c.turn === this.activeTurn && sameSession();
+			if (interrupted) { this.activeTurn = undefined; ctx.abort(); }
+			return { interrupted };
+		}
 		if (c.op === "shutdown") return !idle && !c.force ? { refused: "busy: a turn is running" } : (ctx.shutdown(), {});
 		if (c.op === "model.resolve" || c.op === "model") {
 			const changing = c.op === "model";
@@ -563,16 +566,15 @@ export class Bridge {
 			const selector = String((changing ? c.model : c.selector) ?? ""), model = ctx.models.resolve(selector);
 			if (!model) return { model_unverified: `OMP does not know the model ${selector}` };
 			const selection = { provider: model.provider, id: model.id, upstream: upstreamOf(model) ?? null };
+			if ((changing || (this.tern && c.change)) && selection.upstream && typeof ctx.models.current !== "function")
+				return { refused: "OMP does not expose the active model's upstream" };
 			if (!changing) {
-				const catalog = safe(() => ctx.models.list());
-				const rows = catalog?.filter(entry => entry.provider === selection.provider && entry.id === selection.id);
+				const catalog = safe(() => ctx.models.list()), rows = catalog?.filter(m => m.provider === model.provider && m.id === model.id);
 				return { ...this.liveModelFacts(ctx), model_resolution: { version: MODEL_RESOLUTION, ...selection,
 					catalog_upstream: rows?.length === 1 ? upstreamOf(rows[0]) ?? null : undefined,
-					route_collision: Boolean(selection.upstream && catalog?.some(entry => modelId(entry) === `${modelId(model)}@${selection.upstream}`)) },
-					managed_workflows: this.managedWorkflows(ctx, c.workflow_package) };
+					route_collision: Boolean(selection.upstream && catalog?.some(entry => modelId(entry) === `${modelId(model)}@${selection.upstream}`)) } };
 			}
 			if (c.file !== this.file() || c.provider !== selection.provider || c.id !== selection.id || c.upstream !== selection.upstream) return { refused: "OMP's model resolution changed" };
-			if (selection.upstream && typeof ctx.models.current !== "function") return { refused: "OMP does not expose the active model's upstream" };
 			if ((await this.pi.setModel(model)) === false) return { refused: "OMP did not set the model" };
 			const live = this.liveModelFacts(ctx);
 			if (typeof c.thinking !== "string" || live.model !== modelId(model) || (live.upstream ?? null) !== selection.upstream) return live;
@@ -582,8 +584,7 @@ export class Bridge {
 		}
 		if (c.op !== "goal" && c.op !== "resume_paused_goal") return { refused: `unknown command ${c.op}` };
 		if (!ctx?.sessionModes) return { refused: "goal control needs OMP's TUI session modes" };
-		if (c.op === "resume_paused_goal" && (c.session !== ctx.sessionManager.getSessionId() || c.file !== this.file()
-			|| !idle || asyncPending(ctx) || ctx.sessionModes.getState().goal?.status !== "paused"))
+		if (c.op === "resume_paused_goal" && (!sameSession() || !idle || asyncPending(ctx) || ctx.sessionModes.getState().goal?.status !== "paused"))
 			return { refused: "the selected Tern goal is no longer idle and paused" };
 		const done = await ctx.sessionModes.set({ mode: "goal", action: c.op === "goal" ? c.action : "resume", objective: c.objective } as Parameters<typeof ctx.sessionModes.set>[0]);
 		return done?.ok === false ? { refused: `${done.code}: ${done.message}` } : this.facts(ctx);

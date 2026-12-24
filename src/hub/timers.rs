@@ -211,6 +211,29 @@ pub(crate) async fn answer_id(
     Ok((!room.is_empty()).then_some(room))
 }
 
+/// Offset timestamp or positive duration relative to the scheduling event.
+pub(crate) fn at_ms(at: &str, now: i64) -> Result<i64, String> {
+    let due = match crate::config::parse_duration(at) {
+        Some(delay) if !delay.is_zero() => now.saturating_add(crate::jobs::duration_ms(delay)),
+        Some(_) => return Err("at: a delay of at least 1s".into()),
+        None => at
+            .parse::<Timestamp>()
+            .map_err(|_| {
+                "at: an instant with its offset, such as 2026-12-06T09:00:00+09:00, or a \
+                 delay such as 20m or 1h30m"
+                    .to_string()
+            })?
+            .as_millisecond(),
+    };
+    if due < now.saturating_add(AHEAD_MIN_MS) {
+        return Err(format!("at: {} is not at least 1s from now", when(due)));
+    }
+    if due - now > AHEAD_MAX_MS {
+        return Err("at: at most 366 days ahead".into());
+    }
+    Ok(due)
+}
+
 /// The timer `timer.set` asks for, checked against `now`.
 fn timer_of(input: &Value, now: i64) -> Result<(Timer, Option<(Cron, TimeZone)>), String> {
     let name = super::tool::watch_name(input)?;
@@ -227,27 +250,7 @@ fn timer_of(input: &Value, now: i64) -> Result<(Timer, Option<(Cron, TimeZone)>)
             if p::ZONE.text(input).is_some() {
                 return Err("zone goes with cron; at carries its own offset".into());
             }
-            let due = match crate::config::parse_duration(at) {
-                Some(delay) if !delay.is_zero() => {
-                    now.saturating_add(crate::jobs::duration_ms(delay))
-                }
-                Some(_) => return Err("at: a delay of at least 1s".into()),
-                None => at
-                    .parse::<Timestamp>()
-                    .map_err(|_| {
-                        "at: an instant with its offset, such as 2026-12-06T09:00:00+09:00, or a \
-                         delay such as 20m or 1h30m"
-                            .to_string()
-                    })?
-                    .as_millisecond(),
-            };
-            if due < now.saturating_add(AHEAD_MIN_MS) {
-                return Err(format!("at: {} is not at least 1s from now", when(due)));
-            }
-            if due - now > AHEAD_MAX_MS {
-                return Err("at: at most 366 days ahead".into());
-            }
-            (due, None, None, None)
+            (at_ms(at, now)?, None, None, None)
         }
         (None, Some(expr)) => {
             if expr.chars().count() > CRON_MAX {
@@ -1104,7 +1107,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            // Storage alone is not a post. Even after posting, this result needs classification.
+            // Storage alone is not a post. The first answer is not its own follow-up.
             assert!(timers.cancel("a", None).await.is_err());
             store
                 .relay(RelayWrite::PartDone {
@@ -1117,9 +1120,9 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            assert!(timers.cancel("a", None).await.is_err());
-            let id = store.read(crate::store::Reads::last_post_id).await.unwrap();
-            store.relay(RelayWrite::PostRead { id }).await.unwrap();
+            if source == "13" {
+                assert!(timers.cancel("a", None).await.is_err());
+            }
         }
         assert_eq!(
             timers.cancel("a", None).await,

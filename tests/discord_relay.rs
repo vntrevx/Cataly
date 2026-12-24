@@ -22,6 +22,7 @@ mod fresh_restart;
 mod lane_questions;
 #[path = "discord_relay/migration.rs"]
 mod migration;
+#[cfg(feature = "phone")]
 #[path = "discord_relay/phone.rs"]
 mod phone;
 #[path = "discord_relay/proof.rs"]
@@ -1383,6 +1384,94 @@ fn a_lane_thread_keeps_the_leads_answer_in_the_channel() {
             .then_some(())
     });
     assert_eq!(requests(&hub).len(), 1, "the lead got only the request");
+    assert!(hub.stop().success());
+}
+
+/// The lead can cite a real request, not a stranger or the owner's attachment-only forward.
+/// Its tool must distinguish a queued change from the pin verified after the running turn.
+#[test]
+fn work_model_requires_owner_words_and_waits_for_the_running_turn() {
+    let fake = FakeDiscord::start();
+    let (mut hub, file, id) = lane_thread_to_lead(&fake, "800000000000000198", "", "", None);
+    desk_idle(&hub);
+    hub.fixture("omp", "hold", Some("unfinished calculation"));
+    hub.call(
+        "lane",
+        json!({"op":"send", "key":"w-3", "text":"unfinished calculation"}),
+    )
+    .unwrap();
+    in_file(&hub, &file, "unfinished calculation");
+    let status = || {
+        hub.call("lane", json!({"op":"status", "key":"w-3"}))
+            .unwrap()[0]
+            .take()
+    };
+    let before = hub.until(WAIT, || {
+        let row = status();
+        (row["agent"] == "working").then_some(row)
+    });
+
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let words = "w-3 작업은 그대로 두고 이번 턴이 끝나면 fake/backup:high로 바꿔 줘.";
+    fake.say(FakeDiscord::message(CH, id, OTHER, words));
+    let mut forward = FakeDiscord::message(CH, id + 1, OWNER, "");
+    forward["message_reference"] = json!({"type":1, "message_id":id.to_string(), "channel_id":CH});
+    forward["message_snapshots"] = json!([{"message":{"content":words}}]);
+    forward["attachments"] = json!([{"filename":"a.txt","url":"https://cdn.example/a","size":1}]);
+    fake.say(forward);
+    wait_handed(&hub, &(id + 1).to_string());
+    let owner = ask_tool_lead(&hub, &fake, id + 2, words);
+    hub.until(WAIT, || {
+        (handoff_state(&hub, &owner).as_deref() == Some("delivered")).then_some(())
+    });
+    let mut change = json!({"op":"work.model", "key":"w-3", "model":"fake/backup:high"});
+    for untrusted in [None, Some(id), Some(id + 1)] {
+        if let Some(message) = untrusted {
+            change["message"] = json!(format!("discord:{CH}/{message}"));
+        }
+        let (reply, error) = lead.tool(&change);
+        assert!(error, "accepted {change}: {reply}");
+        assert_eq!(status()["pending_model"], Value::Null);
+    }
+    change["message"] = json!(format!("[discord {CH}/{owner}]"));
+    let (reply, error) = lead.tool(&change);
+    assert!(!error && reply.contains("queued"), "{reply}");
+    let (reply, error) = lead.tool(&json!({"op":"work.status", "key":"w-3"}));
+    assert!(!error, "{reply}");
+    let rows: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(rows[0]["model"], "fake/primary");
+    assert_eq!(rows[0]["pending_model"], "fake/backup:high");
+    assert_eq!(rows[0]["pending_immediate"], false);
+    assert_eq!(rows[0]["agent"], "working");
+
+    hub.fixture("omp", "release", Some(""));
+    let after = hub.until(WAIT, || {
+        let row = status();
+        (row["model"] == "fake/backup" && row["agent"] == "idle").then_some(row)
+    });
+    assert_eq!(after["thinking"], "high");
+    assert_eq!(after["pending_model"], Value::Null);
+    assert_eq!(after["model_check"], Value::Null);
+    assert_eq!(after["session_id"], before["session_id"]);
+    assert_eq!(after["run_id"], before["run_id"]);
+    assert_eq!(aborts(&hub), 0);
+
+    let effort = ask_tool_lead(
+        &hub,
+        &fake,
+        id + 3,
+        "지금 모델은 그대로 두고 추론 강도만 low로 낮춰 줘.",
+    );
+    let (reply, error) = lead.tool(&json!({
+        "op":"work.model", "key":"w-3", "model":":low", "message":format!("discord:{CH}/{effort}")
+    }));
+    assert!(!error, "{reply}");
+    let adjusted = status();
+    assert_eq!(adjusted["live_model"], "fake/backup");
+    assert_eq!(adjusted["live_thinking"], "low");
+    assert_eq!(adjusted["thinking"], "low");
+    assert_eq!(adjusted["session_id"], before["session_id"]);
+    assert_eq!(aborts(&hub), 0);
     assert!(hub.stop().success());
 }
 
@@ -2929,33 +3018,44 @@ fn a_refused_thread_listing_token_stops_catch_up() {
     assert!(hub.stop().success());
 }
 
-/// DISC-IN req. 31 and 34: an invalid history page stops intake rather than being retried.
+/// An invalid page advances no cursor and does not stop the other channel.
 #[test]
-fn discord_stops_on_an_invalid_history_order() {
+fn discord_retries_invalid_history_only_in_the_affected_room() {
+    const SECOND: &str = "600000000000000007";
     let fake = FakeDiscord::start();
     let mut hub = relay_hub(&fake, &[], "");
+    fake.channel(SECOND, 0, None);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&config.replace(
+        &format!("channels = [\"{CH}\"]"),
+        &format!("channels = [\"{CH}\", \"{SECOND}\"]"),
+    ));
     let baseline = 800_000_000_000_000_780;
-    fake.put(FakeDiscord::message(CH, baseline, OTHER, "baseline"));
+    for channel in [CH, SECOND] {
+        fake.put(FakeDiscord::message(channel, baseline, OTHER, "baseline"));
+    }
     hub.start();
     ready(&hub);
     let message = FakeDiscord::message(CH, baseline + 1, OWNER, "queued history");
     fake.put(message.clone());
-    fake.put(message);
+    fake.put(message.clone());
+    fake.put(FakeDiscord::message(
+        SECOND,
+        baseline + 2,
+        OWNER,
+        "healthy room",
+    ));
     fake.gw(Gw::Op7);
-    let stopped = hub.until(Duration::from_secs(13), || {
-        let status = status(&hub);
-        (status["health"]["state"] == "stopped").then_some(status)
+    hub.until(WAIT, || {
+        (prompts_with(&hub, &["healthy room"]) == 1).then_some(())
     });
-    assert!(
-        stopped
-            .to_string()
-            .contains("history page was not strictly older")
-    );
-    assert!(
-        requests(&hub)
-            .iter()
-            .all(|text| !text.contains("queued history"))
-    );
+    assert_eq!(prompts_with(&hub, &["queued history"]), 0);
+    fake.remove(CH, &(baseline + 1).to_string());
+    fake.put(message);
+    hub.until(WAIT, || {
+        (prompts_with(&hub, &["queued history"]) == 1).then_some(())
+    });
+    assert_eq!(prompts_with(&hub, &["healthy room"]), 1);
     assert!(hub.stop().success());
 }
 
@@ -3044,6 +3144,85 @@ fn live_passes_do_not_skip_owner_messages_during_catch_up() {
         });
         assert!(hub.stop().success());
     }
+}
+
+/// DISC-IN req. 23, 29: a Gateway discovery during READY's listing is not a history read.
+/// A retry for the parent must not read the recovered thread again.
+#[test]
+fn a_thread_update_during_catch_up_cannot_skip_saved_history() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &[], "");
+    let thread = CATCH_UP_THREAD;
+    let baseline = CATCH_UP_POSITION;
+    fake.thread(thread, CH);
+    fake.put(FakeDiscord::message(
+        thread,
+        baseline,
+        OTHER,
+        "already read",
+    ));
+    hub.start();
+    ready(&hub);
+    assert!(hub.stop().success());
+
+    fake.put(FakeDiscord::message(
+        thread,
+        baseline + 1,
+        OWNER,
+        "missed request",
+    ));
+    let listing = format!("/guilds/{GUILD}/threads/active");
+    let lists = fake.calls("GET", &listing).len();
+    let release = fake.hold("GET", &listing);
+    let history = format!("/channels/{thread}/messages");
+    let reads = || {
+        fake.calls("GET", &history)
+            .iter()
+            .filter(|r| r.path == history)
+            .count()
+    };
+    let before = reads();
+    let parent = format!("/channels/{CH}/messages");
+    fake.fail_reads(&parent, 503);
+    hub.start();
+    fake.wait(WAIT, |f| {
+        (f.calls("GET", &listing).len() > lists).then_some(())
+    });
+    fake.gw(Gw::Dispatch(
+        "THREAD_UPDATE",
+        json!({"id": thread, "parent_id": CH, "thread_metadata": {"archived": false}}),
+    ));
+    fake.say(FakeDiscord::message(
+        thread,
+        baseline + 2,
+        OTHER,
+        "live pass",
+    ));
+    fake.say(FakeDiscord::message(
+        thread,
+        baseline + 3,
+        OWNER,
+        "live request",
+    ));
+    // Admission of the live owner proves the preceding update and pass were dispatched.
+    hub.until(WAIT, || (queued(&hub, baseline + 3) == 1).then_some(()));
+    release.send(()).unwrap();
+    hub.until(WAIT, || {
+        status(&hub)["health"]["last_error"]
+            .as_str()
+            .is_some_and(|e| e.starts_with("catch-up read:"))
+            .then_some(())
+    });
+    assert_eq!(reads(), before + 1);
+    fake.allow_reads(&parent);
+    ready(&hub);
+    hub.until(WAIT, || (queued(&hub, baseline + 3) == 0).then_some(()));
+    let asked = requests(&hub);
+    assert_eq!(asked.len(), 2, "{asked:?}");
+    assert!(asked[0].contains("missed request"));
+    assert!(asked[1].contains("live request"));
+    assert_eq!(reads(), before + 1, "only the parent needed a retry");
+    assert!(hub.stop().success());
 }
 
 /// Threads whose `THREAD_CREATE` has the hub's own writer fill, then free, the arrival queue.
@@ -5060,6 +5239,7 @@ fn an_unconfirmed_press_does_not_reopen_a_locally_answered_question() {
 }
 
 #[test]
+#[cfg(feature = "ops")]
 fn a_delayed_model_acknowledgement_applies_once_in_its_private_reply() {
     use std::os::unix::fs::PermissionsExt as _;
     use support::panel_models::{ModelPanel, original_path, submission_result, target_binding};
@@ -5743,6 +5923,25 @@ fn an_answer_with_an_id_is_a_follow_up_of_its_own() {
     let first = fired(&mut lead, "pills", &source);
     let second = fired(&mut lead, "pills2", &source);
     assert_ne!(first, second);
+    // 0.2.32 keyed progress by its own digest, without a progress marker. A retry
+    // must find that delivery, but it must not consume the final occurrence reply.
+    let old = ring::digest::digest(
+        &ring::digest::SHA256,
+        format!("\0occurrence-progress\0{first}").as_bytes(),
+    );
+    rusqlite::Connection::open(hub.state().join("cataly.db"))
+        .unwrap()
+        .execute(
+            "INSERT INTO outbox_parts (relay,room,source,idx,text,nonce,state,created_ms,updated_ms,destination) \
+             VALUES ('discord',?1,?2 || '~' || lower(hex(substr(?3,1,6))),0,'Checking','old','confirmed',?4,?4,?1)",
+            rusqlite::params![CH, source, old.as_ref(), jiff::Timestamp::now().as_millisecond()],
+        )
+        .unwrap();
+    let (said, error) = lead.tool(&json!({
+        "op": "answer", "message": format!("discord:{CH}/{source}"), "id": first,
+        "progress": true, "text": "Still checking."
+    }));
+    assert!(!error && said.contains("already posted"), "{said}");
     for (id, text) in [
         (&first, "time for the pills"),
         (&first, "time for the pills"),
@@ -5808,48 +6007,39 @@ fn promises(hub: &TestHub) -> Vec<(String, String)> {
         .unwrap()
 }
 
-/// An answer posted through the tool that promises a follow-up at a time and when work ends is
-/// watched from when it is posted; one that only tells the past is not.
+/// Words alone don't register a follow-up. Registration follows a confirmed receipt, once.
 #[test]
-fn an_answer_that_promises_a_follow_up_is_watched() {
+fn only_explicit_promises_on_confirmed_answers_are_watched() {
     let fake = FakeDiscord::start();
     let mut hub = tool_hub(&fake, &[]);
     hub.start();
     ready(&hub);
     let (mut lead, _) = LeadBridge::connect(&hub);
-    let plain = ask_tool_lead(&hub, &fake, 800_000_000_000_000_398, "how is it going");
-    let (said, error) = lead.tool(&json!({ "op": "answer",
-        "message": format!("discord:{CH}/{plain}"), "text": "It finished at 21:15." }));
-    assert!(!error, "{said}");
     let source = ask_with_thread(&fake, 800_000_000_000_000_399, "check it later");
     wait_handed(&hub, &source);
+    let register =
+        json!({ "op": "promise.set", "message": format!("discord:{CH}/{source}"), "at": "30m" });
+    let (said, error) = lead.tool(&register);
+    assert!(error, "{said}");
     let answer = json!({ "op": "answer",
         "message": format!("discord:{CH}/{source}"),
         "text": "I'll check it again in 30 minutes, and if it finishes before then I'll tell you." });
     let (said, error) = lead.tool(&answer);
     assert!(!error && said.contains("posted as its reply"), "{said}");
-    // Read beside the answer, not before it: wait for both promises, then nothing else is kept.
-    let kept = hub.until(WAIT, || {
-        let kept = promises(&hub);
-        (kept.len() >= 2).then_some(kept)
-    });
-    assert_eq!(
-        kept,
-        [
-            ("by".to_string(), source.clone()),
-            ("when".to_string(), source.clone())
-        ]
-    );
+    assert_eq!(promises(&hub), []);
+    for _ in 0..2 {
+        let (said, error) = lead.tool(&register);
+        assert!(!error, "{said}");
+    }
+    assert_eq!(promises(&hub), [("by".into(), source.clone())]);
     let registered = |message: &Value| {
         message["content"]
             .as_str()
             .is_some_and(|text| text.starts_with("약속이 등록되었습니다 · "))
     };
-    let notice = fake.wait(WAIT, |f| {
+    fake.wait(WAIT, |f| {
         f.bot_messages(&source).into_iter().find(registered)
     });
-    let text = notice["content"].as_str().unwrap();
-    assert!(text.contains(" / 작업 보고 또는 종료 시"), "{text}");
     assert!(
         !fake.bot_messages(CH).iter().any(registered),
         "the notice belongs in the answer's thread"
@@ -5863,10 +6053,11 @@ fn an_answer_that_promises_a_follow_up_is_watched() {
             .count(),
         1
     );
-    // The owner no longer needs them: Cataly ends the watch.
     let (said, error) = lead.tool(&json!({ "op": "promise.end",
         "message": format!("discord:{CH}/{source}") }));
-    assert!(!error && said.contains("2 watched"), "{said}");
+    assert!(!error && said.contains("1 watched"), "{said}");
+    let (said, error) = lead.tool(&register);
+    assert!(error, "{said}");
     assert_eq!(promises(&hub).len(), 0);
     assert!(hub.stop().success());
 }
@@ -5885,9 +6076,11 @@ fn each_due_repeat_posts_identical_text_once_in_the_promising_thread() {
         "op": "answer", "message": reference, "text": "I'll post an update every hour."
     }));
     assert!(!error, "{said}");
-    hub.until(WAIT, || {
-        (promises(&hub) == [("every".into(), source.clone())]).then_some(())
-    });
+    let (said, error) = lead.tool(&json!({
+        "op": "promise.set", "message": reference, "every": "1h"
+    }));
+    assert!(!error, "{said}");
+    assert_eq!(promises(&hub), [("every".into(), source.clone())]);
 
     // Bring each of the same watch's deadlines just past its grace window without waiting hours.
     // Do not answer either wake until both have arrived; a same-room answer postpones the watch.
@@ -5973,9 +6166,11 @@ fn a_promise_follow_up_stays_pending_when_its_private_thread_refuses_it() {
         "op": "answer", "message": reference, "text": "I'll check it in 30 minutes."
     }));
     assert!(!error, "{said}");
-    hub.until(WAIT, || {
-        (promises(&hub) == [("by".into(), source.clone())]).then_some(())
-    });
+    let (said, error) = lead.tool(&json!({
+        "op": "promise.set", "message": reference, "at": "30m"
+    }));
+    assert!(!error, "{said}");
+    assert_eq!(promises(&hub), [("by".into(), source.clone())]);
     // The asynchronous registration notice uses the same thread. Let it post before
     // scripting the two refusals, so it cannot consume one during the restart.
     fake.wait(WAIT, |f| {
@@ -7306,7 +7501,7 @@ fn discord_superkit_supports_watched_text_and_native_owner_interactions() {
     });
     assert_eq!(
         registration.body["options"][0]["choices"],
-        json!([{"name": "on", "value": "on"}, {"name": "off", "value": "off"}])
+        json!([{"name": "on", "value": "on"}, {"name": "off", "value": "off"}, {"name": "status", "value": "status"}])
     );
 
     let db = rusqlite::Connection::open_with_flags(
@@ -7334,7 +7529,7 @@ fn discord_superkit_supports_watched_text_and_native_owner_interactions() {
     assert_eq!(setting(), "off");
     let stranger = say(1, OTHER, "/superkit on");
     let invalid = say(2, OWNER, "/superkit invalid");
-    assert_eq!(bot_reply(&fake, invalid), "Usage: /superkit on|off");
+    assert_eq!(bot_reply(&fake, invalid), "Usage: /superkit on|off|status");
     assert_eq!(setting(), "off");
     assert!(
         fake.creates()
@@ -7373,10 +7568,15 @@ fn discord_superkit_supports_watched_text_and_native_owner_interactions() {
     );
     assert!(original("superkit-unwatched").contains("watched Discord room"));
     invoke(5, "superkit-help", CH, OWNER, json!([]));
-    assert_eq!(original("superkit-help"), "Usage: /superkit on|off");
+    assert_eq!(original("superkit-help"), "Usage: /superkit on|off|status");
     assert_eq!(setting(), "off");
     invoke(6, "superkit-on", CH, OWNER, on);
     assert!(original("superkit-on").contains("Superkit is on"));
+    let status = json!([{"name": "setting", "type": 3, "value": "status"}]);
+    invoke(7, "superkit-private", CH, OTHER, status.clone());
+    assert!(original("superkit-private").contains("Only the owner"));
+    invoke(8, "superkit-status", CH, OWNER, status);
+    assert!(original("superkit-status").contains("Superkit is on"));
     invoke(
         1,
         "superkit-older",

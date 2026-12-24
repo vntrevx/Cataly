@@ -289,7 +289,7 @@ fn telegram_superkit_commands_use_the_owner_gate_and_original_messages() {
 
     topic(102, 8, "/superkit@cataly_bot on");
     send(103, 7, "/superkit on extra");
-    assert_eq!(reply(103)["text"], "Usage: /superkit on|off");
+    assert_eq!(reply(103)["text"], "Usage: /superkit on|off|status");
     assert!(tg_replies_to(&tg, 102).is_empty(), "stranger was dropped");
     assert_eq!(superkit_setting(&hub), "off");
 
@@ -302,13 +302,28 @@ fn telegram_superkit_commands_use_the_owner_gate_and_original_messages() {
     assert_eq!(reply(105)["text"], "the answer");
     assert_eq!(superkit_setting(&hub), "off");
 
+    // A later status read must not outrank the setting command arriving next.
+    send(107, 7, "/superkit status");
+    assert!(
+        reply(107)["text"]
+            .as_str()
+            .unwrap()
+            .contains("Superkit is off")
+    );
     topic(106, 7, "/superkit@Cataly_Bot on");
     let result = reply(106);
     assert!(result["text"].as_str().unwrap().contains("Superkit is on"));
     assert_eq!(result["chat_id"], -100);
     assert_eq!(result["message_thread_id"], 5);
     assert_eq!(superkit_setting(&hub), "on");
-    for tag in ["7/100", "7/101", "-100:5/102", "7/103", "-100:5/106"] {
+    for tag in [
+        "7/100",
+        "7/101",
+        "-100:5/102",
+        "7/103",
+        "-100:5/106",
+        "7/107",
+    ] {
         assert_eq!(
             requests(&hub, &format!("[telegram {tag}]")),
             Vec::<String>::new()
@@ -333,12 +348,7 @@ fn telegram_superkit_text_and_caption_examples_do_not_authorize_controls() {
     assert_eq!(superkit_setting(&hub), "off");
 
     let (mut lead, _) = support::LeadBridge::connect(&hub);
-    let change = |id| {
-        json!({
-            "op": "superkit.set", "enabled": true, "message": format!("telegram:7/{id}")
-        })
-    };
-    let ask_on = "Please turn Superkit on for Cataly.";
+    let ask_on = "카탈리 슈퍼킷 켜 줘";
     for (id, text, entity, caption) in [
         (102, "/superkit on", "blockquote", false),
         (103, ask_on, "expandable_blockquote", false),
@@ -367,7 +377,9 @@ fn telegram_superkit_text_and_caption_examples_do_not_authorize_controls() {
                 .join("\n")
                 .contains(text)
         );
-        let (why, error) = lead.tool(&change(id));
+        let (why, error) = lead.tool(&json!({
+            "op": "guidance.apply", "message": format!("telegram:7/{id}")
+        }));
         assert!(error && why.contains("not an owner message"), "{why}");
         assert!(tg_replies_to(&tg, id).is_empty());
         assert_eq!(superkit_setting(&hub), "off");
@@ -379,12 +391,16 @@ fn telegram_superkit_text_and_caption_examples_do_not_authorize_controls() {
     own["entities"] = json!([{"type": "bold", "offset": 0, "length": 6}]);
     tg.push("message", own);
     relay_delivered(&hub, "telegram", "7", "109");
-    let (saved, error) = lead.tool(&change(109));
-    assert!(!error && saved.contains("Superkit is on"), "{saved}");
-    assert_eq!(superkit_setting(&hub), "on");
+    assert!(
+        requests(&hub, "[telegram 7/109]")
+            .join("\n")
+            .contains(ask_on)
+    );
+    assert_eq!(superkit_setting(&hub), "off");
     assert!(hub.stop().success());
 }
 
+#[cfg(feature = "phone")]
 #[test]
 fn telegram_phone_approval_requires_original_text_not_a_formatted_example() {
     let tg = FakeTelegram::start();
@@ -738,13 +754,17 @@ fn slack_superkit_supports_socket_commands_and_mentioned_text_for_the_owner() {
     assert!(native_reply(&other).contains("Only the owner"));
     let foreign = native("T0FOREIGN", fake_slack::OWNER, "103.1.hash", "on");
     let help = native(fake_slack::TEAM, fake_slack::OWNER, "104.1.hash", "");
-    assert_eq!(native_reply(&help), "Usage: /superkit on|off");
+    assert_eq!(native_reply(&help), "Usage: /superkit on|off|status");
+    let status = native(fake_slack::TEAM, fake_slack::OWNER, "105.1.hash", "status");
+    assert!(native_reply(&status).contains("Superkit is off"));
+    let private = native(fake_slack::TEAM, "U0OTHER", "106.1.hash", "status");
+    assert!(native_reply(&private).contains("Only the owner"));
     assert!(slack.acks().iter().any(|(id, _)| id == &foreign));
     assert!(slack.slash_reply(&foreign).is_none());
     assert_eq!(superkit_setting(&hub), "off");
 
     slack.use_current_clock();
-    let mention = format!("<@{}> /superkit on", fake_slack::ACCOUNT);
+    let mention = format!("\u{3000}<@{}> /superkit on", fake_slack::ACCOUNT);
     let member = slack.say(GEN, "U0OTHER", &mention, None);
     let reply = |ts: &str| slack.wait(WAIT, |f| slack_posts_in(f, GEN, ts).pop()).body;
     assert!(
@@ -793,7 +813,7 @@ fn relay_delivered(hub: &TestHub, relay: &str, room: &str, message: &str) {
 }
 
 #[test]
-fn slack_superkit_citations_require_the_owner_and_accept_the_bot_address() {
+fn slack_preserves_authenticated_owner_words_for_guidance_after_the_bot_address() {
     let slack = FakeSlack::start();
     let mut hub = relay_hub(
         None,
@@ -805,14 +825,14 @@ fn slack_superkit_citations_require_the_owner_and_accept_the_bot_address() {
     ready(&hub, &["slack"]);
     let (mut lead, _) = support::LeadBridge::connect(&hub);
 
-    let ask_off = "Please turn Superkit off for Cataly.";
+    let approval = "approve guidance missing 1";
     slack.use_current_clock();
-    let allowed = slack.say(DM, "U0OTHER", ask_off, None);
+    let allowed = slack.say(DM, "U0OTHER", approval, None);
     relay_delivered(&hub, "slack", DM, &allowed);
     assert_eq!(requests(&hub, &format!("[slack {DM}/{allowed}]")).len(), 1);
     let change = |room: &str, ts: &str| {
         json!({
-            "op": "superkit.set", "enabled": false, "message": format!("slack:{room}/{ts}")
+            "op": "guidance.apply", "message": format!("slack:{room}/{ts}")
         })
     };
     let (why, error) = lead.tool(&change(DM, &allowed));
@@ -822,27 +842,28 @@ fn slack_superkit_citations_require_the_owner_and_accept_the_bot_address() {
     let other_mention = slack.say(
         DM,
         fake_slack::OWNER,
-        &format!("<@U0OTHER> {ask_off}"),
+        &format!("<@U0OTHER> {approval}"),
         None,
     );
     relay_delivered(&hub, "slack", DM, &other_mention);
     let (why, error) = lead.tool(&change(DM, &other_mention));
-    assert!(
-        error && why.contains("addressed to another Slack user"),
-        "{why}"
-    );
+    assert!(error && why.contains("standalone approval"), "{why}");
 
     lead_idle(&hub);
-    let own = slack.say(
-        GEN,
-        fake_slack::OWNER,
-        &format!("<@{}> {ask_off}", fake_slack::ACCOUNT),
-        None,
-    );
+    // The address follows non-ASCII whitespace: strip it only in the control text, not the request.
+    let addressed = format!("\u{3000}<@{}> {approval}", fake_slack::ACCOUNT);
+    let own = slack.say(GEN, fake_slack::OWNER, &addressed, None);
     relay_delivered(&hub, "slack", GEN, &own);
-    let (saved, error) = lead.tool(&change(GEN, &own));
-    assert!(!error && saved.contains("Superkit is off"), "{saved}");
-    assert_eq!(superkit_setting(&hub), "off");
+    assert!(
+        requests(&hub, &format!("[slack {GEN}/{own}]"))
+            .iter()
+            .any(|text| text.contains(&addressed))
+    );
+    let (why, error) = lead.tool(&change(GEN, &own));
+    assert!(
+        error && why.contains("no current guidance proposal"),
+        "{why}"
+    );
     assert!(hub.stop().success());
 }
 
@@ -881,7 +902,7 @@ fn slack_superkit_edited_history_cannot_authorize_a_change() {
     assert_eq!(superkit_setting(&hub), "off");
     let (mut lead, _) = support::LeadBridge::connect(&hub);
     let (why, error) = lead.tool(&json!({
-        "op": "superkit.set", "enabled": true, "message": format!("slack:{DM}/{written}")
+        "op": "guidance.apply", "message": format!("slack:{DM}/{written}")
     }));
     assert!(error && why.contains("unedited hand-off"), "{why}");
     assert_eq!(superkit_setting(&hub), "off");
@@ -1168,7 +1189,7 @@ fn slack_threads_allowlist_acks_and_uploads() {
             .all(|s| !s.method.starts_with("upload/"))
     );
     assert!(slack.calls("files.completeUploadExternal").is_empty());
-    slack.set_upload_url("https://files.slack.com/upload/v1/ABC");
+    slack.set_upload_url("https://FILES.SLACK.COM/upload/v1/ABC?ticket=a%2Fb");
     let done = hub.json(&[
         "slack",
         "upload",
@@ -1186,6 +1207,9 @@ fn slack_threads_allowlist_acks_and_uploads() {
         .collect();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].bytes, "the report".len());
+    assert_eq!(sent[0].method, "upload/v1/ABC");
+    assert_eq!(sent[0].query, "ticket=a%2Fb");
+    assert_eq!(sent[0].auth, None);
     let complete = slack.calls("files.completeUploadExternal");
     assert_eq!(complete[0].body["channel_id"], GEN);
     assert_eq!(complete[0].body["thread_ts"], root.as_str());
@@ -1287,6 +1311,10 @@ fn slack_follow_up_with_the_parent_named_still_confirms_in_its_thread() {
         "op": "answer", "message": message, "room": GEN, "text": follow
     }));
     assert!(!error, "{said}");
+    let (said, error) = lead.tool(&json!({
+        "op": "promise.set", "message": message, "at": "30m"
+    }));
+    assert!(!error, "{said}");
     let notice = |post: &fake_slack::Seen| {
         post.body["text"]
             .as_str()
@@ -1314,7 +1342,7 @@ fn slack_posts_one_promise_confirmation_in_the_final_answers_thread() {
     let first = "I'll check in 30 minutes.";
     let last = "If it finishes before then, I'll update you.";
     let answer = format!("{first}\n{}\n{last}", "status ".repeat(700));
-    hub.fixture("omp", "answer.json", Some(&json!(answer).to_string()));
+    hub.tool_answers();
     hub.start();
     ready(&hub, &["slack"]);
     lead_idle(&hub);
@@ -1324,6 +1352,19 @@ fn slack_posts_one_promise_confirmation_in_the_final_answers_thread() {
         &format!("<@{}> check later", fake_slack::ACCOUNT),
         None,
     );
+    hub.until(WAIT, || {
+        (!requests(&hub, &format!("[slack {GEN}/{root}]")).is_empty()).then_some(())
+    });
+    let (mut lead, _) = support::LeadBridge::connect(&hub);
+    let message = format!("slack:{GEN}/{root}");
+    let (said, error) = lead.tool(&json!({
+        "op": "answer", "message": message, "text": answer
+    }));
+    assert!(!error, "{said}");
+    let (said, error) = lead.tool(&json!({
+        "op": "promise.set", "message": message, "at": "30m"
+    }));
+    assert!(!error, "{said}");
     let notice = |post: &fake_slack::Seen| {
         post.body["text"]
             .as_str()
@@ -1350,12 +1391,6 @@ fn slack_posts_one_promise_confirmation_in_the_final_answers_thread() {
     assert_eq!(registered.len(), 1, "{posts:?}");
     assert_eq!(registered[0].body["channel"], GEN);
     assert_eq!(registered[0].body["thread_ts"], root);
-    assert!(
-        registered[0].body["text"]
-            .as_str()
-            .unwrap()
-            .contains(" / 작업 보고 또는 종료 시")
-    );
     assert!(hub.stop().success());
 }
 
@@ -1450,9 +1485,11 @@ fn slack_retries_unadmitted(setup: &str, recover: &str, newer_first: bool) {
 
     // A top-level channel mention has no remembered thread or DM history to recover it.
     let ts = slack.ts();
+    // Envelope admission must not depend on decoding the app's arbitrary metadata payload.
     let event = json!({"type": "message", "channel": GEN, "channel_type": "channel",
         "user": fake_slack::OWNER, "text": format!("<@{}> keep this request", fake_slack::ACCOUNT),
-        "ts": ts});
+        "subtype": "file_share", "files": [{"id": "F1", "name": "notes", "size": 37}],
+        "metadata": {"event_type": "report", "event_payload": {"lines": [1, 2]}}, "ts": ts});
     let failed = slack.push(event.clone());
     let dropped = slack.push(json!({"type": "reaction_added"}));
     let acks = slack.wait(WAIT, |f| {
@@ -1514,7 +1551,9 @@ fn slack_retries_unadmitted(setup: &str, recover: &str, newer_first: bool) {
             .any(|(id, _)| id == &duplicate)
             .then_some(())
     });
-    assert_eq!(requests(&hub, &format!("[slack {GEN}/{ts}]")).len(), 1);
+    let delivered = requests(&hub, &format!("[slack {GEN}/{ts}]"));
+    assert_eq!(delivered.len(), 1);
+    assert!(delivered[0].contains("file F1 notes (37 bytes)"));
     assert!(hub.stop().success());
 }
 
@@ -2208,6 +2247,41 @@ fn telegram_retries_unsaved_updates_when_queue_is_full() {
 #[test]
 fn telegram_retries_unsaved_updates_after_store_error() {
     telegram_retries_unsaved_updates(false);
+}
+
+#[test]
+fn telegram_unknown_updates_do_not_hide_an_older_captioned_message() {
+    let tg = FakeTelegram::start();
+    let mut hub = relay_hub(Some(&tg), None, "");
+    tg.push("future_update", json!({"message_id": 11}));
+    tg.push(
+        "message",
+        json!({"message_id": 12, "chat": {"type": "channel", "id": 7}}),
+    );
+    tg.push(
+        "message",
+        json!({
+            "message_id": 13, "chat": FakeTelegram::dm(), "from": {"id": 7, "is_bot": false},
+            "voice": {"file_id": "clip", "file_size": 72}, "caption": "please transcribe this",
+            "reply_to_message": {"message_id": 3, "caption": "earlier recording"}
+        }),
+    );
+    let last = tg.push("future_update", json!({}));
+    hub.start();
+    ready(&hub, &["telegram"]);
+    tg.wait(WAIT, |f| tg_replies_to(f, 13).pop());
+    tg.wait(WAIT, |f| {
+        f.calls("getUpdates")
+            .into_iter()
+            .find(|p| p.body["offset"] == last + 1)
+    });
+    let asks = requests(&hub, "[telegram 7/13]");
+    assert_eq!(asks.len(), 1);
+    assert!(asks[0].contains("please transcribe this"));
+    assert!(asks[0].contains("voice clip (72 bytes)"));
+    assert!(asks[0].contains("replying to message 3: earlier recording"));
+    assert!(tg_replies_to(&tg, 12).is_empty());
+    assert!(hub.stop().success());
 }
 
 /// Check 1: the offset survives a restart and a replayed update is not handed off again.

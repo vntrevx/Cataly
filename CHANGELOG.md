@@ -2,6 +2,57 @@
 
 ## Unreleased
 
+- When a work session times out while resuming or reopening, Cataly retries the same conversation
+  without holding a launch slot between attempts. Status distinguishes recovery from a hold.
+- Ask a running work session which models are available, change by a unique short name, or change
+  just the reasoning level. An ambiguous name leaves the current turn untouched.
+- Ask Cataly to change a running work session's model without waiting or repeating the request.
+  It switches after the turn, or interrupts just that turn and continues the same work when you
+  explicitly ask for an immediate change (`cataly work model KEY provider/id --now`). Status
+  separates a queued selection from the verified live model.
+- Hosted sessions no longer start a language server for each session or file write.
+  This avoids loading the same workspace in several lanes just to save files. Automatic
+  LSP diagnostics and formatting are off in hosted sessions; explicit LSP tools remain available
+  when enabled in OMP.
+- Explicit Rust analysis no longer warms the whole workspace by default. Hosted language
+  servers release idle memory sooner, and Linux limits the default Rust analyzer's own
+  allocations without imposing a memory limit on chat or work sessions.
+- Messenger requests reuse open connections. Tern status and health fall back to plain
+  text when the terminal does not support the requested display.
+- Choose Core for chat, work sessions and jobs without Discord voice, carrier calls or the
+  live Discord panel. Reinstalling with the scripts or Windows Setup keeps the installed
+  edition unless you select another. npm and Bun install Full.
+- If an update already installed the requested files but the hub still runs an older version,
+  `cataly update` finishes the restart without downloading the same release again.
+- Follow-ups now require a confirmed answer and `promise.set` with a deadline, interval or
+  work key. Existing watches continue. Unread answers from 0.2.32 are processed once, locally,
+  without a judge. New answers are not reclassified on rollback. `promise_jev` is ignored.
+- Only the owner's `/superkit on` and `/superkit off` change managed Superkit. Use
+  `/superkit status` to check it without changing the next session.
+
+- Work sessions recover independently even during slow startups. An exit while saving a session
+  is no longer missed. Stopping an automatic restart and pending reopen notes survive hub restarts.
+- A hub restart while recording a finished command no longer produces duplicate job events.
+- Status, health and update notices share the recorded reason for a held conversation. A change
+  to the wording of a prompt or log no longer decides Windows setup choices or update outcomes.
+- Workflow discovery no longer depends on looking up the starting model in OMP's catalog.
+
+- A failing task restarts on its own instead of taking the hub down. On Windows, repeated crashes
+  slow down restarts without disabling the service. Intentional restarts do not count as crashes.
+- A slow recovery no longer gives up after five retries or five minutes. Once the previous OMP
+  is confirmed gone, Cataly retries the same conversation. A work session waiting to retry no
+  longer holds up the others.
+- An unexpectedly exited local headless work session can resume on its own transcript. Temporary
+  lease-check failures never authorize a second copy. Switching Tern chats no longer blocks new
+  input behind an unconfirmed message in the previous chat.
+- Discord retries a malformed history page in that room alone. A channel-specific rate limit no
+  longer pauses unrelated channels. In Tern, `cataly status` and `cataly health` show native cards;
+  pipes and JSON output are unchanged.
+- An old answer expiring or a temporary archive write failure no longer permanently blocks new
+  tool calls. A repeated call ID never silently runs the tool again. After a voice
+  setup timeout, leave and rejoin to try again; audio never automatically retries a paid session.
+- Lane records still read older saves but no longer write fields needed only by 0.2.12 or earlier.
+
 - After a restart, local work sessions wait for OMP and the bridge to be ready, then resume on
   their original conversations. A missing goal no longer blocks recovery or marks a live session lost.
 - Reloading a missing or blank config keeps the current settings and message intake running.
@@ -11,8 +62,8 @@
   An outgoing call can share the incoming line even while it is connecting.
 - Discord recovers missed messages in known rooms even when the active thread list is
   temporarily unavailable. Each room still receives its messages in order.
-- After an unexpected stop, Cataly checks once whether OMP is still using the conversation.
-  A timed-out check can still be retried once; an uncertain result never starts a copy.
+- After an unexpected stop, Cataly checks whether OMP is still using the conversation.
+  An uncertain result defers automatic recovery; it never starts a copy.
 - Look-only work sessions can finish without committing or pushing the folder's changes.
   Required checks still run, and closing never discards unsent work.
 - Long chats can take new messages while waiting for background work. Cataly keeps that work

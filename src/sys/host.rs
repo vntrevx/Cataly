@@ -186,6 +186,22 @@ fn limit_value(text: &str) -> Option<u64> {
     parse_cgroup_limit(text).filter(|n| *n < V1_UNLIMITED)
 }
 
+#[cfg(target_os = "linux")]
+fn memory_cgroup(text: &str) -> Option<(&'static Path, &str, bool)> {
+    if let Some(rel) = parse_cgroup_path(text) {
+        return Some((Path::new("/sys/fs/cgroup"), rel, true));
+    }
+    text.lines().find_map(|line| {
+        let mut parts = line.splitn(3, ':');
+        let (_, controllers, rel) = (parts.next()?, parts.next()?, parts.next()?);
+        controllers.split(',').any(|c| c == "memory").then_some((
+            Path::new("/sys/fs/cgroup/memory"),
+            rel,
+            false,
+        ))
+    })
+}
+
 /// Container memory headroom in per cent: the smallest over every visible cgroup level, hard and
 /// soft (high) limits alike. `Ok(None)` when no limit applies; an error when a path contains `..`
 /// or a control file cannot be read. Linux only: cgroups do not exist elsewhere.
@@ -193,24 +209,13 @@ fn limit_value(text: &str) -> Option<u64> {
 pub(crate) fn headroom() -> Result<Option<f64>, HostError> {
     let text = std::fs::read_to_string("/proc/self/cgroup")
         .map_err(|e| HostError::Read(format!("/proc/self/cgroup: {e}")))?;
-    let (root, rel, v2) = match parse_cgroup_path(&text) {
-        Some(rel) => ("/sys/fs/cgroup".to_string(), rel.to_string(), true),
-        None => match text.lines().find_map(|l| {
-            let mut parts = l.splitn(3, ':');
-            let (_, controllers, path) = (parts.next()?, parts.next()?, parts.next()?);
-            controllers
-                .split(',')
-                .any(|c| c == "memory")
-                .then(|| path.to_string())
-        }) {
-            Some(rel) => ("/sys/fs/cgroup/memory".to_string(), rel, false),
-            None => return Ok(None),
-        },
+    let Some((root, rel, v2)) = memory_cgroup(&text) else {
+        return Ok(None);
     };
     if rel.split('/').any(|p| p == "..") {
         return Err(HostError::Parse("cgroup path"));
     }
-    cgroup_headroom(Path::new(&root), &rel, v2)
+    cgroup_headroom(root, rel, v2)
 }
 
 #[cfg(target_os = "linux")]
@@ -267,16 +272,19 @@ pub(crate) fn parse_ps_rss(text: &str) -> Result<u64, HostError> {
 #[cfg(target_os = "linux")]
 mod platform {
     use super::{
-        HostError, Load, Memory, cores, parse_cgroup_limit, parse_cgroup_path, parse_loadavg,
-        parse_meminfo,
+        HostError, Load, Memory, cores, limit_value, memory_cgroup, parse_loadavg, parse_meminfo,
     };
-    use std::path::PathBuf;
 
     fn read(path: &str) -> Result<String, HostError> {
         std::fs::read_to_string(path).map_err(|e| HostError::Read(format!("{path}: {e}")))
     }
 
     pub(crate) async fn memory() -> Result<Memory, HostError> {
+        memory_now()
+    }
+
+    /// Linux memory sampling needs no subprocess or asynchronous runtime.
+    pub(crate) fn memory_now() -> Result<Memory, HostError> {
         let (total, available) = parse_meminfo(&read("/proc/meminfo")?)?;
         let mut memory = Memory {
             total,
@@ -284,23 +292,27 @@ mod platform {
             ..Memory::default()
         };
         if let Ok(text) = read("/proc/self/cgroup")
-            && let Some(rel) = parse_cgroup_path(&text)
+            && let Some((root, rel, v2)) = memory_cgroup(&text)
+            && !rel.split('/').any(|p| p == "..")
         {
-            let own = PathBuf::from("/sys/fs/cgroup").join(rel.trim_start_matches('/'));
-            memory.cgroup_used = std::fs::read_to_string(own.join("memory.current"))
+            let (usage, ceiling) = if v2 {
+                ("memory.current", "memory.max")
+            } else {
+                ("memory.usage_in_bytes", "memory.limit_in_bytes")
+            };
+            let own = root.join(rel.trim_start_matches('/'));
+            memory.cgroup_used = std::fs::read_to_string(own.join(usage))
                 .ok()
                 .and_then(|t| t.trim().parse().ok());
-            let mut dir = Some(own.as_path());
-            while let Some(d) = dir.filter(|d| d.starts_with("/sys/fs/cgroup")) {
-                if let Some(limit) = std::fs::read_to_string(d.join("memory.max"))
+            for d in own.ancestors().take_while(|d| d.starts_with(root)) {
+                if let Some(limit) = std::fs::read_to_string(d.join(ceiling))
                     .ok()
                     .as_deref()
-                    .and_then(parse_cgroup_limit)
+                    .and_then(limit_value)
                 {
                     memory.cgroup_limit =
                         Some(memory.cgroup_limit.map_or(limit, |l: u64| l.min(limit)));
                 }
-                dir = d.parent();
             }
         }
         Ok(memory)
@@ -449,6 +461,8 @@ mod platform {
 #[cfg(windows)]
 #[path = "host_windows.rs"]
 mod platform;
+#[cfg(target_os = "linux")]
+pub(crate) use platform::memory_now;
 #[cfg(windows)]
 pub(crate) use platform::{cpu, disk};
 pub(crate) use platform::{memory, process_memory};

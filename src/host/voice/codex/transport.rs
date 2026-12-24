@@ -51,10 +51,9 @@ pub(super) async fn connect(
         .max_message_size(Some(WIRE_CAP))
         .max_frame_size(Some(WIRE_CAP));
     let (control, _) = timeout(Duration::from_secs(8), async {
-        let io = http::connect(true, CONTROL_HOST, 443)
+        let io: Box<dyn Io> = http::connect(true, CONTROL_HOST, 443)
             .await
             .map_err(|_| ())?;
-        let io: Box<dyn Io> = Box::new(io);
         tokio_tungstenite::client_async_with_config(request, io, Some(config))
             .await
             .map_err(|_| ())

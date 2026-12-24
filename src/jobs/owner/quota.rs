@@ -51,7 +51,7 @@ pub(super) async fn tick(t: &mut Tick<'_>, q: &Quota) -> Result<(), String> {
     // deadline bounds this wait.
     t.ctx.omp.first_probe().await;
     let omp = t.ctx.omp.path();
-    let resting = t.scheduled && t.ctx.ops.resting().await;
+    let resting = t.scheduled && t.ctx.resting().await;
     let every = t.job.trigger.every().unwrap_or_default();
     let read = t
         .ctx

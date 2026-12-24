@@ -38,6 +38,10 @@ use crate::sys::fs::read_private;
 use crate::sys::install::Layout;
 use crate::sys::paths::Paths;
 
+#[path = "windows_onboarding/prompt.rs"]
+pub(super) mod prompt;
+use prompt::{Choice, Field, Label, Prompt, Title};
+
 /// The settings setup writes straight from their flags: (section, key, flag).
 const MANAGED: [(&str, &str, &str); 11] = [
     ("hub", "log_level", "--log-level"),
@@ -142,11 +146,24 @@ impl Terminal {
     }
 
     /// One answer, trimmed; `None` when stdin closed or no answer came in time.
-    pub(super) fn ask(&self, question: &str) -> Option<String> {
+    pub(super) fn ask(&self, prompt: Prompt<&str>, question: &str) -> Option<String> {
         #[cfg(windows)]
         if self.wizard.is_some() {
-            return self.wizard_input('P', question);
+            out::wizard_record('Q', &prompt).ok()?;
+            return self
+                .lines
+                .recv_timeout(ANSWER_WAIT)
+                .ok()
+                .map(|line| line.trim().to_string());
         }
+        if matches!(prompt, Prompt::Secret(_)) {
+            self.hidden(question)
+        } else {
+            self.console(question)
+        }
+    }
+
+    fn console(&self, question: &str) -> Option<String> {
         out::prompt(&format!("{question} "));
         #[cfg(windows)]
         let answer = self
@@ -162,17 +179,30 @@ impl Terminal {
         answer.map(|a| a.trim().to_string())
     }
 
-    #[cfg(windows)]
-    fn wizard_input(&self, kind: char, question: &str) -> Option<String> {
-        out::wizard_frame(kind, question).ok()?;
-        self.lines
-            .recv_timeout(ANSWER_WAIT)
-            .ok()
-            .map(|line| line.trim().to_string())
+    pub(super) fn menu<T: serde::Serialize + AsRef<str>>(
+        &self,
+        title: Title,
+        selected: Option<usize>,
+        choices: &[Choice<T>],
+        question: &str,
+    ) -> Option<String> {
+        if !out::wizard_active() {
+            return self.console(question);
+        }
+        for choice in choices {
+            out::wizard_record('O', choice).ok()?;
+        }
+        self.ask(Prompt::Menu { title, selected }, question)
+            .filter(|reply| choices.iter().any(|choice| choice.1.as_ref() == reply))
     }
 
-    fn yes(&self, question: &str) -> bool {
-        match self.ask(&format!("{question} [Y/n]")).as_deref() {
+    fn confirm_apply(&self) -> bool {
+        let prompt = Prompt::Apply {
+            yes: "yes",
+            no: "no",
+        };
+        match self.ask(prompt, "Apply these changes? [Y/n]").as_deref() {
+            Some(answer) if out::wizard_active() => answer == "yes",
             Some("") => true,
             Some(a) => matches!(a.to_ascii_lowercase().as_str(), "y" | "yes"),
             None => false,
@@ -187,29 +217,20 @@ impl Terminal {
         default: Option<&str>,
         login: impl FnOnce() -> Result<Vec<String>, Failure>,
     ) -> Result<String, Failure> {
-        let default = default.filter(|id| models.iter().any(|model| model == id));
-        let mut providers = std::collections::BTreeSet::new();
-        for model in &models {
-            if let Some((provider, _)) = model.split_once('/')
-                && providers.insert(provider)
-            {
-                #[cfg(windows)]
-                out::wizard_frame('M', model).map_err(|e| Failure::Refused(e.to_string()))?;
-            }
-        }
-        let question = if let Some(saved) = saved {
-            format!("Current chat: {saved}")
-        } else {
-            format!("OMP chat: {}", default.unwrap_or_default())
-        };
+        let (title, selected, choices) = chat_choices(&models, saved, default);
         let cancelled = || Failure::Refused("Chat setup cancelled.".into());
-        let answer = self.ask(&question).ok_or_else(cancelled)?;
-        match answer.as_str() {
-            "keep" => return saved.map(str::to_owned).ok_or_else(cancelled),
-            "default" => return default.map(str::to_owned).ok_or_else(cancelled),
-            "skip" if saved.is_none() => return Ok(String::new()),
-            "manual" => return self.choose_model(&[]),
-            "login" => {
+        let answer = self
+            .menu(title, selected, &choices, "Chat account:")
+            .ok_or_else(cancelled)?;
+        let Choice(label, _) = choices
+            .into_iter()
+            .find(|choice| choice.1 == answer)
+            .ok_or_else(cancelled)?;
+        match label {
+            Label::KeepChat(model) | Label::DefaultChat(model) => return Ok(model),
+            Label::PanelOnly | Label::LeaveOff => return Ok(String::new()),
+            Label::Manual => return self.choose_model(&[]),
+            Label::Login => {
                 models = login()?;
                 models.retain(|id| id.starts_with("openai-codex/"));
                 if models.is_empty() {
@@ -218,54 +239,56 @@ impl Terminal {
                     ));
                 }
             }
-            _ => {
-                let provider = answer
-                    .strip_prefix("provider:")
-                    .filter(|name| providers.contains(name))
-                    .ok_or_else(cancelled)?;
+            Label::Provider(provider) => {
                 models.retain(|id| id.split_once('/').is_some_and(|(p, _)| p == provider));
             }
+            _ => return Err(cancelled()),
         }
         self.choose_model(&models)
     }
 
     fn choose_model(&self, models: &[String]) -> Result<String, Failure> {
-        // A native list scrolls. Only a text terminal needs numbered pages.
-        let page = if out::wizard_active() {
-            models.len().max(1)
-        } else {
-            10
-        };
+        let cancelled = || Failure::Refused("Model selection cancelled.".into());
+        if models.is_empty() {
+            return self
+                .ask(
+                    Prompt::Field(Field::ChatModel),
+                    "Enter a chat model (provider/id) or leave blank to skip:",
+                )
+                .ok_or_else(cancelled);
+        }
+        if out::wizard_active() {
+            // Stream the catalog without allocating another list of model names.
+            for model in models {
+                out::wizard_record('O', &Choice(Label::Model, model))
+                    .map_err(|err| Failure::Refused(err.to_string()))?;
+            }
+            let prompt = Prompt::Menu {
+                title: Title::Model,
+                selected: (models.len() == 1).then_some(0),
+            };
+            let answer = self.ask(prompt, "Chat model:").ok_or_else(cancelled)?;
+            if !models.contains(&answer) {
+                return Err(Failure::Refused(
+                    "Choose a model from the selected OMP account.".into(),
+                ));
+            }
+            return Ok(answer);
+        }
+        // Only a text terminal needs numbered pages.
+        let page = 10;
         let mut start = 0;
         loop {
             for (i, model) in models.iter().enumerate().skip(start).take(page) {
-                #[cfg(windows)]
-                if self.wizard.is_some() && std::env::var_os("CATALY_SETUP_MODEL_LIST").is_some() {
-                    out::wizard_frame('M', model).map_err(|e| Failure::Refused(e.to_string()))?;
-                }
-                if !out::wizard_active() {
-                    out::line(&format!("{}. {model}", i + 1));
-                }
+                out::line(&format!("{}. {model}", i + 1));
             }
-            let prompt = if models.is_empty() {
-                "Enter a chat model (provider/id) or leave blank to skip:"
-            } else if models.len() <= page {
-                "Chat model: number or provider/id. Leave blank for panel only:"
+            let prompt = if models.len() <= page {
+                "Chat model: number or provider/id. Leave blank for no chat:"
             } else {
-                "Chat model: number or provider/id. N/P: next/previous. Blank: panel only."
+                "Chat model: number or provider/id. N/P: next/previous. Blank: no chat."
             };
-            let answer = self
-                .ask(prompt)
-                .ok_or_else(|| Failure::Refused("Model selection cancelled.".into()))?;
-            if models.is_empty() || answer.is_empty() {
-                return Ok(answer);
-            }
-            if model_selector(&answer) {
-                if out::wizard_active() && !models.contains(&answer) {
-                    return Err(Failure::Refused(
-                        "Choose a model from the selected OMP account.".into(),
-                    ));
-                }
+            let answer = self.console(prompt).ok_or_else(cancelled)?;
+            if answer.is_empty() || model_selector(&answer) {
                 return Ok(answer);
             }
             if answer.eq_ignore_ascii_case("n") && start + page < models.len() {
@@ -287,21 +310,21 @@ impl Terminal {
     /// One answer typed without echo. `None` also when echo cannot be turned off: then nothing is
     /// asked, so a token never shows on the screen.
     #[cfg(unix)]
-    pub(super) fn hidden(&self, question: &str) -> Option<String> {
+    fn hidden(&self, question: &str) -> Option<String> {
         use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
         let stdin = std::io::stdin();
         let saved = tcgetattr(&stdin).ok()?;
         let mut quiet = saved.clone();
         quiet.local_modes.remove(LocalModes::ECHO);
         tcsetattr(&stdin, OptionalActions::Now, &quiet).ok()?;
-        let answer = self.ask(question);
+        let answer = self.console(question);
         let _ = tcsetattr(&stdin, OptionalActions::Now, &saved);
         out::line("");
         answer
     }
 
     #[cfg(windows)]
-    pub(super) fn hidden(&self, question: &str) -> Option<String> {
+    fn hidden(&self, question: &str) -> Option<String> {
         use winsafe::HSTD;
         use winsafe::co::{CONSOLE, STD_HANDLE};
 
@@ -312,10 +335,6 @@ impl Terminal {
             }
         }
 
-        if self.wizard.is_some() {
-            return self.wizard_input('S', question);
-        }
-
         // GetStdHandle borrows the process's stdin; closing it here affects the reader too.
         let stdin = HSTD::GetStdHandle(STD_HANDLE::INPUT).ok()?.leak();
         let mode = stdin.GetConsoleMode().ok()?;
@@ -323,11 +342,53 @@ impl Terminal {
             .SetConsoleMode(mode ^ (mode & CONSOLE::ENABLE_ECHO_INPUT))
             .ok()?;
         let restore = Restore(stdin, mode);
-        let answer = self.ask(question);
+        let answer = self.console(question);
         drop(restore);
         out::line("");
         answer
     }
+}
+
+/// Offer and authorize from the same list. Selecting an account is never implicit.
+fn chat_choices(
+    models: &[String],
+    saved: Option<&str>,
+    default: Option<&str>,
+) -> (Title, Option<usize>, Vec<Choice<String>>) {
+    let mut choices = Vec::new();
+    if let Some(model) = saved {
+        choices.push(Choice(Label::KeepChat(model.into()), "keep".into()));
+    } else if let Some(model) = default.filter(|id| models.iter().any(|model| model == id)) {
+        choices.push(Choice(Label::DefaultChat(model.into()), "default".into()));
+    }
+    let mut providers = std::collections::BTreeSet::new();
+    for model in models {
+        if let Some((provider, _)) = model.split_once('/')
+            && providers.insert(provider)
+        {
+            choices.push(Choice(
+                Label::Provider(provider.into()),
+                format!("provider:{provider}"),
+            ));
+        }
+    }
+    let title = if choices.is_empty() {
+        Title::NoAccounts
+    } else {
+        Title::Chat
+    };
+    let selected = (!matches!(choices.first(), Some(Choice(Label::Provider(_), _)))).then_some(0);
+    choices.push(Choice(Label::Login, "login".into()));
+    choices.push(Choice(Label::Manual, "manual".into()));
+    if saved.is_none() {
+        let skip = if cfg!(feature = "ops") {
+            Label::PanelOnly
+        } else {
+            Label::LeaveOff
+        };
+        choices.push(Choice(skip, "skip".into()));
+    }
+    (title, selected, choices)
 }
 
 /// Why a managed token path, owner, room or Cataly chat value is not valid, if it is not.
@@ -706,7 +767,7 @@ pub(super) fn run_setup(
     if !as_json {
         print_summary(paths, &decided.items, creating, pending);
     }
-    let go = pending && (p.flag("--yes") || term.is_some_and(|t| t.yes("Apply these changes?")));
+    let go = pending && (p.flag("--yes") || term.is_some_and(Terminal::confirm_apply));
     let mut notes = Vec::new();
     if go {
         file::check_unchanged(&paths.config_file, &before).map_err(Failure::Refused)?;
@@ -999,7 +1060,7 @@ fn lead(
     } else if wizard.is_some() {
         items.push(Item::new(
             "Cataly",
-            "Panel only. Messages will wait for a chat model.",
+            "Chat is off. Messages will wait for a chat model.",
             false,
         ));
     } else if let Some(model) = offered {
@@ -1542,6 +1603,64 @@ mod tests {
             "fake/primary"
         );
         assert_eq!(choose(&chosen, &["keep"]).ok(), Some(chosen));
+    }
+
+    #[test]
+    fn wizard_offers_only_applicable_account_actions() {
+        let models = ["a/one", "a/two", "b/one"].map(String::from);
+        let offered = |saved, default| {
+            let (title, selected, choices) = chat_choices(&models, saved, default);
+            assert!(matches!(title, Title::Chat));
+            (
+                selected,
+                choices
+                    .into_iter()
+                    .map(|choice| choice.1)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let (selected, choices) = offered(Some("custom/saved"), Some("a/one"));
+        assert_eq!(selected, Some(0));
+        assert_eq!(
+            choices,
+            ["keep", "provider:a", "provider:b", "login", "manual"]
+        );
+        let (selected, choices) = offered(None, Some("a/two"));
+        assert_eq!(selected, Some(0));
+        assert_eq!(
+            choices,
+            [
+                "default",
+                "provider:a",
+                "provider:b",
+                "login",
+                "manual",
+                "skip"
+            ]
+        );
+        let (selected, choices) = offered(None, Some("a/missing"));
+        assert_eq!(selected, None);
+        assert_eq!(
+            choices,
+            ["provider:a", "provider:b", "login", "manual", "skip"]
+        );
+        let (title, selected, choices) = chat_choices(&[], None, None);
+        assert!(matches!(title, Title::NoAccounts));
+        assert_eq!(selected, Some(0));
+        let [
+            Choice(Label::Login, _),
+            Choice(Label::Manual, _),
+            Choice(skip, reply),
+        ] = choices.as_slice()
+        else {
+            panic!("expected sign-in, manual entry and a way to leave chat off");
+        };
+        assert_eq!(reply, "skip");
+        if cfg!(feature = "ops") {
+            assert!(matches!(skip, Label::PanelOnly));
+        } else {
+            assert!(matches!(skip, Label::LeaveOff));
+        }
     }
 
     #[cfg(unix)]

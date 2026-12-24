@@ -1,15 +1,15 @@
-//! Recovery episodes are independent of the attempt log and never roll their deadline forward.
-//!
-//! An automatic start, wake or restart continues an episode only while it is live: active, with its
-//! window open. An episode that ended `bound`, or whose window closed, is no longer anyone's
-//! recovery; the next automatic start begins a fresh one. A `held` or `cancelled` episode is the
-//! target's hold and stays until the owner's explicit retry replaces it.
+//! A recovery retains its identity through idle gaps. Only the retry clock ages out.
+//! A completed binding or explicit owner request starts a different recovery.
 
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Serialize;
 
 use super::{HostDone, Reads};
-use crate::host::startup::{EPISODE_BUDGET, RETRY_DELAYS, STARTUP_BUDGET, STARTUP_CLEANUP_BUDGET};
+use crate::host::lead::notice::{Cause, Hold};
+use crate::sys::backoff::Backoff;
+
+// Age out abandoned retry counters, not live sessions or explicit holds.
+const RECOVERY_IDLE: std::time::Duration = std::time::Duration::from_mins(5);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct Episode {
@@ -21,6 +21,8 @@ pub(crate) struct Episode {
     pub(crate) next_ms: Option<i64>,
     pub(crate) state: String,
     pub(crate) detail: Option<String>,
+    #[serde(skip)]
+    pub(crate) cause: Option<Cause>,
 }
 
 /// How a start meets the target's recorded episode.
@@ -28,24 +30,9 @@ pub(crate) struct Episode {
 pub(crate) enum Begin {
     /// The owner's explicit retry or reopen: always a fresh episode.
     Reset,
-    /// An automatic start, wake or restart: the live episode, else a fresh one. A held or
-    /// cancelled episode stays.
+    /// Automatic resume. Inactivity resets the delay, not the owner of an active request.
     Renew,
-    /// Inside one attempt: the recorded episode even past its window. Only an ended (`bound`) one
-    /// is replaced, as by every mode.
-    Continue,
 }
-
-impl Begin {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Reset => "reset",
-            Self::Renew => "renew",
-            Self::Continue => "continue",
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(crate) enum Change {
     Begin {
@@ -69,7 +56,7 @@ fn millis(duration: std::time::Duration) -> i64 {
 }
 
 pub(super) fn write(tx: &Transaction<'_>, change: &Change, now: i64) -> rusqlite::Result<HostDone> {
-    let target = match change {
+    match change {
         Change::Begin {
             target,
             session_id,
@@ -77,11 +64,12 @@ pub(super) fn write(tx: &Transaction<'_>, change: &Change, now: i64) -> rusqlite
         } => {
             tx.execute(
                 "INSERT INTO startup_episodes(target, session_id, started_ms, deadline_ms, state) VALUES (?1, ?2, ?3, ?4, 'active') \
-                 ON CONFLICT(target) DO UPDATE SET session_id = excluded.session_id, started_ms = excluded.started_ms, deadline_ms = excluded.deadline_ms, \
-                 state = 'active', retries = 0, next_ms = NULL, detail = NULL WHERE ?5 = 'reset' OR startup_episodes.state = 'bound' \
-                 OR (?5 = 'renew' AND startup_episodes.state = 'active' AND startup_episodes.deadline_ms <= ?3)",
-                params![target, session_id, now, now.saturating_add(millis(EPISODE_BUDGET)), mode.as_str()])?;
-            target
+                 ON CONFLICT(target) DO UPDATE SET session_id = excluded.session_id, \
+                 started_ms = CASE WHEN NOT ?5 AND startup_episodes.state = 'active' AND startup_episodes.session_id = excluded.session_id \
+                     THEN startup_episodes.started_ms ELSE excluded.started_ms END, deadline_ms = excluded.deadline_ms, \
+                 state = 'active', retries = 0, next_ms = NULL, detail = NULL WHERE ?5 OR startup_episodes.state = 'bound' \
+                 OR (startup_episodes.state = 'active' AND startup_episodes.deadline_ms <= ?3)",
+                params![target, session_id, now, now.saturating_add(millis(RECOVERY_IDLE)), *mode == Begin::Reset])?;
         }
         Change::Retry { target, detail } => {
             let count: u32 = tx.query_row(
@@ -89,36 +77,69 @@ pub(super) fn write(tx: &Transaction<'_>, change: &Change, now: i64) -> rusqlite
                 [target],
                 |r| r.get(0),
             )?;
-            let delay = RETRY_DELAYS
-                .get(usize::try_from(count).unwrap_or(usize::MAX))
-                .copied();
-            let next = delay.map(|d| now.saturating_add(millis(d)));
-            let reserve = millis(STARTUP_BUDGET + STARTUP_CLEANUP_BUDGET);
+            let delay = Backoff::new(
+                std::time::Duration::from_secs(1),
+                std::time::Duration::from_mins(1),
+            )
+            .delay_at(count);
+            let next = now.saturating_add(millis(delay));
             tx.execute(
-                "UPDATE startup_episodes SET retries = CASE WHEN ?2 IS NOT NULL AND ?2 + ?3 <= deadline_ms AND state = 'active' THEN retries + 1 ELSE retries END, \
-                 next_ms = CASE WHEN ?2 IS NOT NULL AND ?2 + ?3 <= deadline_ms AND state = 'active' THEN ?2 ELSE NULL END, \
-                 state = CASE WHEN ?2 IS NOT NULL AND ?2 + ?3 <= deadline_ms AND state = 'active' THEN 'active' ELSE 'held' END, detail = ?4 WHERE target = ?1",
-                params![target, next, reserve, detail])?;
-            target
+                "UPDATE startup_episodes SET retries = retries + 1, next_ms = ?2, deadline_ms = ?3, detail = ?4 \
+                 WHERE target = ?1 AND state = 'active'",
+                params![target, next, next.saturating_add(millis(RECOVERY_IDLE)), detail])?;
         }
         Change::End {
             target,
             state,
             detail,
         } => {
-            tx.execute("UPDATE startup_episodes SET state = ?2, next_ms = NULL, detail = ?3 WHERE target = ?1", params![target, state, detail])?;
-            target
+            let changed = tx.execute("UPDATE startup_episodes SET state = ?2, next_ms = NULL, detail = ?3 WHERE target = ?1", params![target, state, detail])?;
+            // A first successful fresh launch can exit before the first resume attempt.
+            // In that case there is a binding, but no retry row to cancel yet.
+            if changed == 0 && state == "cancelled" && target == "lead" {
+                tx.execute(
+                    "INSERT INTO startup_episodes(target, session_id, started_ms, deadline_ms, state, detail) \
+                     SELECT 'lead', b.session_id, ?1, ?1, 'cancelled', ?2 FROM lead_anchor a \
+                     JOIN lead_bindings b ON b.handle = a.handle WHERE a.singleton = 1",
+                    params![now, detail],
+                )?;
+            }
         }
-    };
-    tx.execute("UPDATE startup_episodes SET state = 'held', next_ms = NULL, detail = '300 s recovery episode exhausted' WHERE target = ?1 AND state = 'active' AND deadline_ms <= ?2", params![target, now])?;
+    }
     Ok(HostDone::Done)
+}
+
+fn from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Episode> {
+    let target: String = r.get(0)?;
+    let state: String = r.get(6)?;
+    let mut detail: Option<String> = r.get(7)?;
+    let cause = match state.as_str() {
+        "cancelled" => Some(Cause::Stopped),
+        "held" if target == crate::host::inbox::LEAD => detail.take().map(|raw| {
+            let hold = Hold::stored(raw);
+            detail = Some(hold.reason);
+            hold.cause
+        }),
+        _ => None,
+    };
+    Ok(Episode {
+        target,
+        session_id: r.get(1)?,
+        started_ms: r.get(2)?,
+        deadline_ms: r.get(3)?,
+        retries: r.get(4)?,
+        next_ms: r.get(5)?,
+        state,
+        detail,
+        cause,
+    })
 }
 
 impl Reads {
     pub(crate) fn startup_episode(&self, target: &str) -> rusqlite::Result<Option<Episode>> {
         self.0.query_row(
             "SELECT target, session_id, started_ms, deadline_ms, retries, next_ms, state, detail FROM startup_episodes WHERE target = ?1",
-            [target], |r| Ok(Episode { target: r.get(0)?, session_id: r.get(1)?, started_ms: r.get(2)?, deadline_ms: r.get(3)?, retries: r.get(4)?, next_ms: r.get(5)?, state: r.get(6)?, detail: r.get(7)? })).optional()
+            [target], from_row).optional()
     }
 
     /// Every target's episode, by target.
@@ -126,19 +147,7 @@ impl Reads {
         let mut stmt = self.0.prepare(
             "SELECT target, session_id, started_ms, deadline_ms, retries, next_ms, state, detail FROM startup_episodes ORDER BY target",
         )?;
-        stmt.query_map([], |r| {
-            Ok(Episode {
-                target: r.get(0)?,
-                session_id: r.get(1)?,
-                started_ms: r.get(2)?,
-                deadline_ms: r.get(3)?,
-                retries: r.get(4)?,
-                next_ms: r.get(5)?,
-                state: r.get(6)?,
-                detail: r.get(7)?,
-            })
-        })?
-        .collect()
+        stmt.query_map([], from_row)?.collect()
     }
 }
 
@@ -168,83 +177,47 @@ mod tests {
     }
 
     #[test]
-    fn retries_and_deadline_survive_reopening_the_episode() {
+    fn a_long_series_recovers_without_removing_an_ownership_hold() {
         let mut db = database();
-        apply(&mut db, &begin(Begin::Renew), 100);
-        for (index, delay) in [1000, 2000, 4000, 8000, 16000].into_iter().enumerate() {
-            let now = 200 + i64::try_from(index).unwrap();
-            apply(
-                &mut db,
-                &Change::Retry {
-                    target: "lead".into(),
-                    detail: "timeout, reaped".into(),
-                },
-                now,
-            );
+        let mut now = 100;
+        apply(&mut db, &begin(Begin::Renew), now);
+        let retry = Change::Retry {
+            target: "lead".into(),
+            detail: "timeout, reaped".into(),
+        };
+        for delay in [1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000] {
+            now += 60_000;
+            apply(&mut db, &retry, now);
             apply(&mut db, &begin(Begin::Renew), now + 1);
-            let (next, deadline): (i64, i64) = db
-                .query_row(
-                    "SELECT next_ms, deadline_ms FROM startup_episodes",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
+            let (next, state): (i64, String) = db
+                .query_row("SELECT next_ms, state FROM startup_episodes", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
                 .unwrap();
-            assert_eq!(next, now + delay);
-            assert_eq!(deadline, 300_100);
+            assert_eq!((next, state.as_str()), (now + delay, "active"));
+            now = next;
         }
         apply(
             &mut db,
-            &Change::Retry {
+            &Change::End {
                 target: "lead".into(),
-                detail: "sixth retry".into(),
+                state: "held".into(),
+                detail: Some("writer still running".into()),
             },
-            210,
+            now,
         );
-        let episode = Reads(db).startup_episode("lead").unwrap().unwrap();
-        assert_eq!(episode.retries, 5);
-        assert_eq!(episode.state, "held");
-        assert_eq!(episode.next_ms, None);
+        apply(&mut db, &retry, now + 1);
+        apply(&mut db, &begin(Begin::Renew), now + 400_000);
+        let held = Reads(db).startup_episode("lead").unwrap().unwrap();
+        assert_eq!(held.state, "held");
+        assert_eq!(held.next_ms, None);
+        assert_eq!(held.detail.as_deref(), Some("writer still running"));
     }
-
     #[test]
-    fn episode_reserves_cleanup_and_never_rolls_its_cap_forward() {
+    fn an_idle_gap_resets_the_delay_without_replacing_the_accepted_request() {
         let mut db = database();
         apply(&mut db, &begin(Begin::Renew), 0);
-        apply(
-            &mut db,
-            &Change::Retry {
-                target: "lead".into(),
-                detail: "late timeout".into(),
-            },
-            213_000,
-        );
-        apply(&mut db, &begin(Begin::Renew), 900_000);
-        let reads = Reads(db);
-        let episode = reads.startup_episode("lead").unwrap().unwrap();
-        assert_eq!(episode.deadline_ms, 300_000);
-        assert_eq!(episode.state, "held");
-        assert_eq!(episode.next_ms, None);
-    }
-
-    /// Within one attempt the recorded episode is kept even past its window, which then holds;
-    /// an automatic start past it begins a fresh one; the owner's retry always does.
-    #[test]
-    fn only_an_automatic_start_or_the_owner_replaces_an_expired_episode() {
-        let mut db = database();
-        apply(&mut db, &begin(Begin::Renew), 0);
-        apply(&mut db, &begin(Begin::Continue), 300_000);
-        let held: (i64, String) = db
-            .query_row("SELECT started_ms, state FROM startup_episodes", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .unwrap();
-        assert_eq!(held, (0, "held".into()));
-        apply(&mut db, &begin(Begin::Renew), 400_000);
-        let still: String = db
-            .query_row("SELECT state FROM startup_episodes", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(still, "held", "a held episode is the hold");
-        apply(&mut db, &begin(Begin::Reset), 500_000);
+        apply(&mut db, &begin(Begin::Reset), 400_000);
         apply(
             &mut db,
             &Change::Retry {
@@ -253,7 +226,7 @@ mod tests {
             },
             501_000,
         );
-        apply(&mut db, &begin(Begin::Renew), 800_000);
+        apply(&mut db, &begin(Begin::Renew), 900_000);
         let renewed = Reads(db).startup_episode("lead").unwrap().unwrap();
         assert_eq!(
             (
@@ -262,7 +235,7 @@ mod tests {
                 renewed.retries,
                 renewed.state.as_str()
             ),
-            (800_000, 1_100_000, 0, "active")
+            (400_000, 1_200_000, 0, "active")
         );
     }
 }

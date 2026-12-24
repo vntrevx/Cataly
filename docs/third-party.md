@@ -1,14 +1,22 @@
 # Third-party code
 
-Every dependency of the `cataly` crate, with licence and source: declared crates from crates.io, and OMP
+Every dependency of the `cataly` crate, with licence and source: declared crates from crates.io, the pinned OMP SDK, and OMP
 extensions installed at run time (their own section below). No third-party source is included in this
 repository. Allowed by `DESIGN.md` 10.2.
 
 | Crate | Version | Licence | Source | Features enabled and why |
 | --- | --- | --- | --- | --- |
 | tokio | 1.54 | MIT | https://crates.io/crates/tokio | `rt-multi-thread`, `net`, `process`, `time`, `signal`, `sync`, `io-util` as in 10.2; `macros` for `select!` (compile-time only). `fs` is not enabled: nothing uses it yet. |
+| twilight-model | 0.18 | ISC | https://crates.io/crates/twilight-model | Gateway events, intents, heartbeat, resume and reconnect semantics; no separate client |
+| slack-morphism | 2.35 | Apache-2.0 | https://crates.io/crates/slack-morphism | Web API and Socket Mode types; no Hyper or Axum integration |
+| telers-methods | 10.5 | MIT OR Apache-2.0 | https://crates.io/crates/telers-methods | `serde`: Bot API request builders and response envelope |
+| telers-types | 10.5 | MIT OR Apache-2.0 | https://crates.io/crates/telers-types | `serde`: Telegram update, entity and parse-mode names, shared with telers-methods |
+| omp-rpc | 0.1.0 (OMP 19.8.11) | MIT | [upstream SDK](https://github.com/can1357/oh-my-pi/tree/6259f6795b7c0f28665ff973957047270044e850/sdk/rust/omp-rpc) | Generated RPC commands and responses. Unpublished; use only this pinned upstream revision. |
+| tern-sdk | 1.0 | MIT | https://crates.io/crates/tern-sdk | Native non-interactive surfaces in Tern terminals |
 | serde | 1.0 | MIT OR Apache-2.0 | https://crates.io/crates/serde | `std`, `derive`: wire and record types |
-| serde_json | 1.0 | MIT OR Apache-2.0 | https://crates.io/crates/serde_json | `std`: control protocol, event log |
+| serde_json | 1.0 | MIT OR Apache-2.0 | https://crates.io/crates/serde_json | `std`, `raw_value`: control protocol, event log and borrowed relay payloads |
+| base64 | 0.23 | MIT OR Apache-2.0 | https://crates.io/crates/base64 | `alloc`: standard padded encoding shared by the hub and voice |
+| serde_urlencoded | 0.7 | MIT OR Apache-2.0 | https://crates.io/crates/serde_urlencoded | Encode Slack Web API queries from typed requests |
 | rusqlite | 0.37 | MIT (bundled SQLite: public domain) | https://crates.io/crates/rusqlite | `bundled`: no system SQLite; `backup`: SQLite's online backup for the consistent store snapshot of the home backup (decision 16) |
 | ring | 0.17 | Apache-2.0 AND ISC | https://crates.io/crates/ring | none beyond defaults off: SHA-256 (condition-job output, config and receipt digests); `rand::SystemRandom` (the operating system's secure generator) for the secure tokens of the session host: single-use launch tokens (`CATALY_LAUNCH`), session handles and delivery IDs (`host::random_hex`) |
 | toml | 0.9 | MIT OR Apache-2.0 | https://crates.io/crates/toml | `std`, `parse`, `serde`: reading the config (no writer) |
@@ -16,7 +24,7 @@ repository. Allowed by `DESIGN.md` 10.2.
 | jiff | 0.2 | Unlicense OR MIT | https://crates.io/crates/jiff | `std`, `tzdb-zoneinfo`: IANA zones, DST gaps and folds; `tz-system`: the machine's own zone for the owner's local day and local times. On Windows only, `tzdb-bundle-always` includes `jiff-tzdb` (Unlicense OR MIT) because Windows does not ship a Unix zoneinfo tree. |
 | rustix | 1.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://crates.io/crates/rustix | `std`, `fs`, `process`, `termios`: `statvfs`, `getuid`, `waitid(WNOWAIT)` and signals to owned children and process groups, `O_NOFOLLOW`, echo off for the hidden token prompt |
 | hyper | 1.13 | MIT | https://crates.io/crates/hyper | `client`, `http1`: the HTTP/1.1 client under `relay::http`. Replaces reqwest by the measurement `DESIGN.md` 10.2 asked for (`docs/measurements.md`). |
-| hyper-util | 0.1 | MIT | https://crates.io/crates/hyper-util | `tokio`: the tokio I/O adapter for hyper; no pool or legacy client |
+| hyper-util | 0.1 | MIT | https://crates.io/crates/hyper-util | `tokio`: Tokio I/O adapter for Hyper HTTP/1.1 connections |
 | http-body-util | 0.1 | MIT | https://crates.io/crates/http-body-util | defaults off: a full request body and a size-limited response body (2 MiB cap) |
 | tokio-rustls | 0.26 | MIT OR Apache-2.0 | https://crates.io/crates/tokio-rustls | `ring`, `tls12`: TLS on tokio streams through rustls with the ring provider (`DESIGN.md` 10.2); brings rustls 0.23 (Apache-2.0 OR ISC OR MIT), rustls-webpki (ISC), rustls-pki-types (MIT OR Apache-2.0) |
 | webpki-roots | 1.0 | CDLA-Permissive-2.0 | https://crates.io/crates/webpki-roots | defaults off: the Mozilla root set compiled in, so no system trust store is read |
@@ -40,10 +48,12 @@ repository. Allowed by `DESIGN.md` 10.2.
 Transitive crates come only through these (for example `libsqlite3-sys`, `cc` at build time, `mio`,
 `bytes`, `pin-project-lite`, `winnow`, `serde_spanned`, `itoa`, `memchr`, `http`, `http-body`, `httparse`,
 `want`, `try-lock`, `atomic-waker`, `regex-automata`, `regex-syntax`, `untrusted`,
-`subtle`, `zeroize`). Licences of all 94 locked crates (`cargo metadata --locked`): MIT, Apache-2.0,
-ISC, BSD-3-Clause, Zlib, Unlicense OR MIT, Unicode-3.0 (with MIT OR Apache-2.0), CDLA-Permissive-2.0
-and Apache-2.0 WITH LLVM-exception; all within the allow list of `DESIGN.md` 10.2. `cargo deny` itself
-is not yet a CI step; `deny.toml` holds its licence policy.
+`subtle`, `zeroize`). CI checks the locked graph with `cargo deny` against `deny.toml`.
+The locked URL stack uses `idna_adapter` 1.1.0 with Unicode mapping and normalization instead
+of a second set of ICU data and supporting crates.
+The Telegram SDK's `serde_stacker` dependency uses `psm`, built using
+[ar_archive_writer 0.5.5](https://crates.io/crates/ar_archive_writer/0.5.5) (Apache-2.0 WITH
+LLVM-exception). This build dependency is not linked into Cataly.
 
 ## Voice build only (`cataly-voice`, feature `voice`)
 
@@ -99,8 +109,8 @@ here: name, pinned commit, licence, source, and what it gives the hosted session
 ## Notices shipped with a release
 
 `scripts/third-party-notices.sh [target-triple] [output-file]` writes `THIRD-PARTY-NOTICES.txt` from
-`cargo metadata --locked --features voice` for one target: every crate linked into the release
-binary (normal dependencies, not build scripts, proc macros or dev-dependencies), its version and
+`cargo metadata --locked --features voice` for one target: the full build covers the dependencies
+of both editions (normal dependencies, not build scripts, proc macros or dev-dependencies), each version and
 licence, and the licence and notice files the crate ships. It needs cargo and jq. The release
 workflow's build job runs it once per target with that target's Rust triple and ships the file
 beside the binary as `THIRD-PARTY-NOTICES-<target>.txt` (`linux-x64`, `linux-arm64`, `darwin-arm64`,

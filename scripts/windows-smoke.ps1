@@ -13,7 +13,10 @@ param(
     [Parameter(ParameterSetName = 'Runtime')]
     [string]$Version,
     [Parameter(ParameterSetName = 'Runtime')]
-    [string]$Commit
+    [string]$Commit,
+    [Parameter(ParameterSetName = 'Runtime')]
+    [ValidateSet('core', 'full')]
+    [string]$Edition
 )
 
 $ErrorActionPreference = 'Stop'
@@ -129,12 +132,13 @@ function Invoke-InstallerSmoke([string]$Stage, [string]$Program, [string[]]$Argu
 }
 
 function Invoke-Bootstrap([string]$Stage, [string]$Script, [string]$Assets, [string]$Prefix, [string]$Key,
-        [switch]$RestrictedSession) {
+        [switch]$RestrictedSession, [switch]$Core) {
     $argv = @(
         '-NoProfile', '-NonInteractive', '-File', $Script, '-From', $Assets, '-Prefix', $Prefix, '-NoPath',
         '-SetupProgress'
     )
     $extra = @{}
+    if ($Core) { $argv += @('-Edition', 'core') }
     if ($RestrictedSession) {
         $argv += '-PrepareOmp'
         $extra.CATALY_LAUNCH = 'not-an-owner'
@@ -186,11 +190,11 @@ function Find-OpenSsl {
     throw 'OpenSSL 3 with Ed25519 support is required for signed-install smoke.'
 }
 
-function Assert-Version {
+function Assert-Version([string]$ExpectedEdition = $Edition) {
     $report = (Invoke-Cataly @('version', '--json')).Out | ConvertFrom-Json
     if ($report.target -ne 'windows-x64' -or $report.version -ne $Version -or
-            ($Commit -and $report.commit -ne $Commit)) {
-        throw "Wrong version, target or commit from $Binary`: $($report | ConvertTo-Json -Compress)"
+            ($ExpectedEdition -and $report.edition -cne $ExpectedEdition) -or ($Commit -and $report.commit -ne $Commit)) {
+        throw "Wrong version, edition, target or commit from $Binary`: $($report | ConvertTo-Json -Compress)"
     }
     Write-Host "$Binary reports $($report.version) ($($report.target), $($report.commit))"
 }
@@ -226,29 +230,33 @@ try {
             $testKey = [Convert]::ToHexString($key, 12, 32).ToLowerInvariant()
             $oldKey = $env:CATALY_RELEASE_KEY
             $oldCommit = $env:CATALY_COMMIT
+            $Edition = 'full'
+            $assets = Join-Path $scratch 'assets'
+            [void][IO.Directory]::CreateDirectory($assets)
+            $assetName = "cataly-$Version-windows-x64"
             try {
                 $env:CATALY_RELEASE_KEY = $testKey
                 $env:CATALY_COMMIT = $Commit
                 # Opus's MSBuild tracker appends deep paths. Keep its build root short, while
                 # the separate runtime fixture below still tests directories with spaces.
                 $target = Join-Path $root ('target/ws-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-                & cargo build --locked --release --features voice --target x86_64-pc-windows-msvc --target-dir $target
-                if ($LASTEXITCODE -ne 0) { throw 'Signed Windows release build failed.' }
+                $Binary = Join-Path $target 'x86_64-pc-windows-msvc/release/cataly.exe'
+                foreach ($name in "$assetName-core", $assetName) {
+                    $features = if ($name -eq $assetName) { @('--features', 'voice') } else { '--no-default-features' }
+                    & cargo build --locked --release $features --target x86_64-pc-windows-msvc --target-dir $target
+                    if ($LASTEXITCODE -ne 0) { throw "Signed Windows release build failed for $name." }
+                    Copy-Item -LiteralPath $Binary -Destination (Join-Path $assets $name)
+                }
             } finally {
                 $env:CATALY_RELEASE_KEY = $oldKey
                 $env:CATALY_COMMIT = $oldCommit
             }
-            $Binary = Join-Path $target 'x86_64-pc-windows-msvc/release/cataly.exe'
             Assert-Version
-            $assets = Join-Path $scratch 'assets'
-            [void][IO.Directory]::CreateDirectory($assets)
-            $assetName = "cataly-$Version-windows-x64"
             $extensionName = "cataly-$Version.ts"
-            Copy-Item -LiteralPath $Binary -Destination (Join-Path $assets $assetName)
             $extension = (Invoke-Cataly @('extension')).Out
             if ([string]::IsNullOrWhiteSpace($extension)) { throw 'Cataly produced no extension.' }
             [IO.File]::WriteAllText((Join-Path $assets $extensionName), $extension, $utf8)
-            $lines = foreach ($name in @($assetName, $extensionName)) {
+            $lines = foreach ($name in @($assetName, "$assetName-core", $extensionName)) {
                 $hash = (Get-FileHash -LiteralPath (Join-Path $assets $name) -Algorithm SHA256).Hash
                 "$($hash.ToLowerInvariant())  $name`n"
             }
@@ -325,6 +333,18 @@ try {
                     throw "Signed Setup failed: $($goodSetup.Err)`n$($goodSetup.Out)"
                 }
                 Assert-Version
+                $isolated.PI_CODING_AGENT_DIR = Join-Path $scratch 'core omp'
+                New-PrivateDirectory $isolated.PI_CODING_AGENT_DIR
+                # Reuse the fixture's fixed prefix for a separate Core installation.
+                Move-Item -LiteralPath $setupPrefix -Destination (Join-Path $scratch 'full setup program')
+                $core = Invoke-Bootstrap 'bootstrap installs signed core' $bootstrap $assets $setupPrefix $testKey -Core
+                if ($core.Code -ne 0) { throw "Core bootstrap failed: $($core.Err)`n$($core.Out)" }
+                Assert-Version 'core'
+                $keep = Invoke-Setup 'Setup preserves Core without an override' $setup $testKey
+                if ($keep.Code -ne 0) { throw "Core Setup failed: $($keep.Err)`n$($keep.Out)" }
+                Assert-Version 'core'
+                (Invoke-Cataly @('update', '--from', $assets, '--prefix', $setupPrefix)).Out | Write-Host
+                Assert-Version 'core'
             } finally {
                 $isolated.PI_CODING_AGENT_DIR = $oldOmp
                 if ([Environment]::GetEnvironmentVariable('Path', 'User') -cne $userPath) {

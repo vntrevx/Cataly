@@ -1,13 +1,11 @@
-//! The release scripts (DESIGN 11.4) against fixtures: `scripts/publish.sh --dry-run` with the fake
-//! `gh` and `npm`, which runs `scripts/release.sh` for real. A throwaway ed25519 key in a temporary
-//! `~/.config/cataly-release`, five fake release binaries carrying the build stamp (the linux-x64
-//! one a tiny ELF that executes `tests/support/fake-cataly`), a graphical Windows Setup, a release
+//! The release scripts (DESIGN 11.4) against fixtures: both dry runs and publications to the fake
+//! `gh` and `npm`, running `scripts/release.sh` for real. A throwaway ed25519 key in a temporary
+//! `~/.config/cataly-release`, both editions carrying the build stamp on five targets (the linux-x64
+//! binaries execute `tests/support/fake-cataly`), a graphical Windows Setup, a release
 //! run whose build jobs report their digests, and an earlier release to upgrade from. Checked:
-//! the folder is signed and the
-//! signature verifies, the order and arguments of the gh and npm calls, a failed run and a digest
-//! mismatch refused, an asset of a published release never added or replaced, and versions already
-//! on npm skipped. Nothing contacts GitHub or npm; every process runs with a temporary HOME and
-//! XDG_* folders.
+//! signed assets, registry availability before GitHub publication, interrupted and stale releases,
+//! and refusal to replace a published artifact. Nothing contacts GitHub or npm; every process runs
+//! with a temporary HOME and XDG_* folders.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #![allow(
     clippy::unwrap_used,
@@ -200,41 +198,50 @@ fn fakes(root: &Path) {
 }
 
 /// The fake cataly scripts of 9.9.9 and 9.9.8, and the artifacts of the release run: each target's
-/// binary with the build stamp and its notices, and Windows Setup. Returns the binaries' digests
-/// in `ALL` order, and the Setup digest.
-fn artifacts(root: &Path, commit: &str, key: &str) -> (Vec<String>, String) {
+/// binaries with their build stamps, shared notices, and Windows Setup. Digest pairs in `ALL` order.
+fn artifacts(root: &Path, commit: &str, key: &str) -> (Vec<[String; 2]>, String) {
     let template = std::fs::read_to_string(format!("{ROOT}/tests/support/fake-cataly")).unwrap();
-    for (version, commit) in [(V, commit), (PREV, "0".repeat(40).as_str())] {
+    for (version, sha, suffix, field) in [
+        (V, commit, "", r#","edition":"full""#),
+        (V, commit, "-core", r#","edition":"core""#),
+        (PREV, "0".repeat(40).as_str(), "", ""),
+    ] {
         let text = template
             .replace("@VERSION@", version)
-            .replace("@COMMIT@", commit);
+            .replace("@COMMIT@", sha)
+            .replace("@SUFFIX@", suffix)
+            .replace("@EDITION_FIELD@", field);
         write_mode(
-            &root.join(format!("fakes/cataly-{version}")),
+            &root.join(format!("fakes/cataly-{version}{suffix}")),
             text.as_bytes(),
             0o755,
         );
     }
-    let stamp = format!("cataly-build:{V}:{commit}:{key}");
-    let script = root.join(format!("fakes/cataly-{V}"));
     let mut digests = Vec::new();
     for target in ALL {
-        let (bytes, triple) = match target {
-            "linux-x64" => (elf(0x3e, &script, &stamp), "x86_64-unknown-linux-musl"),
-            "linux-arm64" => (elf(0xb7, &script, &stamp), "aarch64-unknown-linux-musl"),
-            "darwin-arm64" => (macho(0x0100_000c, &stamp), "aarch64-apple-darwin"),
-            "darwin-x64" => (macho(0x0100_0007, &stamp), "x86_64-apple-darwin"),
-            "windows-x64" => (pe(&stamp, 3), "x86_64-pc-windows-msvc"),
-            _ => unreachable!(),
-        };
         let dir = root.join(format!("bin/gh-data/artifacts/binary-{target}"));
-        write_mode(&dir.join(format!("cataly-{V}-{target}")), &bytes, 0o755);
-        write_mode(
-            &dir.join(format!("THIRD-PARTY-NOTICES-{target}.txt")),
-            format!("Third-party software in Cataly (target {triple}, features: voice)\n")
-                .as_bytes(),
-            0o644,
-        );
-        digests.push(sha256(&bytes));
+        digests.push([("", "full"), ("-core", "core")].map(|(suffix, edition)| {
+            let stamp = format!("cataly-build:{V}:{commit}:{key}:{edition}");
+            let script = root.join(format!("fakes/cataly-{V}{suffix}"));
+            let (bytes, triple) = match target {
+                "linux-x64" => (elf(0x3e, &script, &stamp), "x86_64-unknown-linux-musl"),
+                "linux-arm64" => (elf(0xb7, &script, &stamp), "aarch64-unknown-linux-musl"),
+                "darwin-arm64" => (macho(0x0100_000c, &stamp), "aarch64-apple-darwin"),
+                "darwin-x64" => (macho(0x0100_0007, &stamp), "x86_64-apple-darwin"),
+                "windows-x64" => (pe(&stamp, 3), "x86_64-pc-windows-msvc"),
+                _ => unreachable!(),
+            };
+            write_mode(&dir.join(format!("cataly-{V}-{target}{suffix}")), &bytes, 0o755);
+            if edition == "full" {
+                write_mode(
+                    &dir.join(format!("THIRD-PARTY-NOTICES-{target}.txt")),
+                    format!("Third-party software in Cataly (target {triple}, editions: full and core)\n")
+                        .as_bytes(),
+                    0o644,
+                );
+            }
+            sha256(&bytes)
+        }));
     }
     let setup = pe("native graphical setup", 2);
     write_mode(
@@ -245,6 +252,18 @@ fn artifacts(root: &Path, commit: &str, key: &str) -> (Vec<String>, String) {
         0o755,
     );
     (digests, sha256(&setup))
+}
+
+fn sign_manifest(root: &Path, folder: &Path) {
+    let signed = Command::new("openssl")
+        .args(["pkeyutl", "-sign", "-rawin", "-inkey"])
+        .arg(root.join("home/.config/cataly-release/release.pem"))
+        .arg("-in")
+        .arg(folder.join("SHA256SUMS"))
+        .output()
+        .unwrap();
+    assert!(signed.status.success(), "{signed:?}");
+    std::fs::write(folder.join("SHA256SUMS.sig"), hex(&signed.stdout)).unwrap();
 }
 
 /// The release v9.9.8 on GitHub, with the assets install.sh reads and one it does not.
@@ -262,6 +281,7 @@ fn previous(root: &Path, install: &[u8]) {
         sums.push(format!("{}  {name}\n", sha256(bytes)));
     }
     std::fs::write(prev.join("SHA256SUMS"), sums.concat()).unwrap();
+    sign_manifest(root, &prev);
     std::fs::write(prev.join(format!("cataly-{PREV}.tgz")), "not this").unwrap();
 }
 
@@ -272,8 +292,8 @@ struct Setup {
     root: TempRoot,
     repo: PathBuf,
     key: String,
-    /// The SHA-256 of each target's binary, in `ALL` order.
-    digests: Vec<String>,
+    /// SHA-256 of each target's [full, core] binaries, in `ALL` order.
+    digests: Vec<[String; 2]>,
     wizard_digest: String,
 }
 
@@ -292,17 +312,28 @@ impl Setup {
             wizard_digest,
         };
         setup.run(&commit, "success");
-        setup.answer(
+        setup.releases(false);
+        setup
+    }
+
+    fn releases(&self, newer_stable: bool) {
+        self.answer(
             "releases",
             &json!([
                 { "tag_name": "v9.9.10", "draft": true, "prerelease": false },
                 { "tag_name": "v9.9.9-rc.1", "draft": false, "prerelease": true },
-                { "tag_name": format!("v{PREV}"), "draft": false, "prerelease": false },
+                { "tag_name": "v10.0.0", "draft": false, "prerelease": false,
+                  "assets": [{"name": "SHA256SUMS"}, {"name": "other-linux-x64.tar.gz"}] },
+                { "tag_name": "v10.1.0", "draft": false, "prerelease": false,
+                  "assets": [{"name": "cataly-10.1.0.ts"}] },
+                { "tag_name": format!("v{PREV}"), "draft": false, "prerelease": false,
+                  "assets": [{"name": "SHA256SUMS"}, {"name": format!("cataly-{PREV}.ts")}] },
                 { "tag_name": "v9.9.7", "draft": false, "prerelease": false },
-                { "tag_name": "v9.10.0", "draft": false, "prerelease": false }
+                { "tag_name": "v9.10.0", "draft": !newer_stable, "prerelease": false,
+                  "assets": [{"name": "SHA256SUMS"}, {"name": "SHA256SUMS.sig"},
+                             {"name": "cataly-9.10.0.ts"}, {"name": "cataly-9.10.0-linux-x64"}] }
             ]),
         );
-        setup
     }
 
     fn data(&self, fake: &str) -> PathBuf {
@@ -341,11 +372,13 @@ impl Setup {
         }
     }
 
-    /// The annotations of build job `id`: the digest of `target` and (on Windows) Setup.
-    fn digest(&self, id: u64, target: &str, digest: &str) {
+    /// Both edition digests and (on Windows) Setup from one job.
+    fn digest(&self, id: u64, target: &str, [full, core]: &[String; 2]) {
         let mut annotations = vec![
             json!({ "title": "other", "message": "0".repeat(64), "annotation_level": "notice" }),
-            json!({ "title": format!("sha256 cataly-{V}-{target}"), "message": digest,
+            json!({ "title": format!("sha256 cataly-{V}-{target}"), "message": full,
+                    "annotation_level": "notice" }),
+            json!({ "title": format!("sha256 cataly-{V}-{target}-core"), "message": core,
                     "annotation_level": "notice" }),
         ];
         if target == "windows-x64" {
@@ -373,10 +406,14 @@ impl Setup {
 
     /// These packages are on npm at 9.9.9 with the dist-tag latest.
     fn on_npm(&self, packages: &[&str]) {
-        let lines: Vec<String> = packages.iter().map(|p| format!("{p}@{V}\n")).collect();
-        let lines = lines.concat();
-        std::fs::write(self.data("npm").join("published"), lines).unwrap();
         for p in packages {
+            let archive = format!("{p}-{V}.tgz");
+            // release.sh creates the matching tarball before publish.sh checks the registry.
+            std::os::unix::fs::symlink(
+                self.folder().join(&archive),
+                self.data("npm").join(archive),
+            )
+            .unwrap();
             std::fs::write(
                 self.data("npm").join(format!("dist-tags-{p}.json")),
                 json!({ "latest": V, "next": "9.9.9-rc.1" }).to_string(),
@@ -408,6 +445,11 @@ impl Setup {
     /// `publish.sh 9.9.9 --dry-run`: exit success and stdout with stderr. Every XDG folder and HOME
     /// are temporary.
     fn publish(&self) -> (bool, String) {
+        self.invoke(&["--dry-run"])
+    }
+
+    fn invoke(&self, flags: &[&str]) -> (bool, String) {
+        std::fs::write(self.root.join("bin/publish.log"), "").unwrap();
         for data in ["gh", "npm"] {
             std::fs::write(self.data(data).join("calls.log"), "").unwrap();
         }
@@ -422,7 +464,8 @@ impl Setup {
         }
         let out = Command::new("sh")
             .arg(self.repo.join("scripts/publish.sh"))
-            .args([V, "--dry-run"])
+            .arg(V)
+            .args(flags)
             .current_dir(&self.repo)
             .env_clear()
             .env("PATH", path)
@@ -445,6 +488,11 @@ impl Setup {
                 String::from_utf8_lossy(&out.stderr)
             ),
         )
+    }
+
+    /// Chronological release and registry operations across both services.
+    fn operations(&self) -> String {
+        std::fs::read_to_string(self.root.join("bin/publish.log")).unwrap()
     }
 
     fn calls(&self, fake: &str) -> Vec<String> {
@@ -478,6 +526,7 @@ fn check_signed(s: &Setup) -> Vec<String> {
         .flat_map(|t| {
             [
                 format!("cataly-{V}-{t}"),
+                format!("cataly-{V}-{t}-core"),
                 format!("THIRD-PARTY-NOTICES-{t}.txt"),
                 format!("cataly-{t}-{V}.tgz"),
             ]
@@ -509,8 +558,9 @@ fn check_signed(s: &Setup) -> Vec<String> {
     ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, unhex(&s.key))
         .verify(sums.as_bytes(), &unhex(sig))
         .expect("the signature of SHA256SUMS verifies with the release key");
-    for (target, digest) in ALL.iter().zip(&s.digests) {
-        assert_eq!(&sha256(file(&format!("cataly-{V}-{target}"))), digest);
+    for (target, [full, core]) in ALL.iter().zip(&s.digests) {
+        assert_eq!(&sha256(file(&format!("cataly-{V}-{target}"))), full);
+        assert_eq!(&sha256(file(&format!("cataly-{V}-{target}-core"))), core);
     }
     assert_eq!(sha256(file(WINDOWS_SETUP)), s.wizard_digest);
     // GitHub's signed asset is extensionless, but Windows CreateProcess and the launcher
@@ -556,7 +606,7 @@ fn check_reads(s: &Setup) {
     want.extend(
         ALL.map(|t| format!("run download 42 -R vntrevx/Cataly -n binary-{t} --dir <tmp>")),
     );
-    want.push("api repos/vntrevx/Cataly/releases?per_page=100".into());
+    want.push("api --paginate repos/vntrevx/Cataly/releases?per_page=100".into());
     want.push(
         "release download v9.9.8 -R vntrevx/Cataly --dir <tmp> --pattern SHA256SUMS --pattern \
          SHA256SUMS.sig --pattern install.sh --pattern cataly-9.9.8-linux-x64 --pattern cataly-9.9.8.ts"
@@ -565,21 +615,16 @@ fn check_reads(s: &Setup) {
     want.push("release view v9.9.9 -R vntrevx/Cataly --json isDraft,isPrerelease,assets".into());
     assert_eq!(gh, want);
 
-    // npm: logged in, each version looked up, the dist-tag of the one already there checked.
+    // The dry run checks the existing version and the tag it would move for each package.
     let mut want = vec!["whoami".to_string()];
-    want.extend(
-        [
-            "cataly-linux-x64",
-            "cataly-linux-arm64",
-            "cataly-darwin-arm64",
-            "cataly-darwin-x64",
-            "cataly-windows-x64",
-            "cataly",
-        ]
-        .map(|p| format!("view {p}@{V} version")),
-    );
-    want.push("view cataly-linux-x64@9.9.9 version".into());
-    want.push("view cataly-linux-x64 dist-tags --json".into());
+    for package in ALL
+        .map(|target| format!("cataly-{target}"))
+        .into_iter()
+        .chain(["cataly".to_string()])
+    {
+        want.push(format!("view {package}@{V} version"));
+        want.push(format!("view {package} dist-tags --json"));
+    }
     let npm: Vec<String> = s
         .calls("npm")
         .into_iter()
@@ -597,8 +642,7 @@ fn a_dry_run_signs_checks_both_installs_and_prints_every_change_in_order() {
 
     let names = check_signed(&s);
 
-    // Both installs ran: fresh, and the upgrade from 9.9.8 (not the newer 9.10.0, the draft or the
-    // prerelease).
+    // Fresh installs and the upgrade from 9.9.8 (not a draft or prerelease).
     assert!(
         out.contains("publish: 3/6 installs in empty homes"),
         "{out}"
@@ -608,8 +652,7 @@ fn a_dry_run_signs_checks_both_installs_and_prints_every_change_in_order() {
     check_reads(&s);
     let folder = s.folder();
 
-    // Every change, printed in order: the draft with the committed notes, each asset, publishing
-    // as latest, then the npm packages not yet there, platforms first.
+    // Every change, printed in order: draft, assets, npm platforms, launcher, then public latest.
     let notes = s.repo.join("release-notes/v9.9.9.md");
     let mut want = vec![format!(
         "dry-run: 'gh' 'release' 'create' 'v9.9.9' '-R' 'vntrevx/Cataly' '--draft' '--verify-tag' \
@@ -622,10 +665,6 @@ fn a_dry_run_signs_checks_both_installs_and_prints_every_change_in_order() {
             folder.display()
         )
     }));
-    want.push(
-        "dry-run: 'gh' 'release' 'edit' 'v9.9.9' '-R' 'vntrevx/Cataly' '--draft=false' '--latest'"
-            .into(),
-    );
     for p in [
         "cataly-linux-arm64",
         "cataly-darwin-arm64",
@@ -638,6 +677,10 @@ fn a_dry_run_signs_checks_both_installs_and_prints_every_change_in_order() {
             folder.display()
         ));
     }
+    want.push(
+        "dry-run: 'gh' 'release' 'edit' 'v9.9.9' '-R' 'vntrevx/Cataly' '--draft=false' '--latest'"
+            .into(),
+    );
     assert_eq!(Setup::dry_runs(&out), want, "{out}");
     assert!(
         out.contains("publish:   cataly-linux-x64@9.9.9 is already on npm"),
@@ -654,6 +697,136 @@ fn a_dry_run_signs_checks_both_installs_and_prints_every_change_in_order() {
     );
     assert_eq!(s.signed(), before);
     assert!(!s.calls("gh").iter().any(|l| l.starts_with("run download")));
+}
+
+#[test]
+fn unavailable_packages_and_missing_tags_keep_the_release_a_draft_until_resumed() {
+    let s = Setup::new();
+    let unavailable = s.data("npm").join("unavailable-cataly-windows-x64");
+    std::fs::write(&unavailable, "").unwrap();
+    let (ok, out) = s.invoke(&[]);
+    assert!(
+        !ok && out.contains("could not download cataly-windows-x64@9.9.9"),
+        "{out}"
+    );
+    let ops = s.operations();
+    assert!(ops.contains("gh release download v9.9.9"), "{ops}");
+    assert!(!ops.contains("/cataly-9.9.9.tgz --tag"), "{ops}");
+    assert!(!ops.contains("gh release edit"), "{ops}");
+
+    // Once every platform is downloadable, the launcher may be published, but its tag has
+    // not propagated. Neither release assets nor package versions can be uploaded twice.
+    std::fs::remove_file(unavailable).unwrap();
+    std::fs::write(s.data("npm").join("hold-tag-cataly"), "").unwrap();
+    let (ok, out) = s.invoke(&[]);
+    assert!(!ok && out.contains("dist-tag latest of cataly"), "{out}");
+    let ops = s.operations();
+    let (before, after) = ops.split_once("npm publish ").unwrap();
+    for target in ALL {
+        assert!(
+            before.contains(&format!("npm pack cataly-{target}@{V} ")),
+            "{ops}"
+        );
+        assert!(
+            before.contains(&format!("npm view cataly-{target} dist-tags ")),
+            "{ops}"
+        );
+    }
+    assert!(after.contains("/cataly-9.9.9.tgz --tag latest"), "{ops}");
+    assert!(!after.contains("gh release edit"), "{ops}");
+
+    let (ok, out) = s.invoke(&[]);
+    assert!(ok, "{out}");
+    let ops = s.operations();
+    assert!(!ops.contains("npm publish "), "{ops}");
+    let (before, _) = ops.split_once("gh release edit v9.9.9").unwrap();
+    let (checked, confirmed) = before
+        .split_once("npm dist-tag add cataly@9.9.9 latest")
+        .unwrap();
+    assert!(checked.contains("npm pack cataly@9.9.9 "), "{ops}");
+    assert!(confirmed.contains("npm view cataly dist-tags "), "{ops}");
+    assert!(ops.contains("--draft=false --latest"), "{ops}");
+
+    let (ok, out) = s.invoke(&[]);
+    assert!(ok, "{out}");
+    let ops = s.operations();
+    assert!(!ops.contains("npm publish "), "{ops}");
+    assert!(!ops.contains("npm dist-tag add"), "{ops}");
+    assert!(!ops.contains("gh release edit"), "{ops}");
+}
+
+#[test]
+fn a_stale_release_cannot_move_latest_on_either_service() {
+    let s = Setup::new();
+    s.releases(true);
+    let tags = s.data("npm").join("dist-tags-cataly-linux-x64.json");
+    std::fs::write(&tags, r#"{"latest":"9.10.0"}"#).unwrap();
+    let (ok, out) = s.invoke(&[]);
+    assert!(!ok && out.contains("newer stable release v9.10.0"), "{out}");
+    let ops = s.operations();
+    assert!(!ops.contains("gh release create"), "{ops}");
+    assert!(!ops.contains("npm publish "), "{ops}");
+
+    // GitHub may still be a draft when a newer version has already reached the registry.
+    s.releases(false);
+    let (ok, out) = s.invoke(&[]);
+    assert!(!ok && out.contains("newer than 9.9.9"), "{out}");
+    let ops = s.operations();
+    assert!(!ops.contains("npm publish "), "{ops}");
+    assert!(!ops.contains("gh release edit"), "{ops}");
+
+    // Nor can resuming an existing package retag latest backwards.
+    s.on_npm(&["cataly-linux-x64"]);
+    std::fs::write(tags, r#"{"latest":"9.10.0"}"#).unwrap();
+    let (ok, out) = s.invoke(&[]);
+    assert!(!ok && out.contains("newer than 9.9.9"), "{out}");
+    let ops = s.operations();
+    assert!(!ops.contains("npm dist-tag add"), "{ops}");
+    assert!(!ops.contains("gh release edit"), "{ops}");
+}
+
+#[test]
+fn prerelease_confirms_next_before_publication_without_changing_latest() {
+    let s = Setup::new();
+    s.releases(true);
+    let tags = s.data("npm").join("dist-tags-cataly.json");
+    std::fs::write(&tags, r#"{"latest":"9.10.0"}"#).unwrap();
+    let (ok, out) = s.invoke(&["--prerelease"]);
+    assert!(ok, "{out}");
+    let ops = s.operations();
+    let (before, _) = ops.split_once("gh release edit v9.9.9").unwrap();
+    let (_, after) = before.split_once("/cataly-9.9.9.tgz --tag next").unwrap();
+    assert!(after.contains("npm view cataly@9.9.9 version"), "{ops}");
+    assert!(after.contains("npm pack cataly@9.9.9 "), "{ops}");
+    assert!(after.contains("npm view cataly dist-tags "), "{ops}");
+    assert!(ops.contains("--draft=false --prerelease"), "{ops}");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(tags).unwrap()).unwrap(),
+        json!({"latest": "9.10.0", "next": V})
+    );
+}
+
+#[test]
+fn neither_a_changed_previous_installer_nor_a_changed_registry_tarball_is_trusted() {
+    let s = Setup::new();
+    let installer = s.data("gh").join(format!("release-v{PREV}/install.sh"));
+    let original = std::fs::read(&installer).unwrap();
+    std::fs::write(&installer, "exit 1\n").unwrap();
+    let (ok, out) = s.publish();
+    assert!(
+        !ok && out.contains("does not match its signed SHA256SUMS"),
+        "{out}"
+    );
+    std::fs::write(installer, original).unwrap();
+
+    let archive = s.data("npm").join("cataly-linux-x64-9.9.9.tgz");
+    std::fs::write(archive, "different").unwrap();
+    let (ok, out) = s.invoke(&[]);
+    assert!(!ok && out.contains("on npm differs"), "{out}");
+    let ops = s.operations();
+    assert!(!ops.contains("npm dist-tag add"), "{ops}");
+    assert!(!ops.contains("npm publish "), "{ops}");
+    assert!(!ops.contains("gh release edit"), "{ops}");
 }
 
 #[test]
@@ -681,13 +854,17 @@ fn a_failed_run_is_refused() {
 #[test]
 fn a_digest_mismatch_is_refused() {
     let s = Setup::new();
-    s.digest(504, "windows-x64", &"a".repeat(64));
+    s.digest(
+        504,
+        "windows-x64",
+        &["a".repeat(64), s.digests[4][1].clone()],
+    );
     let (ok, out) = s.publish();
     assert!(!ok, "{out}");
     assert!(
         out.contains(&format!(
             "publish: cataly-{V}-windows-x64 from {RUN_URL} has SHA-256 {}; its build job reported {}",
-            s.digests[4],
+            s.digests[4][0],
             "a".repeat(64)
         )),
         "{out}"
@@ -701,6 +878,29 @@ fn a_digest_mismatch_is_refused() {
     assert!(!ok, "{out}");
     assert!(out.contains("the darwin-arm64 build job of"), "{out}");
     assert!(!s.calls("gh").iter().any(|l| l.starts_with("run download")));
+}
+
+#[test]
+fn a_full_build_labeled_core_is_never_signed_even_with_a_matching_digest() {
+    let s = Setup::new();
+    let dir = s.data("gh").join("artifacts/binary-darwin-arm64");
+    let full = format!("cataly-{V}-darwin-arm64");
+    std::fs::copy(dir.join(&full), dir.join(format!("{full}-core"))).unwrap();
+    let (ok, out) = s.publish();
+    assert!(
+        !ok && out.contains(&format!("{full}-core from {RUN_URL} has SHA-256")),
+        "{out}"
+    );
+
+    let hash = &s.digests[2][0];
+    s.digest(502, "darwin-arm64", &[hash.clone(), hash.clone()]);
+    let (ok, out) = s.publish();
+    assert!(
+        !ok && out.contains(&format!("{full}-core lacks the build stamp")),
+        "{out}"
+    );
+    assert!(!s.folder().exists());
+    assert!(Setup::dry_runs(&out).is_empty(), "{out}");
 }
 
 #[test]
@@ -741,15 +941,7 @@ fn a_valid_signature_does_not_make_an_incomplete_release_publishable() {
         .filter(|line| !line.ends_with(&missing))
         .collect();
     std::fs::write(&sums, format!("{}\n", retained.join("\n"))).unwrap();
-    let signed = Command::new("openssl")
-        .args(["pkeyutl", "-sign", "-rawin", "-inkey"])
-        .arg(s.root.join("home/.config/cataly-release/release.pem"))
-        .arg("-in")
-        .arg(&sums)
-        .output()
-        .unwrap();
-    assert!(signed.status.success(), "{signed:?}");
-    std::fs::write(folder.join("SHA256SUMS.sig"), hex(&signed.stdout)).unwrap();
+    sign_manifest(&s.root, &folder);
 
     let (ok, out) = s.publish();
     assert!(!ok, "{out}");

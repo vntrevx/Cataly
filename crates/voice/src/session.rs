@@ -48,8 +48,6 @@ const RECORD: Duration = Duration::from_secs(1);
 const MAX_STEPS: u32 = 8;
 /// Client delegation: characters of a result returned to GPT-Live (one append takes 500 tokens).
 const RESULT_MAX: usize = 1200;
-/// Transcript characters kept for client delegation, newest kept.
-const SAID_KEPT: usize = 12_000;
 /// Gemini: a model response expected this long without its turn ending no longer holds offers.
 const MODEL_WAIT: Duration = Duration::from_secs(10);
 
@@ -85,6 +83,8 @@ pub(crate) enum Effect {
     Record { seconds: f64, spend: f64 },
     /// A reply piece was spoken up to this byte offset.
     Spoken { reply: i64, upto: usize },
+    /// No start acknowledgement. End this attempt; a new join may start a fresh one.
+    StartTimedOut,
     /// A provider or safety failure: voice is held (VOICE req. 83).
     Fail(String),
     /// The session is over.
@@ -205,8 +205,7 @@ pub(crate) struct Session<H: VoiceHost> {
     tools_tx: mpsc::Sender<Done>,
     /// The provider key, for client delegation's backend requests.
     key: String,
-    /// What each side said, in turns (`true` for the owner), for client delegation.
-    said: Vec<(bool, String)>,
+    transcript: Option<backend::Transcript>,
     pub(crate) owner_said: String,
     pub(crate) model_said: String,
     pub(crate) outcomes: Vec<String>,
@@ -381,7 +380,14 @@ impl<H: VoiceHost> Session<H> {
             tool_running: false,
             tools_tx,
             key: key.to_string(),
-            said: Vec::new(),
+            transcript: matches!(
+                settings.provider,
+                Provider::OpenAi {
+                    delegation: DelegationMode::Client,
+                    ..
+                }
+            )
+            .then(backend::Transcript::default),
             owner_said: String::new(),
             model_said: String::new(),
             outcomes: Vec::new(),
@@ -449,26 +455,17 @@ impl<H: VoiceHost> Session<H> {
         matches!(self.settings.provider, Provider::Gemini { .. })
     }
 
-    /// GPT-Live with client delegation: voice runs the backend model itself.
-    fn client(&self) -> bool {
-        matches!(
-            self.settings.provider,
-            Provider::OpenAi {
-                delegation: DelegationMode::Client,
-                ..
-            }
-        )
-    }
-
-    /// Keeps the transcript in turns for client delegation, its newest part only.
     fn heard(&mut self, owner: bool, delta: &str) {
-        match self.said.last_mut() {
-            Some((who, text)) if *who == owner => text.push_str(delta),
-            _ => self.said.push((owner, delta.to_string())),
+        if matches!(self.settings.provider, Provider::Codex) {
+            return; // Subscription calls have neither summaries nor client delegation.
         }
-        let mut total: usize = self.said.iter().map(|(_, t)| t.len()).sum();
-        while total > SAID_KEPT && self.said.len() > 1 {
-            total -= self.said.remove(0).1.len();
+        if owner {
+            self.owner_said.push_str(delta);
+        } else {
+            self.model_said.push_str(delta);
+        }
+        if let Some(transcript) = &mut self.transcript {
+            transcript.heard(owner, delta);
         }
     }
 
@@ -650,7 +647,8 @@ impl<H: VoiceHost> Session<H> {
         }
         match self.state {
             State::Starting if now.saturating_duration_since(self.opened) > START => {
-                self.fail("the session did not start within 30 s (start timeout)".into());
+                self.effects.push(Effect::StartTimedOut);
+                self.finish();
                 return;
             }
             State::Closing
@@ -837,7 +835,6 @@ impl<H: VoiceHost> Session<H> {
             }
             "session.input_transcript.delta" => {
                 let delta = v["delta"].as_str().unwrap_or("");
-                self.owner_said.push_str(delta);
                 self.heard(true, delta);
             }
             "session.output_transcript.delta" => {
@@ -864,8 +861,8 @@ impl<H: VoiceHost> Session<H> {
                         now,
                     ));
                     // Client delegation: the backend runs here, from the transcript so far.
-                    if self.client() {
-                        let input = backend::first_input(&self.said);
+                    if let Some(transcript) = &self.transcript {
+                        let input = transcript.first_input(&self.owner_said, &self.model_said);
                         self.step(&id, Some(input));
                     }
                 }
@@ -879,7 +876,6 @@ impl<H: VoiceHost> Session<H> {
     /// What the speech model said, by transcript: it counts as output and towards an offered
     /// piece's coverage.
     fn output_said(&mut self, delta: &str, now: Instant) {
-        self.model_said.push_str(delta);
         self.heard(false, delta);
         self.last_output = now;
         if let Some(o) = self.offer.as_mut()
@@ -914,7 +910,7 @@ impl<H: VoiceHost> Session<H> {
                 .pointer("/inputTranscription/text")
                 .and_then(Value::as_str)
             {
-                self.owner_said.push_str(t);
+                self.heard(true, t);
                 // The owner spoke: a model turn follows, and what is said next cannot be told
                 // apart from a piece offered meanwhile, so that piece goes back for later.
                 self.model_busy_since = Some(now);
@@ -1367,7 +1363,7 @@ impl<H: VoiceHost> Session<H> {
             .flat_map(|d| &d.open_calls)
             .find(|c| c.id == call_id)
             .map_or_else(String::new, |c| c.name.clone());
-        if self.client() {
+        if self.transcript.is_some() {
             // The result goes into the delegation's next backend request.
             if let Some(d) = self.delegations.iter_mut().find(|d| d.id == delegation) {
                 d.input.push(backend::call_output(call_id, output));
@@ -1416,7 +1412,7 @@ impl<H: VoiceHost> Session<H> {
             d.responding = true;
         }
         if self.state == State::Live {
-            if self.client() {
+            if self.transcript.is_some() {
                 self.step(delegation, None);
             } else {
                 let id = self.id("continue");

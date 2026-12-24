@@ -163,28 +163,6 @@ async fn upgrade(mut conn: TcpStream, head: &str) -> WebSocketStream<TcpStream> 
     WebSocketStream::from_raw_socket(conn, Role::Server, None).await
 }
 
-fn form_value(body: &str, key: &str) -> Option<String> {
-    body.split('&').find_map(|kv| {
-        let (k, v) = kv.split_once('=')?;
-        (k == key).then(|| {
-            let v = v.replace('+', " ");
-            let mut out = Vec::new();
-            let b = v.as_bytes();
-            let mut i = 0;
-            while i < b.len() {
-                if b[i] == b'%' {
-                    out.push(u8::from_str_radix(&v[i + 1..i + 3], 16).unwrap());
-                    i += 3;
-                } else {
-                    out.push(b[i]);
-                    i += 1;
-                }
-            }
-            String::from_utf8(out).unwrap()
-        })
-    })
-}
-
 /// Connects to the stream URL in the `TwiML` as Twilio does and runs the fake phone on it.
 async fn twilio_phone(twiml: String, seen: Shared, hang: watch::Receiver<bool>) {
     let attr = |name: &str| {
@@ -283,14 +261,18 @@ async fn twilio(seen: Shared, hang: watch::Sender<bool>) -> Base {
                 );
                 let prefix = format!("/2010-04-01/Accounts/{ACCOUNT}");
                 if first.starts_with(&format!("POST {prefix}/Calls.json")) {
-                    assert_eq!(form_value(&body, "To").as_deref(), Some("+15555550100"));
-                    assert_eq!(form_value(&body, "TimeLimit").as_deref(), Some("1800"));
-                    let twiml = form_value(&body, "Twiml").unwrap();
+                    let mut form: std::collections::BTreeMap<String, String> =
+                        serde_urlencoded::from_str(&body).unwrap();
+                    assert_eq!(form["To"], "+15555550100");
+                    assert_eq!(form["TimeLimit"], "1800");
+                    let twiml = form.remove("Twiml").unwrap();
                     seen.lock().unwrap().status = "ringing".into();
                     tokio::spawn(twilio_phone(twiml, Arc::clone(&seen), hang.subscribe()));
                     respond(&mut conn, 201, &json!({"sid": CALL, "status": "queued"})).await;
                 } else if first.starts_with(&format!("POST {prefix}/Calls/{CALL}.json")) {
-                    assert_eq!(form_value(&body, "Status").as_deref(), Some("completed"));
+                    let form: std::collections::BTreeMap<String, String> =
+                        serde_urlencoded::from_str(&body).unwrap();
+                    assert_eq!(form["Status"], "completed");
                     seen.lock().unwrap().hung_up = true;
                     let _ = hang.send(true);
                     seen.lock().unwrap().status = "completed".into();

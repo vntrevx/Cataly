@@ -1259,7 +1259,7 @@ fn push_secret(
         ));
     }
     let bytes = staged.file_text.into_bytes();
-    staged.before.check_size(&staged.path, &bytes)?;
+    crate::config::file::check_fits(&staged.path, &staged.before, &bytes)?;
     secrets.push(SecretWrite {
         label: staged.label,
         path: staged.path,
@@ -1463,7 +1463,7 @@ fn plan_setup(file: &std::path::Path, input: &Value) -> Result<SetupPlan, String
     }
     let config_changed = text != current;
     if config_changed {
-        config_before.check_size(file, text.as_bytes())?;
+        crate::config::file::check_fits(file, &config_before, text.as_bytes())?;
     }
     Ok(SetupPlan {
         secrets,

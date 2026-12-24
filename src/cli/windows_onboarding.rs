@@ -4,18 +4,19 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+#[cfg(any(feature = "ops", feature = "voice"))]
 use std::time::Duration;
 
 use super::args::{Invocation, parse};
 use super::client::Client;
 use super::install::{block_on, register_onboarding_startup, start_onboarding_hub};
+use super::setup::prompt::{Choice, Label, Title};
 use super::{Failure, exit, out, owner_only, setup};
-use crate::config::{self, Config, Destination};
-use crate::jobs::{ops::recovery::find_panel, owner::health::token_path};
-use crate::lanes::board::Found;
-use crate::relay::discord::{API, Rest, Snowflake};
-use crate::relay::http::Base;
-use crate::sys::{fs::read_private, paths::Paths};
+use crate::config;
+#[cfg(any(feature = "ops", feature = "voice"))]
+use crate::config::Config;
+use crate::jobs::owner::health::token_path;
+use crate::sys::paths::Paths;
 
 mod doctor;
 pub(super) mod prerequisite;
@@ -94,12 +95,21 @@ enum OmpSetup<'a> {
 }
 
 impl OmpSetup<'_> {
-    fn approve(&self, question: &str) -> Result<bool, Failure> {
+    fn approve(&self, title: Title, question: &str) -> Result<bool, Failure> {
         let Self::Wizard(input) = self else {
             // -PrepareOmp authorizes a download, never a config change.
             return Ok(true);
         };
-        match input.ask(question).as_deref() {
+        out::line(question);
+        match input
+            .menu(
+                title,
+                Some(0),
+                &[Choice(Label::UseOmp, "yes"), Choice(Label::SkipOmp, "skip")],
+                question,
+            )
+            .as_deref()
+        {
             Some("yes") => Ok(true),
             Some("skip") => Ok(false),
             _ => Err(Failure::Refused("OMP setup cancelled.".into())),
@@ -166,6 +176,7 @@ fn select_omp(
         if !setting.eq_ignore_ascii_case("omp")
             && Path::new(setting) != local
             && !mode.approve(
+                Title::LocalOmp,
                 "Use local OMP? The configured program is missing. Check the existing Windows installation instead?",
             )?
         {
@@ -201,7 +212,7 @@ fn select_omp(
     {
         let question =
             format!("Use local OMP? {problem} Use Cataly’s verified OMP 19.6.0 instead?");
-        return Ok(mode.approve(&question)?.then_some(managed));
+        return Ok(mode.approve(Title::LocalOmp, &question)?.then_some(managed));
     }
     if candidate.is_none() && omp_location_free(&local) {
         return install_omp(
@@ -239,7 +250,7 @@ fn install_omp(
     question: &str,
     exe: PathBuf,
 ) -> Result<Option<PathBuf>, Failure> {
-    if !mode.approve(question)? {
+    if !mode.approve(Title::DownloadOmp, question)? {
         return Ok(None);
     }
     out::line("Downloading and verifying OMP for Windows…");
@@ -272,6 +283,7 @@ pub(super) fn login_chat(input: &setup::Terminal, omp: &Path) -> Result<Vec<Stri
 
 #[cfg(feature = "voice")]
 pub(super) fn prepare_codex(input: &setup::Terminal) -> Result<bool, Failure> {
+    use super::setup::prompt::Prompt;
     use crate::host::voice;
 
     out::line("Checking Codex CLI and ChatGPT voice sign-in…");
@@ -281,7 +293,7 @@ pub(super) fn prepare_codex(input: &setup::Terminal) -> Result<bool, Failure> {
             Ok(false) => out::line("Codex CLI was not found for this Windows account."),
             Err(reason) => out::line(&reason),
         }
-        match input.ask("Codex CLI required: Install or repair Codex yourself, then check again. Skip to keep your current voice settings.").as_deref() {
+        match input.ask(Prompt::CodexRequired { retry: "retry", skip: "skip" }, "Codex CLI required: Install or repair Codex yourself, then check again. Skip to keep your current voice settings.").as_deref() {
             Some("retry") => {}
             Some("skip") => return Ok(false),
             _ => return Err(Failure::Refused("Voice setup cancelled.".into())),
@@ -289,7 +301,7 @@ pub(super) fn prepare_codex(input: &setup::Terminal) -> Result<bool, Failure> {
     }
     out::line("Using your existing Codex CLI.");
     if !wait_for(input, voice::codex_signed_in())? {
-        input.ask("Codex sign-in: Sign in to ChatGPT for voice in your browser. OMP chat uses a separate login.")
+        input.ask(Prompt::CodexSignIn(""), "Codex sign-in: Sign in to ChatGPT for voice in your browser. OMP chat uses a separate login.")
             .ok_or_else(|| Failure::Refused("Voice sign-in cancelled.".into()))?;
         out::line("Finish signing in to ChatGPT in your browser. Keep Setup open.");
         wait_for(input, voice::codex_sign_in())?;
@@ -358,19 +370,29 @@ async fn finish(paths: &Paths, sign_in: bool, input: &setup::Terminal) -> Result
             }
         }
     }
-    if cfg.discord.home().is_none() {
+    let Some(_home) = cfg.discord.home() else {
         return frame(
             'W',
             "Cataly is running. No Discord home channel is configured.",
         );
-    }
-    out::line("Checking that the status panel was posted in Discord…");
-    let panel = check_panel(paths, &cfg).await;
+    };
+    #[cfg(feature = "ops")]
+    let destination = {
+        out::line("Checking that the status panel was posted in Discord…");
+        check_panel(paths, &cfg).await
+    };
+    #[cfg(not(feature = "ops"))]
+    let destination = cfg
+        .discord
+        .guild
+        .map(|guild| format!("https://discord.com/channels/{guild}/{_home}"))
+        .ok_or("No Discord server is configured.");
     doctor::completion(paths, &cfg, input).await?;
     #[cfg(feature = "voice")]
     check_voice(paths, &cfg).await?;
-    match panel {
-        Ok(url) => frame('D', &url),
+    match destination {
+        // Only check_panel verifies a posted message. Core links to the configured channel.
+        Ok(url) => frame(if cfg!(feature = "ops") { 'D' } else { 'H' }, &url),
         Err(reason) => frame(
             'W',
             &crate::sys::secrets::mask(&format!("Cataly is running. {reason}")),
@@ -440,7 +462,14 @@ async fn check_voice(paths: &Paths, cfg: &Config) -> Result<(), Failure> {
     frame('N', notice)
 }
 
+#[cfg(feature = "ops")]
 async fn check_panel(paths: &Paths, cfg: &Config) -> Result<String, String> {
+    use crate::config::Destination;
+    use crate::jobs::ops::recovery::find_panel;
+    use crate::lanes::board::Found;
+    use crate::relay::discord::{API, Rest, Snowflake};
+    use crate::relay::http::Base;
+    use crate::sys::fs::read_private;
     let Some(Destination::Discord { channel }) = cfg
         .ops
         .destination

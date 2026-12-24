@@ -4,9 +4,8 @@
 //! The overlays (one for the lead, one for lanes) are written once per hub run, owner-only. They pin
 //! `ask.timeout: 0` (questions never time out), goal mode on with continuation in rpc mode for lanes
 //! and off for the lead, every per-window saved-reset auto-redeem key to `no` (OJ-13; the five keys
-//! OMP 19.1.1 defines, see [`NO_REDEEM`]). Retry and fallback follow the owner's OMP settings; a
-//! 0.2.10 `[fallback]` still in Cataly's file is written as OMP's `retry.*` for this one version
-//! ([`FallbackSettings`]), so an update does not drop a working fallback.
+//! OMP 19.1.1 defines, see [`NO_REDEEM`]). Retry follows the owner's OMP settings unless the
+//! validated config supplies a hosted `retry` override.
 //! Approvals also follow the owner's OMP settings: no approval mode and no shell patterns are set
 //! here (decision 19, DESIGN 12.2 A13). Every hidden tool comes from the policy table
 //! ([`tools::STOCK`]). Eval follows the role's `eval` setting ([`tools::Eval`]): `on`, the default,
@@ -22,12 +21,14 @@
 //! private lexical store; ordinary OMP profile and embedding settings are untouched.
 //! JSON is valid YAML, so the overlay is written as JSON.
 
+pub(crate) mod analyzer;
+
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
 use super::tools::{self, Class, Eval, Role};
-use crate::config::session::{FallbackSettings, MemoryBackend};
+use crate::config::session::MemoryBackend;
 use crate::sys::fs::{FsError, check_private_dir, ensure_private_dir, write_atomic};
 
 /// Fresh session in a known directory, or an exact resume of a session file (HOST req. 9).
@@ -273,19 +274,26 @@ pub(crate) const NO_REDEEM: [(&str, &str); 5] = [
 ];
 
 /// The role's overlay. Goal continuation is explicit; every hidden capability comes from the table.
-/// A 0.2.10 `[fallback]` becomes `retry.*` as 0.2.10 wrote it: fallback on, back to the set model
-/// when its cooldown ends, and the owner's trigger and chains when set.
 pub(crate) fn overlay(
-    fallback: Option<&FallbackSettings>,
+    retry: Option<&Value>,
     role: Role,
     eval: Eval,
     memory: MemoryBackend,
 ) -> Value {
     let mut root = Map::new();
     root.insert("ask".into(), json!({ "timeout": 0 }));
-    // A shared server can outlive a sleeping chat or a closed lane in the project daemon.
-    // Keep the owner's LSP tools and settings, but tie the server to the hosted process.
-    root.insert("lsp".into(), json!({ "shared": false }));
+    // A private server still indexes the whole workspace in every concurrent session.
+    // Only an explicit LSP request should start one, not opening a lane or saving a file.
+    root.insert(
+        "lsp".into(),
+        json!({
+            "shared": false,
+            "lazy": true,
+            "diagnosticsOnWrite": false,
+            "diagnosticsOnEdit": false,
+            "formatOnWrite": false,
+        }),
+    );
     root.insert(
         "goal".into(),
         json!({
@@ -301,17 +309,8 @@ pub(crate) fn overlay(
             keys.insert(key.into(), json!("no"));
         }
     }
-    if let Some(fallback) = fallback {
-        let mut retry = Map::new();
-        retry.insert("modelFallback".into(), Value::Bool(true));
-        retry.insert("fallbackRevertPolicy".into(), json!("cooldown-expiry"));
-        if let Some(on) = &fallback.on {
-            retry.insert("fallbackOn".into(), json!(on));
-        }
-        if !fallback.chains.is_empty() {
-            retry.insert("fallbackChains".into(), json!(fallback.chains));
-        }
-        root.insert("retry".into(), Value::Object(retry));
+    if let Some(retry) = retry {
+        root.insert("retry".into(), retry.clone());
     }
     let backend = match memory {
         MemoryBackend::Mnemopi => Some("mnemopi"),
@@ -329,14 +328,14 @@ pub(crate) fn overlay(
 /// Writes the overlay file of a session kind (mode 0600, atomically) and returns its path.
 pub(crate) fn write_overlay(
     state: &Path,
-    fallback: Option<&FallbackSettings>,
+    retry: Option<&Value>,
     role: Role,
     eval: Eval,
     memory: MemoryBackend,
     worker_memory_db: Option<&Path>,
 ) -> Result<PathBuf, FsError> {
     let path = overlay_path(state, role);
-    let mut settings = overlay(fallback, role, eval, memory);
+    let mut settings = overlay(retry, role, eval, memory);
     if let Some(database) = worker_memory_db
         && let Value::Object(root) = &mut settings
     {
@@ -488,7 +487,10 @@ mod tests {
                 );
             }
             assert!(o.get("debug").is_none());
-            assert_eq!(o["lsp"], json!({ "shared": false }), "{role:?}");
+            let lsp = &o["lsp"];
+            assert!(lsp.get("enabled").is_none(), "{role:?}");
+            assert_eq!(lsp["shared"], false, "{role:?}");
+            assert_eq!(lsp["lazy"], true, "{role:?}");
         }
     }
 
@@ -554,21 +556,18 @@ mod tests {
         assert_eq!(Eval::default(), Eval::On);
     }
 
-    /// Without a 0.2.10 `[fallback]` retry is the owner's OMP setting; with one, this version
-    /// still writes it as 0.2.10 did, and it never moves a pin.
     #[test]
     fn retry_follows_omp_unless_a_0_2_10_fallback_is_still_set() {
-        let mut chains = std::collections::BTreeMap::new();
-        chains.insert("default".to_string(), vec!["p/backup".to_string()]);
-        let old = FallbackSettings {
-            on: Some("usage-limit".into()),
-            chains,
-        };
+        let retry = |text| crate::config::parse(text).unwrap().omp.retry;
+        let plain = retry("");
+        let old =
+            retry("[fallback]\non = 'usage-limit'\n[fallback.chains]\ndefault = ['p/backup']");
+        let empty = retry("[fallback]");
         for role in ROLES {
             for eval in [Eval::Deny, Eval::Ask, Eval::On] {
-                let o = overlay(None, role, eval, MemoryBackend::default());
+                let o = overlay(plain.as_ref(), role, eval, MemoryBackend::default());
                 assert!(o.get("retry").is_none(), "{role:?} {eval:?}: {o}");
-                let kept = overlay(Some(&old), role, eval, MemoryBackend::default());
+                let kept = overlay(old.as_ref(), role, eval, MemoryBackend::default());
                 assert_eq!(
                     kept["retry"],
                     json!({
@@ -580,12 +579,7 @@ mod tests {
                     "{role:?} {eval:?}"
                 );
                 assert_eq!(pinned(&kept), pinned(&o), "{role:?} {eval:?}");
-                let bare = overlay(
-                    Some(&FallbackSettings::default()),
-                    role,
-                    eval,
-                    MemoryBackend::default(),
-                );
+                let bare = overlay(empty.as_ref(), role, eval, MemoryBackend::default());
                 assert_eq!(
                     bare["retry"],
                     json!({ "modelFallback": true, "fallbackRevertPolicy": "cooldown-expiry" })

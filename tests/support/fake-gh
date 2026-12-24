@@ -11,7 +11,7 @@
 #   gh run download ID -n NAME --dir D        -> copies gh-data/artifacts/NAME/* into D
 #   gh release view TAG ...                   -> gh-data/release-TAG.json, else "release not found"
 #   gh release download TAG --dir D [--pattern P]...  -> copies gh-data/release-TAG/* (matching P)
-#   gh release create|upload|edit ...         -> recorded only
+#   gh release create|upload|edit ...         -> persist a draft, its assets and its publication
 dir=$(cd "$(dirname "$0")" && pwd)/gh-data
 printf '%s\n' "$*" >> "$dir/calls.log"
 # The value after <flag> in the arguments.
@@ -60,17 +60,37 @@ run)
     copy_into "$dir/artifacts/$name" "$(flag --dir "$@")"
     ;;
 release)
+    set -e
+    printf 'gh %s\n' "$*" >> "$dir/../publish.log"
+    file="$dir/release-$3.json"
+    assets="$dir/release-$3"
     case "$2" in
     view)
-        file="$dir/release-$3.json"
         [ -f "$file" ] || { echo "release not found" >&2; exit 1; }
-        cat "$file"
+        filter=$(flag --jq "$@")
+        jq "${filter:-.}" "$file"
         exit 0
         ;;
     download)
-        copy_into "$dir/release-$3" "$(flag --dir "$@")" "$@"
+        copy_into "$assets" "$(flag --dir "$@")" "$@"
         ;;
-    create | upload | edit)
+    create)
+        mkdir "$assets"
+        case " $* " in *" --prerelease "*) pre=true ;; *) pre=false ;; esac
+        printf '{"isDraft":true,"isPrerelease":%s,"assets":[]}\n' "$pre" > "$file"
+        exit 0
+        ;;
+    upload)
+        name=${6##*/}
+        [ ! -e "$assets/$name" ] || exit 1
+        cp "$6" "$assets/$name"
+        jq --arg name "$name" '.assets += [{name: $name}]' "$file" > "$file.tmp"
+        mv "$file.tmp" "$file"
+        exit 0
+        ;;
+    edit)
+        jq '.isDraft = false' "$file" > "$file.tmp"
+        mv "$file.tmp" "$file"
         exit 0
         ;;
     *)

@@ -2,13 +2,20 @@
 # A fake `npm` for tests. It answers from the `npm-data` directory next to it and appends each
 # call to `npm-data/calls.log`. It never contacts the registry.
 #   npm whoami                    -> a user
-#   npm view <name>@<v> version   -> <v> when the line <name>@<v> is in npm-data/published,
-#                                    nothing for another version of a package listed there, else E404
-#   npm view <name> dist-tags --json -> npm-data/dist-tags-<name>.json, else {}
-#   npm publish ...               -> recorded only
-#   npm pack ...                  -> the npm named in npm-data/real-npm
+#   npm view / publish / dist-tag -> npm-data/<name>-<v>.tgz and dist-tags-<name>.json
+#   npm pack <name>@<v>           -> downloads that file unless unavailable-<name> exists
+#   npm pack of a local folder    -> the npm named in npm-data/real-npm
+set -eu
 dir=$(cd "$(dirname "$0")" && pwd)/npm-data
 printf '%s\n' "$*" >> "$dir/calls.log"
+printf 'npm %s\n' "$*" >> "$dir/../publish.log"
+
+set_tag() {
+    file="$dir/dist-tags-${1%@*}.json"
+    [ -f "$file" ] || echo '{}' > "$file"
+    jq --arg t "$2" --arg v "${1##*@}" '.[$t] = $v' "$file" > "$file.tmp"
+    mv "$file.tmp" "$file"
+}
 case "$1" in
 whoami)
     echo tester
@@ -16,19 +23,36 @@ whoami)
 view)
     if [ "$3" = dist-tags ]; then
         cat "$dir/dist-tags-$2.json" 2>/dev/null || echo '{}'
-    elif grep -qxF "$2" "$dir/published" 2>/dev/null; then
+    elif [ -f "$dir/${2%@*}-${2##*@}.tgz" ]; then
         echo "${2##*@}"
-    elif grep -q "^${2%@*}@" "$dir/published" 2>/dev/null; then
-        :
     else
         echo "npm error code E404" >&2
         exit 1
     fi
     ;;
 publish)
+    spec=$(tar -xOzf "$2" package/package.json | jq -r '.name + "@" + .version')
+    archive="$dir/${2##*/}"
+    [ ! -e "$archive" ] || { echo "duplicate publication of $spec" >&2; exit 1; }
+    cp "$2" "$archive"
+    [ -f "$dir/hold-tag-${spec%@*}" ] || set_tag "$spec" "$4"
+    ;;
+dist-tag)
+    [ "$2" = add ] && [ -f "$dir/${3%@*}-${3##*@}.tgz" ] || exit 1
+    set_tag "$3" "$4"
     ;;
 pack)
-    exec "$(cat "$dir/real-npm")" "$@"
+    case "$2" in
+    --silent)
+        [ -d "$5" ] || exit 1
+        exec "$(cat "$dir/real-npm")" --offline "$@"
+        ;;
+    *@*)
+        [ ! -f "$dir/unavailable-${2%@*}" ] || exit 1
+        cp "$dir/${2%@*}-${2##*@}.tgz" "$4/"
+        ;;
+    *) exit 2 ;;
+    esac
     ;;
 *)
     echo "fake npm: unsupported command $1" >&2

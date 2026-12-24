@@ -210,6 +210,50 @@ fn misdelivery(hub: &TestHub, bridge: &mut Bridge, (file1, file2): (&Path, &Path
     assert!(!text.contains(&lost_id), "resent into the target");
 }
 
+#[test]
+fn switching_conversations_does_not_block_or_replay_the_previous_batch() {
+    let (hub, work) = tern_hub(None);
+    let block = block_of(&hub);
+    let pid = block["pid"].as_u64().unwrap();
+    let file = work.join("s1.jsonl");
+    let next = work.join("s2.jsonl");
+    std::fs::write(&file, "").unwrap();
+    std::fs::write(&next, "").unwrap();
+    let mut bridge = Bridge::connect(&hub.socket());
+    bridge.accept(&hello(block["token"].as_str().unwrap(), "s1", &file, pid));
+    let send = |text: &str| hub.command(&["chat", "send", text]).spawn().unwrap();
+    let mut first = send("for one");
+    let old = bridge.command(&json!({"idle":true,"session":"s1","file":file}));
+    bridge.reply(&old, json!({"sent":true}));
+    assert!(first.wait().unwrap().success());
+    bridge.event("s2", "session_switch", &json!({"file":next}));
+    bridge.event("s2", "agent_end", &json!({"will_continue":false}));
+    let mut second = send("for two");
+    let new = bridge.command(&json!({"idle":true,"session":"s2","file":next}));
+    assert_eq!(new["session"], "s2");
+    assert_ne!(new["id"], old["id"]);
+    let text = new["text"].as_str().unwrap();
+    assert!(text.contains("for two") && !text.contains("for one"));
+    write_entry(&next, text, new["id"].as_str().unwrap());
+    bridge.reply(&new, json!({"sent":true}));
+    bridge.event("s2", "agent_end", &json!({"will_continue":false}));
+    assert!(second.wait().unwrap().success());
+    write_entry(
+        &file,
+        old["text"].as_str().unwrap(),
+        old["id"].as_str().unwrap(),
+    );
+    bridge.event("s1", "session_switch", &json!({"file":file}));
+    bridge.event("s1", "agent_end", &json!({"will_continue":false}));
+    hub.until(Duration::from_secs(15), || {
+        let status = hub.json(&["chat", "status", "--json"]);
+        (status["sent"] == 0 && status["waiting"] == 0).then_some(())
+    });
+    let _ = std::process::Command::new("kill")
+        .arg(pid.to_string())
+        .status();
+}
+
 /// Acceptance checks 1, 2 and 3 and the tern wake latency.
 #[test]
 fn tern_lead_is_opened_in_a_block_and_controlled_through_the_bridge() {

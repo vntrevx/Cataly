@@ -1,5 +1,7 @@
 # Phone calls
 
+Phone calls require Full or a build with the `phone` feature. Core leaves saved call settings and keys untouched.
+
 Cataly can phone you when it needs an answer from you and you have not given one. It calls through
 your own carrier account (Twilio, or 한국AI통신 in Korea) and talks with OpenAI's GPT-Live, then takes
 your answer back into its work. On 한국AI통신, you can also enable incoming message intake.

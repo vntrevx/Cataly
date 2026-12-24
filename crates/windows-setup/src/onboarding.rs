@@ -13,6 +13,8 @@ use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
 use super::{CREATE_NO_WINDOW, POLL, TIMEOUT, output::Output};
+use crate::prompt::{Choice, Prompt};
+use crate::protocol::{Completion, Questions};
 use crate::status::{Progress, Report};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -24,7 +26,6 @@ pub(super) enum Mode {
 
 const PORTAL: &str = "https://discord.com/developers/applications";
 const INVITE: &str = "https://discord.com/oauth2/authorize?";
-const PANEL: &str = "https://discord.com/channels/";
 const MAX_LINE: u64 = 8 * 1024;
 const RECEIPT_MAX: u64 = 64 * 1024;
 const BINARY_MAX: u64 = 128 * 1024 * 1024;
@@ -47,19 +48,14 @@ impl Guide {
     }
 }
 
-pub(super) enum Completion {
-    Panel(String),
-    Unconfirmed(String),
-}
-
 pub(super) enum Event {
     Fresh { omp_found: bool },
     Installed(String),
     Progress(Progress),
     Report(Report),
     Log(String),
-    Model(String),
-    Prompt { secret: bool, text: String },
+    Choice(Choice<String>),
+    Prompt(Prompt<String>),
     Guide(Guide),
     Notice(String),
     Completion(Completion),
@@ -250,6 +246,7 @@ impl Runtime {
         let mut command = Command::new(&executable);
         command
             .arg("--internal-windows-onboarding")
+            // The installed 0.2.31/32 CLI only sends its model list when requested.
             .env("CATALY_SETUP_MODEL_LIST", "1")
             .env("CATALY_SETUP_PROGRESS", "1")
             .current_dir(self.root.path())
@@ -466,6 +463,7 @@ fn supervise(
 fn read_lines(input: impl Read, protocol: bool, events: &SyncSender<Event>) -> io::Result<()> {
     let mut input = BufReader::new(input);
     let mut line = Vec::new();
+    let mut questions = Questions::default();
     let mut protocol_failed = false;
     loop {
         line.clear();
@@ -490,10 +488,24 @@ fn read_lines(input: impl Read, protocol: bool, events: &SyncSender<Event>) -> i
                 Event::Log("[A long line of Cataly output was omitted.]".into())
             }
         } else if record {
-            std::str::from_utf8(&line).map_or(
-                Event::Fault("Cataly returned an invalid setup record."),
-                |line| parse_record(line.trim_end_matches(['\r', '\n'])),
-            )
+            let frame = std::str::from_utf8(&line).ok().and_then(|s| {
+                s.trim_end_matches(['\r', '\n'])
+                    .strip_prefix('\x1e')?
+                    .split_once(' ')
+            });
+            match frame {
+                Some((kind @ ("O" | "Q" | "M" | "P" | "S"), text)) => {
+                    match questions.decode(kind, text, |choice| {
+                        let _ = events.send(Event::Choice(choice));
+                    }) {
+                        Ok(Some(prompt)) => Event::Prompt(prompt),
+                        Ok(None) => continue,
+                        Err(reason) => Event::Fault(reason),
+                    }
+                }
+                Some((kind, text)) => parse_record(kind, text),
+                None => Event::Fault("Cataly returned an invalid setup record."),
+            }
         } else {
             Event::Log(
                 String::from_utf8_lossy(&line)
@@ -508,48 +520,19 @@ fn read_lines(input: impl Read, protocol: bool, events: &SyncSender<Event>) -> i
     }
 }
 
-fn parse_record(line: &str) -> Event {
-    if let Some((kind, text)) = line
-        .strip_prefix('\x1e')
-        .and_then(|line| line.split_once(' '))
-    {
-        match kind {
-            "G" => {
-                if let Some(progress) = Progress::parse(text) {
-                    return Event::Progress(progress);
-                }
-            }
-            "R" => {
-                if let Some(report) = Report::parse(text) {
-                    return Event::Report(report);
-                }
-            }
-            "M" if text.contains('/')
-                && !text.chars().any(|c| c.is_control() || c.is_whitespace()) =>
-            {
-                return Event::Model(text.to_owned());
-            }
-            "P" | "S" => {
-                return Event::Prompt {
-                    secret: kind == "S",
-                    text: text.to_owned(),
-                };
-            }
-            "L" if text == PORTAL => return Event::Guide(Guide::Portal),
-            "L" if invite_url(text) => return Event::Guide(Guide::Invite(text.to_owned())),
-            "N" if !text.trim().is_empty() => return Event::Notice(text.to_owned()),
-            "D" if panel_url(text) => {
-                return Event::Completion(Completion::Panel(text.to_owned()));
-            }
-            "W" if !text.trim().is_empty() => {
-                return Event::Completion(Completion::Unconfirmed(text.to_owned()));
-            }
-            _ => {}
-        }
+fn parse_record(kind: &str, text: &str) -> Event {
+    match kind {
+        "G" => Progress::parse(text).map(Event::Progress),
+        "R" => Report::parse(text).map(Event::Report),
+        "L" if text == PORTAL => Some(Event::Guide(Guide::Portal)),
+        "L" if invite_url(text) => Some(Event::Guide(Guide::Invite(text.to_owned()))),
+        "N" if !text.trim().is_empty() => Some(Event::Notice(text.to_owned())),
+        "D" | "H" | "W" => Completion::parse(kind, text).map(Event::Completion),
+        _ => None,
     }
-    Event::Fault(
+    .unwrap_or(Event::Fault(
         "Cataly returned an invalid setup record. Close Setup and try the installer again.",
-    )
+    ))
 }
 
 fn invite_url(url: &str) -> bool {
@@ -558,17 +541,6 @@ fn invite_url(url: &str) -> bool {
             && query.bytes().all(|byte| {
                 byte.is_ascii_alphanumeric() || matches!(byte, b'&' | b'=' | b'_' | b'-')
             })
-    })
-}
-
-fn panel_url(url: &str) -> bool {
-    url.strip_prefix(PANEL).is_some_and(|path| {
-        let mut parts = path.split('/');
-        let id = |p: &str| !p.is_empty() && p.bytes().all(|byte| byte.is_ascii_digit());
-        parts.next().is_some_and(id)
-            && parts.next().is_some_and(id)
-            && parts.next().is_none_or(id)
-            && parts.next().is_none()
     })
 }
 
@@ -604,23 +576,31 @@ mod tests {
     }
 
     #[test]
-    fn only_explicit_model_records_populate_choices() {
+    fn legacy_prompts_cannot_replace_a_structured_question() -> io::Result<()> {
+        let output = concat!(
+            "\x1eO [\"Model\",\"provider/model\"]\n",
+            "\x1eP Current chat: provider/model\n",
+            "\x1eS Bot token (not shown):\n",
+        );
+        let (sender, receiver) = mpsc::sync_channel(3);
+        read_lines(output.as_bytes(), true, &sender)?;
         assert!(matches!(
-            parse_record("\x1eM provider/model"),
-            Event::Model(model) if model == "provider/model"
+            receiver.try_recv(),
+            Ok(Event::Choice(Choice(crate::prompt::Label::Model, model))) if model == "provider/model"
         ));
-        assert!(matches!(parse_record("\x1eM invalid"), Event::Fault(_)));
-        assert!(matches!(parse_record("\x1eM a/b\tc"), Event::Fault(_)));
+        assert!(matches!(receiver.try_recv(), Ok(Event::Fault(_))));
+        assert!(receiver.try_recv().is_err());
+        Ok(())
     }
 
     #[test]
     fn a_notice_is_plain_text_even_if_it_contains_a_url() {
         let text = "See https://discord.com/channels/123/456 to check permissions.";
         assert!(matches!(
-            parse_record(&format!("\x1eN {text}")),
+            parse_record("N", text),
             Event::Notice(notice) if notice == text
         ));
-        assert!(matches!(parse_record("\x1eN  "), Event::Fault(_)));
+        assert!(matches!(parse_record("N", " "), Event::Fault(_)));
     }
 
     #[test]
@@ -644,31 +624,22 @@ mod tests {
             "https://discord.com/oauth2/authorize/extra?scope=bot",
             "https://discord.com/oauth2/authorize?next=https://evil.test",
         ] {
-            assert!(matches!(
-                parse_record(&format!("\x1eL {url}")),
-                Event::Fault(_)
-            ));
+            assert!(matches!(parse_record("L", url), Event::Fault(_)));
         }
         Ok(())
     }
 
     #[test]
-    fn a_confirmed_panel_requires_the_discord_https_host_and_numeric_ids() {
+    fn only_stdout_control_records_can_open_a_home_channel() -> io::Result<()> {
+        let home = "\x1eH https://discord.com/channels/123/456\n";
+        let (sender, receiver) = mpsc::sync_channel(2);
+        read_lines(home.as_bytes(), false, &sender)?;
+        read_lines(home.as_bytes(), true, &sender)?;
+        assert!(matches!(receiver.try_recv(), Ok(Event::Log(_))));
         assert!(matches!(
-            parse_record("\x1eD https://discord.com/channels/123/456/789"),
-            Event::Completion(Completion::Panel(_))
+            receiver.try_recv(),
+            Ok(Event::Completion(Completion::Home(_)))
         ));
-        for url in [
-            "http://discord.com/channels/123/456",
-            "https://discord.com@evil.test/channels/123/456",
-            "https://discord.com/channels/123/456?x=y",
-            "https://discord.com/channels/123/456/",
-            "https://discord.com/channels/123/456/789/012",
-        ] {
-            assert!(matches!(
-                parse_record(&format!("\x1eD {url}")),
-                Event::Fault(_)
-            ));
-        }
+        Ok(())
     }
 }

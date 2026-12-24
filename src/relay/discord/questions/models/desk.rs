@@ -1,7 +1,8 @@
 //! Assignment controls use the Models room check, plus the configured guild and config snapshot.
 
-use super::{Arc, Config, Intake, Language, Press, Runtime, Snowflake, json, line, secrets, ui};
-use crate::relay::discord::nonce;
+use super::{Arc, Config, Intake, Language, Press, Runtime, line, secrets, ui};
+use crate::relay::discord::{nonce, private_response};
+use ui::desk::{Action, Control};
 
 pub(super) fn retry(lang: Language) -> &'static str {
     match lang {
@@ -10,54 +11,33 @@ pub(super) fn retry(lang: Language) -> &'static str {
     }
 }
 
-enum Action<'a> {
-    Page(Option<Snowflake>, usize),
-    Pick(Snowflake, &'a str),
-    Set(Snowflake, Option<&'a str>),
-}
-
 impl<T: Runtime> Intake<T> {
-    pub(super) async fn desk_press(&self, press: &Press, config: &Arc<Config>, lang: Language) {
+    pub(super) async fn desk_press(
+        &self,
+        press: &Press,
+        suffix: &str,
+        config: &Arc<Config>,
+        lang: Language,
+    ) {
         // Bind every follow-up (including modal submission) to the version the owner saw.
         let digest = config.source_digest.as_deref().unwrap_or_default();
         let stamp = nonce(&format!("{}:{digest}", config.applied_ms), 0);
         let current = || Arc::ptr_eq(config, &self.jobs.ctx().config.borrow());
         let retry = retry(lang);
-        let parts: Vec<_> = press.custom_id.split(':').collect();
-        let action = match parts.as_slice() {
-            ["ops", "desk"] => Some(Action::Page(None, 0)),
-            ["ops", "desk", op, tag, rest @ ..] if *tag == stamp && current() => {
-                let id = Snowflake::parse;
-                match (*op, rest, press.values.as_slice(), press.inputs.as_slice()) {
-                    ("page", [page], [], []) => page.parse().ok().map(|n| Action::Page(None, n)),
-                    ("category", [], [value], []) => id(value).map(|i| Action::Page(Some(i), 0)),
-                    ("models", [category, page], [], []) => id(category)
-                        .zip(page.parse().ok())
-                        .map(|(i, n)| Action::Page(Some(i), n)),
-                    ("pick", [category], [value], []) => {
-                        id(category).map(|i| Action::Pick(i, value))
-                    }
-                    ("clear", [category], [], []) => id(category)
-                        .filter(|i| config.answer_work(*i).is_some())
-                        .map(|i| Action::Set(i, None)),
-                    ("type", [category], [], []) => {
-                        if let Some(id) = id(category) {
-                            return self.reply(press, ui::desk::modal(&stamp, id, lang)).await;
-                        }
-                        None
-                    }
-                    ("submit", [category], [], [(key, value)]) if key == ui::INPUT => {
-                        id(category).map(|i| Action::Set(i, Some(value.trim())))
-                    }
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        let Some(action) = action else {
+        if !current() {
             return self.refuse(press, retry).await;
+        }
+        let action = match ui::desk::parse(suffix, &stamp, &press.values, &press.inputs) {
+            Some(Control::Modal(id)) => {
+                return self.reply(press, ui::desk::modal(&stamp, id, lang)).await;
+            }
+            Some(Control::Deferred(Action::Set(id, None))) if config.answer_work(id).is_none() => {
+                return self.refuse(press, retry).await;
+            }
+            Some(Control::Deferred(action)) => action,
+            None => return self.refuse(press, retry).await,
         };
-        let deferred = json!({"type": 5, "data": {"flags": 64}});
+        let deferred = private_response(None);
         if !self.model_reply(press, deferred, retry).await {
             return;
         }

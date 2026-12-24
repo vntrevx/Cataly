@@ -203,7 +203,8 @@ operator who configures the daemon (in practice the same person).
     start-up mark derived from the daemon's start time. Messages in a thread created while the
     daemon runs are therefore never skipped, and messages from before start-up are never replayed.
 34. A catch-up read that fails with 429, a 5xx status or a network error is retried with backoff
-    starting at 2 s, doubling to 30 s. A protocol fault or a 401 stops intake and reports it.
+    starting at 2 s, doubling to 30 s. An out-of-order page keeps only that conversation waiting
+    for a valid read. A 401 stops intake and reports it.
 
 ### Message envelope (DISC-IN-12)
 

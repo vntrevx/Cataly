@@ -69,6 +69,37 @@ pub(super) struct Pending {
 
 /// Both interactive surfaces require a choice, even with a key on disk.
 #[cfg(feature = "voice")]
+fn voice_choice(term: &super::setup::Terminal) -> Result<Option<&'static str>, Failure> {
+    use super::setup::prompt::{Choice, Label, Title};
+
+    loop {
+        let choice = term
+            .menu(
+                Title::Voice,
+                Some(0),
+                &[
+                    Choice(Label::KeepVoice, ""),
+                    Choice(Label::Codex, "Codex"),
+                    Choice(Label::OpenAi, "OpenAI"),
+                    Choice(Label::Gemini, "Gemini"),
+                    Choice(Label::Off, "Off"),
+                ],
+                "Discord voice: 1 OpenAI API, 2 Gemini API, 3 Codex subscription, 0 off. \
+                 Blank: keep current setting (off if new).",
+            )
+            .ok_or_else(|| Failure::Refused("Voice setup cancelled.".into()))?;
+        match choice.to_ascii_lowercase().as_str() {
+            "" => return Ok(None),
+            "0" | "off" => return Ok(Some("off")),
+            "1" | "openai" => return Ok(Some("openai")),
+            "2" | "gemini" => return Ok(Some("gemini")),
+            "3" | "codex" => return Ok(Some("codex")),
+            _ => super::out::line("Choose 1, 2, 3, 0 or leave blank."),
+        }
+    }
+}
+
+#[cfg(feature = "voice")]
 fn wizard(
     term: &super::setup::Terminal,
     paths: &Paths,
@@ -78,80 +109,88 @@ fn wizard(
     items: &mut Vec<Item>,
 ) -> Result<(String, Option<Pending>), Failure> {
     use super::args::{Invocation, parse};
-    use super::out;
+    use super::setup::prompt::{Choice, Credential, Field, Label, Prompt, Title};
 
     let cancelled = || Failure::Refused("Voice setup cancelled.".into());
-    let provider = loop {
-        let choice = term
-            .ask(
-                "Discord voice: 1 OpenAI API, 2 Gemini API, 3 Codex subscription, 0 off. \
-                 Blank: keep current setting (off if new).",
-            )
-            .ok_or_else(cancelled)?;
-        match choice.to_ascii_lowercase().as_str() {
-            "" => {
-                describe_current(&text, planned, items);
-                return Ok((text, None));
-            }
-            "0" | "off" => break None,
-            "1" | "openai" => break Some("openai"),
-            "2" | "gemini" => break Some("gemini"),
-            "3" | "codex" => break Some("codex"),
-            _ => out::line("Choose 1, 2, 3, 0 or leave blank."),
-        }
+    let Some(provider) = voice_choice(term)? else {
+        describe_current(&text, planned, items);
+        return Ok((text, None));
     };
-    let Some(provider) = provider else {
+    if provider == "off" {
         return turn_off(text, items);
-    };
+    }
     #[cfg(windows)]
     if provider == "codex"
-        && out::wizard_active()
+        && super::out::wizard_active()
         && !super::windows_onboarding::prepare_codex(term)?
     {
         describe_current(&text, planned, items);
         return Ok((text, None));
     }
     let mut words = vec!["setup".into(), "--voice-provider".into(), provider.into()];
-    for (flag, prompt) in [
+    for (flag, field, prompt) in [
         (
             "--voice-channel",
+            Field::VoiceChannel,
             "Voice channel name or ID. Blank: use the saved channel or choose automatically.",
         ),
         (
             "--voice-daily-minutes",
+            Field::DailyMinutes,
             "Daily call limit in minutes (1-1440). Blank: keep current or default.",
         ),
-        if provider == "codex" {
-            (
-                "--voice-auto-join",
-                "Codex auto-join: on or off. Start a conversation when you join alone? \
-                 Calls use your subscription quota. Blank: keep current setting (manual if new).",
-            )
-        } else {
-            (
-                "--voice-cap-usd",
-                "Daily spending limit in USD. Blank: keep current or default.",
-            )
-        },
     ] {
-        let answer = term.ask(prompt).ok_or_else(cancelled)?;
+        let answer = term
+            .ask(Prompt::Field(field), prompt)
+            .ok_or_else(cancelled)?;
         if !answer.is_empty() {
             words.extend([flag.into(), answer]);
         }
     }
     let mode = if provider == "codex" {
+        let join = term
+            .menu(
+                Title::AutoJoin,
+                Some(0),
+                &[
+                    Choice(Label::KeepJoin, ""),
+                    Choice(Label::Automatic, "on"),
+                    Choice(Label::ManualJoin, "off"),
+                ],
+                "Codex auto-join: on or off. Start a conversation when you join alone? \
+             Calls use your subscription quota. Blank: keep current setting (manual if new).",
+            )
+            .ok_or_else(cancelled)?;
+        if !join.is_empty() {
+            words.extend(["--voice-auto-join".into(), join]);
+        }
         Mode::Enable
     } else {
+        let cap = term
+            .ask(
+                Prompt::Field(Field::DailySpending),
+                "Daily spending limit in USD. Blank: keep current or default.",
+            )
+            .ok_or_else(cancelled)?;
+        if !cap.is_empty() {
+            words.extend(["--voice-cap-usd".into(), cap]);
+        }
         let (path, exists) = wizard_key(&text, &default_key(paths), provider)?;
         if exists {
             crate::relay::intake::read_secret(&path).map_err(Failure::Refused)?;
             words.extend(["--voice-key-file".into(), path.display().to_string()]);
             Mode::Enable
         } else {
+            let credential = if provider == "openai" {
+                Credential::OpenAiKey
+            } else {
+                Credential::GeminiKey
+            };
             let key = term
-                .hidden(&format!(
-                    "Paste your {provider} voice API key. Blank: skip voice changes."
-                ))
+                .ask(
+                    Prompt::Secret(credential),
+                    &format!("Paste your {provider} voice API key. Blank: skip voice changes."),
+                )
                 .ok_or_else(cancelled)?;
             if key.is_empty() {
                 describe_current(&text, planned, items);

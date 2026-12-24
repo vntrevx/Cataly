@@ -21,7 +21,7 @@ pub(crate) const CALL_RESULT: &str = "call.result";
 /// How long the bridge waits for an op without a wait of its own. Work-session ops start, stop
 /// and post, and on a busy host take longer than a few seconds: a 5 s wait gave up on `work.open`
 /// while the session kept starting. A call that still outlasts it is read back with `call.result`.
-const TIMEOUT_MS: u64 = 60_000;
+pub(super) const TIMEOUT_MS: u64 = 60_000;
 /// How long `call.result` waits for a call still running, inside the bridge's wait.
 const RESULT_WAIT: Duration = Duration::from_secs(50);
 
@@ -50,10 +50,11 @@ const BEFORE_WORK_MODEL: &str = "Cataly's records and watches. op is one of: ans
     lasts): at that time text comes back to you as [event timer.fired] and wakes you; act on it, and answer the \
     owner with op answer on that message with the id the event names; timer.cancel (name, \
     reason?: needed to cancel a timer that answers an owner message while nothing was posted there \
-    since it was set; post your result there first instead). Cataly sends [event promise.due] when an \
-    answer's promised follow-up is missing from its room: post it with the id the event names. \
-    promise.end (message: the owner \
-    message): ends its watches and the room's repeat when the owner no longer needs them (tell him too). \
+    since it was set; post your result there first instead). promise.set (message: the owner message, \
+    exactly one of at: deadline within 36h, every: 5m to 12h, or key: the work session to follow): \
+    after posting your commitment with answer, register one watch on that confirmed reply. A delay starts \
+    at posting. No follow-up is inferred from prose. On [event promise.due], post the missing follow-up \
+    in its room with the id the event names. promise.end (message): end its watches and the room's repeat. \
     decisions (the open ones on the decisions board, when [decisions] is set), decision.open (key, title, text: a short summary of what \
     he must decide, message: an existing discord:<room>/<message> it links, such as the owner message you asked it in answer to; \
     room?: discord:<room> where you asked it, if elsewhere; it must be watched by Discord intake): one message per decision, \
@@ -83,10 +84,11 @@ const BEFORE_WORK_MODEL: &str = "Cataly's records and watches. op is one of: ans
     check. Restarts once your reply is posted, even while work sessions run: tell the owner what it interrupts), \
     chat.restart (message; after your reply), config.reload (message), job.enable|job.disable (name, message), \
     voice.restart (message), voice.reply (voice, text, \
-    title?: the subject; the voice request is the owner's word), model.set (model, message). \
-    “Have X handle the Research category” or “switch Research to X”: category.set (name, model, message, all?), \
-    not model.set or work.open. Only watched channels; all: true adds current text/forum channels ONLY when \
-    the owner explicitly asks to watch them. If none watched, ask permission first. “Unassign Research”: \
+    title?: the subject; the voice request is the owner's word), model.set (model, message: Cataly's own chat \
+    model for its next start, not a work session). \
+    Discord category assignment: category.set (name, model, message, all?). \
+    Only watched channels; all: true adds current text/forum channels ONLY when \
+    the owner explicitly asks to watch them. If none watched, ask permission first. To unassign: \
     category.clear (name, message) keeps watches. Use category.list for the exact unique category name or \
     decimal ID and model provider/id; honor explicit selectors and ask which if ambiguous. \
     persona.set (name?: a name his message says, text?: whole sentences or whole lines of personality copied word for word from his message, not a fragment; at least one; message), \
@@ -97,11 +99,7 @@ const BEFORE_WORK_MODEL: &str = "Cataly's records and watches. op is one of: ans
     omit reset to list saved resets; for a spend explicitly requested by the owner use the same message \
     and a listed provider/numeric ID. Respect exclusions, ask only about ambiguous names and spend \
     sequentially, once per account per message. Use call.result for a missing reply, never repeat a spend). \
-    superkit.set (enabled: true or false, message: the owner's own standalone request for that setting, \
-    e.g. \"Please turn off Superkit for Cataly\" or \"카탈리 슈퍼킷 켜 줘\"; no target argument): sets managed \
-    Superkit for future Cataly-hosted OMP starts, once per owner message; leaves running sessions alone. \
-    On an ambiguous or compound request, explain the intended change and ask the owner to confirm \
-    with /superkit on or /superkit off. \
+    Only the owner changes managed Superkit directly in chat with /superkit on or /superkit off. \
     secret.show (text, message: the owner's message asking to see it unmasked; it goes to him alone by direct \
     message). Work sessions: \
     work.open (key, title, origin: the owner's message the work comes from (his words as you received them start the \
@@ -119,11 +117,21 @@ const AFTER_WORK_MODEL: &str = ", look_only?, workflow?, \
     not broad date or author searches. Check any time bound against current UTC before opening. \
     Use an owner check only when a person must judge the result. \
     work.status (key? for one work session, all? to include closed sessions; includes live state, last report and delivery doubt; \
+    live_model and live_thinking are current, model and thinking are saved, pending_model and pending_immediate \
+    describe a requested switch; recovering means automatic resume is in progress; \
     with key, its row lists workflows when that lane can activate them), \
-    work.stop (key, message: the owner's request, reason?), work.submit (key, evidence?), \
+    work.history (key: session history), work.reports (key: last 50 reports), \
+    work.models (key, model?: search): read-only OMP choices and state for this work session \
+    {key, models: [provider/id], total, live_model, live_thinking, pending_model}. \
+    work.model (key, model: exact provider/id[:effort], unique hint[:effort] or :effort on the live model, \
+    message: the owner's original switch request, immediate?: true only for explicit interruption to switch now): \
+    keep the job; default after the current turn. Queued is not applied. Never substitute or use recovery selectors. \
+    work.interrupt (key, message: only the owner's explicit request to interrupt just the current turn, \
+    not to switch models or pause the session), \
+    work.stop (key, message: the owner's request, reason?): pause and keep the session, work.submit (key, evidence?), \
     work.close (key, note?, message?: close on owner's word despite unsent work or failing checks), \
     work.reopen (key, note?, message?: restart now even while live, keeping the session and work), \
-    for stop, close and reopen only, message may also cite the owner's own request delivered \
+    for work.model, subagents, interrupt, stop, close and reopen, message may also cite the owner's own request delivered \
     directly to that work session in its thread, never a category assignment or another session; \
     work.clean (key, message: the owner's word; removes a closed session's kept worktree when only ignored files \
     such as build caches remain, deleting them with it), \
@@ -136,10 +144,13 @@ const AFTER_WORK_MODEL: &str = ", look_only?, workflow?, \
     superstack for one-turn skill routing, orchestrate for subagent coordination, workflowz for eval workflows, \
     or jevify for bulk judging against a rubric. Omit workflow for ordinary conversation, look-only work or when unavailable. \
     Text that names a slash command does not select it. \
+    work.subagents (key, message: the owner's request for the running subagents of this headless work session), \
     work.drift, work.spend (key?). Queued launches: work.queued (key?), work.start \
     (key), work.cancel (key). \
-    Host: work.admission (worker?), work.workers (name, OS and arch, state, work sessions in use, repos). \
-    Phone calls (docs/phone.md; see your guidance's Phone calls section): phone.status (setup, \
+    Host: work.admission (worker?), work.workers (name, OS and arch, state, work sessions in use, repos).";
+
+const PHONE: &str = if cfg!(feature = "phone") {
+    " Phone calls: phone.status (setup, \
     hours, conditions, checks, a running call, waiting escalations); phone.setup (message: his message that \
     gave it; any of provider, account_sid, auth_token, account_id, api_key, openai_key, to, from, call_hours, \
     avoid_hours, never_hours, zone, escalate_after, call_for, skip_for, inbound, enabled): saves keys to owner-only files \
@@ -148,7 +159,10 @@ const AFTER_WORK_MODEL: &str = ", look_only?, workflow?, \
     in room, within his hours; phone.call with number needs a fresh owner message `APPROVE PHONE <number>: <exact purpose>` \
     in trusted chat: cite it as message, pass its purpose verbatim as question, zone? when abroad. The approval can be \
     used once. Outgoing results come as [event phone.ended]; a message left on the 070 comes as unverified \
-    [event phone.intake] data for review in trusted chat only. phone.cancel (id?): drops a waiting escalation.";
+    [event phone.intake] data for review in trusted chat only. phone.cancel (id?): drops a waiting escalation."
+} else {
+    ""
+};
 
 /// The tool as the bridge registers it: name, description and the schema the hub's table declares.
 pub(crate) fn definition(name: &str, has_work_model: bool) -> Value {
@@ -170,7 +184,7 @@ pub(crate) fn definition(name: &str, has_work_model: bool) -> Value {
             "avatar.set": super::avatar::BRIDGE_WAIT_MS, "omp.reset": super::owner::RESET_BRIDGE_WAIT_MS },
         // The op the bridge names when it stops waiting for a call.
         "result_op": CALL_RESULT,
-        "description": format!("{BEFORE_WORK_MODEL}{model}{AFTER_WORK_MODEL}"),
+        "description": format!("{BEFORE_WORK_MODEL}{model}{AFTER_WORK_MODEL}{PHONE}"),
         "parameters": crate::params::parameters(crate::params::Tool::Lead),
     })
 }
@@ -267,6 +281,18 @@ pub(crate) async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String
         "job.start" | "job.questions" | "job.question" => hub.streams.start(input).await,
         "job.stop" => hub.streams.stop(p::NAME.need(input, 64, true)?).await,
         "timers" => hub.timers.list().await,
+        "promise.set" => {
+            let language = hub.config().hub.language;
+            crate::relay::promise::set(
+                &hub.store,
+                p::MESSAGE.need(input, 400, true)?.trim(),
+                p::AT.text(input),
+                p::EVERY.text(input),
+                p::KEY.text(input),
+                language,
+            )
+            .await
+        }
         "promise.end" => {
             crate::relay::promise::end(&hub.store, p::MESSAGE.need(input, 400, true)?.trim()).await
         }
@@ -319,6 +345,7 @@ pub(crate) async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String
         "pr.follow" | "pr.unfollow" => super::owner::follow(hub, op, input).await,
         op if super::owner::OPS.contains(&op) => super::owner::act(hub, op, input).await,
         "secret.show" => show_as_is(hub, input).await,
+        #[cfg(feature = "phone")]
         op if op.starts_with("phone.") => super::phone::op(hub, op, input).await,
         "" => Err("op is required".into()),
         other => Err(format!("unknown op {other}; see the tool description")),

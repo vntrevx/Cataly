@@ -1,18 +1,12 @@
 //! The tool calls a session's bridge forwarded in this hub run (EXT req. 18), by tool call ID:
 //! running ones and the answers of finished ones. A call ID seen again gets the first call's
-//! answer and runs nothing twice for the whole hub run, and Cataly can read the answer of a call
-//! its bridge stopped waiting for (`call.result`).
+//! answer while retained, and never runs twice during this hub run.
 //!
-//! One mutex decides whether a call is new. Running calls and recent answers stay in memory.
-//! Older answers move to an archive: an anonymous SQLite file that SQLite deletes when it closes,
-//! holding each answer sealed with a key made for this run and kept only in memory. In memory,
-//! each archived call keeps a 32-byte digest of its caller and ID and the ticket of its sealed
-//! record, so a repeat is recognised without reading the disk; only a repeat or a `call.result`
-//! reads its record back. Each side (Cataly's own calls, or all work sessions' together) has its
-//! own limits, so work sessions cannot use up the room for Cataly's calls. A side that has no
-//! room left refuses new calls and runs nothing; it never drops a running call or a kept answer.
+//! Recent answers stay in memory. Older answers move to a private temporary SQLite database,
+//! sealed under a per-run key. Lead and lanes have separate rolling answer budgets. Eviction
+//! drops the payload but keeps the digest of caller + ID on disk: expired is not unseen.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -20,8 +14,8 @@ use std::time::Duration;
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use ring::digest::{Context, SHA256};
 use ring::rand::{SecureRandom, SystemRandom};
-use rusqlite::Connection;
-use tokio::sync::{Notify, oneshot, watch};
+use rusqlite::{Connection, OptionalExtension};
+use tokio::sync::{oneshot, watch};
 
 use crate::sys::now_ms;
 
@@ -32,9 +26,8 @@ const KEPT: usize = 256;
 const KEPT_BYTES: usize = 8 << 20;
 /// Calls running at once per side; a call beyond them is refused.
 const RUNNING: usize = 256;
-/// Calls archived per side in one hub run; each holds a digest and a ticket in memory.
+/// Maximum retained answers and sealed bytes per side, excluding the digest index.
 const ARCHIVED: usize = 1 << 17;
-/// Sealed bytes archived per side in one hub run.
 const ARCHIVED_BYTES: usize = 128 << 20;
 /// Answers sent to the archive at once.
 const SPILL: usize = 64;
@@ -56,13 +49,13 @@ impl Caller {
 }
 
 /// A finished call's answer, as the bridge was or would have been given it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Answer {
     pub(crate) text: String,
     pub(crate) error: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum State {
     Running,
     Done(Answer),
@@ -78,16 +71,6 @@ pub(crate) enum Outcome {
     Lost,
 }
 
-/// Whether a finished call's answer has a copy in the archive yet.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kept {
-    Unsaved,
-    /// Being written under this ticket; the call leaves memory once the write is confirmed.
-    Saving(u32),
-    /// The archive could not take it; it stays in memory for the rest of the run.
-    Pinned,
-}
-
 struct Call {
     serial: u64,
     caller: Caller,
@@ -95,7 +78,7 @@ struct Call {
     op: String,
     started_ms: i64,
     state: watch::Sender<State>,
-    kept: Kept,
+    saving: Option<u32>,
 }
 
 impl Call {
@@ -112,55 +95,18 @@ impl Call {
     }
 }
 
-/// What one side has archived in this run, and why it can archive no more.
-#[derive(Default)]
-struct Side {
-    archived: usize,
-    archived_bytes: usize,
-    full: Option<String>,
-}
-
-impl Side {
-    /// This side archives nothing more in this run; the first reason stays and is logged once.
-    fn close(&mut self, lane: bool, why: String) {
-        if self.full.is_none() {
-            let side = if lane { "work sessions" } else { "cataly" };
-            crate::log::error(
-                "tool call archive closed; new calls of this side are refused",
-                &[("side", &side), ("reason", &why)],
-            );
-            self.full = Some(why);
-        }
-    }
-}
-
 #[derive(Default)]
 struct Hot {
     calls: VecDeque<Call>,
     next: u64,
-    /// Archived calls by digest of caller and ID: the ticket of each sealed record.
-    index: HashMap<[u8; 32], u32>,
+    /// Number of writes queued. Also the generation for a negative archive lookup.
     tickets: u32,
-    lead: Side,
-    lanes: Side,
-    archive: Option<Result<SyncSender<Job>, String>>,
-}
-
-impl Hot {
-    fn side(&mut self, lane: bool) -> &mut Side {
-        if lane {
-            &mut self.lanes
-        } else {
-            &mut self.lead
-        }
-    }
+    archive: Option<SyncSender<Job>>,
 }
 
 #[derive(Default)]
 struct Shared {
     hot: Mutex<Hot>,
-    /// Wakes a call waiting for room once an archive write settles.
-    settled: Notify,
 }
 
 impl Shared {
@@ -170,31 +116,25 @@ impl Shared {
 
     /// The archive confirmed or failed one write: a confirmed call leaves memory for the index.
     fn saved(&self, ticket: u32, saved: Result<(), String>) {
+        let mut hot = self.lock();
+        if let Some((at, call)) = hot
+            .calls
+            .iter_mut()
+            .enumerate()
+            .find(|(_, c)| c.saving == Some(ticket))
         {
-            let mut hot = self.lock();
-            if let Some(at) = hot
-                .calls
-                .iter()
-                .position(|c| c.kept == Kept::Saving(ticket))
-            {
-                match saved {
-                    Ok(()) => {
-                        if let Some(call) = hot.calls.remove(at) {
-                            hot.index.insert(digest(&call.caller, &call.id), ticket);
-                        }
-                    }
-                    Err(why) => {
-                        let mut lane = false;
-                        if let Some(call) = hot.calls.get_mut(at) {
-                            call.kept = Kept::Pinned;
-                            lane = call.caller.is_lane();
-                        }
-                        hot.side(lane).close(lane, why);
-                    }
+            match saved {
+                Ok(()) => {
+                    hot.calls.remove(at);
+                }
+                Err(why) => {
+                    // Keep the original answer live. A later spill uses a new ticket.
+                    call.saving = None;
+                    drop(hot);
+                    crate::log::warn("tool answer kept in memory", &[("reason", &why)]);
                 }
             }
         }
-        self.settled.notify_waiters();
     }
 }
 
@@ -271,80 +211,69 @@ pub(crate) enum Begun {
 
 enum Admit {
     Yes,
-    /// Room comes once an archive write settles.
-    Wait,
+    Full,
     No(String),
 }
 
 impl Calls {
-    /// Records a call before it runs, unless `caller` sent the same call ID before. Only a repeat
-    /// of an archived call, or a call waiting for room, waits; nothing is held while it does.
+    /// Admit under the hot lock, never hold it across I/O. If a write was queued during a
+    /// miss, the same ID could have run and left memory in the meantime. Probe again.
     pub(crate) async fn begin(&self, caller: &Caller, id: &str, op: &str) -> Begun {
-        let ticket = loop {
-            let mut settled = std::pin::pin!(self.inner.settled.notified());
-            {
+        let mut checked = 0;
+        let mut retried = false;
+        loop {
+            let generation = {
                 let mut hot = self.inner.lock();
                 if let Some(seen) = find(&hot.calls, caller, id) {
                     return Begun::Answered(seen);
                 }
-                if let Some(&ticket) = archived(&hot, caller, id) {
-                    break ticket;
+                if checked == hot.tickets {
+                    let why = match Self::room(&hot, caller) {
+                        Admit::Yes => return Begun::New(self.push(&mut hot, caller, id, op)),
+                        Admit::Full if !retried => {
+                            // The single FIFO reader observes all earlier writes before a miss.
+                            // One new spill can clear a prior write failure without spinning.
+                            retried = true;
+                            self.spill(&mut hot, caller.is_lane());
+                            continue;
+                        }
+                        Admit::Full => "its archive of earlier calls is busy".to_string(),
+                        Admit::No(why) => why,
+                    };
+                    return refused(
+                        op,
+                        format!(
+                            "Cataly refused call {id} ({op}): {why}. Nothing ran; make it again as a new call later"
+                        ),
+                    );
                 }
-                match self.admit(&mut hot, caller) {
-                    Admit::Yes => return Begun::New(self.push(&mut hot, caller, id, op)),
-                    Admit::No(why) => {
-                        let refused = Answer {
-                            text: format!(
-                                "Cataly refused call {id} ({op}): {why}. Nothing ran; make it \
-                                 again as a new call later"
-                            ),
-                            error: true,
-                        };
-                        let refused = State::Done(refused);
-                        return Begun::Answered(Seen::fixed(op.into(), now_ms(), refused));
-                    }
-                    Admit::Wait => {
-                        settled.as_mut().enable();
-                    }
+                hot.tickets
+            };
+            match self.read(caller, id).await {
+                Ok(Some(seen)) => return Begun::Answered(seen),
+                Ok(None) => checked = generation,
+                Err(why) => {
+                    return refused(
+                        op,
+                        format!(
+                            "Cannot verify the prior answer for call {id} ({why}); it was not run again. \
+                     Check what it would have changed before making a new call"
+                        ),
+                    );
                 }
             }
-            settled.await;
-        };
-        Begun::Answered(match self.read(ticket, caller, id).await {
-            Ok(record) => Seen::fixed(record.op, record.started_ms, record.state),
-            Err(why) => {
-                let unreadable = Answer {
-                    text: format!(
-                        "call {id} already ran in this hub run, but its answer could not be read \
-                         back ({why}); it was not run again. Check what it would have changed \
-                         before making a new call"
-                    ),
-                    error: true,
-                };
-                Seen::fixed(op.into(), now_ms(), State::Done(unreadable))
-            }
-        })
+        }
     }
 
-    /// A call `caller` sent in this hub run, running or finished. An error means an archived
-    /// answer could not be read back.
     pub(crate) async fn lookup(&self, caller: &Caller, id: &str) -> Result<Option<Seen>, String> {
-        let ticket = {
+        {
             let hot = self.inner.lock();
-            if let Some(seen) = find(&hot.calls, caller, id) {
-                return Ok(Some(seen));
+            let seen = find(&hot.calls, caller, id);
+            if seen.is_some() || hot.tickets == 0 {
+                return Ok(seen);
             }
-            match archived(&hot, caller, id) {
-                Some(&ticket) => ticket,
-                None => return Ok(None),
-            }
-        };
-        let record = self.read(ticket, caller, id).await?;
-        Ok(Some(Seen::fixed(
-            record.op,
-            record.started_ms,
-            record.state,
-        )))
+        }
+        self.read(caller, id).await
     }
 
     fn push(&self, hot: &mut Hot, caller: &Caller, id: &str, op: &str) -> Running {
@@ -357,7 +286,7 @@ impl Calls {
             op: op.to_string(),
             started_ms: now_ms(),
             state: watch::Sender::new(State::Running),
-            kept: Kept::Unsaved,
+            saving: None,
         });
         Running {
             calls: self.clone(),
@@ -367,7 +296,7 @@ impl Calls {
     }
 
     /// Whether `caller`'s side has room for one more call.
-    fn admit(&self, hot: &mut Hot, caller: &Caller) -> Admit {
+    fn room(hot: &Hot, caller: &Caller) -> Admit {
         let lane = caller.is_lane();
         let (mut running, mut kept, mut bytes) = (0, 0, 0);
         for call in hot.calls.iter().filter(|c| c.caller.is_lane() == lane) {
@@ -384,17 +313,7 @@ impl Calls {
         if kept < KEPT && bytes < KEPT_BYTES {
             return Admit::Yes;
         }
-        self.spill(hot, lane);
-        let saving = |c: &Call| c.caller.is_lane() == lane && matches!(c.kept, Kept::Saving(_));
-        if hot.calls.iter().any(saving) {
-            return Admit::Wait;
-        }
-        Admit::No(
-            hot.side(lane)
-                .full
-                .clone()
-                .unwrap_or_else(|| "its archive of earlier calls takes no more answers".into()),
-        )
+        Admit::Full
     }
 
     fn set(&self, serial: u64, state: State) {
@@ -410,47 +329,41 @@ impl Calls {
     /// Sends the oldest finished answers of one side to the archive while that side keeps more
     /// than half of its in-memory room.
     fn spill(&self, hot: &mut Hot, lane: bool) {
-        let unsaved =
-            |c: &Call| c.caller.is_lane() == lane && c.kept == Kept::Unsaved && c.finished();
+        let unsaved = |c: &Call| c.caller.is_lane() == lane && c.saving.is_none() && c.finished();
         let (mut kept, mut bytes) = hot
             .calls
             .iter()
             .filter(|c| unsaved(c))
             .fold((0, 0), |(n, b), c| (n + 1, b + c.bytes()));
         let over = |kept: usize, bytes: usize| kept > KEPT / 2 || bytes > KEPT_BYTES / 2;
-        if !over(kept, bytes) || hot.side(lane).full.is_some() {
+        if !over(kept, bytes) {
             return;
         }
-        let jobs = match self.archive(hot) {
-            Ok(jobs) => jobs,
-            Err(why) => {
-                hot.side(lane).close(lane, why);
+        let jobs = if let Some(jobs) = &hot.archive {
+            jobs
+        } else {
+            let (jobs, queue) = mpsc::sync_channel(QUEUE);
+            let shared = Arc::downgrade(&self.inner);
+            if let Err(error) = std::thread::Builder::new()
+                .name("cataly-calls".into())
+                .spawn(move || serve(&queue, &shared, ARCHIVED))
+            {
+                crate::log::warn("tool call archive unavailable", &[("error", &error)]);
                 return;
             }
+            hot.archive.insert(jobs)
         };
-        let Hot {
-            calls,
-            tickets,
-            lead,
-            lanes,
-            ..
-        } = hot;
-        let side = if lane { lanes } else { lead };
-        for call in calls.iter_mut().filter(|c| unsaved(c)).take(SPILL) {
+        let tickets = &mut hot.tickets;
+        for call in hot.calls.iter_mut().filter(|c| unsaved(c)).take(SPILL) {
             if !over(kept, bytes) {
                 break;
             }
             let payload_bytes = call.bytes();
-            if side.archived >= ARCHIVED || side.archived_bytes + payload_bytes > ARCHIVED_BYTES {
-                let why = format!(
-                    "its archive of this side's calls is full ({ARCHIVED} calls or {} MiB) until \
-                     the hub restarts",
-                    ARCHIVED_BYTES >> 20
-                );
-                side.close(lane, why);
+            let Some(next) = tickets.checked_add(1) else {
                 return;
-            }
+            };
             let job = Job::Put {
+                lane,
                 ticket: *tickets,
                 digest: digest(&call.caller, &call.id),
                 record: Record {
@@ -459,58 +372,35 @@ impl Calls {
                     state: call.state.borrow().clone(),
                 },
             };
-            match jobs.try_send(job) {
-                Ok(()) => {}
-                Err(TrySendError::Full(_)) => return,
-                Err(TrySendError::Disconnected(_)) => {
-                    side.close(lane, "its archive of earlier calls stopped".into());
-                    return;
-                }
+            if jobs.try_send(job).is_err() {
+                return;
             }
-            call.kept = Kept::Saving(*tickets);
-            *tickets += 1;
-            side.archived += 1;
-            side.archived_bytes += payload_bytes;
+            call.saving = Some(*tickets);
+            *tickets = next;
             kept -= 1;
             bytes -= payload_bytes;
         }
     }
 
-    /// The archive's queue, starting its thread on first use.
-    fn archive(&self, hot: &mut Hot) -> Result<SyncSender<Job>, String> {
-        hot.archive
-            .get_or_insert_with(|| {
-                let (jobs, queue) = mpsc::sync_channel(QUEUE);
-                let shared = Arc::downgrade(&self.inner);
-                std::thread::Builder::new()
-                    .name("cataly-calls".into())
-                    .spawn(move || serve(&queue, &shared))
-                    .map(|_| jobs)
-                    .map_err(|e| format!("its archive of earlier calls could not start: {e}"))
-            })
-            .clone()
-    }
-
     /// One archived call's record, read off the hub's threads.
-    async fn read(&self, ticket: u32, caller: &Caller, id: &str) -> Result<Record, String> {
+    async fn read(&self, caller: &Caller, id: &str) -> Result<Option<Seen>, String> {
         let (reply, answer) = oneshot::channel();
         let job = Job::Get {
-            ticket,
             digest: digest(caller, id),
             reply,
         };
         let sent = match &self.inner.lock().archive {
-            Some(Ok(jobs)) => jobs.try_send(job).map_err(|e| match e {
+            Some(jobs) => jobs.try_send(job).map_err(|e| match e {
                 TrySendError::Full(_) => "its archive of earlier calls is busy".to_string(),
                 TrySendError::Disconnected(_) => "its archive of earlier calls stopped".to_string(),
             }),
-            Some(Err(why)) => Err(why.clone()),
             None => Err("its archive of earlier calls is not open".into()),
         };
         sent?;
-        answer
+        let record = answer
             .await
-            .map_err(|_| "its archive of earlier calls stopped".to_string())?
+            .map_err(|_| "its archive of earlier calls stopped".to_string())??;
+        Ok(record.map(|r| Seen::fixed(r.op, r.started_ms, r.state)))
     }
 }
 
@@ -525,11 +415,12 @@ fn find(calls: &VecDeque<Call>, caller: &Caller, id: &str) -> Option<Seen> {
         })
 }
 
-fn archived<'a>(hot: &'a Hot, caller: &Caller, id: &str) -> Option<&'a u32> {
-    if hot.index.is_empty() {
-        return None;
-    }
-    hot.index.get(&digest(caller, id))
+fn refused(op: &str, text: String) -> Begun {
+    Begun::Answered(Seen::fixed(
+        op.into(),
+        now_ms(),
+        State::Done(Answer { text, error: true }),
+    ))
 }
 
 /// SHA-256 of the caller's kind, the length and bytes of its name, then the call ID: distinct
@@ -549,92 +440,89 @@ fn digest(caller: &Caller, id: &str) -> [u8; 32] {
 }
 
 /// A finished call as the archive keeps it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Record {
     op: String,
     started_ms: i64,
     state: State,
 }
 
-impl Record {
-    /// This process's own encoding: the archive lives and dies with the hub run.
-    fn encode(&self) -> Vec<u8> {
-        let (kind, text) = match &self.state {
-            State::Done(answer) => (u8::from(answer.error), answer.text.as_str()),
-            State::Running | State::Lost => (2, ""),
-        };
-        let mut out = Vec::with_capacity(33 + self.op.len() + text.len());
-        out.extend_from_slice(&self.started_ms.to_le_bytes());
-        out.push(kind);
-        out.extend_from_slice(&self.op.len().to_le_bytes());
-        out.extend_from_slice(self.op.as_bytes());
-        out.extend_from_slice(text.as_bytes());
-        out
-    }
-
-    fn decode(bytes: &[u8]) -> Option<Self> {
-        let (started, rest) = bytes.split_first_chunk::<8>()?;
-        let (&kind, rest) = rest.split_first()?;
-        let (len, rest) = rest.split_first_chunk::<{ size_of::<usize>() }>()?;
-        let (op, text) = rest.split_at_checked(usize::from_le_bytes(*len))?;
-        let text = String::from_utf8(text.to_vec()).ok()?;
-        let state = match kind {
-            0 | 1 => State::Done(Answer {
-                text,
-                error: kind == 1,
-            }),
-            2 => State::Lost,
-            _ => return None,
-        };
-        Some(Self {
-            op: String::from_utf8(op.to_vec()).ok()?,
-            started_ms: i64::from_le_bytes(*started),
-            state,
-        })
-    }
-}
-
 enum Job {
     Put {
+        lane: bool,
         ticket: u32,
         digest: [u8; 32],
         record: Record,
     },
     Get {
-        ticket: u32,
         digest: [u8; 32],
-        reply: oneshot::Sender<Result<Record, String>>,
+        reply: oneshot::Sender<Result<Option<Record>, String>>,
     },
 }
 
+#[derive(Default)]
+struct Window {
+    retained: VecDeque<(u32, usize)>,
+    bytes: usize,
+}
+
+impl Window {
+    fn retain(
+        &mut self,
+        db: &Connection,
+        ticket: u32,
+        size: usize,
+        limit: usize,
+    ) -> Result<(), String> {
+        self.retained.push_back((ticket, size));
+        self.bytes += size;
+        while self.retained.len() > limit || self.bytes > ARCHIVED_BYTES {
+            let Some((old, bytes)) = self.retained.front().copied() else {
+                break;
+            };
+            db.prepare_cached("UPDATE call SET sealed = NULL WHERE ticket = ?1")
+                .and_then(|mut expire| expire.execute([old]))
+                .map_err(|e| format!("could not expire an archived answer: {e}"))?;
+            self.retained.pop_front();
+            self.bytes -= bytes;
+        }
+        Ok(())
+    }
+}
+
 /// The archive's thread: it owns the database and the key, and ends with the registry.
-fn serve(jobs: &Receiver<Job>, shared: &Weak<Shared>) {
-    let archive = Archive::open();
+fn serve(jobs: &Receiver<Job>, shared: &Weak<Shared>, limit: usize) {
+    let mut archive: Option<Archive> = None;
+    let (mut lead, mut lanes) = (Window::default(), Window::default());
     for job in jobs {
         match job {
             Job::Put {
+                lane,
                 ticket,
                 digest,
                 record,
             } => {
-                let saved = match &archive {
-                    Ok(archive) => archive.put(ticket, &digest, &record),
-                    Err(why) => Err(why.clone()),
-                };
                 let Some(shared) = shared.upgrade() else {
                     return;
                 };
+                let window = if lane { &mut lanes } else { &mut lead };
+                let saved = (|| {
+                    let db = match &archive {
+                        Some(db) => db,
+                        None => archive.insert(Archive::open()?),
+                    };
+                    let size = db.put(ticket, &digest, &record)?;
+                    // The insert already committed. A failed trim must not replay it.
+                    if let Err(why) = window.retain(&db.db, ticket, size, limit) {
+                        crate::log::warn("tool answer expiry deferred", &[("reason", &why)]);
+                    }
+                    Ok(())
+                })();
                 shared.saved(ticket, saved);
             }
-            Job::Get {
-                ticket,
-                digest,
-                reply,
-            } => {
-                let _ = reply.send(match &archive {
-                    Ok(archive) => archive.get(ticket, &digest),
-                    Err(why) => Err(why.clone()),
-                });
+            Job::Get { digest, reply } => {
+                // Until the first successful open all answers are still in memory.
+                let _ = reply.send(archive.as_ref().map_or(Ok(None), |db| db.get(&digest)));
             }
         }
     }
@@ -664,7 +552,7 @@ impl Archive {
                 db.execute_batch(
                     "PRAGMA journal_mode = MEMORY; PRAGMA synchronous = OFF; \
                      PRAGMA cache_size = -256; \
-                     CREATE TABLE call (ticket INTEGER PRIMARY KEY, sealed BLOB NOT NULL);",
+                     CREATE TABLE call (ticket INTEGER PRIMARY KEY, digest BLOB UNIQUE NOT NULL, sealed BLOB);",
                 )?;
                 Ok(db)
             })
@@ -672,31 +560,40 @@ impl Archive {
         Ok(Self { db, seal })
     }
 
-    fn put(&self, ticket: u32, digest: &[u8; 32], record: &Record) -> Result<(), String> {
-        let mut sealed = record.encode();
-        let tag = self
-            .seal
-            .seal_in_place_separate_tag(nonce(ticket), aad(ticket, digest), &mut sealed)
+    fn put(&self, ticket: u32, digest: &[u8; 32], record: &Record) -> Result<usize, String> {
+        let mut sealed = serde_json::to_vec(record).map_err(|e| e.to_string())?;
+        self.seal
+            .seal_in_place_append_tag(nonce(ticket), aad(ticket, digest), &mut sealed)
             .map_err(|_| "an answer could not be sealed".to_string())?;
-        sealed.extend_from_slice(tag.as_ref());
         self.db
-            .prepare_cached("INSERT INTO call (ticket, sealed) VALUES (?1, ?2)")
-            .and_then(|mut insert| insert.execute((ticket, &sealed)))
-            .map(drop)
+            .prepare_cached("INSERT INTO call (ticket, digest, sealed) VALUES (?1, ?2, ?3)")
+            .and_then(|mut insert| insert.execute((ticket, digest, &sealed)))
+            .map(|_| sealed.len())
             .map_err(|e| format!("its archive of earlier calls failed: {e}"))
     }
 
-    fn get(&self, ticket: u32, digest: &[u8; 32]) -> Result<Record, String> {
-        let mut sealed: Vec<u8> = self
+    fn get(&self, digest: &[u8; 32]) -> Result<Option<Record>, String> {
+        let row = self
             .db
-            .prepare_cached("SELECT sealed FROM call WHERE ticket = ?1")
-            .and_then(|mut select| select.query_row([ticket], |row| row.get(0)))
+            .prepare_cached("SELECT ticket, sealed FROM call WHERE digest = ?1")
+            .and_then(|mut select| {
+                select.query_row([digest], |row| {
+                    Ok((row.get::<_, u32>(0)?, row.get::<_, Option<Vec<u8>>>(1)?))
+                })
+            })
+            .optional()
             .map_err(|e| format!("its archive of earlier calls failed: {e}"))?;
+        let Some((ticket, sealed)) = row else {
+            return Ok(None);
+        };
+        let mut sealed = sealed.ok_or("this call already ran; its answer expired")?;
         let plain = self
             .seal
             .open_in_place(nonce(ticket), aad(ticket, digest), &mut sealed)
             .map_err(|_| "the archived answer failed its integrity check".to_string())?;
-        Record::decode(plain).ok_or_else(|| "the archived answer is malformed".into())
+        serde_json::from_slice(plain)
+            .map(Some)
+            .map_err(|_| "the archived answer is malformed".into())
     }
 }
 
@@ -819,7 +716,6 @@ mod tests {
         {
             let hot = calls.inner.lock();
             assert!(hot.calls.len() <= KEPT, "{}", hot.calls.len());
-            assert!(hot.index.len() >= total - KEPT, "older answers archived");
         }
         for n in [0, 1, 2, 3, KEPT, total - 1] {
             let id = format!("f{n}");
@@ -850,6 +746,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_write_can_recover_without_repeating_the_call() {
+        let calls = Calls::default();
+        let (tx, rx) = mpsc::sync_channel(QUEUE);
+        calls.inner.lock().archive = Some(tx);
+        let big = "x".repeat(KEPT_BYTES);
+        new(&calls, &Caller::Lead, "posted")
+            .await
+            .finish(answer(&big, false));
+        let Job::Put { ticket, .. } = rx.try_recv().unwrap() else {
+            panic!("missing write")
+        };
+        calls
+            .inner
+            .saved(ticket, Err("temporary disk failure".into()));
+        assert_eq!(
+            answered(&calls, &Caller::Lead, "posted").await,
+            Outcome::Done(answer(&big, false))
+        );
+
+        let weak = Arc::downgrade(&calls.inner);
+        std::thread::spawn(move || serve(&rx, &weak, ARCHIVED));
+        new(&calls, &Caller::Lead, "next")
+            .await
+            .finish(answer("ok", false));
+        assert_eq!(
+            answered(&calls, &Caller::Lead, "posted").await,
+            Outcome::Done(answer(&big, false))
+        );
+    }
+
+    #[tokio::test]
     async fn a_large_answer_moves_to_the_archive_and_reads_back_whole() {
         let calls = Calls::default();
         let big = "x".repeat(KEPT_BYTES);
@@ -859,11 +786,6 @@ mod tests {
         new(&calls, &Caller::Lead, "next")
             .await
             .finish(answer("ok", false));
-        assert_eq!(
-            calls.inner.lock().index.len(),
-            1,
-            "over the byte budget, the large answer is archived"
-        );
         assert_eq!(
             answered(&calls, &Caller::Lead, "big").await,
             Outcome::Done(answer(&big, false))
@@ -908,30 +830,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_side_whose_archive_is_full_refuses_new_calls_and_still_reads_back_old_ones() {
+    async fn expiring_an_answer_never_replays_it_or_stops_new_calls() {
         let calls = Calls::default();
+        let (tx, rx) = mpsc::sync_channel(QUEUE);
+        let weak = Arc::downgrade(&calls.inner);
+        std::thread::spawn(move || serve(&rx, &weak, 1));
+        calls.inner.lock().archive = Some(tx);
         let lane = Caller::Lane("h".into());
-        calls.inner.lock().lanes.archived = ARCHIVED;
-        for n in 0..KEPT {
+        for n in 0..KEPT / 2 + 2 {
             new(&calls, &lane, &format!("l{n}"))
                 .await
                 .finish(answer("ok", false));
         }
-        let Begun::Answered(refused) = calls.begin(&lane, "more", "report").await else {
-            panic!("a side with no room left refuses");
-        };
-        let Outcome::Done(Answer { text, error: true }) = refused.wait(None).await else {
-            panic!("a refusal is an error");
-        };
-        assert!(text.contains("full"), "{text}");
-        assert_eq!(
-            answered(&calls, &lane, "l0").await,
-            Outcome::Done(answer("ok", false)),
-            "kept answers stay readable"
-        );
-        new(&calls, &Caller::Lead, "answer")
+        new(&calls, &lane, "more")
             .await
             .finish(answer("posted", false));
+        let Outcome::Done(Answer { text, error: true }) = answered(&calls, &lane, "l0").await
+        else {
+            panic!("expired call must not be run again");
+        };
+        assert!(text.contains("expired"), "{text}");
+        assert_eq!(
+            answered(&calls, &lane, "l2").await,
+            Outcome::Done(answer("ok", false))
+        );
+        new(&calls, &Caller::Lead, "l0")
+            .await
+            .finish(answer("independent", false));
     }
 
     #[tokio::test]
@@ -958,7 +883,7 @@ mod tests {
         drop(calls.begin(&Caller::Lead, "f0", "digest").now_or_never());
         assert_eq!(answered(&calls, &Caller::Lead, "f0").await, first(0));
         let (stopped, _) = mpsc::sync_channel(1);
-        calls.inner.lock().archive = Some(Ok(stopped));
+        calls.inner.lock().archive = Some(stopped);
         let Outcome::Done(Answer { text, error: true }) =
             answered(&calls, &Caller::Lead, "f0").await
         else {
@@ -978,25 +903,21 @@ mod tests {
         };
         let key = digest(&Caller::Lead, "c1");
         archive.put(0, &key, &record).unwrap();
-        assert_eq!(archive.get(0, &key), Ok(record));
+        assert_eq!(archive.get(&key), Ok(Some(record)));
         let stored: Vec<u8> = archive
             .db
             .query_row("SELECT sealed FROM call", [], |row| row.get(0))
             .unwrap();
         assert!(!stored.windows(12).any(|w| w == b"plain secret"));
-        assert!(
-            archive
-                .get(0, &digest(&Caller::Lane(String::new()), "c1"))
-                .is_err()
+        assert_eq!(
+            archive.get(&digest(&Caller::Lane(String::new()), "c1")),
+            Ok(None)
         );
         archive
             .db
             .execute("UPDATE call SET sealed = sealed || x'00'", [])
             .unwrap();
-        assert!(
-            archive.get(0, &key).is_err(),
-            "a changed record fails closed"
-        );
+        assert!(archive.get(&key).is_err(), "a changed record fails closed");
         assert_ne!(
             digest(&Caller::Lane("a".into()), "bc"),
             digest(&Caller::Lane("ab".into()), "c")

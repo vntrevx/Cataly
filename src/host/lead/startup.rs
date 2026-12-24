@@ -6,67 +6,36 @@ use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
 use crate::host::StartError;
+use crate::host::lead::notice::{Cause, Hold};
 pub(crate) use crate::store::host::episode::Begin;
-use crate::sys::backoff::Backoff;
 
 pub(crate) const STARTUP_BUDGET: Duration = Duration::from_secs(60);
 pub(crate) const STARTUP_NOTICE: Duration = Duration::from_secs(15);
 // Includes bounded stdin shutdown, input grace, TERM, KILL/reap, and stderr drainage.
 pub(crate) const STARTUP_CLEANUP_BUDGET: Duration = Duration::from_secs(30);
-pub(crate) const EPISODE_BUDGET: Duration = Duration::from_secs(300);
-pub(crate) const RETRY_DELAYS: [Duration; 5] = {
-    let mut backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(16));
-    [
-        backoff.next_delay(),
-        backoff.next_delay(),
-        backoff.next_delay(),
-        backoff.next_delay(),
-        backoff.next_delay(),
-    ]
-};
 
-/// Convert the persisted wall-clock end once; the attempt measures elapsed work monotonically.
-pub(crate) fn episode_deadline(deadline_ms: i64) -> Instant {
-    let now = Instant::now();
-    let remaining = deadline_ms.saturating_sub(crate::sys::now_ms());
-    now + Duration::from_millis(u64::try_from(remaining).unwrap_or(0))
-}
-
-fn episode_exhausted() -> StartError {
-    StartError::Startup {
-        stage: StartupStage::Prepare,
-        outcome: StartupOutcome::Rejected,
-        cleanup: Cleanup::NotSpawned,
-        detail: "300 s recovery episode has no startup and cleanup budget remaining".into(),
+pub(crate) fn stock_deadline() -> Instant {
+    // Exercise the real timeout and cleanup in an isolated test hub. Its retry gets the
+    // ordinary budget, even on a slow runner.
+    #[cfg(debug_assertions)]
+    if crate::sys::fault::named("short_first_stock_deadline") {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static USED: AtomicBool = AtomicBool::new(false);
+        if !USED.swap(true, Ordering::Relaxed) {
+            return Instant::now() + Duration::from_secs(1);
+        }
     }
+    Instant::now() + STARTUP_BUDGET
 }
 
-/// Admit a full stock attempt with its cleanup, or refuse before a child can spawn.
-pub(crate) fn stock_deadline(episode: Option<Instant>) -> Result<Instant, StartError> {
-    let deadline = Instant::now() + STARTUP_BUDGET;
-    if episode.is_some_and(|end| deadline + STARTUP_CLEANUP_BUDGET > end) {
-        return Err(episode_exhausted());
-    }
-    Ok(deadline)
-}
-
-/// Suspend the stock deadline only when the entire optional step fits outside it and its cleanup.
+/// Optional package preparation has its own timeout; exclude it from OMP's startup clock.
 pub(crate) async fn outside_stock_budget<T>(
     deadline: Instant,
-    episode: Option<Instant>,
-    limit: Duration,
     prepare: impl Future<Output = Result<Option<T>, StartError>>,
 ) -> Result<(Option<T>, Instant), StartError> {
-    if episode.is_some_and(|end| deadline + STARTUP_CLEANUP_BUDGET + limit > end) {
-        return Ok((None, deadline));
-    }
     let began = Instant::now();
     let package = prepare.await?;
-    let deadline = deadline + began.elapsed();
-    if episode.is_some_and(|end| deadline + STARTUP_CLEANUP_BUDGET > end) {
-        return Err(episode_exhausted());
-    }
-    Ok((package, deadline))
+    Ok((package, deadline + began.elapsed()))
 }
 
 /// Preserve cancellation even if optional preparation was skipped without polling its future.
@@ -97,6 +66,7 @@ pub(crate) enum StartupStage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum StartupOutcome {
+    LeaseUnavailable,
     Timeout,
     Rejected,
     Cancelled,
@@ -129,13 +99,12 @@ pub(crate) struct Recovery<'a> {
 }
 
 impl Recovery<'_> {
-    /// Waits out a persisted backoff without losing cancellation or the absolute episode cap. An
-    /// automatic start: it continues the live episode, else begins a fresh one (see `Begin::Renew`).
+    /// Wait out a persisted delay unless this startup is cancelled.
     pub(crate) async fn admit(
         &self,
         session_id: &str,
         mut cancel: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<crate::store::host::episode::Episode, String> {
+    ) -> Result<crate::store::host::episode::Episode, Hold> {
         let episode = self.begin(session_id, Begin::Renew).await?;
         if let Some(next) = episode.next_ms {
             let wait = Duration::from_millis(
@@ -143,10 +112,9 @@ impl Recovery<'_> {
             );
             tokio::select! {
                 biased;
-                () = cancelled(&mut cancel) => return Err("startup retry cancelled".into()),
+                () = cancelled(&mut cancel) => return Err(Hold::new(Cause::Stopped, "startup retry cancelled".into())),
                 () = tokio::time::sleep(wait) => {},
             }
-            return self.begin(session_id, Begin::Continue).await;
         }
         Ok(episode)
     }
@@ -155,7 +123,7 @@ impl Recovery<'_> {
         &self,
         session_id: &str,
         mode: Begin,
-    ) -> Result<crate::store::host::episode::Episode, String> {
+    ) -> Result<crate::store::host::episode::Episode, Hold> {
         self.change(crate::store::host::episode::Change::Begin {
             target: self.target.into(),
             session_id: session_id.into(),
@@ -165,27 +133,20 @@ impl Recovery<'_> {
         let episode = self
             .read()
             .await?
-            .ok_or("recovery episode was not recorded")?;
+            .ok_or_else(|| "recovery episode was not recorded".to_string())?;
         if episode.session_id != session_id || episode.state != "active" {
             // The first cause stays visible after a hub restart or an update finds the hold.
-            let cause = episode
+            let detail = episode
                 .detail
                 .as_deref()
                 .map_or_else(String::new, |d| format!(" ({d})"));
-            return Err(format!(
-                "recovery is {}{cause}; explicit owner retry required",
-                episode.state
+            return Err(Hold::new(
+                episode.cause.unwrap_or(Cause::Other),
+                format!(
+                    "recovery is {}{detail}; explicit owner retry required",
+                    episode.state
+                ),
             ));
-        }
-        let reserve = i64::try_from((STARTUP_BUDGET + STARTUP_CLEANUP_BUDGET).as_millis())
-            .unwrap_or(i64::MAX);
-        if crate::sys::now_ms().saturating_add(reserve) > episode.deadline_ms {
-            self.end(
-                "held",
-                Some("300 s recovery episode has no startup and cleanup budget remaining".into()),
-            )
-            .await?;
-            return Err("300 s recovery episode exhausted; conversation retained".into());
         }
         Ok(episode)
     }
@@ -194,10 +155,6 @@ impl Recovery<'_> {
         &self,
         error: &crate::host::StartError,
     ) -> Result<Option<Duration>, String> {
-        if !error.retryable() {
-            self.end("held", Some(error.to_string())).await?;
-            return Ok(None);
-        }
         self.change(crate::store::host::episode::Change::Retry {
             target: self.target.into(),
             detail: error.to_string(),
@@ -222,6 +179,14 @@ impl Recovery<'_> {
             .read(move |reads| reads.startup_episode(&target))
             .await
             .map_err(|e| e.to_string())
+    }
+
+    pub(super) async fn record_hold(&self, hold: &Hold) -> Result<(), String> {
+        self.end(
+            "held",
+            Some(serde_json::to_string(hold).map_err(|e| e.to_string())?),
+        )
+        .await
     }
 
     pub(crate) async fn end(&self, state: &str, detail: Option<String>) -> Result<(), String> {
@@ -254,13 +219,18 @@ pub(crate) async fn cancelled(cancel: &mut tokio::sync::watch::Receiver<bool>) {
 }
 
 /// Reports prolonged startup once. Keep the notice valid only while the owned future is pending.
-pub(crate) async fn with_notice<F: Future, T>(start: F, notice: impl FnOnce() -> T) -> F::Output {
+pub(crate) async fn with_notice<F: Future, T>(
+    start: F,
+    notice: impl Future<Output = T>,
+) -> F::Output {
     tokio::pin!(start);
     tokio::select! {
         biased;
         result = &mut start => result,
-        () = tokio::time::sleep(STARTUP_NOTICE) => {
-            let _pending = notice();
+        _pending = async {
+            tokio::time::sleep(STARTUP_NOTICE).await;
+            notice.await
+        } => {
             start.await
         }
     }
@@ -280,7 +250,9 @@ mod tests {
                 tokio::time::sleep(Duration::from_secs(59)).await;
                 "bound A"
             },
-            || noticed.set(Some(began.elapsed())),
+            async {
+                noticed.set(Some(began.elapsed()));
+            },
         )
         .await;
         assert_eq!(noticed.get(), Some(Duration::from_secs(15)));
@@ -288,19 +260,29 @@ mod tests {
         assert_eq!(began.elapsed(), Duration::from_secs(59));
 
         noticed.set(None);
-        with_notice(tokio::time::sleep(STARTUP_NOTICE), || {
+        with_notice(tokio::time::sleep(STARTUP_NOTICE), async {
             noticed.set(Some(began.elapsed()));
         })
         .await;
         assert_eq!(noticed.get(), None, "ready on the notice boundary");
+
+        let began = Instant::now();
+        with_notice(tokio::time::sleep(Duration::from_secs(20)), async {
+            noticed.set(Some(began.elapsed()));
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        })
+        .await;
+        assert_eq!(noticed.get(), Some(STARTUP_NOTICE));
+        assert_eq!(
+            began.elapsed(),
+            Duration::from_secs(20),
+            "a slow relay cannot delay startup"
+        );
     }
 
-    /// An automatic start continues only a live episode: 250 s into its window, with less left
-    /// than one attempt and its cleanup, it holds (the cap stays). A window that closed long ago,
-    /// or an episode that ended bound, begins a fresh episode; a held or cancelled episode stays
-    /// the hold until the owner's retry.
+    /// An idle active series keeps its owner; a completed binding starts a new one.
     #[tokio::test]
-    async fn an_automatic_start_renews_only_an_ended_or_expired_episode() {
+    async fn delay_expiry_does_not_replace_ownership_or_end_a_hold() {
         let state = crate::sys::fs::tests::scratch("episode-renewal");
         let db = state.join("store.db");
         let (store, writer) = crate::store::Store::open(&db, &state.join("backup")).unwrap();
@@ -323,21 +305,20 @@ mod tests {
         let now = crate::sys::now_ms();
 
         set(now - 250_000, "active", 2);
-        let held = recovery.admit("A", cancelled.clone()).await.unwrap_err();
-        assert!(held.contains("300 s recovery episode exhausted"), "{held}");
-        let episode = recovery.read().await.unwrap().unwrap();
-        assert_eq!(
-            (episode.state.as_str(), episode.started_ms, episode.retries),
-            ("held", now - 250_000, 2)
-        );
+        let current = recovery.admit("A", cancelled.clone()).await.unwrap();
+        assert_eq!((current.started_ms, current.retries), (now - 250_000, 2));
 
         for (started, ended) in [(now - 7_200_000, "active"), (now - 86_400_000, "bound")] {
             set(started, ended, 3);
             recovery.admit("A", cancelled.clone()).await.unwrap();
             let episode = recovery.read().await.unwrap().unwrap();
             assert_eq!(episode.state, "active", "{ended}");
-            assert!(episode.started_ms >= now, "{ended}: {episode:?}");
-            assert_eq!(episode.deadline_ms, episode.started_ms + 300_000);
+            if ended == "active" {
+                assert_eq!(episode.started_ms, started);
+            } else {
+                assert!(episode.started_ms >= now, "{episode:?}");
+            }
+            assert!(episode.deadline_ms >= now + 300_000);
             assert_eq!(episode.retries, 0, "{ended}");
         }
 
@@ -345,8 +326,8 @@ mod tests {
             set(now - 7_200_000, hold, 5);
             let refused = recovery.admit("A", cancelled.clone()).await.unwrap_err();
             assert!(
-                refused.starts_with(&format!("recovery is {hold}")),
-                "{refused}"
+                refused.reason.starts_with(&format!("recovery is {hold}")),
+                "{refused:?}"
             );
             let episode = recovery.read().await.unwrap().unwrap();
             assert_eq!(episode.started_ms, now - 7_200_000, "{hold} stays");

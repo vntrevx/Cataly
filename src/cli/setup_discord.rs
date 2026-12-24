@@ -25,6 +25,7 @@ use serde_json::{Value, json};
 use super::args::Parsed;
 use super::out;
 use super::setup::Terminal;
+use super::setup::prompt::{Credential, Field, Prompt};
 use crate::config::file;
 use crate::config::{self, Config, Destination, Language, sha256_hex};
 use crate::lanes::ThreadStatus;
@@ -53,12 +54,15 @@ const PERMISSIONS: u64 = (1 << 4)
     | EMBED_LINKS
     | ATTACH_FILES
     | (1 << 16)
-    | CONNECT
-    | SPEAK
+    | if cfg!(feature = "voice") {
+        CONNECT | SPEAK
+    } else {
+        0
+    }
     | (1 << 34)
     | (1 << 35)
     | (1 << 38)
-    | (1 << 51);
+    | if cfg!(feature = "ops") { 1 << 51 } else { 0 };
 const ADMINISTRATOR: u64 = 1 << 3;
 const VIEW_CHANNEL: u64 = 1 << 10;
 const EMBED_LINKS: u64 = 1 << 14;
@@ -354,13 +358,10 @@ impl Flow<'_> {
             );
             return Err(self.stop("token", next));
         };
-        let prompt = if wizard {
-            "Paste your Discord bot token:"
-        } else {
-            "Bot token (not shown):"
-        };
+        let mut rejected = !token.is_empty();
         for _ in 0..TRIES {
-            let Some(typed) = term.hidden(prompt) else {
+            let prompt = Prompt::Secret(Credential::DiscordToken { rejected });
+            let Some(typed) = term.ask(prompt, "Bot token (not shown):") else {
                 let next = if wizard {
                     "No token was entered. Select Retry to paste your bot token.".to_string()
                 } else {
@@ -380,7 +381,10 @@ impl Flow<'_> {
             }
             match bot(&base, &typed).await {
                 Ok((rest, me)) => return Ok((rest, me, true)),
-                Err((true, why)) => self.say(&format!("Discord refused that token ({why})")),
+                Err((true, why)) => {
+                    rejected = true;
+                    self.say(&format!("Discord refused that token ({why})"));
+                }
                 Err((false, why)) => {
                     return Err(self.stop("token", format!("cannot reach Discord: {why}")));
                 }
@@ -419,6 +423,7 @@ impl Flow<'_> {
             self.say(&format!(
                 "Add the bot to your server: open {link}, pick the server, then Authorize."
             ));
+            #[cfg(feature = "ops")]
             self.say(
                 "The link asks for Pin Messages so the ops panel can pin its message; without it the panel still works, unpinned.",
             );
@@ -522,7 +527,10 @@ impl Flow<'_> {
             self.say(&format!("  {}. {name} ({id})", i + 1));
         }
         for _ in 0..TRIES {
-            let answer = term.ask(&format!("Which one is yours? [1-{}]", list.len()))?;
+            let answer = term.ask(
+                Prompt::Field(Field::DiscordServer),
+                &format!("Which one is yours? [1-{}]", list.len()),
+            )?;
             if let Some(g) = answer
                 .parse::<usize>()
                 .ok()
@@ -778,6 +786,7 @@ impl Flow<'_> {
         if let Some(term) = self.term {
             for _ in 0..TRIES {
                 let Some(answer) = term.ask(
+                    Prompt::Field(Field::DiscordOwner),
                     "Your Discord user ID (Discord settings, Advanced, Developer Mode on; then right-click your name, Copy User ID):",
                 ) else {
                     break;
@@ -888,15 +897,13 @@ impl Discord {
             out::wizard_link(PORTAL);
         }
         let wizard = out::wizard_active();
-        let prompt = if wizard {
-            "Select Continue after saving the change in Discord."
-        } else {
-            "Press Enter once it is on:"
-        };
         if let Some(term) = term {
             for _ in 0..TRIES {
                 out::line(&format!("Please {place}."));
-                if term.ask(prompt).is_none() {
+                if term
+                    .ask(Prompt::MessageContent(""), "Press Enter once it is on:")
+                    .is_none()
+                {
                     break;
                 }
                 if intent_on(&application(&self.rest).await?) {
@@ -1042,8 +1049,10 @@ impl Discord {
     ) -> Result<Snowflake, String> {
         let topic = if name == LEAD {
             "Talk with Cataly here."
-        } else {
+        } else if cfg!(feature = "ops") {
             "Cataly's status panel and alerts."
+        } else {
+            "Cataly's job notices."
         };
         match self
             .rest
@@ -1720,8 +1729,11 @@ mod tests {
 
     #[test]
     fn invite_permissions_are_the_ones_cataly_uses() {
-        assert_eq!(PERMISSIONS, 2_252_126_234_463_312);
-        assert_eq!(PERMISSIONS & (CONNECT | SPEAK), CONNECT | SPEAK);
+        assert_eq!(
+            PERMISSIONS & (CONNECT | SPEAK) != 0,
+            cfg!(feature = "voice")
+        );
+        assert_eq!(PERMISSIONS & (1 << 51) != 0, cfg!(feature = "ops"));
         assert_eq!(
             PERMISSIONS & (EMBED_LINKS | ATTACH_FILES),
             EMBED_LINKS | ATTACH_FILES

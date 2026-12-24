@@ -363,10 +363,11 @@ Totals: KEEP 36, SIMPLIFY 12, MERGE 3, DROP 11 (62 capabilities).
     prices) / 1,000,000; cached plus written above input is invalid and fails the session.
 82. VOICE-19 No session starts while the daily, total (if non-zero) or spending cap is reached; one
     text notice per day. A corrupt ledger stops voice; it is never reset.
-83. VOICE-20 After a provider failure, start timeout, buffer overflow, stall or ledger failure,
-    voice is held until an explicit restart, with one text notice; the hold survives a restart. No
-    paid call is retried automatically. A new session waits for the previous one's accounting and
-    summary.
+83. VOICE-20 A start timeout ends that attempt. Speech and repeated presence updates cannot
+    retry it; the owner can leave and rejoin or explicitly restart voice. Provider failures, buffer
+    overflows, stalls and ledger failures still hold voice until explicit restart, with one text
+    notice. No paid call is retried automatically. A new session waits for the previous one's
+    accounting and summary.
 84. VOICE-21 At session end, if anything was said or done, the summary model is asked for 3 to 5
     short lines in the owner's language (60 s, 600 output tokens, storage off); its usage is
     recorded; summary, every tool outcome and optional cost estimate are posted in pieces of at

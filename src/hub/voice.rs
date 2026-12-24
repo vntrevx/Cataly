@@ -72,6 +72,13 @@ impl Drop for ActiveCodex {
     }
 }
 
+/// Bound to the running call's settings, even while a reload winds it down.
+struct Feed {
+    tx: mpsc::Sender<GatewayEvent>,
+    owner: u64,
+    channel: u64,
+}
+
 /// The Gateway facts kept for the next call.
 #[derive(Default)]
 struct Gate {
@@ -89,17 +96,20 @@ struct Gate {
     codex: Option<ActiveCodex>,
     /// One automatic attempt per visit, including across a stop, failure or Gateway resume.
     attempted: Option<(CodexRoute, String)>,
-    /// The running call's feed and its voice channel.
-    feed: Option<(mpsc::Sender<GatewayEvent>, u64)>,
+    feed: Option<Feed>,
 }
 
 impl Gate {
+    fn clear_guild(&mut self) {
+        self.snapshot = false;
+        self.states.clear();
+        self.channels.clear();
+    }
+
     fn seen(&mut self, guild: Option<u64>, seen: Seen<'_>) {
         if guild.is_some() && self.guild != guild {
             self.guild = guild;
-            self.snapshot = false;
-            self.states.clear();
-            self.channels.clear();
+            self.clear_guild();
         }
         match seen {
             Seen::Up { bot, resumed } => {
@@ -107,9 +117,7 @@ impl Gate {
                 self.up = true;
                 self.live_since_ms = now_ms();
                 if !resumed {
-                    self.snapshot = false;
-                    self.states.clear();
-                    self.channels.clear();
+                    self.clear_guild();
                 }
                 self.send(GatewayEvent::Ready { bot, resumed });
             }
@@ -129,9 +137,7 @@ impl Gate {
                         self.guild_snapshot(d);
                     }
                     "GUILD_DELETE" if for_guild("id") => {
-                        self.snapshot = false;
-                        self.states.clear();
-                        self.channels.clear();
+                        self.clear_guild();
                     }
                     "CHANNEL_CREATE" | "CHANNEL_UPDATE" if for_guild("guild_id") => {
                         if let (Some(channel), Some(kind)) = (id(&d["id"]), d["type"].as_u64()) {
@@ -144,41 +150,48 @@ impl Gate {
                         }
                     }
                     "VOICE_STATE_UPDATE" if for_guild("guild_id") => {
-                        let (Some(user), Some(session)) =
-                            (id(&d["user_id"]), d["session_id"].as_str())
-                        else {
+                        let Some((user, channel, session)) = voice_state(d) else {
                             self.snapshot = false;
                             self.revoke_codex();
                             return;
                         };
-                        let channel = id(&d["channel_id"]);
-                        if channel.is_none() && !d["channel_id"].is_null() {
-                            self.snapshot = false;
-                            self.revoke_codex();
-                        } else if self.attempted.as_ref().is_some_and(|(route, _)| {
+                        if self.attempted.as_ref().is_some_and(|(route, _)| {
                             user == route.owner && channel != Some(route.voice)
                         }) {
                             self.attempted = None;
                         }
-                        self.states.insert(user, (channel, session.to_string()));
-                        self.send(GatewayEvent::VoiceState {
-                            user,
-                            channel,
-                            session_id: session.to_string(),
-                        });
+                        // The hub checks every occupant for revocation. Only the owner and
+                        // bot affect the call transport, including moves out of the room.
+                        if channel.is_some() {
+                            self.states.insert(user, (channel, session.to_string()));
+                        } else {
+                            self.states.remove(&user);
+                        }
+                        if let Some(feed) = &self.feed {
+                            if user == feed.owner {
+                                self.send(GatewayEvent::Owner(channel == Some(feed.channel)));
+                            } else if self.bot == Some(user) {
+                                self.send(GatewayEvent::Bot {
+                                    user,
+                                    channel,
+                                    session_id: session.to_string(),
+                                });
+                            }
+                        }
                     }
                     "VOICE_SERVER_UPDATE" if for_guild("guild_id") => {
-                        let endpoint = d["endpoint"].as_str().map(str::to_string);
+                        let endpoint = d["endpoint"].as_str();
                         if endpoint.is_none() {
                             self.revoke_codex();
                         }
-                        let Some(token) = d["token"].as_str() else {
-                            return;
-                        };
-                        self.send(GatewayEvent::VoiceServer {
-                            token: token.to_string(),
-                            endpoint,
-                        });
+                        if self.feed.is_some()
+                            && let Some(token) = d["token"].as_str()
+                        {
+                            self.send(GatewayEvent::VoiceServer {
+                                token: token.to_string(),
+                                endpoint: endpoint.map(str::to_string),
+                            });
+                        }
                     }
                     _ => {}
                 }
@@ -198,21 +211,12 @@ impl Gate {
         self.states = states
             .into_iter()
             .flatten()
-            .filter_map(|v| {
-                let raw_channel = v.get("channel_id")?;
-                let channel = id(raw_channel);
-                if channel.is_none() && !raw_channel.is_null() {
-                    return None;
-                }
-                Some((
-                    id(v.get("user_id")?)?,
-                    (channel, v.get("session_id")?.as_str()?.into()),
-                ))
-            })
+            .filter_map(voice_state)
+            .map(|(user, channel, session)| (user, (channel, session.into())))
             .collect();
         self.snapshot = channels.is_some() && states.is_some_and(|v| v.len() == self.states.len());
-        if let Some((_, channel)) = self.feed {
-            self.send(self.guild_event(channel));
+        if let Some(feed) = &self.feed {
+            self.send(self.guild_event(feed.channel, feed.owner));
         }
     }
 
@@ -345,20 +349,23 @@ impl Gate {
         true
     }
 
-    fn guild_event(&self, channel: u64) -> GatewayEvent {
+    fn inside(&self, user: u64, channel: u64) -> bool {
+        self.states
+            .get(&user)
+            .is_some_and(|(c, _)| *c == Some(channel))
+    }
+
+    fn guild_event(&self, channel: u64, owner: u64) -> GatewayEvent {
         GatewayEvent::Guild {
             channel_type: self.channels.get(&channel).copied(),
-            voice_states: self
-                .states
-                .iter()
-                .map(|(u, (c, s))| (*u, *c, s.clone()))
-                .collect(),
+            owner_in: self.snapshot.then(|| self.inside(owner, channel)),
+            bot_in: self.bot.filter(|bot| self.inside(*bot, channel)),
         }
     }
 
     fn send(&self, event: GatewayEvent) {
-        if let Some((tx, _)) = &self.feed
-            && tx.try_send(event).is_err()
+        if let Some(feed) = &self.feed
+            && feed.tx.try_send(event).is_err()
         {
             log::warn("voice Gateway feed full; event dropped", &[]);
         }
@@ -414,6 +421,17 @@ impl Drop for CallFeed<'_> {
 
 fn id(v: &Value) -> Option<u64> {
     v.as_str().and_then(|s| s.parse().ok())
+}
+
+/// Only an explicit null is a disconnect. A missing or malformed channel is not evidence of a leave.
+fn voice_state(v: &Value) -> Option<(u64, Option<u64>, &str)> {
+    let user = id(v.get("user_id")?)?;
+    let channel = match v.get("channel_id")? {
+        Value::Null => None,
+        raw => Some(id(raw)?),
+    };
+    let session = v.get("session_id")?.as_str()?;
+    Some((user, channel, session))
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -649,13 +667,16 @@ impl<R: Runtime> Voice<R> {
             } else {
                 None
             };
-            gate.feed = Some((feed, on.settings.voice_channel));
+            gate.feed = Some(Feed {
+                tx: feed,
+                owner: on.settings.owner,
+                channel: on.settings.voice_channel,
+            });
             if let (true, Some(bot)) = (gate.up, gate.bot) {
                 gate.send(GatewayEvent::Ready { bot, resumed: true });
             }
             if gate.snapshot {
-                let event = gate.guild_event(on.settings.voice_channel);
-                gate.send(event);
+                gate.send(gate.guild_event(on.settings.voice_channel, on.settings.owner));
             }
             codex
         };
@@ -799,14 +820,9 @@ impl<R: Runtime> Voice<R> {
         }
         let gate = lock(&self.gate);
         let channel = on.settings.voice_channel;
-        let inside = |user| {
-            gate.states
-                .get(&user)
-                .is_some_and(|(c, _)| *c == Some(channel))
-        };
-        Some(if !inside(on.settings.owner) {
+        Some(if !gate.inside(on.settings.owner, channel) {
             Summary::Waiting(channel)
-        } else if gate.up && gate.bot.is_some_and(inside) {
+        } else if gate.up && gate.bot.is_some_and(|bot| gate.inside(bot, channel)) {
             Summary::InCall(channel)
         } else {
             Summary::Joining(channel)
@@ -892,7 +908,7 @@ mod tests {
         let mut gate = snapshot();
         assert!(gate.snapshot);
         assert!(matches!(
-            gate.guild_event(4),
+            gate.guild_event(4, 5),
             GatewayEvent::Guild {
                 channel_type: None,
                 ..
@@ -906,7 +922,7 @@ mod tests {
             ),
         );
         assert!(matches!(
-            gate.guild_event(4),
+            gate.guild_event(4, 5),
             GatewayEvent::Guild {
                 channel_type: Some(2),
                 ..
@@ -926,7 +942,7 @@ mod tests {
             ),
         );
         assert!(matches!(
-            gate.guild_event(3),
+            gate.guild_event(3, 5),
             GatewayEvent::Guild {
                 channel_type: Some(13),
                 ..
@@ -937,7 +953,7 @@ mod tests {
             Seen::Dispatch("CHANNEL_DELETE", &json!({"guild_id": "1", "id": "3"})),
         );
         assert!(matches!(
-            gate.guild_event(3),
+            gate.guild_event(3, 5),
             GatewayEvent::Guild {
                 channel_type: None,
                 ..
@@ -979,6 +995,74 @@ mod tests {
     }
 
     #[test]
+    fn guild_feed_tracks_the_call_room_and_forwards_bot_moves() {
+        let mut gate = snapshot();
+        gate.bot = Some(6);
+        let (tx, mut rx) = mpsc::channel(2);
+        gate.feed = Some(Feed {
+            tx,
+            owner: 5,
+            channel: 3,
+        });
+        gate.guild_snapshot(&json!({
+            "channels": [{"id": "3", "type": 2}],
+            "voice_states": [
+                {"user_id":"5", "channel_id":"9", "session_id":"owner"},
+                {"user_id":"6", "channel_id":"3", "session_id":"bot"},
+                {"user_id":"7", "channel_id":"3", "session_id":"guest"}
+            ]
+        }));
+        assert_eq!(
+            rx.try_recv(),
+            Ok(GatewayEvent::Guild {
+                channel_type: Some(2),
+                owner_in: Some(false),
+                bot_in: Some(6),
+            })
+        );
+        gate.seen(
+            Some(1),
+            Seen::Dispatch(
+                "VOICE_STATE_UPDATE",
+                &json!({
+                    "guild_id":"1", "user_id":"6", "channel_id":"8", "session_id":"moved"
+                }),
+            ),
+        );
+        assert_eq!(
+            rx.try_recv(),
+            Ok(GatewayEvent::Bot {
+                user: 6,
+                channel: Some(8),
+                session_id: "moved".into()
+            })
+        );
+    }
+
+    #[test]
+    fn incomplete_voice_facts_do_not_confirm_an_owner_departure() {
+        let mut gate = snapshot();
+        let (tx, mut rx) = mpsc::channel(2);
+        gate.feed = Some(Feed {
+            tx,
+            owner: 5,
+            channel: 3,
+        });
+        gate.guild_snapshot(&json!({"channels": [{"id": "3", "type": 2}]}));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(GatewayEvent::Guild { owner_in: None, .. })
+        ));
+        for data in [
+            json!({"guild_id":"1", "user_id":"5", "session_id":"owner"}),
+            json!({"guild_id":"1", "user_id":"5", "session_id":"owner", "channel_id":"bad"}),
+        ] {
+            gate.seen(Some(1), Seen::Dispatch("VOICE_STATE_UPDATE", &data));
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn codex_auto_join_is_private_and_stop_lasts_for_the_visit() {
         let route = CodexRoute {
             guild: 1,
@@ -1008,6 +1092,12 @@ mod tests {
         gate.start_codex(route, conversation);
         let call = Arc::clone(&gate.codex.as_ref().unwrap().call);
         assert!(call.active() && !call.work);
+        let (tx, mut rx) = mpsc::channel(1);
+        gate.feed = Some(Feed {
+            tx,
+            owner: route.owner,
+            channel: route.voice,
+        });
         presence(&mut gate, "7", Some("3"));
         assert!(!call.active());
         presence(&mut gate, "7", None);
@@ -1016,6 +1106,8 @@ mod tests {
             "guest departure cannot restart audio"
         );
         presence(&mut gate, "5", Some("8"));
+        assert_eq!(rx.try_recv(), Ok(GatewayEvent::Owner(false)));
+        gate.feed = None;
         presence(&mut gate, "5", Some("3"));
         assert!(gate.auto_ready(route));
         // A live stop can win the race with the supervisor waking up.

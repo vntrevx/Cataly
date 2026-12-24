@@ -58,10 +58,9 @@ pub(crate) use windows::{
     supervise, supervised,
 };
 
-/// One Windows supervisor follows one activation. A minute of steady running earns a new
-/// retry budget. Bound even immediate restart requests from a broken executable.
+/// Orderly restarts are immediate. Repeated crashes slow down but never disable the service.
 #[cfg(any(windows, test))]
-fn recovery_delay(code: i32, uptime: Duration, retries: &mut u8) -> Option<Duration> {
+fn recovery_delay(code: i32, uptime: Duration, retries: &mut u32) -> Option<Duration> {
     use crate::cli::exit;
 
     if code == i32::from(exit::OK) || code == i32::from(exit::ALREADY_RUNNING) {
@@ -70,15 +69,13 @@ fn recovery_delay(code: i32, uptime: Duration, retries: &mut u8) -> Option<Durat
     if uptime >= Duration::from_mins(1) {
         *retries = 0;
     }
-    if *retries >= 3 {
-        return None;
+    if code == i32::from(crate::hub::RESTART) {
+        return Some(Duration::ZERO);
     }
-    *retries += 1;
-    Some(if code == i32::from(crate::hub::RESTART) {
-        Duration::ZERO
-    } else {
-        Duration::from_secs(5)
-    })
+    let wait = crate::sys::backoff::Backoff::new(Duration::from_secs(5), Duration::from_mins(1))
+        .delay_at(*retries);
+    *retries = retries.saturating_add(1);
+    Some(wait)
 }
 
 /// systemd unit name and launchd label.
@@ -839,22 +836,28 @@ mod recovery_tests {
                 None
             );
         }
-        assert_eq!(
-            recovery_delay(i32::from(crate::hub::RESTART), Duration::ZERO, &mut 0),
-            Some(Duration::ZERO)
-        );
         let mut attempts = 0;
-        for code in [
-            i32::from(exit::INTERNAL),
-            101,
-            0xc000_0005_u32.cast_signed(),
+        for (code, seconds) in [
+            (i32::from(exit::INTERNAL), 5),
+            (101, 10),
+            (0xc000_0005_u32.cast_signed(), 20),
+            (101, 40),
+            (101, 60),
+            (101, 60),
         ] {
             assert_eq!(
                 recovery_delay(code, Duration::ZERO, &mut attempts),
-                Some(Duration::from_secs(5))
+                Some(Duration::from_secs(seconds))
+            );
+            assert_eq!(
+                recovery_delay(
+                    i32::from(crate::hub::RESTART),
+                    Duration::ZERO,
+                    &mut attempts
+                ),
+                Some(Duration::ZERO)
             );
         }
-        assert_eq!(recovery_delay(1, Duration::ZERO, &mut attempts), None);
         assert_eq!(
             recovery_delay(1, Duration::from_mins(1), &mut attempts),
             Some(Duration::from_secs(5))

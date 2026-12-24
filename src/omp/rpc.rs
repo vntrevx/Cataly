@@ -9,7 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use serde_json::{Map, Value};
+use base64::prelude::{BASE64_STANDARD, Engine as _};
+use omp_rpc::{Command, ExtensionUiResponse, NegotiateProtocolCommand, ReadyEvent, RpcResponse};
+use serde::Deserialize;
+use serde_json::Value;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -59,30 +62,13 @@ fn protocol(message: &str) -> RpcError {
     RpcError::Protocol(message.to_string())
 }
 
-/// What a frame is, from its `type` field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Kind {
-    Ready,
-    Response,
-    Chunk,
-    /// Anything else: session events, dialogs, `rpc_frame_error`.
-    Event,
-}
-
-/// One logical frame.
-#[derive(Debug, Clone)]
-pub(crate) struct Frame {
-    pub(crate) kind: Kind,
-    pub(crate) value: Value,
-}
-
-fn kind_of(value: &Value) -> Kind {
-    match value.get("type").and_then(Value::as_str) {
-        Some("ready") => Kind::Ready,
-        Some("response") => Kind::Response,
-        Some("rpc_chunk") => Kind::Chunk,
-        _ => Kind::Event,
-    }
+/// Route first. Decoding the entire OMP notification union would also link unused
+/// live audio, dictation, journal and tool payloads into every build.
+pub(crate) fn frame_type(frame: &Value) -> &str {
+    frame
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
 }
 
 // The task owns the concrete buffer; both transports borrow it for the same protocol futures.
@@ -119,58 +105,113 @@ impl Frames {
         self.chunking = true;
     }
 
-    async fn read(&self, reader: &mut Reader<'_>) -> Result<Frame, RpcError> {
-        let line = read_line(reader, self.physical).await?;
-        let value: Value =
-            serde_json::from_slice(&line).map_err(|_| protocol("a frame is not JSON"))?;
-        let kind = kind_of(&value);
-        if kind != Kind::Chunk {
-            return Ok(Frame { kind, value });
-        }
-        if !self.chunking {
-            return Err(protocol(
-                "rpc_chunk frames before protocol 2 was negotiated",
-            ));
-        }
-        let first = Chunk::from(&value)?;
-        if first.byte_length > self.logical
-            || first.id.is_empty()
-            || first.index != 0
-            || first.count == 0
-            || first.count > first.byte_length
-        {
-            return Err(protocol("rpc_chunk sequence bounds"));
-        }
-        let mut bytes = Vec::new();
-        first.append(&mut bytes)?;
-        for index in 1..first.count {
-            let line = read_line(reader, self.physical).await?;
-            let value: Value =
-                serde_json::from_slice(&line).map_err(|_| protocol("a chunk is not JSON"))?;
-            if kind_of(&value) != Kind::Chunk {
-                return Err(protocol("interleaved rpc_chunk sequence"));
+    async fn physical_frame(
+        &self,
+        reader: &mut Reader<'_>,
+        line: &mut Vec<u8>,
+    ) -> Result<Value, RpcError> {
+        // Decode directly from stdout's buffer. Only a split line needs scratch space,
+        // shared by chunks of this logical frame and released before the next one.
+        line.clear();
+        loop {
+            let part = reader
+                .fill_buf()
+                .await
+                .map_err(|e| RpcError::Io(e.to_string()))?
+                .split_inclusive(|&b| b == b'\n')
+                .next()
+                .ok_or(RpcError::Closed)?;
+            let n = part.len();
+            let complete = part.ends_with(b"\n");
+            let size = line.len() + n;
+            if size > self.physical || (size == self.physical && !complete) {
+                return Err(protocol("a frame exceeds the physical frame limit"));
             }
-            let chunk = Chunk::from(&value)?;
-            if chunk.index != index
-                || chunk.id != first.id
-                || chunk.count != first.count
-                || chunk.byte_length != first.byte_length
-            {
+            let bytes = if complete && line.is_empty() {
+                part
+            } else {
+                line.extend_from_slice(part);
+                line.as_slice()
+            };
+            let frame = complete.then(|| serde_json::from_slice(bytes));
+            reader.consume(n);
+            if let Some(frame) = frame {
+                return frame.map_err(|_| protocol("a frame is not JSON"));
+            }
+        }
+    }
+
+    async fn read(&self, reader: &mut Reader<'_>) -> Result<Value, RpcError> {
+        let mut line = Vec::new();
+        let mut bytes = Vec::new();
+        let mut sequence = None;
+        for index in 0.. {
+            let mut frame = self.physical_frame(reader, &mut line).await?;
+            if frame_type(&frame) != "rpc_chunk" {
+                return if index == 0 {
+                    Ok(frame)
+                } else {
+                    Err(protocol("interleaved rpc_chunk sequence"))
+                };
+            }
+            if !self.chunking {
+                return Err(protocol(
+                    "rpc_chunk frames before protocol 2 was negotiated",
+                ));
+            }
+
+            // Retain just the sequence identity, never the first chunk's base64 payload.
+            let invalid = || protocol("rpc_chunk fields");
+            let Some(Value::String(id)) = frame.get_mut("chunkId").map(Value::take) else {
+                return Err(invalid());
+            };
+            let number = |key: &str| {
+                frame
+                    .get(key)
+                    .and_then(Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .ok_or_else(invalid)
+            };
+            let count = number("count")?;
+            let length = number("byteLength")?;
+            let actual = number("index")?;
+            let data = frame
+                .get("data")
+                .and_then(Value::as_str)
+                .ok_or_else(invalid)?;
+            if index == 0 {
+                if length > self.logical
+                    || id.is_empty()
+                    || actual != 0
+                    || count == 0
+                    || count > length
+                {
+                    return Err(protocol("rpc_chunk sequence bounds"));
+                }
+                sequence = Some((id, count, length));
+            } else if actual != index || sequence != Some((id, count, length)) {
                 return Err(protocol("inconsistent rpc_chunk sequence"));
             }
-            chunk.append(&mut bytes)?;
+            BASE64_STANDARD
+                .decode_vec(data, &mut bytes)
+                .map_err(|_| protocol("invalid base64 chunk"))?;
+            if data.is_empty() || bytes.len() > length {
+                return Err(protocol("rpc_chunk exceeds its declared length"));
+            }
+            if index + 1 == count {
+                if bytes.len() != length {
+                    return Err(protocol("incomplete rpc_chunk data"));
+                }
+                break;
+            }
         }
-        if bytes.len() != first.byte_length {
-            return Err(protocol("incomplete rpc_chunk data"));
-        }
-        let text = std::str::from_utf8(&bytes).map_err(|_| protocol("chunks are not UTF-8"))?;
-        let value: Value =
-            serde_json::from_str(text).map_err(|_| protocol("reassembled frame is not JSON"))?;
-        let kind = kind_of(&value);
-        if kind == Kind::Chunk {
+        drop(line);
+        let value: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| protocol("reassembled frame is not JSON"))?;
+        if frame_type(&value) == "rpc_chunk" {
             return Err(protocol("nested rpc_chunk sequence"));
         }
-        Ok(Frame { kind, value })
+        Ok(value)
     }
 
     async fn read_ready(
@@ -178,23 +219,25 @@ impl Frames {
         reader: &mut Reader<'_>,
         within: Duration,
         cancel: &mut tokio::sync::watch::Receiver<bool>,
-    ) -> Result<Ready, RpcError> {
+    ) -> Result<ReadyEvent, RpcError> {
         let first = tokio::select! {
             result = timeout(within, self.read(reader)) => result.map_err(|_| RpcError::Timeout("ready frame"))??,
             _ = cancel.wait_for(|stop| *stop) => return Err(RpcError::Closed),
         };
-        if first.kind != Kind::Ready {
+        if frame_type(&first) != "ready" {
             return Err(protocol("the first frame is not a ready frame"));
         }
-        let ready = Ready::parse(&first.value)?;
-        if ready.protocol_version != 1 {
+        let ready =
+            ReadyEvent::deserialize(first).map_err(|_| protocol("malformed ready frame"))?;
+        let version = ready
+            .protocol_version
+            .ok_or_else(|| protocol("ready frame without protocolVersion"))?;
+        if version != 1 {
             return Err(RpcError::Protocol(format!(
-                "OMP starts with rpc protocol {}, this hub needs 1",
-                ready.protocol_version
+                "OMP starts with rpc protocol {version}, this hub needs 1"
             )));
         }
-        let size =
-            |n: Option<u64>, default| n.and_then(|n| usize::try_from(n).ok()).unwrap_or(default);
+        let size = |n: Option<i64>, default| n.map_or(default, |n| usize::try_from(n).unwrap_or(0));
         self.set_limits(
             size(ready.max_frame_bytes, PHYSICAL_LIMIT),
             size(ready.max_reassembled_frame_bytes, LOGICAL_LIMIT),
@@ -203,117 +246,14 @@ impl Frames {
     }
 }
 
-struct Chunk<'a> {
-    id: &'a str,
-    index: usize,
-    count: usize,
-    byte_length: usize,
-    data: &'a str,
+/// SDK commands of different kinds share one writer and a single ordered admission point.
+pub(crate) struct Prepared {
+    pub(crate) kind: &'static str,
+    id: String,
+    line: Result<Vec<u8>, RpcError>,
 }
 
-impl<'a> Chunk<'a> {
-    fn from(value: &'a Value) -> Result<Self, RpcError> {
-        let number = |key: &str| {
-            value
-                .get(key)
-                .and_then(Value::as_u64)
-                .and_then(|n| usize::try_from(n).ok())
-                .ok_or_else(|| protocol("rpc_chunk fields"))
-        };
-        Ok(Self {
-            id: value
-                .get("chunkId")
-                .and_then(Value::as_str)
-                .ok_or_else(|| protocol("rpc_chunk fields"))?,
-            index: number("index")?,
-            count: number("count")?,
-            byte_length: number("byteLength")?,
-            data: value
-                .get("data")
-                .and_then(Value::as_str)
-                .ok_or_else(|| protocol("rpc_chunk fields"))?,
-        })
-    }
-
-    fn append(&self, bytes: &mut Vec<u8>) -> Result<(), RpcError> {
-        let segment = crate::sys::base64::decode(self.data)
-            .ok_or_else(|| protocol("invalid base64 chunk"))?;
-        if segment.is_empty() || bytes.len() + segment.len() > self.byte_length {
-            return Err(protocol("rpc_chunk exceeds its declared length"));
-        }
-        bytes.extend_from_slice(&segment);
-        Ok(())
-    }
-}
-
-async fn read_line(reader: &mut Reader<'_>, max: usize) -> Result<Vec<u8>, RpcError> {
-    let mut bytes = Vec::new();
-    loop {
-        let available = reader
-            .fill_buf()
-            .await
-            .map_err(|e| RpcError::Io(e.to_string()))?;
-        if available.is_empty() {
-            return Err(RpcError::Closed);
-        }
-        let end = available.iter().position(|b| *b == b'\n');
-        let consumed = end.map_or(available.len(), |i| i + 1);
-        if bytes.len() + consumed > max {
-            return Err(protocol("a frame exceeds the physical frame limit"));
-        }
-        bytes.extend_from_slice(available.get(..end.unwrap_or(consumed)).unwrap_or_default());
-        reader.consume(consumed);
-        if end.is_some() {
-            return Ok(bytes);
-        }
-    }
-}
-
-/// The ready frame's advertised facts.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Ready {
-    pub(crate) protocol_version: u64,
-    pub(crate) supported: Vec<u64>,
-    pub(crate) max_frame_bytes: Option<u64>,
-    pub(crate) max_reassembled_frame_bytes: Option<u64>,
-    pub(crate) bash_exclude_from_context: bool,
-}
-
-impl Ready {
-    fn parse(value: &Value) -> Result<Self, RpcError> {
-        let protocol_version = value
-            .get("protocolVersion")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| protocol("ready frame without protocolVersion"))?;
-        Ok(Self {
-            protocol_version,
-            supported: value
-                .get("supportedProtocolVersions")
-                .and_then(Value::as_array)
-                .map_or_else(Vec::new, |a| a.iter().filter_map(Value::as_u64).collect()),
-            max_frame_bytes: value.get("maxFrameBytes").and_then(Value::as_u64),
-            max_reassembled_frame_bytes: value
-                .get("maxReassembledFrameBytes")
-                .and_then(Value::as_u64),
-            bash_exclude_from_context: value
-                .get("supportsBashExcludeFromContext")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        })
-    }
-}
-
-/// A command's answer.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct Reply {
-    pub(crate) success: bool,
-    pub(crate) data: Option<Value>,
-    pub(crate) error: Option<String>,
-    /// The command name OMP echoed.
-    pub(crate) command: Option<String>,
-}
-
-type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Result<Reply, RpcError>>>>>;
+type Pending = Arc<Mutex<HashMap<String, oneshot::Sender<Result<RpcResponse, RpcError>>>>>;
 type Writer = Box<dyn AsyncWrite + Send + Unpin>;
 
 /// An rpc-ui connection.
@@ -323,7 +263,7 @@ pub(crate) struct Rpc {
     next_id: AtomicU64,
     physical: usize,
     reader: JoinHandle<()>,
-    ready: Ready,
+    ready: ReadyEvent,
     negotiated: u64,
     dropped_events: Arc<AtomicU64>,
 }
@@ -403,10 +343,15 @@ impl Rpc {
         deadline: tokio::time::Instant,
         mut cancel: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Self, RpcError> {
-        if self.ready.supported.contains(&2) {
-            let mut command = Map::new();
-            command.insert("type".into(), "negotiate_protocol".into());
-            command.insert("protocolVersion".into(), 2.into());
+        if self
+            .ready
+            .supported_protocol_versions
+            .as_deref()
+            .is_some_and(|v| v.contains(&2))
+        {
+            let command = NegotiateProtocolCommand {
+                protocol_version: 2,
+            };
             let reply = tokio::select! {
                 reply = self.call(command, deadline.saturating_duration_since(tokio::time::Instant::now())) => reply,
                 _ = cancel.wait_for(|stop| *stop) => Err(RpcError::Closed),
@@ -415,12 +360,7 @@ impl Rpc {
                 Ok(reply) => reply,
                 Err(error) => return Err(self.failed_handshake(error).await),
             };
-            let confirmed = reply
-                .data
-                .as_ref()
-                .and_then(|d| d.get("protocolVersion"))
-                .and_then(Value::as_u64);
-            if !reply.success || confirmed != Some(2) {
+            if !reply.success {
                 return Err(self
                     .failed_handshake(protocol("OMP offered protocol 2 but did not confirm it"))
                     .await);
@@ -438,7 +378,7 @@ impl Rpc {
         error
     }
 
-    pub(crate) fn ready(&self) -> &Ready {
+    pub(crate) fn ready(&self) -> &ReadyEvent {
         &self.ready
     }
 
@@ -452,13 +392,34 @@ impl Rpc {
         self.dropped_events.load(Ordering::Relaxed)
     }
 
-    /// Sends one command (an object with its `type`) and waits for the response with its ID.
-    pub(crate) async fn call(
+    pub(crate) fn prepare<C: Command>(&self, command: &C) -> Prepared {
+        let id = format!(
+            "cataly-{}",
+            self.next_id.fetch_add(1, Ordering::Relaxed) + 1
+        );
+        let line = omp_rpc::encode_command(&id, command)
+            .map_err(|e| RpcError::Protocol(e.to_string()))
+            .and_then(|value| encode_line(&value, self.physical));
+        Prepared {
+            kind: C::NAME,
+            id,
+            line,
+        }
+    }
+
+    /// Encode each SDK command before entering the shared, non-generic I/O future.
+    pub(crate) fn call(
         &self,
-        command: Map<String, Value>,
+        command: impl Command,
         within: Duration,
-    ) -> Result<Reply, RpcError> {
-        self.call_at(command, within, || true).await.0
+    ) -> impl Future<Output = Result<RpcResponse, RpcError>> {
+        let request = self.prepare(&command);
+        drop(command);
+        self.reply(request, within)
+    }
+
+    async fn reply(&self, request: Prepared, within: Duration) -> Result<RpcResponse, RpcError> {
+        self.call_at(request, within, || true).await.0
     }
 
     /// Like [`Rpc::call`], and also returns when the command line was completely written, which is
@@ -466,22 +427,13 @@ impl Rpc {
     /// sent ends in a protocol error (HOST req. 30). `before_write` runs under the writer lock.
     pub(crate) async fn call_at(
         &self,
-        mut command: Map<String, Value>,
+        request: Prepared,
         within: Duration,
         before_write: impl FnOnce() -> bool,
-    ) -> (Result<Reply, RpcError>, Option<Instant>) {
+    ) -> (Result<RpcResponse, RpcError>, Option<Instant>) {
         let deadline = tokio::time::Instant::now() + within;
-        let id = format!(
-            "cataly-{}",
-            self.next_id.fetch_add(1, Ordering::Relaxed) + 1
-        );
-        let kind = command
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        command.insert("id".into(), Value::String(id.clone()));
-        let line = match encode_line(&command, self.physical) {
+        let Prepared { kind, id, line } = request;
+        let line = match line {
             Ok(line) => line,
             Err(e) => return (Err(e), None),
         };
@@ -508,13 +460,9 @@ impl Rpc {
             return (Err(e), None);
         }
         let written = Instant::now();
-        let result = match timeout(
-            deadline.saturating_duration_since(tokio::time::Instant::now()),
-            rx,
-        )
-        .await
-        {
-            Ok(Ok(Ok(reply))) if reply.command.as_deref() != Some(kind.as_str()) => Err(protocol(
+        drop(line);
+        let result = match tokio::time::timeout_at(deadline, rx).await {
+            Ok(Ok(Ok(reply))) if reply.command != kind => Err(protocol(
                 "a response echoed a different command than the one sent",
             )),
             Ok(Ok(result)) => result,
@@ -527,8 +475,8 @@ impl Rpc {
         (result, Some(written))
     }
 
-    /// Writes one frame that has no response, such as an `extension_ui_response`.
-    pub(crate) async fn send(&self, frame: &Map<String, Value>) -> Result<(), RpcError> {
+    /// A dialog closes before this write. Do not acknowledge it until the pipe is flushed.
+    pub(crate) async fn send(&self, frame: &ExtensionUiResponse) -> Result<(), RpcError> {
         if self.reader.is_finished() {
             return Err(RpcError::Closed);
         }
@@ -598,74 +546,62 @@ async fn read_loop(
     dropped: Arc<AtomicU64>,
 ) {
     let failure = loop {
-        let frame = match frames.read(reader).await {
+        let mut frame = match frames.read(reader).await {
             Ok(frame) => frame,
             Err(e) => break e,
         };
-        match frame.kind {
-            Kind::Response => {
-                let Value::Object(mut value) = frame.value else {
-                    continue;
-                };
-                let Some(Value::String(id)) = value.remove("id") else {
-                    continue;
-                };
-                let success = value.get("success").and_then(Value::as_bool) == Some(true);
-                let command = value.get("command").and_then(Value::as_str);
-                if success
-                    && command == Some("negotiate_protocol")
-                    && value
-                        .get("data")
-                        .and_then(|d| d.get("protocolVersion"))
-                        .and_then(Value::as_u64)
-                        == Some(2)
-                {
-                    // OMP chunks only frames written after this response.
+        // Correlate before decoding: even a malformed response must fail its own command.
+        // Leave notification decoding to the event task, off the path of in-flight replies.
+        if frame_type(&frame) != "response" {
+            if events.as_ref().is_none_or(|tx| tx.try_send(frame).is_err()) {
+                dropped.fetch_add(1, Ordering::Relaxed);
+            }
+            continue;
+        }
+        let Some(id) = frame.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let waiter = pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(id);
+        if waiter.is_none()
+            && frame.get("command").and_then(Value::as_str) != Some(NegotiateProtocolCommand::NAME)
+        {
+            continue;
+        }
+        // Move the already parsed payload around the SDK envelope decoder. Deserializing
+        // Value into Value would rebuild every nested array and object in get_state.
+        let data = frame
+            .get_mut("data")
+            .filter(|v| !v.is_null())
+            .map(Value::take);
+        let mut reply =
+            RpcResponse::deserialize(frame).map_err(|_| protocol("malformed OMP response"));
+        if let Ok(r) = &mut reply {
+            if r.success && r.command == NegotiateProtocolCommand::NAME {
+                // Switch framing before reading another line, even if the waiter left.
+                if NegotiateProtocolCommand::decode(data).is_ok_and(|n| n.protocol_version == 2) {
                     frames.enable_chunking();
+                } else {
+                    reply = Err(protocol("OMP offered protocol 2 but did not confirm it"));
                 }
-                let reply = Reply {
-                    success,
-                    data: value.remove("data"),
-                    error: match value.remove("error") {
-                        Some(Value::String(error)) => Some(error),
-                        _ => None,
-                    },
-                    command: match value.remove("command") {
-                        Some(Value::String(command)) => Some(command),
-                        _ => None,
-                    },
-                };
-                let waiter = pending
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&id);
-                if let Some(waiter) = waiter {
-                    let _ = waiter.send(Ok(reply));
-                }
+            } else {
+                r.data = data;
             }
-            Kind::Event | Kind::Ready => {
-                let delivered = events
-                    .as_ref()
-                    .is_some_and(|tx| tx.try_send(frame.value).is_ok());
-                if !delivered {
-                    dropped.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            Kind::Chunk => {}
+        }
+        if let Some(waiter) = waiter {
+            let _ = waiter.send(reply);
         }
     };
-    let waiters: Vec<_> = pending
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .drain()
-        .collect();
-    for (_, waiter) in waiters {
+    let waiters = std::mem::take(&mut *pending.lock().unwrap_or_else(PoisonError::into_inner));
+    for waiter in waiters.into_values() {
         let _ = waiter.send(Err(failure.clone()));
     }
 }
 
 /// One command line: JSON plus newline, within the physical frame limit.
-fn encode_line(frame: &Map<String, Value>, physical: usize) -> Result<Vec<u8>, RpcError> {
+fn encode_line(frame: &impl serde::Serialize, physical: usize) -> Result<Vec<u8>, RpcError> {
     let mut line = serde_json::to_vec(frame).map_err(|e| RpcError::Protocol(e.to_string()))?;
     line.push(b'\n');
     if line.len() > physical {
@@ -674,19 +610,10 @@ fn encode_line(frame: &Map<String, Value>, physical: usize) -> Result<Vec<u8>, R
     Ok(line)
 }
 
-/// Builds a command object from its type and fields.
-pub(crate) fn command(kind: &str, fields: &[(&str, Value)]) -> Map<String, Value> {
-    let mut map = Map::new();
-    map.insert("type".into(), Value::String(kind.into()));
-    for (k, v) in fields {
-        map.insert((*k).to_string(), v.clone());
-    }
-    map
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use omp_rpc::{AbortCommand, FollowUpCommand, GetSessionStatsCommand, GetStateCommand};
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, duplex};
 
@@ -711,8 +638,19 @@ pub(crate) mod tests {
         let mut frames = Frames::new();
         frames.enable_chunking();
         let frame = frames.read(&mut stream.as_bytes()).await.unwrap();
-        assert_eq!(frame.kind, Kind::Response);
-        assert_eq!(frame.value["text"], "한글");
+        assert_eq!(frame["type"], "response");
+        assert_eq!(frame["text"], "한글");
+    }
+
+    #[tokio::test]
+    async fn split_frame_at_the_limit_leaves_the_next_buffered_frame_intact() {
+        // Split the UTF-8 character and leave the newline alone with the next frame.
+        let mut input = BufReader::with_capacity(5, "\"abc한de\"\n42\n".as_bytes());
+        let mut frames = Frames::new();
+        frames.set_limits(11, 128).unwrap();
+        assert_eq!(frames.read(&mut input).await.unwrap(), "abc한de");
+        assert_eq!(frames.read(&mut input).await.unwrap(), 42);
+        assert_eq!(frames.read(&mut input).await, Err(RpcError::Closed));
     }
 
     #[tokio::test]
@@ -773,7 +711,7 @@ pub(crate) mod tests {
                 .write_all(b"{\"type\":\"agent_start\"}\n")
                 .await
                 .unwrap();
-            if cmd["type"] == "hold" {
+            if cmd["type"] == "get_session_stats" {
                 held = Some(reply);
                 continue;
             }
@@ -795,43 +733,17 @@ pub(crate) mod tests {
     fn answer(cmd: &Value) -> Value {
         match cmd["type"].as_str() {
             Some("negotiate_protocol") => json!({"success": true, "data": {"protocolVersion": 2}}),
-            Some("nope") => json!({"success": false, "error": "Unknown command: nope"}),
+            Some("abort") => json!({"success": false, "error": "Unknown command: abort"}),
             _ => json!({"success": true, "data": {"echo": cmd["type"]}}),
         }
     }
 
     #[tokio::test]
-    async fn replies_preserve_absent_null_and_malformed_fields() {
-        for (fields, success, data, error, command) in [
-            (
-                json!({"success": true, "command": "get_state"}),
-                true,
-                None,
-                None,
-                Some("get_state"),
-            ),
-            (
-                json!({"success": true, "data": null, "error": null, "command": null}),
-                true,
-                Some(Value::Null),
-                None,
-                None,
-            ),
-            (
-                json!({"success": "true", "data": {"nested": [1, "two", null]},
-                       "error": 42, "command": ["get_state"]}),
-                false,
-                Some(json!({"nested": [1, "two", null]})),
-                None,
-                None,
-            ),
-            (
-                json!({"success": false, "error": "refused", "command": "get_state"}),
-                false,
-                None,
-                Some("refused"),
-                Some("get_state"),
-            ),
+    async fn malformed_responses_are_not_confirmed_refusals_or_successes() {
+        for fields in [
+            json!({"success": true, "data": null, "command": null}),
+            json!({"success": "true", "data": {"nested": [1, "two", null]}, "command": "get_state"}),
+            json!({"success": false, "error": 42, "command": "get_state"}),
         ] {
             let mut response = fields;
             response["type"] = "response".into();
@@ -848,11 +760,7 @@ pub(crate) mod tests {
                 Arc::new(AtomicU64::new(0)),
             )
             .await;
-            let reply = rx.await.unwrap().unwrap();
-            assert_eq!(reply.success, success);
-            assert_eq!(reply.data, data);
-            assert_eq!(reply.error.as_deref(), error);
-            assert_eq!(reply.command.as_deref(), command);
+            assert!(matches!(rx.await.unwrap(), Err(RpcError::Protocol(_))));
         }
     }
 
@@ -881,7 +789,7 @@ pub(crate) mod tests {
         let reply = rx.await.unwrap().unwrap();
         assert!(reply.success);
         assert_eq!(reply.data.as_ref(), response.get("data"));
-        assert_eq!(reply.command.as_deref(), Some("get_state"));
+        assert_eq!(reply.command, "get_state");
     }
 
     #[tokio::test]
@@ -899,24 +807,21 @@ pub(crate) mod tests {
         assert_eq!(rpc.ready().max_frame_bytes, Some(1_048_576));
         let held = {
             let rpc = Arc::clone(&rpc);
-            tokio::spawn(async move { rpc.call(command("hold", &[]), RESPONSE_TIMEOUT).await })
+            tokio::spawn(async move { rpc.call(GetSessionStatsCommand {}, RESPONSE_TIMEOUT).await })
         };
         tokio::time::sleep(Duration::from_millis(50)).await;
         let second = rpc
-            .call(command("get_state", &[]), RESPONSE_TIMEOUT)
+            .call(GetStateCommand {}, RESPONSE_TIMEOUT)
             .await
             .unwrap();
         assert_eq!(second.data.unwrap()["echo"], "get_state");
         let first = held.await.unwrap().unwrap();
         assert_eq!(
             first.data.unwrap()["echo"],
-            "hold",
+            "get_session_stats",
             "answered after the later call"
         );
-        let refused = rpc
-            .call(command("nope", &[]), RESPONSE_TIMEOUT)
-            .await
-            .unwrap();
+        let refused = rpc.call(AbortCommand {}, RESPONSE_TIMEOUT).await.unwrap();
         assert!(!refused.success && refused.error.unwrap().contains("Unknown"));
         assert_eq!(rx.recv().await.unwrap()["type"], "agent_start");
     }
@@ -936,14 +841,14 @@ pub(crate) mod tests {
         let ready = std::cell::Cell::new(true);
         let (result, ()) = tokio::join!(
             biased;
-            rpc.call_at(command("follow_up", &[]), RESPONSE_TIMEOUT, || ready.get()),
+            rpc.call_at(rpc.prepare(&FollowUpCommand { message: "later".into(), images: None }), RESPONSE_TIMEOUT, || ready.get()),
             async {
                 ready.set(false);
                 drop(writer);
             }
         );
         assert_eq!(result, (Err(RpcError::Withdrawn), None));
-        rpc.call(command("get_state", &[]), RESPONSE_TIMEOUT)
+        rpc.call(GetStateCommand {}, RESPONSE_TIMEOUT)
             .await
             .unwrap();
         assert_eq!(events.len(), 1, "only get_state reached OMP");
@@ -962,7 +867,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(rpc.protocol(), 1);
-        let call = rpc.call(command("get_state", &[]), RESPONSE_TIMEOUT);
+        let call = rpc.call(GetStateCommand {}, RESPONSE_TIMEOUT);
         let close = async {
             let mut lines = BufReader::new(server_read).lines();
             lines.next_line().await.unwrap();

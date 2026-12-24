@@ -10,6 +10,60 @@ use crate::jobs::ops::category::Desk;
 use crate::relay::discord::Snowflake;
 
 pub(crate) const OPEN: &str = "ops:desk";
+const CATEGORY: &str = "category";
+const PAGE: &str = "page";
+const MODELS: &str = "models";
+const PICK: &str = "pick";
+const TYPE: &str = "type";
+const CLEAR: &str = "clear";
+const SUBMIT: &str = "submit";
+
+/// Opening an input needs an immediate modal response, not the deferred acknowledgement.
+pub(crate) enum Control<'a> {
+    Modal(Snowflake),
+    Deferred(Action<'a>),
+}
+
+pub(crate) enum Action<'a> {
+    Page(Option<Snowflake>, usize),
+    Pick(Snowflake, &'a str),
+    Set(Snowflake, Option<&'a str>),
+}
+
+/// Every follow-up carries the configuration stamp shown to the owner.
+pub(crate) fn parse<'a>(
+    suffix: &str,
+    stamp: &str,
+    values: &'a [String],
+    inputs: &'a [(String, String)],
+) -> Option<Control<'a>> {
+    if suffix.is_empty() {
+        return Some(Control::Deferred(Action::Page(None, 0)));
+    }
+    let (op, rest) = suffix.strip_prefix(':')?.split_once(':')?;
+    let (tag, arg) = rest
+        .split_once(':')
+        .map_or((rest, None), |(tag, arg)| (tag, Some(arg)));
+    if tag != stamp {
+        return None;
+    }
+    let id = Snowflake::parse;
+    Some(Control::Deferred(match (op, arg, values, inputs) {
+        (PAGE, Some(page), [], []) => Action::Page(None, page.parse().ok()?),
+        (CATEGORY, None, [value], []) => Action::Page(Some(id(value)?), 0),
+        (MODELS, Some(args), [], []) => {
+            let (category, page) = args.split_once(':')?;
+            Action::Page(Some(id(category)?), page.parse().ok()?)
+        }
+        (PICK, Some(category), [value], []) => Action::Pick(id(category)?, value),
+        (CLEAR, Some(category), [], []) => Action::Set(id(category)?, None),
+        (TYPE, Some(category), [], []) => return Some(Control::Modal(id(category)?)),
+        (SUBMIT, Some(category), [], [(key, value)]) if key == super::INPUT => {
+            Action::Set(id(category)?, Some(value.trim()))
+        }
+        _ => return None,
+    }))
+}
 
 fn assignment(desk: &Desk, lang: Language) -> &str {
     desk.model.as_deref().unwrap_or_else(|| {
@@ -44,7 +98,7 @@ pub(crate) fn categories(all: &[Desk], page: usize, stamp: &str, lang: Language)
         })
         .collect();
     let row = select_row(
-        &format!("{OPEN}:category:{stamp}"),
+        &format!("{OPEN}:{CATEGORY}:{stamp}"),
         t(lang, "카테고리", "Category"),
         &options,
     );
@@ -58,7 +112,7 @@ pub(crate) fn categories(all: &[Desk], page: usize, stamp: &str, lang: Language)
         vec![row],
         page,
         pages,
-        &format!("{OPEN}:page:{stamp}:"),
+        &format!("{OPEN}:{PAGE}:{stamp}:"),
         lang,
     ))
 }
@@ -102,14 +156,14 @@ pub(crate) fn choices(
             .map(|model| json!({"label": option_text(model.clone()), "value": model_value(model)}))
             .collect();
         rows.push(select_row(
-            &format!("{OPEN}:pick:{stamp}:{id}"),
+            &format!("{OPEN}:{PICK}:{stamp}:{id}"),
             t(lang, "담당 모델", "Assign model"),
             &options,
         ));
     }
     let mut actions = Vec::new();
     if desk.watched > 0 {
-        actions.push(entry_button(&format!("{OPEN}:type:{stamp}:{id}"), lang));
+        actions.push(entry_button(&format!("{OPEN}:{TYPE}:{stamp}:{id}"), lang));
     } else if desk.key.is_none() {
         actions.push(super::super::watch_button(lang));
     }
@@ -117,7 +171,7 @@ pub(crate) fn choices(
         actions.push(button(
             t(lang, "담당자 해제", "Clear assignment"),
             "⏹",
-            &format!("{OPEN}:clear:{stamp}:{id}"),
+            &format!("{OPEN}:{CLEAR}:{stamp}:{id}"),
             4,
         ));
     }
@@ -127,14 +181,14 @@ pub(crate) fn choices(
         rows,
         page,
         pages,
-        &format!("{OPEN}:models:{stamp}:{id}:"),
+        &format!("{OPEN}:{MODELS}:{stamp}:{id}:"),
         lang,
     ))
 }
 
 pub(crate) fn modal(stamp: &str, id: Snowflake, lang: Language) -> Value {
     input_modal(
-        &format!("{OPEN}:submit:{stamp}:{id}"),
+        &format!("{OPEN}:{SUBMIT}:{stamp}:{id}"),
         &format!("{} {id}", t(lang, "카테고리", "Category")),
         lang,
     )

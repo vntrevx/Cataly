@@ -4,14 +4,12 @@ use std::collections::BTreeSet;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde_json::Value;
+use twilight_model::channel::message::MessageFlags;
 
 use super::Snowflake;
 
 /// IDs kept on each side. Past it the oldest go, and with them every claim about them.
 const KEPT: usize = 1024;
-
-/// Discord's message flag `HAS_THREAD`.
-const HAS_THREAD: u64 = 1 << 5;
 
 /// What the Gateway has shown of the requests that arrived live and of threads.
 ///
@@ -118,10 +116,7 @@ impl Threadless {
 /// Whether a message update shows a thread started from the message.
 fn has_thread(data: &Value) -> bool {
     data.get("thread").is_some_and(|thread| !thread.is_null())
-        || data
-            .get("flags")
-            .and_then(Value::as_u64)
-            .is_some_and(|flags| flags & HAS_THREAD != 0)
+        || super::types::flags(data).contains(MessageFlags::HAS_THREAD)
 }
 
 #[cfg(test)]

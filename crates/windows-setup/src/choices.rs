@@ -1,5 +1,7 @@
 //! Native choices carry a protocol answer, independent of the translated label.
 
+use crate::prompt::{Choice, Label, Prompt};
+
 pub(super) type Menu = Vec<(String, String)>;
 
 pub(super) const PAGE_SIZE: usize = 5;
@@ -10,68 +12,119 @@ pub(super) fn page_range(len: usize, page: usize) -> std::ops::Range<usize> {
     start..start.saturating_add(PAGE_SIZE).min(len)
 }
 
-pub(super) fn chat_menu(prompt: &str, providers: &[String], korean: bool) -> Menu {
-    let mut menu = Menu::with_capacity(providers.len() + 4);
-    if let Some(saved) = prompt.strip_prefix("Current chat: ") {
-        let label = if korean {
-            "현재 모델 유지"
-        } else {
-            "Keep current model"
-        };
-        menu.push((format!("{label}\n{saved}"), "keep".into()));
-    } else if let Some(default) = prompt.strip_prefix("OMP chat: ").filter(|s| !s.is_empty()) {
-        let label = if korean {
-            "OMP 기본 모델 그대로 쓰기"
-        } else {
-            "Use my OMP default"
-        };
-        menu.push((format!("{label}\n{default}"), "default".into()));
+pub(super) fn decode_choice(text: &str) -> Option<Choice<String>> {
+    let choice = serde_json::from_str::<Choice<String>>(text).ok()?;
+    if choice
+        .1
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
     }
-    for model in providers {
-        let Some((provider, _)) = model.split_once('/') else {
-            continue;
-        };
-        let name = match provider {
-            "openai-codex" => "ChatGPT (OpenAI Codex)",
-            "anthropic" => "Claude (Anthropic)",
-            "openai" => "OpenAI API",
-            "anthropic-api" => "Anthropic API",
-            other => other,
-        };
-        let hint = match (korean, provider) {
-            (true, "openai" | "anthropic-api") => {
-                "OMP에 연결한 계정으로 모델 선택 · 별도 요금이 발생할 수 있어요"
-            }
-            (false, "openai" | "anthropic-api") => {
-                "Pick a model for the account linked to OMP. Extra charges may apply."
-            }
-            (true, _) => "OMP에 연결한 계정으로 사용할 모델을 고르세요",
-            (false, _) => "Choose a model for the account linked to OMP.",
-        };
-        menu.push((format!("{name}\n{hint}"), format!("provider:{provider}")));
+    match &choice.0 {
+        Label::Model if !choice.1.contains('/') => None,
+        Label::Provider(name) | Label::KeepChat(name) | Label::DefaultChat(name)
+            if name.chars().any(char::is_control) =>
+        {
+            None
+        }
+        _ => Some(choice),
     }
-    for (en, ko, reply) in [
-        (
+}
+
+pub(super) fn decode_prompt(text: &str) -> Option<Prompt<String>> {
+    let prompt = serde_json::from_str::<Prompt<String>>(text).ok()?;
+    let valid = |value: &str| !value.chars().any(char::is_control);
+    let ok = match &prompt {
+        Prompt::Apply { yes, no } => valid(yes) && valid(no),
+        Prompt::CodexRequired { retry, skip } => valid(retry) && valid(skip),
+        Prompt::CodexSignIn(value) | Prompt::MessageContent(value) => valid(value),
+        Prompt::Menu { .. } | Prompt::Field(_) | Prompt::Secret(_) => true,
+    };
+    ok.then_some(prompt)
+}
+
+fn provider_card(provider: &str, korean: bool) -> String {
+    let name = match provider {
+        "openai-codex" => "ChatGPT (OpenAI Codex)",
+        "anthropic" => "Claude (Anthropic)",
+        "openai" => "OpenAI API",
+        "anthropic-api" => "Anthropic API",
+        other => other,
+    };
+    let hint = match (korean, provider) {
+        (true, "openai" | "anthropic-api") => {
+            "OMP에 연결한 계정으로 모델 선택 · 별도 요금이 발생할 수 있어요"
+        }
+        (false, "openai" | "anthropic-api") => {
+            "Pick a model for the account linked to OMP. Extra charges may apply."
+        }
+        (true, _) => "OMP에 연결한 계정으로 사용할 모델을 고르세요",
+        (false, _) => "Choose a model for the account linked to OMP.",
+    };
+    format!("{name}\n{hint}")
+}
+
+pub(super) fn localize(Choice(label, value): Choice<String>, korean: bool) -> (String, String) {
+    let tr = |en: &'static str, ko: &'static str| if korean { ko } else { en };
+    let text = match label {
+        Label::KeepChat(model) => {
+            format!("{}\n{model}", tr("Keep current model", "현재 모델 유지"))
+        }
+        Label::DefaultChat(model) => format!(
+            "{}\n{model}",
+            tr("Use my OMP default", "OMP 기본 모델 그대로 쓰기")
+        ),
+        Label::Provider(name) => provider_card(&name, korean),
+        Label::Model => value.split_once('/').map_or_else(
+            || value.clone(),
+            |(provider, name)| format!("{name}\n{provider}"),
+        ),
+        Label::Login => tr(
             "Sign in to ChatGPT\nOpen your browser to sign in with your ChatGPT account.",
             "ChatGPT 로그인\n브라우저에서 ChatGPT 계정으로 로그인하세요.",
-            "login",
-        ),
-        (
+        )
+        .into(),
+        Label::Manual => tr(
             "Enter a model name\nAdvanced: type the full provider/model name.",
             "모델 이름 직접 입력\n고급: 서비스/모델 형식으로 전체 이름을 입력하세요.",
-            "manual",
-        ),
-        (
+        )
+        .into(),
+        Label::PanelOnly => tr(
             "Discord panel only\nSet up the panel without turning on chat.",
             "Discord 상황판만 연결\n채팅은 켜지 않고 상황판만 설정해요.",
-            "skip",
-        ),
-    ] {
-        if reply != "skip" || !prompt.starts_with("Current chat:") {
-            menu.push(((if korean { ko } else { en }).into(), reply.into()));
-        }
-    }
-    menu
+        )
+        .into(),
+        Label::UseOmp => tr("Set up OMP for chat", "채팅에 쓸 OMP 준비하기").into(),
+        Label::SkipOmp => tr(
+            "Skip OMP setup\nContinue with Discord without setting up chat.",
+            "OMP 설정 건너뛰기\n채팅 설정 없이 Discord 연결을 계속해요.",
+        )
+        .into(),
+        Label::Start => tr("Start chat now", "지금 채팅 시작").into(),
+        Label::LeaveOff => tr("Leave chat off", "채팅을 켜지 않기").into(),
+        Label::KeepVoice => tr(
+            "Keep current setting (off if new)",
+            "그대로 두기 (처음이면 음성 끄기)",
+        )
+        .into(),
+        Label::Codex => tr("Codex subscription", "Codex 구독").into(),
+        Label::OpenAi => "OpenAI API".into(),
+        Label::Gemini => "Gemini API".into(),
+        Label::Off => tr("Off", "음성 끄기").into(),
+        Label::KeepJoin => tr(
+            "Keep current setting (manual if new)",
+            "그대로 두기 (처음이면 수동)",
+        )
+        .into(),
+        Label::Automatic => tr(
+            "Automatically join me for conversation",
+            "자동으로 통화 시작",
+        )
+        .into(),
+        Label::ManualJoin => tr("Manual only: /voice start", "직접 시작: /voice start").into(),
+    };
+    (text, value)
 }
 
 #[cfg(test)]
@@ -89,32 +142,67 @@ mod tests {
     }
 
     #[test]
-    fn second_page_selection_tracks_the_optional_default() {
-        let providers = ["a/1", "b/2", "c/3", "d/4", "e/5", "f/6"].map(String::from);
+    fn page_selection_uses_only_supplied_values_in_either_language() {
+        let records = [
+            Choice(Label::KeepChat("custom/id"), "current"),
+            Choice(Label::Provider("a"), "first"),
+            Choice(Label::Provider("b"), "second"),
+            Choice(Label::Provider("c"), "third"),
+            Choice(Label::Provider("d"), "fourth"),
+            Choice(Label::Provider("e"), "fifth"),
+            Choice(Label::Manual, "enter"),
+        ];
         for korean in [true, false] {
-            let options = chat_menu("OMP chat: a/1", &providers, korean);
+            let options: Menu = records
+                .iter()
+                .map(|record| {
+                    let text = serde_json::to_string(record).unwrap();
+                    localize(decode_choice(&text).unwrap(), korean)
+                })
+                .collect();
+            assert!(options[0].0.ends_with("\ncustom/id"));
+            assert_eq!(options[0].1, "current");
             let second = &options[page_range(options.len(), 1)];
-            assert_eq!(second[0].1, "provider:e");
-            assert_eq!(second[2].1, "login");
-            let options = chat_menu("OMP chat: ", &providers, korean);
-            let second = &options[page_range(options.len(), 1)];
-            assert_eq!(second[0].1, "provider:f");
-            assert_eq!(second[1].1, "login");
-            assert_eq!(second[3].1, "skip");
+            assert_eq!(second[0].1, "fifth");
+            assert_eq!(second[1].1, "enter");
+            assert_eq!(second.len(), 2);
         }
     }
 
     #[test]
+    fn malformed_options_cannot_submit_multiple_answers() {
+        for record in [
+            Choice(Label::Model, "invalid"),
+            Choice(Label::Model, "a/b\tc"),
+            Choice(Label::Provider("a"), "one\nstart"),
+        ] {
+            assert!(decode_choice(&serde_json::to_string(&record).unwrap()).is_none());
+        }
+        assert!(decode_prompt(r#"{"CodexSignIn":"\nstart"}"#).is_none());
+        assert!(decode_prompt("Current chat: fake/primary").is_none());
+    }
+
+    #[test]
     fn account_cards_distinguish_api_charges_from_browser_login() {
-        let providers = [
-            "anthropic/one",
-            "anthropic-api/two",
-            "openai-codex/three",
-            "openai/four",
-        ]
-        .map(String::from);
         for (korean, warning) in [(true, "별도 요금"), (false, "Extra charges")] {
-            let options = chat_menu("OMP chat: anthropic/one", &providers, korean);
+            let options = [
+                Choice(Label::DefaultChat("anthropic/one".into()), "default".into()),
+                Choice(
+                    Label::Provider("anthropic".into()),
+                    "provider:anthropic".into(),
+                ),
+                Choice(
+                    Label::Provider("openai-codex".into()),
+                    "provider:openai-codex".into(),
+                ),
+                Choice(
+                    Label::Provider("anthropic-api".into()),
+                    "provider:anthropic-api".into(),
+                ),
+                Choice(Label::Provider("openai".into()), "provider:openai".into()),
+                Choice(Label::Login, "login".into()),
+            ]
+            .map(|choice| localize(choice, korean));
             let card = |reply: &str| {
                 options
                     .iter()
@@ -133,13 +221,6 @@ mod tests {
                 assert!(hint.contains(warning));
             }
             assert!(!card("login").1.contains(warning));
-            assert_eq!(options.last().unwrap().1, "skip");
-            let empty = chat_menu("OMP chat: ", &[], korean);
-            assert_eq!(empty.first().unwrap().1, "login");
-            let saved = chat_menu("Current chat: custom/id", &[], korean);
-            assert_eq!(saved[0].1, "keep");
-            assert!(saved[0].0.ends_with("\ncustom/id"));
-            assert!(!saved.iter().any(|(_, value)| value == "skip"));
         }
     }
 }

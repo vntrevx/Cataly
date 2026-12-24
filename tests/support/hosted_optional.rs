@@ -7,6 +7,79 @@ use crate::hosted_harness::{Hosted, WAIT};
 use crate::hosted_surface::{Purpose, Surface};
 use crate::policy::{self, Role};
 
+fn node() -> PathBuf {
+    let executable = format!("node{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
+        .map(|dir| dir.join(&executable))
+        .find(|path| path.is_file())
+        .expect("Node is installed on the contract runner")
+}
+
+// Record process startup before receiving any RPC, even if the client never opens a document.
+const LSP: &str = r"
+import { writeFileSync } from 'node:fs';
+writeFileSync(new URL('lsp-started', import.meta.url), 'started');
+let pending = Buffer.alloc(0);
+for await (const chunk of process.stdin) {
+  pending = Buffer.concat([pending, chunk]);
+  for (;;) {
+    const split = pending.indexOf('\r\n\r\n');
+    if (split < 0) break;
+    const length = Number(/Content-Length: (\d+)/i.exec(pending.toString('ascii', 0, split))[1]);
+    const end = split + 4 + length;
+    if (pending.length < end) break;
+    const { id, method, params } = JSON.parse(pending.toString('utf8', split + 4, end));
+    pending = pending.subarray(end);
+    if (method === 'exit') process.exit(0);
+    if (id === undefined) continue;
+    let result = null;
+    if (method === 'initialize') {
+      writeFileSync(new URL('initialize.json', import.meta.url), JSON.stringify(params));
+      result = { capabilities: { hoverProvider: true, textDocumentSync: 1 } };
+    }
+    if (method === 'textDocument/hover' && /\/sample\.(catalyprobe|rs)$/.test(params.textDocument.uri)) {
+      result = { contents: 'offline-hover-witness' };
+    }
+    const body = JSON.stringify({ jsonrpc: '2.0', id, result });
+    process.stdout.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+  }
+}
+";
+
+pub(crate) fn lsp_fixture(host: &Hosted) -> PathBuf {
+    let work = host.hub.root.join("work");
+    let script = work.join("probe.mjs");
+    std::fs::write(&script, LSP).unwrap();
+    std::fs::write(
+        host.hub.root.join("agent/lsp.json"),
+        json!({"servers": {"cataly-probe": {
+            "command": node(), "args": [script], "rootMarkers": ["probe.mjs"],
+            "fileTypes": [".catalyprobe"], "languageId": "catalyprobe",
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    work.join("lsp-started")
+}
+
+pub(crate) fn rust_lsp_fixture(host: &Hosted, options: Option<&Value>) -> PathBuf {
+    let work = host.hub.root.join("work");
+    let script = work.join("probe.mjs");
+    std::fs::write(&script, LSP).unwrap();
+    std::fs::write(work.join("rust-analyzer.toml"), "").unwrap();
+    std::fs::write(work.join("sample.rs"), "fn sample() {}\n").unwrap();
+    let mut server = json!({"command": node(), "args": [script]});
+    if let Some(options) = options {
+        server["initOptions"] = options.clone();
+    }
+    std::fs::write(
+        work.join(".omp/lsp.json"),
+        json!({"servers": {"rust-analyzer": server}}).to_string(),
+    )
+    .unwrap();
+    work.join("initialize.json")
+}
+
 // A real stdio MCP server, using only Node's standard library. Discovery waits on a file event,
 // not a sleep, so the test can prove registration happened after the hosted session was live.
 const MCP: &str = r"
@@ -59,15 +132,10 @@ pub(crate) fn browser_fixture(host: &Hosted, ready: bool) -> PathBuf {
     if ready {
         std::fs::write(&gate, "ready").unwrap();
     }
-    let executable = format!("node{}", std::env::consts::EXE_SUFFIX);
-    let node = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
-        .map(|dir| dir.join(&executable))
-        .find(|path| path.is_file())
-        .expect("Node is installed on the contract runner");
     std::fs::write(
         root.join("agent/mcp.json"),
         json!({"mcpServers": {"browser": {
-            "type": "stdio", "command": node, "cwd": work, "args": ["browser.mjs"],
+            "type": "stdio", "command": node(), "cwd": work, "args": ["browser.mjs"],
             "instructions": false, "timeout": 15000,
         }}})
         .to_string(),

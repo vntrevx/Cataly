@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use twilight_model::channel::message::component::{ActionRow, Button, ButtonStyle, Component};
+use twilight_model::http::interaction::InteractionResponseType;
 
 use super::form::{Field, FieldKind, Form};
 use super::intake::{Intake, NAME};
@@ -23,6 +25,8 @@ use crate::config::Language;
 use crate::host::dialogs::DialogKind;
 use crate::host::dialogs::Question;
 use crate::host::{Control, Dialog, DialogOpening, Runtime};
+#[cfg(feature = "ops")]
+use crate::jobs::ops::render::{Action as OpsAction, PanelAction};
 use crate::lanes::LaneDialog;
 use crate::log;
 use crate::relay::Inbound;
@@ -31,6 +35,7 @@ use crate::store::relay::{QueueRow, RelayWrite};
 use crate::sys::secrets;
 
 mod approval;
+#[cfg(feature = "ops")]
 mod models;
 mod panel;
 mod proof;
@@ -796,6 +801,26 @@ fn typed_answer(card: &Card, text: &str, words: &typed::Words) -> Result<Value, 
     }
 }
 
+fn row(components: Vec<Component>) -> Component {
+    Component::ActionRow(ActionRow {
+        id: None,
+        components,
+    })
+}
+
+fn button(custom_id: String, label: String, style: ButtonStyle) -> Component {
+    Component::Button(Button {
+        custom_id: Some(custom_id),
+        label: Some(label),
+        style,
+        disabled: false,
+        id: None,
+        emoji: None,
+        sku_id: None,
+        url: None,
+    })
+}
+
 fn buttons(
     stamp: &str,
     choices: &[String],
@@ -803,31 +828,28 @@ fn buttons(
     approval: bool,
     mark: &str,
 ) -> Value {
-    let row_of = |chunk: &[(usize, &String)]| {
-        let components: Vec<Value> = chunk
-            .iter()
-            .map(|(i, label)| {
-                let label = secrets::mask(label);
-                let label = if !approval && Some(*i) == recommended {
-                    marked(&label, mark, LABEL_MAX)
-                } else if label.chars().count() > LABEL_MAX {
-                    format!("Option {}", i + 1)
-                } else {
-                    label.into_owned()
-                };
-                let style = match (approval, *i) {
-                    (true, 0) => 3,
-                    (true, _) => 4,
-                    (false, i) if Some(i) == recommended => 1,
-                    _ => 2,
-                };
-                json!({"type": 2, "style": style, "label": label, "custom_id": format!("cy:{stamp}:{i}")})
-            })
-            .collect();
-        json!({"type": 1, "components": components})
-    };
-    let indexed: Vec<(usize, &String)> = choices.iter().enumerate().collect();
-    Value::Array(indexed.chunks(5).map(row_of).collect())
+    let rows = choices.chunks(5).enumerate().map(|(n, chunk)| {
+        let buttons = chunk.iter().enumerate().map(|(offset, label)| {
+            let i = n * 5 + offset;
+            let label = secrets::mask(label);
+            let label = if !approval && Some(i) == recommended {
+                marked(&label, mark, LABEL_MAX)
+            } else if label.chars().count() > LABEL_MAX {
+                format!("Option {}", i + 1)
+            } else {
+                label.into_owned()
+            };
+            let style = match (approval, i) {
+                (true, 0) => ButtonStyle::Success,
+                (true, _) => ButtonStyle::Danger,
+                (false, i) if Some(i) == recommended => ButtonStyle::Primary,
+                _ => ButtonStyle::Secondary,
+            };
+            button(format!("cy:{stamp}:{i}"), label, style)
+        });
+        json!(row(buttons.collect()))
+    });
+    Value::Array(rows.collect())
 }
 
 fn choice_lines(choices: &[String], recommended: Option<usize>, mark: &str) -> String {
@@ -1023,7 +1045,7 @@ impl<T: Runtime> Intake<T> {
         if let Some(h) = open.into_iter().rev().find(|h| h.answer == "waiting") {
             if !approval {
                 // The room the answer goes to: the thread started from the request, if any.
-                let room = match self.pipeline.core.answer_room(&h.room, &h.message).await {
+                let room = match self.pipeline.answer_room(&h.room, &h.message).await {
                     Ok(Some(thread)) => thread,
                     Ok(None) | Err(_) => h.room.clone(),
                 };
@@ -1084,14 +1106,7 @@ impl<T: Runtime> Intake<T> {
                 "content": body,
                 "nonce": nonce(&format!("approval:{}:{}:{stamp}", self.bot, pending.key), 0),
             });
-            if let Some(source) = reply_to {
-                super::put(
-                    &mut create,
-                    "message_reference",
-                    json!({"message_id": source.to_string(),
-                "channel_id": channel.to_string(), "fail_if_not_exists": true}),
-                );
-            }
+            super::link_reply(&mut create, channel, reply_to, true);
             self.rest.create(channel, create).await
         } else {
             // A placeholder first, so the question's ID is known before any answer (DISC-OUT req. 66).
@@ -1106,10 +1121,7 @@ impl<T: Runtime> Intake<T> {
             self.rest.create(channel, placeholder).await
         };
         match posted {
-            Ok(v) => v
-                .get("id")
-                .and_then(Value::as_str)
-                .and_then(Snowflake::parse),
+            Ok(created) => Some(created.id),
             Err(e) => {
                 log::warn("question not posted; it stays local", &[("error", &e)]);
                 None
@@ -1192,14 +1204,7 @@ impl<T: Runtime> Intake<T> {
             "content": local_notice(&pending.dialog, self.settings().remote_approvals, pending.lane_key()),
             "nonce": nonce(&format!("local:{}:{}", self.bot, pending.key), 0),
         });
-        if let Some(source) = reply_to {
-            super::put(
-                &mut create,
-                "message_reference",
-                json!({"message_id": source.to_string(),
-                "channel_id": channel.to_string(), "fail_if_not_exists": false}),
-            );
-        }
+        super::link_reply(&mut create, channel, reply_to, false);
         if let Err(e) = self.rest.create(channel, create).await {
             log::warn("local dialog notice not posted", &[("error", &e)]);
         }
@@ -1351,24 +1356,18 @@ impl<T: Runtime> Intake<T> {
             let part = json!({"content": part,
                 "nonce": nonce(&seed, 0), "components": rows});
             let id = match self.rest.create(channel, part).await {
-                Ok(v) => v
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .and_then(Snowflake::parse),
+                Ok(created) => created.id,
                 Err(e) => {
                     log::warn("question part not posted", &[("error", &e)]);
-                    None
+                    // Missing pages would shift the part numbers used by typed replies.
+                    if let Some(card) = self.cards.take(dialog, message) {
+                        self.cards.remove(dialog);
+                        self.close(&card, "Closed: a question part could not be shown here.")
+                            .await;
+                        self.stay_local(pending).await;
+                    }
+                    return;
                 }
-            };
-            let Some(id) = id else {
-                // Missing pages would shift the part numbers used by typed replies.
-                if let Some(card) = self.cards.take(dialog, message) {
-                    self.cards.remove(dialog);
-                    self.close(&card, "Closed: a question part could not be shown here.")
-                        .await;
-                    self.stay_local(pending).await;
-                }
-                return;
             };
             if let Some(card) = self.cards.lock().open.get_mut(dialog) {
                 card.extra.push(id);
@@ -1449,56 +1448,41 @@ impl<T: Runtime> Intake<T> {
     /// A press on the ops panel, or a choice in one of its selects: the owner's is answered by the
     /// panel, anyone else's refused. The watched-channel button and picker also refuse a press from
     /// outside `[discord] guild`.
-    async fn ops_press(&self, press: &Press) {
+    #[cfg(feature = "ops")]
+    async fn ops_press(&self, press: &Press, action: OpsAction<'_>) {
         let (lang, guild) = {
             let config = self.jobs.ctx().config.borrow();
             (config.hub.language, config.discord.guild)
         };
         let watch = matches!(
-            press.custom_id.as_str(),
-            crate::jobs::ops::render::WATCH | crate::jobs::ops::render::WATCHED
+            action,
+            OpsAction::Panel(PanelAction::Watch | PanelAction::Watched(_))
         );
         if watch && (guild.is_none() || press.guild != guild) {
             return self
-                .refuse(press, crate::jobs::ops::watch_refusal(lang))
+                .refuse(press, crate::jobs::ops::panel::watch_refusal(lang))
                 .await;
         }
         if !press.by_owner(self.application, &self.owners) {
             let refusal = if watch {
-                crate::jobs::ops::watch_refusal(lang)
+                crate::jobs::ops::panel::watch_refusal(lang)
             } else {
                 crate::jobs::ops::refusal(lang)
             };
             return self.refuse(press, refusal).await;
         }
-        if press.custom_id == models::OPEN
-            || press.custom_id.starts_with("ops:model:")
-            || press.custom_id.starts_with(models::DESK)
-        {
-            return self.model_press(press, lang).await;
+        match action {
+            OpsAction::Model(action) => self.model_press(press, action, lang).await,
+            OpsAction::Panel(action) => {
+                let body = self.jobs.ops_press(action, press.channel).await;
+                self.reply(press, body).await;
+            }
         }
-        if press
-            .custom_id
-            .starts_with(crate::jobs::ops::render::work::STOP)
-            || press
-                .custom_id
-                .starts_with(crate::jobs::ops::render::work::LIST)
-        {
-            return self.work_press(press, lang).await;
-        }
-        let body = if press.custom_id == crate::jobs::ops::render::WATCHED {
-            self.jobs.watch_channels(&press.values).await
-        } else {
-            self.jobs
-                .ops_press(&press.custom_id, &press.values, press.channel)
-                .await
-        };
-        self.reply(press, body).await;
     }
 
     async fn refuse(&self, press: &Press, text: &str) {
-        let body = json!({"type": 4, "data": {"content": text, "flags": 64}});
-        self.reply(press, body).await;
+        self.reply(press, super::private_response(Some(text.into())))
+            .await;
     }
 
     async fn reply(&self, press: &Press, body: Value) {
@@ -1511,8 +1495,17 @@ impl<T: Runtime> Intake<T> {
     /// else's gets an ephemeral refusal; presses while one is being taken are ignored. Presses on
     /// the ops panel go to the panel.
     pub(super) async fn press(self: Arc<Self>, press: Press) {
-        if press.custom_id.starts_with("ops:") {
-            return self.ops_press(&press).await;
+        // Proof cards have a Stop control even when there is no live ops panel.
+        if let Some(action) = crate::jobs::ops::work::Action::parse(&press.custom_id) {
+            let lang = self.jobs.ctx().config.borrow().hub.language;
+            if !press.by_owner(self.application, &self.owners) {
+                return self.refuse(&press, crate::jobs::ops::refusal(lang)).await;
+            }
+            return self.work_press(&press, action, lang).await;
+        }
+        #[cfg(feature = "ops")]
+        if let Some(action) = OpsAction::parse(&press.custom_id, &press.values, &press.inputs) {
+            return self.ops_press(&press, action).await;
         }
         let words = typed::words(self.language);
         let Some(card) = self.cards.by_message(press.message) else {
@@ -1575,7 +1568,8 @@ impl<T: Runtime> Intake<T> {
         press: &Press,
         changes: Option<Vec<(usize, panel::Val)>>,
     ) -> bool {
-        let result = self.rest.callback(press, json!({"type": 6})).await;
+        let ack = json!({"type": InteractionResponseType::DeferredUpdateMessage});
+        let result = self.rest.callback(press, ack).await;
         let current_card = self.current_card(card);
         // A delayed answer must not outlive the intake or grant a former owner permission.
         let authorized = {

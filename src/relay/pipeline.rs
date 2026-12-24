@@ -32,7 +32,7 @@ use crate::lanes::MadeThread;
 use crate::log;
 use crate::omp::transcript::{self, Reply};
 use crate::store::Store;
-use crate::store::lead::SuperkitSource;
+use crate::store::lead::{LeadWrite, SuperkitSource};
 use crate::store::relay::{
     Arrived, FINAL_SUFFIX, HandoffRow, OWED_WINDOW_MS, OwnerWords, PROGRESS_SUFFIX, PartRow,
     QueueKey, QueueRow, RESTART_RESULT_SUFFIX, Recall, RelayDone, RelayWrite, STOP_TARGET,
@@ -54,24 +54,37 @@ const LOOKUP_TRIES: usize = 3;
 /// doesn't contain `~`, and `p` is outside the hex digest alphabet.
 const PROMISE_OUTBOX: &str = "~p";
 
-/// A promise key is `~p` followed by a hex digest, never `~progress~…`.
+/// Independent of `PROGRESS_SUFFIX`: starting the original answer must not drop an
+/// occurrence's pending parts, nor should they extend the original request's lifetime.
+pub(crate) const OCCURRENCE_PROGRESS: &str = "~occurrence-progress";
+
+/// A promise key is `~p` followed by a hex digest, including behind the progress marker.
 pub(crate) fn promise_outbox(suffix: &str) -> bool {
     suffix
+        .strip_prefix(OCCURRENCE_PROGRESS)
+        .unwrap_or(suffix)
         .strip_prefix(PROMISE_OUTBOX)
         .is_some_and(|hash| !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-pub(super) fn superkit_notice(command: Command, language: Language) -> &'static str {
-    let english = language == Language::English;
-    match command {
-        Command::Set(enabled) => crate::omp::superkit::setting_reply(language, enabled),
-        Command::Help if english => "Usage: /superkit on|off",
-        Command::Help => "사용법: /superkit on|off",
-        Command::OwnerOnly if english => "Only the owner can change Superkit.",
-        Command::OwnerOnly => "소유자만 Superkit 설정을 변경할 수 있습니다.",
-        Command::OutsideWatch if english => "Use /superkit in a watched Discord room.",
-        Command::OutsideWatch => "감시 중인 Discord 채널에서 /superkit을 사용하세요.",
-    }
+fn outbox_hash(said: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, said.as_bytes());
+    crate::sys::hex(digest.as_ref().get(..6).unwrap_or_default())
+}
+
+pub(super) fn occurrence_suffix(id: &str, progress: bool) -> String {
+    let (marker, kind) = if progress {
+        (OCCURRENCE_PROGRESS, "occurrence-progress")
+    } else {
+        ("", "occurrence")
+    };
+    let audience = if id.starts_with("promise:") {
+        PROMISE_OUTBOX
+    } else {
+        "~"
+    };
+    let hash = outbox_hash(&format!("\0{kind}\0{id}"));
+    format!("{marker}{audience}{hash}")
 }
 
 /// Where a hand-off stands after a step.
@@ -420,12 +433,6 @@ struct Answerer {
     tracked_ends: bool,
 }
 
-/// One relay's concrete intake and shared processing and answer pipeline.
-pub(crate) struct Pipeline<R: Relay, T: Runtime> {
-    pub(crate) relay: Arc<R>,
-    pub(crate) core: Arc<Core<T>>,
-}
-
 /// What the relay permits after an uncertain or refused answer post.
 struct PostPolicy {
     repeatable: bool,
@@ -492,15 +499,6 @@ pub(crate) struct Parts<T: Runtime> {
     pub(crate) events: Events,
     pub(crate) config: watch::Receiver<Arc<Config>>,
     pub(crate) stop: watch::Receiver<bool>,
-}
-
-impl<R: Relay, T: Runtime> Pipeline<R, T> {
-    pub(crate) fn new(relay: Arc<R>, parts: Parts<T>, shared: &Shared) -> Self {
-        Self {
-            core: Core::new(Arc::clone(&relay), parts, shared),
-            relay,
-        }
-    }
 }
 
 impl<T: Runtime> Core<T> {
@@ -583,7 +581,10 @@ impl<T: Runtime> Core<T> {
         if inbound.edited || !inbound.attachments.is_empty() {
             return Ok(None);
         }
-        let Some(command) = self.relay.superkit_command(row, inbound) else {
+        let Some(command) = inbound
+            .control_text()
+            .and_then(|text| Command::message(text, self.relay.bot_username()))
+        else {
             return Ok(None);
         };
         // Slack admits allowlisted participants to converse, not to change host settings.
@@ -1653,11 +1654,9 @@ impl<T: Runtime> Core<T> {
             .map_err(|e| e.to_string())
     }
 
-    fn owed_reply(&self, row: &QueueRow, inbound: &Inbound) -> OwnerWords {
+    fn owed_reply(inbound: &Inbound) -> OwnerWords {
         let proof = if inbound.authenticated_owner && !inbound.edited {
-            self.relay
-                .control_text(row, &inbound.text)
-                .zip(self.relay.sent_ms(row))
+            inbound.control_text().zip(inbound.sent_ms)
         } else {
             None
         };
@@ -1719,7 +1718,7 @@ impl<T: Runtime> Core<T> {
         let (lane, words) = match route {
             LaneRoute::Deferred => return Ok(Step::Deferred),
             LaneRoute::Hold(why) => return self.hold(&row.room, &row.message, &why).await,
-            LaneRoute::Lead => (None, Some(self.owed_reply(row, inbound))),
+            LaneRoute::Lead => (None, Some(Self::owed_reply(inbound))),
             LaneRoute::Work(key) => (Some(key), None),
             LaneRoute::Thread(key, run_id) => (
                 Some(key),
@@ -1902,21 +1901,16 @@ impl<T: Runtime> Core<T> {
         message: &str,
         sent_ms: i64,
     ) -> String {
-        let language = self.superkit_language();
-        if let Command::Set(enabled) = command {
-            crate::omp::superkit::set(
-                &self.store,
-                enabled,
-                self.superkit_source(room, message),
-                sent_ms,
-                false,
-                language,
-            )
+        command
+            .native(&self.store, self.superkit_language(), |enabled| {
+                LeadWrite::Superkit {
+                    source: self.superkit_source(room, message),
+                    sent_ms,
+                    enabled,
+                }
+            })
             .await
             .unwrap_or_else(|why| secrets::mask(&why).into_owned())
-        } else {
-            superkit_notice(command, language).into()
-        }
     }
 
     fn superkit_source(&self, room: &str, message: &str) -> SuperkitSource {
@@ -1944,7 +1938,7 @@ impl<T: Runtime> Core<T> {
                 .map(|(i, part)| (self.relay.nonce(&row.room, &source, i), part.text))
                 .collect())
         };
-        let accepted = render(superkit_notice(command, language));
+        let accepted = render(command.notice(&self.store, language).await?);
         let (setting, refused) = if let Command::Set(enabled) = command {
             let text = match language {
                 Language::English => {
@@ -1954,7 +1948,7 @@ impl<T: Runtime> Core<T> {
                     "이미 처리되었거나, 너무 오래되었거나, 더 최근 설정 요청이 있어 Superkit을 변경하지 않았습니다."
                 }
             };
-            let sent = self.relay.sent_ms(row).unwrap_or(row.created_ms);
+            let sent = inbound.sent_ms.unwrap_or(row.created_ms);
             (Some((enabled, sent)), render(text))
         } else {
             (None, Ok(Vec::new()))
@@ -2022,7 +2016,7 @@ impl<T: Runtime> Core<T> {
         let had_ms = read_at.map_or(row.created_ms, |at| {
             now - i64::try_from(at.elapsed().as_millis()).unwrap_or(i64::MAX)
         });
-        let sent = self.relay.sent_ms(row).map(|sent| sent.min(had_ms));
+        let sent = inbound.sent_ms.map(|sent| sent.min(had_ms));
         let aim = match sent.filter(|_| stop::fresh(sent, now)) {
             None => Aim::None(None, Refusal::Late),
             Some(sent) => match self.lanes.owner(self.name, &row.room).await {
@@ -2948,26 +2942,21 @@ impl<T: Runtime> Core<T> {
         if answer.restart_result {
             return Ok(RESTART_RESULT_SUFFIX.to_string());
         }
-        let said = match answer.occurrence.as_deref() {
-            Some(id) if answer.progress => format!("\u{0}occurrence-progress\u{0}{id}"),
-            Some(id) => format!("\u{0}occurrence\u{0}{id}"),
-            None => format!("{text}{}", files.unwrap_or_default()),
-        };
-        let digest = ring::digest::digest(&ring::digest::SHA256, said.as_bytes());
-        let hash = crate::sys::hex(digest.as_ref().get(..6).unwrap_or_default());
-        let audience = match answer.occurrence.as_deref() {
-            Some(id) if id.starts_with("promise:") => PROMISE_OUTBOX,
-            Some(_) => "~",
-            None if answer.progress => PROGRESS_SUFFIX,
-            None if h.answer == "abandoned" => FINAL_SUFFIX,
-            None => {
-                // Once posted, a replacement is still the same answer on a retry.
-                let replacement = format!("{}{FINAL_SUFFIX}{hash}", h.message);
-                if self.parts_of(&h.room, &replacement).await?.is_empty() {
-                    "~"
-                } else {
-                    FINAL_SUFFIX
-                }
+        if let Some(id) = answer.occurrence.as_deref() {
+            return Ok(occurrence_suffix(id, answer.progress));
+        }
+        let hash = outbox_hash(&format!("{text}{}", files.unwrap_or_default()));
+        let audience = if answer.progress {
+            PROGRESS_SUFFIX
+        } else if h.answer == "abandoned" {
+            FINAL_SUFFIX
+        } else {
+            // Once posted, a replacement is still the same answer on a retry.
+            let replacement = format!("{}{FINAL_SUFFIX}{hash}", h.message);
+            if self.parts_of(&h.room, &replacement).await?.is_empty() {
+                "~"
+            } else {
+                FINAL_SUFFIX
             }
         };
         Ok(format!("{audience}{hash}"))
@@ -2991,8 +2980,19 @@ impl<T: Runtime> Core<T> {
         let suffix = self
             .follow_up_suffix(&h, answer, text, files.as_deref())
             .await?;
-        let source = format!("{}{suffix}", h.message);
-        let stored = self.parts_of(&h.room, &source).await?;
+        let mut source = format!("{}{suffix}", h.message);
+        let mut stored = self.parts_of(&h.room, &source).await?;
+        // Old writers used the same progress digest without the marker. Reuse the
+        // exact outbox and its nonces for a retry, including a partially sent reply.
+        if stored.is_empty()
+            && let Some(legacy) = suffix.strip_prefix(OCCURRENCE_PROGRESS)
+        {
+            let old = format!("{}{legacy}", h.message);
+            stored = self.parts_of(&h.room, &old).await?;
+            if !stored.is_empty() {
+                source = old;
+            }
+        }
         if answer.occurrence.is_none() && !answer.restart_result {
             if answer.progress
                 && h.answer == "posted"
@@ -3819,8 +3819,10 @@ mod tests {
                 parent: None,
                 message: "msg".into(),
                 seq: 1,
+                sent_ms: Some(1000),
                 reply_to: Some("earlier".into()),
                 text: text.into(),
+                control_start: Some(0),
                 data: vec!["not the owner".into()],
                 attachments: vec!["file".into()],
                 plain: false,

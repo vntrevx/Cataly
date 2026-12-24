@@ -17,6 +17,7 @@ use crate::config::{Config, Language};
 use crate::proto::{Status, method};
 #[cfg(unix)]
 use crate::sys::command::{KILL_GRACE, Output, Spec};
+use crate::sys::install::attempt::{self, Completion};
 #[cfg(windows)]
 use crate::sys::install::check_install_links;
 #[cfg(unix)]
@@ -128,10 +129,7 @@ pub(crate) fn run(p: &Parsed, paths: &Paths) -> Option<Result<(), Failure>> {
             let say = owner();
             (block_on(install(p, paths, say)), say)
         }
-        ["update"] => {
-            let say = owner();
-            (block_on(update(p, paths, say)), say)
-        }
+        ["update"] => return Some(block_on(update(p, paths, owner()))),
         ["rollback"] => {
             let say = owner();
             (block_on(rollback(p, paths, say)), say)
@@ -194,9 +192,13 @@ fn take_lock(l: &Layout, say: Say) -> Result<HubLock, Outcome> {
 
 /// The running hub's status when one answers on its socket within 1 s.
 fn hub_status(paths: &Paths) -> Option<Status> {
-    let mut client = Client::connect(&paths.socket).ok()?;
-    let reply = client.call(method::STATUS, json!({}), HUB_ANSWER).ok()?;
-    serde_json::from_value::<Status>(reply).ok()
+    request_status(paths).ok()
+}
+
+fn request_status(paths: &Paths) -> Result<Status, ClientError> {
+    let mut client = Client::connect(&paths.socket)?;
+    let reply = client.call(method::STATUS, json!({}), HUB_ANSWER)?;
+    serde_json::from_value(reply).map_err(|e| ClientError::Protocol(e.to_string()))
 }
 
 /// The running hub's version when one answers on its socket within 1 s.
@@ -421,7 +423,7 @@ async fn from_folder(
             #[cfg(windows)]
             let result = result.and_then(|()| layout_ops::settle_records(l, None).map(drop));
             match result {
-                Ok(()) => Outcome::Done(say.already_installed(&current)),
+                Ok(()) => update_current(l, paths, &current, restart, None, say).await,
                 Err(e) => Outcome::Held(e),
             }
         }
@@ -435,30 +437,11 @@ async fn from_folder(
 
 /// A first install here. State a removed install left behind is kept, so its store is checked too.
 async fn first_install(l: &Layout, paths: &Paths, staged: Staged, say: Say) -> Outcome {
-    let report = match release::candidate_report(&staged.binary()).await {
-        Ok(report) => Some(report),
-        Err(error) => match layout_ops::store_floor(&paths.db_file()) {
-            Ok(None) => None,
-            Ok(Some(_)) => {
-                staged.discard();
-                return Outcome::Held(format!(
-                    "{error}; the retained store cannot be checked; nothing was installed"
-                ));
-            }
-            Err(error) => {
-                staged.discard();
-                return Outcome::Held(format!("{error}; nothing was installed"));
-            }
-        },
-    };
-    if let Some(r) = &report
-        && let Err(why) = store_preflight(paths, r, release::VERSION)
-    {
+    if let Err(why) = store_preflight(paths, &staged.report, release::VERSION) {
         staged.discard();
         return Outcome::Held(why);
     }
-    let minimum = report.map_or_default(|r| r.omp_minimum);
-    let _ = omp_gate(paths, &minimum, true, say).await;
+    let _ = omp_gate(paths, &staged.report.omp_minimum, true, say).await;
     let version = staged.record.version.clone();
     let result = layout_ops::place(l, staged)
         .and_then(|_| layout_ops::switch(l, &version))
@@ -488,18 +471,11 @@ async fn switch_to(
     restart: bool,
     say: Say,
 ) -> Outcome {
-    let report = match release::candidate_report(&staged.binary()).await {
-        Ok(r) => r,
-        Err(e) => {
-            staged.discard();
-            return Outcome::Held(e);
-        }
-    };
-    if let Err(o) = omp_gate(paths, &report.omp_minimum, false, say).await {
+    if let Err(o) = omp_gate(paths, &staged.report.omp_minimum, false, say).await {
         staged.discard();
         return o;
     }
-    if let Err(why) = store_preflight(paths, &report, current) {
+    if let Err(why) = store_preflight(paths, &staged.report, current) {
         staged.discard();
         return Outcome::Held(why);
     }
@@ -562,20 +538,29 @@ async fn restart_switch(
         }
         return Outcome::NeedsAttention(say.stopped_see_status_install(&e));
     }
+    let outcome = start_native(l, paths, version, was, closed, say).await;
+    if matches!(outcome, Outcome::Done(_)) {
+        let _ = layout_ops::retain(l);
+    }
+    outcome
+}
+
+/// A native activation may have happened on an earlier invocation. Never switch to the
+/// active version again or change which release is previous just to restart the hub.
+async fn start_native(
+    l: &Layout,
+    paths: &Paths,
+    version: &str,
+    was: &str,
+    closed: Instant,
+    say: Say,
+) -> Outcome {
     match start_and_wait(l, paths, version, say).await {
-        Ok(()) => {
-            let _ = layout_ops::retain(l);
-            let answered = closed.elapsed().as_millis();
-            let sessions = sessions_note(paths, say).await;
-            Outcome::Done(format!(
-                "{}{sessions}{}",
-                say.switched(was, version, answered),
-                workers_update(paths, say)
-            ))
-        }
+        Ok(()) => restarted(paths, was, version, closed, say).await,
         Err(why) => {
             let _ = stop_hub(paths, say).await;
-            if let Err(outcome) = can_switch_back(l, paths, &why, was, say).await {
+            if let Err(outcome) = can_switch_back(Previous::Native(l), paths, &why, was, say).await
+            {
                 return outcome;
             }
             let back = layout_ops::switch(l, was)
@@ -591,36 +576,60 @@ async fn restart_switch(
     }
 }
 
+async fn restarted(paths: &Paths, was: &str, version: &str, closed: Instant, say: Say) -> Outcome {
+    let answered = closed.elapsed().as_millis();
+    let sessions = sessions_note(paths, say).await;
+    Outcome::Done(format!(
+        "{}{sessions}{}",
+        say.switched(was, version, answered),
+        workers_update(paths, say)
+    ))
+}
+
+/// A package manager replaces the old binary; only its known store support survives.
+enum Previous<'a> {
+    Native(&'a Layout),
+    Package(i64),
+}
+
 /// A failed start can already have migrated the store or left a model change pending.
 async fn can_switch_back(
-    l: &Layout,
+    previous: Previous<'_>,
     paths: &Paths,
     why: &str,
     was: &str,
     say: Say,
 ) -> Result<(), Outcome> {
     let refused = |e: String| Outcome::NeedsAttention(say.switch_back_refused(why, was, &e));
-    let Some(floor) = layout_ops::store_floor(&paths.db_file()).map_err(refused)? else {
+    let floor = layout_ops::store_floor(&paths.db_file()).map_err(refused)?;
+    let reader = match previous {
+        Previous::Package(reader) => Some(reader),
+        Previous::Native(l) => {
+            // The CLI may already be the new release. Only the retained, verified
+            // predecessor can vouch for its own reader, not the updater.
+            let record = layout_ops::role(l, "previous")
+                .filter(|r| r.version == was)
+                .ok_or_else(|| refused(say.no_previous()))?;
+            layout_ops::verify_files(l, &record).map_err(refused)?;
+            reader(&native_report(l, was).await.map_err(refused)?)
+        }
+    };
+    let Some(floor) = floor.filter(|f| reader.is_none_or(|r| r < *f)) else {
         return Ok(());
     };
-    if floor > crate::store::latest_schema() {
-        return Err(Outcome::NeedsAttention(say.store_moved_on(why, floor, was)));
+    if floor == MODEL_RECOVERY_READER {
+        return Err(refused(model_change_refusal(say.0, was)));
     }
-    // With --prefix this CLI need not be the version being restored. Check the actual
-    // fallback binary; a package update instead reinstalls this CLI's own release.
-    if floor == MODEL_RECOVERY_READER && l.package.is_none() {
-        let record = l
-            .record(was)
-            .ok_or_else(|| refused(format!("version {was} has no record")))?;
-        layout_ops::verify_files(l, &record).map_err(refused)?;
-        let report = release::candidate_report(&l.binary_of(was))
-            .await
-            .map_err(refused)?;
-        if !reads(&report, floor) {
-            return Err(refused(model_change_refusal(say.0, was)));
-        }
+    Err(Outcome::NeedsAttention(say.store_moved_on(why, floor, was)))
+}
+
+/// Read the selected binary (not necessarily this CLI) after verifying its files.
+async fn native_report(l: &Layout, version: &str) -> Result<release::Report, String> {
+    let report = release::candidate_report(&l.binary_of(version)).await?;
+    if report.version != version || report.target != release::TARGET {
+        return Err(format!("version {version} does not match its record"));
     }
-    Ok(())
+    Ok(report)
 }
 
 /// Asks the hub to stop until it accepts, then waits for it to end. A busy session (the lead or a
@@ -798,19 +807,20 @@ fn model_change_refusal(language: Language, candidate: &str) -> String {
 
 /// Refuses a switch from `current` to `candidate` when the candidate's hub could not open the store
 /// and would refuse to start. Reads the store's reader floor without writing; runs before anything
-/// is stopped or switched. A store that cannot be read refuses too.
+/// is stopped or switched. A store that cannot be read refuses too. Return the
+/// observed floor for a package update whose old binary is no longer on disk.
 fn store_preflight(
     paths: &Paths,
     candidate: &release::Report,
     current: &str,
-) -> Result<(), String> {
+) -> Result<Option<i64>, String> {
     let floor = match layout_ops::store_floor(&paths.db_file()) {
-        Ok(None) => return Ok(()),
+        Ok(None) => return Ok(None),
         Ok(Some(floor)) => floor,
         Err(e) => return Err(format!("{e}; nothing was stopped or switched")),
     };
     if reads(candidate, floor) {
-        return Ok(());
+        return Ok(Some(floor));
     }
     // Do not recommend restoring a pre-migration backup to get past a recoverable hold.
     if floor == MODEL_RECOVERY_READER {
@@ -913,7 +923,7 @@ async fn preflight(candidate: &Path, paths: &Paths) -> Outcome {
         Err(e) => return Outcome::Held(format!("{e}; nothing changed")),
     };
     match store_preflight(paths, &report, release::VERSION) {
-        Ok(()) => Outcome::Done(format!("cataly {} can read the store", report.version)),
+        Ok(_) => Outcome::Done(format!("cataly {} can read the store", report.version)),
         Err(why) => Outcome::Held(why),
     }
 }
@@ -1106,38 +1116,74 @@ async fn rewrite_service(l: &Layout, version: &str) -> Result<(), String> {
 }
 
 /// `cataly update [--from <folder> | --tag <tag>] [--no-restart]`.
-async fn update(p: &Parsed, paths: &Paths, say: Say) -> Outcome {
+async fn update(p: &Parsed, paths: &Paths, say: Say) -> Result<(), Failure> {
+    // Publish before releasing the install lock, including after the new hub answers.
+    let finish = |outcome: Outcome| {
+        let result = outcome.result(say);
+        if let Ok(id) = std::env::var(attempt::ENV) {
+            let completion = match &result {
+                Ok(()) => Completion::Done,
+                Err(Failure::Status(code, text)) => Completion::from_status(*code, text),
+                Err(_) => return result,
+            };
+            if let Err(e) = attempt::finish(&paths.logs_dir.join("update.log"), &id, completion) {
+                out::error_line(&say.warning(&e));
+            }
+        }
+        result
+    };
     let l = match layout(p) {
         Ok(l) => l,
-        Err(e) => return Outcome::Held(e),
+        Err(e) => return finish(Outcome::Held(e)),
     };
     let _lock = match take_lock(&l, say) {
         Ok(g) => g,
-        Err(o) => return o,
+        Err(o) => return finish(o),
     };
+    finish(update_locked(&l, p, paths, say).await)
+}
+
+impl Completion {
+    /// Keep the same bounded diagnostic as the old log tail, after masking.
+    pub(crate) fn from_status(code: u8, text: &str) -> Self {
+        let detail = || {
+            text.split_at(text.floor_char_boundary(64 * 1024))
+                .0
+                .to_owned()
+        };
+        match code {
+            exit::OK => Self::Done,
+            exit::SWITCHED_BACK => Self::SwitchedBack(detail()),
+            exit::NEEDS_ATTENTION => Self::NeedsAttention(detail()),
+            _ => Self::Held,
+        }
+    }
+}
+
+async fn update_locked(l: &Layout, p: &Parsed, paths: &Paths, say: Say) -> Outcome {
     if let Some(package) = &l.package {
-        return package_update(&l, package, p, paths, say).await.masked();
+        return package_update(l, package, p, paths, say).await.masked();
     }
     let Some(current) = l.current_version() else {
         return Outcome::Held(say.not_installed());
     };
     let restart = !p.flag("--no-restart");
-    if let Err(e) = layout_ops::clear_staging(&l) {
+    if let Err(e) = layout_ops::clear_staging(l) {
         return Outcome::Held(e);
     }
     if let Some(from) = p.value("--from") {
         let source = std::fs::canonicalize(from)
             .map_or_else(|_| from.to_string(), |p| p.display().to_string());
-        return from_folder(&l, paths, Path::new(&source), &source, restart, say).await;
+        return from_folder(l, paths, Path::new(&source), &source, restart, say).await;
     }
     let release = match fetch(paths, p.value("--tag"), say).await {
         Ok(r) => r,
         Err(e) => return Outcome::Held(e),
     };
     if Version::parse(&current).is_some_and(|c| release.version <= c) {
-        return Outcome::Done(say.up_to_date(&current, &release.tag));
+        return update_current(l, paths, &current, restart, Some(&release), say).await;
     }
-    let dir = match download(&l, &release).await {
+    let dir = match download(l, &release).await {
         Ok(d) => d,
         Err(e) => return Outcome::Held(say.nothing_changed(&e)),
     };
@@ -1146,9 +1192,101 @@ async fn update(p: &Parsed, paths: &Paths, say: Say) -> Outcome {
         release::REPOSITORY,
         release.tag
     );
-    let outcome = from_folder(&l, paths, &dir, &source, restart, say).await;
+    let outcome = from_folder(l, paths, &dir, &source, restart, say).await;
     let _ = std::fs::remove_dir_all(&dir);
     outcome
+}
+
+/// The files are already current. `install` and `--no-restart` stop here, but an
+/// ordinary update must finish an earlier files-only update on the owner's socket.
+async fn update_current(
+    l: &Layout,
+    paths: &Paths,
+    current: &str,
+    restart: bool,
+    online: Option<&release::Release>,
+    say: Say,
+) -> Outcome {
+    let unchanged = || {
+        Outcome::Done(match online {
+            Some(r) => say.up_to_date(current, &r.tag),
+            None => say.already_installed(current),
+        })
+    };
+    let Some(target) = Version::parse(current) else {
+        return Outcome::Held("unreadable installed version".into());
+    };
+    if !restart || online.is_some_and(|r| r.version < target) {
+        return unchanged();
+    }
+    let was = match request_status(paths) {
+        Ok(hub) => hub.version,
+        Err(ClientError::NoHub) => return unchanged(),
+        Err(e) => return Outcome::Held(e.to_string()),
+    };
+    match Version::parse(&was) {
+        None => return Outcome::Held("unreadable running hub version".into()),
+        Some(v) if v >= target => return unchanged(),
+        Some(_) => {}
+    }
+
+    let package = l
+        .package
+        .as_ref()
+        .and_then(|p| p.manager.as_ref().map(|m| (p, m)));
+    let report = if let Some((package, _)) = package {
+        installed_report(package, current, say).await
+    } else {
+        // `--from` already checked the links and placed the signed, verified
+        // files. An online check fetched metadata only.
+        if online.is_some() {
+            let Some(record) = l.record(current) else {
+                return Outcome::Held(format!("version {current} has no record"));
+            };
+            if let Err(e) =
+                layout_ops::check_links(l).and_then(|()| layout_ops::verify_files(l, &record))
+            {
+                return Outcome::Held(e);
+            }
+        }
+        native_report(l, current).await
+    };
+    let report = match report {
+        Ok(report) => report,
+        Err(e) => return Outcome::Held(e),
+    };
+    if let Err(o) = omp_gate(paths, &report.omp_minimum, false, say).await {
+        return o;
+    }
+    let floor = match store_preflight(paths, &report, &was) {
+        Ok(floor) => floor,
+        Err(e) => return Outcome::Held(e),
+    };
+    #[cfg(windows)]
+    if package.is_none()
+        && let Err(e) = layout_ops::preflight_extension(l)
+    {
+        return Outcome::Held(e);
+    }
+    if let Err(e) = stop_hub(paths, say).await {
+        return Outcome::Held(e);
+    }
+    let closed = Instant::now();
+    if let Some((package, manager)) = package {
+        let back = Back {
+            l,
+            package,
+            manager,
+            paths,
+            current: &was,
+            say,
+        };
+        // This CLI is B, not A. A was serving the preflight store, but we cannot
+        // assume A could read a higher floor left by a failed start of B.
+        back.start(current, closed, floor.unwrap_or_default()).await
+    } else {
+        start_native(l, paths, current, &was, closed, say).await
+    }
 }
 
 /// `cataly update [--tag <tag>] [--no-restart]` of an npm or Bun install: the package manager
@@ -1177,7 +1315,15 @@ async fn package_update(
         Err(e) => return Outcome::Held(e),
     };
     if Version::parse(current).is_some_and(|c| release.version <= c) {
-        return Outcome::Done(say.up_to_date(current, &release.tag));
+        return update_current(
+            l,
+            paths,
+            current,
+            !p.flag("--no-restart"),
+            Some(&release),
+            say,
+        )
+        .await;
     }
     let version = release.version.to_string();
     #[cfg(windows)]
@@ -1232,18 +1378,8 @@ async fn package_update(
     let Some(closed) = closed else {
         return Outcome::Done(say.switched_files(current, &version, answering));
     };
-    match start_and_wait(l, paths, &version, say).await {
-        Ok(()) => {
-            let answered = closed.elapsed().as_millis();
-            let sessions = sessions_note(paths, say).await;
-            Outcome::Done(format!(
-                "{}{sessions}{}",
-                say.switched(current, &version, answered),
-                workers_update(paths, say)
-            ))
-        }
-        Err(why) => back.after_failed_start(&version, &why).await,
-    }
+    back.start(&version, closed, crate::store::latest_schema())
+        .await
 }
 
 /// The version report of the package's binary, which must be `version`.
@@ -1280,10 +1416,17 @@ struct Back<'a> {
 }
 
 impl Back<'_> {
+    async fn start(&self, version: &str, closed: Instant, reader: i64) -> Outcome {
+        match start_and_wait(self.l, self.paths, version, self.say).await {
+            Ok(()) => restarted(self.paths, self.current, version, closed, self.say).await,
+            Err(why) => self.after_failed_start(version, &why, reader).await,
+        }
+    }
+
     /// The way back once `version` is installed but its hub did not come up (`why`): only after that
     /// hub and its service are known to have stopped, and the store still allows `current`. No other
     /// hub can start from before the store is judged until `current` is in place.
-    async fn after_failed_start(&self, version: &str, why: &str) -> Outcome {
+    async fn after_failed_start(&self, version: &str, why: &str, reader: i64) -> Outcome {
         let (say, current) = (self.say, self.current);
         let start = crate::sys::service::start_hint(self.l);
         let stays = |why: &str, stopped| {
@@ -1293,11 +1436,21 @@ impl Back<'_> {
             Ok(held) => held,
             Err(e) => return stays(&say.switch_back_refused(why, current, &e), false),
         };
-        if let Err(outcome) = can_switch_back(self.l, self.paths, why, current, say).await {
+        if let Err(outcome) =
+            can_switch_back(Previous::Package(reader), self.paths, why, current, say).await
+        {
             return match outcome {
                 Outcome::NeedsAttention(refused) => stays(&refused, true),
                 other => other,
             };
+        }
+        // On a files-only update the second invocation runs from the installed B
+        // image itself. Free that mapping only when the manager must replace B.
+        #[cfg(windows)]
+        if version == release::VERSION
+            && let Err(e) = self.package.release_image(self.manager)
+        {
+            return stays(&say.switch_back_refused(why, current, &e), true);
         }
         let why = say.did_not_come_up(version, why);
         match self.go(true, why, Some(held)).await {
@@ -2296,64 +2449,69 @@ mod tests {
 
         let mut report = candidate(None);
         report.omp_minimum.clear();
-        for retained in [true, false] {
-            for text in ["unreadable".into(), serde_json::to_string(&report).unwrap()] {
-                let dir = scratch("first-install-floor");
-                let paths = paths_in(&dir);
-                if retained {
-                    store_at(&paths, 11);
-                }
-                let layout = Layout {
-                    root: dir.join("program"),
-                    command: dir.join("bin/cataly"),
-                    extension: dir.join("extensions/cataly.ts"),
-                    package: None,
-                };
-                layout_ops::prepare_root(&layout).unwrap();
-                let staging = layout_ops::fresh_staging(&layout, "test").unwrap();
-                let binary = format!("#!/bin/sh\nprintf '%s\\n' '{text}'\n");
-                std::fs::write(staging.join("cataly"), &binary).unwrap();
-                std::fs::set_permissions(
-                    staging.join("cataly"),
-                    std::fs::Permissions::from_mode(0o500),
-                )
-                .unwrap();
-                std::fs::write(staging.join("cataly.ts"), "bridge").unwrap();
-                let staged = Staged {
-                    dir: staging,
-                    record: layout_ops::Record {
-                        version: report.version.clone(),
-                        commit: report.commit.clone(),
-                        target: report.target.clone(),
-                        binary_sha256: release::sha256(binary.as_bytes()),
-                        extension_sha256: release::sha256(b"bridge"),
-                        source: "test".into(),
-                        installed_ms: 0,
-                        role: "kept".into(),
-                    },
-                };
-                let before = std::fs::read(paths.db_file()).ok();
-                let outcome = first_install(&layout, &paths, staged, Say(Language::English)).await;
-                if retained {
-                    let Outcome::Held(reason) = outcome else {
-                        panic!("unverified candidate installed over retained state: {text}");
-                    };
-                    assert!(
-                        reason.contains("unreadable")
-                            || reason.contains("cannot read")
-                            || reason.contains("읽을 수"),
-                        "{reason}"
-                    );
-                    assert!(!layout.version_dir(&report.version).exists());
-                    assert_eq!(layout.current_version(), None);
-                } else {
-                    let Outcome::Done(_) = outcome else {
-                        panic!("an empty home has no store compatibility constraint");
-                    };
-                    assert_eq!(layout.current_version(), Some(report.version.clone()));
-                }
-                assert_eq!(std::fs::read(paths.db_file()).ok(), before);
+        for (retained, switch) in [(true, false), (true, true), (false, false)] {
+            let dir = scratch("first-install-floor");
+            let paths = paths_in(&dir);
+            if retained {
+                store_at(&paths, 11);
             }
+            let layout = Layout {
+                root: dir.join("program"),
+                command: dir.join("bin/cataly"),
+                extension: dir.join("extensions/cataly.ts"),
+                package: None,
+            };
+            layout_ops::prepare_root(&layout).unwrap();
+            let staging = layout_ops::fresh_staging(&layout, "test").unwrap();
+            // A second execution would give a different, compatible report.
+            let text = serde_json::to_string(&candidate(Some(11))).unwrap();
+            let binary = format!("#!/bin/sh\nprintf '%s\\n' '{text}'\n");
+            std::fs::write(staging.join("cataly"), &binary).unwrap();
+            std::fs::set_permissions(
+                staging.join("cataly"),
+                std::fs::Permissions::from_mode(0o500),
+            )
+            .unwrap();
+            std::fs::write(staging.join("cataly.ts"), "bridge").unwrap();
+            let staged = Staged {
+                dir: staging,
+                report: report.clone(),
+                record: layout_ops::Record {
+                    version: report.version.clone(),
+                    edition: "full".into(),
+                    commit: report.commit.clone(),
+                    target: report.target.clone(),
+                    binary_sha256: release::sha256(binary.as_bytes()),
+                    extension_sha256: release::sha256(b"bridge"),
+                    source: "test".into(),
+                    installed_ms: 0,
+                    role: "kept".into(),
+                },
+            };
+            let before = std::fs::read(paths.db_file()).ok();
+            let say = Say(Language::English);
+            let outcome = if switch {
+                switch_to(&layout, &paths, staged, "0.2.4", false, say).await
+            } else {
+                first_install(&layout, &paths, staged, say).await
+            };
+            if retained {
+                let Outcome::Held(reason) = outcome else {
+                    panic!("incompatible candidate installed over retained state");
+                };
+                assert!(
+                    reason.contains("cannot read") || reason.contains("읽을 수"),
+                    "{reason}"
+                );
+                assert!(!layout.version_dir(&report.version).exists());
+                assert_eq!(layout.current_version(), None);
+            } else {
+                let Outcome::Done(_) = outcome else {
+                    panic!("an empty home has no store compatibility constraint");
+                };
+                assert_eq!(layout.current_version(), Some(report.version.clone()));
+            }
+            assert_eq!(std::fs::read(paths.db_file()).ok(), before);
         }
     }
 
@@ -2376,7 +2534,9 @@ mod tests {
     async fn failed_start_never_switches_back_across_a_migrated_store_floor() {
         let dir = scratch("switch-back-floor");
         let paths = paths_in(&dir);
-        store_at(&paths, crate::store::latest_schema() + 1);
+        // The new updater can read the migrated store; the retained hub cannot.
+        let floor = crate::store::latest_schema();
+        store_at(&paths, floor);
         let layout = Layout {
             root: dir.join("program"),
             command: dir.join("bin/cataly"),
@@ -2384,20 +2544,39 @@ mod tests {
             package: None,
         };
         layout_ops::prepare_root(&layout).unwrap();
-        // Binaries whose interpreter is missing fail to start without running another hub; the
-        // switch still checks and copies them into the runtime.
-        let binary = "#!/nonexistent/cataly-interpreter\n";
-        for version in ["new", "old"] {
+        // A missing interpreter fails the start immediately. The retained binary
+        // reports its real reader, which is lower than this store's floor.
+        let old = release::Report {
+            version: "old".into(),
+            store_reader: Some(floor - 1),
+            ..release::report()
+        };
+        let old = format!(
+            "#!/bin/sh\necho '{}'\n",
+            serde_json::to_string(&old).unwrap()
+        );
+        for (version, binary) in [
+            ("new", "#!/nonexistent/cataly-interpreter\n"),
+            ("old", old.as_str()),
+        ] {
             let folder = layout.version_dir(version);
             std::fs::create_dir_all(&folder).unwrap();
-            std::fs::write(folder.join(layout_ops::BINARY), binary).unwrap();
+            let executable = folder.join(layout_ops::BINARY);
+            std::fs::write(&executable, binary).unwrap();
+            std::fs::set_permissions(
+                executable,
+                std::os::unix::fs::PermissionsExt::from_mode(0o500),
+            )
+            .unwrap();
+            std::fs::write(folder.join(layout_ops::EXTENSION), []).unwrap();
             layout
                 .write_record(&layout_ops::Record {
                     version: version.into(),
+                    edition: "full".into(),
                     commit: "c".into(),
                     target: release::TARGET.into(),
                     binary_sha256: release::sha256(binary.as_bytes()),
-                    extension_sha256: String::new(),
+                    extension_sha256: release::sha256(&[]),
                     source: "test".into(),
                     installed_ms: 0,
                     role: "kept".into(),
@@ -2405,15 +2584,39 @@ mod tests {
                 .unwrap();
         }
         let english = Say(Language::English);
-        let outcome = restart_switch(&layout, &paths, "new", "old", Instant::now(), english).await;
-        let Outcome::NeedsAttention(reason) = outcome else {
-            panic!("an incompatible automatic rollback must need owner attention");
-        };
-        assert_eq!(layout.current_version().as_deref(), Some("new"), "{reason}");
-        assert!(
-            reason.contains("store") && reason.contains("old"),
-            "{reason}"
-        );
+        for required in [floor, floor + 1] {
+            raise_floor(&paths.db_file(), required);
+            let outcome =
+                restart_switch(&layout, &paths, "new", "old", Instant::now(), english).await;
+            let Outcome::NeedsAttention(reason) = outcome else {
+                panic!("an incompatible automatic rollback must need owner attention");
+            };
+            assert_eq!(layout.current_version().as_deref(), Some("new"), "{reason}");
+            assert!(
+                reason.contains("store") && reason.contains("old"),
+                "{reason}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_files_only_update_cannot_assume_the_old_package_reads_the_new_schema() {
+        let dir = scratch("pkg-old-reader");
+        let paths = paths_in(&dir);
+        store_at(&paths, 10);
+        let floor = store_preflight(&paths, &candidate(Some(11)), "0.2.6")
+            .unwrap()
+            .unwrap();
+        raise_floor(&paths.db_file(), 11);
+        let result = can_switch_back(
+            Previous::Package(floor),
+            &paths,
+            "no answer",
+            "0.2.6",
+            Say(Language::English),
+        )
+        .await;
+        assert!(matches!(result, Err(Outcome::NeedsAttention(why)) if why.contains("0.2.6")));
     }
 
     #[tokio::test]
@@ -2449,23 +2652,8 @@ mod tests {
                         std::fs::write(paths.db_file(), b"not-sqlite").unwrap();
                     }
                 }
-                let pkg_dir = dir.join(format!(
-                    "npm/lib/node_modules/cataly/node_modules/cataly-{}",
-                    release::TARGET
-                ));
-                let layout = Layout {
-                    root: dir.join("program"),
-                    command: dir.join("bin/cataly"),
-                    extension: dir.join("extensions/cataly.ts"),
-                    package: Some(Package {
-                        dir: pkg_dir,
-                        manager: Some(Manager::Npm {
-                            prefix: dir.join("npm"),
-                        }),
-                    }),
-                };
                 let got = can_switch_back(
-                    &layout,
+                    Previous::Package(crate::store::latest_schema()),
                     &paths,
                     "no answer",
                     release::VERSION,

@@ -7,13 +7,12 @@
 //! answered call's media instead of Cataly, so the number must not be shared.
 
 use std::path::Path;
+#[cfg(test)]
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{broadcast, mpsc};
 use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use hyper::Method;
 use hyper::body::Bytes;
@@ -251,33 +250,13 @@ impl KoreaAiTel {
 
 /// Largest control or media message.
 const FRAME_MAX: usize = 1024 * 1024;
+#[cfg(test)]
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
 /// Opens a WebSocket on `base`'s host to `path` (with its query), with the key when given.
 async fn open(base: &Base, path: &str, key: Option<&str>) -> Result<http::WebSocket, String> {
-    let io = http::connect(base.is_tls(), base.host(), base.port()).await?;
-    let scheme = if base.is_tls() { "wss" } else { "ws" };
-    let url = format!("{scheme}://{}{path}", base.authority());
-    let mut request = url
-        .into_client_request()
-        .map_err(|e| format!("bad 한국AI통신 URL: {e}"))?;
-    if let Some(key) = key {
-        let auth = HeaderValue::from_str(&format!("Bearer {key}"))
-            .map_err(|_| "the API key holds characters a header cannot carry".to_string())?;
-        request.headers_mut().insert(AUTHORIZATION, auth);
-    }
-    // As for relay sockets, start with one TLS record; larger frames grow on demand.
-    let config = WebSocketConfig::default()
-        .read_buffer_size(16 * 1024)
-        .max_message_size(Some(FRAME_MAX))
-        .max_frame_size(Some(FRAME_MAX));
-    let (ws, _) = tokio::time::timeout(
-        HANDSHAKE,
-        tokio_tungstenite::client_async_with_config(request, io, Some(config)),
-    )
-    .await
-    .map_err(|_| "한국AI통신 handshake timed out".to_string())?
-    .map_err(|e| match e {
+    let request = super::bridge::socket_request(base, path, key)?;
+    http::upgrade(base, request, FRAME_MAX, |e| match e {
         tokio_tungstenite::tungstenite::Error::Http(r) => {
             let code = r
                 .headers()
@@ -290,8 +269,8 @@ async fn open(base: &Base, path: &str, key: Option<&str>) -> Result<http::WebSoc
             )
         }
         other => format!("한국AI통신 handshake failed: {other}"),
-    })?;
-    Ok(ws)
+    })
+    .await
 }
 
 /// Whether a media host is 한국AI통신's own (formerly `ClawOps`, and its media hosts

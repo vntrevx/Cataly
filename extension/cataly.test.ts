@@ -1,6 +1,9 @@
 // Bridge tests (DESIGN 10.4): a fake OMP extension API and a fake hub connection. Run with
 // `bun test extension/`.
 import { expect, spyOn, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { bridge, type Bridge, type Deps, socketPath, type Wire } from "./cataly";
 import { ctxOf, fakePi, laneCtx, laneHub } from "./fakes";
 
@@ -1023,6 +1026,46 @@ test("a terminal session takes deliveries, steer, interrupt, model, goal and shu
 	expect(sent.findLast(m => m.params?.kind === "message_end").params).toMatchObject({ delivery: "d1", file: "/s/s1.jsonl" });
 });
 
+test("a queued model interrupt cannot abort the next Tern run or a different transcript", async () => {
+	const pi = fakePi(), sent: Parameters<typeof ternHub>[0] = [], hub: Parameters<typeof ternHub>[1] = {};
+	const state = { idle: false, aborts: 0, shutdowns: 0, goal: "active" };
+	const ctx = ternCtx(pi, state);
+	const b = bridge(pi, { env: { CATALY_LAUNCH: "t" }, connect: ternHub(sent, hub), uid: () => 1 });
+	await pi.emit("session_start", {}, ctx);
+	const start = async () => {
+		await pi.emit("agent_start", {}, ctx);
+		return sent.findLast(m => m.params.kind === "agent_start").params.turn;
+	};
+	const interrupt = (n: number, turn: unknown, file = "/s/s1.jsonl") =>
+		hub.push?.({ n, op: "interrupt_turn", session: "s1", file, turn });
+	const first = await start();
+	const held = Promise.withResolvers<void>();
+	b.toolsActive = held.promise;
+	interrupt(1, first);
+	await pi.emit("agent_end", {}, ctx);
+	const current = await start();
+	interrupt(2, current, "/s/other.jsonl");
+	held.resolve();
+	await b.chain;
+	expect(state.aborts).toBe(0);
+	interrupt(3, current);
+	interrupt(4, current);
+	await b.chain;
+	expect(state.aborts).toBe(1);
+	expect(replies(sent).map(r => r.interrupted)).toEqual([false, false, true, false]);
+});
+
+test("a running Tern session refuses to preflight a route it cannot read back", async () => {
+	const pi = fakePi(), sent: Parameters<typeof ternHub>[0] = [], hub: Parameters<typeof ternHub>[1] = {};
+	const state = { idle: false, aborts: 0, shutdowns: 0, goal: "active" };
+	const b = bridge(pi, { env: { CATALY_LAUNCH: "t" }, connect: ternHub(sent, hub), uid: () => 1 });
+	await pi.emit("session_start", {}, { ...ternCtx(pi, state), models: { resolve: catalogResolve } });
+	hub.push?.({ n: 1, session: "s1", op: "model.resolve", selector: "openrouter/base@second", change: true, exact: true });
+	await b.chain;
+	expect(replies(sent)[0].refused).toContain("upstream");
+	expect(state.aborts).toBe(0);
+});
+
 test("guarded Tern resume only reaches OMP for the selected idle paused conversation", async () => {
 	const pi = fakePi();
 	const sent: any[] = [];
@@ -1255,7 +1298,7 @@ async function modelSession({ connect = ternHub, hasThinkingEntry = true, effect
 			await pi.emit("session_switch", { reason: "resume" }, live);
 		}
 	};
-	return { ask, calls, hello: sent[0]?.params, changeBranch, selectThinking: (configured: string) => pi.setThinkingLevel(configured),
+	return { ask, calls, hello: sent[0]?.params, models: live.models, changeBranch, selectThinking: (configured: string) => pi.setThinkingLevel(configured),
 		setUnreportableEffort: () => { level = undefined; } };
 }
 
@@ -1277,6 +1320,25 @@ test.each([
 		n: 1, model: "fake/primary", thinking: "medium", thinking_journal: { launch: true, saved_auto: false },
 		model_resolution: { version: 2, provider, id, upstream: null, catalog_upstream: null, route_collision: false },
 	});
+	expect(calls).toEqual([]);
+});
+
+test("model.resolve lists only live catalog selectors and names without invoking the resolver", async () => {
+	const { ask, calls, models, hello } = await modelSession();
+	expect(hello.model_catalog).toBe(true);
+	const resolve = spyOn(models, "resolve");
+	const query = { op: "model.resolve", catalog: true };
+	models.list = () => [
+		{ ...catalogModel("custom/routed"), name: "A fast model" },
+		{ ...catalogModel("fake/routed"), name: "Another fast model" },
+	];
+	expect(await ask(query)).toEqual({ n: 1, model_catalog: [["custom/routed", "A fast model"], ["fake/routed", "Another fast model"]] });
+	expect(await ask({ ...query, file: "/copy/s1.jsonl" })).toMatchObject({ refused: "not current" });
+	models.list = () => [];
+	expect(await ask(query)).toEqual({ n: 1, model_catalog: [] });
+	models.list = () => { throw new Error("catalog unavailable"); };
+	expect(await ask(query)).not.toHaveProperty("model_catalog");
+	expect(resolve).not.toHaveBeenCalled();
 	expect(calls).toEqual([]);
 });
 
@@ -1371,7 +1433,33 @@ test("the model setter reports journaled auto and fixed mode even at one effecti
 	}
 });
 
-test("a session without Tern answers model.resolve and still takes no other command", async () => {
+test("a managed lane inspects the current skill registry without a model resolver or catalog", async () => {
+	const root = mkdtempSync(join(tmpdir(), "cataly-workflows-"));
+	try {
+		const pi = fakePi(), sent: unknown[] = [];
+		const hub = laneHub(sent, {});
+		let push!: (line: string) => void;
+		bridge(pi, { env: { CATALY_LAUNCH: "lane-token", CATALY_MANAGED_SUPERKIT: "on" },
+			connect: (path, onLine, close) => { push = onLine; return hub(path, onLine, close); }, uid: () => 1 });
+		const filePath = join(root, "skills", "super", "SKILL.md");
+		await Bun.write(filePath, "super");
+		const ctx = { ...laneCtx(pi, { provider: "fake", id: "primary" }, { n: 0 }), cwd: root, skills: [{ name: "super", filePath }] };
+		await pi.emit("session_start", {}, ctx);
+		const inspect = async (session: string) => {
+			push(JSON.stringify({ v: 1, id: 0, item: { cmd: { n: 1, session, op: "workflows.inspect", workflow_package: root } } }));
+			await settle();
+			return replies(sent).pop();
+		};
+		expect(await inspect("other")).toMatchObject({ refused: "not current" });
+		expect(await inspect("s1")).toMatchObject({ managed_workflows: ["super"] });
+		ctx.skills.length = 0;
+		expect(await inspect("s1")).toMatchObject({ managed_workflows: [] });
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("a session without Tern answers model.resolve but cannot change the model", async () => {
 	const leadHub = (sent: any[], hub: { push?: (cmd: any) => void }): Deps["connect"] => async (_path, onLine): Promise<Wire> => {
 		hub.push = cmd => onLine(JSON.stringify({ v: 1, id: 0, item: { cmd } }));
 		return {
@@ -1384,6 +1472,7 @@ test("a session without Tern answers model.resolve and still takes no other comm
 		};
 	};
 	const { ask, calls } = await modelSession({ connect: leadHub });
+	expect((await ask({ op: "model.resolve", catalog: true })).model_catalog).toContainEqual(["ollama/qwen:14b", null]);
 	expect(await ask({ op: "model.resolve", selector: "fake/second:max" })).toMatchObject({ model_resolution: { version: 2, id: "second" } });
 	expect(await ask(change("fake/second", "fake", "second"))).toBeUndefined();
 	expect(calls).toEqual([]);

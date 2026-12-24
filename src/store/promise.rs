@@ -1,14 +1,18 @@
-//! Confirmed relay posts: order and routing outlast the outbox text used to inspect them.
+//! Confirmed relay receipts: routing and follow-up proof outlive the original post bodies.
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use super::{
     Reads,
-    coord::{self, CoordWrite, PROMISE, TIMER},
+    coord::{self, CoordWrite, TIMER},
 };
+use crate::relay::pipeline::OCCURRENCE_PROGRESS;
 
-/// One actually posted outbox part, with text available only while it is pending inspection.
+/// Stop marks outlive the maximum registration window and expire with relay receipts.
+pub(crate) const END: &str = "promise-end";
+
+/// The receipt anchoring an answer, in the room where it actually went.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PostedPart {
     pub(crate) id: i64,
@@ -19,8 +23,6 @@ pub(crate) struct PostedPart {
     pub(crate) turn: i64,
     pub(crate) destination: String,
     pub(crate) at_ms: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) text: Option<String>,
 }
 
 /// A key can be reopened. A follow-up belongs to the run seen at binding, not its replacement.
@@ -28,16 +30,6 @@ pub(crate) struct PostedPart {
 pub(crate) struct WorkRun {
     pub(crate) opened_ms: i64,
     pub(crate) run_id: Option<String>,
-}
-
-fn work_lane(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, WorkRun)> {
-    Ok((
-        row.get(0)?,
-        WorkRun {
-            opened_ms: row.get(1)?,
-            run_id: row.get(2)?,
-        },
-    ))
 }
 
 /// A queued notice that new promises are watched, to post where the promising answer went. Its ID
@@ -49,56 +41,132 @@ pub(crate) struct PromiseNotice {
     pub(crate) text: String,
 }
 
-/// The receipts of one answer: one turn of one request, posted in one place.
-const SAME_ANSWER: &str = "g.relay = p.relay AND g.room = p.room AND g.source = p.source \
-     AND g.turn = p.turn AND g.destination = p.destination";
+/// A receipt for the first part doesn't prove delivery of the entire turn.
+const CONFIRMED: &str = "NOT EXISTS (SELECT 1 FROM outbox_parts o WHERE o.relay = p.relay \
+    AND o.room = p.room AND o.source = p.source AND o.turn = p.turn \
+    AND (o.state <> 'confirmed' OR o.uncertain <> 0 OR o.destination IS NULL))";
 
-/// An answer is read once no part of its turn still waits to be posted, wherever it goes.
-const TURN_POSTED: &str = "NOT EXISTS (SELECT 1 FROM outbox_parts o WHERE o.relay = p.relay \
-     AND o.room = p.room AND o.source = p.source AND o.turn = p.turn AND o.state = 'pending')";
-
-/// A later receipt in the promised destination from another, fully confirmed turn.
+/// A later receipt in the promised destination, not another part of the same turn.
 const LATER_TURN: &str = "p.relay = ?1 AND p.destination = ?2 AND p.id > ?3 \
-    AND (?4 IS NULL OR p.at_ms >= ?4) AND NOT (p.room = ?5 AND p.source = ?6 AND p.turn = ?7) \
-    AND NOT EXISTS (SELECT 1 FROM outbox_parts o WHERE o.relay = p.relay AND o.room = p.room \
-        AND o.source = p.source AND o.turn = p.turn AND o.state <> 'confirmed')";
+    AND (?4 IS NULL OR p.at_ms >= ?4) AND NOT (p.room = ?5 AND p.source = ?6 AND p.turn = ?7)";
 
-#[cfg(test)]
-pub(super) fn mark_read(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<()> {
-    tx.execute("UPDATE posted_parts SET pending = 0 WHERE id = ?1", [id])?;
+fn progress(suffix: &str) -> bool {
+    suffix.starts_with(super::relay::PROGRESS_SUFFIX) || suffix.starts_with(OCCURRENCE_PROGRESS)
+}
+
+/// The request must still be answerable by the lead. Exclude progress and local restart receipts.
+/// Restrict the outbox source range to this message and its follow-up keys.
+fn latest(
+    conn: &Connection,
+    relay: &str,
+    room: &str,
+    message: &str,
+) -> rusqlite::Result<Option<PostedPart>> {
+    conn.prepare_cached(&format!(
+        "SELECT p.id, p.relay, p.room, p.message, p.source, p.turn, p.destination, p.at_ms \
+         FROM posted_parts p JOIN handoffs h ON h.relay = p.relay AND h.room = p.room AND h.message = p.message \
+         WHERE p.relay = ?1 AND p.room = ?2 AND p.message = ?3 AND p.source BETWEEN ?3 AND ?3 || '~~' \
+         AND p.source NOT BETWEEN ?3 || ?5 AND ?3 || ?5 || '~' AND p.source <> ?3 || ?6 \
+         AND p.source NOT BETWEEN ?3 || ?7 AND ?3 || ?7 || '~~' \
+         AND h.target = ?4 AND h.state IN ('handed', 'delivered', 'in_doubt') AND h.answer = 'posted' \
+         AND {CONFIRMED} ORDER BY p.id DESC LIMIT 1"
+    ))?
+    .query_row(
+        params![
+            relay,
+            room,
+            message,
+            crate::host::inbox::LEAD,
+            super::relay::PROGRESS_SUFFIX,
+            super::relay::RESTART_RESULT_SUFFIX,
+            OCCURRENCE_PROGRESS,
+        ],
+        receipt,
+    )
+    .optional()
+}
+
+fn receipt(r: &rusqlite::Row<'_>) -> rusqlite::Result<PostedPart> {
+    Ok(PostedPart {
+        id: r.get(0)?,
+        relay: r.get(1)?,
+        room: r.get(2)?,
+        message: r.get(3)?,
+        source: r.get(4)?,
+        turn: r.get(5)?,
+        destination: r.get(6)?,
+        at_ms: r.get(7)?,
+    })
+}
+
+/// The shared v20 trigger queues automatic classification for old writers. A confirmation
+/// from this writer is explicit-only, even after a downgrade.
+pub(super) fn confirm_explicit(
+    tx: &Transaction<'_>,
+    relay: &str,
+    room: &str,
+    source: &str,
+    idx: i64,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "UPDATE posted_parts SET pending = 0 WHERE relay = ?1 AND room = ?2 \
+         AND source = ?3 AND idx = ?4 AND pending = 1",
+    )?
+    .execute(params![relay, room, source, idx])?;
     Ok(())
 }
 
-/// [`RelayWrite::PromiseRead`](super::relay::RelayWrite::PromiseRead): `false`, with nothing
-/// written, unless `anchor` is still the newest pending receipt of its eligible answer.
-pub(super) fn read_answer(
+/// `promised` survives the watch and its notice. Recheck the answer here because a later
+/// receipt or a reset can race the preparation of the watch.
+pub(super) fn register(
     tx: &Transaction<'_>,
     anchor: &PostedPart,
-    watches: &[(String, String)],
-    notice: Option<&str>,
-    promised: bool,
+    watch: &CoordWrite,
+    notice: &str,
     now: i64,
 ) -> rusqlite::Result<bool> {
-    let current: bool = tx.query_row(
-        &format!(
-            "SELECT EXISTS (SELECT 1 FROM posted_parts p WHERE p.id = ?1 AND p.pending = 1 \
-             AND p.relay = ?2 AND p.room = ?3 AND p.message = ?4 AND p.source = ?5 \
-             AND p.turn = ?6 AND p.destination = ?7 AND {TURN_POSTED} \
-             AND p.id = (SELECT MAX(g.id) FROM posted_parts g WHERE g.pending = 1 AND {SAME_ANSWER}))"
-        ),
+    if latest(tx, &anchor.relay, &anchor.room, &anchor.message)?.as_ref() != Some(anchor)
+        || tx.execute(
+            "UPDATE posted_parts SET promised = 1 WHERE id = ?1 AND promised = 0",
+            [anchor.id],
+        )? == 0
+    {
+        return Ok(false);
+    }
+    settle(tx, anchor)?;
+    coord::write(tx, watch, now)?;
+    queue_notice(tx, anchor, notice, now)?;
+    Ok(true)
+}
+
+// An old writer might have confirmed the first parts before this writer finished the turn.
+fn settle(tx: &Transaction<'_>, anchor: &PostedPart) -> rusqlite::Result<bool> {
+    Ok(tx.execute(
+        "UPDATE posted_parts SET pending = 0 WHERE pending = 1 AND relay = ?1 AND room = ?2 \
+         AND source = ?3 AND turn = ?4 AND destination = ?5 AND id <= ?6",
         params![
-            anchor.id,
             anchor.relay,
             anchor.room,
-            anchor.message,
             anchor.source,
             anchor.turn,
             anchor.destination,
+            anchor.id
         ],
-        |r| r.get(0),
-    )?;
-    if !current {
-        return Ok(false);
+    )? != 0)
+}
+
+/// The legacy queue entry is the claim. Reset, another registration or a failed transaction
+/// must not leave a partial set of watches, or resurrect a previously delivered notice.
+pub(super) fn import(
+    tx: &Transaction<'_>,
+    anchor: &PostedPart,
+    changes: &[CoordWrite],
+    promised: bool,
+    notice: Option<&str>,
+    now: i64,
+) -> rusqlite::Result<()> {
+    if !settle(tx, anchor)? {
+        return Ok(());
     }
     if promised {
         tx.execute(
@@ -106,36 +174,27 @@ pub(super) fn read_answer(
             [anchor.id],
         )?;
     }
-    for (id, doc) in watches {
-        let put = CoordWrite::Put {
-            kind: PROMISE.into(),
-            id: id.clone(),
-            doc: doc.clone(),
-            expect: None,
-        };
-        coord::write(tx, &put, now)?;
+    for change in changes {
+        coord::write(tx, change, now)?;
     }
-    if !watches.is_empty()
-        && let Some(text) = notice.filter(|t| !t.trim().is_empty())
-    {
-        tx.execute(
-            "INSERT INTO promise_notices (id, relay, destination, text, at_ms) \
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![anchor.id, anchor.relay, anchor.destination, text, now],
-        )?;
+    if let Some(text) = notice {
+        queue_notice(tx, anchor, text, now)?;
     }
+    Ok(())
+}
+
+fn queue_notice(
+    tx: &Transaction<'_>,
+    anchor: &PostedPart,
+    notice: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
     tx.execute(
-        "UPDATE posted_parts SET pending = 0 WHERE pending = 1 AND relay = ?1 AND room = ?2 \
-         AND source = ?3 AND turn = ?4 AND destination = ?5",
-        params![
-            anchor.relay,
-            anchor.room,
-            anchor.source,
-            anchor.turn,
-            anchor.destination,
-        ],
+        "INSERT INTO promise_notices (id, relay, destination, text, at_ms) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![anchor.id, anchor.relay, anchor.destination, notice, now],
     )?;
-    Ok(true)
+    Ok(())
 }
 
 /// Deleting the notice is the claim: whoever deletes it sends it, before the network call.
@@ -146,7 +205,92 @@ pub(super) fn take_notice(tx: &Transaction<'_>, relay: &str, id: i64) -> rusqlit
     )? == 1)
 }
 
+pub(crate) struct LegacyAnswers {
+    pub(crate) answers: Vec<(PostedPart, String)>,
+    pub(crate) posting: bool,
+}
+
 impl Reads {
+    /// Only pre-upgrade receipts are pending. Group by the place the words actually went;
+    /// the newest part may have been confirmed by this version after an interrupted send.
+    pub(crate) fn legacy_answers(&self) -> rusqlite::Result<LegacyAnswers> {
+        let mut pending = self.0.prepare(&format!(
+            "SELECT p.id, p.relay, p.room, p.message, p.source, p.turn, p.destination, p.at_ms, \
+             EXISTS (SELECT 1 FROM outbox_parts o WHERE o.relay = p.relay AND o.room = p.room \
+                AND o.source = p.source AND o.turn = p.turn AND o.state = 'pending'), \
+             p.promised = 0 AND {CONFIRMED} AND EXISTS (SELECT 1 FROM handoffs h WHERE h.relay = p.relay \
+                AND h.room = p.room AND h.message = p.message AND h.target = ?1 \
+                AND h.state IN ('handed','delivered','in_doubt')) \
+             FROM posted_parts p WHERE p.id IN (SELECT (SELECT MAX(g.id) FROM posted_parts g \
+                WHERE g.relay = b.relay AND g.room = b.room AND g.source = b.source \
+                AND g.turn = b.turn AND g.destination = b.destination) \
+                FROM posted_parts b WHERE b.pending = 1) ORDER BY p.id"
+        ))?;
+        let mut rows = pending.query([crate::host::inbox::LEAD])?;
+        let mut answers = Vec::new();
+        let mut posting = false;
+        while let Some(row) = rows.next()? {
+            if row.get::<_, bool>(8)? {
+                posting = true;
+                continue;
+            }
+            let a = receipt(row)?;
+            let suffix = a.source.strip_prefix(&a.message).unwrap_or_default();
+            let mut text = String::new();
+            if row.get::<_, bool>(9)?
+                && !progress(suffix)
+                && suffix != super::relay::RESTART_RESULT_SUFFIX
+            {
+                let mut parts = self.0.prepare(
+                    "SELECT idx, text, newline_after FROM outbox_parts WHERE relay = ?1 AND room = ?2 \
+                     AND source = ?3 AND turn = ?4 AND destination = ?5 AND files IS NULL ORDER BY idx"
+                )?;
+                let mut parts =
+                    parts.query(params![a.relay, a.room, a.source, a.turn, a.destination])?;
+                let mut previous = None;
+                while let Some(part) = parts.next()? {
+                    let index: i64 = part.get(0)?;
+                    if let Some((next, newline)) = previous {
+                        text.push(if newline || index != next { '\n' } else { ' ' });
+                    }
+                    text.push_str(part.get_ref(1)?.as_str()?.trim());
+                    previous = Some((index.saturating_add(1), part.get::<_, bool>(2)?));
+                }
+            }
+            answers.push((a, text));
+        }
+        Ok(LegacyAnswers { answers, posting })
+    }
+
+    /// Prefer an exact named work key. Otherwise use the old thread/origin link only
+    /// when it identifies a single run; never guess between multiple lanes.
+    pub(crate) fn legacy_lane(
+        &self,
+        a: &PostedPart,
+        named: impl Fn(&str) -> bool,
+    ) -> rusqlite::Result<Option<String>> {
+        let mut stmt = self.0.prepare(
+            "SELECT key, COALESCE(thread = ?1 || ':' || ?2 OR json_extract(record, '$.origin') = \
+             ?1 || ':' || ?3 || '/' || ?4, 0) FROM lanes \
+             WHERE (state <> 'closed' OR closed_ms >= ?5) AND json_valid(record) \
+             ORDER BY length(key) DESC, key",
+        )?;
+        let mut rows = stmt.query(params![a.relay, a.destination, a.room, a.message, a.at_ms])?;
+        let mut linked = None;
+        let mut multiple = false;
+        while let Some(row) = rows.next()? {
+            let key = row.get_ref(0)?.as_str()?;
+            if named(key) {
+                return Ok(Some(key.to_owned()));
+            }
+            if row.get::<_, bool>(1)? {
+                multiple |= linked.is_some();
+                linked = Some(key.to_owned());
+            }
+        }
+        Ok(if multiple { None } else { linked })
+    }
+
     /// The receipt high-water mark, including IDs removed by maintenance or relay reset.
     pub(crate) fn last_post_id(&self) -> rusqlite::Result<i64> {
         self.0.query_row(
@@ -164,133 +308,29 @@ impl Reads {
         )
     }
 
-    #[cfg(test)]
-    pub(crate) fn pending_posts(&self, limit: u32) -> rusqlite::Result<Vec<PostedPart>> {
-        let mut stmt = self.0.prepare_cached(
-            "SELECT p.id, p.relay, p.room, p.message, p.source, p.turn, p.destination, p.at_ms, o.text \
-             FROM posted_parts p LEFT JOIN outbox_parts o ON o.relay = p.relay AND o.room = p.room \
-             AND o.source = p.source AND o.idx = p.idx AND o.state = 'confirmed' AND o.files IS NULL \
-             WHERE p.pending = 1 ORDER BY p.id LIMIT ?1",
-        )?;
-        stmt.query_map([limit], |r| {
-            Ok(PostedPart {
-                id: r.get(0)?,
-                relay: r.get(1)?,
-                room: r.get(2)?,
-                message: r.get(3)?,
-                source: r.get(4)?,
-                turn: r.get(5)?,
-                destination: r.get(6)?,
-                at_ms: r.get(7)?,
-                text: r.get(8)?,
-            })
-        })?
-        .collect()
-    }
-
-    /// Probe receipts, watches and expired stop marks in one snapshot. Consuming a receipt can
-    /// create a watch in the same commit, so an idle reader must not miss both sides of it.
-    pub(crate) fn promise_poll(
+    pub(crate) fn promise_anchor(
         &self,
-        limit: u32,
-        end: &str,
-        before: i64,
-    ) -> rusqlite::Result<(Vec<PostedPart>, bool)> {
-        let (pending, watching): (bool, bool) = self
-            .0
-            .prepare_cached(
-                "SELECT EXISTS (SELECT 1 FROM posted_parts WHERE pending = 1), \
-                 EXISTS (SELECT 1 FROM coord WHERE kind = ?1) OR \
-                 EXISTS (SELECT 1 FROM coord WHERE kind = ?2 AND at_ms < ?3)",
-            )?
-            .query_row(params![PROMISE, end, before], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?;
-        let answers = if pending {
-            self.pending_answers(limit)?
-        } else {
-            Vec::new()
-        };
-        Ok((answers, watching))
+        relay: &str,
+        room: &str,
+        message: &str,
+    ) -> rusqlite::Result<Option<PostedPart>> {
+        latest(&self.0, relay, room, message)
     }
 
-    /// Answers to read for promises, oldest first: for each turn of a request posted in one place
-    /// whose parts are all posted, its newest pending receipt with the posted words of its pending
-    /// parts joined in part order. File captions and parts whose outbox text is gone add none;
-    /// `text` is `None` when no words remain. An answer still posting never holds back a later
-    /// one.
-    pub(crate) fn pending_answers(&self, limit: u32) -> rusqlite::Result<Vec<PostedPart>> {
-        let mut answers = self
-            .0
-            .prepare_cached(&format!(
-                "SELECT p.id, p.relay, p.room, p.message, p.source, p.turn, p.destination, p.at_ms \
-                 FROM posted_parts p WHERE p.pending = 1 AND {TURN_POSTED} \
-                 AND p.id = (SELECT MAX(g.id) FROM posted_parts g WHERE g.pending = 1 AND {SAME_ANSWER}) \
-                 ORDER BY p.id LIMIT ?1"
-            ))?
-            .query_map([limit], |r| {
-                Ok(PostedPart {
-                    id: r.get(0)?,
-                    relay: r.get(1)?,
-                    room: r.get(2)?,
-                    message: r.get(3)?,
-                    source: r.get(4)?,
-                    turn: r.get(5)?,
-                    destination: r.get(6)?,
-                    at_ms: r.get(7)?,
-                    text: None,
+    /// A lane may have finished between the answer and registration.
+    pub(crate) fn promise_run(&self, key: &str, since: i64) -> rusqlite::Result<Option<WorkRun>> {
+        self.0
+            .prepare_cached(
+                "SELECT opened_ms, json_extract(record, '$.run_id') FROM lanes \
+             WHERE key = ?1 AND (state <> 'closed' OR closed_ms >= ?2) AND json_valid(record)",
+            )?
+            .query_row(params![key, since], |r| {
+                Ok(WorkRun {
+                    opened_ms: r.get(0)?,
+                    run_id: r.get(1)?,
                 })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if answers.is_empty() {
-            return Ok(answers);
-        }
-        let mut words = self.0.prepare_cached(
-            "SELECT o.text, o.newline_after, o.idx FROM posted_parts p JOIN outbox_parts o ON o.relay = p.relay \
-             AND o.room = p.room AND o.source = p.source AND o.idx = p.idx \
-             AND o.state = 'confirmed' AND o.files IS NULL \
-             WHERE p.pending = 1 AND p.relay = ?1 AND p.room = ?2 AND p.source = ?3 \
-             AND p.turn = ?4 AND p.destination = ?5 ORDER BY p.idx",
-        )?;
-        for answer in &mut answers {
-            let parts = words
-                .query_map(
-                    params![
-                        answer.relay,
-                        answer.room,
-                        answer.source,
-                        answer.turn,
-                        answer.destination
-                    ],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, bool>(1)?,
-                            r.get::<_, i64>(2)?,
-                        ))
-                    },
-                )?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            // Restore the actual line break, or separate nonadjacent parts (posted elsewhere or
-            // not posted). Without a line break, continue the same sentence at the word boundary.
-            answer.text = (!parts.is_empty()).then(|| {
-                let mut text = String::new();
-                for (i, (part, _, idx)) in parts.iter().enumerate() {
-                    if let Some((_, newline, previous)) =
-                        i.checked_sub(1).and_then(|i| parts.get(i))
-                    {
-                        text.push(if *newline || previous.saturating_add(1) != *idx {
-                            '\n'
-                        } else {
-                            ' '
-                        });
-                    }
-                    text.push_str(part.trim());
-                }
-                text
-            });
-        }
-        Ok(answers)
+            })
+            .optional()
     }
 
     /// Queued promise notices of one relay, oldest first.
@@ -314,76 +354,19 @@ impl Reads {
             .collect()
     }
 
-    /// Probe only the keys in the answer, including lanes closed while it awaited inspection.
-    pub(crate) fn named_lanes(
-        &self,
-        words: &[impl Serialize],
-        since: i64,
-        until: i64,
-    ) -> rusqlite::Result<Vec<(String, WorkRun)>> {
-        let words = serde_json::to_string(words)
-            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-        self.0
-            .prepare_cached(
-                "SELECT key, opened_ms, json_extract(record, '$.run_id') FROM lanes \
-                 WHERE key IN (SELECT value FROM json_each(?1)) AND opened_ms < ?3 \
-                 AND (state <> 'closed' OR closed_ms >= ?2) ORDER BY key",
-            )?
-            .query_map(params![words, since, until], work_lane)?
-            .collect()
-    }
-
-    /// Probe the indexed owner request first. Only an as-yet unlinked promise may fall back
-    /// to the most recent work in its thread; a different occupant is not a sibling.
-    pub(crate) fn inferred_lanes(
-        &self,
-        origin: &str,
-        thread: Option<&str>,
-        since: i64,
-        until: i64,
-    ) -> rusqlite::Result<Vec<(String, WorkRun)>> {
-        let mut lanes = self
-            .0
-            .prepare_cached(
-                "SELECT key, opened_ms, json_extract(record, '$.run_id') FROM lanes \
-                 WHERE json_valid(record) AND json_extract(record, '$.origin') = ?1 \
-                 AND opened_ms < ?3 AND (state <> 'closed' OR closed_ms >= ?2) \
-                 ORDER BY opened_ms DESC, key",
-            )?
-            .query_map(params![origin, since, until], work_lane)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        if lanes.is_empty()
-            && let Some(thread) = thread
-            && let Some(lane) = self
-                .0
-                .prepare_cached(
-                    "SELECT key, opened_ms, json_extract(record, '$.run_id') FROM lanes \
-                     WHERE thread = ?1 AND opened_ms < ?3 AND (state <> 'closed' OR closed_ms >= ?2) \
-                     ORDER BY opened_ms DESC, key LIMIT 1",
-                )?
-                .query_row(params![thread, since, until], work_lane)
-                .optional()?
-        {
-            lanes.push(lane);
-        }
-        Ok(lanes)
-    }
-
-    /// Unlike room-wide repeats, a one-off promise needs an answer to the same owner message.
-    /// Inspect complete turns: a newer unrelated post must not hide a real answer, and a lane
-    /// named in one part may make another part ambiguous.
+    /// One-offs require a reply to this request. Progress, replies to other occurrences
+    /// and answers registering their own follow-ups don't count. For work the entire
+    /// reply must follow the trigger, not just its last part.
     pub(crate) fn followed_answer(
         &self,
         anchor: &PostedPart,
         since_ms: Option<i64>,
-        accepts: impl Fn(&str, &str) -> rusqlite::Result<bool>,
     ) -> rusqlite::Result<bool> {
         let mut stmt = self.0.prepare_cached(&format!(
-            "WITH later AS (SELECT DISTINCT p.source, p.turn FROM posted_parts p \
-                 WHERE {LATER_TURN} AND p.room = ?5 AND p.message = ?8) \
-             SELECT l.source, group_concat(a.text, ' ') FROM later l JOIN outbox_parts a \
-             ON a.relay = ?1 AND a.room = ?5 AND a.source = l.source AND a.turn = l.turn \
-             AND a.destination = ?2 GROUP BY l.source, l.turn"
+            "SELECT p.source FROM posted_parts p WHERE {LATER_TURN} AND {CONFIRMED} \
+             AND p.room = ?5 AND p.message = ?8 AND NOT EXISTS (SELECT 1 FROM posted_parts g \
+             WHERE g.relay = p.relay AND g.room = p.room AND g.source = p.source AND g.turn = p.turn \
+             AND (g.promised = 1 OR g.at_ms < ?4))"
         ))?;
         let mut rows = stmt.query(params![
             anchor.relay,
@@ -397,10 +380,11 @@ impl Reads {
         ])?;
         while let Some(row) = rows.next()? {
             let source = row.get_ref(0)?.as_str()?;
-            if accepts(
-                source.strip_prefix(&anchor.message).unwrap_or(source),
-                row.get_ref(1)?.as_str()?,
-            )? {
+            let suffix = source.strip_prefix(&anchor.message).unwrap_or(source);
+            if !crate::relay::pipeline::promise_outbox(suffix)
+                && !progress(suffix)
+                && suffix != super::relay::RESTART_RESULT_SUFFIX
+            {
                 return Ok(true);
             }
         }
@@ -416,7 +400,7 @@ impl Reads {
     ) -> rusqlite::Result<Option<(i64, i64)>> {
         self.0
             .prepare_cached(&format!(
-                "SELECT id, at_ms FROM posted_parts p WHERE {LATER_TURN} ORDER BY id DESC LIMIT 1"
+                "SELECT id, at_ms FROM posted_parts p WHERE {LATER_TURN} AND {CONFIRMED} ORDER BY id DESC LIMIT 1"
             ))?
             .query_row(
                 params![
@@ -440,24 +424,7 @@ impl Reads {
         message: &str,
         after: i64,
     ) -> rusqlite::Result<bool> {
-        timer_post(&self.0, relay, room, message, after)
-            .map(|post| post.is_some_and(|(_, pending)| !pending))
-    }
-
-    /// Any uninspected part of this request might make a new promise, even in a different room
-    /// or when a later part of the same answer has already been inspected.
-    pub(crate) fn timer_latest_pending(
-        &self,
-        relay: &str,
-        room: &str,
-        message: &str,
-    ) -> rusqlite::Result<bool> {
-        self.0.query_row(
-            "SELECT EXISTS (SELECT 1 FROM posted_parts WHERE relay = ?1 AND room = ?2 \
-             AND message = ?3 AND pending = 1)",
-            params![relay, room, message],
-            |r| r.get(0),
-        )
+        timer_post(&self.0, relay, room, message, after).map(|post| post.is_some())
     }
 }
 
@@ -467,10 +434,9 @@ fn timer_post(
     room: &str,
     message: &str,
     after: i64,
-) -> rusqlite::Result<Option<(i64, bool)>> {
-    // Use the last confirmed original part, in part order. An original part from before the
-    // migration can still locate the room, but never counts as a receipt after the cutoff.
-    conn.prepare_cached(
+) -> rusqlite::Result<Option<i64>> {
+    // An original part from before the migration can locate the room but is not proof.
+    conn.prepare_cached(&format!(
         "WITH promised AS (SELECT id, source, turn, destination FROM posted_parts \
              WHERE relay = ?1 AND room = ?2 AND message = ?3 AND promised = 1 \
              ORDER BY id DESC LIMIT 1), \
@@ -484,15 +450,13 @@ fn timer_post(
                  AND destination IS NOT NULL) ORDER BY idx DESC, legacy LIMIT 1), \
              CASE WHEN NOT EXISTS (SELECT 1 FROM outbox_parts WHERE relay = ?1 AND room = ?2 \
                  AND source = ?3 AND turn = 0 AND state = 'pending') THEN ?2 END) AS destination) \
-         SELECT id, pending FROM posted_parts WHERE relay = ?1 \
+         SELECT id FROM posted_parts p WHERE relay = ?1 AND {CONFIRMED} \
          AND id > MAX(?4, COALESCE((SELECT id FROM promised), 0)) \
          AND destination = (SELECT destination FROM target) \
          AND NOT (room = ?2 AND source = COALESCE((SELECT source FROM promised), ?3) \
-                  AND turn = COALESCE((SELECT turn FROM promised), 0)) ORDER BY id DESC LIMIT 1",
-    )?
-    .query_row(params![relay, room, message, after], |r| {
-        Ok((r.get(0)?, r.get(1)?))
-    })
+                  AND turn = COALESCE((SELECT turn FROM promised), 0)) ORDER BY id DESC LIMIT 1"
+    ))?
+    .query_row(params![relay, room, message, after], |r| r.get(0))
     .optional()
 }
 
@@ -529,13 +493,17 @@ pub(super) fn maintain(tx: &Transaction<'_>, old: i64) -> rusqlite::Result<()> {
             .query_row(params![relay, room, message], |r| r.get::<_, i64>(0))
             .optional()?,
         );
-        keep.extend(timer_post(tx, relay, room, message, 0)?.map(|(id, _)| id));
+        keep.extend(timer_post(tx, relay, room, message, 0)?);
     }
     tx.execute(
         "DELETE FROM posted_parts WHERE at_ms < ?1 AND id NOT IN (SELECT value FROM json_each(?2))",
         params![old, serde_json::json!(keep).to_string()],
     )?;
     tx.execute("DELETE FROM promise_notices WHERE at_ms < ?1", [old])?;
+    tx.execute(
+        "DELETE FROM coord WHERE kind = ?1 AND at_ms < ?2",
+        params![END, old],
+    )?;
     Ok(())
 }
 
@@ -544,6 +512,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::store::coord::PROMISE;
     use crate::store::relay::{self, KEEP_MS, RelayWrite};
     use crate::store::schema;
 
@@ -597,46 +566,52 @@ mod tests {
         db.last_post_id().unwrap()
     }
 
-    #[test]
-    fn receipt_order_follows_confirmation_and_ack_leaves_the_receipt() {
-        let mut db = db();
-        let first_queued = ("slack", "channel", "123.456~timer~2", 0);
-        let caption = ("slack", "channel", "123.457", 0);
-        let no_destination = ("slack", "channel", "123.458", 0);
-        queued(&db, first_queued, Some("thread"), 2, false);
-        queued(&db, caption, Some("channel"), 0, true);
-        queued(&db, no_destination, None, 0, false);
-
-        assert_eq!(confirm(&mut db, no_destination, 10), 0);
-        let early = confirm(&mut db, caption, 30);
-        let late = confirm(&mut db, first_queued, 20);
-        assert!(
-            late > early,
-            "a clock jump does not reorder confirmed posts"
+    fn handoff(db: &mut Reads, message: &str) {
+        change(
+            db,
+            &RelayWrite::Handed {
+                relay: "discord".into(),
+                room: "request".into(),
+                message: message.into(),
+                seq: message.parse().unwrap(),
+                target: crate::host::inbox::LEAD.into(),
+                request_id: format!("discord:request:{message}"),
+                digest: "digest".into(),
+                words: None,
+            },
+            1,
         );
-        assert_eq!(confirm(&mut db, first_queued, 40), late);
-        let all = db.pending_posts(10).unwrap();
-        assert_eq!(db.pending_posts(1).unwrap(), all[..1]);
-        assert_eq!(all[0].message, "123.457");
-        assert!(all[0].text.is_none(), "file captions are not read as words");
+    }
+
+    fn anchor(db: &Reads, message: &str) -> Option<PostedPart> {
+        db.promise_anchor("discord", "request", message).unwrap()
+    }
+
+    #[test]
+    fn receipt_order_follows_confirmation_not_the_clock() {
+        let mut db = db();
+        handoff(&mut db, "42");
+        let first = ("discord", "request", "42", 0);
+        let next = ("discord", "request", "42~later", 0);
+        queued(&db, first, Some("thread"), 0, false);
+        queued(&db, next, Some("elsewhere"), 2, false);
+        let early = confirm(&mut db, first, 30);
+        let late = confirm(&mut db, next, 20);
+        assert!(late > early);
+        assert_eq!(confirm(&mut db, next, 40), late);
         assert_eq!(
-            all[1],
+            anchor(&db, "42").unwrap(),
             PostedPart {
                 id: late,
-                relay: "slack".into(),
-                room: "channel".into(),
-                message: "123.456".into(),
-                source: "123.456~timer~2".into(),
+                relay: "discord".into(),
+                room: "request".into(),
+                message: "42".into(),
+                source: "42~later".into(),
                 turn: 2,
-                destination: "thread".into(),
+                destination: "elsewhere".into(),
                 at_ms: 20,
-                text: Some("words".into()),
             }
         );
-
-        change(&mut db, &RelayWrite::PostRead { id: early }, 50);
-        assert_eq!(db.pending_posts(10).unwrap(), all[1..]);
-        assert!(db.post_exists(early).unwrap());
     }
 
     #[test]
@@ -645,15 +620,15 @@ mod tests {
         let original = ("discord", "request", "42", 0);
         let sibling = ("discord", "request", "42", 1);
         let next_turn = ("discord", "request", "42", 2);
+        handoff(&mut db, "42");
         queued(&db, original, Some("thread"), 0, false);
         let mark = confirm(&mut db, original, 10);
-        let anchor = db.pending_posts(1).unwrap().pop().unwrap();
+        let anchor = anchor(&db, "42").unwrap();
         queued(&db, sibling, Some("thread"), 0, false);
-        let sibling = confirm(&mut db, sibling, 11);
-        change(&mut db, &RelayWrite::PostRead { id: sibling }, 11);
+        confirm(&mut db, sibling, 11);
         let wrong_room = ("discord", "request", "42~wrong", 0);
         queued(&db, wrong_room, Some("request"), 0, false);
-        let wrong_room = confirm(&mut db, wrong_room, 12);
+        confirm(&mut db, wrong_room, 12);
         let wrong_relay = ("slack", "request", "42~wrong", 0);
         queued(&db, wrong_relay, Some("thread"), 0, false);
         confirm(&mut db, wrong_relay, 13);
@@ -669,19 +644,9 @@ mod tests {
         );
         assert_eq!(db.followed_post(&anchor, mark, Some(10)).unwrap(), None);
         assert!(
-            !db.timer_follow_up("discord", "request", "42", mark)
-                .unwrap()
-        );
-        assert!(
             !db.timer_follow_up("discord", "request", "42", follow)
                 .unwrap()
         );
-        assert!(db.timer_latest_pending("discord", "request", "42").unwrap());
-        change(&mut db, &RelayWrite::PostRead { id: follow }, 15);
-        assert!(db.timer_latest_pending("discord", "request", "42").unwrap());
-        change(&mut db, &RelayWrite::PostRead { id: wrong_room }, 15);
-        change(&mut db, &RelayWrite::PostRead { id: mark }, 15);
-        assert!(!db.timer_latest_pending("discord", "request", "42").unwrap());
         assert!(
             db.timer_follow_up("discord", "request", "42", mark)
                 .unwrap()
@@ -691,11 +656,8 @@ mod tests {
     #[test]
     fn a_local_control_receipt_is_not_a_lead_follow_up() {
         let mut db = db();
-        let original = ("discord", "room", "42", 0);
         let control = ("discord", "room", "43", 0);
-        queued(&db, original, Some("room"), 0, false);
-        let mark = confirm(&mut db, original, 10);
-        let anchor = db.pending_answers(1).unwrap().remove(0);
+        let original = answer(&mut db, "42", 10);
         change(
             &mut db,
             &RelayWrite::Handed {
@@ -710,10 +672,17 @@ mod tests {
             },
             11,
         );
-        queued(&db, control, Some("room"), 0, false);
-        assert_eq!(confirm(&mut db, control, 12), mark);
-        assert_eq!(db.followed_post(&anchor, mark, None).unwrap(), None);
-        assert_eq!(db.pending_answers(10).unwrap(), [anchor]);
+        queued(&db, control, Some("thread"), 0, false);
+        assert_eq!(confirm(&mut db, control, 12), original.id);
+        assert_eq!(
+            db.followed_post(&original, original.id, None).unwrap(),
+            None
+        );
+        assert!(
+            db.promise_anchor("discord", "room", "43")
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -723,54 +692,49 @@ mod tests {
         let unrelated = ("discord", "parent", "43", 0);
         queued(&db, initial, Some("thread"), 0, false);
         queued(&db, unrelated, Some("parent"), 0, false);
-        let wrong_room = confirm(&mut db, unrelated, 10);
-        change(&mut db, &RelayWrite::PostRead { id: wrong_room }, 10);
+        confirm(&mut db, unrelated, 10);
         assert!(!db.timer_follow_up("discord", "parent", "42", 0).unwrap());
 
         confirm(&mut db, initial, 11);
         let follow = ("discord", "thread", "44", 0);
         queued(&db, follow, Some("thread"), 0, false);
-        let right_room = confirm(&mut db, follow, 12);
-        change(&mut db, &RelayWrite::PostRead { id: right_room }, 12);
+        confirm(&mut db, follow, 12);
         assert!(db.timer_follow_up("discord", "parent", "42", 0).unwrap());
     }
 
     #[test]
-    fn confirmed_adjacent_parts_keep_the_line_break_removed_by_the_splitter() {
+    fn a_thread_workers_receipt_is_not_a_lead_answer() {
         let mut db = db();
-        let text = format!(
-            "Internal case {}\nI'll report in 30 minutes.",
-            "X".repeat(32)
-        );
-        let parts = crate::relay::text::split_parts(&text, 56).unwrap();
-        assert_eq!(parts.len(), 2);
-        change(
-            &mut db,
-            &RelayWrite::Outbox {
-                recall: None,
-                relay: "slack".into(),
-                room: "channel".into(),
-                source: "100".into(),
-                parts: parts
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, p)| (format!("nonce{i}"), p.text, p.newline_after))
-                    .collect(),
-                to: Some("thread".into()),
-                files: None,
-            },
-            1,
-        );
+        handoff(&mut db, "42");
+        db.0.execute("UPDATE handoffs SET target = 'worker'", [])
+            .unwrap();
+        let part = ("discord", "request", "42", 0);
+        queued(&db, part, Some("thread"), 0, false);
+        confirm(&mut db, part, 10);
+        assert!(anchor(&db, "42").is_none());
+    }
+
+    #[test]
+    fn pending_and_uncertain_siblings_block_the_entire_answer() {
+        let mut db = db();
+        handoff(&mut db, "42");
+        let first = ("discord", "request", "42", 0);
+        let last = ("discord", "request", "42", 1);
+        queued(&db, first, Some("thread"), 0, false);
+        queued(&db, last, Some("parent"), 0, true);
+        confirm(&mut db, first, 10);
+        assert!(anchor(&db, "42").is_none());
+        let id = confirm(&mut db, last, 10);
+        let posted = anchor(&db, "42").unwrap();
+        assert_eq!(posted.id, id);
+        assert_eq!(posted.destination, "parent");
         db.0.execute(
-            "UPDATE outbox_parts SET destination = 'thread' WHERE idx = 1",
+            "UPDATE outbox_parts SET state='dropped', uncertain=1 WHERE idx=0",
             [],
         )
         .unwrap();
-        confirm(&mut db, ("slack", "channel", "100", 0), 10);
-        confirm(&mut db, ("slack", "channel", "100", 1), 11);
-        let answers = db.pending_answers(10).unwrap();
-        assert_eq!(answers.len(), 1);
-        assert_eq!(answers[0].text.as_deref(), Some(text.as_str()));
+        assert!(anchor(&db, "42").is_none());
+        assert!(!save(&mut db, &posted, "stale").unwrap());
     }
 
     #[test]
@@ -788,7 +752,6 @@ mod tests {
         );
         assert_eq!(db.last_post_id().unwrap(), before);
         assert!(!db.post_exists(before).unwrap());
-        assert_eq!(db.pending_posts(1).unwrap().len(), 0);
         queued(&db, part, Some("room"), 0, false);
         assert!(confirm(&mut db, part, 30) > before);
     }
@@ -805,7 +768,6 @@ mod tests {
         let expendable = confirm(&mut db, older, 11);
         queued(&db, latest, Some("thread"), 0, false);
         let kept = confirm(&mut db, latest, 12);
-        change(&mut db, &RelayWrite::PostRead { id: kept }, 12);
         db.0.execute(
             "INSERT INTO coord (kind, id, doc, version, at_ms) VALUES (?1, 'timer', ?2, 1, 1)",
             params![TIMER, r#"{"message":"discord:request/42"}"#],
@@ -835,150 +797,52 @@ mod tests {
         assert_eq!(db.last_post_id().unwrap(), kept);
     }
 
-    fn words(db: &Reads, part: Part<'_>, text: &str) {
-        let (relay, room, source, idx) = part;
-        db.0.execute(
-            "UPDATE outbox_parts SET text = ?5 WHERE relay = ?1 AND room = ?2 AND source = ?3 \
-             AND idx = ?4",
-            params![relay, room, source, idx, text],
-        )
-        .unwrap();
-    }
-
-    fn promise_read(
-        db: &mut Reads,
-        anchor: &PostedPart,
-        watches: &[(&str, &str)],
-        notice: Option<&str>,
-    ) -> rusqlite::Result<bool> {
+    fn save(db: &mut Reads, anchor: &PostedPart, body: &str) -> rusqlite::Result<bool> {
         let tx = db.0.transaction().unwrap();
-        let change = RelayWrite::PromiseRead {
+        let change = RelayWrite::SetPromise {
             anchor: anchor.clone(),
-            watches: watches
-                .iter()
-                .map(|(id, doc)| ((*id).into(), (*doc).into()))
-                .collect(),
-            notice: notice.map(Into::into),
-            promised: !watches.is_empty(),
+            watch: CoordWrite::Put {
+                kind: PROMISE.into(),
+                id: "watch".into(),
+                doc: body.into(),
+                expect: None,
+            },
+            notice: "noted".into(),
         };
         let done = relay::write(&tx, &change, 20)?;
         tx.commit().unwrap();
-        Ok(done == relay::RelayDone::PromiseRead(true))
+        Ok(done == relay::RelayDone::PromiseSet(true))
     }
 
-    fn watch(db: &Reads, id: &str) -> Option<String> {
-        db.coord(PROMISE, id).unwrap().map(|d| d.body)
-    }
-
-    /// One posted single-part answer, returned as its anchor.
-    fn answer(db: &mut Reads, part: Part<'_>, at: i64) -> PostedPart {
+    fn answer(db: &mut Reads, message: &str, at: i64) -> PostedPart {
+        handoff(db, message);
+        let part = ("discord", "request", message, 0);
         queued(db, part, Some("thread"), 0, false);
-        let id = confirm(db, part, at);
-        db.pending_answers(100)
-            .unwrap()
-            .into_iter()
-            .find(|a| a.id == id)
-            .unwrap()
+        confirm(db, part, at);
+        anchor(db, message).unwrap()
     }
 
     #[test]
-    fn answers_wait_for_their_whole_turn_without_holding_back_later_ones() {
+    fn only_the_current_receipt_can_register_a_watch_and_one_notice() {
         let mut db = db();
-        let first = ("slack", "channel", "100", 0);
-        let caption = ("slack", "channel", "100", 1);
-        let second = ("slack", "channel", "100", 2);
-        let elsewhere = ("slack", "channel", "100", 3);
-        let later = ("slack", "channel", "200", 0);
-        queued(&db, first, Some("thread"), 0, false);
-        queued(&db, caption, Some("thread"), 0, true);
-        queued(&db, second, Some("thread"), 0, false);
-        queued(&db, elsewhere, Some("channel"), 0, false);
-        queued(&db, later, Some("thread"), 0, false);
-        words(&db, first, "I will check");
-        words(&db, second, "by Friday.");
-
-        let first_id = confirm(&mut db, first, 10);
-        let later_id = confirm(&mut db, later, 11);
-        confirm(&mut db, second, 12);
-        let last = confirm(&mut db, caption, 13);
-        let pending = db.pending_answers(10).unwrap();
-        assert_eq!(
-            pending.iter().map(|a| a.id).collect::<Vec<_>>(),
-            [later_id],
-            "a part of the turn still posting elsewhere holds back only its own answer"
-        );
-
-        let other = confirm(&mut db, elsewhere, 14);
-        let pending = db.pending_answers(10).unwrap();
-        assert_eq!(
-            pending.iter().map(|a| a.id).collect::<Vec<_>>(),
-            [later_id, last, other]
-        );
-        assert_eq!(db.pending_answers(1).unwrap(), pending[..1]);
-        assert_eq!(
-            pending[1],
-            PostedPart {
-                id: last,
-                relay: "slack".into(),
-                room: "channel".into(),
-                message: "100".into(),
-                source: "100".into(),
-                turn: 0,
-                destination: "thread".into(),
-                at_ms: 13,
-                text: Some("I will check\nby Friday.".into()),
-            },
-            "the newest receipt anchors the words in part order, without the caption"
-        );
-        assert_eq!(pending[2].text.as_deref(), Some("words"));
-
-        let stale = PostedPart {
-            id: first_id,
-            ..pending[1].clone()
-        };
-        assert!(!promise_read(&mut db, &stale, &[("w", "{}")], Some("noted")).unwrap());
-        assert!(promise_read(&mut db, &pending[1], &[], Some("noted")).unwrap());
-        assert_eq!(
-            db.pending_answers(10)
-                .unwrap()
-                .iter()
-                .map(|a| a.id)
-                .collect::<Vec<_>>(),
-            [later_id, other],
-            "every receipt of the answer is consumed, even without a watch"
-        );
-        assert_eq!(watch(&db, "w"), None);
-        assert_eq!(db.promise_notices("slack", 10).unwrap().len(), 0);
-    }
-
-    #[test]
-    fn a_read_answer_writes_its_watches_and_one_notice_only_once() {
-        let mut db = db();
-        let anchor = answer(&mut db, ("discord", "request", "42", 0), 10);
-        assert!(promise_read(&mut db, &anchor, &[("a", "1"), ("b", "2")], Some("noted")).unwrap());
-        assert_eq!(watch(&db, "a").as_deref(), Some("1"));
-        assert_eq!(watch(&db, "b").as_deref(), Some("2"));
+        let first = answer(&mut db, "42", 10);
+        let next = ("discord", "request", "42~later", 0);
+        queued(&db, next, Some("elsewhere"), 0, false);
+        confirm(&mut db, next, 11);
+        let latest = anchor(&db, "42").unwrap();
+        assert!(!save(&mut db, &first, "1").unwrap());
+        assert!(save(&mut db, &latest, "2").unwrap());
+        assert!(!save(&mut db, &latest, "3").unwrap());
+        assert_eq!(db.coord(PROMISE, "watch").unwrap().unwrap().body, "2");
         assert_eq!(
             db.promise_notices("discord", 10).unwrap(),
             [PromiseNotice {
-                id: anchor.id,
-                destination: "thread".into(),
+                id: latest.id,
+                destination: "elsewhere".into(),
                 text: "noted".into(),
             }]
         );
-        assert_eq!(db.promise_notices("slack", 10).unwrap().len(), 0);
-
-        assert!(!promise_read(&mut db, &anchor, &[("a", "3"), ("c", "4")], Some("again")).unwrap());
-        assert_eq!(watch(&db, "a").as_deref(), Some("1"));
-        assert_eq!(watch(&db, "c"), None);
-        assert_eq!(db.promise_notices("discord", 10).unwrap().len(), 1);
-
-        let blank = answer(&mut db, ("discord", "request", "43", 0), 11);
-        assert!(promise_read(&mut db, &blank, &[("d", "5")], Some(" \n")).unwrap());
-        assert_eq!(watch(&db, "d").as_deref(), Some("5"));
-        assert_eq!(db.promise_notices("discord", 10).unwrap().len(), 1);
-
-        let reset = answer(&mut db, ("discord", "request", "44", 0), 12);
+        let reset = answer(&mut db, "43", 12);
         change(
             &mut db,
             &RelayWrite::Reset {
@@ -986,32 +850,31 @@ mod tests {
             },
             13,
         );
-        assert_eq!(db.promise_notices("discord", 10).unwrap().len(), 0);
-        assert!(!promise_read(&mut db, &reset, &[("e", "6")], Some("noted")).unwrap());
-        assert_eq!(watch(&db, "e"), None);
-        assert_eq!(db.promise_notices("discord", 10).unwrap().len(), 0);
+        assert!(!save(&mut db, &reset, "4").unwrap());
+        assert_eq!(db.promise_notices("discord", 10).unwrap(), []);
     }
 
     #[test]
-    fn a_failed_read_leaves_no_watch_or_notice_and_the_answer_pending() {
+    fn a_failed_notice_rolls_back_registration_and_leaves_the_receipt_usable() {
         let mut db = db();
-        let anchor = answer(&mut db, ("discord", "request", "42", 0), 10);
+        let anchor = answer(&mut db, "42", 10);
         db.0.execute_batch(
             "CREATE TEMP TRIGGER refuse BEFORE INSERT ON promise_notices \
              BEGIN SELECT RAISE(ABORT, 'refused'); END;",
         )
         .unwrap();
-        assert!(promise_read(&mut db, &anchor, &[("a", "1")], Some("noted")).is_err());
-        assert_eq!(watch(&db, "a"), None);
-        assert_eq!(db.promise_notices("discord", 10).unwrap().len(), 0);
-        assert_eq!(db.pending_answers(10).unwrap(), [anchor]);
+        assert!(save(&mut db, &anchor, "1").is_err());
+        assert!(db.coord(PROMISE, "watch").unwrap().is_none());
+        assert_eq!(db.promise_notices("discord", 10).unwrap(), []);
+        db.0.execute_batch("DROP TRIGGER refuse").unwrap();
+        assert!(save(&mut db, &anchor, "2").unwrap());
     }
 
     #[test]
     fn a_notice_is_claimed_once_by_its_own_relay_and_expires() {
         let mut db = db();
-        let anchor = answer(&mut db, ("discord", "request", "42", 0), 10);
-        assert!(promise_read(&mut db, &anchor, &[("a", "1")], Some("noted")).unwrap());
+        let anchor = answer(&mut db, "42", 10);
+        assert!(save(&mut db, &anchor, "1").unwrap());
         let take = |db: &mut Reads, account: &str| {
             let tx = db.0.transaction().unwrap();
             let done = relay::write(
@@ -1040,8 +903,9 @@ mod tests {
         );
         assert_eq!(db.promise_notices("discord", 10).unwrap().len(), 0);
 
-        let old = answer(&mut db, ("discord", "request", "43", 0), 11);
-        assert!(promise_read(&mut db, &old, &[("b", "2")], Some("noted")).unwrap());
+        assert!(!save(&mut db, &anchor, "again").unwrap());
+        let old = answer(&mut db, "43", 11);
+        assert!(save(&mut db, &old, "2").unwrap());
         let tx = db.0.transaction().unwrap();
         relay::maintain(&tx, 20 + KEEP_MS - 1).unwrap();
         tx.commit().unwrap();

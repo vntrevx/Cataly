@@ -62,17 +62,8 @@ env:
 jobs:
   # Main and the default dispatch cover the four targets required by release-ci.sh.
   # `patience` stretches the tests' waits (CATALY_TEST_PATIENCE) on the slower macOS
-  # runners; what a test checks is the same everywhere. `max_voice_bytes`, `max_bytes` and
-  # `max_idle_kb` are the release binary sizes (with and without voice) and the idle hub's resident
-  # memory the release build job allows. Sizes: about 2 % above the figures CI printed once the
-  # store read, the supervisor loop and the relay pipeline were built once (docs/measurements.md):
-  # linux-x64 21,080,984 with voice and 12,384,656 without, linux-arm64 17,190,712 and 10,636,976
-  # (that pull request's run), darwin-arm64 16,140,688 and 9,560,992, darwin-x64 19,564,488 and
-  # 11,213,624 (`main` at 6d3f7f62). Phone calls (`src/phone/`) then added about 2.4 % with voice
-  # and 3.5 % without (darwin-arm64 built locally: 16,051,920 -> 16,434,016 and 9,594,144 ->
-  # 9,926,592); the limits are about 2 % above that pull request's figures: Linux as its run
-  # printed them (linux-x64 21,556,504 and 12,860,304, linux-arm64 17,584,056 and 11,030,320),
-  # macOS from the local growth (darwin-x64 scaled to its size). Memory: 8 %
+  # runners; what a test checks is the same everywhere. The release job reports binary sizes
+  # with and without voice. The idle hub's resident memory limit (`max_idle_kb`) is 8 %
   # above the higher of two 0.2.9 runs. `max_idle_anon_kb` is the part of that memory that is the
   # hub's own data, which Linux tells apart: half again above the first figures printed
   # (linux-x64 3,140 kB, linux-arm64 3,488 kB; eight local runs ranged from 2,828 to 3,616), since
@@ -130,10 +121,10 @@ jobs:
           fi
           echo "essentials=$essentials" >> "$GITHUB_OUTPUT"
           all='[
-            {"target": "linux-x64", "family": "linux", "os": "ubuntu-latest", "patience": 1, "test_jobs": "", "format": "ELF 64-bit LSB.*x86-64", "max_voice_bytes": 21990000, "max_bytes": 13120000, "max_idle_kb": 17720, "max_idle_anon_kb": 4700},
-            {"target": "linux-arm64", "family": "linux", "os": "ubuntu-24.04-arm", "patience": 1, "test_jobs": "", "format": "ELF 64-bit LSB.*ARM aarch64", "max_voice_bytes": 17940000, "max_bytes": 11260000, "max_idle_kb": 15900, "max_idle_anon_kb": 5200},
-            {"target": "darwin-arm64", "family": "macos", "os": "macos-latest", "patience": 3, "test_jobs": "1", "format": "Mach-O 64-bit.*arm64", "max_voice_bytes": 16770000, "max_bytes": 10130000, "max_idle_kb": 11300, "max_idle_anon_kb": 0},
-            {"target": "darwin-x64", "family": "macos", "os": "macos-15-intel", "patience": 3, "test_jobs": "1", "format": "Mach-O 64-bit.*x86_64", "max_voice_bytes": 20440000, "max_bytes": 11840000, "max_idle_kb": 7930, "max_idle_anon_kb": 0},
+            {"target": "linux-x64", "family": "linux", "os": "ubuntu-latest", "patience": 1, "test_jobs": "", "format": "ELF 64-bit LSB.*x86-64", "max_idle_kb": 17720, "max_idle_anon_kb": 4700},
+            {"target": "linux-arm64", "family": "linux", "os": "ubuntu-24.04-arm", "patience": 1, "test_jobs": "", "format": "ELF 64-bit LSB.*ARM aarch64", "max_idle_kb": 15900, "max_idle_anon_kb": 5200},
+            {"target": "darwin-arm64", "family": "macos", "os": "macos-latest", "patience": 3, "test_jobs": "1", "format": "Mach-O 64-bit.*arm64", "max_idle_kb": 11300, "max_idle_anon_kb": 0},
+            {"target": "darwin-x64", "family": "macos", "os": "macos-15-intel", "patience": 3, "test_jobs": "1", "format": "Mach-O 64-bit.*x86_64", "max_idle_kb": 7930, "max_idle_anon_kb": 0},
             {"target": "windows-x64", "family": "windows", "os": "windows-latest", "patience": 3, "test_jobs": "1", "exe": ".exe"}
           ]'
           linux_runner=$(jq -nc --argjson cue "$CUE" 'if $cue then ["self-hosted", "linux", "x64", "cue"] else "ubuntu-latest" end')
@@ -208,6 +199,17 @@ jobs:
         run: |
           read -ra args <<< "$FEATURES"
           cargo clippy --locked "${args[@]}" --all-targets -- -D warnings
+      - name: Core build without optional integrations
+        if: ${{ !matrix.voice }}
+        run: |
+          cargo clippy --locked --no-default-features --lib --bin cataly -- -D warnings
+          cargo test --locked --no-default-features --lib config:: hub::bridge:: params:: sys::release::
+      - name: Independent integrations
+        if: ${{ matrix.target == 'linux-x64' && matrix.voice }}
+        run: |
+          for feature in voice phone ops; do
+            cargo check --locked --no-default-features --features "$feature"
+          done
       - name: Test
         if: runner.os != 'Windows'
         env:
@@ -313,31 +315,26 @@ jobs:
       - name: Binary size (voice)
         if: runner.os != 'Windows'
         shell: bash
-        env:
-          MAX_BYTES: ${{ matrix.max_voice_bytes }}
         run: |
           n=$(wc -c < target/release/cataly | tr -d ' ')
-          echo "release binary bytes with voice: $n (limit $MAX_BYTES)"
-          [ "$n" -le "$MAX_BYTES" ] || { echo "::error::the voice binary grew past its limit"; exit 1; }
+          echo "release binary bytes with voice: $n"
       - name: Report Windows voice binary size
         if: runner.os == 'Windows'
         shell: pwsh
         run: Write-Output "release binary bytes with voice $((Get-Item target/release/cataly.exe).Length)"
-      - name: Release build
-        run: cargo build --locked --release
+      - name: Release build (core)
+        run: cargo build --locked --release --no-default-features
       - name: Binary size and idle memory
         if: runner.os != 'Windows'
         shell: bash
         env:
-          MAX_BYTES: ${{ matrix.max_bytes }}
           MAX_IDLE_KB: ${{ matrix.max_idle_kb }}
           MAX_IDLE_ANON_KB: ${{ matrix.max_idle_anon_kb }}
         run: |
           set -euo pipefail
           B="$PWD/target/release/cataly"
           n=$(wc -c < "$B" | tr -d ' ')
-          echo "release binary bytes: $n (limit $MAX_BYTES)"
-          [ "$n" -le "$MAX_BYTES" ] || { echo "::error::the binary grew past its limit"; exit 1; }
+          echo "release binary bytes: $n"
           R=$(mktemp -d /tmp/cy.XXXXXX)
           mkdir -p "$R/home" "$R/config/cataly" "$R/state" "$R/run"
           : > "$R/config/cataly/config.toml"

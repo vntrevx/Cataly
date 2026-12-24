@@ -16,6 +16,9 @@ mod support;
 #[path = "lanes/recovery.rs"]
 mod recovery;
 
+#[path = "lanes/model.rs"]
+mod model;
+
 #[path = "lanes/direct_reply.rs"]
 mod direct_reply;
 
@@ -402,44 +405,183 @@ fn open_refusals_and_dedupe() {
     hub.stop();
 }
 
-/// A busy model change is not scheduled. Its caller can retry after the turn settles.
-#[test]
-fn a_busy_lane_model_change_reports_when_to_retry() {
+/// Hold the brief's turn until release or abort, not any later continuation.
+fn busy_model_lane() -> (TestHub, Value) {
     let (mut hub, _) = lane_hub("");
+    hub.fixture("omp", "hold", Some("Work session instructions"));
     start(&mut hub);
     open(&hub, "m-1", &json!({}));
-    let request = json!({ "key": "m-1", "model": "fake/primary:low" });
-    let before = stored_record(&hub, "m-1");
-    hub.fixture("omp", "busy", Some(""));
-    let refused = lane(&hub, "model", &request).unwrap_err();
-    assert!(
-        refused.contains("retry") && refused.contains("turn"),
-        "{refused}"
-    );
-    let after = stored_record(&hub, "m-1");
-    assert_eq!(after["model"], before["model"]);
-    assert_eq!(after["thinking"], before["thinking"]);
+    let before = record(&hub, "m-1");
+    let held = data(&hub).join(format!("held-{}", before["session_id"].as_str().unwrap()));
+    hub.until(WAIT, || {
+        (held.exists() && record(&hub, "m-1")["agent"] == "working").then_some(())
+    });
+    hub.fixture("omp", "hold", None);
+    (hub, before)
+}
 
-    hub.fixture("omp", "busy", None);
-    assert_eq!(lane(&hub, "model", &request).unwrap(), "fake/primary");
-    assert_eq!(stored_record(&hub, "m-1")["thinking"], "low");
+#[track_caller]
+fn queue_lane_model(hub: &TestHub, selector: &str) {
+    let reply = lane(hub, "model", &json!({ "key": "m-1", "model": selector })).unwrap();
+    assert!(reply.as_str().unwrap().contains("queued"), "{reply}");
+    let status = record(hub, "m-1");
+    assert_eq!(status["pending_model"], selector);
+    assert_eq!(status["pending_immediate"], false);
+    assert_eq!(status["model"], "fake/primary");
+    assert!(!data(hub).join("aborts").exists());
+    assert!(!data(hub).join("models-set").exists());
+}
+
+/// Observe the saved pin without issuing another model request, then check the live binding.
+#[track_caller]
+fn await_lane_model(hub: &TestHub, before: &Value, model: &str, level: &str) {
+    hub.until(WAIT, || {
+        let pin = stored_record(hub, "m-1");
+        (pin["model"] == model && pin["thinking"] == level).then_some(())
+    });
+    let status = hub.until(WAIT, || {
+        let rec = record(hub, "m-1");
+        (rec["live"] == true && rec["pending_model"].is_null()).then_some(rec)
+    });
+    assert_eq!(status["pending_immediate"], false);
+    assert_eq!(status["model"], model);
+    assert_eq!(status["thinking"], level);
+    for field in ["session_id", "session_file", "run_id"] {
+        assert_eq!(status[field], before[field], "{field}");
+    }
+}
+
+/// Even an effort-only switch must wait for this turn and then take effect without a retry.
+#[test]
+fn a_busy_lane_model_change_applies_when_the_turn_settles() {
+    let (mut hub, before) = busy_model_lane();
+    let pin = stored_record(&hub, "m-1");
+    queue_lane_model(&hub, "fake/primary:low");
+    let pending = stored_record(&hub, "m-1");
+    assert_eq!(pending["model"], pin["model"]);
+    assert_eq!(pending["thinking"], pin["thinking"]);
+    assert!(!holds(&before["session_file"], "thinking_level_change"));
+
+    hub.fixture("omp", "release", Some(""));
+    await_lane_model(&hub, &before, "fake/primary", "low");
+    assert!(holds(&before["session_file"], r#""thinkingLevel":"low""#));
+    assert!(!data(&hub).join("aborts").exists());
     hub.stop();
 }
 
-/// A model change is refused while working, but first reads the fake's running state back.
-fn working_for_steering(hub: &TestHub, key: &str) {
-    hub.fixture("omp", "busy", Some(""));
-    let refused = lane(
-        hub,
-        "model",
-        &json!({ "key": key, "model": "fake/primary" }),
-    )
-    .unwrap_err();
-    assert!(refused.contains("the session is not idle"), "{refused}");
+#[test]
+fn a_busy_lane_only_applies_the_latest_model_selection() {
+    let (mut hub, before) = busy_model_lane();
+    queue_lane_model(&hub, "fake/first:low");
+    queue_lane_model(&hub, "fake/second:high");
+    let pin = stored_record(&hub, "m-1");
+    assert_eq!(pin["model"], "fake/primary");
+
+    // Both writes succeeded, but OMP has not answered the verification read yet.
+    hub.fixture("omp", "hold-model-readback", Some(""));
+    hub.fixture("omp", "release", Some(""));
+    let reading = data(&hub).join("reading-model");
+    hub.until(WAIT, || reading.exists().then_some(()));
+    let unverified = stored_record(&hub, "m-1");
+    hub.fixture("omp", "hold-model-readback", None);
+    assert_eq!(unverified["model"], pin["model"]);
+    assert_eq!(unverified["thinking"], pin["thinking"]);
+    await_lane_model(&hub, &before, "fake/second", "high");
     assert_eq!(
-        lane(hub, "read", &json!({ "key": key })).unwrap()["status"],
-        "working"
+        std::fs::read_to_string(data(&hub).join("models-set")).unwrap(),
+        "fake/second\n"
     );
+    assert!(!data(&hub).join("aborts").exists());
+    hub.stop();
+}
+
+#[test]
+fn invalid_immediate_models_neither_abort_nor_replace_a_queued_selection() {
+    let (mut hub, before) = busy_model_lane();
+    queue_lane_model(&hub, "fake/second:high");
+    let change = |model: &str| {
+        lane(
+            &hub,
+            "model",
+            &json!({ "key": "m-1", "model": model, "immediate": true }),
+        )
+        .unwrap_err()
+    };
+    assert!(change("fake/*").contains("exact"));
+    // Well-formed, but the live OMP catalog cannot resolve it.
+    hub.fixture("omp", "unresolvable", Some(""));
+    let error = change("fake/missing:low");
+    assert!(error.contains("fake/missing"), "{error}");
+    hub.fixture("omp", "unresolvable", None);
+    let status = record(&hub, "m-1");
+    assert_eq!(status["pending_model"], "fake/second:high");
+    assert_eq!(status["pending_immediate"], false);
+    assert_eq!(status["agent"], "working");
+    hub.fixture("omp", "release", Some(""));
+    await_lane_model(&hub, &before, "fake/second", "high");
+    assert!(!data(&hub).join("aborts").exists());
+    hub.stop();
+}
+
+#[test]
+fn an_immediate_lane_model_change_continues_the_interrupted_work() {
+    let (mut hub, before) = busy_model_lane();
+    hub.fixture("omp", "abort-entry", Some(""));
+    let reply = lane(
+        &hub,
+        "model",
+        &json!({ "key": "m-1", "model": "fake/second:high", "immediate": true }),
+    )
+    .unwrap();
+    assert!(reply.as_str().unwrap().contains("queued"), "{reply}");
+    await_lane_model(&hub, &before, "fake/second", "high");
+    // Never release the first prompt. The answer must come from the resumed work on its file.
+    let file = before["session_file"].as_str().unwrap();
+    hub.until(WAIT, || {
+        std::fs::read_to_string(file)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|entry| {
+                let message = &entry["message"];
+                message["role"] == "assistant"
+                    && message["model"] == "second"
+                    && message["stopReason"] == "stop"
+            })
+            .then_some(())
+    });
+    assert_eq!(
+        std::fs::read_to_string(data(&hub).join("aborts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    hub.stop();
+}
+
+#[test]
+fn a_queued_lane_model_change_survives_a_hub_crash() {
+    let (mut hub, before) = busy_model_lane();
+    queue_lane_model(&hub, "fake/second:high");
+    hub.crash();
+    assert_eq!(stored_record(&hub, "m-1")["model"], "fake/primary");
+    start(&mut hub);
+    await_lane_model(&hub, &before, "fake/second", "high");
+    hub.stop();
+}
+
+/// Start a turn without a tool boundary: a steer stays in OMP's queue until the test ends.
+fn working_for_steering(hub: &TestHub, key: &str) {
+    let rec = record(hub, key);
+    let start = format!("agent-start-{}", rec["session_id"].as_str().unwrap());
+    hub.fixture("omp", &start, Some(""));
+    let marker = data(hub).join(start);
+    let params = json!({ "key": key });
+    hub.until(WAIT, || {
+        (!marker.exists() && lane(hub, "read", &params).unwrap()["status"] == "working")
+            .then_some(())
+    });
 }
 
 fn steering_commands(hub: &TestHub) -> Vec<Value> {
@@ -1529,8 +1671,8 @@ fn step_operations_are_retired_without_changing_stored_receipts() {
     hub.stop();
 }
 
-fn git(dir: &Path, args: &[&str]) {
-    let ok = Command::new("git")
+fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
+    let output = Command::new("git")
         .args(args)
         .current_dir(dir)
         .env("GIT_AUTHOR_NAME", "t")
@@ -1538,10 +1680,9 @@ fn git(dir: &Path, args: &[&str]) {
         .env("GIT_COMMITTER_NAME", "t")
         .env("GIT_COMMITTER_EMAIL", "t@example.com")
         .output()
-        .unwrap()
-        .status
-        .success();
-    assert!(ok, "git {args:?}");
+        .unwrap();
+    assert!(output.status.success(), "git {args:?}");
+    output.stdout
 }
 
 /// Reopening after a successful proof resumes the conversation without a stale wait notice.
@@ -2071,13 +2212,6 @@ fn shell_keeps_rule_zero_without_lane_grants() {
     start(&mut hub);
     open(&hub, "s-1", &json!({}));
     let rec = record(&hub, "s-1");
-    let stored = stored_record(&hub, "s-1");
-    for field in ["deny", "allow", "grants", "last_block", "ceilings", "watch"] {
-        assert!(
-            stored.get(field).is_some(),
-            "rollback field {field}: {stored}"
-        );
-    }
     let (mut b, answer) = hello(&hub, &rec);
     assert_eq!(answer["shell"], true);
     let shell = |b: &mut Bridge, command: &str| {
@@ -2155,12 +2289,6 @@ fn retired_lane_settings_leave_claims_closing_without_ceilings() {
     assert_eq!(open(&hub, "f-1", &json!({}))["outcome"], "started");
     let argv = std::fs::read_to_string(data(&hub).join("argv")).unwrap();
     assert!(!argv.contains("--max-cost"), "{argv}");
-    let running = stored_record(&hub, "f-1");
-    assert_eq!(
-        running["ceilings"],
-        json!({"cost": null, "minutes": null, "tokens": null})
-    );
-    assert_eq!(running["priority"], 5);
     lane(
         &hub,
         "submit",
@@ -4098,14 +4226,6 @@ fn superkit_delivered(hub: &TestHub, db: &rusqlite::Connection, id: u64) {
     });
 }
 
-fn superkit_lead_idle(hub: &TestHub) {
-    hub.until(WAIT, || {
-        let status = hub.json(&["chat", "status", "--json"]);
-        (status["session"]["status"] == "idle" && status["waiting"] == 0 && status["sent"] == 0)
-            .then_some(())
-    });
-}
-
 fn superkit_receipt_posted(hub: &TestHub, db: &rusqlite::Connection, control: u64) {
     hub.until(WAIT, || {
         db.query_row(
@@ -4129,7 +4249,7 @@ fn superkit_saved_setting(db: &rusqlite::Connection) -> String {
 }
 
 #[test]
-fn superkit_set_requires_matching_owner_words_and_cannot_replay() {
+fn superkit_changes_only_by_owner_command_and_leaves_running_sessions_alone() {
     let (fake, mut hub, _) = discord_lane_hub_with(|_| {
         "answers = \"tool\"\n[sessions]\nsuperkit_auto_update = false\n".into()
     });
@@ -4140,263 +4260,38 @@ fn superkit_set_requires_matching_owner_words_and_cannot_replay() {
         .unwrap();
     let base = superkit_message_base();
     let db = recovery::db(&hub);
-    let said = owner_says(&fake, &hub, base, "Please turn Superkit off for Cataly.");
-    superkit_delivered(&hub, &db, base + 3);
-    let off = json!({ "op": "superkit.set", "enabled": false, "message": said.own });
-    for (index, (input, reason)) in [
-        (json!({ "op": "superkit.set", "enabled": false }), "message"),
-        (
-            json!({ "op": "superkit.set", "enabled": false, "message": said.stranger }),
-            "not an owner message",
-        ),
-        (
-            json!({ "op": "superkit.set", "enabled": false, "message": said.forward }),
-            "no words of the owner's own",
-        ),
-        (
-            json!({ "op": "superkit.set", "enabled": false, "message": said.quoted }),
-            "not an owner message",
-        ),
-        (
-            json!({ "op": "superkit.set", "enabled": false, "message": format!("discord:{CH}/{}", base + 2) }),
-            "must directly ask",
-        ),
-        (
-            json!({ "op": "superkit.set", "enabled": true, "message": said.own }),
-            "must directly ask",
-        ),
-        (
-            json!({ "op": "superkit.set", "enabled": false, "message": format!("discord:{CH}/{}", base + 4) }),
-            "not an owner message",
-        ),
-        (
-            json!({ "op": "superkit.set", "message": said.own }),
-            "enabled",
-        ),
-        (
-            json!({ "op": "superkit.set", "enabled": "false", "message": said.own }),
-            "expected a boolean",
-        ),
-        (
-            json!({ "op": "superkit.set", "enabled": false, "target": "standalone", "message": said.own }),
-            "unknown field `target`",
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (why, error) = lead_tool(&mut bridge, session, &format!("denied-{index}"), input);
-        assert!(error && why.contains(reason), "{reason}: {why}");
-    }
-    let wrote: bool = db
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM meta WHERE key = 'superkit.enabled')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(!wrote, "refused requests must not change the saved setting");
-    let (saved, error) = lead_tool(&mut bridge, session, "off", off.clone());
-    assert!(!error, "{saved}");
-    assert_eq!(superkit_saved_setting(&db), "off");
-    let (why, error) = lead_tool(&mut bridge, session, "off-replay", off);
-    assert!(error && why.contains("already used"), "{why}");
+    fake.say(FakeDiscord::message(CH, base, OWNER, "/superkit on"));
+    superkit_receipt_posted(&hub, &db, base);
+    assert_eq!(superkit_saved_setting(&db), "on");
 
+    let next = base + (1 << 22);
+    fake.say(FakeDiscord::message(
+        CH,
+        next,
+        OWNER,
+        "Please turn Superkit off for Cataly.",
+    ));
+    superkit_delivered(&hub, &db, next);
+    let source = format!("discord:{CH}/{next}");
+    let (why, error) = lead_tool(
+        &mut bridge,
+        session,
+        "turn-off",
+        json!({"op": "superkit.set", "message": source, "enabled": false}),
+    );
+    assert!(error && why.contains("unknown op"), "{why}");
+    assert_eq!(superkit_saved_setting(&db), "on");
+    let (receipt, error) = lead_tool(
+        &mut bridge,
+        session,
+        "answer",
+        json!({"op": "answer", "message": source, "text": "Use /superkit off."}),
+    );
+    assert!(!error, "{receipt}");
     assert_eq!(
         hub.json(&["chat", "status", "--json"])["session"]["pid"].as_u64(),
         Some(pid),
         "changing the setting must not restart the live process"
-    );
-    hub.stop();
-}
-
-#[test]
-fn superkit_set_accepts_explicit_korean_spelling_variants() {
-    for (text, enabled) in [
-        ("수퍼킷 켜", true),
-        ("수퍼킷 꺼", false),
-        ("수퍼키트 켜", true),
-        ("수퍼키트 꺼", false),
-    ] {
-        let (fake, mut hub, _) = discord_lane_hub_with(|_| {
-            "answers = \"tool\"\n[sessions]\nsuperkit_auto_update = false\n".into()
-        });
-        let (mut bridge, meta) = lead_bridge(&hub);
-        let session = &meta["session"];
-        let base = superkit_message_base();
-        let db = recovery::db(&hub);
-        let said = owner_says(&fake, &hub, base, text);
-        superkit_delivered(&hub, &db, base + 3);
-        let (saved, error) = lead_tool(
-            &mut bridge,
-            session,
-            "spelling",
-            json!({ "op": "superkit.set", "enabled": enabled, "message": said.own }),
-        );
-        assert!(!error, "{text}: {saved}");
-        assert_eq!(
-            superkit_saved_setting(&db),
-            if enabled { "on" } else { "off" },
-            "{text}"
-        );
-        hub.stop();
-    }
-}
-
-#[test]
-fn superkit_set_refuses_older_superseded_and_answered_requests() {
-    let (fake, mut hub, _) = discord_lane_hub_with(|_| "answers = \"tool\"\n".into());
-    let (mut bridge, meta) = lead_bridge(&hub);
-    let session = &meta["session"];
-    let base = superkit_message_base();
-    let db = recovery::db(&hub);
-    let answer_state = |id: u64| {
-        db.query_row(
-            "SELECT answer FROM handoffs WHERE relay = 'discord' AND room = ?1 AND message = ?2",
-            [CH, id.to_string().as_str()],
-            |r| r.get::<_, String>(0),
-        )
-        .unwrap()
-    };
-
-    fake.say(FakeDiscord::message(CH, base, OWNER, "/superkit off"));
-    superkit_receipt_posted(&hub, &db, base);
-    assert_eq!(superkit_saved_setting(&db), "off");
-    superkit_lead_idle(&hub);
-    let pending = base + (1 << 22);
-    fake.say(FakeDiscord::message(
-        CH,
-        pending,
-        OWNER,
-        "Turn off Superkit for Cataly",
-    ));
-    superkit_delivered(&hub, &db, pending);
-    superkit_lead_idle(&hub);
-    let next = base + (2 << 22);
-    fake.say(FakeDiscord::message(CH, next, OWNER, "카탈리 슈퍼킷 켜 줘"));
-    superkit_delivered(&hub, &db, next);
-    let (saved, error) = lead_tool(
-        &mut bridge,
-        session,
-        "on",
-        json!({ "op": "superkit.set", "enabled": true, "message": format!("discord:{CH}/{next}") }),
-    );
-    assert!(!error, "{saved}");
-    assert_eq!(superkit_saved_setting(&db), "on");
-    assert_eq!(answer_state(pending), "waiting");
-    let (why, error) = lead_tool(
-        &mut bridge,
-        session,
-        "off-pending",
-        json!({ "op": "superkit.set", "enabled": false, "message": format!("discord:{CH}/{pending}") }),
-    );
-    assert!(error && why.contains("current input"), "{why}");
-    superkit_lead_idle(&hub);
-    let cited = base + (3 << 22);
-    fake.say(FakeDiscord::message(
-        CH,
-        cited,
-        OWNER,
-        "Turn off Superkit for Cataly",
-    ));
-    superkit_delivered(&hub, &db, cited);
-    let control = base + (4 << 22);
-    fake.say(FakeDiscord::message(CH, control, OWNER, "/superkit on"));
-    superkit_receipt_posted(&hub, &db, control);
-    let cited_off = json!({
-        "op": "superkit.set", "enabled": false, "message": format!("discord:{CH}/{cited}")
-    });
-    let (why, error) = lead_tool(&mut bridge, session, "off-superseded", cited_off);
-    assert!(error && why.contains("superseded"), "{why}");
-
-    superkit_lead_idle(&hub);
-    let answered = base + (5 << 22);
-    fake.say(FakeDiscord::message(
-        CH,
-        answered,
-        OWNER,
-        "Turn off Superkit for Cataly",
-    ));
-    superkit_delivered(&hub, &db, answered);
-    let source = format!("discord:{CH}/{answered}");
-    let (receipt, error) = lead_tool(
-        &mut bridge,
-        session,
-        "answer-off",
-        json!({ "op": "answer", "message": source, "text": "I did not change anything." }),
-    );
-    assert!(!error, "{receipt}");
-    assert_eq!(answer_state(answered), "posted");
-    let (why, error) = lead_tool(
-        &mut bridge,
-        session,
-        "off-answered",
-        json!({ "op": "superkit.set", "enabled": false, "message": source }),
-    );
-    assert!(error && why.contains("current input"), "{why}");
-    assert_eq!(superkit_saved_setting(&db), "on");
-    hub.stop();
-}
-
-#[test]
-fn superkit_citation_follows_the_bound_lead_conversation_not_the_launch() {
-    let (fake, mut hub, _) = discord_lane_hub_with(|_| "answers = \"tool\"\n".into());
-    let (first, original) = lead_bridge(&hub);
-    let say = || {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis();
-        let id = (u64::try_from(now).unwrap() - 1_420_070_400_000) << 22;
-        fake.say(FakeDiscord::message(
-            CH,
-            id,
-            OWNER,
-            "Turn off Superkit for Cataly",
-        ));
-        hub.until(WAIT, || {
-            recovery::db(&hub)
-                .query_row(
-                    "SELECT 1 FROM handoffs h JOIN receipts r \
-                     ON (r.target, r.request_id) = (h.target, h.request_id) \
-                     JOIN inbox i ON i.id = r.inbox_id WHERE h.relay = 'discord' \
-                     AND h.room = ?1 AND h.message = ?2 AND h.answer = 'waiting' \
-                     AND i.state = 'delivered'",
-                    (CH, id.to_string()),
-                    |_| Ok(()),
-                )
-                .ok()
-        });
-        json!({"op": "superkit.set", "enabled": false, "message": format!("discord:{CH}/{id}")})
-    };
-    let old = say();
-    drop(first);
-    stop_lead(&hub);
-    let started = hub.cli(&["chat", "start", "--fresh"]);
-    assert!(started.status.success(), "{started:?}");
-    let (mut fresh, current) = lead_bridge(&hub);
-    assert_ne!(current["session"], original["session"]);
-    let (why, error) = lead_tool(&mut fresh, &current["session"], "old-citation", old);
-    assert!(error && why.contains("current input"), "{why}");
-
-    let new = say();
-    drop(fresh);
-    stop_lead(&hub);
-    let started = hub.cli(&["chat", "start"]);
-    assert!(started.status.success(), "{started:?}");
-    let (mut reopened, resumed) = lead_bridge(&hub);
-    assert_eq!(resumed["session"], current["session"]);
-    let (saved, error) = lead_tool(&mut reopened, &resumed["session"], "new-citation", new);
-    assert!(!error, "{saved}");
-    assert_eq!(
-        recovery::db(&hub)
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'superkit.enabled'",
-                [],
-                |row| row.get::<_, String>(0),
-            )
-            .unwrap(),
-        "off",
     );
     hub.stop();
 }
@@ -6062,18 +5957,6 @@ fn a_lane_report_wakes_the_sleeping_lead_on_its_session() {
     hub.stop();
 }
 
-/// Withhold ready only on resume; probes and fresh launches remain real fake-OMP exchanges.
-fn stall_resumes(hub: &TestHub) {
-    let bin = hub.root.join("bin");
-    std::fs::rename(bin.join("omp"), bin.join("omp-real")).unwrap();
-    std::fs::write(
-        bin.join("omp"),
-        "#!/bin/sh\nfor arg do\n case \"$arg\" in --resume=*) printf 'attempt\\n' >> \"$(dirname \"$0\")/omp-data/resume-started\"; cat >/dev/null; exit 1;; esac\ndone\nexec \"$(dirname \"$0\")/omp-real\" \"$@\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(bin.join("omp"), std::fs::Permissions::from_mode(0o700)).unwrap();
-}
-
 fn pushed_repo(work: &Path) -> PathBuf {
     let repo = work.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -6174,6 +6057,112 @@ fn an_open_waiting_in_git_holds_up_no_other_open() {
     assert_eq!(record(&hub, "quick")["state"], "running");
 }
 
+fn assert_recovery_identity(before: &Value, after: &Value) {
+    for field in ["session_id", "session_file", "cwd", "worktrees", "thread"] {
+        assert_eq!(after[field], before[field], "{field}: {after}");
+    }
+}
+
+const RESUME_BRIEF: &str = "Preserve this checkout.";
+const REOPEN_NOTE: &str = "Finish on the original branch.";
+// Release builds have no fault points, so allow the ordinary 60 s startup and cleanup.
+const FIRST_TIMEOUT: Duration = if cfg!(debug_assertions) {
+    WAIT
+} else {
+    Duration::from_secs(120)
+};
+
+fn assert_recovering_reopen(hub: &TestHub) {
+    let asked = Instant::now();
+    let request = reopen::reopen_in_background(hub, "preserve", REOPEN_NOTE);
+    request.set_read_timeout(Some(FIRST_TIMEOUT)).unwrap();
+    let mut line = String::new();
+    BufReader::new(request).read_line(&mut line).unwrap();
+    let response: Value = serde_json::from_str(&line).unwrap();
+    assert!(
+        response["ok"].as_str().unwrap().starts_with("recovering:"),
+        "{response}"
+    );
+    assert!(
+        asked.elapsed() < Duration::from_secs(120),
+        "the response must not wait for the whole episode"
+    );
+}
+
+/// The retry has reached its lease check, but cannot launch a second writer yet.
+fn assert_waiting_for_retry(hub: &TestHub, before: &Value, reopen: bool) -> (i64, Value) {
+    hub.until(FIRST_TIMEOUT, || {
+        data(hub).join("rechecking-lease").exists().then_some(())
+    });
+    let waiting = record(hub, "preserve");
+    assert_eq!(waiting["recovering"], true, "{waiting}");
+    assert!(waiting["continue_with"].is_null(), "{waiting}");
+    assert_eq!(waiting["live"], false);
+    assert!(
+        waiting["lost"].as_str().unwrap().contains("Ready Timeout"),
+        "{waiting}"
+    );
+    assert_recovery_identity(before, &waiting);
+    assert_eq!(waiting["run_id"], before["run_id"]);
+    assert_eq!(reopen::reopen_count(hub, "preserve"), 0);
+    assert_eq!(reopen::prompt_count(hub, RESUME_BRIEF), 1);
+    assert_eq!(reopen::prompt_count(hub, REOPEN_NOTE), 0);
+    assert_eq!(
+        goal(hub, &before["session_id"]),
+        if reopen { "paused" } else { "active" }
+    );
+
+    let stored = stored_record(hub, "preserve");
+    assert_eq!(stored["startup_cleanup"], "local_reaped");
+    let pids = std::fs::read_to_string(data(hub).join("resume-pids")).unwrap();
+    assert_eq!(pids.lines().count(), 1);
+    assert!(
+        !Command::new("kill")
+            .args(["-0", pids.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success(),
+        "the failed OMP {pids} was not reaped"
+    );
+    let episode: i64 = recovery::db(hub)
+        .query_row(
+            "SELECT started_ms FROM startup_episodes WHERE target='lane:preserve' \
+             AND session_id=?1 AND state='active' AND retries=1 AND next_ms IS NOT NULL",
+            [before["session_id"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let pending = &stored["pending_reopen"];
+    let run = if reopen {
+        assert_eq!(pending["episode_ms"], episode);
+        let reserved = &pending["step"]["starting"]["run_id"];
+        assert!(reserved.is_string());
+        assert_ne!(*reserved, before["run_id"]);
+        reserved
+    } else {
+        assert!(pending.is_null());
+        &before["run_id"]
+    };
+    (episode, run.clone())
+}
+
+fn await_retry_binding(hub: &TestHub, episode: i64, session: &Value) -> u64 {
+    let db = recovery::db(hub);
+    hub.until(WAIT, || {
+        let bound: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM startup_episodes WHERE target='lane:preserve' \
+             AND started_ms=?1 AND session_id=?2 AND state='bound' AND retries=1 AND next_ms IS NULL)",
+            rusqlite::params![episode, session.as_str().unwrap()],
+            |row| row.get(0),
+        ).unwrap();
+        (bound && goal(hub, session) == "active").then_some(())
+    });
+    let pids = std::fs::read_to_string(data(hub).join("resume-pids")).unwrap();
+    assert_eq!(pids.lines().count(), 2, "one timeout and one retry");
+    pids.lines().next_back().unwrap().parse().unwrap()
+}
+
 fn resume_preserves_work(kind: &str, reopen: bool) {
     let (mut hub, work) = lane_hub("");
     let repo = pushed_repo(&work);
@@ -6183,10 +6172,12 @@ fn resume_preserves_work(kind: &str, reopen: bool) {
         &hub,
         "preserve",
         &json!({
+            "brief": RESUME_BRIEF,
             "cwd": repo, "worktree": {"path": tree, "branch": "lane-work", "base": "HEAD"}
         }),
     );
     let before = record(&hub, "preserve");
+    assert_eq!(before["worktrees"], json!([tree]));
     let files: &[(&str, &str)] = match kind {
         "dirty" => &[("a.txt", "tracked work"), ("new.txt", "untracked work")],
         "commit" => &[("a.txt", "unpushed work")],
@@ -6200,6 +6191,27 @@ fn resume_preserves_work(kind: &str, reopen: bool) {
         git(&tree, &["add", "a.txt"]);
         git(&tree, &["commit", "-qm", "unpublished"]);
     }
+    let status = || {
+        git(
+            &tree,
+            &["status", "--porcelain=v2", "--branch", "--ignored"],
+        )
+    };
+    let unpublished = || git(&tree, &["rev-list", "HEAD", "--not", "--remotes"]);
+    let checkout = status();
+    let commits = unpublished();
+    assert_eq!(!commits.is_empty(), kind == "commit");
+    let check_work = || {
+        assert_eq!(
+            status(),
+            checkout,
+            "same branch, HEAD, index and working tree"
+        );
+        assert_eq!(unpublished(), commits);
+        for (file, text) in files {
+            assert_eq!(std::fs::read(tree.join(file)).unwrap(), text.as_bytes());
+        }
+    };
     if reopen {
         lane(
             &hub,
@@ -6207,71 +6219,47 @@ fn resume_preserves_work(kind: &str, reopen: bool) {
             &json!({"key":"preserve", "reason":"wait", "condition":"owner"}),
         )
         .unwrap();
-        stall_resumes(&hub);
-        assert_recovering_reopen(&hub, "preserve");
-    } else {
-        hub.stop();
-        stall_resumes(&hub);
-        start(&mut hub);
-        hub.until(Duration::from_secs(400), || {
+    }
+    hub.stop();
+    hub.env
+        .push(("CATALY_FAULT".into(), "short_first_stock_deadline".into()));
+    hub.fixture("omp", "slow-resume", Some(""));
+    hub.fixture("omp", "hold-retry-lease", Some(""));
+    start(&mut hub);
+    let await_restart = || {
+        hub.until(WAIT, || {
             hub.json(&["status", "--json"])["resumed"]
                 .is_object()
                 .then_some(())
         });
+    };
+    if reopen {
+        await_restart();
+        assert_recovering_reopen(&hub);
+    }
+    let (episode, run) = assert_waiting_for_retry(&hub, &before, reopen);
+    check_work();
+
+    // No owner input or second reopen. Let the supervisor finish the very same episode.
+    hub.fixture("omp", "hold-retry-lease", None);
+    let retry_pid = await_retry_binding(&hub, episode, &before["session_id"]);
+    if !reopen {
+        await_restart();
     }
     let after = record(&hub, "preserve");
-    assert_eq!(after["state"], "held", "{after}");
-    assert!(
-        after["lost"].as_str().unwrap().contains("Timeout"),
-        "{after}"
-    );
-    assert_eq!(after["worktrees"], json!([tree]));
-    for field in [
-        "session_id",
-        "session_file",
-        "cwd",
-        "worktrees",
-        "thread",
-        "run_id",
-    ] {
-        assert_eq!(after[field], before[field], "{field}: {after}");
-    }
-    assert_eq!(after["live"], false);
-    for (file, text) in files {
-        assert_eq!(std::fs::read_to_string(tree.join(file)).unwrap(), *text);
-    }
-    assert_eq!(
-        goal(&hub, &before["session_id"]),
-        if reopen { "paused" } else { "active" }
-    );
+    assert_recovery_identity(&before, &after);
+    assert_eq!(after["pid"], retry_pid);
+    assert_eq!(after["state"], "running", "{after}");
+    assert_eq!(after["live"], true);
+    assert_eq!(after["recovering"], false);
+    assert!(after["lost"].is_null() && after["continue_with"].is_null());
+    assert_eq!(after["run_id"], run);
+    assert!(stored_record(&hub, "preserve")["pending_reopen"].is_null());
+    assert_eq!(reopen::reopen_count(&hub, "preserve"), i64::from(reopen));
+    assert_eq!(reopen::prompt_count(&hub, RESUME_BRIEF), 1);
+    assert_eq!(reopen::prompt_count(&hub, REOPEN_NOTE), usize::from(reopen));
+    check_work();
     hub.stop();
-}
-
-fn assert_recovering_reopen(hub: &TestHub, key: &str) {
-    let asked = Instant::now();
-    let response = lane(hub, "reopen", &json!({"key":key})).unwrap();
-    assert!(
-        response.as_str().unwrap().starts_with("recovering:"),
-        "{response}"
-    );
-    assert!(
-        asked.elapsed() < Duration::from_secs(120),
-        "the response must not wait for the whole episode"
-    );
-    hub.until(WAIT, || {
-        (std::fs::read_to_string(data(hub).join("resume-started"))
-            .unwrap()
-            .lines()
-            .count()
-            == 2)
-            .then_some(())
-    });
-    hub.until(Duration::from_secs(400), || {
-        record(hub, key)["status"]
-            .as_str()
-            .is_some_and(|status| status.contains("start failed; work retained"))
-            .then_some(())
-    });
 }
 
 #[test]
@@ -6820,10 +6808,10 @@ fn stopping_cancels_an_existing_session_start_without_losing_work() {
     std::fs::write(tree.join("ignored.txt"), "retained on cancellation").unwrap();
     let before = record(&hub, "cancel-resume");
     hub.stop();
-    stall_resumes(&hub);
+    hub.fixture("omp", "slow-resume", Some(""));
     start(&mut hub);
     hub.until(WAIT, || {
-        data(&hub).join("resume-started").exists().then_some(())
+        data(&hub).join("slow-resume.used").exists().then_some(())
     });
     let parked = lane(
         &hub,

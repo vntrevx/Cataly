@@ -283,7 +283,6 @@ async fn thread_owner_dispatch_table() {
             checks: vec![],
             step: "cleaned".into(),
             receipt: vec![],
-            lesson: None,
             quiescence: crate::host::startup::Cleanup::default(),
         });
         db.execute("UPDATE lanes SET state=?1, record=?2, thread=?3, outcome=NULL, closed_ms=NULL WHERE key='registration'", params![state.name(), serde_json::to_string(&rec).unwrap(), rec.thread]).unwrap();

@@ -16,37 +16,50 @@ key=$("$ossl" pkey -in "$W/key.pem" -pubout -outform DER | tail -c 32 | od -An -
 version=$(sed -n '/^\[package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
 export CATALY_RELEASE_KEY="$key" CATALY_COMMIT="$GITHUB_SHA" SOURCE_DATE_EPOCH
-if [[ $target == linux-* ]]; then
-  triple="$(uname -m)-unknown-linux-musl"
-  bash scripts/build-linux-release.sh "$triple"
-  binary="${CARGO_TARGET_DIR:-target}/$triple/release/cataly"
-else
-  cargo build --locked --release --features voice
-  binary=target/release/cataly
-fi
-cp "$binary" "$A/cataly-$version-$target"
-"$binary" extension > "$A/cataly-$version.ts"
+build() {
+  local suffix=$1 binary triple
+  shift
+  if [[ $target == linux-* ]]; then
+    triple="$(uname -m)-unknown-linux-musl"
+    bash scripts/build-linux-release.sh "$triple" "$@"
+    binary="${CARGO_TARGET_DIR:-target}/$triple/release/cataly"
+  else
+    cargo build --locked --release "$@"
+    binary="${CARGO_TARGET_DIR:-target}/release/cataly"
+  fi
+  cp "$binary" "$A/cataly-$version-$target$suffix"
+}
+build '' --features voice
+build -core --no-default-features
+"$A/cataly-$version-$target" extension > "$A/cataly-$version.ts"
 ( cd "$A"
   if command -v sha256sum > /dev/null; then sum() { sha256sum "$1"; }; else sum() { shasum -a 256 "$1"; }; fi
-  for f in *; do printf '%s  %s\n' "$(sum "$f" | cut -d' ' -f1)" "$f"; done > SHA256SUMS
+  for f in cataly-*; do printf '%s  %s\n' "$(sum "$f" | cut -d' ' -f1)" "$f"; done > SHA256SUMS
   "$ossl" pkeyutl -sign -rawin -inkey "$W/key.pem" -in SHA256SUMS -out "$W/sig.bin"
   od -An -v -tx1 "$W/sig.bin" | tr -d ' \n' > SHA256SUMS.sig )
-export HOME="$W/home" XDG_CONFIG_HOME="$W/config" XDG_STATE_HOME="$W/state" XDG_RUNTIME_DIR="$W/run"
-mkdir -p "$HOME" "$XDG_CONFIG_HOME/cataly" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
-sh install.sh "$A"
-c="$HOME/.local/bin/cataly"
-"$c" version
-"$c" version --json | jq -e --arg v "$version" --arg t "$target" --arg c "$GITHUB_SHA" \
-  '.version == $v and .target == $t and .commit == $c'
-: > "$XDG_CONFIG_HOME/cataly/config.toml"
-chmod 600 "$XDG_CONFIG_HOME/cataly/config.toml"
-"$c" hub 2> "$W/hub.err" &
-P=$!
-for _ in $(seq 500); do "$c" status --json > "$W/status.json" 2>/dev/null && break; sleep 0.02; done
-jq -es --arg v "$version" 'length == 1 and .[0].version == $v and .[0].config_error == null' "$W/status.json"
-# Health answers with its checks; without OMP or a bot here it reports warnings and exits 1.
-"$c" health || true
-"$c" health --json > "$W/health.json" || true
-jq -e '.checks | length > 0' "$W/health.json"
-kill -TERM "$P"
-wait "$P"
+for edition in full core; do
+  dir="$W/$edition"
+  export HOME="$dir/home" XDG_CONFIG_HOME="$dir/config" XDG_STATE_HOME="$dir/state" XDG_RUNTIME_DIR="$dir/run"
+  export XDG_DATA_HOME="$dir/data" PI_CODING_AGENT_DIR="$dir/omp"
+  mkdir -p "$HOME" "$XDG_CONFIG_HOME/cataly" "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR"
+  CATALY_EDITION="$edition" sh install.sh "$A"
+  c="$HOME/.local/bin/cataly"
+  "$c" version
+  # Both a plain reinstall and an update must choose the installed edition.
+  env -u CATALY_EDITION sh install.sh "$A"
+  "$c" update --from "$A"
+  "$c" version --json | jq -e --arg v "$version" --arg t "$target" --arg c "$GITHUB_SHA" --arg e "$edition" \
+    '.version == $v and .target == $t and .commit == $c and .edition == $e'
+  printf '[update]\ncheck = false\n' > "$XDG_CONFIG_HOME/cataly/config.toml"
+  chmod 600 "$XDG_CONFIG_HOME/cataly/config.toml"
+  "$c" hub 2> "$dir/hub.err" &
+  P=$!
+  for _ in $(seq 500); do "$c" status --json > "$dir/status.json" 2>/dev/null && break; sleep 0.02; done
+  jq -es --arg v "$version" 'length == 1 and .[0].version == $v and .[0].config_error == null' "$dir/status.json"
+  # Health answers with its checks; without OMP or a bot here it reports warnings and exits 1.
+  "$c" health || true
+  "$c" health --json > "$dir/health.json" || true
+  jq -e '.checks | length > 0' "$dir/health.json"
+  kill -TERM "$P"
+  wait "$P"
+done

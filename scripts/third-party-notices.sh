@@ -1,6 +1,6 @@
 #!/bin/sh
-# Writes THIRD-PARTY-NOTICES.txt for the release build (`--features voice`): every third-party
-# crate linked into the binary for one target (normal dependencies only; build scripts, proc
+# Full includes all core dependencies, so one notice file covers both editions: every third-party
+# crate for one target (normal dependencies only; build scripts, proc
 # macros and dev-dependencies are not shipped), with its version, its licence expression and the
 # licence text files the crate ships (LICENSE*, LICENCE*, COPYING*, NOTICE*, UNLICENSE*).
 #
@@ -47,7 +47,7 @@ crates="$(printf '%s' "$meta" | jq -r '
 tmp="$(mktemp "${out}.XXXXXX")"
 trap 'rm -f "$tmp"' EXIT
 {
-	echo "Third-party software in Cataly (target $target, features: voice)"
+	echo "Third-party software in Cataly (target $target, editions: full and core)"
 	echo
 	echo "Cataly links the following crates. Each is listed with its version and licence,"
 	echo "followed by the licence and notice files it ships."
@@ -60,6 +60,8 @@ trap 'rm -f "$tmp"' EXIT
 		echo "================================================================================"
 		printf '%s %s\nLicence: %s\n' "$name" "$version" "$license"
 		found=0
+		# The pinned OMP SDK is a subcrate covered by the repository's MIT licence.
+		case "$dir" in */sdk/rust/omp-rpc) dir="${dir%/sdk/rust/omp-rpc}" ;; esac
 		for f in "$dir"/LICENSE* "$dir"/LICENCE* "$dir"/license* "$dir"/COPYING* "$dir"/NOTICE* "$dir"/UNLICENSE*; do
 			[ -f "$f" ] || continue
 			found=1

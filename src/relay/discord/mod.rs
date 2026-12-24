@@ -5,17 +5,42 @@
 //! message instead of a duplicate. Rate-limit buckets are honoured before sending.
 
 use std::collections::HashMap;
-use std::fmt::{self, Write as _};
-use std::num::NonZeroU64;
+use std::fmt;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use hyper::Method;
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use ring::digest;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 use tokio::time::Instant;
+use twilight_model::channel::ChannelType;
+use twilight_model::channel::message::{
+    AllowedMentions, MessageFlags, MessageReference, MessageReferenceType, MessageType,
+};
+use twilight_model::gateway::connection_info::ConnectionInfo;
+use twilight_model::http::interaction::InteractionResponseType;
+use twilight_model::id::{Id, marker::GenericMarker};
+
+// Use the literal route template for the limiter, never its formatted IDs or tokens.
+macro_rules! route {
+    ($method:ident, $path:literal) => {
+        Route {
+            method: hyper::Method::$method,
+            path: $path.into(),
+            bucket: (concat!(stringify!($method), $path), None),
+        }
+    };
+    ($method:ident, $path:literal, $major:expr $(,)?) => {
+        Route {
+            method: hyper::Method::$method,
+            path: format!($path).into(),
+            bucket: (concat!(stringify!($method), $path), $major),
+        }
+    };
+}
 
 pub(crate) mod away;
 pub(crate) mod form;
@@ -39,8 +64,6 @@ const INPUT_MAX: usize = 256 * 1024;
 const NONCE_LEN: usize = 25;
 /// Retry well inside Discord's short nonce deduplication window, never after an old restart.
 const NONCE_RETRY_MS: i64 = 60_000;
-/// Channel types that take no plain post: forum, media.
-const FORUM_TYPES: [u64; 2] = [15, 16];
 /// Channel types cached at most; the cache starts over when full (each lane thread adds one).
 const CHANNEL_TYPES_MAX: usize = 512;
 
@@ -52,12 +75,10 @@ const UNKNOWN_CHANNEL: u64 = 10_003;
 const ARCHIVED_THREAD: u64 = 50_083;
 /// Discord's epoch, in Unix milliseconds.
 const EPOCH_MS: u64 = 1_420_070_400_000;
-/// The receipt mark, hourglass not done (U+23F3), URL-encoded for the reaction route.
+/// Receipt marks encoded for the reaction path: hourglass (U+23F3), check mark (U+2705)
+/// and warning (U+26A0 U+FE0F) for a failed turn without an answer (DISC-OUT req. 30).
 pub(crate) const SEEN: &str = "%E2%8F%B3";
-/// The done mark once the answer is posted, a white heavy check mark (U+2705) (DISC-OUT req. 30).
 pub(crate) const DONE: &str = "%E2%9C%85";
-/// The failed mark of a request whose work-session turn ended on an error without an answer, a
-/// warning sign (U+26A0 U+FE0F).
 pub(crate) const FAILED: &str = "%E2%9A%A0%EF%B8%8F";
 
 /// A callback's share of Discord's three-second interaction window.
@@ -88,13 +109,16 @@ pub(crate) fn session_footer(session: &crate::host::Snapshot, checks: &Checks) -
 
 /// A Discord ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub(crate) struct Snowflake(NonZeroU64);
+pub(crate) struct Snowflake(Id<GenericMarker>);
 
 impl Snowflake {
     /// Parses the canonical decimal form only.
     pub(crate) fn parse(text: &str) -> Option<Self> {
-        let id = text.parse::<NonZeroU64>().ok()?;
-        (id.to_string() == text).then_some(Self(id))
+        // Twilight also accepts padded IDs and a leading '+'. Neither proves identity.
+        if text.starts_with(['0', '+']) {
+            return None;
+        }
+        text.parse().ok().map(Self)
     }
 
     /// The ID as an ordering number for the store (IDs stay below 2^63 until 2084).
@@ -143,20 +167,45 @@ impl RestError {
         }
     }
 
-    fn from_outcome(outcome: Outcome) -> Self {
-        match outcome {
-            Outcome::Done(_) => Self {
-                status: None,
-                code: None,
-                why: "no error".into(),
-                uncertain: false,
-            },
-            Outcome::Rejected(resp) => Self {
-                status: Some(resp.status),
-                code: error_code(&resp),
-                why: reason(&resp),
-                uncertain: false,
-            },
+    fn refused(why: &str) -> Self {
+        Self {
+            status: None,
+            code: None,
+            why: why.into(),
+            uncertain: false,
+        }
+    }
+
+    fn uncertain(why: &str) -> Self {
+        Self {
+            uncertain: true,
+            ..Self::refused(why)
+        }
+    }
+
+    fn response(outcome: Outcome) -> Result<Response, Self> {
+        Err(match outcome {
+            Outcome::Done(resp) => return Ok(resp),
+            Outcome::Rejected(resp) => {
+                // Only the code, sometimes sent as text. Never echo a provider's message.
+                #[derive(Deserialize)]
+                struct DiscordError {
+                    code: Value,
+                }
+                let code = serde_json::from_slice::<DiscordError>(&resp.body)
+                    .ok()
+                    .and_then(|e| e.code.as_u64().or_else(|| e.code.as_str()?.parse().ok()));
+                let status = resp.status;
+                Self {
+                    status: Some(status),
+                    code,
+                    why: match code {
+                        Some(code) => format!("HTTP {status}, Discord error {code}"),
+                        None => format!("HTTP {status}"),
+                    },
+                    uncertain: false,
+                }
+            }
             Outcome::RateLimited(d) => Self {
                 status: Some(429),
                 code: None,
@@ -175,7 +224,7 @@ impl RestError {
                 why,
                 uncertain: true,
             },
-        }
+        })
     }
 
     /// 404 with Discord's unknown-message code.
@@ -197,15 +246,6 @@ impl RestError {
     /// thread the bot may not reopen.
     pub(crate) fn closed(&self) -> bool {
         self.status == Some(403) || self.unknown_channel() || self.code == Some(ARCHIVED_THREAD)
-    }
-}
-
-fn error_code(resp: &Response) -> Option<u64> {
-    let v: Value = serde_json::from_slice(&resp.body).ok()?;
-    match v.get("code")? {
-        Value::Number(n) => n.as_u64(),
-        Value::String(s) => s.parse().ok(),
-        _ => None,
     }
 }
 
@@ -244,6 +284,40 @@ pub(crate) enum Sent {
     Uncertain(String),
 }
 
+/// A confirmed message in the requested channel. Replies and decision cards also check the
+/// returned message against the specific request they made.
+#[derive(Debug)]
+pub(crate) struct Created {
+    pub(crate) id: Snowflake,
+    pub(crate) body: Value,
+}
+
+impl Created {
+    fn confirm(channel: Snowflake, body: Value) -> Result<Self, RestError> {
+        let Some((id, _)) = types::ids(&body).filter(|(_, room)| *room == channel) else {
+            return Err(RestError::uncertain(
+                "Discord's acknowledgement named no message in this channel",
+            ));
+        };
+        Ok(Self { id, body })
+    }
+
+    fn linked(&self, channel: Snowflake, source: Snowflake) -> bool {
+        let Some(reference) = self.body.get("message_reference") else {
+            return false;
+        };
+        types::message_type(&self.body) == Some(MessageType::Reply)
+            && reference
+                .get("message_id")
+                .and_then(Value::as_str)
+                .and_then(Snowflake::parse)
+                == Some(source)
+            && reference
+                .get("channel_id")
+                .is_none_or(|id| id.as_str().and_then(Snowflake::parse) == Some(channel))
+    }
+}
+
 /// The result of one post.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Posted {
@@ -256,9 +330,29 @@ pub(crate) struct Posted {
 /// Text that passed the outgoing checks, rendered and split into Discord message parts.
 pub(crate) struct PostText(Vec<String>);
 
+/// HTTP method and route template, scoped to a channel, guild or webhook when applicable.
+type Bucket = (&'static str, Option<Snowflake>);
+
+struct Route {
+    method: Method,
+    path: std::borrow::Cow<'static, str>,
+    bucket: Bucket,
+}
+
+fn history(channel: Snowflake, before: Option<Snowflake>, limit: u8) -> Route {
+    use std::fmt::Write as _;
+    let mut route = route!(GET, "/channels/{channel}/messages", Some(channel));
+    let path = route.path.to_mut();
+    let _ = write!(path, "?limit={limit}");
+    if let Some(before) = before {
+        let _ = write!(path, "&before={before}");
+    }
+    route
+}
+
 #[derive(Default)]
 struct Limits {
-    routes: HashMap<String, Instant>,
+    routes: HashMap<Bucket, Instant>,
     global: Option<Instant>,
 }
 
@@ -271,7 +365,7 @@ pub(crate) struct Rest {
     guild: Option<Snowflake>,
     bot_id: OnceCell<Snowflake>,
     limits: Mutex<Limits>,
-    channel_types: Mutex<HashMap<Snowflake, u64>>,
+    channel_types: Mutex<HashMap<Snowflake, ChannelType>>,
 }
 
 impl fmt::Debug for Rest {
@@ -282,14 +376,8 @@ impl fmt::Debug for Rest {
     }
 }
 
-fn reason(resp: &Response) -> String {
-    let code = serde_json::from_slice::<Value>(&resp.body)
-        .ok()
-        .and_then(|v| v.get("code").and_then(Value::as_u64));
-    match code {
-        Some(code) => format!("HTTP {}, Discord error {code}", resp.status),
-        None => format!("HTTP {}", resp.status),
-    }
+fn channel_kind(channel: &Value) -> Option<ChannelType> {
+    ChannelType::deserialize(channel.get("type")?).ok()
 }
 
 /// Time left since the original attempt, including any wait for a slot or a store write.
@@ -346,48 +434,32 @@ impl Rest {
 
     /// One request under the shared policy, waiting first for its route's bucket and the global
     /// limit, and recording the rate-limit headers of every answer.
-    async fn request(
-        &self,
-        route: &str,
-        method: Method,
-        path: &str,
-        body: Option<Value>,
-        kind: Kind,
-    ) -> Outcome {
-        self.request_as(route, method, path, body.map(Body::Json), kind, true)
-            .await
-    }
-
-    async fn request_as(
-        &self,
-        route: &str,
-        method: Method,
-        path: &str,
-        body: Option<Body>,
-        kind: Kind,
-        auth: bool,
-    ) -> Outcome {
+    async fn request(&self, route: Route, body: Option<Body>, kind: Kind) -> Outcome {
+        let Route {
+            method,
+            path,
+            bucket,
+        } = route;
         let wait_until = {
             let limits = self.limits.lock().unwrap_or_else(PoisonError::into_inner);
-            [limits.routes.get(route).copied(), limits.global]
-                .into_iter()
-                .flatten()
-                .max()
+            limits.routes.get(&bucket).copied().max(limits.global)
         };
-        if let Some(until) = wait_until {
-            let wait = until.saturating_duration_since(Instant::now());
+        if let Some(until) = wait_until
+            && let Some(wait) = until.checked_duration_since(Instant::now())
+        {
+            // Waiting for a prior bucket is not a second delivery attempt. A single
+            // attempt still returns its own 429 immediately, without replaying it.
             if wait > Duration::from_secs(60)
-                || kind.single_attempt() && !wait.is_zero()
                 || matches!(&body, Some(Body::Callback(_, deadline)) if until >= *deadline)
             {
                 return Outcome::RateLimited(wait);
             }
-            tokio::time::sleep(wait).await;
+            tokio::time::sleep_until(until).await;
         }
-        let mut headers = if auth {
-            vec![(AUTHORIZATION, self.auth.clone())]
-        } else {
+        let mut headers = if path.starts_with("/interactions/") || path.starts_with("/webhooks/") {
             Vec::new()
+        } else {
+            vec![(AUTHORIZATION, self.auth.clone())]
         };
         let mut policy = Policy::RELAY;
         let bytes = match body {
@@ -404,62 +476,59 @@ impl Rest {
             }
             Some(Body::Form(bytes, kind)) => {
                 policy = Policy::UPLOAD;
+                let Ok(kind) = HeaderValue::try_from(kind) else {
+                    return Outcome::Failed("invalid Discord form content type".into());
+                };
                 headers.push((CONTENT_TYPE, kind));
                 Some(bytes)
             }
         };
         let req = http::Request {
             method,
-            path,
+            path: &path,
             headers,
             json: bytes.map(Into::into),
             kind,
         };
         http::call(&self.base, &req, policy, |resp| {
-            self.observe(route, resp);
+            self.observe(bucket, resp);
         })
         .await
     }
 
-    fn observe(&self, route: &str, resp: &Response) {
+    fn observe(&self, route: Bucket, resp: &Response) {
         let seconds = |name: &str| {
             resp.header(name)
                 .and_then(|v| v.parse::<f64>().ok())
                 .and_then(http::server_delay)
         };
-        let mut limits = self.limits.lock().unwrap_or_else(PoisonError::into_inner);
-        if resp.header("x-ratelimit-remaining") == Some("0")
-            && let Some(after) = seconds("x-ratelimit-reset-after")
-        {
-            limits.routes.insert(route.to_string(), deadline(after));
-        }
-        // Only a 429 sets the global limit: no other answer's body is parsed here.
-        if resp.status != 429 {
+        let exhausted = resp.header("x-ratelimit-remaining") == Some("0");
+        if !exhausted && resp.status != 429 {
             return;
         }
-        let global = resp.header("x-ratelimit-global") == Some("true")
-            || serde_json::from_slice::<Value>(&resp.body)
-                .ok()
-                .and_then(|v| v.get("global").and_then(Value::as_bool))
-                == Some(true);
+        let (delay, global) = resp.rate_limit();
+        let retry = (resp.status == 429).then(|| delay.unwrap_or(Duration::from_secs(1)));
+        let mut limits = self.limits.lock().unwrap_or_else(PoisonError::into_inner);
         if global {
-            let after = seconds("retry-after").unwrap_or(Duration::from_secs(1));
-            limits.global = Some(deadline(after));
+            limits.global = limits.global.max(retry.map(deadline));
+        }
+        if let Some(after) = seconds("x-ratelimit-reset-after")
+            .filter(|_| exhausted)
+            .max(retry.filter(|_| !global))
+        {
+            let now = Instant::now();
+            limits.routes.retain(|_, until| *until > now);
+            let until = deadline(after);
+            limits
+                .routes
+                .entry(route)
+                .and_modify(|t| *t = (*t).max(until))
+                .or_insert(until);
         }
     }
 
-    /// A read: the parsed body, or why nothing could be read.
-    async fn get(&self, route: &str, path: &str) -> Result<Value, String> {
-        match self
-            .request(route, Method::GET, path, None, Kind::Read)
-            .await
-        {
-            Outcome::Done(resp) => serde_json::from_slice(&resp.body)
-                .map_err(|_| "Discord sent an unreadable answer".into()),
-            Outcome::Rejected(resp) => Err(reason(&resp)),
-            Outcome::RateLimited(d) => Err(format!("rate limited for {} s", d.as_secs())),
-            Outcome::Uncertain(why) | Outcome::Failed(why) => Err(why),
-        }
+    async fn get(&self, route: Route) -> Result<Value, RestError> {
+        self.call(route, None, Kind::Read).await
     }
 
     /// An exact ID, or the one channel in the guild with that name (DISC-OUT req. 12).
@@ -476,26 +545,23 @@ impl Rest {
 
     async fn resolve_name(&self, guild: Snowflake, name: &str) -> Result<Snowflake, String> {
         let all = self.guild_channels(guild).await.map_err(|e| e.why)?;
-        let matches: Vec<Snowflake> = all
+        let mut matches = all
             .iter()
             .filter(|c| c.get("name").and_then(Value::as_str) == Some(name))
-            .filter_map(|c| {
-                c.get("id")
-                    .and_then(Value::as_str)
-                    .and_then(Snowflake::parse)
-            })
-            .collect();
-        match matches.as_slice() {
-            [one] => Ok(*one),
-            [] => Err(format!("no channel named '{name}' in the guild")),
-            _ => Err(format!(
+            .filter_map(|c| Snowflake::parse(c.get("id")?.as_str()?));
+        let Some(first) = matches.next() else {
+            return Err(format!("no channel named '{name}' in the guild"));
+        };
+        match matches.count() {
+            0 => Ok(first),
+            more => Err(format!(
                 "{} channels are named '{name}'; use the ID",
-                matches.len()
+                more + 1
             )),
         }
     }
 
-    async fn channel_type(&self, id: Snowflake) -> Result<u64, String> {
+    async fn channel_type(&self, id: Snowflake) -> Result<ChannelType, String> {
         if let Some(t) = self
             .channel_types
             .lock()
@@ -504,11 +570,8 @@ impl Rest {
         {
             return Ok(*t);
         }
-        let channel = self.get("GET channels", &format!("/channels/{id}")).await?;
-        let kind = channel
-            .get("type")
-            .and_then(Value::as_u64)
-            .ok_or("Discord did not report the channel type")?;
+        let channel = self.channel(id).await.map_err(|e| e.why)?;
+        let kind = channel_kind(&channel).ok_or("Discord did not report the channel type")?;
         cache_type(
             &mut self
                 .channel_types
@@ -569,7 +632,7 @@ impl Rest {
             Err(why) => return refuse(None, why),
         };
         match self.channel_type(channel).await {
-            Ok(t) if FORUM_TYPES.contains(&t) => {
+            Ok(ChannelType::GuildForum | ChannelType::GuildMedia) => {
                 return refuse(
                     Some(channel),
                     "a forum or media channel takes no plain post; target one of its threads"
@@ -608,43 +671,17 @@ impl Rest {
             ids: Vec::new(),
             outcome: Sent::Confirmed,
         };
-        let path = format!("/channels/{channel}/messages");
         for (index, part) in parts.iter().enumerate() {
-            let body = json!({
-                "content": part,
-                "allowed_mentions": { "parse": [], "replied_user": false },
-                "nonce": nonce(seed, index),
-                "enforce_nonce": true,
-            });
-            let body = if index + 1 == parts.len() && !files.is_empty() {
-                form(&body, files)
-            } else {
-                Body::Json(body)
-            };
-            let outcome = self
-                .request_as(
-                    "POST channels/messages",
-                    Method::POST,
-                    &path,
-                    Some(body),
-                    kind,
-                    true,
-                )
-                .await;
-            let result = match outcome {
-                Outcome::Done(resp) => confirmed(&resp, channel),
-                Outcome::Rejected(resp) => Err(Sent::Rejected(reason(&resp))),
-                Outcome::RateLimited(d) => Err(Sent::Rejected(format!(
-                    "rate limited for {} s",
-                    d.as_secs()
-                ))),
-                Outcome::Failed(why) => Err(Sent::Rejected(why)),
-                Outcome::Uncertain(why) => Err(Sent::Uncertain(why)),
-            };
-            match result {
-                Ok(id) => posted.ids.push(id),
-                Err(outcome) => {
-                    posted.outcome = outcome;
+            let body = json!({ "content": part, "nonce": nonce(seed, index) });
+            let attached = if index + 1 == parts.len() { files } else { &[] };
+            match self.create_as(channel, body, attached, kind).await {
+                Ok(created) => posted.ids.push(created.id),
+                Err(error) => {
+                    posted.outcome = if error.uncertain {
+                        Sent::Uncertain(error.why)
+                    } else {
+                        Sent::Rejected(error.why)
+                    };
                     break;
                 }
             }
@@ -663,42 +700,22 @@ fn deadline(after: Duration) -> Instant {
 
 impl Rest {
     /// One call; the parsed body (`null` for an empty one) or why it failed.
-    pub(crate) async fn call(
-        &self,
-        route: &str,
-        method: Method,
-        path: &str,
-        body: Option<Value>,
-        kind: Kind,
-    ) -> Result<Value, RestError> {
-        self.call_with(route, method, path, body.map(Body::Json), kind)
-            .await
-    }
-
-    async fn call_with(
-        &self,
-        route: &str,
-        method: Method,
-        path: &str,
-        body: Option<Body>,
-        kind: Kind,
-    ) -> Result<Value, RestError> {
-        match self.request_as(route, method, path, body, kind, true).await {
-            Outcome::Done(resp) if resp.body.is_empty() => Ok(Value::Null),
-            Outcome::Done(resp) => serde_json::from_slice(&resp.body).map_err(|_| RestError {
-                status: Some(resp.status),
-                code: None,
-                why: "Discord sent an unreadable answer".into(),
-                uncertain: kind != Kind::Read,
-            }),
-            other => Err(RestError::from_outcome(other)),
+    async fn call(&self, route: Route, body: Option<Body>, kind: Kind) -> Result<Value, RestError> {
+        let resp = RestError::response(self.request(route, body, kind).await)?;
+        if resp.body.is_empty() {
+            return Ok(Value::Null);
         }
+        serde_json::from_slice(&resp.body).map_err(|_| RestError {
+            status: Some(resp.status),
+            code: None,
+            why: "Discord sent an unreadable answer".into(),
+            uncertain: kind != Kind::Read,
+        })
     }
 
     /// The bot account (DISC-IN req. 1).
     pub(crate) async fn me(&self) -> Result<Value, RestError> {
-        self.call("GET users/@me", Method::GET, "/users/@me", None, Kind::Read)
-            .await
+        self.get(route!(GET, "/users/@me")).await
     }
 
     /// The immutable bot ID for history matching, cached only on this client after a successful
@@ -720,13 +737,10 @@ impl Rest {
 
     /// The direct-message channel with `user`; Discord answers the same channel every time.
     pub(crate) async fn dm(&self, user: Snowflake) -> Result<Snowflake, RestError> {
-        let body = json!({ "recipient_id": user.to_string() });
         let channel = self
             .call(
-                "POST users/@me/channels",
-                Method::POST,
-                "/users/@me/channels",
-                Some(body),
+                route!(POST, "/users/@me/channels"),
+                Some(Body::Json(json!({ "recipient_id": user.0 }))),
                 Kind::Idempotent,
             )
             .await?;
@@ -734,24 +748,12 @@ impl Rest {
             .get("id")
             .and_then(Value::as_str)
             .and_then(Snowflake::parse)
-            .ok_or_else(|| RestError {
-                status: None,
-                code: None,
-                why: "Discord named no direct-message channel".into(),
-                uncertain: false,
-            })
+            .ok_or_else(|| RestError::refused("Discord named no direct-message channel"))
     }
 
     /// The application: flags and the interactions endpoint (DISC-IN req. 2, DISC-OUT req. 68).
     pub(crate) async fn application(&self) -> Result<Value, RestError> {
-        self.call(
-            "GET applications/@me",
-            Method::GET,
-            "/applications/@me",
-            None,
-            Kind::Read,
-        )
-        .await
+        self.get(route!(GET, "/applications/@me")).await
     }
 
     /// Registers this one command by name without replacing any other app commands.
@@ -760,12 +762,9 @@ impl Rest {
         application: Snowflake,
         command: Value,
     ) -> Result<(), RestError> {
-        let path = format!("/applications/{application}/commands");
         self.call(
-            "POST applications/commands",
-            Method::POST,
-            &path,
-            Some(command),
+            route!(POST, "/applications/{application}/commands", None),
+            Some(Body::Json(command)),
             Kind::Idempotent,
         )
         .await
@@ -781,10 +780,8 @@ impl Rest {
     /// answers.
     pub(crate) async fn set_application(&self, fields: Value) -> Result<Value, RestError> {
         self.call(
-            "PATCH applications/@me",
-            Method::PATCH,
-            "/applications/@me",
-            Some(fields),
+            route!(PATCH, "/applications/@me"),
+            Some(Body::Json(fields)),
             Kind::Idempotent,
         )
         .await
@@ -792,28 +789,14 @@ impl Rest {
 
     /// The servers the bot is in (at most 200 per page; a Cataly bot is in one or a few).
     pub(crate) async fn guilds(&self) -> Result<Vec<Value>, RestError> {
-        let v = self
-            .call(
-                "GET users/@me/guilds",
-                Method::GET,
-                "/users/@me/guilds",
-                None,
-                Kind::Read,
-            )
-            .await?;
+        let v = self.get(route!(GET, "/users/@me/guilds")).await?;
         list(v, "Discord sent no server list")
     }
 
     /// Every channel of a guild.
     pub(crate) async fn guild_channels(&self, guild: Snowflake) -> Result<Vec<Value>, RestError> {
         let v = self
-            .call(
-                "GET guilds/channels",
-                Method::GET,
-                &format!("/guilds/{guild}/channels"),
-                None,
-                Kind::Read,
-            )
+            .get(route!(GET, "/guilds/{guild}/channels", Some(guild)))
             .await?;
         list(v, "Discord sent no channel list")
     }
@@ -825,10 +808,8 @@ impl Rest {
         body: Value,
     ) -> Result<Value, RestError> {
         self.call(
-            "POST guilds/channels",
-            Method::POST,
-            &format!("/guilds/{guild}/channels"),
-            Some(body),
+            route!(POST, "/guilds/{guild}/channels", Some(guild)),
+            Some(Body::Json(body)),
             Kind::Once,
         )
         .await
@@ -844,7 +825,7 @@ impl Rest {
     ) -> Result<Value, RestError> {
         self.create_guild_channel(
             guild,
-            json!({ "name": name, "type": 0, "topic": topic, "parent_id": parent.to_string() }),
+            json!({ "name": name, "type": ChannelType::GuildText, "topic": topic, "parent_id": parent.0 }),
         )
         .await
     }
@@ -859,15 +840,11 @@ impl Rest {
         tags: &[&str],
     ) -> Result<Value, RestError> {
         let tags: Vec<Value> = tags.iter().map(|t| json!({ "name": t })).collect();
-        let mut body = serde_json::Map::new();
-        body.insert("name".into(), json!(name));
-        body.insert("type".into(), json!(15));
-        body.insert("topic".into(), json!(topic));
-        body.insert("available_tags".into(), json!(tags));
+        let mut body = json!({"name": name, "type": ChannelType::GuildForum, "topic": topic, "available_tags": tags});
         if let Some(parent) = parent {
-            body.insert("parent_id".into(), json!(parent.to_string()));
+            put(&mut body, "parent_id", json!(parent.0));
         }
-        self.create_guild_channel(guild, Value::Object(body)).await
+        self.create_guild_channel(guild, body).await
     }
 
     /// Creates one category (channel type 4).
@@ -876,8 +853,11 @@ impl Rest {
         guild: Snowflake,
         name: &str,
     ) -> Result<Value, RestError> {
-        self.create_guild_channel(guild, json!({ "name": name, "type": 4 }))
-            .await
+        self.create_guild_channel(
+            guild,
+            json!({ "name": name, "type": ChannelType::GuildCategory }),
+        )
+        .await
     }
 
     /// Creates one voice channel (channel type 2).
@@ -886,59 +866,35 @@ impl Rest {
         guild: Snowflake,
         name: &str,
     ) -> Result<Value, RestError> {
-        self.create_guild_channel(guild, json!({ "name": name, "type": 2 }))
-            .await
+        self.create_guild_channel(
+            guild,
+            json!({ "name": name, "type": ChannelType::GuildVoice }),
+        )
+        .await
     }
 
     /// One server: its roles with their permissions, and its owner.
     pub(crate) async fn guild(&self, guild: Snowflake) -> Result<Value, RestError> {
-        self.call(
-            "GET guilds",
-            Method::GET,
-            &format!("/guilds/{guild}"),
-            None,
-            Kind::Read,
-        )
-        .await
+        self.get(route!(GET, "/guilds/{guild}", Some(guild))).await
     }
 
     /// One member of a server: the roles it has.
     pub(crate) async fn member(&self, guild: Snowflake, user: &str) -> Result<Value, RestError> {
-        self.call(
-            "GET guilds/members",
-            Method::GET,
-            &format!("/guilds/{guild}/members/{user}"),
-            None,
-            Kind::Read,
-        )
-        .await
+        let user = Snowflake::parse(user)
+            .ok_or_else(|| RestError::refused("Discord named no member ID"))?;
+        self.get(route!(GET, "/guilds/{guild}/members/{user}", Some(guild)))
+            .await
     }
 
     /// The Gateway URL Discord names.
     pub(crate) async fn gateway_url(&self) -> Result<String, RestError> {
-        let v = self
-            .call("GET gateway", Method::GET, "/gateway", None, Kind::Read)
-            .await?;
-        v.get("url")
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .ok_or(RestError {
-                status: None,
-                code: None,
-                why: "Discord named no Gateway URL".into(),
-                uncertain: false,
-            })
+        ConnectionInfo::deserialize(self.get(route!(GET, "/gateway")).await?)
+            .map(|info| info.url)
+            .map_err(|_| RestError::refused("Discord named no Gateway URL"))
     }
 
     pub(crate) async fn channel(&self, id: Snowflake) -> Result<Value, RestError> {
-        self.call(
-            "GET channels",
-            Method::GET,
-            &format!("/channels/{id}"),
-            None,
-            Kind::Read,
-        )
-        .await
+        self.get(route!(GET, "/channels/{id}", Some(id))).await
     }
 
     /// A history page, newest first (DISC-IN req. 31).
@@ -948,42 +904,24 @@ impl Rest {
         before: Option<Snowflake>,
         limit: u8,
     ) -> Result<Vec<Value>, RestError> {
-        let mut path = format!("/channels/{channel}/messages?limit={limit}");
-        if let Some(before) = before {
-            let _ = write!(path, "&before={before}");
-        }
-        let v = self
-            .call(
-                "GET channels/messages",
-                Method::GET,
-                &path,
-                None,
-                Kind::Read,
-            )
-            .await?;
+        let v = self.get(history(channel, before, limit)).await?;
         list(v, "Discord sent no message list")
     }
 
     /// An empty history page alone does not prove absence when history permission is missing.
     /// `Err` keeps Discord's refusal, so a caller can tell a room it may not read.
     pub(crate) async fn history_readable(&self, channel: Snowflake) -> Result<(), RestError> {
-        let unclear = |why: &str| RestError {
-            status: None,
-            code: None,
-            why: why.into(),
-            uncertain: false,
-        };
         let room = self.channel(channel).await?;
-        let parent = match room.get("type").and_then(Value::as_u64) {
-            Some(1 | 3) => None,
-            Some(10..=12) => Some(
+        let parent = match channel_kind(&room) {
+            Some(ChannelType::Private | ChannelType::Group) => None,
+            Some(kind) if kind.is_thread() => Some(
                 room.get("parent_id")
                     .and_then(Value::as_str)
                     .and_then(Snowflake::parse)
-                    .ok_or_else(|| unclear("thread history has no parent"))?,
+                    .ok_or_else(|| RestError::refused("thread history has no parent"))?,
             ),
             Some(_) => Some(channel),
-            None => return Err(unclear("unrecognized history channel")),
+            None => return Err(RestError::refused("unrecognized history channel")),
         };
         if let Some(parent) = parent {
             self.readable(parent).await?;
@@ -995,13 +933,11 @@ impl Rest {
     /// archived threads, which needs both, for text and forum channels alike. Two is Discord's
     /// minimum page size. `Err` names the missing permission ([`RestError::missing_permission`]).
     pub(crate) async fn readable(&self, channel: Snowflake) -> Result<(), RestError> {
-        self.call(
-            "GET channels/threads/archived",
-            Method::GET,
-            &format!("/channels/{channel}/threads/archived/public?limit=2"),
-            None,
-            Kind::Read,
-        )
+        self.get(route!(
+            GET,
+            "/channels/{channel}/threads/archived/public?limit=2",
+            Some(channel),
+        ))
         .await
         .map(drop)
     }
@@ -1011,13 +947,11 @@ impl Rest {
         channel: Snowflake,
         id: Snowflake,
     ) -> Result<Value, RestError> {
-        self.call(
-            "GET channels/messages/id",
-            Method::GET,
-            &format!("/channels/{channel}/messages/{id}"),
-            None,
-            Kind::Read,
-        )
+        self.get(route!(
+            GET,
+            "/channels/{channel}/messages/{id}",
+            Some(channel)
+        ))
         .await
     }
 
@@ -1029,7 +963,10 @@ impl Rest {
         message: Snowflake,
     ) -> Result<Option<Snowflake>, String> {
         // Only messages of text and announcement channels start threads.
-        if !matches!(self.channel_type(channel).await?, 0 | 5) {
+        if !matches!(
+            self.channel_type(channel).await?,
+            ChannelType::GuildText | ChannelType::GuildAnnouncement
+        ) {
             return Ok(None);
         }
         let source = self
@@ -1041,17 +978,11 @@ impl Rest {
 
     /// Active threads of a guild (DISC-IN req. 8).
     pub(crate) async fn active_threads(&self, guild: Snowflake) -> Result<Value, RestError> {
-        self.call(
-            "GET guilds/threads/active",
-            Method::GET,
-            &format!("/guilds/{guild}/threads/active"),
-            None,
-            Kind::Read,
-        )
-        .await
+        self.get(route!(GET, "/guilds/{guild}/threads/active", Some(guild)))
+            .await
     }
 
-    /// The bot's reaction with `emoji` (URL-encoded: [`SEEN`], [`DONE`]) on a message (DISC-OUT
+    /// The bot's reaction with `emoji` ([`SEEN`], [`DONE`]) on a message (DISC-OUT
     /// req. 30); adding it again changes nothing.
     pub(crate) async fn react(
         &self,
@@ -1060,9 +991,11 @@ impl Rest {
         emoji: &str,
     ) -> Result<(), RestError> {
         self.call(
-            "PUT channels/messages/reactions",
-            Method::PUT,
-            &format!("/channels/{channel}/messages/{message}/reactions/{emoji}/@me"),
+            route!(
+                PUT,
+                "/channels/{channel}/messages/{message}/reactions/{emoji}/@me",
+                Some(channel),
+            ),
             None,
             Kind::Idempotent,
         )
@@ -1080,9 +1013,11 @@ impl Rest {
     ) -> Result<(), RestError> {
         match self
             .call(
-                "DELETE channels/messages/reactions",
-                Method::DELETE,
-                &format!("/channels/{channel}/messages/{message}/reactions/{emoji}/@me"),
+                route!(
+                    DELETE,
+                    "/channels/{channel}/messages/{message}/reactions/{emoji}/@me",
+                    Some(channel),
+                ),
                 None,
                 Kind::Idempotent,
             )
@@ -1096,9 +1031,7 @@ impl Rest {
     /// The typing indicator (about 10 s on Discord's side).
     pub(crate) async fn typing(&self, channel: Snowflake) -> Result<(), RestError> {
         self.call(
-            "POST channels/typing",
-            Method::POST,
-            &format!("/channels/{channel}/typing"),
+            route!(POST, "/channels/{channel}/typing", Some(channel)),
             None,
             Kind::Once,
         )
@@ -1108,7 +1041,11 @@ impl Rest {
 
     /// Creates a message from a full body; the caller sets the nonce. Confirmed only by a body
     /// naming a message in the channel (DISC-OUT req. 5).
-    pub(crate) async fn create(&self, channel: Snowflake, body: Value) -> Result<Value, RestError> {
+    pub(crate) async fn create(
+        &self,
+        channel: Snowflake,
+        body: Value,
+    ) -> Result<Created, RestError> {
         self.create_with(channel, body, &[]).await
     }
 
@@ -1117,9 +1054,19 @@ impl Rest {
     pub(crate) async fn create_with(
         &self,
         channel: Snowflake,
+        body: Value,
+        files: &[Upload<'_>],
+    ) -> Result<Created, RestError> {
+        self.create_as(channel, body, files, Kind::Idempotent).await
+    }
+
+    async fn create_as(
+        &self,
+        channel: Snowflake,
         mut body: Value,
         files: &[Upload<'_>],
-    ) -> Result<Value, RestError> {
+        kind: Kind,
+    ) -> Result<Created, RestError> {
         put(
             &mut body,
             "allowed_mentions",
@@ -1128,34 +1075,13 @@ impl Rest {
         put(&mut body, "enforce_nonce", json!(true));
         let body = Body::message(body, files);
         let v = self
-            .call_with(
-                "POST channels/messages",
-                Method::POST,
-                &format!("/channels/{channel}/messages"),
+            .call(
+                route!(POST, "/channels/{channel}/messages", Some(channel)),
                 Some(body),
-                Kind::Idempotent,
+                kind,
             )
             .await?;
-        let same = v
-            .get("channel_id")
-            .and_then(Value::as_str)
-            .and_then(Snowflake::parse)
-            == Some(channel);
-        if same
-            && v.get("id")
-                .and_then(Value::as_str)
-                .and_then(Snowflake::parse)
-                .is_some()
-        {
-            Ok(v)
-        } else {
-            Err(RestError {
-                status: None,
-                code: None,
-                why: "Discord's acknowledgement named no message in this channel".into(),
-                uncertain: true,
-            })
-        }
+        Created::confirm(channel, v)
     }
 
     /// Replaces a bot message's content and components (DISC-OUT req. 19); never split.
@@ -1181,19 +1107,22 @@ impl Rest {
             .and_then(Value::as_str)
             .is_some_and(|c| c.encode_utf16().count() > DISCORD_LIMIT)
         {
-            return Err(RestError {
-                status: None,
-                code: None,
-                why: "an edit over 2000 UTF-16 units is refused".into(),
-                uncertain: false,
-            });
+            return Err(RestError::refused(
+                "an edit over 2000 UTF-16 units is refused",
+            ));
         }
-        put(&mut body, "allowed_mentions", json!({ "parse": [] }));
+        put(
+            &mut body,
+            "allowed_mentions",
+            json!(AllowedMentions::default()),
+        );
         let v = self
-            .call_with(
-                "PATCH channels/messages",
-                Method::PATCH,
-                &format!("/channels/{channel}/messages/{message}"),
+            .call(
+                route!(
+                    PATCH,
+                    "/channels/{channel}/messages/{message}",
+                    Some(channel)
+                ),
                 Some(Body::message(body, files)),
                 Kind::Idempotent,
             )
@@ -1206,12 +1135,9 @@ impl Rest {
         if same {
             Ok(())
         } else {
-            Err(RestError {
-                status: None,
-                code: None,
-                why: "Discord's acknowledgement named another message".into(),
-                uncertain: true,
-            })
+            Err(RestError::uncertain(
+                "Discord's acknowledgement named another message",
+            ))
         }
     }
 
@@ -1223,9 +1149,11 @@ impl Rest {
         message: Snowflake,
     ) -> Result<(), RestError> {
         self.call(
-            "DELETE channels/messages",
-            Method::DELETE,
-            &format!("/channels/{channel}/messages/{message}"),
+            route!(
+                DELETE,
+                "/channels/{channel}/messages/{message}",
+                Some(channel)
+            ),
             None,
             Kind::Idempotent,
         )
@@ -1235,11 +1163,14 @@ impl Rest {
 
     /// Opens an archived thread again, so its messages can be edited or deleted.
     pub(crate) async fn unarchive(&self, thread: Snowflake) -> Result<(), RestError> {
+        self.update_thread(thread, json!({ "archived": false }))
+            .await
+    }
+
+    async fn update_thread(&self, thread: Snowflake, body: Value) -> Result<(), RestError> {
         self.call(
-            "PATCH channels",
-            Method::PATCH,
-            &format!("/channels/{thread}"),
-            Some(json!({ "archived": false })),
+            route!(PATCH, "/channels/{thread}", Some(thread)),
+            Some(Body::Json(body)),
             Kind::Idempotent,
         )
         .await
@@ -1247,15 +1178,18 @@ impl Rest {
     }
 
     /// Pins a message; refused without the permission to pin.
+    #[cfg(feature = "ops")]
     pub(crate) async fn pin(
         &self,
         channel: Snowflake,
         message: Snowflake,
     ) -> Result<(), RestError> {
         self.call(
-            "PUT channels/messages/pins",
-            Method::PUT,
-            &format!("/channels/{channel}/messages/pins/{message}"),
+            route!(
+                PUT,
+                "/channels/{channel}/messages/pins/{message}",
+                Some(channel)
+            ),
             None,
             Kind::Idempotent,
         )
@@ -1267,7 +1201,7 @@ impl Rest {
     /// on one it already accepted. Give that response the normal REST timeout (req. 69, 82).
     async fn callback(&self, press: &types::Press, body: Value) -> Result<(), RestError> {
         self.send_callback(
-            &press.id,
+            press.id,
             &press.token,
             Body::Callback(body, press.deadline),
             Instant::now() + Policy::RELAY.attempt,
@@ -1278,7 +1212,7 @@ impl Rest {
     /// Native commands share their entire callback budget with preparation.
     async fn callback_until(
         &self,
-        id: &str,
+        id: Snowflake,
         token: &str,
         body: Value,
         deadline: Instant,
@@ -1289,29 +1223,19 @@ impl Rest {
 
     async fn send_callback(
         &self,
-        id: &str,
+        id: Snowflake,
         token: &str,
         body: Body,
         deadline: Instant,
     ) -> Result<(), RestError> {
-        let path = format!("/interactions/{id}/{token}/callback");
-        let call = self.request_as(
-            "POST interactions/callback",
-            Method::POST,
-            &path,
+        let call = self.request(
+            route!(POST, "/interactions/{id}/{token}/callback", None),
             Some(body),
             Kind::Once,
-            false,
         );
         match tokio::time::timeout_at(deadline, call).await {
-            Ok(Outcome::Done(_)) => Ok(()),
-            Ok(other) => Err(RestError::from_outcome(other)),
-            Err(_) => Err(RestError {
-                status: None,
-                code: None,
-                why: "no interaction response in time".into(),
-                uncertain: true,
-            }),
+            Ok(outcome) => RestError::response(outcome).map(drop),
+            Err(_) => Err(RestError::uncertain("no interaction response in time")),
         }
     }
 
@@ -1323,24 +1247,14 @@ impl Rest {
         token: &str,
         body: Value,
     ) -> Result<(), RestError> {
-        let path = format!("/webhooks/{application}/{token}");
-        let call = self.request_as(
-            "POST webhooks",
-            Method::POST,
-            &path,
+        let call = self.request(
+            route!(POST, "/webhooks/{application}/{token}", Some(application)),
             Some(Body::Json(body)),
             Kind::Once,
-            false,
         );
         match tokio::time::timeout(Duration::from_secs(5), call).await {
-            Ok(Outcome::Done(_)) => Ok(()),
-            Ok(other) => Err(RestError::from_outcome(other)),
-            Err(_) => Err(RestError {
-                status: None,
-                code: None,
-                why: "no answer within 5 s".into(),
-                uncertain: true,
-            }),
+            Ok(outcome) => RestError::response(outcome).map(drop),
+            Err(_) => Err(RestError::uncertain("no answer within 5 s")),
         }
     }
 
@@ -1352,31 +1266,24 @@ impl Rest {
         token: &str,
         body: Value,
     ) -> Result<(), RestError> {
-        let path = format!("/webhooks/{application}/{token}/messages/@original");
-        match self
-            .request_as(
-                "PATCH webhooks/messages/@original",
-                Method::PATCH,
-                &path,
-                Some(Body::Json(body)),
-                Kind::Idempotent,
-                false,
-            )
-            .await
-        {
-            Outcome::Done(_) => Ok(()),
-            other => Err(RestError::from_outcome(other)),
-        }
+        let route = route!(
+            PATCH,
+            "/webhooks/{application}/{token}/messages/@original",
+            Some(application),
+        );
+        RestError::response(
+            self.request(route, Some(Body::Json(body)), Kind::Idempotent)
+                .await,
+        )
+        .map(drop)
     }
 
     /// Sets the bot's avatar and banner (`fields`: `avatar` and/or `banner` as image data URIs);
     /// returns the bot account as Discord answers it, with the new image hashes.
     pub(crate) async fn set_profile(&self, fields: Value) -> Result<Value, RestError> {
         self.call(
-            "PATCH users/@me",
-            Method::PATCH,
-            "/users/@me",
-            Some(fields),
+            route!(PATCH, "/users/@me"),
+            Some(Body::Json(fields)),
             Kind::Idempotent,
         )
         .await
@@ -1394,40 +1301,12 @@ impl Rest {
     ) -> crate::relay::PartOutcome {
         use crate::relay::PartOutcome;
         let mut body = json!({ "content": text, "nonce": nonce });
-        if let Some(source) = reply_to {
-            put(
-                &mut body,
-                "message_reference",
-                json!({
-                    "message_id": source.to_string(),
-                    "channel_id": channel.to_string(),
-                    "fail_if_not_exists": true,
-                }),
-            );
-        }
+        link_reply(&mut body, channel, reply_to, true);
         match self.create_with(channel, body, files).await {
-            Ok(v) => {
-                let id = v
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                let linked = reply_to.is_some_and(|source| {
-                    let reference = v.get("message_reference");
-                    v.get("type").and_then(Value::as_u64) == Some(19)
-                        && reference
-                            .and_then(|r| r.get("message_id"))
-                            .and_then(Value::as_str)
-                            .and_then(Snowflake::parse)
-                            == Some(source)
-                        && reference
-                            .and_then(|r| r.get("channel_id"))
-                            .and_then(Value::as_str)
-                            .and_then(Snowflake::parse)
-                            .is_none_or(|c| c == channel)
-                });
-                PartOutcome::Posted { id, linked }
-            }
+            Ok(created) => PartOutcome::Posted {
+                id: created.id.to_string(),
+                linked: reply_to.is_some_and(|source| created.linked(channel, source)),
+            },
             Err(e) if e.unknown_message() => PartOutcome::SourceGone,
             Err(e) => {
                 let source_gone = match reply_to {
@@ -1451,16 +1330,42 @@ impl Rest {
     }
 }
 
+fn link_reply(body: &mut Value, channel: Snowflake, source: Option<Snowflake>, required: bool) {
+    if let Some(source) = source {
+        put(
+            body,
+            "message_reference",
+            json!(MessageReference {
+                channel_id: Some(channel.0.cast()),
+                message_id: Some(source.0.cast()),
+                kind: MessageReferenceType::Default,
+                guild_id: None,
+                fail_if_not_exists: Some(required),
+            }),
+        );
+    }
+}
+
+/// No content yet: defer and reserve this interaction's own private original.
+fn private_response(content: Option<String>) -> Value {
+    let flags = MessageFlags::EPHEMERAL;
+    match content {
+        Some(text) => json!({
+            "type": InteractionResponseType::ChannelMessageWithSource,
+            "data": {"flags": flags, "content": text},
+        }),
+        None => json!({
+            "type": InteractionResponseType::DeferredChannelMessageWithSource,
+            "data": {"flags": flags},
+        }),
+    }
+}
+
 /// A JSON array answer as its items; anything else is an error named by `what`.
 fn list(v: Value, what: &str) -> Result<Vec<Value>, RestError> {
     match v {
         Value::Array(items) => Ok(items),
-        _ => Err(RestError {
-            status: None,
-            code: None,
-            why: what.into(),
-            uncertain: false,
-        }),
+        _ => Err(RestError::refused(what)),
     }
 }
 
@@ -1470,7 +1375,7 @@ enum Body {
     /// A component or modal response, with its latest dispatch time.
     Callback(Value, Instant),
     /// A `multipart/form-data` body and its content type with the boundary.
-    Form(Vec<u8>, HeaderValue),
+    Form(Vec<u8>, Vec<u8>),
 }
 
 impl Body {
@@ -1478,7 +1383,7 @@ impl Body {
         if files.is_empty() {
             Self::Json(body)
         } else {
-            form(&body, files)
+            form(body, files)
         }
     }
 }
@@ -1503,38 +1408,39 @@ impl<'a> Upload<'a> {
 
 /// The form Discord takes for a message with files: `payload_json`, then `files[n]`; the payload
 /// lists each file under `attachments`.
-fn form(payload: &Value, files: &[Upload<'_>]) -> Body {
-    let boundary = format!("cataly-{}", nonce(&payload.to_string(), files.len()));
-    let mut payload = payload.clone();
-    let listed: Vec<Value> = files
+fn form(mut payload: Value, files: &[Upload<'_>]) -> Body {
+    use std::io::Write as _;
+    let listed = files
         .iter()
         .enumerate()
-        .map(|(i, f)| json!({ "id": i, "filename": f.name }))
+        .map(|(id, f)| json!({ "id": id, "filename": f.name }))
         .collect();
     put(&mut payload, "attachments", Value::Array(listed));
+    let boundary = crate::host::random_hex(16);
+    let kind = format!("multipart/form-data; boundary={boundary}").into_bytes();
     let mut out = Vec::new();
-    let mut part = |headers: String, bytes: &[u8]| {
-        out.extend_from_slice(format!("--{boundary}\r\n{headers}\r\n\r\n").as_bytes());
-        out.extend_from_slice(bytes);
-        out.extend_from_slice(b"\r\n");
-    };
-    part(
-        "Content-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json"
-            .into(),
-        payload.to_string().as_bytes(),
+    let _ = write!(
+        out,
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"payload_json\"\r\nContent-Type: application/json\r\n\r\n{payload}\r\n"
+    );
+    // Reserve once after the JSON, including each part's headers and the closing delimiter.
+    out.reserve_exact(
+        files
+            .iter()
+            .map(|f| f.bytes.len() + f.name.len() + f.mime.len() + 160)
+            .sum::<usize>()
+            + 40,
     );
     for (i, f) in files.iter().enumerate() {
-        part(
-            format!(
-                "Content-Disposition: form-data; name=\"files[{i}]\"; filename=\"{}\"\r\nContent-Type: {}",
-                f.name, f.mime
-            ),
-            f.bytes,
+        let _ = write!(
+            out,
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"files[{i}]\"; filename=\"{}\"\r\nContent-Type: {}\r\n\r\n",
+            f.name, f.mime
         );
+        out.extend_from_slice(f.bytes);
+        out.extend_from_slice(b"\r\n");
     }
-    out.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-    let kind = HeaderValue::from_str(&format!("multipart/form-data; boundary={boundary}"))
-        .unwrap_or_else(|_| HeaderValue::from_static("multipart/form-data"));
+    let _ = write!(out, "--{boundary}--\r\n");
     Body::Form(out, kind)
 }
 
@@ -1542,27 +1448,6 @@ fn form(payload: &Value, files: &[Upload<'_>]) -> Body {
 pub(super) fn put(body: &mut Value, key: &str, value: Value) {
     if let Some(map) = body.as_object_mut() {
         map.insert(key.to_string(), value);
-    }
-}
-
-/// A create is confirmed only by a body naming a message ID in the expected channel.
-fn confirmed(resp: &Response, channel: Snowflake) -> Result<Snowflake, Sent> {
-    let body: Value = serde_json::from_slice(&resp.body)
-        .map_err(|_| Sent::Uncertain("Discord's acknowledgement was unreadable".into()))?;
-    let id = body
-        .get("id")
-        .and_then(Value::as_str)
-        .and_then(Snowflake::parse);
-    let same = body
-        .get("channel_id")
-        .and_then(Value::as_str)
-        .and_then(Snowflake::parse)
-        == Some(channel);
-    match id {
-        Some(id) if same => Ok(id),
-        _ => Err(Sent::Uncertain(
-            "Discord's acknowledgement named no message in this channel".into(),
-        )),
     }
 }
 
@@ -1576,18 +1461,18 @@ fn thread_of(message: &Value, channel: Snowflake) -> Option<Snowflake> {
             .and_then(Value::as_str)
             .and_then(Snowflake::parse)
     };
-    let kind = thread.get("type").and_then(Value::as_u64);
+    let kind = channel_kind(thread)?;
     let locked = thread
         .pointer("/thread_metadata/locked")
         .and_then(Value::as_bool)
         == Some(true);
-    (matches!(kind, Some(10..=12)) && field("parent_id") == Some(channel) && !locked)
+    (kind.is_thread() && field("parent_id") == Some(channel) && !locked)
         .then(|| field("id"))
         .flatten()
 }
 
 /// Caches a channel's type; a full cache starts over (`CHANNEL_TYPES_MAX`).
-fn cache_type(cache: &mut HashMap<Snowflake, u64>, id: Snowflake, kind: u64) {
+fn cache_type(cache: &mut HashMap<Snowflake, ChannelType>, id: Snowflake, kind: ChannelType) {
     if cache.len() >= CHANNEL_TYPES_MAX {
         cache.clear();
     }
@@ -1597,6 +1482,36 @@ fn cache_type(cache: &mut HashMap<Snowflake, u64>, id: Snowflake, kind: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_create_receipt_proves_the_channel_and_message_but_not_necessarily_a_reply() {
+        let channel = Snowflake::parse("7").unwrap();
+        let source = Snowflake::parse("8").unwrap();
+        for body in [
+            json!({"id": "9", "channel_id": "6"}),
+            json!({"id": "9"}),
+            json!({"id": "0", "channel_id": "7"}),
+            json!({"id": "+9", "channel_id": "7"}),
+            json!({"id": 9, "channel_id": "7"}),
+            json!({"id": "9", "channel_id": "07"}),
+            json!({"channel_id": "7"}),
+        ] {
+            assert!(Created::confirm(channel, body).unwrap_err().uncertain);
+        }
+
+        for (reference, linked) in [
+            (json!({"message_id":"8"}), true),
+            (json!({"message_id":"8", "channel_id":"7"}), true),
+            (json!({"message_id":"8", "channel_id":"6"}), false),
+            (json!({"message_id":"8", "channel_id":"invalid"}), false),
+            (json!({"message_id":"6", "channel_id":"7"}), false),
+        ] {
+            let body =
+                json!({"id":"9", "channel_id":"7", "type":19, "message_reference":reference});
+            let receipt = Created::confirm(channel, body).unwrap();
+            assert_eq!(receipt.linked(channel, source), linked);
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn an_uncertain_send_cannot_outlive_its_original_nonce() {
@@ -1632,6 +1547,23 @@ mod tests {
         assert!(!late.uncertain);
     }
 
+    #[test]
+    fn late_shorter_rate_limits_do_not_release_a_channel_early() {
+        let rest = Rest::new(Base::parse("http://127.0.0.1:1").unwrap(), "t", None).unwrap();
+        let channel = Snowflake::parse("11").unwrap();
+        let room = route!(POST, "/channels/{channel}/messages", Some(channel)).bucket;
+        let limit = |seconds| Response {
+            status: 429,
+            headers: hyper::HeaderMap::new(),
+            body: format!(r#"{{"retry_after":{seconds}}}"#).into(),
+        };
+        rest.observe(room, &limit(30));
+        let until = rest.limits.lock().unwrap().routes[&room];
+        rest.observe(room, &limit(1));
+        let limits = rest.limits.lock().unwrap();
+        assert_eq!(limits.routes[&room], until);
+        assert!(limits.global.is_none());
+    }
     /// A route's bucket follows every answer; only a 429, global by its header or its body, sets
     /// the global limit.
     #[test]
@@ -1655,31 +1587,33 @@ mod tests {
             ("x-ratelimit-remaining", "0"),
             ("x-ratelimit-reset-after", "5"),
         ];
+        let history = |channel: u64, before: Option<u64>| {
+            let id = |n: u64| Snowflake::parse(&n.to_string()).unwrap();
+            super::history(id(channel), before.map(id), 100).bucket
+        };
         rest.observe(
-            "GET channels/messages",
+            history(11, None),
             &answer(200, &spent, r#"{"global":true}"#),
         );
-        assert!(
-            rest.limits
-                .lock()
-                .unwrap()
-                .routes
-                .contains_key("GET channels/messages")
-        );
+        {
+            let limits = rest.limits.lock().unwrap();
+            assert!(limits.routes.contains_key(&history(11, Some(8))));
+            assert!(!limits.routes.contains_key(&history(22, None)));
+        }
         assert!(!global());
         rest.observe(
-            "r",
+            history(11, None),
             &answer(429, &[("retry-after", "1")], r#"{"global":false}"#),
         );
         assert!(!global());
         rest.observe(
-            "r",
+            history(11, None),
             &answer(429, &[("retry-after", "1")], r#"{"global":true}"#),
         );
         assert!(global());
         rest.limits.lock().unwrap().global = None;
         rest.observe(
-            "r",
+            history(11, None),
             &answer(429, &[("x-ratelimit-global", "true")], "not json"),
         );
         assert!(global());
@@ -1692,10 +1626,10 @@ mod tests {
                 ("retry-after", after),
                 ("x-ratelimit-global", "true"),
             ];
-            rest.observe("huge", &answer(429, &huge, ""));
+            rest.observe(history(22, None), &answer(429, &huge, ""));
             let limits = rest.limits.lock().unwrap();
             let far = Instant::now() + Duration::from_hours(24);
-            assert!(limits.routes["huge"] > far && limits.global.unwrap() > far);
+            assert!(limits.routes[&history(22, None)] > far && limits.global.unwrap() > far);
         }
     }
 
@@ -1703,7 +1637,11 @@ mod tests {
     fn channel_type_cache_is_bounded() {
         let mut cache = HashMap::new();
         for n in 1..=10_000u64 {
-            cache_type(&mut cache, Snowflake::parse(&n.to_string()).unwrap(), 0);
+            cache_type(
+                &mut cache,
+                Snowflake::parse(&n.to_string()).unwrap(),
+                ChannelType::GuildText,
+            );
         }
         assert!(cache.len() <= CHANNEL_TYPES_MAX, "{}", cache.len());
         assert!(!cache.is_empty());
@@ -1724,6 +1662,25 @@ mod tests {
         assert_eq!(a.len(), 25);
         assert_eq!(a, nonce("event:1:dest", 0), "deterministic");
         assert_ne!(a, nonce("event:1:dest", 1));
+    }
+
+    #[test]
+    fn a_discord_error_keeps_its_code_without_echoing_the_response() {
+        for body in [
+            r#"{"message":"private webhook token","code":10008}"#,
+            r#"{"code":"10008"}"#,
+            r#"{"code":10008}"#,
+        ] {
+            let error = RestError::response(Outcome::Rejected(Response {
+                status: 404,
+                headers: hyper::HeaderMap::new(),
+                body: body.into(),
+            }))
+            .unwrap_err();
+            assert!(error.unknown_message());
+            assert!(!error.uncertain);
+            assert!(!error.why.contains("private"));
+        }
     }
 
     #[test]

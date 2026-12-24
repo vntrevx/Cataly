@@ -9,6 +9,8 @@
 #                               lease-once.json overrides lease.json for one read
 #                               lease-stall delays the next check past its deadline; each
 #                               check consumes one line, then lease.json answers as usual
+#                               hold-retry-lease gates the lease recheck after slow-resume
+#                               until removed, marking rechecking-lease
 #   omp config get modelRoles --json -> omp-data/model-roles.json; exit 1 when absent
 #   omp models --json        -> omp-data/models.json; exit 1 when absent
 #   rpc mode (--mode rpc-ui) -> exit 3 (no rpc-ui in this fake) unless omp-data/rpc exists; then a
@@ -90,6 +92,8 @@
 #                               omp-data/steer-result: refuse rejects steering; unknown emits a broken
 #                               frame after receiving it, leaving the outcome uncertain.
 #                               omp-data/no-boundary: a running turn takes no steer in until it ends.
+#                               omp-data/agent-start-<session id>: start a streaming turn with no
+#                               tool boundaries. Removing omp-data/busy clears streaming silently.
 #                               omp-data/goal-refuse makes every goal create fail, as OMP refusing it.
 #                               omp-data/progress (JSON object members, such as OMP's todoPhases and
 #                               contextUsage) is added to every get_state answer while it exists.
@@ -98,11 +102,16 @@
 #   with omp-data/slow-start     the first rpc-ui start answers nothing until its input closes, then
 #                               exits 1 (a start slower than the probe allows, as after an OMP update
 #                               under load); the fixture is used up and later starts are normal.
+#   with omp-data/slow-resume    the same for the first --resume only; all resumes, including
+#                               that attempt, record their PID in omp-data/resume-pids
 #   model selectors              as stock OMP: `--model=p/id:<level>` runs p/id at that thinking level
 #                               (an explicit --thinking wins) unless omp-data/literal lists the whole
 #                               selector as a catalogue ID; omp-data/clamp (a level) is the level the
 #                               session then runs instead. get_state reports `thinkingLevel`;
 #                               set_model and set_thinking_level change what it reports.
+#                               set_model appends each selected provider/id to omp-data/models-set.
+#                               hold-model-readback pauses get_state after setting effort, marking
+#                               omp-data/reading-model until the test removes hold-model-readback.
 #   the bridge (read-only)       an rpc-ui session with a launch token says hello on CATALY_SOCKET as the
 #                               Cataly extension does, with model_resolution_version 1 (none with
 #                               omp-data/old-bridge), writes its reconnect key to omp-data/bridge-<id>,
@@ -538,6 +547,9 @@ rpc() {
         (
             background=0
             while s=$(ps -o stat= -p $$ 2>/dev/null) && case "$s" in *Z*) false ;; *) true ;; esac; do
+                if [ -f "$dir/agent-start-$id" ] && mv "$dir/agent-start-$id" "$dir/busy"; then
+                    echo '{"type":"agent_start"}'
+                fi
                 if [ -f "$dir/background-$id" ]; then
                     said=$(cat "$dir/background-$id")
                     rm -f "$dir/background-$id"
@@ -561,6 +573,7 @@ rpc() {
     state=$(printf '%s,"isStreaming":false,"isCompacting":false,"queuedMessageCount":0,"isSettled":true,"goal":null' "$state")
     steers=0
     early_answer=
+    hold_readback=
     echo '{"type":"ready","protocolVersion":1,"supportedProtocolVersions":[1]}'
     while IFS= read -r line; do
         cid=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
@@ -568,6 +581,11 @@ rpc() {
         ok=true
         case "$kind" in
         get_state)
+            if [ -n "$hold_readback" ]; then
+                touch "$dir/reading-model"
+                while [ -f "$dir/hold-model-readback" ]; do sleep 0.05; done
+                hold_readback=
+            fi
             streaming=false
             [ -f "$dir/busy" ] && streaming=true
             [ -f "$dir/held-$id" ] && streaming=true
@@ -596,8 +614,10 @@ rpc() {
             fi ;;
         set_model)
             model=$(printf '%s' "$line" | sed -n 's/.*"provider":"\([^"]*\)".*/\1/p')/$(printf '%s' "$line" | sed -n 's/.*"modelId":"\([^"]*\)".*/\1/p')
+            printf '%s\n' "$model" >> "$dir/models-set"
             data='{}' ;;
         set_thinking_level)
+            [ -f "$dir/hold-model-readback" ] && hold_readback=yes
             thinking=$(printf '%s' "$line" | sed -n 's/.*"level":"\([^"]*\)".*/\1/p')
             configured_thinking=$thinking
             [ "$thinking" = auto ] && thinking=medium
@@ -727,6 +747,10 @@ usage)
     fi
     ;;
 session)
+    if [ -f "$dir/slow-resume.used" ] && [ -f "$dir/hold-retry-lease" ]; then
+        touch "$dir/rechecking-lease"
+        while [ -f "$dir/hold-retry-lease" ]; do sleep 0.05; done
+    fi
     if [ -s "$dir/lease-stall" ]; then
         sed '1d' "$dir/lease-stall" > "$dir/lease-rest"
         mv "$dir/lease-rest" "$dir/lease-stall"

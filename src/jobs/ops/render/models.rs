@@ -14,12 +14,68 @@ use crate::lanes::record::model_error;
 use crate::relay::text::utf16_len;
 
 pub(crate) const OPEN: &str = "ops:model";
-pub(crate) const TARGET: &str = "ops:model:target";
-pub(crate) const PAGE: &str = "ops:model:page:";
-pub(crate) const PICK: &str = "ops:model:pick:";
-pub(crate) const TYPE: &str = "ops:model:type:";
-pub(crate) const SUBMIT: &str = "ops:model:submit:";
-pub(crate) const INPUT: &str = "model";
+const TARGET: &str = "ops:model:target";
+const PAGE: &str = "ops:model:page:";
+const PICK: &str = "ops:model:pick:";
+const TYPE: &str = "ops:model:type:";
+const SUBMIT: &str = "ops:model:submit:";
+const INPUT: &str = "model";
+
+#[derive(Clone, Copy)]
+pub(crate) enum Action<'a> {
+    Open,
+    Page(usize),
+    Session(&'a str, SessionAction<'a>),
+    Desk(&'a str),
+    Invalid,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SessionAction<'a> {
+    Choose,
+    Type,
+    Apply(&'a str),
+}
+
+impl<'a> Action<'a> {
+    pub(super) fn parse(
+        id: &'a str,
+        values: &'a [String],
+        inputs: &'a [(String, String)],
+    ) -> Option<Self> {
+        let selected = || match values {
+            [value] => Some(value.as_str()),
+            _ => None,
+        };
+        Some(if let Some(suffix) = id.strip_prefix(desk::OPEN) {
+            Self::Desk(suffix)
+        } else if id == OPEN {
+            Self::Open
+        } else if id == TARGET {
+            selected().map_or(Self::Invalid, |binding| {
+                Self::Session(binding, SessionAction::Choose)
+            })
+        } else if let Some(page) = id.strip_prefix(PAGE) {
+            page.parse().map_or(Self::Invalid, Self::Page)
+        } else if let Some(binding) = id.strip_prefix(TYPE) {
+            Self::Session(binding, SessionAction::Type)
+        } else if let Some(binding) = id.strip_prefix(PICK) {
+            selected().map_or(Self::Invalid, |value| {
+                Self::Session(binding, SessionAction::Apply(value))
+            })
+        } else if let Some(binding) = id.strip_prefix(SUBMIT) {
+            inputs
+                .iter()
+                .find(|(name, _)| name == INPUT)
+                .map_or(Self::Invalid, |(_, value)| {
+                    Self::Session(binding, SessionAction::Apply(value.trim()))
+                })
+        } else {
+            id.strip_prefix(OPEN)?.strip_prefix(':')?;
+            Self::Invalid
+        })
+    }
+}
 
 const OPTION_MAX: usize = 100;
 const MODEL_INPUT_MAX: usize = 256;

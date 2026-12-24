@@ -95,6 +95,80 @@ fn optional_stock_features_are_classified_and_owner_disables_survive() {
 }
 
 #[test]
+fn hosted_language_server_starts_on_explicit_hover_not_write_or_edit() {
+    if !enabled() {
+        return;
+    }
+    let mut host = Hosted::new(
+        "headless",
+        "tools: {commands: false}\nedit: {mode: replace}\n\
+         lsp: {lazy: false, formatOnWrite: true, diagnosticsOnWrite: true, diagnosticsOnEdit: true}\n",
+    );
+    let started = optional::lsp_fixture(&host);
+    host.start();
+    let call = |tool: &str, args: serde_json::Value| {
+        let from = host.lead(&format!("Run this.\nCALL {tool} {args}"));
+        let result = host.result(from, tool, None);
+        host.settled();
+        result
+    };
+    let file = "sample.catalyprobe";
+    let path = host.hub.root.join("work").join(file);
+    let write = call("write", json!({"path": file, "content": "before\n"}));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "before\n",
+        "{write}"
+    );
+    let edit = call(
+        "edit",
+        json!({"path": file, "old_string": "before", "new_string": "after"}),
+    );
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "after\n", "{edit}");
+    assert!(!started.exists(), "server started before explicit LSP use");
+
+    let hover = call(
+        "lsp",
+        json!({"action": "hover", "file": file, "line": 1, "symbol": "after"}),
+    );
+    assert!(
+        started.exists() && hover.contains("offline-hover-witness"),
+        "{hover}"
+    );
+    assert!(host.hub.stop().success());
+}
+
+#[test]
+fn hosted_rust_hover_uses_lean_defaults_unless_the_project_overrides_them() {
+    if !enabled() {
+        return;
+    }
+    let project =
+        json!({"cachePriming": {"enable": true}, "numThreads": 3, "lru": {"capacity": 48}});
+    for options in [None, Some(&project)] {
+        let mut host = Hosted::new("headless", "tools: {commands: false}\n");
+        let initialize = optional::rust_lsp_fixture(&host, options);
+        host.start();
+        let args = json!({"action": "hover", "file": "sample.rs", "line": 1, "symbol": "sample"});
+        let from = host.lead(&format!("Run this.\nCALL lsp {args}"));
+        let hover = host.result(from, "lsp", None);
+        host.settled();
+        assert!(hover.contains("offline-hover-witness"), "{hover}");
+        let params: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(initialize).unwrap()).unwrap();
+        let init = &params["initializationOptions"];
+        if let Some(expected) = options {
+            assert_eq!(init, expected);
+        } else {
+            assert_eq!(init["cachePriming"]["enable"], false);
+            assert_eq!(init["numThreads"], 2);
+            assert_eq!(init["lru"]["capacity"], 32);
+        }
+        assert!(host.hub.stop().success());
+    }
+}
+
+#[test]
 fn hosted_memory_follows_omp_until_the_owner_selects_a_backend() {
     if !enabled() {
         return;

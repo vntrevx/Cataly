@@ -5,14 +5,19 @@
 //! answers, keeps questions in step with the lead's dialogs and drives the typing indicator.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tokio::sync::{Notify, broadcast, watch};
+use tokio::sync::{Notify, watch};
+use twilight_model::application::command::{CommandOptionType, CommandType};
+use twilight_model::application::interaction::InteractionContextType;
+use twilight_model::channel::ChannelType;
+use twilight_model::gateway::Intents;
+use twilight_model::gateway::payload::outgoing::UpdatePresence;
+use twilight_model::oauth::ApplicationFlags;
 
-use super::gateway::{self, Gateway, Handler, WsUrl};
+use super::gateway::{self, Gateway, Handler};
 use super::questions::Cards;
 use super::tap::{DISPATCHES, Seen, Tap};
 use super::threadless::Threadless;
@@ -20,14 +25,14 @@ use super::types::{self, CommandInteraction, Gate, NativeCommand};
 use super::{CALLBACK_BUDGET, DONE, Rest, RestError, SEEN, Snowflake, nonce};
 use crate::config::{Config, DiscordSettings, Language};
 use crate::host::lead::{Events, Lead};
-use crate::host::{Runtime, SessionEvent, Snapshot, Status};
+use crate::host::{Runtime, SessionEvent, Snapshot};
 use crate::jobs::event::{Emit, EventKind, Severity};
-use crate::jobs::ops::render::LeadState;
+use crate::jobs::ops::status::LeadState;
 use crate::log;
-use crate::relay::http::status_class;
+use crate::relay::http::{Base, status_class};
 pub(crate) use crate::relay::intake::Shared;
-use crate::relay::intake::{Source, Stop, supervise};
-use crate::relay::pipeline::{Arrival, HandoffSource, Pipeline, Step};
+use crate::relay::intake::{LeadTurn, Source, Stop, supervise};
+use crate::relay::pipeline::{Arrival, Core, HandoffSource, Step};
 use crate::relay::superkit::Command;
 use crate::relay::text::{self, Checks, DISCORD_LIMIT};
 use crate::relay::{Facts, Inbound, PartOutcome, Relay};
@@ -70,7 +75,7 @@ pub(crate) struct Env<T: Runtime> {
     pub(crate) events: Events,
     /// The REST client for the token the config names (shared with job posting).
     pub(crate) rest: RestFor,
-    /// The job engine, for the ops panel's buttons.
+    /// The job engine, including the current configuration for interaction authorization.
     pub(crate) jobs: crate::jobs::Jobs,
     pub(crate) spill_dir: std::path::PathBuf,
     /// Voice's tap on the Gateway connection (voice builds only).
@@ -113,12 +118,6 @@ impl Relay for DiscordRelay {
         let raw: Value = serde_json::from_str(&row.raw).map_err(|e| e.to_string())?;
         let parent = row.parent.as_deref().and_then(Snowflake::parse);
         types::normalise(&raw, parent, &self.owners)
-    }
-
-    /// The time in the message's own ID.
-    fn sent_ms(&self, row: &QueueRow) -> Option<i64> {
-        let raw: Value = serde_json::from_str(&row.raw).ok()?;
-        Snowflake::parse(raw.get("id")?.as_str()?).map(Snowflake::sent_ms)
     }
 
     /// The thread started from the request, looked up within 5 s (DISC-OUT req. 25).
@@ -209,23 +208,19 @@ impl Relay for DiscordRelay {
         Ok(())
     }
 
-    async fn typing(&self, room: &str) -> Result<(), String> {
-        self.rest.typing(id(room)?).await.map_err(|e| e.to_string())
-    }
-
     async fn facts(&self, room: &str) -> Result<Facts, String> {
         let info = self
             .rest
             .channel(id(room)?)
             .await
             .map_err(|e| e.to_string())?;
-        let kind = info.get("type").and_then(Value::as_u64);
+        let kind = super::channel_kind(&info);
         Ok(Facts {
             name: str_field(&info, "name").map(str::to_string),
             topic: str_field(&info, "topic")
                 .filter(|t| !t.trim().is_empty())
                 .map(str::to_string),
-            dm: matches!(kind, Some(1 | 3)),
+            dm: matches!(kind, Some(ChannelType::Private | ChannelType::Group)),
         })
     }
 }
@@ -233,7 +228,7 @@ impl Relay for DiscordRelay {
 /// A watched channel.
 #[derive(Debug, Clone, Copy)]
 struct Listed {
-    kind: u64,
+    kind: ChannelType,
     guild: Option<Snowflake>,
     /// Lower bound for history under a parent added on this connection, including its threads.
     added_after: Option<i64>,
@@ -260,7 +255,7 @@ impl Missing {
 impl Listed {
     /// Forum and media channels hold no messages of their own (DISC-IN req. 7).
     fn forum(self) -> bool {
-        matches!(self.kind, 15 | 16)
+        matches!(self.kind, ChannelType::GuildForum | ChannelType::GuildMedia)
     }
 }
 
@@ -280,6 +275,8 @@ struct Scope {
     listed_once: bool,
     /// Live passes must not overtake owner messages still undiscovered by REST.
     catching_up: HashMap<Snowflake, PendingRoom>,
+    /// During scope recovery, following a thread is not proof that its history was read.
+    completed_threads: Option<HashSet<Snowflake>>,
     revision: u64,
 }
 
@@ -347,6 +344,7 @@ impl Scope {
     }
 
     fn fence_scope(&mut self) {
+        self.completed_threads.get_or_insert_default().clear();
         let revision = self.next_revision();
         for (room, parent) in self
             .listed
@@ -370,12 +368,26 @@ impl Scope {
         }
     }
 
-    fn pending_rooms(&mut self, refreshed: bool) -> Vec<(Snowflake, PendingRoom)> {
-        // A complete listing may add rooms. During a discovery outage only finish
-        // outstanding reads; don't fence completed rooms again on each retry.
-        if refreshed {
-            self.fence_scope();
+    /// Publish a Gateway or lookup discovery with its fence, before the next live pass.
+    fn follow_thread(&mut self, thread: Snowflake, parent: Snowflake) -> bool {
+        if self.completed_threads.is_some() && !self.listed.contains_key(&thread) {
+            self.fence_thread(thread, parent);
         }
+        self.threads.insert(thread, parent).is_none()
+    }
+
+    fn fence_thread(&mut self, thread: Snowflake, parent: Snowflake) {
+        let read = match &self.completed_threads {
+            Some(done) => done.contains(&thread),
+            // A standalone overflow owes no new read in other known threads.
+            None => self.threads.contains_key(&thread),
+        };
+        if !read && !self.catching_up.contains_key(&thread) {
+            self.fence(thread, Some(parent), None);
+        }
+    }
+
+    fn pending_rooms(&mut self) -> Vec<(Snowflake, PendingRoom)> {
         // A missing active-thread listing does not discard a pending read under a watched parent.
         // A room whose configured watch scope was removed no longer owes a read.
         self.catching_up.retain(|room, pending| {
@@ -389,11 +401,14 @@ impl Scope {
     }
 
     fn finish_read(&mut self, room: Snowflake, revision: u64) {
-        if self
-            .catching_up
-            .get(&room)
-            .is_some_and(|p| p.revision == revision)
+        if let Some(pending) = self.catching_up.get(&room)
+            && pending.revision == revision
         {
+            if pending.parent.is_some()
+                && let Some(done) = &mut self.completed_threads
+            {
+                done.insert(room);
+            }
             self.catching_up.remove(&room);
         }
     }
@@ -512,15 +527,15 @@ pub(crate) struct Intake<T: Runtime> {
     pub(super) application: Snowflake,
     /// Buttons work: the application has no interactions endpoint URL (DISC-OUT req. 68).
     pub(super) buttons: bool,
-    pub(super) pipeline: Arc<Pipeline<DiscordRelay, T>>,
+    pub(super) pipeline: Arc<Core<T>>,
     pub(super) store: Store,
     pub(super) lead: Arc<Lead<T>>,
     /// The lanes, for their eval approval cards.
     pub(super) lanes: Arc<crate::lanes::Lanes<T>>,
     pub(super) jobs: crate::jobs::Jobs,
     shared: Arc<Shared>,
-    gateway_url: WsUrl,
-    intents: u64,
+    gateway_url: Base,
+    intents: Intents,
     scope: Mutex<Scope>,
     /// What the Gateway showed of live requests and threads, shared with the relay's lookup.
     threadless: Arc<Threadless>,
@@ -532,10 +547,6 @@ pub(crate) struct Intake<T: Runtime> {
     /// When the current connection was established, for the catch-up latency.
     established: Mutex<Option<Instant>>,
     catch_up_backoff: Mutex<(Backoff, Option<Instant>)>,
-    turn_running: AtomicBool,
-    /// A turn ended (no continuation) since the last turn start.
-    turn_ended: AtomicBool,
-    typed: Mutex<Option<Instant>>,
     pub(super) cards: Cards,
     pub(super) events: Events,
     /// Voice's tap and whether the config wanted it at start.
@@ -610,7 +621,7 @@ impl<T: Runtime> Intake<T> {
         }
         let gateway_url = gateway_url(&rest, settings).await?;
         let threadless = Arc::new(Threadless::default());
-        let pipeline = Arc::new(Pipeline::new(
+        let pipeline = Core::new(
             Arc::new(DiscordRelay {
                 rest: Arc::clone(&rest),
                 bot,
@@ -630,7 +641,7 @@ impl<T: Runtime> Intake<T> {
                 stop: stop.clone(),
             },
             shared,
-        ));
+        );
         shared.set(|h| {
             h.bot = Some(bot.to_string());
             h.buttons = buttons;
@@ -665,9 +676,6 @@ impl<T: Runtime> Intake<T> {
             started_ms: now_ms(),
             established: Mutex::new(None),
             catch_up_backoff: Mutex::new((CATCH_UP_BACKOFF, None)),
-            turn_running: AtomicBool::new(false),
-            turn_ended: AtomicBool::new(false),
-            typed: Mutex::new(None),
             cards: Cards::default(),
         });
         intake.recover(&settings.channels).await?;
@@ -744,10 +752,15 @@ impl<T: Runtime> Intake<T> {
     /// Clearing the flag cannot race an admission that renews a room's fence.
     async fn flag(&self, on: bool) -> bool {
         let _admission = self.admission.lock().await;
-        if on {
-            self.scope().fence_scope();
-        } else if !self.scope().catching_up.is_empty() {
-            return false;
+        {
+            let mut scope = self.scope();
+            if on {
+                scope.fence_scope();
+            } else if scope.catching_up.is_empty() {
+                scope.completed_threads = None;
+            } else {
+                return false;
+            }
         }
         let write = RelayWrite::Flag {
             relay: NAME.into(),
@@ -784,11 +797,11 @@ impl<T: Runtime> Intake<T> {
     ) -> Result<Option<(Listed, Option<i64>)>, RestError> {
         let info = self.rest.channel(channel).await?;
         let listed = Listed {
-            kind: info.get("type").and_then(Value::as_u64).unwrap_or(0),
+            kind: super::channel_kind(&info).unwrap_or(ChannelType::GuildText),
             guild: str_field(&info, "guild_id").and_then(Snowflake::parse),
             added_after: None,
         };
-        let reason = if listed.kind == 4 {
+        let reason = if listed.kind == ChannelType::GuildCategory {
             Some("a Discord category cannot receive messages; watch its individual channels")
         } else if listed.forum() && !self.settings().follow_threads {
             Some("a forum or media channel needs follow_threads enabled to receive posts")
@@ -1000,7 +1013,7 @@ impl<T: Runtime> Intake<T> {
         mut config: watch::Receiver<Arc<Config>>,
     ) -> Stop {
         let _cards = self.cards.running();
-        let _notices = self.pipeline.core.start_notices();
+        let _notices = self.pipeline.start_notices();
         let mut presence = (self.settings().presence == crate::config::Presence::Auto)
             .then(|| Presence::new(self.lead.state(), config.borrow().hub.language));
         let gateway = Gateway {
@@ -1024,18 +1037,26 @@ impl<T: Runtime> Intake<T> {
             })
         };
         let mut events = self.lead.follow();
+        let mut turn = LeadTurn::Unknown;
+        let mut typed = None;
         loop {
-            if let Err(stop) = self.round().await {
+            if let Err(stop) = self.round(turn).await {
                 return stop;
             }
-            let mut tick = if self.busy().await { TICK } else { IDLE_TICK };
+            self.typing(turn, &mut typed).await;
+            let typing = self.typing_wait(turn, typed);
+            let mut tick = if typing.is_some() || self.busy().await {
+                TICK
+            } else {
+                IDLE_TICK
+            };
             if let Some((_, at)) = self.scope().next_probe() {
                 tick = tick.min(at.saturating_duration_since(Instant::now()));
             }
             self.shared.set(|h| h.last_round_ms = Some(now_ms()));
             // The next typing renewal is waited for itself, not found by the next tick. A renewal
             // still due after the round found no room to show in: the tick looks again.
-            let tick = match self.typing_wait() {
+            let tick = match typing {
                 Some(wait) if !wait.is_zero() => wait.min(tick),
                 _ => tick,
             };
@@ -1063,18 +1084,18 @@ impl<T: Runtime> Intake<T> {
                 () = self.shared.answer_wake.notified() => {}
                 () = self.lanes.approvals.notified() => {}
                 () = self.lanes.answered.notified() => {}
-                event = events.recv() => match event {
-                    Ok(event) => self.on_event(&event).await,
-                    // Events were missed, a turn's end among them perhaps: the session says
-                    // whether a turn runs.
-                    Err(broadcast::error::RecvError::Lagged(_)) => self.turn_running.store(
-                        self.lead
-                            .snapshot()
-                            .is_some_and(|s| s.status == Status::Working),
-                        Ordering::Release,
-                    ),
-                    Err(broadcast::error::RecvError::Closed) => events = self.lead.follow(),
-                },
+                event = turn.next(&mut events, &self.lead, &self.wake) => {
+                    if turn != LeadTurn::Running {
+                        typed = None;
+                    }
+                    match event {
+                        Some(SessionEvent::TurnStarted) => self.typing(turn, &mut typed).await,
+                        Some(SessionEvent::DialogOpened { .. } | SessionEvent::DialogClosed { .. }) => {
+                            self.wake.notify_one();
+                        }
+                        _ => {}
+                    }
+                }
                 () = tokio::time::sleep(tick) => {}
                 () = self.shared.kick.notified() => return Stop::Again,
             }
@@ -1092,11 +1113,9 @@ impl<T: Runtime> Intake<T> {
                 .is_some()
     }
 
-    /// Whether the round should come back soon: queue, answers, typing or catch-up work is open.
-    /// A turn past [`TYPING_MAX`] shows no typing, so it alone keeps no fast round.
+    /// Whether the queue, answers or catch-up need a fast round even when not typing.
     async fn busy(&self) -> bool {
-        self.typing_wait().is_some()
-            || self.catch_up_pending()
+        self.catch_up_pending()
             || self
                 .store
                 .read(|r| {
@@ -1112,34 +1131,8 @@ impl<T: Runtime> Intake<T> {
                 .unwrap_or(true)
     }
 
-    async fn on_event(self: &Arc<Self>, event: &SessionEvent) {
-        match event {
-            SessionEvent::TurnStarted => {
-                self.turn_running.store(true, Ordering::Release);
-                self.turn_ended.store(false, Ordering::Release);
-                self.typing().await;
-            }
-            event if event.ends_turn() => {
-                self.turn_running.store(false, Ordering::Release);
-                self.turn_ended.store(true, Ordering::Release);
-                *self.typed.lock().unwrap_or_else(PoisonError::into_inner) = None;
-                self.wake.notify_one();
-            }
-            // The session failed or stopped: no turn runs any more, so typing stops with it.
-            SessionEvent::Fault { .. } | SessionEvent::Stopped { .. } => {
-                self.turn_running.store(false, Ordering::Release);
-                *self.typed.lock().unwrap_or_else(PoisonError::into_inner) = None;
-                self.wake.notify_one();
-            }
-            SessionEvent::DialogOpened { .. } | SessionEvent::DialogClosed { .. } => {
-                self.wake.notify_one();
-            }
-            _ => {}
-        }
-    }
-
-    /// The handling round: catch-up when owed, the queue, answers, questions, typing.
-    async fn round(self: &Arc<Self>) -> Result<(), Stop> {
+    /// The handling round: catch-up when owed, the queue, answers and questions.
+    async fn round(self: &Arc<Self>, turn: LeadTurn) -> Result<(), Stop> {
         self.retry_watch().await?;
         if self.catch_up_pending()
             || self
@@ -1156,43 +1149,42 @@ impl<T: Runtime> Intake<T> {
         if let Err(e) = self.drain().await {
             log::warn("Discord queue not drained", &[("error", &e)]);
         }
-        self.pipeline.core.lead_answers(&self.shared).await;
-        let turn_over =
-            !self.turn_running.load(Ordering::Acquire) && self.turn_ended.load(Ordering::Acquire);
-        if let Err(e) = self.pipeline.core.answers(turn_over).await {
+        self.pipeline.lead_answers(&self.shared).await;
+        if let Err(e) = self.pipeline.answers(turn == LeadTurn::Ended).await {
             log::warn("Discord answers not posted", &[("error", &e)]);
         }
         self.sync_cards().await;
-        self.typing().await;
         Ok(())
     }
 
     /// How long until typing shows again: `None` when no turn runs or the turn is past
     /// [`TYPING_MAX`].
-    fn typing_wait(&self) -> Option<Duration> {
+    fn typing_wait(&self, turn: LeadTurn, typed: Option<Instant>) -> Option<Duration> {
         typing_wait(
             Instant::now(),
-            self.turn_running.load(Ordering::Acquire),
+            turn == LeadTurn::Running,
             self.lead.turn_started(),
-            *self.typed.lock().unwrap_or_else(PoisonError::into_inner),
+            typed,
         )
     }
 
     /// Renews the typing indicator while a lead turn runs (DESIGN 12.2 C4), for at most
     /// [`TYPING_MAX`] of one turn.
-    async fn typing(self: &Arc<Self>) {
-        if self.typing_wait() != Some(Duration::ZERO) {
+    async fn typing(self: &Arc<Self>, turn: LeadTurn, typed: &mut Option<Instant>) {
+        if self.typing_wait(turn, *typed) != Some(Duration::ZERO) {
             return;
         }
-        let Some((room, message)) = self.pipeline.core.typing_room().await else {
+        let Some((room, message)) = self.pipeline.typing_room().await else {
             return;
         };
         // A pending lookup wakes the handling round as soon as its destination is known.
         let Some(room) = self.typing_target(room, message) else {
             return;
         };
-        *self.typed.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
-        if let Err(e) = self.pipeline.relay.typing(&room).await {
+        *typed = Some(Instant::now());
+        if let Some(channel) = Snowflake::parse(&room)
+            && let Err(e) = self.rest.typing(channel).await
+        {
             log::debug("typing not shown", &[("error", &e)]);
         }
     }
@@ -1211,19 +1203,13 @@ impl<T: Runtime> Intake<T> {
         if !followed {
             return Some(room);
         }
-        if let Some(known) = self.pipeline.core.known_answer_room(&room, &message) {
+        if let Some(known) = self.pipeline.known_answer_room(&room, &message) {
             return Some(known);
         }
         let intake = Arc::clone(self);
         crate::sys::spawn_detached(async move {
             // A failure is logged and counted by the pipeline; only success wakes immediately.
-            if intake
-                .pipeline
-                .core
-                .answer_room(&room, &message)
-                .await
-                .is_ok()
-            {
+            if intake.pipeline.answer_room(&room, &message).await.is_ok() {
                 intake.wake.notify_one();
             }
         });
@@ -1325,13 +1311,20 @@ impl<T: Runtime> Intake<T> {
             }
             threads.insert(thread, parent);
         }
+        self.replace_threads(threads);
+        Ok(())
+    }
+
+    fn replace_threads(&self, threads: HashMap<Snowflake, Snowflake>) {
         let mut scope = self.scope();
+        for (&thread, &parent) in &threads {
+            scope.fence_thread(thread, parent);
+        }
         scope.threads = threads;
         scope.listed_once = true;
         let count = scope.threads.len();
         drop(scope);
         self.shared.set(|h| h.followed_threads = count);
-        Ok(())
     }
 
     /// The catch-up read of every room in scope, one at a time (DISC-IN req. 23, 31-34, 62).
@@ -1352,11 +1345,11 @@ impl<T: Runtime> Intake<T> {
                     if e.status
                         .is_none_or(|s| status_class(s) == ErrorClass::Transient) =>
                 {
-                    Some(e)
+                    Some(HistoryError::Rest(e))
                 }
                 Err(e) => return Err(e),
             };
-            let rooms = self.scope().pending_rooms(failed.is_none());
+            let rooms = self.scope().pending_rooms();
             for (room, pending) in rooms {
                 match self.read_room(room, pending.parent, None).await {
                     Ok(true) => self.scope().finish_read(room, pending.revision),
@@ -1370,15 +1363,13 @@ impl<T: Runtime> Intake<T> {
                         }
                         self.scope().catching_up.remove(&room);
                     }
-                    Err(HistoryError::Rest(e)) if e.status != Some(401) => {
-                        // A room in backoff cannot prevent the other rooms from draining.
-                        failed = Some(e);
-                    }
-                    Err(e) => return Err(e),
+                    Err(HistoryError::Rest(e)) if e.status == Some(401) => return Err(e.into()),
+                    // Keep the failed room's cursor and fence. Other rooms can finish this pass.
+                    Err(e) => failed = Some(e),
                 }
             }
             if let Some(e) = failed {
-                return Err(HistoryError::Rest(e));
+                return Err(e);
             }
             Ok::<bool, HistoryError>(self.flag(false).await)
         }
@@ -1400,10 +1391,7 @@ impl<T: Runtime> Intake<T> {
                 self.shared.set(|h| h.caught_up = true);
             }
             Err(HistoryError::InvalidOrder) => {
-                return Err(Stop::Fatal(
-                    "catch-up read: a history page was not strictly older than the previous one"
-                        .into(),
-                ));
+                self.retry_catch_up("a history page was not strictly older than the previous one");
             }
             Err(HistoryError::Rest(e)) if e.status == Some(401) => {
                 self.shared.set(|h| {
@@ -1601,16 +1589,15 @@ impl<T: Runtime> Intake<T> {
                 .tap_retired
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            let listed = command.action.is_some()
-                && !*retired
-                && parent.is_none()
-                && self.tap.1
-                && self.rooms_only(&self.jobs.ctx().config.borrow().discord)
-                && self
-                    .scope()
-                    .listed
-                    .get(&room)
-                    .is_some_and(|l| l.kind == 0 && l.guild == command.guild);
+            let listed =
+                command.action.is_some()
+                    && !*retired
+                    && parent.is_none()
+                    && self.tap.1
+                    && self.rooms_only(&self.jobs.ctx().config.borrow().discord)
+                    && self.scope().listed.get(&room).is_some_and(|l| {
+                        l.kind == ChannelType::GuildText && l.guild == command.guild
+                    });
             if !listed {
                 command.action = None;
             }
@@ -1692,12 +1679,7 @@ impl<T: Runtime> Intake<T> {
                     parent: parent.map(|p| p.to_string()),
                     raw: raw.to_string(),
                 };
-                match self
-                    .pipeline
-                    .core
-                    .arrive(arrival, read_at, &self.wake)
-                    .await
-                {
+                match self.pipeline.arrive(arrival, read_at, &self.wake).await {
                     Ok(Arrived::Full) => {
                         // Renew even an existing fence: an in-progress read cannot finish it.
                         self.scope()
@@ -1777,7 +1759,7 @@ impl<T: Runtime> Intake<T> {
             if !scope.listed.contains_key(&parent) {
                 return;
             }
-            let fresh = scope.threads.insert(thread, parent).is_none();
+            let fresh = scope.follow_thread(thread, parent);
             if scope.pending.discovered(thread) {
                 self.lookup_changed.notify_one();
                 return;
@@ -1806,7 +1788,6 @@ impl<T: Runtime> Intake<T> {
         let snapshot = self.scope().revision;
         let me = Arc::clone(self);
         self.pipeline
-            .core
             .drain(move |row| {
                 let me = Arc::clone(&me);
                 async move {
@@ -1815,10 +1796,7 @@ impl<T: Runtime> Intake<T> {
                         QueueScope::Waiting => Ok(Step::Deferred),
                         QueueScope::Removed => {
                             log::info("queued message left scope; dropped", &[("room", &row.room)]);
-                            me.pipeline
-                                .core
-                                .finish(&row.room, &row.message, None)
-                                .await?;
+                            me.pipeline.finish(&row.room, &row.message, None).await?;
                             Ok(Step::Done)
                         }
                     }
@@ -1864,7 +1842,7 @@ impl<T: Runtime> Intake<T> {
                         || scope
                             .listed
                             .get(&channel)
-                            .is_some_and(|listed| matches!(listed.kind, 10..=12)) =>
+                            .is_some_and(|listed| listed.kind.is_thread()) =>
                 {
                     Some(channel)
                 }
@@ -1933,9 +1911,9 @@ impl<T: Runtime> Intake<T> {
                 // callback for that interaction, even across reconnects or hub restarts.
                 self.rest
                     .callback_until(
-                        &message,
+                        interaction.id,
                         &interaction.token,
-                        json!({"type": 5, "data": {"flags": 64}}),
+                        super::private_response(None),
                         deadline,
                     )
                     .await?;
@@ -1943,12 +1921,15 @@ impl<T: Runtime> Intake<T> {
             let reply = match action {
                 Action::Superkit(command) => {
                     self.pipeline
-                        .core
                         .superkit_reply(command, &room, &message, sent_ms)
                         .await
                 }
                 Action::Resume(key, selected) if self.watches_command_room(channel, true) => {
-                    match self.lanes.resume_paused_thread(&room, &key, &selected).await {
+                    match self
+                        .lanes
+                        .resume_paused_thread(&room, &key, &selected)
+                        .await
+                    {
                         Ok(()) => "The Tern goal resumed.".into(),
                         Err(why) => format!("The Tern goal was not confirmed resumed: {why}"),
                     }
@@ -1967,9 +1948,11 @@ impl<T: Runtime> Intake<T> {
             } else {
                 self.rest
                     .callback_until(
-                        &message,
+                        interaction.id,
                         &interaction.token,
-                        json!({"type": 4, "data": {"content": crate::sys::secrets::mask(&reply), "flags": 64}}),
+                        super::private_response(Some(
+                            crate::sys::secrets::mask(&reply).into_owned(),
+                        )),
                         deadline,
                     )
                     .await
@@ -1982,13 +1965,13 @@ impl<T: Runtime> Intake<T> {
     }
 
     async fn handle(self: &Arc<Self>, row: &QueueRow) -> Result<Step, String> {
-        let (inbound, read_at) = match self.pipeline.core.prepare_inbound(row).await? {
+        let (inbound, read_at) = match self.pipeline.prepare_inbound(row).await? {
             std::ops::ControlFlow::Break(step) => return Ok(step),
             std::ops::ControlFlow::Continue(ready) => ready,
         };
         // An answer to an open question goes there first (DISC-IN req. 40; DISC-OUT req. 71).
         if self.answer_by_text(row, &inbound).await {
-            self.pipeline.core.taken(row).await?;
+            self.pipeline.taken(row).await?;
             return Ok(Step::Done);
         }
         // A configured work session can claim any snowflake. Only Discord's watch
@@ -2001,7 +1984,6 @@ impl<T: Runtime> Intake<T> {
             };
         let step = self
             .pipeline
-            .core
             .hand_off(row, &inbound, read_at, source)
             .await?;
         if let Step::OwnerInterval { previous_ms, at_ms } = step
@@ -2021,25 +2003,25 @@ async fn register_commands(rest: Arc<Rest>, application: Snowflake) {
         (
             superkit,
             json!({
-                "type": 1,
+                "type": CommandType::ChatInput,
                 "name": superkit,
-                "description": "Change Superkit for new Cataly-hosted sessions",
-                "contexts": [0, 1],
+                "description": "Check or change Superkit for new Cataly-hosted sessions",
+                "contexts": [InteractionContextType::Guild, InteractionContextType::BotDm],
                 "options": [{
-                    "type": 3,
+                    "type": CommandOptionType::String,
                     "name": "setting",
-                    "description": "Turn Superkit on or off",
-                    "choices": [{"name": "on", "value": "on"}, {"name": "off", "value": "off"}]
+                    "description": "Check the Superkit setting or turn it on or off",
+                    "choices": [{"name": "on", "value": "on"}, {"name": "off", "value": "off"}, {"name": "status", "value": "status"}]
                 }]
             }),
         ),
         (
             work_resume,
             json!({
-                "type": 1,
+                "type": CommandType::ChatInput,
                 "name": work_resume,
                 "description": "Resume the paused Tern goal in this work thread",
-                "contexts": [0]
+                "contexts": [InteractionContextType::Guild]
             }),
         ),
     ] {
@@ -2062,15 +2044,15 @@ async fn register_commands(rest: Arc<Rest>, application: Snowflake) {
     }
 }
 
-async fn gateway_url(rest: &Rest, settings: &DiscordSettings) -> Result<WsUrl, Stop> {
+async fn gateway_url(rest: &Rest, settings: &DiscordSettings) -> Result<Base, Stop> {
     if settings.api_base.is_none() {
-        return WsUrl::parse("wss://gateway.discord.gg").map_err(Stop::Fatal);
+        return Base::socket("wss://gateway.discord.gg").map_err(Stop::Fatal);
     }
     let url = rest
         .gateway_url()
         .await
         .map_err(|e| rest_stop("reading the Gateway URL", &e))?;
-    WsUrl::parse(&url).map_err(Stop::Fatal)
+    Base::socket(&url).map_err(Stop::Fatal)
 }
 
 /// The bot account and application checks (DISC-IN req. 1-2; DISC-OUT req. 68): the bot ID, the
@@ -2094,7 +2076,10 @@ async fn account(rest: &Rest, owners: &[Snowflake]) -> Result<(Snowflake, Snowfl
         .await
         .map_err(|e| rest_stop("reading the application", &e))?;
     let flags = app.get("flags").and_then(Value::as_u64).unwrap_or(0);
-    if flags & ((1 << 18) | (1 << 19)) == 0 {
+    if !ApplicationFlags::from_bits_retain(flags).intersects(
+        ApplicationFlags::GATEWAY_MESSAGE_CONTENT
+            | ApplicationFlags::GATEWAY_MESSAGE_CONTENT_LIMITED,
+    ) {
         return Err(Stop::Fatal(
             "enable Message Content Intent for the bot in the Discord Developer Portal".into(),
         ));
@@ -2131,9 +2116,10 @@ impl<T: Runtime> Handler for Arc<Intake<T>> {
             h.reason = None;
         });
         log::info("Discord Gateway ready", &[("resumed", &resumed)]);
-        if let Ok(bot) = self.bot.to_string().parse::<u64>() {
-            self.tap_seen(Seen::Up { bot, resumed });
-        }
+        self.tap_seen(Seen::Up {
+            bot: self.bot.0.get(),
+            resumed,
+        });
         self.wake.notify_one();
     }
 
@@ -2203,7 +2189,7 @@ fn typing_wait(
 /// the Gateway, which paces what it shows ([`gateway::PRESENCE_GAP`]). It is compared by state,
 /// so a round that finds the same state builds and publishes nothing.
 struct Presence {
-    shown: watch::Sender<Value>,
+    shown: watch::Sender<UpdatePresence>,
     state: (LeadState, Language),
 }
 
@@ -2216,7 +2202,7 @@ impl Presence {
     }
 
     /// What the Gateway shows, following each change.
-    fn follow(&self) -> watch::Receiver<Value> {
+    fn follow(&self) -> watch::Receiver<UpdatePresence> {
         self.shown.subscribe()
     }
 
@@ -2242,19 +2228,19 @@ mod tests {
         presence.show(LeadState::Idle, ko);
         assert!(!seen.has_changed().unwrap(), "the same state sends nothing");
         presence.show(LeadState::Working, ko);
-        let now = seen.borrow_and_update().clone();
+        let now = json!(seen.borrow_and_update().d);
         assert_eq!(now["status"], "online");
         assert_eq!(now["activities"][0]["state"], "Cataly: 작업 중");
         presence.show(LeadState::Held, ko);
-        let now = seen.borrow_and_update().clone();
+        let now = json!(seen.borrow_and_update().d);
         assert_eq!(now["status"], "dnd");
         assert_eq!(now["activities"][0]["state"], "Cataly: 보류");
         presence.show(LeadState::Held, Language::English);
         assert_eq!(
-            seen.borrow_and_update()["activities"][0]["state"],
+            json!(seen.borrow_and_update().d)["activities"][0]["state"],
             "Cataly: held"
         );
-        let of = |s| gateway::presence_of(s, ko);
+        let of = |s| json!(gateway::presence_of(s, ko).d);
         assert_eq!(of(LeadState::Asleep)["status"], "idle");
         assert_eq!(of(LeadState::Off)["activities"], serde_json::json!([]));
     }

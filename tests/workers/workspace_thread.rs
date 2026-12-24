@@ -32,18 +32,33 @@ fn admit_owner_request(fake: &FakeDiscord, hub: &TestHub, message: u64, text: &s
     });
 }
 
-fn assert_post_was_recorded(db: &rusqlite::Connection, key: &str) {
-    let posted: Option<i64> = db
-        .query_row(
-            "SELECT json_extract(record, '$.watch.thread_post_ms') FROM lanes WHERE key = ?1",
-            [key],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(
-        posted.is_some(),
-        "confirmed kickoff was not recorded for {key}"
-    );
+/// Until the kickoff is confirmed, alerts go to the home room instead of this thread.
+fn assert_thread_ready_after_restart(
+    hub: &mut TestHub,
+    worker: &WorkerBox,
+    fake: &FakeDiscord,
+    before: &Value,
+    thread: &str,
+) {
+    assert!(hub.stop().success());
+    fs::write(worker.root.join("bin/omp-data/fail"), "AFTER-RESTART").unwrap();
+    start(hub);
+    let key = before["key"].as_str().unwrap();
+    let resumed = running(hub, key);
+    for field in ["session_id", "run_id", "thread"] {
+        assert_eq!(resumed[field], before[field], "{field}");
+    }
+    lane(hub, "send", &json!({"key":key, "text":"AFTER-RESTART"})).unwrap();
+    fake.wait(WAIT, |f| {
+        f.bot_messages(thread)
+            .iter()
+            .any(|m| {
+                m["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("content_filter"))
+            })
+            .then_some(())
+    });
 }
 
 fn retry_after_owner_message_retention(
@@ -163,12 +178,15 @@ fn a_failed_lead_open_keeps_its_original_thread_kickoff_and_owner_admission() {
     let rec = running(&hub, "via-lead");
     workspace_dir(&rec, &worker_lanes(&worker, &hub_id), "via-lead");
     assert_eq!(rec["thread"], json!(format!("discord:{message}")));
-    let thread = fake.bot_messages(&message.to_string());
+    let thread_id = message.to_string();
     let is_kickoff = |m: &Value| m["content"] == "Starting the requested check on box.";
+    let thread = fake.bot_messages(&thread_id);
     assert!(thread.first().is_some_and(is_kickoff), "{thread:?}");
+    drop(bridge);
+    assert_thread_ready_after_restart(&mut hub, &worker, &fake, &rec, &thread_id);
+    let thread = fake.bot_messages(&thread_id);
     let posted = thread.iter().filter(|m| is_kickoff(m)).count();
-    assert_eq!(posted, 1, "the repaired start sends exactly one kickoff");
-    assert_post_was_recorded(&db, "via-lead");
+    assert_eq!(posted, 1, "recovery must not repeat the confirmed kickoff");
     assert!(hub.stop().success());
 }
 
@@ -238,6 +256,7 @@ fn a_repaired_threaded_workspace_keeps_kickoff_first_and_reports_its_model() {
     admit_owner_request(&fake, &hub, message, "Open a lane and check the model.");
     let key = "held-model";
     let mut input = open_input(key);
+    input["request_id"] = json!("repair-threaded-open");
     input["thread_from"] = json!(format!("discord:{CH}/{message}"));
     input["kickoff"] = json!("I opened the requested worker lane.");
     let why = lane(&hub, "open", &input).unwrap_err();
@@ -259,6 +278,9 @@ fn a_repaired_threaded_workspace_keeps_kickoff_first_and_reports_its_model() {
             .contains("empty workspace"),
         "{result}"
     );
+    let replay = lane(&hub, "open", &input).unwrap();
+    assert_eq!(replay["repeat"], true, "{replay}");
+    assert_eq!(replay["outcome"], result["outcome"]);
     // The worker's first reply can arrive before or after the open call returns.
     let thread = hub.until(WAIT, || {
         let thread = fake.bot_messages(&thread_id);

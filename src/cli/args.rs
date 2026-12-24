@@ -25,10 +25,12 @@ pub(crate) const COMMANDS: [Spec; 45] = [
     },
     Spec {
         path: &["work", "model"],
-        args: &["key", "recovery-selector"],
-        flags: &["--json"],
+        args: &["key", "provider/id[:effort]"],
+        flags: &["--now", "--json"],
         values: &["--revision"],
-        summary: "finish an interrupted model change using a selector from cataly status work <key>",
+        summary: "change the model in the same work session. A busy session finishes its turn \
+                  first; --now interrupts it and resumes the work. To recover a change, use a \
+                  recovery selector from cataly status work <key> without --now",
     },
     Spec {
         path: &["work", "answer"],
@@ -530,6 +532,20 @@ fn invocation(words: Vec<String>) -> Result<Invocation, String> {
     {
         return Err(format!("'{}' needs <{missing}>", spec.path.join(" ")));
     }
+    if parsed.is(&["work", "model"])
+        && let Some(selector) = parsed.args.get(1)
+    {
+        if selector.starts_with("recover:") {
+            if crate::host::model::Recovery::parse(selector).is_none() {
+                return Err("use a model recovery selector from cataly status work <key>".into());
+            }
+            if parsed.flag("--now") {
+                return Err("--now cannot be used with a model recovery selector".into());
+            }
+        } else if let Some(error) = crate::lanes::record::model_error(selector) {
+            return Err(error);
+        }
+    }
     Ok(Invocation::Run(parsed))
 }
 
@@ -600,6 +616,29 @@ mod tests {
         let p = run(&["setup", "--voice", "on", "--voice-auto-join", "off"]);
         assert_eq!(p.value("--voice"), Some("on"));
         assert_eq!(p.value("--voice-auto-join"), Some("off"));
+    }
+
+    #[test]
+    fn work_model_accepts_exact_selectors_but_never_interrupts_for_recovery() {
+        let recovery = "recover:0123456789abcdef0123456789abcdef:target";
+        let p = run(&[
+            "work",
+            "model",
+            "build",
+            "provider/id:high",
+            "--revision",
+            "1:2",
+            "--now",
+            "--json",
+        ]);
+        assert!(p.flag("--now") && p.flag("--json"));
+        assert_eq!(p.value("--revision"), Some("1:2"));
+        assert!(!run(&["work", "model", "build", recovery]).flag("--now"));
+        let error = parse(words(&["work", "model", "build", recovery, "--now"])).unwrap_err();
+        assert!(error.contains("--now"), "{error}");
+        for invalid in ["recover:bad/target", "alias", "provider/*"] {
+            assert!(parse(words(&["work", "model", "build", invalid])).is_err());
+        }
     }
 
     #[test]

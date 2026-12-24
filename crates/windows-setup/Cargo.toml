@@ -9,10 +9,12 @@ publish = false
 [lints]
 workspace = true
 
-[target.'cfg(windows)'.dependencies]
-hol-cigar-windows-ipc = { version = "0.9.4", default-features = false }
+[dependencies]
 serde = { version = "1.0.229", default-features = false, features = ["derive", "std"] }
 serde_json = { version = "1.0.154", default-features = false, features = ["std"] }
+
+[target.'cfg(windows)'.dependencies]
+hol-cigar-windows-ipc = { version = "0.9.4", default-features = false }
 sha2 = { version = "0.11.1", default-features = false }
 winsafe = { version = "=0.0.29", default-features = false, features = ["advapi", "gui", "shell"] }
 

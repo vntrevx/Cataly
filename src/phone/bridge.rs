@@ -16,7 +16,6 @@ use tokio::time::{Instant, interval, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
 use super::listen::Stream;
 use super::record::{Record, Who};
@@ -354,32 +353,33 @@ async fn ask_opening(s: &Setup, m: &mut Model) -> Result<(), String> {
     send(m, &open).await
 }
 
+/// The carrier control socket and the model share the hub transport. The media
+/// socket has a one-use URL and must not be sent either provider's key.
+pub(super) fn socket_request(
+    base: &Base,
+    path: &str,
+    key: Option<&str>,
+) -> Result<tokio_tungstenite::tungstenite::handshake::client::Request, String> {
+    let scheme = if base.is_tls() { "wss" } else { "ws" };
+    let mut request = format!("{scheme}://{}{path}", base.authority())
+        .into_client_request()
+        .map_err(|_| "invalid WebSocket URL")?;
+    if let Some(key) = key {
+        let auth = HeaderValue::from_str(&format!("Bearer {key}"))
+            .map_err(|_| "the API key holds characters a header cannot carry")?;
+        request.headers_mut().insert("authorization", auth);
+    }
+    Ok(request)
+}
+
 async fn open_model(s: &Setup) -> Result<Model, String> {
     let base = &s.api_base;
-    let io = http::connect(base.is_tls(), base.host(), base.port()).await?;
-    let scheme = if base.is_tls() { "wss" } else { "ws" };
-    let url = format!(
-        "{scheme}://{}:{}{}/v1/live/sessions",
-        base.host(),
-        base.port(),
-        base.path()
-    );
-    let mut request = url
-        .into_client_request()
-        .map_err(|e| format!("bad GPT-Live URL: {e}"))?;
-    let auth = HeaderValue::from_str(&format!("Bearer {}", s.key))
-        .map_err(|_| "the OpenAI key holds characters a header cannot carry".to_string())?;
-    request.headers_mut().insert("authorization", auth);
-    let config = WebSocketConfig::default()
-        .max_message_size(Some(FRAME_MAX))
-        .max_frame_size(Some(FRAME_MAX));
-    let (mut ws, _) = timeout(
-        HANDSHAKE,
-        tokio_tungstenite::client_async_with_config(request, io, Some(config)),
-    )
-    .await
-    .map_err(|_| "GPT-Live handshake timed out".to_string())?
-    .map_err(|e| format!("GPT-Live handshake failed: {e}"))?;
+    let path = format!("{}/v1/live/sessions", base.path());
+    let request = socket_request(base, &path, Some(&s.key))?;
+    let mut ws = http::upgrade(base, request, FRAME_MAX, |e| {
+        format!("GPT-Live handshake failed: {e}")
+    })
+    .await?;
     send(&mut ws, &session_start(s)).await?;
     Ok(ws)
 }

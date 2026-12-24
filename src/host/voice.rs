@@ -12,7 +12,7 @@ use cataly_voice::{
     VoiceHost,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::{mpsc, watch};
 
 use super::Runtime;
@@ -21,7 +21,7 @@ use super::lead::{Lead, Phase};
 use crate::config::Config;
 use crate::log;
 use crate::relay::discord::{ChannelRef, Rest, Sent, Snowflake};
-use crate::relay::http::{self, Base, Kind, Outcome, Policy, Request};
+use crate::relay::http::{self, Kind, Outcome, Policy, Request};
 use crate::store::Store;
 use crate::store::coord::{CoordDone, CoordWrite};
 use crate::sys::now_ms;
@@ -627,8 +627,7 @@ impl<R: Runtime> VoiceHost for HubVoice<R> {
     }
 
     async fn connect(&self, tls: bool, host: &str, port: u16) -> Result<Box<dyn Io>, String> {
-        let io = http::connect(tls, host, port).await?;
-        Ok(Box::new(io))
+        Ok(http::connect(tls, host, port).await?)
     }
 
     async fn post_json(
@@ -638,19 +637,8 @@ impl<R: Runtime> VoiceHost for HubVoice<R> {
         body: Vec<u8>,
         deadline: Duration,
     ) -> Posted {
-        let split = url
-            .find("://")
-            .map(|i| i + 3)
-            .and_then(|start| url.get(start..).map(|rest| (start, rest)))
-            .map(|(start, rest)| start + rest.find('/').unwrap_or(rest.len()));
-        let (Some(origin), Some(path)) = (
-            split.and_then(|i| url.get(..i)),
-            split.and_then(|i| url.get(i..)),
-        ) else {
-            return Posted::Failed("bad URL".into());
-        };
-        let base = match Base::parse(origin) {
-            Ok(b) => b,
+        let (base, path) = match http::split_url(url) {
+            Ok(parts) => parts,
             Err(e) => return Posted::Failed(e),
         };
         let (Ok(name), Ok(auth)) = (
@@ -661,7 +649,7 @@ impl<R: Runtime> VoiceHost for HubVoice<R> {
         };
         let req = Request {
             method: Method::POST,
-            path,
+            path: &path,
             headers: vec![(name, auth)],
             json: Some(body.into()),
             kind: Kind::Once,
@@ -681,16 +669,10 @@ impl<R: Runtime> VoiceHost for HubVoice<R> {
     }
 
     async fn voice_state(&self, guild: u64, channel: Option<u64>) -> Result<(), String> {
-        let op = json!({"op": 4, "d": {
-            "guild_id": guild.to_string(),
-            "channel_id": channel.map(|c| c.to_string()),
-            "self_mute": false,
-            "self_deaf": false,
-        }});
         let revoked: Option<futures_util::future::BoxFuture<'static, ()>> = channel
             .and_then(|_| self.codex_call.clone())
             .map(|call| Box::pin(async move { call.revoked().await }) as _);
-        let op = crate::relay::discord::gateway::QueuedOp { frame: op, revoked };
+        let op = crate::relay::discord::gateway::QueuedOp::voice(guild, channel, revoked)?;
         let send = tokio::time::timeout(Duration::from_secs(3), self.ops.send(op));
         let outcome = if let (Some(call), Some(_)) = (&self.codex_call, channel) {
             tokio::select! {

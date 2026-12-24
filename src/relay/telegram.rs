@@ -18,17 +18,25 @@
 //!   owner's DM, the configured group and topic or a listed chat. An uncertain part is never sent
 //!   again.
 
+use std::borrow::Cow;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hyper::Method;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use std::sync::Arc;
+use serde_json::value::RawValue;
+use telers_methods::base::Response;
+use telers_methods::types::{MessageId, ReactionType, ReactionTypeEmoji};
+use telers_methods::{
+    GetChat, GetMe, GetMyName, GetUpdates, GetWebhookInfo, SetMessageReaction, SetMyName,
+    TelegramMethod,
+};
+use telers_types::enums::{ChatType, ParseMode, UpdateType};
 use tokio::sync::watch;
 
-use super::http::{self, Base, Kind, Outcome, Policy, Request};
+use super::http::{self, ApiError, Base, Kind, Policy, Request};
 use super::intake::{self, Env, Round, Shared, Stop};
-use super::superkit::Command;
 use super::text::{self, Checks};
 use super::{Facts, Inbound, PartOutcome, Relay};
 use crate::config::Config;
@@ -45,37 +53,18 @@ pub(crate) const NAME: &str = "telegram";
 pub(crate) const API: &str = "https://api.telegram.org";
 /// Telegram's text limit in UTF-16 units (TELE req. 30).
 pub(crate) const LIMIT: usize = 4096;
-const POLL_WAIT: Duration = Duration::from_secs(25);
+const POLL_SECONDS: u32 = 25;
+const POLL_WAIT: Duration = Duration::from_secs(POLL_SECONDS as u64);
 const CONFLICT_RETRY: Duration = Duration::from_secs(30);
 const SAVE_RETRY: Duration = Duration::from_secs(60);
 const BACKOFF_FIRST: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 const OFFSET_VALID_MS: i64 = 24 * 3600 * 1000;
-const GUARD_MAX: usize = 100;
-const BATCH_MAX: usize = 100;
+const BATCH_MAX: u8 = 100;
 /// Largest safe JSON integer.
 const SAFE_MAX: i64 = (1 << 53) - 1;
 const PROFILE_TIMEOUT: Duration = Duration::from_secs(5);
 const PRODUCT: &str = "Cataly";
-
-/// A Bot API failure. Never carries the token.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ApiError {
-    pub(crate) status: Option<u16>,
-    pub(crate) why: String,
-    pub(crate) retry_after: Option<Duration>,
-    /// The call may have taken effect.
-    pub(crate) uncertain: bool,
-}
-
-impl std::fmt::Display for ApiError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.status {
-            Some(s) => write!(f, "HTTP {s}: {}", self.why),
-            None => f.write_str(&self.why),
-        }
-    }
-}
 
 /// A Bot API client for one token.
 pub(crate) struct Api {
@@ -103,15 +92,38 @@ fn valid_token(token: &str) -> bool {
     })
 }
 
+// Use the SDK envelope with serde_json's normal limits and end-of-input check. Telers'
+// build_response disables the depth limit and traces the entire (private) body on errors.
+fn result<'a, T: Deserialize<'a>>(resp: &'a http::Response, kind: Kind) -> Result<T, ApiError> {
+    let unreadable = || ApiError::unreadable("unreadable answer", Some(resp.status), kind);
+    let answer: Response<T> = serde_json::from_slice(&resp.body).map_err(|_| unreadable())?;
+    if answer.ok {
+        return answer.result.ok_or_else(unreadable);
+    }
+    // Some gateways return a Bot API error inside HTTP 200. A read can honor that
+    // deadline/conflict, but an ambiguous write must never trigger a second send.
+    if kind == Kind::Read
+        && let Some(code) = answer.error_code.and_then(|c| u16::try_from(c).ok())
+    {
+        return Err(ApiError {
+            status: Some(code),
+            retry_after: answer
+                .parameters
+                .and_then(|p| u64::try_from(p.retry_after?).ok())
+                .map(Duration::from_secs),
+            ..ApiError::refused("Telegram refused the request")
+        });
+    }
+    Err(unreadable())
+}
+
 impl Api {
-    pub(crate) fn new(base: Base, token: &str) -> Result<Self, String> {
-        if !valid_token(token) {
+    pub(crate) fn new(base: Base, token: impl Into<String>) -> Result<Self, String> {
+        let token = token.into();
+        if !valid_token(&token) {
             return Err("the Telegram token file does not hold a bot token".into());
         }
-        Ok(Self {
-            base,
-            token: token.to_string(),
-        })
+        Ok(Self { base, token })
     }
 
     /// The client for the current config's token file.
@@ -129,74 +141,46 @@ impl Api {
             Some(b) => b.clone(),
             None => Base::parse(API)?,
         };
-        Self::new(base, &token)
+        Self::new(base, token)
     }
 
-    async fn call(
+    async fn request(
         &self,
         method: &str,
-        body: &Value,
+        body: serde_json::Result<Vec<u8>>,
         kind: Kind,
         policy: Policy,
-    ) -> Result<Value, ApiError> {
+    ) -> Result<http::Response, ApiError> {
+        let body = body.map_err(|e| ApiError::refused(format!("cannot encode {method}: {e}")))?;
         let path = format!("/bot{}/{method}", self.token);
         let req = Request {
             method: Method::POST,
             path: &path,
             headers: Vec::new(),
-            json: Some(body.to_string().into_bytes().into()),
+            json: Some(body.into()),
             kind,
         };
-        let error = |status, why: String, uncertain| ApiError {
-            status,
-            why,
-            retry_after: None,
-            uncertain,
-        };
-        match http::call(&self.base, &req, policy, |_| {}).await {
-            Outcome::Done(resp) => {
-                let v: Option<Value> = serde_json::from_slice(&resp.body).ok();
-                match v {
-                    Some(v) if v.get("ok") == Some(&Value::Bool(true)) => {
-                        Ok(v.get("result").cloned().unwrap_or(Value::Null))
-                    }
-                    // A 2xx whose body cannot be read: a write may have happened (MSG req. 12).
-                    _ => Err(error(
-                        Some(resp.status),
-                        "unreadable answer".into(),
-                        kind != Kind::Read,
-                    )),
-                }
-            }
-            Outcome::Rejected(resp) => {
-                let v: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
-                let why = v
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("refused")
-                    .chars()
-                    .take(300)
-                    .collect();
-                Err(ApiError {
-                    retry_after: resp.retry_after(),
-                    ..error(Some(resp.status), why, false)
-                })
-            }
-            Outcome::RateLimited(d) => Err(ApiError {
-                retry_after: Some(d),
-                ..error(Some(429), "rate limited".into(), false)
-            }),
-            Outcome::Uncertain(why) => Err(error(None, why, kind != Kind::Read)),
-            Outcome::Failed(why) => Err(error(None, why, false)),
-        }
+        http::chat(&self.base, &req, policy).await
     }
 
-    async fn read(&self, method: &str, body: &Value) -> Result<Value, ApiError> {
-        self.call(method, body, Kind::Read, Policy::CHAT).await
+    fn call<M: TelegramMethod>(
+        &self,
+        method: M,
+        kind: Kind,
+    ) -> impl Future<Output = Result<M::Return, ApiError>> {
+        self.project(method, kind)
     }
 
-    async fn write(&self, method: &str, body: &Value) -> Result<Value, ApiError> {
-        self.call(method, body, Kind::Once, Policy::CHAT).await
+    // Release the SDK payload before waiting for the network.
+    fn project<T: DeserializeOwned>(
+        &self,
+        method: impl TelegramMethod,
+        kind: Kind,
+    ) -> impl Future<Output = Result<T, ApiError>> {
+        let request = method.build_request();
+        let body = serde_json::to_vec(&request.data);
+        let response = self.request(request.method_name, body, kind, Policy::CHAT);
+        async move { result(&response.await?, kind) }
     }
 
     /// Sends one part as Telegram HTML (TELE req. 30), as plain text when nothing would show
@@ -209,54 +193,57 @@ impl Api {
         reply_to: Option<i64>,
         text: &str,
     ) -> Result<i64, ApiError> {
-        if let Some(html) = text::telegram_html(text) {
-            match self.send_message(chat, topic, reply_to, &html, true).await {
-                Err(e) if e.status == Some(400) && e.why.contains("can't parse entities") => {
-                    log::warn(
-                        "Telegram refused the formatting; the part goes as plain text",
-                        &[("error", &e)],
-                    );
-                }
-                sent => return sent,
-            }
+        // Borrow the part; Telers' full SendMessage owns the text and brings in
+        // recursive rich text and keyboards even for a simple reply.
+        #[derive(Serialize)]
+        struct Reply {
+            message_id: i64,
+            allow_sending_without_reply: bool,
         }
-        self.send_message(chat, topic, reply_to, text, false).await
-    }
-
-    async fn send_message(
-        &self,
-        chat: i64,
-        topic: Option<i64>,
-        reply_to: Option<i64>,
-        text: &str,
-        html: bool,
-    ) -> Result<i64, ApiError> {
-        let mut body = json!({"chat_id": chat, "text": text});
-        if let Some(map) = body.as_object_mut() {
-            // General (topic 1) takes no thread ID.
-            if let Some(t) = topic.filter(|t| *t > 1) {
-                map.insert("message_thread_id".into(), json!(t));
-            }
-            if let Some(m) = reply_to {
-                map.insert(
-                    "reply_parameters".into(),
-                    json!({"message_id": m, "allow_sending_without_reply": false}),
+        #[derive(Serialize)]
+        struct Part<'a> {
+            chat_id: i64,
+            text: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            message_thread_id: Option<i64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            reply_parameters: Option<Reply>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            parse_mode: Option<ParseMode>,
+        }
+        let html = text::telegram_html(text);
+        let send = |formatted: Option<&str>| {
+            let part = Part {
+                chat_id: chat,
+                text: formatted.unwrap_or(text),
+                message_thread_id: topic.filter(|t| *t > 1),
+                reply_parameters: reply_to.map(|message_id| Reply {
+                    message_id,
+                    allow_sending_without_reply: false,
+                }),
+                parse_mode: formatted.map(|_| ParseMode::HTML),
+            };
+            let body = serde_json::to_vec(&part);
+            self.request("sendMessage", body, Kind::Once, Policy::CHAT)
+        };
+        let response = match send(html.as_deref()).await {
+            Err(e)
+                if html.is_some()
+                    && e.status == Some(400)
+                    && e.why.contains("can't parse entities") =>
+            {
+                log::warn(
+                    "Telegram refused the formatting; the part goes as plain text",
+                    &[("error", &e)],
                 );
+                send(None).await?
             }
-            if html {
-                map.insert("parse_mode".into(), json!("HTML"));
-            }
-        }
-        let v = self.write("sendMessage", &body).await?;
-        v.get("message_id")
-            .and_then(Value::as_i64)
-            .filter(|id| *id > 0)
-            .ok_or_else(|| ApiError {
-                status: None,
-                why: "the answer named no message ID".into(),
-                retry_after: None,
-                uncertain: true,
-            })
+            outcome => outcome?,
+        };
+        let MessageId { message_id } = result(&response, Kind::Once)?;
+        (message_id > 0)
+            .then_some(message_id)
+            .ok_or_else(|| ApiError::unreadable("the answer named no message ID", None, Kind::Once))
     }
 }
 
@@ -279,15 +266,20 @@ impl Scope {
         })
     }
 
+    fn in_group(&self, chat: i64, topic: Option<i64>) -> bool {
+        self.group == Some(chat) && self.topic.is_none_or(|t| t == topic.unwrap_or(1))
+    }
+
     /// Refuses a destination outside the owner's DM, the configured group and topic and the listed
     /// chats, before any request.
     pub(crate) fn check(&self, chat: i64, topic: Option<i64>) -> Result<(), String> {
         if topic.is_some_and(|t| t < 1) {
             return Err("a topic must be a positive number".into());
         }
-        let in_group = Some(chat) == self.group
-            && (self.topic.is_none() || topic.unwrap_or(1) == self.topic.unwrap_or(1));
-        if (chat == self.owner && topic.is_none()) || in_group || self.chats.contains(&chat) {
+        if (chat == self.owner && topic.is_none())
+            || self.in_group(chat, topic)
+            || self.chats.contains(&chat)
+        {
             Ok(())
         } else {
             Err(format!(
@@ -369,69 +361,29 @@ impl TelegramRelay {
         }
         let (chat, _) = room_of(room).ok_or("bad room")?;
         let id = message_id(message).ok_or("bad message")?;
-        let body = json!({"chat_id": chat, "message_id": id,
-            "reaction": [{"type": "emoji", "emoji": emoji}]});
+        let reaction = SetMessageReaction::new(chat, id)
+            .reaction(ReactionType::Emoji(ReactionTypeEmoji::new(emoji)));
         self.api
-            .call("setMessageReaction", &body, Kind::Idempotent, Policy::CHAT)
+            .call(reaction, Kind::Idempotent)
             .await
-            .map(drop)
+            .map(|_| ())
             .map_err(|e| e.to_string())
     }
 }
 
 impl Relay for TelegramRelay {
     const NAME: &'static str = NAME;
-    const REPEATABLE: bool = false;
-    const LIVE_ONCE: bool = false;
 
     fn parts(&self, answer: &str) -> Result<Vec<text::SplitPart>, String> {
         text::answer_parts(answer, &self.checks, LIMIT)
     }
 
-    fn nonce(&self, room: &str, source: &str, index: usize) -> String {
-        format!("{room}/{source}/{index}")
-    }
-
     fn normalise(&self, row: &QueueRow) -> Result<Inbound, String> {
-        let raw: Value = serde_json::from_str(&row.raw).map_err(|e| e.to_string())?;
-        normalise(&raw, row, self.scope.owner)
+        normalise(row, self.scope.owner)
     }
 
-    fn superkit_command(&self, row: &QueueRow, inbound: &Inbound) -> Option<Command> {
-        Command::message(
-            self.control_text(row, &inbound.text)?,
-            self.username.as_deref(),
-        )
-    }
-
-    fn control_text<'a>(&self, row: &QueueRow, text: &'a str) -> Option<&'a str> {
-        let raw: Value = serde_json::from_str(&row.raw).ok()?;
-        let message = raw.get("message")?;
-        let entities = if str_of(message, "text").is_some() {
-            "entities"
-        } else {
-            "caption_entities"
-        };
-        // Telegram strips the markup from the text. Keep examples intact for conversation, but
-        // neither quotations nor code are standalone controls or citable owner instructions.
-        let example = message
-            .get(entities)
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .any(|e| {
-                matches!(
-                    str_of(e, "type"),
-                    Some("blockquote" | "expandable_blockquote" | "code" | "pre")
-                )
-            });
-        (!example).then_some(text)
-    }
-
-    /// The message's `date` (an edit keeps it; its `edit_date` is the edit's).
-    fn sent_ms(&self, row: &QueueRow) -> Option<i64> {
-        let raw: Value = serde_json::from_str(&row.raw).ok()?;
-        raw.get("message")?.get("date")?.as_i64()?.checked_mul(1000)
+    fn bot_username(&self) -> Option<&str> {
+        self.username.as_deref()
     }
 
     async fn post(
@@ -469,10 +421,6 @@ impl Relay for TelegramRelay {
         self.react(room, message, "\u{1F44C}").await
     }
 
-    fn typing(&self, _room: &str) -> impl Future<Output = Result<(), String>> + Send {
-        std::future::ready(Err("Telegram shows no typing for answers".into()))
-    }
-
     async fn facts(&self, room: &str) -> Result<Facts, String> {
         let (chat, topic) = room_of(room).ok_or("bad room")?;
         if let Some(t) = topic {
@@ -486,175 +434,251 @@ impl Relay for TelegramRelay {
                 dm: false,
             });
         }
-        let v = self
+        let info: ChatInfo = self
             .api
-            .read("getChat", &json!({"chat_id": chat}))
+            .project(GetChat::new(chat), Kind::Read)
             .await
             .map_err(|e| e.to_string())?;
         Ok(Facts {
-            name: v.get("title").and_then(Value::as_str).map(str::to_string),
-            topic: v
-                .get("description")
-                .and_then(Value::as_str)
-                .filter(|d| !d.trim().is_empty())
-                .map(str::to_string),
-            dm: v.get("type").and_then(Value::as_str) == Some("private"),
+            name: info.title,
+            topic: info.description.filter(|d| !d.trim().is_empty()),
+            dm: matches!(info.r#type.parse(), Ok(ChatType::Private)),
         })
     }
 }
 
-/// The first attachment (TELE req. 27): its kind, file handle and size; nothing is downloaded.
-fn attachment(m: &Value) -> Option<String> {
-    for kind in [
-        "voice",
-        "audio",
-        "video",
-        "video_note",
-        "animation",
-        "document",
-    ] {
-        if let Some(f) = m.get(kind) {
-            return Some(file_line(kind, f));
+#[derive(Deserialize)]
+struct ChatInfo {
+    r#type: String,
+    title: Option<String>,
+    description: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Chat<'a> {
+    id: i64,
+    #[serde(borrow)]
+    r#type: Cow<'a, str>,
+    is_forum: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct Author {
+    id: i64,
+    is_bot: bool,
+}
+
+// Telers' untagged Update/Message picks one content variant (losing e.g.
+// text alongside a partial photo), recursively decodes replies, and falls
+// back to an owned JSON tree. Keep the original update body for admission.
+#[derive(Deserialize)]
+struct PollItem<'a> {
+    update_id: i64,
+    #[serde(borrow)]
+    message: Option<&'a RawValue>,
+    edited_message: Option<&'a RawValue>,
+}
+
+// The gate and the durable queue share one projection. Decode only the
+// selected words, reply, entities and attachment when draining the queue.
+#[derive(Deserialize)]
+struct Incoming<'a> {
+    message_id: i64,
+    #[serde(borrow)]
+    chat: Chat<'a>,
+    from: Option<Author>,
+    date: Option<i64>,
+    edit_date: Option<i64>,
+    message_thread_id: Option<i64>,
+    is_topic_message: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    location: bool,
+    text: Option<&'a RawValue>,
+    caption: Option<&'a RawValue>,
+    #[serde(default, deserialize_with = "present")]
+    forward_origin: bool,
+    reply_to_message: Option<&'a RawValue>,
+    entities: Option<&'a RawValue>,
+    caption_entities: Option<&'a RawValue>,
+    voice: Option<&'a RawValue>,
+    audio: Option<&'a RawValue>,
+    video: Option<&'a RawValue>,
+    video_note: Option<&'a RawValue>,
+    animation: Option<&'a RawValue>,
+    document: Option<&'a RawValue>,
+    photo: Option<&'a RawValue>,
+    sticker: Option<&'a RawValue>,
+}
+
+// Even an opaque or null forward marker disqualifies owner controls.
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    IgnoredAny::deserialize(d).map(|_| true)
+}
+
+impl Incoming<'_> {
+    fn owner_wrote(&self, owner: i64) -> bool {
+        self.from
+            .as_ref()
+            .is_some_and(|from| !from.is_bot && from.id == owner)
+    }
+
+    // Outside a marked topic, a reply's thread ID is not a topic. General is 1.
+    fn topic(&self) -> Option<i64> {
+        if self.is_topic_message == Some(true) {
+            return self.message_thread_id;
         }
+        (self.chat.is_forum == Some(true)).then_some(1)
     }
-    let photo = m.get("photo").and_then(Value::as_array).and_then(|photo| {
-        photo.iter().max_by_key(|p| {
-            p.get("width").and_then(Value::as_i64).unwrap_or(0)
-                * p.get("height").and_then(Value::as_i64).unwrap_or(0)
+
+    /// First attachment only (TELE req. 27). Older files can lack the
+    /// `file_unique_id` required by `File` and `PhotoSize`. Never download anything.
+    fn attachment(&self) -> Option<String> {
+        #[derive(Deserialize, Default)]
+        struct Attachment<'a> {
+            #[serde(borrow, default)]
+            file_id: Cow<'a, str>,
+            file_size: Option<i64>,
+            width: Option<i64>,
+            height: Option<i64>,
+        }
+        let describe = |kind: &str, file: Attachment<'_>| {
+            let id: &str = &file.file_id;
+            let id = if id.is_empty() { "?" } else { id };
+            match file.file_size {
+                Some(size) => format!("{kind} {id} ({size} bytes)"),
+                None => format!("{kind} {id}"),
+            }
+        };
+        for (kind, raw) in [
+            ("voice", self.voice),
+            ("audio", self.audio),
+            ("video", self.video),
+            ("video_note", self.video_note),
+            ("animation", self.animation),
+            ("document", self.document),
+            ("photo", self.photo),
+            ("sticker", self.sticker),
+        ] {
+            let Some(raw) = raw else { continue };
+            if kind != "photo" {
+                let file = serde_json::from_str(raw.get()).unwrap_or_default();
+                return Some(describe(kind, file));
+            }
+            if let Ok(photos) = serde_json::from_str::<Vec<Attachment<'_>>>(raw.get())
+                && let Some(largest) = photos.into_iter().max_by_key(|p| {
+                    i128::from(p.width.unwrap_or(0)) * i128::from(p.height.unwrap_or(0))
+                })
+            {
+                return Some(describe(kind, largest));
+            }
+        }
+        None
+    }
+}
+
+// Telegram strips the markup. A quote or code example is never an owner
+// instruction, including on older payloads without entity offsets.
+fn example(raw: &RawValue) -> bool {
+    #[derive(Deserialize)]
+    struct Entity<'a> {
+        #[serde(borrow)]
+        r#type: Cow<'a, str>,
+    }
+    serde_json::from_str::<Vec<Entity<'_>>>(raw.get())
+        .ok()
+        .is_none_or(|entities| {
+            entities.iter().any(|e| {
+                matches!(
+                    e.r#type.as_ref(),
+                    "blockquote" | "expandable_blockquote" | "code" | "pre"
+                )
+            })
         })
-    });
-    if let Some(largest) = photo {
-        return Some(file_line("photo", largest));
-    }
-    m.get("sticker").map(|f| file_line("sticker", f))
-}
-
-fn file_line(kind: &str, f: &Value) -> String {
-    let id = f.get("file_id").and_then(Value::as_str).unwrap_or("?");
-    match f.get("file_size").and_then(Value::as_i64) {
-        Some(size) => format!("{kind} {id} ({size} bytes)"),
-        None => format!("{kind} {id}"),
-    }
-}
-
-fn str_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
-    v.get(key).and_then(Value::as_str)
-}
-
-/// The topic of a message (TELE req. 25): its thread ID when Telegram marks it a topic message;
-/// otherwise General (1) in a forum, none elsewhere.
-fn topic_of(m: &Value) -> Option<i64> {
-    let forum = m
-        .get("chat")
-        .and_then(|c| c.get("is_forum"))
-        .and_then(Value::as_bool)
-        == Some(true);
-    if m.get("is_topic_message").and_then(Value::as_bool) == Some(true) {
-        return m.get("message_thread_id").and_then(Value::as_i64);
-    }
-    forum.then_some(1)
 }
 
 /// The queued owner message as the shared event (TELE req. 26-27; MSG-01).
-fn normalise(raw: &Value, row: &QueueRow, owner: i64) -> Result<Inbound, String> {
-    let m = raw.get("message").ok_or("no message")?;
-    let edit = raw.get("kind").and_then(Value::as_str) == Some("edit")
-        || m.get("edit_date").is_some_and(|date| !date.is_null());
-    let id = m
-        .get("message_id")
-        .and_then(Value::as_i64)
-        .ok_or("the message has no ID")?;
-    let topic = topic_of(m);
+fn normalise(row: &QueueRow, owner: i64) -> Result<Inbound, String> {
+    #[derive(Deserialize)]
+    struct Queued<'a> {
+        kind: Option<&'a str>,
+        #[serde(borrow)]
+        message: Incoming<'a>,
+    }
+    #[derive(Deserialize)]
+    struct Reply {
+        message_id: i64,
+        text: Option<String>,
+        caption: Option<String>,
+    }
+    let Queued { kind, message: m } =
+        serde_json::from_str(&row.raw).map_err(|_| "unreadable Telegram message")?;
+    let edit = kind == Some("edit") || m.edit_date.is_some();
+    let id = m.message_id;
     let mut data = Vec::new();
     // A reply to the topic's own root is no reply (TELE req. 26).
     let reply_to = m
-        .get("reply_to_message")
-        .filter(|r| r.get("message_id").and_then(Value::as_i64) != topic.filter(|t| *t > 1))
-        .and_then(|r| {
-            let rid = r.get("message_id").and_then(Value::as_i64)?;
-            let quoted = str_of(r, "text")
-                .or_else(|| str_of(r, "caption"))
-                .unwrap_or("");
-            let cut: String = quoted.chars().take(300).collect();
-            data.push(format!("replying to message {rid}: {cut}"));
-            Some(rid.to_string())
+        .reply_to_message
+        .and_then(|r| serde_json::from_str::<Reply>(r.get()).ok())
+        .filter(|r| Some(r.message_id) != m.topic().filter(|t| *t > 1))
+        .map(|r| {
+            let quoted = r.text.or(r.caption).unwrap_or_default();
+            data.push(format!(
+                "replying to message {}: {quoted:.300}",
+                r.message_id
+            ));
+            r.message_id.to_string()
         });
-    let own = str_of(m, "text")
-        .or_else(|| str_of(m, "caption"))
-        .unwrap_or("")
-        .to_string();
-    let forwarded = m.get("forward_origin").is_some();
-    let text = if forwarded {
-        data.push(format!("a forwarded message: {own}"));
-        String::new()
-    } else {
-        own
+    let attachments: Vec<String> = m.attachment().into_iter().collect();
+    let (words, entities) = match m.text {
+        Some(text) => (Some(text), m.entities),
+        None => (m.caption, m.caption_entities),
     };
+    let mut text: String = match words {
+        Some(raw) => serde_json::from_str(raw.get()).map_err(|_| "unreadable Telegram text")?,
+        None => String::new(),
+    };
+    if m.forward_origin {
+        text.insert_str(0, "a forwarded message: ");
+        data.push(std::mem::take(&mut text));
+    }
     if edit {
         data.push(format!("this edits the owner's earlier message {id}"));
     }
-    let attachments: Vec<String> = attachment(m).into_iter().collect();
-    let plain = reply_to.is_none() && !forwarded && attachments.is_empty();
+    let plain = reply_to.is_none() && !m.forward_origin && attachments.is_empty();
     let stable = format!("{}|{}|{:?}", row.message, text, attachments);
     Ok(Inbound {
         room: row.room.clone(),
         parent: row.parent.clone(),
         message: row.message.clone(),
         seq: row.seq,
+        sent_ms: m.date.and_then(|s| s.checked_mul(1000)),
         reply_to,
         text,
+        control_start: (!m.forward_origin && !entities.is_some_and(example)).then_some(0),
         data,
         attachments,
         plain,
-        authenticated_owner: owner_wrote(m, owner),
+        authenticated_owner: m.owner_wrote(owner),
         edited: edit,
         stable,
     })
 }
 
-/// What the gate does with one update's message (TELE req. 24, 28).
-#[derive(Debug, PartialEq, Eq)]
-enum Gate {
-    /// The owner's, in scope: room, parent.
-    Owner(String, Option<String>),
-    Drop,
-}
-
-fn owner_wrote(m: &Value, owner: i64) -> bool {
-    let from = m.get("from");
-    let is_bot = from.and_then(|f| f.get("is_bot")).and_then(Value::as_bool) != Some(false);
-    let sender = from.and_then(|f| f.get("id")).and_then(Value::as_i64);
-    !is_bot && sender == Some(owner)
-}
-
-fn gate(m: &Value, edit: bool, scope: &Scope) -> Gate {
-    if !owner_wrote(m, scope.owner) {
-        return Gate::Drop;
+/// Room and parent for an in-scope owner message, excluding live-location refreshes.
+fn gate(m: &Incoming<'_>, edit: bool, scope: &Scope) -> Option<(String, Option<String>)> {
+    let live = edit && m.location && m.text.is_none() && m.caption.is_none();
+    if live || !m.owner_wrote(scope.owner) {
+        return None;
     }
-    // A live location's refresh is an edit with a location and no words.
-    if edit
-        && m.get("location").is_some()
-        && str_of(m, "text").is_none()
-        && str_of(m, "caption").is_none()
-    {
-        return Gate::Drop;
-    }
-    let chat = m.get("chat");
-    let chat_id = chat.and_then(|c| c.get("id")).and_then(Value::as_i64);
-    let kind = chat.and_then(|c| c.get("type")).and_then(Value::as_str);
-    match (kind, chat_id) {
-        (Some("private"), Some(id)) if id == scope.owner => Gate::Owner(id.to_string(), None),
-        (Some("group" | "supergroup"), Some(id)) if Some(id) == scope.group => {
-            let topic = topic_of(m);
-            if scope.topic.is_some() && topic.unwrap_or(1) != scope.topic.unwrap_or(1) {
-                return Gate::Drop;
-            }
-            match topic {
-                Some(t) => Gate::Owner(format!("{id}:{t}"), Some(id.to_string())),
-                None => Gate::Owner(id.to_string(), None),
-            }
-        }
-        _ => Gate::Drop,
+    let id = m.chat.id;
+    let topic = m.topic();
+    match m.chat.r#type.parse().ok()? {
+        ChatType::Private if id == scope.owner => Some((id.to_string(), None)),
+        ChatType::Group | ChatType::Supergroup if scope.in_group(id, topic) => Some(match topic {
+            Some(t) => (format!("{id}:{t}"), Some(id.to_string())),
+            None => (id.to_string(), None),
+        }),
+        _ => None,
     }
 }
 
@@ -751,34 +775,39 @@ async fn start<T: Runtime>(
 
 /// The start-up checks (TELE req. 16): a bot with a positive ID and no webhook.
 async fn identity(api: &Api) -> Result<(i64, Option<String>), Stop> {
+    #[derive(Deserialize)]
+    struct Identity {
+        id: i64,
+        is_bot: bool,
+        username: Option<String>,
+    }
+    #[derive(Deserialize)]
+    struct Webhook {
+        url: String,
+    }
     let stop = |what: &str, e: &ApiError| match e.status {
         Some(401 | 404) => Stop::Fatal(format!("{what}: the bot token was refused")),
         Some(s) if (400..500).contains(&s) && s != 429 => Stop::Fatal(format!("{what}: {e}")),
         _ => Stop::Retry(format!("{what}: {e}")),
     };
-    let me = api
-        .read("getMe", &json!({}))
+    let me: Identity = api
+        .project(GetMe::new(), Kind::Read)
         .await
         .map_err(|e| stop("reading the bot", &e))?;
-    let id = me.get("id").and_then(Value::as_i64).filter(|id| *id > 0);
-    let Some(id) = id.filter(|_| me.get("is_bot").and_then(Value::as_bool) == Some(true)) else {
+    if !me.is_bot || me.id <= 0 {
         return Err(Stop::Fatal("the token does not belong to a bot".into()));
-    };
-    let hook = api
-        .read("getWebhookInfo", &json!({}))
+    }
+    let hook: Webhook = api
+        .project(GetWebhookInfo::new(), Kind::Read)
         .await
         .map_err(|e| stop("reading the webhook", &e))?;
-    if hook
-        .get("url")
-        .and_then(Value::as_str)
-        .is_some_and(|u| !u.is_empty())
-    {
+    if !hook.url.is_empty() {
         return Err(Stop::Fatal(
             "a webhook is set for this bot; another program takes its updates (Cataly never changes it)"
                 .into(),
         ));
     }
-    Ok((id, str_of(&me, "username").map(str::to_string)))
+    Ok((me.id, me.username))
 }
 
 /// The saved poll state; an unreadable one is left out once, another bot's refused (TELE req. 17).
@@ -788,30 +817,25 @@ async fn load_state<T: Runtime>(env: &Env<T>, bot: i64) -> Result<PollState, Sto
         .read(|r| r.relay_state(NAME))
         .await
         .map_err(|e| Stop::Retry(e.to_string()))?;
-    let state = match doc.map(|d| serde_json::from_str::<PollState>(&d)) {
-        Some(Ok(s)) if s.bot == bot => s,
-        Some(Ok(s)) => {
-            return Err(Stop::Fatal(format!(
-                "the saved position belongs to bot {}; `cataly telegram reset` starts afresh",
-                s.bot
-            )));
-        }
-        Some(Err(e)) => {
-            log::warn(
+    if let Some(doc) = doc {
+        match serde_json::from_str::<PollState>(&doc) {
+            Ok(state) if state.bot == bot => return Ok(state),
+            Ok(state) => {
+                return Err(Stop::Fatal(format!(
+                    "the saved position belongs to bot {}; `cataly telegram reset` starts afresh",
+                    state.bot
+                )));
+            }
+            Err(e) => log::warn(
                 "Telegram position unreadable; starting without it",
                 &[("error", &e)],
-            );
-            PollState {
-                bot,
-                ..PollState::default()
-            }
+            ),
         }
-        None => PollState {
-            bot,
-            ..PollState::default()
-        },
+    }
+    let state = PollState {
+        bot,
+        ..PollState::default()
     };
-    // The store must take a write before polling starts.
     save(&env.store, &state).await.map_err(Stop::Retry)?;
     Ok(state)
 }
@@ -854,12 +878,13 @@ async fn save_until_halt<F: Future<Output = Result<(), String>>>(
 /// Sets an empty bot name to the product name (MSG req. 14); failures are logged once.
 async fn profile(api: &Api) {
     let result = tokio::time::timeout(PROFILE_TIMEOUT, async {
-        let v = api.read("getMyName", &json!({})).await?;
-        if v.get("name")
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
+        if api
+            .call(GetMyName::new(), Kind::Read)
+            .await?
+            .name
+            .is_empty()
         {
-            api.write("setMyName", &json!({"name": PRODUCT})).await?;
+            api.call(SetMyName::new().name(PRODUCT), Kind::Once).await?;
         }
         Ok::<(), ApiError>(())
     })
@@ -897,29 +922,32 @@ impl<T: Runtime> Poller<T> {
     async fn run(mut self, mut shutdown: watch::Receiver<bool>) -> Stop {
         let mut backoff = Backoff::new(BACKOFF_FIRST, BACKOFF_MAX);
         let mut conflict_logged = false;
+        let mut updates = GetUpdates::new()
+            .timeout(POLL_SECONDS)
+            .limit(BATCH_MAX)
+            .allowed_updates([UpdateType::Message, UpdateType::EditedMessage])
+            .build_request();
         loop {
-            let mut body = json!({"timeout": POLL_WAIT.as_secs(), "limit": BATCH_MAX,
-                "allowed_updates": ["message", "edited_message"]});
-            if let (Some(offset), Some(map)) = (self.state.offset(now_ms()), body.as_object_mut()) {
-                map.insert("offset".into(), json!(offset));
-            }
+            // Raising the offset acknowledges the previous poll, so only mutate
+            // the SDK request after that batch's admissions and saves have finished.
+            updates.data.offset = self.state.offset(now_ms());
             let api = &self.relay.api;
+            let body = serde_json::to_vec(&updates.data);
             let polled = tokio::select! {
-                r = api.call("getUpdates", &body, Kind::Read, Policy::poll(POLL_WAIT)) => r,
+                r = api.request(updates.method_name, body, Kind::Read, Policy::poll(POLL_WAIT)) => match r {
+                    Ok(resp) => self.batch(&resp, &shutdown).await,
+                    Err(error) => Err(error),
+                },
                 _ = shutdown.changed() => return Stop::Shutdown,
             };
-            let read_at = Instant::now();
             let wait = match polled {
-                Ok(v) => match self.batch(&v, read_at, &shutdown).await {
-                    Ok(()) if *shutdown.borrow() => return Stop::Shutdown,
-                    Ok(()) => {
-                        backoff.reset();
-                        conflict_logged = false;
-                        None
-                    }
-                    Err(Some(wait)) => Some(wait),
-                    Err(None) => Some(poll_retry(&mut backoff, crate::sys::random_fraction())),
-                },
+                Ok(_) if *shutdown.borrow() => return Stop::Shutdown,
+                Ok(None) => {
+                    backoff.reset();
+                    conflict_logged = false;
+                    None
+                }
+                Ok(wait) => wait,
                 Err(e) if e.status == Some(401) => {
                     return Stop::Fatal("the bot token was refused (401)".into());
                 }
@@ -960,30 +988,28 @@ impl<T: Runtime> Poller<T> {
         });
     }
 
-    /// One poll response. `Err(None)`: a protocol error, retried with backoff; `Err(Some(wait))`: an
-    /// arrival could not be saved, so retry the unconsumed updates after the wait.
+    /// Validate the whole response before admission. An unsaved arrival leaves
+    /// the suffix unconsumed and returns the wait before asking for it again.
     async fn batch(
         &mut self,
-        v: &Value,
-        read_at: Instant,
+        response: &http::Response,
         halt: &watch::Receiver<bool>,
-    ) -> Result<(), Option<Duration>> {
-        let Some(updates) = v.as_array().filter(|a| a.len() <= BATCH_MAX) else {
-            self.protocol("the update list is not an array of at most 100");
-            return Err(None);
-        };
-        let ids: Option<Vec<i64>> = updates
+    ) -> Result<Option<Duration>, ApiError> {
+        let read_at = Instant::now();
+        let updates: Vec<PollItem<'_>> = result(response, Kind::Read)?;
+        if updates.len() > usize::from(BATCH_MAX) {
+            return Err(ApiError::refused(
+                "the update list is not an array of at most 100",
+            ));
+        }
+        if updates
             .iter()
-            .map(|u| {
-                u.get("update_id")
-                    .and_then(Value::as_i64)
-                    .filter(|id| (0..=SAFE_MAX).contains(id))
-            })
-            .collect();
-        let Some(ids) = ids else {
-            self.protocol("an update ID is not a safe non-negative integer");
-            return Err(None);
-        };
+            .any(|u| !(0..=SAFE_MAX).contains(&u.update_id))
+        {
+            return Err(ApiError::refused(
+                "an update ID is not a safe non-negative integer",
+            ));
+        }
         self.shared.set(|h| {
             if h.state != "connected" {
                 h.state = "connected".into();
@@ -994,30 +1020,23 @@ impl<T: Runtime> Poller<T> {
             h.last_event_ms = Some(now_ms());
         });
         if updates.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let old_guard = std::mem::take(&mut self.state.guard);
-        let mut guard = Vec::new();
-        for (index, (u, id)) in updates.iter().zip(ids).enumerate() {
-            match self.update(u, id, read_at, &old_guard).await {
-                Updated::Admitted(identity) => {
-                    guard.push(identity);
-                    if guard.len() > GUARD_MAX {
-                        guard.remove(0);
-                    }
-                }
+        for (index, update) in updates.iter().enumerate() {
+            match self.update(update, read_at, &old_guard).await {
+                Updated::Admitted(identity) => self.state.guard.push(identity),
                 Updated::Dropped => {}
                 Updated::Failed => {
                     if index == 0 {
                         self.state.guard = old_guard;
                     }
                     self.unhealthy("an owner message could not be queued");
-                    return Err(Some(SAVE_RETRY));
+                    return Ok(Some(SAVE_RETRY));
                 }
             }
-            self.state.offset = Some(id + 1);
+            self.state.offset = Some(update.update_id + 1);
             self.state.batch_ms = Some(now_ms());
-            self.state.guard.clone_from(&guard);
             // Never poll past an unsaved position (MSG req. 5). A halt ends the batch here; the
             // next start reads again from the saved position.
             let saved = save_until_halt(
@@ -1030,52 +1049,37 @@ impl<T: Runtime> Poller<T> {
             )
             .await;
             if !saved || *halt.borrow() {
-                return Ok(());
+                break;
             }
         }
-        Ok(())
-    }
-
-    fn protocol(&self, why: &str) {
-        log::warn("Telegram protocol error", &[("error", &why)]);
-        self.shared.set(|h| h.last_error = Some(why.to_string()));
+        Ok(None)
     }
 
     /// One update: distinguish admission (including duplicates), policy drops and retryable failure.
     async fn update(
         &self,
-        u: &Value,
-        update_id: i64,
+        update: &PollItem<'_>,
         read_at: Instant,
         guard: &[(i64, i64, i64)],
     ) -> Updated {
-        let (m, edit) = match (u.get("message"), u.get("edited_message")) {
-            (Some(m), _) => (m, false),
-            (None, Some(m)) => (m, true),
-            _ => return Updated::Dropped,
-        };
-        let (Some(chat), Some(mid)) = (
-            m.get("chat")
-                .and_then(|c| c.get("id"))
-                .and_then(Value::as_i64),
-            m.get("message_id").and_then(Value::as_i64),
-        ) else {
+        let Some(raw) = update.message.or(update.edited_message) else {
             return Updated::Dropped;
         };
-        let edit_date = if edit {
-            m.get("edit_date").and_then(Value::as_i64).unwrap_or(0)
-        } else {
-            0
+        let Ok(m) = serde_json::from_str::<Incoming<'_>>(raw.get()) else {
+            return Updated::Dropped;
         };
-        let identity = (chat, mid, edit_date);
+        let edit = update.message.is_none();
+        let mid = m.message_id;
+        let edit_date = if edit { m.edit_date.unwrap_or(0) } else { 0 };
+        let identity = (m.chat.id, mid, edit_date);
         if guard.contains(&identity) {
             return Updated::Admitted(identity);
         }
-        let Gate::Owner(room, parent) = gate(m, edit, &self.relay.scope) else {
+        let Some((room, parent)) = gate(&m, edit, &self.relay.scope) else {
             return Updated::Dropped;
         };
-        if let Some(date) = m.get("date").and_then(Value::as_i64) {
-            let lag = (now_ms() - date * 1000).max(0);
+        if let Some(date) = m.date.and_then(|s| s.checked_mul(1000)) {
+            let lag = now_ms().saturating_sub(date);
             self.shared
                 .receive_lag
                 .record(Duration::from_millis(u64::try_from(lag).unwrap_or(0)));
@@ -1085,10 +1089,12 @@ impl<T: Runtime> Poller<T> {
         } else {
             mid.to_string()
         };
-        let raw = json!({"kind": if edit { "edit" } else { "new" }, "message": m}).to_string();
+        let kind = if edit { "edit" } else { "new" };
+        let raw = format!(r#"{{"kind":"{kind}","message":{}}}"#, raw.get());
+        let seq = update.update_id;
         match self
             .round
-            .arrive(&room, &key, update_id, parent.as_deref(), raw, read_at)
+            .arrive(&room, &key, seq, parent.as_deref(), raw, read_at)
             .await
         {
             Ok(Arrived::Full) => {
@@ -1110,6 +1116,43 @@ impl<T: Runtime> Poller<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
+
+    fn gate(value: &Value, edit: bool, scope: &Scope) -> Option<(String, Option<String>)> {
+        super::gate(
+            &serde_json::from_str(&value.to_string()).unwrap(),
+            edit,
+            scope,
+        )
+    }
+
+    fn attachment(value: &Value) -> Option<String> {
+        let m = msg(&json!({"id": 7, "type": "private"}), 7, value).to_string();
+        serde_json::from_str::<Incoming<'_>>(&m)
+            .unwrap()
+            .attachment()
+    }
+
+    #[test]
+    fn poll_honors_bot_api_errors_but_unconfirmed_sends_stay_uncertain() {
+        let mut response = http::Response {
+            status: 200,
+            headers: hyper::HeaderMap::new(),
+            body: r#"{"ok":false,"error_code":429,"parameters":{"retry_after":90}}"#.into(),
+        };
+        let poll = result::<IgnoredAny>(&response, Kind::Read).unwrap_err();
+        assert_eq!(poll.status, Some(429));
+        assert_eq!(poll.retry_after, Some(Duration::from_secs(90)));
+        let send = result::<MessageId>(&response, Kind::Once).unwrap_err();
+        assert!(send.uncertain);
+        assert_ne!(send.status, Some(429));
+        response.body = r#"{"ok":true,"result":{}}"#.into();
+        assert!(
+            result::<MessageId>(&response, Kind::Once)
+                .unwrap_err()
+                .uncertain
+        );
+    }
 
     #[test]
     fn poll_jitter_preserves_retry_floors_and_cap() {
@@ -1176,33 +1219,33 @@ mod tests {
         let dm = json!({"id": 7, "type": "private"});
         assert_eq!(
             gate(&msg(&dm, 7, &json!({})), false, &s),
-            Gate::Owner("7".into(), None)
+            Some(("7".into(), None))
         );
-        assert_eq!(gate(&msg(&dm, 8, &json!({})), false, &s), Gate::Drop);
+        assert_eq!(gate(&msg(&dm, 8, &json!({})), false, &s), None);
         let bot = json!({"from": {"id": 7, "is_bot": true}});
-        assert_eq!(gate(&msg(&dm, 7, &bot), false, &s), Gate::Drop);
+        assert_eq!(gate(&msg(&dm, 7, &bot), false, &s), None);
         let forum = json!({"id": -100, "type": "supergroup", "is_forum": true});
         let in_topic = json!({"is_topic_message": true, "message_thread_id": 5});
         assert_eq!(
             gate(&msg(&forum, 7, &in_topic), false, &s),
-            Gate::Owner("-100:5".into(), Some("-100".into()))
+            Some(("-100:5".into(), Some("-100".into())))
         );
         // General is topic 1, and a reply's thread ID there is a reply root, not a topic.
         let general_reply = json!({"message_thread_id": 5, "reply_to_message": {"message_id": 5}});
-        assert_eq!(gate(&msg(&forum, 7, &general_reply), false, &s), Gate::Drop);
+        assert_eq!(gate(&msg(&forum, 7, &general_reply), false, &s), None);
         // A listed chat is a send destination, not another intake group.
         s.chats.push(-200);
         assert!(s.check(-200, None).is_ok());
         let other = json!({"id": -200, "type": "supergroup"});
-        assert_eq!(gate(&msg(&other, 7, &json!({})), false, &s), Gate::Drop);
+        assert_eq!(gate(&msg(&other, 7, &json!({})), false, &s), None);
         // A live-location refresh is dropped; a text edit is not.
         let live = json!({"location": {"latitude": 1.0, "longitude": 2.0}});
         let mut m = msg(&dm, 7, &live);
         m.as_object_mut().map(|o| o.remove("text"));
-        assert_eq!(gate(&m, true, &s), Gate::Drop);
+        assert_eq!(gate(&m, true, &s), None);
         assert_eq!(
             gate(&msg(&dm, 7, &json!({})), true, &s),
-            Gate::Owner("7".into(), None)
+            Some(("7".into(), None))
         );
     }
 
@@ -1286,7 +1329,7 @@ mod tests {
 
     #[test]
     fn normalise_labels_replies_forwards_and_edits() {
-        let row = QueueRow {
+        let mut row = QueueRow {
             room: "7".into(),
             message: "10.99".into(),
             seq: 5,
@@ -1301,20 +1344,54 @@ mod tests {
             &json!({"reply_to_message": {"message_id": 3, "text": "older"},
                    "photo": [{"file_id": "s", "width": 1, "height": 1}, {"file_id": "L", "width": 9, "height": 9}]}),
         );
-        let i = normalise(&json!({"kind": "edit", "message": m}), &row, 7).unwrap();
+        row.raw = json!({"kind": "edit", "message": m}).to_string();
+        let i = normalise(&row, 7).unwrap();
         assert_eq!(i.reply_to.as_deref(), Some("3"));
         assert_eq!(i.text, "hi");
         assert_eq!(i.attachments, vec!["photo L".to_string()]);
         assert!(i.data.iter().any(|d| d.contains("edits")));
         assert!(!i.plain);
         assert!(i.edited, "an edit is marked, so it is never a stop word");
-        let new = normalise(&json!({"kind": "new", "message": m}), &row, 7).unwrap();
+        assert_eq!(i.sent_ms, Some(1000));
+        row.raw = json!({"kind": "new", "message": m}).to_string();
+        let new = normalise(&row, 7).unwrap();
         assert!(!new.edited);
+        row.raw = json!({"kind":"new","message":{
+            "message_id":10, "chat":{"id":7,"type":"private"}, "from":{"id":7,"is_bot":false},
+            "forward_origin":{"type":"future_origin"}, "caption":"forwarded command",
+            "voice":{"file_id":"clip"}
+        }})
+        .to_string();
+        let forwarded = normalise(&row, 7).unwrap();
+        assert_eq!(forwarded.text, "");
+        assert_eq!(forwarded.control_start, None);
+        assert_eq!(forwarded.data, ["a forwarded message: forwarded command"]);
+        assert_eq!(forwarded.attachments, ["voice clip"]);
+
+        // A null origin still marks a forward; stripped quotes are not controls either.
+        let mut quoted = json!({"message": {
+            "message_id": 10, "chat": {"id": 7, "type": "private"}, "from": {"id": 7, "is_bot": false},
+            "caption": "stop\n\"now\"", "caption_entities": [{"type": "expandable_blockquote"}]
+        }});
+        row.raw = quoted.to_string();
+        let quote = normalise(&row, 7).unwrap();
+        assert_eq!(quote.text, "stop\n\"now\"");
+        assert_eq!(quote.control_start, None);
+        quoted
+            .get_mut("message")
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .insert("forward_origin".into(), Value::Null);
+        row.raw = quoted.to_string();
+        let opaque = normalise(&row, 7).unwrap();
+        assert_eq!(opaque.text, "");
+        assert!(!opaque.plain);
+        assert_eq!(opaque.data, ["a forwarded message: stop\n\"now\""]);
     }
 
     #[test]
     fn captionless_sticker_is_an_attachment_not_owner_words() {
-        let row = QueueRow {
+        let mut row = QueueRow {
             room: "7".into(),
             message: "10".into(),
             seq: 5,
@@ -1331,8 +1408,9 @@ mod tests {
             "sticker": {"file_id": "sticker-id", "file_size": 123, "emoji": "👍"}
         });
         let scope = Scope::of(&settings()).unwrap();
-        assert_eq!(gate(&m, false, &scope), Gate::Owner("7".into(), None));
-        let i = normalise(&json!({"kind": "new", "message": m}), &row, 7).unwrap();
+        assert_eq!(gate(&m, false, &scope), Some(("7".into(), None)));
+        row.raw = json!({"kind": "new", "message": m}).to_string();
+        let i = normalise(&row, 7).unwrap();
         assert_eq!(i.text, "");
         assert!(!i.plain);
         assert_eq!(i.attachments, vec!["sticker sticker-id (123 bytes)"]);

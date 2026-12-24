@@ -1,15 +1,14 @@
 # The packages each build depends on, per release target (scripts/dependency-count.sh, proc
 # macros included). A pull request that changes a count sets it here, and one that adds a package
 # says why. One line per build and target: <build> <target> <count>.
-# The smaller Superkit Deflate decoder replaces zlib-rs with miniz_oxide, adler2
-# and simd-adler32 (+2 packages); see DESIGN 10.2.
-default linux-x64 100
-default linux-arm64 100
-default darwin-arm64 104
-default darwin-x64 104
-default windows-x64 143
-voice linux-x64 266
-voice linux-arm64 265
-voice darwin-arm64 269
-voice darwin-x64 270
-voice windows-x64 303
+# One HTTP/1 transport for all relay APIs. No parallel SDK HTTP/2 client or rate limiter.
+default linux-x64 164
+default linux-arm64 164
+default darwin-arm64 167
+default darwin-x64 167
+default windows-x64 205
+voice linux-x64 317
+voice linux-arm64 316
+voice darwin-arm64 319
+voice darwin-x64 320
+voice windows-x64 354

@@ -8,11 +8,9 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
-use crate::config::Language;
 use crate::jobs::Jobs;
 use crate::log;
 use crate::store::Store;
-use crate::store::lead::{LeadDone, LeadWrite, SuperkitSource};
 
 use super::tools::Role;
 
@@ -56,47 +54,6 @@ pub(crate) async fn enabled(store: &Store) -> Result<bool, String> {
         .await
         .map(|value| value.as_deref() == Some("on"))
         .map_err(|e| e.to_string())
-}
-
-pub(crate) async fn set(
-    store: &Store,
-    on: bool,
-    source: SuperkitSource,
-    sent_ms: i64,
-    cited: bool,
-    language: Language,
-) -> Result<String, String> {
-    let done = store
-        .lead(LeadWrite::Superkit {
-            source,
-            sent_ms,
-            enabled: on,
-            cited,
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    match done {
-        LeadDone::Done => Ok(setting_reply(language, on).into()),
-        LeadDone::Refused(why) => Err(why),
-        LeadDone::Count(_) => Err("the store did not confirm the Superkit setting".into()),
-    }
-}
-
-pub(crate) fn setting_reply(language: Language, on: bool) -> &'static str {
-    match (language, on) {
-        (Language::English, true) => {
-            "Managed Superkit is on. New or restarted sessions load it once it is installed. Running sessions are unchanged."
-        }
-        (Language::English, false) => {
-            "Managed Superkit is off for new or restarted sessions. Running sessions and extensions you installed separately are unchanged."
-        }
-        (Language::Korean, true) => {
-            "관리형 Superkit을 켰습니다. 설치가 끝나면 새로 시작하거나 다시 여는 세션에서 사용합니다. 실행 중인 세션은 그대로 둡니다."
-        }
-        (Language::Korean, false) => {
-            "관리형 Superkit을 껐습니다. 새로 시작하거나 다시 여는 세션에 적용됩니다. 실행 중인 세션과 별도로 설치한 확장은 그대로 둡니다."
-        }
-    }
 }
 
 /// Look-only sessions retain their existing hosted policy without adding a workflow extension.

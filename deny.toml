@@ -47,11 +47,13 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.93
-# The one exception (docs/third-party.md): DAVE's MLS stack (davey ->
+# The voice exception (docs/third-party.md): DAVE's MLS stack (davey ->
 # openmls_rust_crypto) uses the hpke-rs crates for HPKE. MPL-2.0 is file-level copyleft: the crates
 # are used unmodified from crates.io, in voice builds only, and their source stays available at
 # https://github.com/cryspen/hpke-rs. Nothing else may be MPL-2.0.
 exceptions = [
+    # Build-only archive generation for psm, through telers-methods -> serde_stacker.
+    { crate = "ar_archive_writer@0.5.5", allow = ["Apache-2.0 WITH LLVM-exception"] },
     { crate = "hpke-rs", allow = ["MPL-2.0"] },
     { crate = "hpke-rs-crypto", allow = ["MPL-2.0"] },
     { crate = "hpke-rs-rust-crypto", allow = ["MPL-2.0"] },
@@ -70,4 +72,4 @@ allow-wildcard-paths = true
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+allow-git = ["https://github.com/can1357/oh-my-pi"]

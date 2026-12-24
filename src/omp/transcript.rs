@@ -179,38 +179,7 @@ enum Leaf {
     Own,
 }
 
-/// [`BranchStep`] of an entry parsed whole: the reading every other one must agree with.
-fn branch_step(entry: &Value) -> BranchStep {
-    if entry.get("type").and_then(Value::as_str) == Some("custom_message")
-        && entry.get("customType").and_then(Value::as_str) == Some("session-transfer")
-        && entry
-            .get("details")
-            .is_some_and(|d| d.get("kind").and_then(Value::as_str) == Some("departed"))
-    {
-        return BranchStep::Departed;
-    }
-    let Some(id) = entry.get("id").and_then(Value::as_str).map(str::to_owned) else {
-        return BranchStep::Skip;
-    };
-    if entry.get("type").and_then(Value::as_str) == Some("session") {
-        return BranchStep::Skip;
-    }
-    let Some(parsed) = branch_entry(entry) else {
-        return BranchStep::Skip;
-    };
-    let leaf = match entry.get("activeLeafId") {
-        Some(Value::Null) => Leaf::None,
-        Some(Value::String(active)) => Leaf::Named(active.clone()),
-        _ => Leaf::Own,
-    };
-    BranchStep::Entry {
-        id,
-        entry: parsed,
-        leaf,
-    }
-}
-
-/// The fields [`branch_step`] reads, taken from a line without building the entry: every message
+/// The fields [`BranchLine::step`] reads, taken from a line without building the entry: every message
 /// and tool result of a session passes here each time it is resumed, and none of their text is
 /// used. A field absent and a field null differ only where [`Given`] keeps the difference.
 #[derive(serde::Deserialize)]
@@ -310,7 +279,42 @@ impl BranchLine {
         Some(fields)
     }
 
-    /// [`branch_step`] of an entry with these fields.
+    /// Fall back to JSON's last-key-wins behavior. Ignore wrong field types, but keep explicit
+    /// null distinct from absent for parent and leaf. Non-object lines are malformed.
+    fn whole(line: &[u8]) -> Option<Self> {
+        fn text(value: &mut Value, key: &str) -> Option<String> {
+            match value.get_mut(key)?.take() {
+                Value::String(s) => Some(s),
+                _ => None,
+            }
+        }
+        fn given(value: &mut Value, key: &str) -> Given {
+            match value.get_mut(key).map(Value::take) {
+                Some(Value::String(s)) => Given::Text(s),
+                Some(Value::Null) => Given::Null,
+                _ => Given::Absent,
+            }
+        }
+        let mut entry: Value = serde_json::from_slice(line).ok()?;
+        entry.as_object()?;
+        Some(Self {
+            kind: text(&mut entry, "type"),
+            custom: text(&mut entry, "customType"),
+            details: entry.get_mut("details").map(|d| BranchDetails {
+                kind: text(d, "kind"),
+            }),
+            id: text(&mut entry, "id"),
+            parent: given(&mut entry, "parentId"),
+            model: text(&mut entry, "model"),
+            role: text(&mut entry, "role"),
+            message: entry.get_mut("message").map(|m| BranchMessage {
+                role: text(m, "role"),
+                provider: text(m, "provider"),
+                model: text(m, "model"),
+            }),
+            leaf: given(&mut entry, "activeLeafId"),
+        })
+    }
     fn step(self) -> BranchStep {
         let kind = self.kind.as_deref();
         if kind == Some("custom_message")
@@ -359,50 +363,6 @@ impl BranchLine {
         };
         BranchStep::Entry { id, entry, leaf }
     }
-}
-
-fn branch_entry(entry: &Value) -> Option<BranchEntry> {
-    let parent = match entry.get("parentId") {
-        Some(Value::Null) => None,
-        Some(Value::String(parent)) => Some(parent.clone()),
-        _ => return None,
-    };
-    if entry.get("type").and_then(Value::as_str) == Some("model_change")
-        && let Some(model) = entry
-            .get("model")
-            .and_then(Value::as_str)
-            .filter(|m| !m.is_empty())
-    {
-        let role = entry
-            .get("role")
-            .and_then(Value::as_str)
-            .unwrap_or("default");
-        return Some(BranchEntry {
-            parent,
-            model: Some((role.to_owned(), model.to_owned())),
-            assistant_model: None,
-        });
-    }
-    if entry.get("type").and_then(Value::as_str) == Some("message")
-        && let Some(message) = entry.get("message").filter(|m| m.is_object())
-        && message.get("role").and_then(Value::as_str) == Some("assistant")
-        && let (Some(provider), Some(model)) = (
-            message.get("provider").and_then(Value::as_str),
-            message.get("model").and_then(Value::as_str),
-        )
-        && model != "<synthetic>"
-    {
-        return Some(BranchEntry {
-            parent,
-            model: None,
-            assistant_model: Some(format!("{provider}/{model}")),
-        });
-    }
-    Some(BranchEntry {
-        parent,
-        model: None,
-        assistant_model: None,
-    })
 }
 
 /// `provider/id`, neither part empty, no whitespace or control characters.
@@ -967,16 +927,10 @@ fn read_branch(handle: File, cwd: PathBuf) -> Result<Transcript> {
             return Err(TranscriptError::TooLarge);
         }
         trim_newline(&mut line);
-        let step = if let Some(fields) = BranchLine::of(&line) {
-            fields.step()
-        } else {
-            let entry: Value =
-                serde_json::from_slice(&line).map_err(|_| TranscriptError::Malformed)?;
-            if !entry.is_object() {
-                return Err(TranscriptError::Malformed);
-            }
-            branch_step(&entry)
-        };
+        let step = BranchLine::of(&line)
+            .or_else(|| BranchLine::whole(&line))
+            .ok_or(TranscriptError::Malformed)?
+            .step();
         let (id, parsed, active) = match step {
             BranchStep::Departed => {
                 return Err(TranscriptError::Verification(VerificationCheck::Departed));

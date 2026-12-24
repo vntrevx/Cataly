@@ -7,7 +7,71 @@ use super::dialogs::same_model;
 use crate::config::Language;
 use crate::config::session::thinking_suffix;
 
+pub(super) const NO_CATALOG: &str =
+    "this session cannot list OMP models; update the Cataly extension and restart the session";
+
+/// `total` counts distinct selectors before clipping, never just the visible page.
+#[derive(Debug)]
+pub(crate) struct Choices {
+    pub(crate) models: Vec<String>,
+    pub(crate) total: usize,
+}
+
+impl Choices {
+    /// The bridge projects only `[provider/id, display name]` from each live OMP row.
+    /// Prefer literal IDs to name fragments, but keep every provider of that ID.
+    pub(super) fn from_reply(reply: &Value, query: &str) -> Result<Self, String> {
+        fn normalized(s: &str) -> impl Iterator<Item = char> + '_ {
+            s.chars()
+                .filter(|&c| !c.is_whitespace() && !matches!(c, '-' | '_' | '.' | '/' | ':'))
+                .flat_map(char::to_lowercase)
+        }
+
+        let rows = reply
+            .get("model_catalog")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                text(reply, "refused")
+                    .unwrap_or_else(|| "OMP did not provide its model catalog".into())
+            })?;
+        let query = query.trim();
+        let needle: String = normalized(query).collect();
+        let mut scratch = String::new();
+        let mut contains = |s: &str| {
+            if needle.is_empty() {
+                return s.contains(query);
+            }
+            scratch.clear();
+            scratch.extend(normalized(s));
+            scratch.contains(&needle)
+        };
+        let mut matches = std::collections::BTreeSet::new();
+        let mut exact = false;
+        for row in rows {
+            let selector = row.get(0).and_then(Value::as_str).ok_or(NO_CATALOG)?;
+            let (provider, id) = selector.split_once('/').ok_or(NO_CATALOG)?;
+            if provider.is_empty() || id.is_empty() {
+                return Err(NO_CATALOG.into());
+            }
+            let literal = id.eq_ignore_ascii_case(query) || selector.eq_ignore_ascii_case(query);
+            if literal && !exact {
+                matches.clear();
+                exact = true;
+            }
+            let name = row.get(1).and_then(Value::as_str);
+            if literal || (!exact && (contains(selector) || name.is_some_and(&mut contains))) {
+                matches.insert(selector);
+            }
+        }
+        Ok(Self {
+            total: matches.len(),
+            models: matches.into_iter().take(20).map(str::to_owned).collect(),
+        })
+    }
+}
+
 /// A live picker entry. Efforts are display hints, never appended to literal catalog IDs.
+#[cfg(feature = "ops")]
 pub(crate) struct PickerModel {
     pub(crate) selector: String,
     pub(crate) thinking: Vec<String>,
@@ -26,6 +90,13 @@ pub(crate) fn model_version(hello: &Value) -> Option<u64> {
 
 const MISMATCH: &str = "model mismatch";
 const UNVERIFIED: &str = "model unverified";
+
+pub(super) fn validate_selector(selector: &str) -> Result<(), String> {
+    if selector.len() > 256 || !crate::omp::transcript::model_selector(selector) {
+        return Err("expected provider/id without spaces, at most 256 characters".into());
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Selection<'a> {
@@ -98,6 +169,15 @@ impl Selection<'_> {
 pub(crate) fn supports_change_proof(hello: &Value) -> bool {
     model_version(hello) == Some(FACTS_VERSION)
         || hello.get("model_change_proof").and_then(Value::as_bool) == Some(true)
+}
+
+/// An exact, read-only preflight belongs to the conversation and bridge that answered it.
+/// Only the selector, never this proof, survives queueing a change.
+#[derive(Debug)]
+pub(crate) struct CheckedChange {
+    pub(crate) resolution: Resolution,
+    pub(super) view: u64,
+    pub(super) generation: Option<u64>,
 }
 
 /// The conversation selected on a panel and the check to run before sending a change.
@@ -227,13 +307,7 @@ impl EffortMode {
 
 impl<'a> ModelState<'a> {
     pub(crate) fn from_bridge(facts: &'a Value, launch: Option<EffortMode>) -> Self {
-        let fact = |key| {
-            facts
-                .get(key)
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-        };
-        let effective = fact("thinking");
+        let effective = text_of(facts, "thinking");
         let configured = if facts.get("thinking_journal").is_some() {
             match EffortMode::from_bridge(facts, launch) {
                 Some(EffortMode::Auto) => Some("auto"),
@@ -241,11 +315,11 @@ impl<'a> ModelState<'a> {
                 None => None,
             }
         } else {
-            fact("configured_thinking")
+            text_of(facts, "configured_thinking")
         };
         Self {
-            model: fact("model"),
-            upstream: fact("upstream"),
+            model: text_of(facts, "model"),
+            upstream: text_of(facts, "upstream"),
             effective,
             configured,
         }
@@ -293,11 +367,12 @@ pub(crate) enum Proof {
     Unverified(String),
 }
 
+pub(super) fn text_of<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
+}
+
 fn text(v: &Value, key: &str) -> Option<String> {
-    v.get(key)
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+    text_of(v, key).map(str::to_owned)
 }
 
 #[derive(Clone, Copy)]
@@ -471,6 +546,9 @@ impl Resolution {
     }
 
     pub(super) fn terminal_command(&self) -> Value {
+        if !self.reports_facts() {
+            return json!({ "model": self.selector, "exact": self.exact });
+        }
         json!({ "model": self.selector, "provider": self.provider, "id": self.id,
             "upstream": self.upstream, "thinking": self.requested })
     }
@@ -684,6 +762,37 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn model_choices_keep_literal_ids_across_providers_and_search_display_names() {
+        let reply = json!({"model_catalog": [
+            ["fake/faster-v2", "Faster version 2"], ["fake/fast", "Fast"],
+            ["custom/fast", null], ["fake/fast", "Fast"],
+            ["router/vendor/model:14b", "Cloud-Reader 1.5"]
+        ]});
+        let find = |query| Choices::from_reply(&reply, query).unwrap();
+        assert_eq!(find(" FAST ").models, ["custom/fast", "fake/fast"]);
+        assert_eq!(find("fake").models, ["fake/fast", "fake/faster-v2"]);
+        assert_eq!(find("fake/fast").models, ["fake/fast"]);
+        assert_eq!(find("cloud reader 15").models, ["router/vendor/model:14b"]);
+        assert_eq!(find("missing").total, 0);
+        assert_eq!(find("").total, 4);
+    }
+
+    #[test]
+    fn model_choices_count_unseen_matches_and_distinguish_a_missing_catalog() {
+        let rows: Vec<_> = (0..25).map(|i| (format!("fake/m{i}"), "Example")).collect();
+        let reply = json!({"model_catalog": rows});
+        let found = Choices::from_reply(&reply, "example").unwrap();
+        assert_eq!((found.models.len(), found.total), (20, 25));
+        assert_eq!(
+            Choices::from_reply(&json!({"model_catalog":[]}), "")
+                .unwrap()
+                .total,
+            0
+        );
+        assert!(Choices::from_reply(&json!({"model_resolution":{"id":"example"}}), "").is_err());
+    }
 
     fn resolved(reply: &Value) -> Resolution {
         match Proof::from_reply(reply).unwrap() {

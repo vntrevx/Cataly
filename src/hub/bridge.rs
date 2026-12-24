@@ -39,12 +39,27 @@ pub(crate) const HELLO: &str = "bridge.hello";
 const HEARTBEAT: Duration = Duration::from_secs(15);
 const SILENT: Duration = Duration::from_secs(45);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-/// The guidance appended to the lead's system prompt (EXT req. 36-37, OPC list).
-pub(crate) const LEAD_GUIDANCE: &str = concat!(
-    include_str!("../../assets/lead.md"),
-    "\n\n",
-    include_str!("../../assets/skills/superkit-lead/SKILL.md"),
-);
+// The unextended guide is the prefix before the optional skill. Do not include phone
+// setup instructions or credentials in the prompt of a build without the phone tool.
+macro_rules! lead_text {
+    ($phone:expr) => {
+        const LEAD_GUIDANCE: &str = concat!(
+            include_str!("../../assets/lead.md"),
+            $phone,
+            "\n\n",
+            include_str!("../../assets/skills/superkit-lead/SKILL.md"),
+        );
+    };
+}
+#[cfg(feature = "phone")]
+lead_text!(concat!("\n", include_str!("../../assets/phone.md")));
+#[cfg(not(feature = "phone"))]
+lead_text!("");
+const LEAD_BASE: &str = LEAD_GUIDANCE
+    .split_at(
+        LEAD_GUIDANCE.len() - include_str!("../../assets/skills/superkit-lead/SKILL.md").len() - 2,
+    )
+    .0;
 /// Obligations listed in one stop notice (DISC-OUT req. 35).
 const STOP_LIST: usize = 5;
 /// Rule 0 vetoes the shell, not an explicit owner request through the lead tool (DESIGN 9.2).
@@ -97,9 +112,15 @@ fn lane_tool(name: &str) -> Value {
         "legacy_name": LANE_BRIDGE_LEGACY,
         "label": "Cataly work session",
         "timeout_ms": 10_000,
-        "description": "Report to Cataly from this work session. op report: text, needs? (owner or cataly), attach? (up to 10 files \
+        "op_timeout_ms": { "model": super::tool::TIMEOUT_MS, "models": super::tool::TIMEOUT_MS },
+        "description": "This work session only. op report: text, needs? (owner or cataly), attach? (up to 10 files \
     from your working directory shown in your Discord thread with the post, images inline). \
-    op submit: run the agreed proof, with optional shareable evidence. op worktree: path (a worktree you created).",
+    op submit: run the agreed proof, with optional shareable evidence. op worktree: path (a worktree you created). \
+    op models (model?: search): read-only OMP choices and state \
+    {key, models: [provider/id], total, live_model, live_thinking, pending_model}. \
+    op model (model: exact provider/id[:effort], unique hint[:effort] or :effort on the live model, \
+    message: discord:<thread>/<message> of the owner's direct request here, immediate?: true only for explicit \
+    interruption to switch now): keep this job; default after this turn. No key. Queued is not applied.",
         "parameters": crate::params::parameters(crate::params::Tool::Lane),
     })
 }
@@ -805,13 +826,7 @@ fn welcome(
                     .0
             }
         }
-        (_, false, false) => {
-            const {
-                LEAD_GUIDANCE
-                    .split_at(include_str!("../../assets/lead.md").len())
-                    .0
-            }
-        }
+        (_, false, false) => LEAD_BASE,
     };
     let guidance = if hello.renamed_tools || sub {
         Cow::Borrowed(guidance)
@@ -1403,7 +1418,17 @@ mod tests {
                 .map(str::to_string)
         };
         let lead = guidance(None).unwrap();
-        assert_eq!(lead, include_str!("../../assets/lead.md"));
+        assert!(lead.starts_with(include_str!("../../assets/lead.md")));
+        assert_eq!(lead.contains("phone.setup"), cfg!(feature = "phone"));
+        let def = super::super::tool::definition("cataly", true);
+        assert_eq!(
+            def["description"].as_str().unwrap().contains("phone.setup"),
+            cfg!(feature = "phone")
+        );
+        assert_eq!(
+            def["parameters"]["properties"]["auth_token"].is_object(),
+            cfg!(feature = "phone")
+        );
         assert!(
             lead.contains("Address the owner as \"주인님\" in Korean and \"Master\" in English.")
         );

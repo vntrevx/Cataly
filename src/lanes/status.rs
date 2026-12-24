@@ -4,15 +4,30 @@ use serde_json::{Value, json};
 
 use super::record::Record;
 use super::{Lanes, State, ThreadStatus, evidence, revision_text};
+use crate::config::Language;
 use crate::host::{Control, Runtime, Snapshot};
 use crate::hub::dispatch::waits::At;
-use crate::jobs::ops::render::work;
+use crate::jobs::ops::work;
 use crate::proto::Wait;
 
 struct Details {
     report: Result<Option<Value>, String>,
     delivery: Option<String>,
     waits: Vec<Wait>,
+    recovering: bool,
+}
+
+impl Details {
+    fn display(&self, rec: &Record, language: Language) -> (ThreadStatus, String) {
+        if !self.recovering {
+            return (ThreadStatus::of(rec.state), rec.status(language));
+        }
+        let text = match language {
+            Language::Korean => "같은 세션에서 자동 복구 중",
+            Language::English => "Recovering the same session automatically",
+        };
+        (ThreadStatus::Working, text.into())
+    }
 }
 
 impl<R: Runtime> Lanes<R> {
@@ -47,16 +62,17 @@ impl<R: Runtime> Lanes<R> {
             };
             let session = self.session(&rec.key);
             let snap = session.as_ref().map(|s| s.snapshot());
-            let agent = snap.as_ref().map_or("gone".to_string(), |s| {
-                format!("{:?}", s.status).to_lowercase()
-            });
-            let goal = snap
-                .as_ref()
-                .and_then(|s| s.goal.as_ref())
-                .map_or("unknown".into(), |g| {
-                    format!("{:?}", g.status).to_lowercase()
-                });
-            let approvals = snap.as_ref().map_or(0, |s| s.dialogs.len());
+            let details = self.details(&rec, snap.as_deref()).await;
+            let (tag, status) = details.display(&rec, language);
+            let agent = match &snap {
+                Some(s) => format!("{:?}", s.status).to_lowercase(),
+                None if details.recovering => "recovering".into(),
+                None => "gone".into(),
+            };
+            let goal = match snap.as_ref().and_then(|s| s.goal.as_ref()) {
+                Some(g) => format!("{:?}", g.status).to_lowercase(),
+                None => "unknown".into(),
+            };
             let dialogs: Vec<_> = snap
                 .iter()
                 .flat_map(|s| &s.dialogs)
@@ -68,18 +84,18 @@ impl<R: Runtime> Lanes<R> {
                     })
                 })
                 .collect();
-            let details = self.details(&rec, snap.as_deref()).await;
-            let (next, queue_error) = self.next_step(&rec).await;
+            let (next, queue_error) = self.next_step(&rec, details.recovering).await;
             let mut entry = json!({
                 "key": rec.key,
                 "title": rec.title,
-                "summary": work::summary(&rec.title, ThreadStatus::of(rec.state), language),
+                "summary": work::summary(&rec.title, tag, language),
                 "thread": rec.thread,
                 "worker": rec.worker,
                 "cwd": rec.cwd,
                 "worktrees": rec.worktrees,
                 "state": rec.state.name(),
-                "status": rec.status(language),
+                "status": status,
+                "recovering": details.recovering,
                 "outcome": rec.outcome,
                 "opened_ms": rec.opened_ms,
                 "closed_ms": rec.closed_ms,
@@ -102,12 +118,13 @@ impl<R: Runtime> Lanes<R> {
                 "model_check": self.model_finding(&rec.key),
                 "goal": goal,
                 "progress": snap.as_ref().and_then(|s| s.progress.as_ref()),
-                "approvals": approvals,
+                "approvals": dialogs.len(),
                 "dialogs": dialogs,
                 "last_report": details.report.as_ref().ok(),
                 "delivery_doubt": details.delivery,
                 "waits": details.waits,
             });
+            mark_model(&mut entry, &rec, snap.as_deref());
             mark_empty(&mut entry, &rec, queue_error);
             if offer_workflows {
                 mark_workflows(&mut entry, &rec, session.as_deref()).await;
@@ -128,27 +145,61 @@ impl<R: Runtime> Lanes<R> {
             rec.run_id.clone(),
             rec.state == State::Held,
         );
+        // A pending reopen retains its old state and run until the exact
+        // conversation binds. A historical episode never overrides a stop or close.
+        let unbound = snap.is_none()
+            && rec.open()
+            && rec.intent.is_none()
+            && rec.session_id.is_some()
+            && (!held || rec.pending_reopen.is_some());
         let result = self
             .env
             .store
             .read(move |r| {
+                let episode = if unbound {
+                    r.startup_episode(&format!("lane:{k}"))?
+                } else {
+                    None
+                };
                 let since = if held { r.held_since(&k)? } else { None };
-                Ok((r.inbox_status(&k)?, since, r.reports(&k, Some(&run), 1)))
+                Ok((
+                    r.inbox_status(&k)?,
+                    since,
+                    r.reports(&k, Some(&run), 1),
+                    episode,
+                ))
             })
             .await;
         let delivery = super::preservation::delivery_note(
             rec,
             result
                 .as_ref()
-                .map(|(inbox, _, _)| i64::try_from(inbox.in_doubt).unwrap_or(i64::MAX)),
+                .map(|(inbox, ..)| i64::try_from(inbox.in_doubt).unwrap_or(i64::MAX)),
         );
-        let (inbox, since, reports) = match result {
-            Ok((inbox, since, reports)) => (Some(inbox), since, reports.map_err(|e| e.to_string())),
-            Err(e) => (None, None, Err(e.to_string())),
+        let (inbox, since, reports, episode) = match result {
+            Ok((inbox, since, reports, episode)) => (
+                Some(inbox),
+                since,
+                reports.map_err(|e| e.to_string()),
+                episode,
+            ),
+            Err(e) => (None, None, Err(e.to_string()), None),
         };
+        let active = episode.filter(|e| {
+            e.state == "active"
+                && rec.session_id.as_ref() == Some(&e.session_id)
+                && rec
+                    .pending_reopen
+                    .as_ref()
+                    .is_none_or(|p| p.episode_ms == e.started_ms)
+        });
+        let recovering =
+            active.is_some() || (unbound && self.starts.scheduled(&rec.key, &rec.run_id));
         let at = At(crate::sys::now_ms());
         let mut waits = at.session(snap, inbox.as_ref());
-        if held {
+        if recovering {
+            waits.push(at.wait("startup", "recovering", active.map(|e| e.started_ms)));
+        } else if held {
             waits.push(at.wait("blocked", "work_held", since));
         } else if rec.lost.is_some() && rec.open() {
             waits.push(at.wait("blocked", "session_lost", None));
@@ -172,13 +223,21 @@ impl<R: Runtime> Lanes<R> {
             report,
             delivery,
             waits,
+            recovering,
         }
     }
 
     /// How the owner continues a work session, and why its queued retry is unreadable if it is.
     /// An empty workspace whose open failed before OMP spawned retries that open (or its queued
     /// start); one held with a recorded close finishes the close.
-    async fn next_step(&self, rec: &Record) -> (Option<&'static str>, Option<String>) {
+    async fn next_step(
+        &self,
+        rec: &Record,
+        recovering: bool,
+    ) -> (Option<&'static str>, Option<String>) {
+        if recovering {
+            return (None, None);
+        }
         if rec.state == State::Held && rec.empty_workspace.is_some() {
             if rec.intent.is_some() {
                 return (Some("close"), None);
@@ -223,6 +282,29 @@ async fn mark_workflows<S: Control>(entry: &mut Value, rec: &Record, session: Op
             object.insert("workflows".into(), json!(workflows));
         }
     }
+}
+
+/// The restart pin, OMP's readback and a queued request can all differ.
+pub(super) fn mark_model(entry: &mut Value, rec: &Record, snap: Option<&Snapshot>) {
+    let Some(object) = entry.as_object_mut() else {
+        return;
+    };
+    let pending = rec.model_request.as_ref();
+    object.insert("model".into(), json!(rec.model));
+    object.insert("thinking".into(), json!(rec.thinking));
+    object.insert(
+        "live_model".into(),
+        Value::from(snap.and_then(Snapshot::routed_model)),
+    );
+    object.insert(
+        "live_thinking".into(),
+        json!(snap.and_then(|s| s.thinking.as_ref())),
+    );
+    object.insert("pending_model".into(), json!(pending.map(|q| &q.selector)));
+    object.insert(
+        "pending_immediate".into(),
+        json!(pending.is_some_and(|q| q.immediate)),
+    );
 }
 
 /// Marks an empty-workspace row and names an unreadable queued retry.
