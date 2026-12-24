@@ -370,29 +370,32 @@ async fn finish(paths: &Paths, sign_in: bool, input: &setup::Terminal) -> Result
             }
         }
     }
-    let Some(_home) = cfg.discord.home() else {
-        return frame(
-            'W',
-            "Cataly is running. No Discord home channel is configured.",
-        );
+    let (kind, destination) = match cfg.discord.home() {
+        None => {
+            return frame(
+                'W',
+                "Cataly is running. No Discord home channel is configured.",
+            );
+        }
+        #[cfg(feature = "ops")]
+        Some(_) => {
+            out::line("Checking that the status panel was posted in Discord…");
+            ('D', check_panel(paths, &cfg).await)
+        }
+        #[cfg(not(feature = "ops"))]
+        Some(home) => (
+            'H',
+            cfg.discord
+                .guild
+                .map(|guild| format!("https://discord.com/channels/{guild}/{home}"))
+                .ok_or("No Discord server is configured."),
+        ),
     };
-    #[cfg(feature = "ops")]
-    let destination = {
-        out::line("Checking that the status panel was posted in Discord…");
-        check_panel(paths, &cfg).await
-    };
-    #[cfg(not(feature = "ops"))]
-    let destination = cfg
-        .discord
-        .guild
-        .map(|guild| format!("https://discord.com/channels/{guild}/{_home}"))
-        .ok_or("No Discord server is configured.");
     doctor::completion(paths, &cfg, input).await?;
     #[cfg(feature = "voice")]
     check_voice(paths, &cfg).await?;
     match destination {
-        // Only check_panel verifies a posted message. Core links to the configured channel.
-        Ok(url) => frame(if cfg!(feature = "ops") { 'D' } else { 'H' }, &url),
+        Ok(url) => frame(kind, &url),
         Err(reason) => frame(
             'W',
             &crate::sys::secrets::mask(&format!("Cataly is running. {reason}")),

@@ -203,7 +203,7 @@ jobs:
         if: ${{ !matrix.voice }}
         run: |
           cargo clippy --locked --no-default-features --lib --bin cataly -- -D warnings
-          cargo test --locked --no-default-features --lib config:: hub::bridge:: params:: sys::release::
+          cargo test --locked --no-default-features --lib -- config:: hub::bridge:: params:: sys::release::
       - name: Independent integrations
         if: ${{ matrix.target == 'linux-x64' && matrix.voice }}
         run: |

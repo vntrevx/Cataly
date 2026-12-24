@@ -454,8 +454,8 @@ struct ReplayBuffers {
     bodies: Vec<String>,
 }
 
-// Match Response::item's sorted JSON keys without allocating a Value tree and
-// copying every string. EventRecord's own field order is used by job commands.
+// Keep the follow protocol's sorted event keys without allocating a Value tree
+// and copying every string. Job commands use EventRecord's own field order.
 #[derive(serde::Serialize)]
 #[serde(remote = "EventRecord")]
 struct FollowEvent {
@@ -672,6 +672,13 @@ mod tests {
         }
     }
 
+    fn reference_line(id: u64, event: &EventRecord) -> String {
+        let mut item = serde_json::to_value(event).unwrap();
+        // SDK dependencies may enable serde_json's preserve_order feature.
+        item.sort_all_objects();
+        Response::item(id, item).to_line()
+    }
+
     #[tokio::test]
     async fn follow_bodies_match_json_at_every_escape_and_word_boundary() {
         let ascii: String = (0..=127).map(char::from).collect();
@@ -692,7 +699,7 @@ mod tests {
         }
         let expected: String = events
             .iter()
-            .map(|event| Response::item(5, serde_json::to_value(event).unwrap()).to_line())
+            .map(|event| reference_line(5, event))
             .collect();
         let mut wire = Vec::new();
         let mut buffers = ReplayBuffers::default();
@@ -719,7 +726,7 @@ mod tests {
         ];
         let expected: String = events
             .iter()
-            .map(|event| Response::item(id, serde_json::to_value(event).unwrap()).to_line())
+            .map(|event| reference_line(id, event))
             .collect();
         let (mut writer, reader) = tokio::io::duplex(32);
         let mut reader = BufReader::new(reader);
@@ -748,7 +755,7 @@ mod tests {
             body: Some("한\n".repeat(4096)),
             ..follow_event(8)
         };
-        let expected = Response::item(7, serde_json::to_value(&event).unwrap()).to_line();
+        let expected = reference_line(7, &event);
         let (mut writer, mut reader) = tokio::io::duplex(1024);
         let mut buffers = ReplayBuffers::default();
         let mut received = Vec::new();
