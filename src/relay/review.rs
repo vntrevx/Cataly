@@ -31,10 +31,10 @@ pub(crate) fn addressed(text: &str) -> bool {
 fn receipt(room: &str, external: bool, language: Language) -> String {
     match (external, language) {
         (true, Language::English) => format!(
-            "Cataly leaves reviews in <#{room}> and its ordinary threads for the external reviewer to read directly. No copying or new work. Other sessions are unchanged; an external publisher may still post under the same bot name. Address me as ‘Cataly, …’ or use `!review cataly` to restore normal routing."
+            "Cataly leaves reviews in <#{room}> and its ordinary threads for the external reviewer to read directly. No copying or new work. Other sessions are unchanged; an external publisher may still post under the same bot name. Start with ‘Cataly, …’ to send just that request to Cataly. Use `!review cataly` to restore normal routing for future messages."
         ),
         (true, Language::Korean) => format!(
-            "<#{room}> 및 그 아래 일반 스레드의 리뷰는 외부 담당자가 직접 읽도록 둡니다. 카탈리는 복사하거나 새 작업을 시작하지 않습니다. 다른 세션은 그대로이며 외부 게시자는 같은 봇 이름으로 계속 게시할 수 있습니다. 카탈리를 부를 때는 ‘카탈리야, …’, 기본 경로로 돌릴 때는 `!review cataly`를 쓰세요."
+            "<#{room}> 및 그 아래 일반 스레드의 리뷰는 외부 담당자가 직접 읽도록 둡니다. 카탈리는 복사하거나 새 작업을 시작하지 않습니다. 다른 세션은 그대로이며 외부 게시자는 같은 봇 이름으로 계속 게시할 수 있습니다. ‘카탈리야, …’로 시작하면 그 요청만 카탈리에 전달됩니다. 이후 메시지를 기본 경로로 돌리려면 `!review cataly`를 쓰세요."
         ),
         (false, Language::English) => format!(
             "Cataly uses normal routing for new messages in <#{room}> and its ordinary threads. No replay. This does not stop external publishers."
