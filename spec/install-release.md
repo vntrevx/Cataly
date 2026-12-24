@@ -175,7 +175,8 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
     hold the checked program open, so a new version is prepared in its own private folder without moving the
     running or open image. An interrupted copy can be finished by the same signed release. A private version
     folder without a receipt must be empty or match the complete release. Only a verified version can become `current`.
-    Any staging folder found while holding the lock is a leftover and is deleted first.
+    Old staging folders are collected under the install lock. On Windows, files still held open are left
+    for a later cleanup; a new install uses a separate folder rather than waiting for the reader.
 25. OMP compatibility: if `omp --version` (5 s limit) reports a version below the candidate's minimum, a first install
     proceeds with a warning; an update or rollback is held and tells the owner to update OMP first with OMP's own
     updater. If OMP is absent, install warns and proceeds.

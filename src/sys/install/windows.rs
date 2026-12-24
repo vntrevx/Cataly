@@ -229,9 +229,45 @@ fn install_root(layout: &Layout) -> Result<bool, String> {
     native_root(layout, false)
 }
 
-pub(super) fn claim_native_root(layout: &Layout) -> Result<(), String> {
+fn claim_native_root(layout: &Layout) -> Result<(), String> {
     if !install_root(layout)? {
         create_atomic(&layout.root.join(NATIVE_ROOT), NATIVE_MAGIC).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn image_in_use(error: &std::io::Error) -> bool {
+    // Windows can deny deletion of an open or mapped image in any of these ways.
+    matches!(error.raw_os_error(), Some(5 | 32 | 1224))
+}
+
+/// Each operation owns a fresh staging directory. Collect old ones independently so
+/// a reader of a previous candidate cannot block the next install (IR req. 24).
+pub(crate) fn clear_staging(layout: &Layout) -> Result<(), String> {
+    use std::os::windows::fs::FileTypeExt as _;
+
+    claim_native_root(layout)?;
+    let staging = layout.staging();
+    ensure_dir(&staging, 0o700)?;
+    let dir = canonical_private_directory(&staging).map_err(|e| e.to_string())?;
+    let _pin = pin_workspace_dir(&dir, true).map_err(|e| e.to_string())?;
+    for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        let kind = entry.file_type().map_err(|e| e.to_string())?;
+        let removed = if kind.is_symlink_dir() {
+            fs::remove_dir(&path)
+        } else if kind.is_dir() {
+            fs::remove_dir_all(&path)
+        } else {
+            fs::remove_file(&path)
+        };
+        if let Err(e) = removed
+            && e.kind() != ErrorKind::NotFound
+            && !(kind.is_dir() && image_in_use(&e))
+        {
+            return Err(format!("{}: {e}", path.display()));
+        }
     }
     Ok(())
 }
@@ -736,8 +772,7 @@ pub(super) fn remove_kept(dir: &Path) -> Result<bool, String> {
     match fs::remove_file(&binary) {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => {}
-        // Access denied, sharing violation, or a user-mapped section.
-        Err(e) if matches!(e.raw_os_error(), Some(5 | 32 | 1224)) => return Ok(false),
+        Err(e) if image_in_use(&e) => return Ok(false),
         Err(e) => return Err(format!("{}: {e}", binary.display())),
     }
     make_writable_and_remove(dir).map(|()| true)
@@ -974,7 +1009,7 @@ mod tests {
     };
     use crate::sys::fs::ensure_private_dir;
     use crate::sys::fs::tests::scratch;
-    use crate::sys::install::{Staged, fresh_staging, settle_records};
+    use crate::sys::install::{Staged, clear_staging, fresh_staging, settle_records};
     use crate::sys::release::{self, Sums, sha256};
 
     const FULL: &[u8] = b"binary 2.0.0";
@@ -1018,7 +1053,11 @@ mod tests {
     }
 
     fn stage_core(layout: &Layout, full: &[u8]) -> Staged {
-        let dir = fresh_staging(layout, "core").unwrap();
+        stage_core_with_tag(layout, full, "core")
+    }
+
+    fn stage_core_with_tag(layout: &Layout, full: &[u8], tag: &str) -> Staged {
+        let dir = fresh_staging(layout, tag).unwrap();
         let core = b"Core 2.0.0";
         let bridge = b"extension 2.0.0";
         write_atomic(&dir.join(BINARY), core).unwrap();
@@ -1066,7 +1105,8 @@ mod tests {
         let layout = layout_with(&dir, &[]);
         let staged = stage_core(&layout, FULL);
         let expected = staged.record.clone();
-        let _reader = reader_without_delete_sharing(&staged.dir.join(BINARY));
+        let original = staged.dir.clone();
+        let reader = reader_without_delete_sharing(&original.join(BINARY));
 
         // NTFS witness: the old MoveFileExW of the populated directory is denied.
         let moved = layout.staging().join("moved");
@@ -1082,6 +1122,25 @@ mod tests {
         assert_eq!(layout.record("2.0.0").unwrap(), expected);
         assert_eq!(fs::read(layout.runtime()).unwrap(), b"Core 2.0.0");
         assert_eq!(fs::read(&layout.extension).unwrap(), b"extension 2.0.0");
+
+        let stale = fresh_staging(&layout, "stale").unwrap();
+        write_atomic(&stale.join("partial"), b"unfinished").unwrap();
+        clear_staging(&layout).unwrap();
+        assert!(!stale.try_exists().unwrap());
+        assert_eq!(fs::read(original.join(BINARY)).unwrap(), b"Core 2.0.0");
+
+        let retry = stage_core_with_tag(&layout, FULL, "retry");
+        let placed = super::place(&layout, retry).unwrap();
+        assert_eq!(placed, expected);
+        switch(&layout, &placed.version).unwrap();
+        assert_eq!(current(&layout).unwrap().as_deref(), Some("2.0.0"));
+        assert_eq!(layout.record("2.0.0").unwrap(), expected);
+        assert_eq!(fs::read(layout.runtime()).unwrap(), b"Core 2.0.0");
+        assert_eq!(fs::read(&layout.extension).unwrap(), b"extension 2.0.0");
+
+        drop(reader);
+        clear_staging(&layout).unwrap();
+        assert!(!original.try_exists().unwrap());
     }
 
     #[test]

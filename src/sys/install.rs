@@ -570,9 +570,8 @@ impl Staged {
 }
 
 /// Deletes leftover staging folders; call while holding the lock (IR req. 24).
+#[cfg(unix)]
 pub(crate) fn clear_staging(layout: &Layout) -> Result<(), String> {
-    #[cfg(windows)]
-    windows::claim_native_root(layout)?;
     let staging = layout.staging();
     if staging.exists() {
         make_writable_and_remove(&staging)?;
@@ -721,8 +720,8 @@ pub(crate) fn check_links(layout: &Layout) -> Result<(), String> {
 
 #[cfg(windows)]
 pub(crate) use windows::{
-    check_install_links, check_links, create_links, place, preflight_extension, remove_all,
-    repair_current, sync_runtime,
+    check_install_links, check_links, clear_staging, create_links, place, preflight_extension,
+    remove_all, repair_current, sync_runtime,
 };
 
 /// Creates the links that are missing (first install). The extension folder is created 0700 when
