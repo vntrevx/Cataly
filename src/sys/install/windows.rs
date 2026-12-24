@@ -326,6 +326,20 @@ fn check_entrypoints(layout: &Layout) -> Result<(), String> {
     }
 }
 
+/// A reader can still hold the probed image without delete sharing. Keep the checked
+/// source open while streaming to a fresh, unprobed leaf owned by staging cleanup.
+fn publication_copy(dir: &Path, name: &str, want: &str, cap: u64) -> Result<PathBuf, String> {
+    let source = dir.join(name);
+    let _source = open_checked_private(&source)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("{} is missing", source.display()))?;
+    let copy = dir.join(format!(".{name}.{}.tmp", crate::sys::unique_stem()));
+    if copy_hashed(&source, &copy, cap)? != want {
+        return Err(format!("{} does not match its record", source.display()));
+    }
+    Ok(copy)
+}
+
 /// A signed candidate can restore only the two private leaves owned by this exact receipt.
 /// Validate both before publishing either. Never move the folder or replace a healthy image:
 /// an installed invocation can be running from it even when the extension is damaged.
@@ -362,22 +376,19 @@ fn repair_version(layout: &Layout, old: &Record, staged: &Staged) -> Result<(), 
         {
             continue;
         }
-        let source = staged.dir.join(name);
-        if hash_if_present(&source, cap)?.as_deref() != Some(want) {
-            return Err(format!("{} does not match its record", source.display()));
-        }
-        repairs.push((source, dest, replace));
+        let copy = publication_copy(&staged.dir, name, want, cap)?;
+        repairs.push((copy, dest, replace));
     }
     if repairs.is_empty() {
         return Ok(());
     }
     // Publish the executable last. A failed or interrupted repair never removes a working
     // file or points at staging; each completed rename installs the original signed bytes.
-    for (source, dest, replace) in repairs {
+    for (copy, dest, replace) in repairs {
         if replace {
-            atomicwrites::replace_atomic(&source, &dest)
+            atomicwrites::replace_atomic(&copy, &dest)
         } else {
-            atomicwrites::move_atomic(&source, &dest)
+            atomicwrites::move_atomic(&copy, &dest)
         }
         .map_err(|e| format!("{}: {e}", dest.display()))?;
     }
@@ -419,17 +430,14 @@ fn replace_retained_edition(
     let dir = versions.join(version);
     let _pin = pin_workspace_dir(&dir, true).map_err(|e| e.to_string())?;
     verify_files(layout, old)?;
-    let source = staged.dir.join(BINARY);
-    if hash_if_present(&source, BINARY_MAX)?.as_deref() != Some(candidate.binary_sha256.as_str()) {
-        return Err(format!("{} does not match its record", source.display()));
-    }
+    let copy = publication_copy(&staged.dir, BINARY, &candidate.binary_sha256, BINARY_MAX)?;
 
     // Keep the rollback role until activation. Publishing the receipt first also leaves
     // ordinary signed repair able to finish the copy after an interruption.
     candidate.role.clone_from(&old.role);
     layout.write_record(candidate)?;
     let dest = dir.join(BINARY);
-    if let Err(error) = atomicwrites::replace_atomic(&source, &dest) {
+    if let Err(error) = atomicwrites::replace_atomic(&copy, &dest) {
         layout.write_record(old)?;
         return Err(format!("{}: {error}", dest.display()));
     }
@@ -453,31 +461,22 @@ fn prepare_version(layout: &Layout, staged: &Staged) -> Result<(), String> {
     let _parent = pin_workspace_dir(&versions, true)
         .map_err(|e| format!("pinning {}: {e}", versions.display()))?;
     let dest = versions.join(version);
-    match fs::symlink_metadata(&dest) {
-        Ok(_) => {
-            // Older installers could leave a complete folder without a receipt.
-            let (_pin, _) = release_folder(&dest)?;
-            verify_files(layout, &staged.record)?;
-            return layout.write_record(&staged.record);
+    if let Err(e) = fs::symlink_metadata(&dest) {
+        if e.kind() != ErrorKind::NotFound {
+            return Err(format!("inspecting {}: {e}", dest.display()));
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("inspecting {}: {e}", dest.display())),
+        create_private_dir(&dest).map_err(|e| format!("creating version folder: {e}"))?;
+    }
+    // A crash before the receipt leaves only an empty private directory. Never claim
+    // a populated one unless it is a complete, verified release from an older installer.
+    let (_pin, empty) = release_folder(&dest)?;
+    if !empty {
+        verify_files(layout, &staged.record)?;
+        return layout.write_record(&staged.record);
     }
 
-    // Record ownership before the first write so signed repair can finish an interrupted
-    // copy. If exclusive creation loses the name, don't leave a claim on someone else's tree.
+    // The directory is pinned before we record ownership and start the recoverable copy.
     layout.write_record(&staged.record)?;
-    if let Err(e) = create_private_dir(&dest) {
-        fs::remove_file(&receipt).map_err(|remove| {
-            format!(
-                "creating version folder: {e}; could not remove {}: {remove}",
-                receipt.display()
-            )
-        })?;
-        return Err(format!("creating version folder: {e}"));
-    }
-    let _pin =
-        pin_workspace_dir(&dest, true).map_err(|e| format!("pinning {}: {e}", dest.display()))?;
     for (name, want, cap) in staged.record.files().into_iter().rev() {
         let source = staged.dir.join(name);
         let got = copy_hashed(&source, &dest.join(name), cap)
@@ -1086,6 +1085,35 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_private_version_folder_can_be_completed_without_a_receipt() {
+        let dir = scratch("windows-empty-version");
+        let layout = layout_with(&dir, &[]);
+        ensure_private_dir(&layout.version_dir("2.0.0")).unwrap();
+
+        let placed = super::place(&layout, stage_core(&layout, FULL)).unwrap();
+        assert_eq!(layout.record("2.0.0").unwrap(), placed);
+        switch(&layout, &placed.version).unwrap();
+        assert_eq!(fs::read(layout.runtime()).unwrap(), b"Core 2.0.0");
+        assert_eq!(fs::read(&layout.extension).unwrap(), b"extension 2.0.0");
+    }
+
+    #[test]
+    fn an_unrecorded_version_with_unrelated_files_is_left_alone() {
+        let dir = scratch("windows-unrelated-version");
+        let layout = layout_with(&dir, &[]);
+        let version = layout.version_dir("2.0.0");
+        ensure_private_dir(&version).unwrap();
+        let notes = version.join("notes");
+        write_atomic(&notes, b"keep").unwrap();
+
+        assert!(super::place(&layout, stage_core(&layout, FULL)).is_err());
+        assert_eq!(fs::read(notes).unwrap(), b"keep");
+        assert!(!version.join(BINARY).try_exists().unwrap());
+        assert!(!version.join(EXTENSION).try_exists().unwrap());
+        assert!(!layout.record_file("2.0.0").try_exists().unwrap());
+    }
+
+    #[test]
     fn an_unrecorded_partial_version_is_not_claimed_or_completed() {
         let dir = scratch("windows-unclaimed-version");
         let layout = layout_with(&dir, &[]);
@@ -1101,25 +1129,34 @@ mod tests {
 
     #[test]
     fn a_kept_receipt_allows_finishing_an_interrupted_copy_before_activation() {
-        let dir = scratch("windows-interrupted-version");
-        let layout = layout_with(&dir, &[("1.0.0", "core")]);
-        switch(&layout, "1.0.0").unwrap();
-        let staged = stage_core(&layout, FULL);
-        layout.write_record(&staged.record).unwrap();
-        let version = layout.version_dir("2.0.0");
-        ensure_private_dir(&version).unwrap();
-        write_atomic(&version.join(EXTENSION), b"extension 2.0.0").unwrap();
-        let unrelated = version.join("notes");
-        write_atomic(&unrelated, b"keep").unwrap();
+        for (case, truncated) in [
+            ("windows-missing-binary", false),
+            ("windows-truncated-binary", true),
+        ] {
+            let dir = scratch(case);
+            let layout = layout_with(&dir, &[("1.0.0", "core")]);
+            switch(&layout, "1.0.0").unwrap();
+            let staged = stage_core(&layout, FULL);
+            layout.write_record(&staged.record).unwrap();
+            let version = layout.version_dir("2.0.0");
+            ensure_private_dir(&version).unwrap();
+            write_atomic(&version.join(EXTENSION), b"extension 2.0.0").unwrap();
+            if truncated {
+                write_atomic(&version.join(BINARY), b"Core").unwrap();
+            }
+            let unrelated = version.join("notes");
+            write_atomic(&unrelated, b"keep").unwrap();
 
-        assert!(switch(&layout, "2.0.0").is_err());
-        let placed = super::place(&layout, staged).unwrap();
-        assert_eq!(placed.role, "kept");
-        assert_eq!(current(&layout).unwrap().as_deref(), Some("1.0.0"));
-        assert_eq!(fs::read(&layout.extension).unwrap(), b"extension 1.0.0");
-        switch(&layout, &placed.version).unwrap();
-        assert_eq!(fs::read(layout.runtime()).unwrap(), b"Core 2.0.0");
-        assert_eq!(fs::read(unrelated).unwrap(), b"keep");
+            assert!(switch(&layout, "2.0.0").is_err());
+            let _reader = reader_without_delete_sharing(&staged.dir.join(BINARY));
+            let placed = super::place(&layout, staged).unwrap();
+            assert_eq!(placed.role, "kept");
+            assert_eq!(current(&layout).unwrap().as_deref(), Some("1.0.0"));
+            assert_eq!(fs::read(&layout.extension).unwrap(), b"extension 1.0.0");
+            switch(&layout, &placed.version).unwrap();
+            assert_eq!(fs::read(layout.runtime()).unwrap(), b"Core 2.0.0");
+            assert_eq!(fs::read(unrelated).unwrap(), b"keep");
+        }
     }
 
     #[test]
@@ -1146,7 +1183,9 @@ mod tests {
         assert_eq!(fs::read(&retained).unwrap(), FULL);
         drop(locked);
 
-        super::place(&layout, stage_core(&layout, FULL)).unwrap();
+        let staged = stage_core(&layout, FULL);
+        let _reader = reader_without_delete_sharing(&staged.dir.join(BINARY));
+        super::place(&layout, staged).unwrap();
         activate("2.0.0");
         assert_eq!(fs::read(layout.runtime()).unwrap(), b"Core 2.0.0");
         assert_eq!(layout.record("2.0.0").unwrap().edition, "core");
