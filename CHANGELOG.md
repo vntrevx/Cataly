@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Windows Setup and updates can install a new version while another process still has
+  the checked installer files open for reading. This avoids an intermittent “Access is
+  denied” error without requiring administrator privileges.
 - Reserve a Discord channel or thread for reviews that another session reads directly.
   Cataly leaves the original feedback in place, including in ordinary child threads, and
   explains what a stop affects when another publisher can still post under the same bot name.

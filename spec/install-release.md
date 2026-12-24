@@ -171,8 +171,11 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
     PE32+ x86-64 on Windows); the candidate binary's version report (requirement 5, run with a 5 s limit and 64 KiB
     output cap) states the expected version and this target.
 24. Staging: assets are written into a fresh folder under the staging folder (same file system as the version
-    folders), hashed while writing, then renamed to the version folder. Any staging folder found while holding the
-    lock is a leftover and is deleted first.
+    folders) and hashed while writing. On Unix the folder is renamed into place. On Windows a reader may still
+    hold the checked program open, so a new version is prepared in its own private folder without moving the
+    running or open image. An interrupted copy can be finished by the same signed release. An existing folder
+    without a receipt must already match the complete release. Only a verified version can become `current`.
+    Any staging folder found while holding the lock is a leftover and is deleted first.
 25. OMP compatibility: if `omp --version` (5 s limit) reports a version below the candidate's minimum, a first install
     proceeds with a warning; an update or rollback is held and tells the owner to update OMP first with OMP's own
     updater. If OMP is absent, install warns and proceeds.
