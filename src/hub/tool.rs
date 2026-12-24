@@ -86,6 +86,12 @@ const BEFORE_WORK_MODEL: &str = "Cataly's records and watches. op is one of: ans
     voice.restart (message), voice.reply (voice, text, \
     title?: the subject; the voice request is the owner's word), model.set (model, message: Cataly's own chat \
     model for its next start, not a work session). \
+    review.reserve|review.release|review.status (message only: fresh original Discord owner instruction \
+    in that watched channel or ordinary thread). Reserve reviews for an external workflow before \
+    acknowledging; it reads Discord directly, do not forward or implement. Channel rules also cover ordinary \
+    child threads. Check status for scope. Release only on an explicit reassignment addressed to Cataly, \
+    never on feedback, approval, a stop or a shared bot mention. Report the actual result; an independent \
+    publisher can still post. \
     Discord category assignment: category.set (name, model, message, all?). \
     Only watched channels; all: true adds current text/forum channels ONLY when \
     the owner explicitly asks to watch them. If none watched, ask permission first. To unassign: \

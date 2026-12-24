@@ -29,6 +29,8 @@ mod phone;
 mod proof;
 #[path = "discord_relay/restart_safety.rs"]
 mod restart_safety;
+#[path = "discord_relay/review.rs"]
+mod review;
 mod support;
 #[path = "discord_relay/thread_owner.rs"]
 mod thread_owner;
@@ -7192,6 +7194,32 @@ fn lane_in_thread(hub: &TestHub, fake: &FakeDiscord, id: u64, cwd: &std::path::P
     });
     hub.call("lane", params).unwrap();
     thread
+}
+
+#[test]
+fn a_parent_review_reservation_does_not_take_over_an_existing_work_thread() {
+    let fake = FakeDiscord::start();
+    let (mut hub, cwd) = lane_hub(&fake, &[], "fake/primary");
+    let thread = lane_in_thread(&hub, &fake, id_now(1), &cwd);
+    let session = hub.json(&["status", "work", "--all", "--json"]);
+    let file = session[0]["session_file"].as_str().unwrap();
+    let reserve = id_now(2);
+    fake.say(FakeDiscord::message(CH, reserve, OWNER, "!review external"));
+    assert!(bot_reply(&fake, reserve).contains("외부"));
+    let request = FakeDiscord::message(&thread, id_now(3), OWNER, "existing lane follow-up");
+    fake.say(request.clone());
+    fake.gw(Gw::Dispatch("MESSAGE_CREATE", request));
+    in_file(&hub, file, "existing lane follow-up");
+    desk_idle(&hub);
+    assert_eq!(
+        requests_in(std::path::Path::new(file))
+            .iter()
+            .filter(|r| r.contains("existing lane follow-up"))
+            .count(),
+        1
+    );
+    assert_eq!(requests(&hub), Vec::<String>::new());
+    assert!(hub.stop().success());
 }
 
 #[test]

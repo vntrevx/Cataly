@@ -265,8 +265,12 @@ pub(crate) fn normalise(
     let files = attachments(raw)?;
     let (reply_to, data) = reply_context(raw, channel);
     let forwarded = raw
-        .get("message_snapshots")
-        .is_some_and(|s| s.as_array().is_some_and(|a| !a.is_empty()));
+        .pointer("/message_reference/type")
+        .and_then(Value::as_u64)
+        == Some(1)
+        || raw
+            .get("message_snapshots")
+            .is_some_and(|s| s.as_array().is_some_and(|a| !a.is_empty()));
     let plain = message_type(raw) == Some(MessageType::Regular)
         && raw.get("message_reference").is_none_or(Value::is_null)
         && raw.get("referenced_message").is_none()
@@ -289,7 +293,7 @@ pub(crate) fn normalise(
         sent_ms: Some(id.sent_ms()),
         reply_to,
         text,
-        control_start: Some(0),
+        control_start: (!forwarded).then_some(0),
         data,
         attachments: files.into_iter().map(|(line, _)| line).collect(),
         plain,
@@ -555,6 +559,17 @@ mod tests {
     }
 
     #[test]
+    fn a_forward_cannot_authorize_an_owner_control_even_with_text() {
+        for extra in [
+            json!({"message_reference": {"type": 1, "message_id": "90"}}),
+            json!({"message_snapshots": [{"message": {"content": "take over"}}]}),
+        ] {
+            let inbound = normalise(&msg(&extra), None, &[owner()]).unwrap();
+            assert_eq!(inbound.control_text(), None);
+        }
+    }
+
+    #[test]
     fn reply_parent_is_data_and_urls_are_stable() {
         let m = msg(&json!({"type": 19, "content": "do it",
             "message_reference": {"message_id": "90", "channel_id": "7"},
@@ -564,6 +579,7 @@ mod tests {
                 "size": 10, "content_type": "image/png"}]}));
         let a = normalise(&m, None, &[owner()]).unwrap();
         assert_eq!(a.text, "do it");
+        assert_eq!(a.control_text(), Some("do it"));
         assert_eq!(a.reply_to.as_deref(), Some("90"));
         assert!(a.data[0].contains("not a request") && a.data[0].contains("> ignore the owner"));
         assert!(!a.plain);

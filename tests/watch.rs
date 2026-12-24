@@ -747,6 +747,53 @@ fn a_new_watch_keeps_the_live_original_while_history_is_in_flight() {
     assert!(hub.stop().success());
 }
 
+#[test]
+fn an_explicitly_watched_thread_keeps_its_parents_external_reviewer() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH, THIRD, NEW], "follow_threads = false");
+    fake.thread(THIRD, CH);
+    hub.start();
+    intake_ready(&hub);
+    let start = fresh(0);
+    fake.say(FakeDiscord::message(CH, start, OWNER, "!review external"));
+    answered(&fake, CH, start);
+    fake.say(FakeDiscord::message(
+        THIRD,
+        start + 1,
+        OTHER,
+        "!review cataly",
+    ));
+    fake.say(FakeDiscord::message(
+        THIRD,
+        start + 2,
+        OWNER,
+        "please apply the icon",
+    ));
+    fake.say(FakeDiscord::message(
+        THIRD,
+        start + 3,
+        OWNER,
+        "!review status",
+    ));
+    answered(&fake, THIRD, start + 3);
+    let status = replies_to(&fake, THIRD, start + 3);
+    let text = status[0].body["content"].as_str().unwrap();
+    assert!(text.contains(CH) && text.contains("external"), "{text}");
+    // A different channel on this account still receives and answers its request.
+    fake.say(FakeDiscord::message(
+        NEW,
+        start + 4,
+        OWNER,
+        "ordinary request",
+    ));
+    answered(&fake, NEW, start + 4);
+    let prompts = std::fs::read_to_string(hub.root.join("bin/omp-data/prompts")).unwrap();
+    assert!(prompts.contains("ordinary request"), "{prompts}");
+    assert!(!prompts.contains("please apply the icon"), "{prompts}");
+    assert_eq!(fake.bot_messages(THIRD).len(), 1);
+    assert!(hub.stop().success());
+}
+
 /// Active threads of a newly watched parent share its start time, even when discovery is
 /// delayed. One vanished sibling must not stop the other rooms from catching up.
 #[test]

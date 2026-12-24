@@ -214,6 +214,101 @@ fn discord_requests_against_stock_omp() {
     assert!(hub.stop().success());
 }
 
+/// Script the lead's tool choices, not its interpretation of feedback. Even a real owner
+/// message left for the project in Discord cannot authorise a release through stock OMP.
+#[test]
+fn stock_lead_needs_a_direct_owner_handoff_to_reclaim_a_review_thread() {
+    const THREAD: &str = "800000000000000001";
+    if !enabled() {
+        return;
+    }
+    let fake = FakeDiscord::start();
+    fake.thread(THREAD, CH);
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let first = (u64::try_from(ms).unwrap() - 1_420_070_400_000) << 22;
+    let reserve = format!("[discord {CH}/{first}]");
+    let feedback = format!("discord:{THREAD}/{}", first + 1);
+    let status = format!("[discord {THREAD}/{}]", first + 2);
+    let release = format!("[discord {THREAD}/{}]", first + 4);
+    let model = FakeModel::start_with_tools(move |text, body| {
+        let replies = body["messages"]
+            .as_array()?
+            .iter()
+            .rev()
+            .take_while(|m| m["role"] != "user")
+            .filter(|m| m["role"] == "tool")
+            .count();
+        let (op, message) = match replies {
+            0 if text.contains(&reserve) => ("review.reserve", &reserve),
+            0 if text.contains(&status) && text.contains("[review]") => {
+                ("review.release", &feedback)
+            }
+            1 if text.contains(&status) => ("review.status", &status),
+            0 if text.contains(&release) => ("review.release", &release),
+            _ => return None,
+        };
+        Some(("cataly", serde_json::json!({"op":op, "message":message})))
+    });
+    let mut hub = hub(&fake, &model, "[hub]\nlanguage = \"en\"\n");
+    hub.start();
+    settled(&hub);
+    let ask = |room: &str, id: u64, text: &str| {
+        fake.say(FakeDiscord::message(room, id, OWNER, text));
+        let id = id.to_string();
+        fake.wait(WAIT, |f| {
+            f.creates()
+                .into_iter()
+                .find(|c| reference(c).as_deref() == Some(id.as_str()))
+        });
+        settled(&hub);
+    };
+    ask(
+        CH,
+        first,
+        "Leave reviews here for the project to read directly.",
+    );
+    let comment = "Go ahead with the blue icon";
+    fake.say(FakeDiscord::message(THREAD, first + 1, OWNER, comment));
+    ask(THREAD, first + 2, "Cataly, who handles reviews here?");
+    let apply = "Apply the blue icon now";
+    fake.say(FakeDiscord::message(THREAD, first + 3, OWNER, apply));
+    ask(
+        THREAD,
+        first + 4,
+        "Cataly, take over reviews in this thread.",
+    );
+
+    let receipts: Vec<_> = model
+        .bodies()
+        .iter()
+        .filter_map(|body| body["messages"].as_array()?.last())
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].to_string())
+        .collect();
+    let [reserved, _, status, released] = receipts.as_slice() else {
+        panic!("expected reserve, refused release, status and release: {receipts:?}");
+    };
+    for receipt in [reserved, status] {
+        assert!(
+            receipt.to_ascii_lowercase().contains("external"),
+            "{receipt}"
+        );
+    }
+    assert!(released.contains("Cataly"), "{released}");
+    let next = "Compare the two green icons";
+    ask(THREAD, first + 5, next);
+    let chat = hub.json(&["chat", "status", "--json"]);
+    let file = chat["session"]["session_file"].as_str().unwrap();
+    let transcript = std::fs::read_to_string(file).unwrap();
+    assert!(!transcript.contains(comment));
+    assert!(!transcript.contains(apply));
+    assert_eq!(transcript.matches(next).count(), 1);
+    assert!(hub.stop().success());
+}
+
 /// A missing literal tag must not fall back to a different catalog entry. Check what OMP actually
 /// sends to the provider after each panel submission, including a valid tag on the same model.
 #[test]

@@ -230,6 +230,8 @@ impl Relay for DiscordRelay {
 struct Listed {
     kind: ChannelType,
     guild: Option<Snowflake>,
+    /// Discord ancestry for routing, not a grant to watch this parent or its other threads.
+    thread_parent: Option<Snowflake>,
     /// Lower bound for history under a parent added on this connection, including its threads.
     added_after: Option<i64>,
 }
@@ -253,6 +255,22 @@ impl Missing {
 }
 
 impl Listed {
+    fn from_info(info: &Value) -> Self {
+        let kind = super::channel_kind(info).unwrap_or(ChannelType::GuildText);
+        // For a non-thread, parent_id names a category.
+        let thread_parent = if kind.is_thread() {
+            str_field(info, "parent_id").and_then(Snowflake::parse)
+        } else {
+            None
+        };
+        Self {
+            kind,
+            guild: str_field(info, "guild_id").and_then(Snowflake::parse),
+            thread_parent,
+            added_after: None,
+        }
+    }
+
     /// Forum and media channels hold no messages of their own (DISC-IN req. 7).
     fn forum(self) -> bool {
         matches!(self.kind, ChannelType::GuildForum | ChannelType::GuildMedia)
@@ -283,6 +301,7 @@ struct Scope {
 /// A pending history read survives thread discovery and is renewed by a later overflow.
 #[derive(Clone, Copy)]
 struct PendingRoom {
+    /// The watch that admitted a followed thread. A directly listed thread has its own watch.
     parent: Option<Snowflake>,
     revision: u64,
     /// Only a full queue defers live owners to REST. During overflow the queue can
@@ -346,13 +365,13 @@ impl Scope {
     fn fence_scope(&mut self) {
         self.completed_threads.get_or_insert_default().clear();
         let revision = self.next_revision();
-        for (room, parent) in self
-            .listed
-            .iter()
-            .filter(|(_, l)| !l.forum())
-            .map(|(c, _)| (*c, None))
-            .chain(self.threads.iter().map(|(t, p)| (*t, Some(*p))))
-        {
+        // A direct watch takes precedence even if a Gateway event also discovered the thread.
+        for (room, parent) in self.threads.iter().map(|(t, p)| (*t, Some(*p))).chain(
+            self.listed
+                .iter()
+                .filter(|(_, l)| !l.forum())
+                .map(|(c, _)| (*c, None)),
+        ) {
             // A reconnect renews the read, but must not forget an earlier overflow.
             self.catching_up
                 .entry(room)
@@ -411,6 +430,11 @@ impl Scope {
             }
             self.catching_up.remove(&room);
         }
+    }
+
+    /// Persist the real parent for both kinds of thread, without changing the watch boundary.
+    fn thread_parent(&self, room: Snowflake, followed_by: Option<Snowflake>) -> Option<Snowflake> {
+        followed_by.or_else(|| self.listed.get(&room)?.thread_parent)
     }
 
     /// Whether the channel is in scope, and its listed parent when it is a followed thread.
@@ -735,6 +759,10 @@ impl<T: Runtime> Intake<T> {
             };
             if watched {
                 let room = id(&room).map_err(Stop::Fatal)?;
+                // A direct watch supplies its own fence, including after a failed probe.
+                if scope.listed.contains_key(&room) || scope.missing.contains_key(&room) {
+                    continue;
+                }
                 scope.catching_up.entry(room).or_insert(PendingRoom {
                     parent: Some(parent),
                     revision,
@@ -796,11 +824,7 @@ impl<T: Runtime> Intake<T> {
         known: bool,
     ) -> Result<Option<(Listed, Option<i64>)>, RestError> {
         let info = self.rest.channel(channel).await?;
-        let listed = Listed {
-            kind: super::channel_kind(&info).unwrap_or(ChannelType::GuildText),
-            guild: str_field(&info, "guild_id").and_then(Snowflake::parse),
-            added_after: None,
-        };
+        let listed = Listed::from_info(&info);
         let reason = if listed.kind == ChannelType::GuildCategory {
             Some("a Discord category cannot receive messages; watch its individual channels")
         } else if listed.forum() && !self.settings().follow_threads {
@@ -871,7 +895,7 @@ impl<T: Runtime> Intake<T> {
                 relay: NAME.into(),
                 room: room.clone(),
                 position,
-                parent: None,
+                parent: listed.thread_parent.map(|p| p.to_string()),
             })
             .await
             .map_err(Stop::Retry)?;
@@ -1424,6 +1448,23 @@ impl<T: Runtime> Intake<T> {
         });
     }
 
+    async fn history_baseline(
+        &self,
+        room: Snowflake,
+        position: i64,
+        parent: Option<Snowflake>,
+    ) -> Result<(), HistoryError> {
+        self.write(RelayWrite::Baseline {
+            relay: NAME.into(),
+            room: room.to_string(),
+            position,
+            parent: parent.map(|p| p.to_string()),
+        })
+        .await
+        .map(drop)
+        .map_err(HistoryError::Store)
+    }
+
     /// A pending lookup owns the prefix strictly before its message. The ordinary
     /// catch-up read resumes after adoption, with the original already in the queue.
     async fn read_room(
@@ -1432,9 +1473,13 @@ impl<T: Runtime> Intake<T> {
         parent: Option<Snowflake>,
         until: Option<Snowflake>,
     ) -> Result<bool, HistoryError> {
-        if self.scope().pending.first(room) != until {
-            return Ok(false);
-        }
+        let thread_parent = {
+            let scope = self.scope();
+            if scope.pending.first(room) != until {
+                return Ok(false);
+            }
+            scope.thread_parent(room, parent)
+        };
         let pos = self
             .store
             .read(move |r| r.position(NAME, &room.to_string()))
@@ -1450,16 +1495,15 @@ impl<T: Runtime> Intake<T> {
             if self.scope().pending.contains(room) {
                 return Ok(false);
             }
-            self.write(RelayWrite::Baseline {
-                relay: NAME.into(),
-                room: room.to_string(),
-                position,
-                parent: parent.map(|p| p.to_string()),
-            })
-            .await
-            .map_err(HistoryError::Store)?;
+            self.history_baseline(room, position, thread_parent).await?;
             return Ok(true);
         };
+        // Earlier versions saved directly listed threads without a parent. Fill only that
+        // metadata before the queue drains, preserving the cursor and any hold.
+        if pos.parent.is_none() && thread_parent.is_some() {
+            self.history_baseline(room, pos.position, thread_parent)
+                .await?;
+        }
         if pos.held.is_some() {
             return Ok(until.is_none());
         }
@@ -1662,21 +1706,24 @@ impl<T: Runtime> Intake<T> {
             }
             Gate::Owner => {
                 let admission = self.admission.lock().await;
-                if read_at.is_some() {
+                let thread_parent = {
                     let mut scope = self.scope();
-                    let overflow = scope.catching_up.get(&room).and_then(|p| p.overflow_before);
-                    if let Some(before) = overflow {
+                    if read_at.is_some()
+                        && let Some(before) =
+                            scope.catching_up.get(&room).and_then(|p| p.overflow_before)
+                    {
                         // Leave this owner to history, even after capacity returns. Renew the
                         // fence because an in-flight history snapshot may not include it yet.
                         scope.fence(room, parent, Some(before.min(message.seq())));
                         return false;
                     }
-                }
+                    scope.thread_parent(room, parent)
+                };
                 let arrival = Arrival {
                     room: room.to_string(),
                     message: message.to_string(),
                     seq: message.seq(),
-                    parent: parent.map(|p| p.to_string()),
+                    parent: thread_parent.map(|p| p.to_string()),
                     raw: raw.to_string(),
                 };
                 match self.pipeline.arrive(arrival, read_at, &self.wake).await {
@@ -1811,26 +1858,25 @@ impl<T: Runtime> Intake<T> {
     fn queue_scope(&self, row: &QueueRow, snapshot: u64) -> QueueScope {
         let config = self.jobs.ctx().config.borrow();
         let scope = self.scope();
-        let mut state = QueueScope::Removed;
-        for id in [Some(row.room.as_str()), row.parent.as_deref()]
-            .into_iter()
-            .flatten()
-            .filter_map(Snowflake::parse)
+        let Some(room) = Snowflake::parse(&row.room) else {
+            return QueueScope::Removed;
+        };
+        let Some(watch) = queue_watch(
+            &config.discord.channels,
+            config.discord.follow_threads,
+            room,
+            row.parent.as_deref(),
+        ) else {
+            return QueueScope::Removed;
+        };
+        if !scope.listed.contains_key(&watch)
+            || scope
+                .drain_before(room, snapshot)
+                .is_some_and(|before| row.seq >= before)
         {
-            if config.discord.channels.contains(&id) {
-                if scope.listed.contains_key(&id) {
-                    if let Some(room) = Snowflake::parse(&row.room)
-                        && let Some(before) = scope.drain_before(room, snapshot)
-                        && row.seq >= before
-                    {
-                        return QueueScope::Waiting;
-                    }
-                    return QueueScope::Listed;
-                }
-                state = QueueScope::Waiting;
-            }
+            return QueueScope::Waiting;
         }
-        state
+        QueueScope::Listed
     }
 
     pub(super) fn watches_command_room(&self, channel: Snowflake, thread_only: bool) -> bool {
@@ -1993,6 +2039,23 @@ impl<T: Runtime> Intake<T> {
         }
         Ok(step)
     }
+}
+
+/// A queued parent is metadata, not authority to fall back from an unavailable direct watch
+/// or to keep a removed thread when following is disabled.
+fn queue_watch(
+    channels: &[Snowflake],
+    follow_threads: bool,
+    room: Snowflake,
+    parent: Option<&str>,
+) -> Option<Snowflake> {
+    if channels.contains(&room) {
+        return Some(room);
+    }
+    parent
+        .filter(|_| follow_threads)
+        .and_then(Snowflake::parse)
+        .filter(|p| channels.contains(p))
 }
 
 /// Registration must not hold up ordinary Gateway intake.
@@ -2218,6 +2281,37 @@ impl Presence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listed_threads_keep_their_parent_without_inheriting_a_watch() {
+        let room = id("700000000000000007").unwrap();
+        let parent = id("600000000000000001").unwrap();
+        let info =
+            |kind: u8| Listed::from_info(&json!({"type": kind, "parent_id": parent.to_string()}));
+        let mut scope = Scope::default();
+        for kind in [10, 11, 12] {
+            scope.listed.insert(room, info(kind));
+            assert_eq!(scope.thread_parent(room, None), Some(parent));
+            assert!(matches!(scope.room(room), InScope::Listed));
+            assert!(matches!(scope.room(parent), InScope::No));
+        }
+        for kind in [0, 5, 15, 16] {
+            assert_eq!(info(kind).thread_parent, None, "a category is not a parent");
+        }
+
+        // Following and listing can overlap during a reload. The thread keeps its own
+        // catch-up boundary, not the one from a newly added parent channel.
+        scope.follow_thread(room, parent);
+        scope.fence_scope();
+        assert_eq!(scope.catching_up.get(&room).unwrap().parent, None);
+        let saved = parent.to_string();
+        let watch =
+            |channels: &[Snowflake], follow| queue_watch(channels, follow, room, Some(&saved));
+        assert_eq!(watch(&[parent, room], true), Some(room));
+        assert_eq!(watch(&[room], false), Some(room));
+        assert_eq!(watch(&[parent], false), None);
+        assert_eq!(watch(&[parent], true), Some(parent));
+    }
 
     /// The automatic presence publishes each new state, and nothing for the same state again.
     #[test]

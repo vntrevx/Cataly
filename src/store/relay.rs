@@ -9,6 +9,9 @@ use super::lead::{self, LeadDone, SuperkitSource};
 use super::{Reads, host};
 use crate::host::inbox;
 
+mod review;
+pub(crate) use review::ReviewRoute;
+
 /// The whole arrival queue of one relay is capped at 256 MiB (DISC-IN req. 24).
 pub(crate) const QUEUE_CAP_BYTES: i64 = 256 * 1024 * 1024;
 /// Hand-offs, read marks and reply receipts are kept at least this long (DISC-IN req. 52,
@@ -235,6 +238,8 @@ pub(crate) enum RelayWrite {
     },
     /// A newly recorded owner hand-off was accepted by the lead.
     OwnerSeen,
+    /// Reserve an ordinary Discord room for external review or release an existing reservation.
+    DiscordReview(ReviewRoute),
     /// Takes the queued control, commits the setting if admitted, and queues its receipt.
     SuperkitCommand {
         source: SuperkitSource,
@@ -409,6 +414,8 @@ pub(crate) enum RelayDone {
     Kept(bool),
     /// The queued command is finished, but its selected receipt could not be rendered.
     ControlUnpostable(String),
+    /// Applied or an exact replay. A stale source or a superseded decision changes nothing.
+    DiscordReview(bool),
     /// [`RelayWrite::SetPromise`]: the receipt, watch and notice committed together.
     PromiseSet(bool),
     /// [`RelayWrite::TakePromiseNotice`]: whether this call claimed the notice.
@@ -653,6 +660,9 @@ fn reset(tx: &Transaction<'_>, relay: &str) -> rusqlite::Result<()> {
     ] {
         tx.execute(&format!("DELETE FROM {table} WHERE relay = ?1"), [relay])?;
     }
+    if relay == "discord" {
+        tx.execute("DELETE FROM coord WHERE kind = ?1", [review::KIND])?;
+    }
     Ok(())
 }
 
@@ -750,6 +760,7 @@ pub(super) fn write(
         | RelayWrite::Arrive { .. }
         | RelayWrite::Handed { .. } => write_rows(tx, change, now),
         RelayWrite::OwnerSeen => owner_seen(tx, now),
+        RelayWrite::DiscordReview(route) => route.apply(tx, now).map(RelayDone::DiscordReview),
         RelayWrite::SuperkitCommand { .. } => write_superkit(tx, change, now),
         RelayWrite::Finish { .. }
         | RelayWrite::Doubt { .. }
@@ -910,9 +921,14 @@ fn write_rows(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite::
                 |r| r.get(0),
             )?;
             let position = below.map_or(*position, |b| b.min(*position));
+            // A previously followed thread may only now have a verified Discord parent.
+            // Fill that gap without resetting its cursor, hold or known parent.
             tx.execute(
-                "INSERT OR IGNORE INTO positions (relay, room, position, parent, held, updated_ms) \
-                 VALUES (?1, ?2, ?3, ?4, NULL, ?5)",
+                "INSERT INTO positions (relay, room, position, parent, held, updated_ms) \
+                 VALUES (?1, ?2, ?3, ?4, NULL, ?5) \
+                 ON CONFLICT (relay, room) DO UPDATE SET parent = excluded.parent, \
+                 updated_ms = excluded.updated_ms WHERE excluded.relay = 'discord' \
+                 AND positions.parent IS NULL AND excluded.parent IS NOT NULL",
                 params![relay, room, position, parent, now],
             )?;
             Ok(RelayDone::Done)
@@ -1691,6 +1707,27 @@ fn restart_result_allowed(
     )
 }
 
+/// Shared by citation reads and the review writer. The latter requires the exact request
+/// to still be waiting in the transaction that changes the room's routing.
+fn original_owner_word(
+    db: &rusqlite::Connection,
+    relay: &str,
+    room: &str,
+    message: &str,
+    waiting_seq: Option<i64>,
+) -> rusqlite::Result<Option<(String, i64, i64)>> {
+    db.query_row(
+        "SELECT COALESCE(o.superkit_text, o.text), o.original_owner_sent_ms, o.admitted_ms \
+         FROM handoffs h JOIN owed_replies o USING (relay, room, message) \
+         WHERE h.relay = ?1 AND h.room = ?2 AND h.message = ?3 AND h.target = ?4 \
+         AND h.state IN ('handed', 'delivered') AND o.original_owner_sent_ms IS NOT NULL \
+         AND (?5 IS NULL OR (h.seq = ?5 AND h.answer = 'waiting'))",
+        params![relay, room, message, inbox::LEAD, waiting_seq],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .optional()
+}
+
 impl Reads {
     pub(crate) fn restart_result_allowed(
         &self,
@@ -1982,16 +2019,7 @@ impl Reads {
         room: &str,
         message: &str,
     ) -> rusqlite::Result<Option<(String, i64, i64)>> {
-        self.0
-            .query_row(
-                "SELECT COALESCE(o.superkit_text, o.text), o.original_owner_sent_ms, o.admitted_ms \
-                 FROM handoffs h JOIN owed_replies o USING (relay, room, message) \
-                 WHERE h.relay = ?1 AND h.room = ?2 AND h.message = ?3 AND h.target = ?4 \
-                 AND h.state IN ('handed', 'delivered') AND o.original_owner_sent_ms IS NOT NULL",
-                params![relay, room, message, inbox::LEAD],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()
+        original_owner_word(&self.0, relay, room, message, None)
     }
 
     /// A proposal is one exact, confirmed answer part. Bind the actual destination, including
@@ -2487,7 +2515,7 @@ mod tests {
     use super::*;
     use crate::store::tests::open_temp;
 
-    fn arrive(room: &str, seq: i64) -> RelayWrite {
+    pub(super) fn arrive(room: &str, seq: i64) -> RelayWrite {
         RelayWrite::Arrive {
             relay: "discord".into(),
             position_dedupe: true,

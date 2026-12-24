@@ -20,6 +20,7 @@ use tokio::sync::{Notify, RwLock, watch};
 
 use super::context::{self, Context};
 use super::intake::{AnswerLatency, LeadAnswer, Shared};
+use super::review;
 use super::stop::{self, Aim, Refusal};
 use super::superkit::Command;
 use super::{Inbound, PartOutcome, Relay};
@@ -1669,6 +1670,51 @@ impl<T: Runtime> Core<T> {
         }
     }
 
+    /// A reserved Discord conversation has no implicit Cataly recipient. Settle it before
+    /// recording a lead request, adding context or interrupting a turn in another room.
+    async fn destination(
+        self: &Arc<Self>,
+        row: &QueueRow,
+        inbound: &Inbound,
+        read_at: Option<Instant>,
+        found: Option<&HandoffRow>,
+    ) -> Result<std::ops::ControlFlow<Step, (LaneRoute, String)>, String> {
+        use std::ops::ControlFlow::{Break, Continue};
+
+        let stop = found.map_or_else(|| self.stop_word(inbound), |h| h.target == STOP_TARGET);
+        if found.is_none() && self.discord_room(&row.room).is_some() {
+            let language = self.config.borrow().hub.language;
+            match review::route(&self.store, inbound, stop, language).await? {
+                review::Route::Normal => {}
+                review::Route::Addressed(note) => return Ok(Continue((LaneRoute::Lead, note))),
+                action => {
+                    self.finish(&row.room, &row.message, None).await?;
+                    if let review::Route::Receipt(text) = action {
+                        let me = Arc::clone(self);
+                        let (room, message) = (row.room.clone(), row.message.clone());
+                        crate::sys::spawn_detached(async move {
+                            me.control_reply(&room, &message, "review", &text).await;
+                        });
+                    }
+                    return Ok(Break(Step::Done));
+                }
+            }
+        }
+        if stop {
+            return self.stop(row, inbound, read_at).await.map(Break);
+        }
+        let saved = found.filter(|_| self.discord_room(&row.room).is_some());
+        if let Some(h) = saved
+            && h.target != inbox::LEAD
+            && self.awaiting_resume(&h.target)
+        {
+            return Ok(Break(Step::Deferred));
+        }
+        let mut routing = String::new();
+        let route = self.lane_route(&row.room, &mut routing, saved).await?;
+        Ok(Continue((route, routing)))
+    }
+
     /// Hands a queued owner message to the lead or work session (DISC-IN req. 46-47).
     /// `read_at` is its frame's read time when it came live, for the wake latency.
     pub(crate) async fn hand_off(
@@ -1699,21 +1745,11 @@ impl<T: Runtime> Core<T> {
                     .await;
             }
         }
-        // A message once taken as a stop stays one, whatever the stop words are now.
-        let taken_as_stop = found.is_some_and(|h| h.target == STOP_TARGET);
-        if taken_as_stop || (found.is_none() && self.stop_word(inbound)) {
-            return self.stop(row, inbound, read_at).await;
-        }
+        let (route, routing) = match self.destination(row, inbound, read_at, found).await? {
+            std::ops::ControlFlow::Break(step) => return Ok(step),
+            std::ops::ControlFlow::Continue(route) => route,
+        };
         let saved = found.filter(|_| self.discord_room(&row.room).is_some());
-        if let Some(h) = saved
-            && h.target != inbox::LEAD
-            && self.awaiting_resume(&h.target)
-        {
-            return Ok(Step::Deferred);
-        }
-        // Only a message handed to Cataly needs a lead reminder (OPC-57).
-        let mut routing = String::new();
-        let route = self.lane_route(&row.room, &mut routing, saved).await?;
         let words = route.thread_words(inbound, &source);
         let (lane, words) = match route {
             LaneRoute::Deferred => return Ok(Step::Deferred),

@@ -51,7 +51,7 @@ const CHILD_OUTPUT: u64 = 8 * 1024;
 
 /// The owner-bound ops besides `update.install` (`hub::updater`).
 /// `pr.follow` and `pr.unfollow` are not among them ([`follow`]).
-pub(crate) const OPS: [&str; 15] = [
+pub(crate) const OPS: [&str; 18] = [
     "hub.restart",
     "chat.restart",
     "config.reload",
@@ -62,6 +62,9 @@ pub(crate) const OPS: [&str; 15] = [
     "model.set",
     "category.set",
     "category.clear",
+    "review.reserve",
+    "review.release",
+    "review.status",
     "persona.set",
     "avatar.set",
     "guidance.apply",
@@ -303,10 +306,82 @@ pub(crate) async fn preflight(store: &Store, word: &Word, what: &str) -> Result<
     }
 }
 
+/// A review rule belongs to the cited room, never an answer destination or a caller-selected
+/// channel. Recheck the watch and work-thread claim: either can change after hand-off.
+async fn review_word(
+    store: &Store,
+    settings: &crate::config::DiscordSettings,
+    input: &Value,
+) -> Result<(Word, i64), String> {
+    if input.as_object().is_none_or(|args| args.len() != 2) {
+        return Err("review controls take only op and message; omit room".into());
+    }
+    let (word, sent) = original_word_at(store, p::MESSAGE.some(input)?).await?;
+    if word.relay != "discord" || !settings.intake() {
+        return Err("cite an owner request in a watched Discord channel or thread".into());
+    }
+    let room = crate::relay::discord::Snowflake::parse(&word.room).ok_or(CITE)?;
+    let message = crate::relay::discord::Snowflake::parse(&word.message).ok_or(CITE)?;
+    let now = crate::sys::now_ms();
+    if !(now - crate::store::relay::OWED_WINDOW_MS..=now).contains(&sent) {
+        return Err("ask for a fresh Discord review instruction in that room".into());
+    }
+    // A delayed hand-off or an answer to an open question is not a reassignment.
+    if p::OP.some(input)? == "review.release" && !crate::relay::review::addressed(&word.text) {
+        return Err("ask the owner to address Cataly explicitly to reassign reviews".into());
+    }
+    let listed = settings.channels.contains(&room);
+    let (word, claimed, parent) = store
+        .read(move |r| {
+            let claimed = !r
+                .open_keys_in_thread(&format!("discord:{}", word.room))?
+                .is_empty();
+            let parent = if listed {
+                None
+            } else {
+                r.position("discord", &word.room)?.and_then(|p| p.parent)
+            };
+            Ok((word, claimed, parent))
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    if claimed {
+        return Err("review controls do not change a Cataly work thread".into());
+    }
+    let followed = settings.follow_threads
+        && parent
+            .as_deref()
+            .and_then(crate::relay::discord::Snowflake::parse)
+            .is_some_and(|id| settings.channels.contains(&id));
+    if !(listed || followed) {
+        return Err("the cited Discord room is no longer watched".into());
+    }
+    Ok((word, message.seq()))
+}
+
 /// Runs one owner-bound op of [`OPS`] on the owner's word.
 pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<String, String> {
     match op {
         "voice.reply" => return voice_reply(hub, input).await,
+        "review.reserve" | "review.release" | "review.status" => {
+            let config = hub.config();
+            let (word, seq) = review_word(&hub.store, &config.discord, input).await?;
+            let external = match op {
+                "review.reserve" => Some(true),
+                "review.release" => Some(false),
+                _ => None,
+            };
+            let done = crate::relay::review::control(
+                &hub.store,
+                &word.room,
+                seq,
+                external,
+                config.hub.language,
+            )
+            .await?;
+            record(hub, op, &word, &done, false).await;
+            return Ok(done);
+        }
         "guidance.apply" => {
             if input.as_object().is_none_or(|args| args.len() != 2) {
                 return Err("guidance.apply takes only op and message, never edits".into());
@@ -915,6 +990,62 @@ mod tests {
             .await
             .unwrap_err();
         assert!(why.starts_with("message:"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn review_requires_a_fresh_original_request_in_its_own_watched_room() {
+        let (store, _h, _dir) = open_temp("review-word");
+        let mut settings = crate::config::DiscordSettings {
+            owner: crate::relay::discord::Snowflake::parse("2"),
+            channels: vec![crate::relay::discord::Snowflake::parse("7").unwrap()],
+            ..Default::default()
+        };
+        let now = crate::sys::now_ms();
+        let seq = crate::relay::discord::Snowflake::at_ms(now);
+        for (relay, id, sent, text) in [
+            ("discord", seq, Some(now), "Cataly, take over reviews here"),
+            ("discord", seq + 1, Some(now), "go ahead"),
+            ("discord", seq + 2, None, "Cataly, take over reviews here"),
+            ("discord", 1, Some(1), "Cataly, take over reviews here"),
+            ("telegram", seq, Some(now), "Cataly, take over reviews here"),
+        ] {
+            store
+                .relay(RelayWrite::Handed {
+                    relay: relay.into(),
+                    room: "7".into(),
+                    message: id.to_string(),
+                    seq: id,
+                    target: crate::host::inbox::LEAD.into(),
+                    request_id: format!("{relay}:7:{id}"),
+                    digest: "d".into(),
+                    words: Some(OwnerWords::Lead {
+                        text: text.into(),
+                        original_owner_sent_ms: sent,
+                        superkit_text: None,
+                    }),
+                })
+                .await
+                .unwrap();
+        }
+        let release =
+            |relay, id| json!({"op": "review.release", "message": format!("{relay}:7/{id}")});
+        let mut request = release("discord", seq);
+        let (word, order) = review_word(&store, &settings, &request).await.unwrap();
+        assert_eq!(word.room, "7");
+        assert_eq!(order, seq);
+        for invalid in [
+            release("discord", seq + 1),
+            release("discord", seq + 2),
+            release("discord", 1),
+            release("telegram", seq),
+        ] {
+            assert!(review_word(&store, &settings, &invalid).await.is_err());
+        }
+        request["room"] = json!("9");
+        assert!(review_word(&store, &settings, &request).await.is_err());
+        settings.channels = vec![crate::relay::discord::Snowflake::parse("9").unwrap()];
+        let removed = release("discord", seq);
+        assert!(review_word(&store, &settings, &removed).await.is_err());
     }
 
     #[tokio::test]

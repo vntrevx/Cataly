@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Reserve a Discord channel or thread for reviews that another session reads directly.
+  Cataly leaves the original feedback in place, including in ordinary child threads, and
+  explains what a stop affects when another publisher can still post under the same bot name.
+
 - When a work session times out while resuming or reopening, Cataly retries the same conversation
   without holding a launch slot between attempts. Status distinguishes recovery from a hold.
 - Ask a running work session which models are available, change by a unique short name, or change

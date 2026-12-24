@@ -751,6 +751,25 @@ when both `owner` and `channels` are set; setting one without the other is an er
 | `away` | duration | `"3h"` | 1s–720h | You count as back when your message comes this long after your previous one. | |
 | `presence` | string | `"online"` | `online`, `auto` | What the bot shows in the member list. `online`: always online, no status text. `auto`: follows Cataly, with its state as the custom status in `[hub] language` (`Cataly: 작업 중`): online while it runs or waits, idle (moon) while it starts, recovers or sleeps, do not disturb while it is held, stopped or failed. A turn starting or ending shows within about 15 seconds (Discord takes few presence updates); a change with no turn behind it (held, starting, asleep) can take up to about 45 seconds while the hub is otherwise quiet. Everyone who can see the bot in any server it shares sees this status. | |
 
+**Reviews handled outside Cataly.** If a project session reads its own reviews on Discord,
+tell Cataly in the watched channel or thread: “Leave reviews here for the project session to
+read directly.” Wait for confirmation. You can also send `!review external` as a standalone
+message without a model. This is a routing choice, not a request to start a reviewer.
+
+- In that channel and its ordinary threads, including new ones, Cataly leaves feedback, change
+  requests and short approvals where you wrote them. It does not copy them, launch work, or
+  confirm that another tool read them. Previously delivered work, open approvals and threads
+  belonging to a Cataly work session keep their own routing.
+- Use `!review status` to check the assignment. Address the lead directly, for example
+  “Cataly, what did you stop?” or “카탈리야, 이 스레드는 이제 네가 맡아줘”.
+  The name alone does not reassign work. A mention of a shared bot account is not enough.
+  In a reserved conversation a configured `stop_words` message reports the boundary instead
+  of interrupting an unrelated turn. External publishers may still post under the same bot name.
+- To return new messages to normal routing, explicitly reassign the conversation as above
+  or send `!review cataly`. No old review is replayed. The newest applicable assignment wins:
+  changing one thread does not change its siblings. Reservations survive restart and are
+  cleared by resetting the Discord binding. Older versions do not enforce this routing.
+
 **Work-session forum.** A forum in `channels` that is in `guild` and has a tag for every status
 (진행 / 확인 필요 / 끝남, or In progress / Needs you / Done; either language's names are recognised)
 is the work-session forum, the one named `#cataly-work` first; `cataly setup` makes `#cataly-work`

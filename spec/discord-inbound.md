@@ -269,6 +269,18 @@ operator who configures the daemon (in practice the same person).
      abort is not told apart. A reply to the message says what was stopped or why nothing was
      (sent too long ago, nothing running, a newer turn, stop unconfirmed, refused).
      A stop is not the owner's return for the away digest. Applies on every relay.
+43b. In an ordinary watched Discord channel or thread, the owner may reserve external review
+     (`!review external`), restore normal routing (`!review cataly`) or inspect it (`!review status`).
+     The lead can do the same on an original owner request in that conversation (`review.reserve`,
+     `review.release`, `review.status`). A reservation takes precedence over fallback to a category
+     desk or the lead, not over an existing work thread, a question answer or a recorded hand-off.
+     Use the newest applicable owner decision in the conversation or its verified thread parent,
+     never its category. Keep the decision across restarts, not a Discord reset.
+     The independent reader gets the original in Discord: advance past feedback without copying
+     it into a session, sending an answer, or scheduling a reminder. Reassignment is prospective.
+     In a reserved room a stop word reports the boundary instead of targeting another session.
+     A direct address to Cataly carries the review scope; it does not itself transfer ownership.
+     State what was stopped, and distinguish independent publishers even under the same bot name.
 44. After a successful hand-off to step (a) or (b), the daemon adds a ⏳ reaction to the owner's
     message. A failed reaction is logged and never causes a second hand-off. The lead's own read
     mark, and the ✅ that replaces the ⏳ once the answer is posted, are part of the outbound spec
