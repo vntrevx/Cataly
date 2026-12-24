@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.0 (unreleased candidate)
+
 - Windows Setup and updates can install a new version while another process still has
   the checked installer files open for reading. This avoids an intermittent “Access is
   denied” error without requiring administrator privileges.
