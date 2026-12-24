@@ -152,8 +152,11 @@ client) plus the lead's OMP session, and every record has one writer.
 20. In doubt: if the request to OMP may have reached the session but no answer came (connection lost, timeout after
     30 s), every message in the batch becomes in doubt. In-doubt messages are never resent automatically and are
     skipped by later deliveries. The lead's own inbox has one shared, bounded notice. It wakes the lead at most
-    once per 15 minutes, and a failed delivery containing the notice cannot create another notice. Every
-    underlying delivery retains its evidence and can be listed even when no new alert was raised.
+    once per 15 minutes. A batch of only automatic hub events and delivery notices cannot raise
+    another wake about itself. Every underlying delivery retains its evidence and can be listed even
+    when no new alert was raised. A matching OMP result proving rejection before agent invocation is
+    not uncertainty: keep an automatic wake's entries as quiet notes for the next independent wake.
+    This exception does not apply to owner or mixed batches, or override a transcript receipt.
 21. Listing a mailbox shows each entry with a 1-based index, its state, sender, queue time (UTC) and the first 60
     characters of the text in escaped form, with an ellipsis when longer.
 22. The owner may confirm or release via the local CLI. The lead uses its own `inbox` tool to inspect the entries

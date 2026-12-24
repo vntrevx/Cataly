@@ -801,6 +801,10 @@ path, including remote workers and shared MCP/LSP brokers. This credential isola
   Telegram and Slack uncertain writes are not replayed. A final headless transcript proving
   absence after the process exits permits one replay into that same conversation; a missing
   entry in a live process does not. Tern keeps its existing delivery-ID deduplication.
+- A prompt acknowledgement is not a receipt. If the matching OMP `prompt_result` proves a
+  lead wake was rejected before agent invocation and no transcript receipt contradicts it,
+  an automatic notification batch waits as quiet notes for the next independent wake.
+  An uncertain batch of automatic notifications alone does not wake the lead to report itself.
 - Uncertain outcomes stay visible, but do not fence later messages or prevent Cataly's idle sleep.
   No manual confirm/release operation changes them. Panel creation is reconciled against the
   bot's own history: edit the found panel, create only on proven absence, and wait on a failed read.

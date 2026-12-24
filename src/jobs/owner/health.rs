@@ -168,12 +168,23 @@ fn sandbox_check(sandboxed: bool) -> Option<Check> {
     })
 }
 
-/// The configured lead's line in `cataly health`. Never a warning: a lead that cannot start alerts
-/// the owner on its own, and a sleeping lead is a normal state. A recovering start shows its
-/// evidence (target, phase and elapsed time, attempts and next retry, cleanup and lease) and the
-/// inbox; a held lead shows the text the owner was told.
+/// A live process can still reject input before a turn starts. Startup failures already
+/// alert the owner separately; a sleeping lead is a normal state.
 pub(crate) fn lead_check(view: &crate::host::lead::View) -> Check {
     use crate::host::lead::Phase;
+    if view.phase == Phase::Live
+        && let Some(refusal) = view.session.as_ref().and_then(|s| s.wake_refusal.as_ref())
+    {
+        return check(
+            "lead",
+            "warn",
+            format!(
+                "OMP rejected the last wake before starting a turn: {}",
+                refusal.reason
+            ),
+            Some("check the selected model and sign-in in OMP; see cataly chat status"),
+        );
+    }
     let said = |state: &str| match &view.reason {
         Some(reason) => format!("{state}: {reason}"),
         None => state.to_string(),

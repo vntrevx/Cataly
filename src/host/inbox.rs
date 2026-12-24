@@ -21,7 +21,9 @@
 //! input. A replay needs proof that the old process is gone and its complete transcript lacks
 //! the entry, with the exact same conversation bound again. The retry is recorded before writing.
 //! Otherwise the outcome stays uncertain: a marker in prompt text is not receiver deduplication.
-//! The lead hears of its uncertain entries through one notice ([`Mailbox::notify_in_doubt`]).
+//! A wake OMP explicitly rejected before invoking the lead can put automatic notices back as
+//! quiet notes. If uncertain instead, they stay in doubt without waking the lead about themselves.
+//! Other entries in doubt share one notice ([`Mailbox::notify_in_doubt`]).
 
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
@@ -34,7 +36,7 @@ use super::{
 use crate::omp::transcript::{self, Found};
 use crate::store::host::{
     Admission, Admit, Admitted, DeliveryRow, HANDOFF_PREFIX, HostDone, HostWrite, IN_DOUBT_NOTICE,
-    IN_DOUBT_PREFIX, InboxRow,
+    IN_DOUBT_PREFIX, InboxRow, LATEST_PREFIX,
 };
 use crate::store::{Store, StoreError};
 use crate::sys::now_ms;
@@ -151,8 +153,8 @@ pub(crate) enum Note {
     },
     /// A batch was found in the session file this long after it was written.
     Confirmed { after_ms: i64 },
-    /// A batch is in doubt; `notify` when it carries an entry that is not itself a notice about
-    /// deliveries in doubt.
+    /// A batch is in doubt; `notify` unless it carries only in-doubt notices or only the
+    /// lead's automatic notifications.
     InDoubt {
         delivery: String,
         rows: Vec<InboxRow>,
@@ -972,7 +974,30 @@ impl Mailbox {
         // The check and the next batch must refer to one view, even across transcript I/O.
         let current = session.map(Control::snapshot);
         for delivery in sent {
-            match self.check(&delivery, current.as_deref()).await {
+            let mut check = self.check(&delivery, current.as_deref()).await;
+            // A transcript entry (even in another session) always beats a prompt result.
+            if matches!(check, Check::Wait | Check::InDoubt(_))
+                && let Some(reason) = current.as_deref().and_then(|s| refused_wake(&delivery, s))
+                && session.is_some_and(Control::alive)
+            {
+                let id = delivery.id.clone();
+                let rows = self.store.read(move |r| r.inbox_rows_of(&id)).await?;
+                if automatic_only(&rows) {
+                    if rows.iter().any(|row| row.urgent) {
+                        self.store
+                            .host(HostWrite::DeferWake {
+                                id: delivery.id,
+                                reason: reason.to_owned(),
+                            })
+                            .await?;
+                        return Ok(notes);
+                    }
+                    // A size-limited prefix can be all quiet. Putting it back would have the
+                    // wake behind it send the same refused prefix over and over.
+                    check = Check::Failed(reason.to_owned());
+                }
+            }
+            match check {
                 Check::Delivered(after_ms) => {
                     self.resolve(&delivery.id, "delivered", None).await?;
                     notes.push(Note::Confirmed { after_ms });
@@ -1055,7 +1080,8 @@ impl Mailbox {
         self.resolve(id, "in_doubt", Some(reason.clone())).await?;
         let owned = id.to_string();
         let rows = self.store.read(move |r| r.inbox_rows_of(&owned)).await?;
-        let notify = !rows.iter().all(is_notice);
+        let notify =
+            !(rows.iter().all(is_notice) || (self.target == LEAD && automatic_only(&rows)));
         Ok(Note::InDoubt {
             delivery: id.to_string(),
             rows,
@@ -1123,9 +1149,8 @@ impl Mailbox {
     async fn check(&self, d: &DeliveryRow, snapshot: Option<&Snapshot>) -> Check {
         let now = now_ms();
         let age = now - d.sent_ms;
-        // While the process that took the batch runs, only the entry's presence decides (its
-        // absence proves nothing yet, see below): the search skips the proof of absence, which reads
-        // and parses the whole file, until that process is gone.
+        // While the process that took the batch runs, absence proves nothing: skip the full
+        // search until that process is gone.
         let holds = |s: &Snapshot| s.handle == d.handle && s.stop.is_none();
         let mut found = None;
         if snapshot.is_some_and(holds) {
@@ -1194,10 +1219,7 @@ impl Mailbox {
         let Some(s) = snapshot.filter(|s| s.stop.is_none()) else {
             return Check::Wait;
         };
-        let same = s.session_id.as_deref() == Some(d.session_id.as_str())
-            && s.session_file
-                .as_deref()
-                .is_some_and(|f| same_file(f, &d.session_file));
+        let same = same_session(d, s);
         let remote = crate::worker::split_remote(std::path::Path::new(&d.session_file)).is_some();
         let dropped = "its worker connection dropped before the session file showed it; not resent";
         match (remote, same, absent) {
@@ -1498,6 +1520,26 @@ impl Mailbox {
     }
 }
 
+/// A negative result speaks only for the original wake on this live lead binding.
+fn refused_wake<'a>(d: &DeliveryRow, s: &'a Snapshot) -> Option<&'a str> {
+    let refusal = s.wake_refusal.as_ref()?;
+    (refusal.delivery == d.id
+        && d.target == LEAD
+        && d.kind == "wake"
+        && !d.resent
+        && s.handle == d.handle
+        && s.stop.is_none()
+        && same_session(d, s))
+    .then_some(refusal.reason.as_str())
+}
+
+fn same_session(d: &DeliveryRow, s: &Snapshot) -> bool {
+    s.session_id.as_ref() == Some(&d.session_id)
+        && s.session_file
+            .as_deref()
+            .is_some_and(|f| same_file(f, &d.session_file))
+}
+
 /// Whether two recorded paths name the same session file: equal, or the same file once resolved.
 fn same_file(a: &str, b: &str) -> bool {
     a == b || std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b))
@@ -1620,6 +1662,28 @@ pub(crate) fn relayed(row: &InboxRow) -> bool {
         && ["[discord ", "[telegram ", "[slack "]
             .iter()
             .any(|tag| row.text.starts_with(tag))
+}
+
+/// Only the hub's routed events (`hub::to_lead`) and notices, never an owner or relay message.
+fn automatic_only(rows: &[InboxRow]) -> bool {
+    !rows.is_empty()
+        && rows.iter().all(|row| {
+            if row.owner || row.sender != HUB_SENDER {
+                return false;
+            }
+            let Some(identity) = row.identity.as_deref() else {
+                return false;
+            };
+            if let Some(id) = identity.strip_prefix("event:") {
+                return matches!(id.as_bytes().first(), Some(b'1'..=b'9'))
+                    && id.parse::<i64>().is_ok();
+            }
+            is_notice(row)
+                || identity
+                    .strip_prefix(LATEST_PREFIX)
+                    .and_then(|rest| rest.split_once(':'))
+                    == Some((crate::jobs::event::EventKind::Digest.name(), "owner"))
+        })
 }
 
 /// Whether a row is one of the hub's notices about deliveries in doubt: in doubt itself, it raises
@@ -3003,6 +3067,185 @@ mod tests {
         mailbox.flush(Some(session), quota_blocked).await.unwrap()
     }
 
+    fn automatic(identity: &str, urgent: bool) -> Message {
+        Message {
+            sender: HUB_SENDER.into(),
+            text: format!("notification {identity}"),
+            urgent,
+            owner: false,
+            identity: Some(identity.into()),
+            request_id: None,
+        }
+    }
+
+    /// OMP accepts the prompt, then rejects it before invoking an agent or creating a transcript.
+    async fn reject_wake(mailbox: &Mailbox, fake: &Fake, session: &Session) {
+        fake.set(|s| s.answer_prompts = false);
+        let (notes, prompt) = tokio::join!(mailbox.flush(Some(session), false), async {
+            let prompt = fake.wait_seen("prompt", 1).await;
+            fake.push(serde_json::json!({
+                "type": "response", "command": "prompt", "id": prompt["id"],
+                "success": true, "data": {}
+            }));
+            prompt
+        });
+        assert!(matches!(notes.unwrap().as_slice(), [Note::Sent { .. }]));
+        fake.set(|s| s.answer_prompts = true);
+        fake.push(serde_json::json!({
+            "type": "prompt_result", "id": prompt["id"], "status": "error",
+            "agentInvoked": false, "sessionSettled": true,
+            "error": {"message": "cannot start", "retryable": false}
+        }));
+        fake.wait_for(session, |s| {
+            s.wake_refusal.is_some() && s.status == Status::Idle && s.fresh
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn refused_automatic_wake_waits_quietly_for_independent_input() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-auto-refused").await;
+        for note in [
+            automatic("event:42", true),
+            automatic("latest:owner.digest:owner", false),
+            automatic(IN_DOUBT_NOTICE, false),
+        ] {
+            mailbox.admit(&note).await.unwrap();
+        }
+        reject_wake(&mailbox, &fake, &session).await;
+        for _ in 0..2 {
+            let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+            assert!(notes.is_empty(), "{notes:?}");
+            assert!(!mailbox.waking_pending().await);
+            assert!(!mailbox.unconfirmed().await);
+        }
+        assert_eq!(fake.seen("prompt").len(), 1);
+        let open = mailbox.list().await.unwrap();
+        assert_eq!(open.len(), 3);
+        assert!(open.iter().all(|(listed, row)| {
+            listed.state == "pending" && !listed.wakes && row.delivery_id.is_none()
+        }));
+
+        mailbox.admit(&owner("next", None)).await.unwrap();
+        mailbox.flush(Some(&*session), false).await.unwrap();
+        let prompts = fake.seen("prompt");
+        let next = prompts[1]["message"].as_str().unwrap();
+        assert_ne!(
+            delivery_id(next),
+            delivery_id(prompts[0]["message"].as_str().unwrap())
+        );
+        for (_, row) in &open {
+            assert!(next.contains(&row.text));
+            assert_eq!(
+                mailbox.receipt(None, row.id).await.state,
+                ReceiptState::Sent
+            );
+        }
+        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        assert!(matches!(notes.as_slice(), [Note::Confirmed { .. }]));
+        assert!(mailbox.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refused_automatic_wake_with_a_transcript_entry_is_delivered() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-auto-entry").await;
+        let (_, id) = mailbox.admit(&automatic("event:1", true)).await.unwrap();
+        reject_wake(&mailbox, &fake, &session).await;
+        let entry = serde_json::json!({"type": "message", "message": {
+            "role": "user", "content": [{"type": "text", "text": fake.seen("prompt")[0]["message"]}]
+        }});
+        transcript(&fake, &format!("{entry}\n"));
+        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        assert!(matches!(notes.as_slice(), [Note::Confirmed { .. }]));
+        assert_eq!(
+            mailbox.receipt(None, id.unwrap()).await.state,
+            ReceiptState::Delivered
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_quiet_prefix_does_not_repeat_ahead_of_urgent_work() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-quiet-prefix").await;
+        let mut quiet = automatic("event:1", false);
+        quiet.text = "a".repeat(140 * 1024);
+        mailbox.admit(&quiet).await.unwrap();
+        let wake = owner(&"b".repeat(140 * 1024), None);
+        mailbox.admit(&wake).await.unwrap();
+        reject_wake(&mailbox, &fake, &session).await;
+        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        assert!(matches!(
+            notes.as_slice(),
+            [Note::Failed { rows: 1, .. }, Note::Sent { .. }]
+        ));
+        assert!(
+            fake.seen("prompt")[1]["message"]
+                .as_str()
+                .unwrap()
+                .ends_with(&wake.text)
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_mixed_or_untrusted_batches_keep_normal_confirmation() {
+        for other in [
+            owner("owner input", None),
+            Message {
+                owner: true,
+                ..automatic("event:2", true)
+            },
+            Message {
+                sender: "other".into(),
+                ..automatic("event:2", true)
+            },
+            automatic("event:01", true),
+            automatic("event:+1", true),
+            automatic("event:0", true),
+            automatic("event:9223372036854775808", true),
+            automatic("latest:owner.digest:other", true),
+        ] {
+            let (mailbox, fake, session, _dir) = box_and_session("inbox-auto-mixed").await;
+            mailbox.admit(&automatic("event:1", true)).await.unwrap();
+            mailbox.admit(&other).await.unwrap();
+            reject_wake(&mailbox, &fake, &session).await;
+            mailbox.flush(Some(&*session), false).await.unwrap();
+            assert!(mailbox.unconfirmed().await, "{other:?}");
+            past_confirm(&mailbox).await;
+            let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+            assert!(
+                matches!(notes.as_slice(), [Note::InDoubt { notify: true, .. }]),
+                "{other:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn uncertain_automatic_wake_does_not_raise_or_spend_the_owner_alarm() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-auto-uncertain").await;
+        fake.set(|s| s.write_entries = false);
+        transcript(&fake, "");
+        let (_, id) = mailbox.admit(&automatic("event:1", true)).await.unwrap();
+        let notes = written_then_in_doubt(&mailbox, &fake, &session, false).await;
+        assert!(matches!(
+            notes.as_slice(),
+            [Note::InDoubt { notify: false, .. }]
+        ));
+        assert_eq!(
+            mailbox.receipt(None, id.unwrap()).await.state,
+            ReceiptState::InDoubt
+        );
+        mailbox.admit(&owner("owner input", None)).await.unwrap();
+        let notes = written_then_in_doubt(&mailbox, &fake, &session, false).await;
+        assert!(matches!(
+            notes.as_slice(),
+            [Note::InDoubt { notify: true, .. }]
+        ));
+        assert_eq!(mailbox.notify_in_doubt(false).await.unwrap(), Told::Alarmed);
+        assert_eq!(mailbox.in_doubt_count().await.unwrap(), 2);
+        let prompts = fake.seen("prompt");
+        assert_eq!(prompts.len(), 2);
+        assert!(!prompts[1]["message"].as_str().unwrap().contains("event:1"));
+    }
+
     /// The lead's open notices of its entries in doubt.
     async fn doubt_notices(mailbox: &Mailbox) -> Vec<InboxRow> {
         let open = mailbox.list().await.unwrap();
@@ -3229,7 +3472,7 @@ mod tests {
     /// while every owner message stays.
     #[tokio::test]
     async fn inbox_is_bounded_and_keeps_owner_messages() {
-        use crate::store::host::{INBOX_CAP, LATEST_PREFIX};
+        use crate::store::host::INBOX_CAP;
         let (store, _writer, _dir) = open_temp("inbox-bound");
         let mailbox = Mailbox {
             target: LEAD.into(),

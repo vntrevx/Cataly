@@ -3,7 +3,7 @@
 //! umask), runs the Discord steps only the owner can take (the bot token, asked without echo; the
 //! invite link, then a wait for the bot to join), offers a voice provider on first interactive
 //! setup, and fills in defaults: the application's owner as the owner, `#cataly`, `#cataly-ops`
-//! and the forum `#cataly-work` found or created, OMP's default model, remote approvals on, the home
+//! and the forum `#cataly-work` found or created, a chat model, remote approvals on, the home
 //! backup to `<gh login>/cataly-home`, the health and pressure jobs, and the user service. It shows
 //! one short summary and asks one yes/no before it changes anything; `--yes` answers it in scripts.
 //! A default is applied only where the config says nothing yet, so a second run shows what is set
@@ -40,7 +40,7 @@ use crate::sys::paths::Paths;
 
 #[path = "windows_onboarding/prompt.rs"]
 pub(super) mod prompt;
-use prompt::{Choice, Field, Label, Prompt, Title};
+use prompt::{Choice, Field, Label, Prompt, RECOMMENDED_CHAT, Title};
 
 /// The settings setup writes straight from their flags: (section, key, flag).
 const MANAGED: [(&str, &str, &str); 11] = [
@@ -216,7 +216,7 @@ impl Terminal {
         saved: Option<&str>,
         default: Option<&str>,
         login: impl FnOnce() -> Result<Vec<String>, Failure>,
-    ) -> Result<String, Failure> {
+    ) -> Result<ChatChoice, Failure> {
         let (title, selected, choices) = chat_choices(&models, saved, default);
         let cancelled = || Failure::Refused("Chat setup cancelled.".into());
         let answer = self
@@ -227,9 +227,10 @@ impl Terminal {
             .find(|choice| choice.1 == answer)
             .ok_or_else(cancelled)?;
         match label {
-            Label::KeepChat(model) | Label::DefaultChat(model) => return Ok(model),
-            Label::PanelOnly | Label::LeaveOff => return Ok(String::new()),
-            Label::Manual => return self.choose_model(&[]),
+            Label::KeepChat(model) => return Ok(ChatChoice::Other(model)),
+            Label::DefaultChat(model) => return Ok(ChatChoice::listed(model)),
+            Label::PanelOnly | Label::LeaveOff => return Ok(ChatChoice::Other(String::new())),
+            Label::Manual => return self.choose_model(&[]).map(ChatChoice::Other),
             Label::Login => {
                 models = login()?;
                 models.retain(|id| id.starts_with("openai-codex/"));
@@ -244,7 +245,7 @@ impl Terminal {
             }
             _ => return Err(cancelled()),
         }
-        self.choose_model(&models)
+        self.choose_model(&models).map(ChatChoice::listed)
     }
 
     fn choose_model(&self, models: &[String]) -> Result<String, Failure> {
@@ -265,7 +266,7 @@ impl Terminal {
             }
             let prompt = Prompt::Menu {
                 title: Title::Model,
-                selected: (models.len() == 1).then_some(0),
+                selected: recommended_index(models).or_else(|| (models.len() == 1).then_some(0)),
             };
             let answer = self.ask(prompt, "Chat model:").ok_or_else(cancelled)?;
             if !models.contains(&answer) {
@@ -347,6 +348,34 @@ impl Terminal {
         out::line("");
         answer
     }
+}
+
+/// Manual entry and saved settings never opt work sessions into a new default.
+#[derive(Debug, PartialEq, Eq)]
+enum ChatChoice {
+    Recommended,
+    Other(String),
+}
+
+impl ChatChoice {
+    fn model(&self) -> &str {
+        match self {
+            Self::Recommended => RECOMMENDED_CHAT,
+            Self::Other(model) => model,
+        }
+    }
+
+    fn listed(model: String) -> Self {
+        if model == RECOMMENDED_CHAT {
+            Self::Recommended
+        } else {
+            Self::Other(model)
+        }
+    }
+}
+
+fn recommended_index(models: &[String]) -> Option<usize> {
+    models.iter().position(|model| model == RECOMMENDED_CHAT)
 }
 
 /// Offer and authorize from the same list. Selecting an account is never implicit.
@@ -1000,6 +1029,35 @@ fn discord_channels(planned: &Config, d: &Discord) -> Item {
     )
 }
 
+/// Read the catalog once. Only an explicit sign-in refreshes it.
+fn chat_model(
+    path: &Path,
+    saved: Option<&str>,
+    wizard: Option<&Terminal>,
+) -> Result<Option<ChatChoice>, Failure> {
+    let models = block_on(crate::omp::usage::chat_models(path));
+    let default = if saved.is_some() {
+        None
+    } else if recommended_index(&models).is_some() {
+        Some(ChatChoice::Recommended)
+    } else {
+        block_on(crate::omp::usage::default_model(path)).map(ChatChoice::Other)
+    };
+    let Some(input) = wizard else {
+        return Ok(default);
+    };
+    let offered = default.as_ref().map(ChatChoice::model);
+    let choice = input.choose_chat(models, saved, offered, || {
+        #[cfg(windows)]
+        return super::windows_onboarding::login_chat(input, path);
+        #[cfg(not(windows))]
+        Err(Failure::Refused(
+            "Browser sign-in needs Windows Setup.".into(),
+        ))
+    })?;
+    Ok(Some(choice))
+}
+
 /// CLI setup keeps its unattended defaults. Desktop setup always asks before using an account.
 fn lead(
     planned: &Config,
@@ -1029,47 +1087,39 @@ fn lead(
             ));
         }
     }
-    let saved = planned.lead.as_ref().map(|lead| &lead.model);
-    let offered = omp
-        .as_deref()
-        .filter(|_| saved.is_none())
-        .and_then(|path| block_on(crate::omp::usage::default_model(path)));
-    if let (Some(input), Some(path)) = (wizard, omp.as_deref()) {
-        let models = block_on(crate::omp::usage::chat_models(path));
-        let model = input.choose_chat(
-            models,
-            saved.map(String::as_str),
-            offered.as_deref(),
-            || {
-                #[cfg(windows)]
-                return super::windows_onboarding::login_chat(input, path);
-                #[cfg(not(windows))]
-                Err(Failure::Refused(
-                    "Browser sign-in needs Windows Setup.".into(),
-                ))
-            },
-        )?;
-        if !model.is_empty() && Some(&model) != saved {
-            text = set_value(&text, ("cataly", "model", "--model"), &model)?;
-            items.push(Item::new("Cataly", model, true));
-            return Ok(text);
+    let saved = planned.lead.as_ref().map(|lead| lead.model.as_str());
+    if let Some(path) = omp.as_deref()
+        && (wizard.is_some() || saved.is_none())
+        && let Some(choice) = chat_model(path, saved, wizard)?
+        && !choice.model().is_empty()
+        && Some(choice.model()) != saved
+    {
+        text = set_value(&text, ("cataly", "model", "--model"), choice.model())?;
+        match choice {
+            ChatChoice::Recommended => {
+                items.push(Item::new("Cataly", RECOMMENDED_CHAT, true));
+                if saved.is_none() && planned.lanes.model.is_none() {
+                    text =
+                        file::set_work_model(&text, RECOMMENDED_CHAT).map_err(Failure::Refused)?;
+                    items.push(Item::new("work", RECOMMENDED_CHAT, true));
+                }
+            }
+            ChatChoice::Other(model) => {
+                let shown = if wizard.is_some() {
+                    model
+                } else {
+                    format!("{model} (OMP's default model)")
+                };
+                items.push(Item::new("Cataly", shown, true));
+            }
         }
-    }
-    if let Some(model) = saved {
-        items.push(Item::new("Cataly", model.clone(), false));
+    } else if let Some(model) = saved {
+        items.push(Item::new("Cataly", model, false));
     } else if wizard.is_some() {
         items.push(Item::new(
             "Cataly",
             "Chat is off. Messages will wait for a chat model.",
             false,
-        ));
-    } else if let Some(model) = offered {
-        text =
-            file::set_lead_model(&text, &model, file::Thinking::Keep).map_err(Failure::Refused)?;
-        items.push(Item::new(
-            "Cataly",
-            format!("{model} (OMP's default model)"),
-            true,
         ));
     } else {
         items.push(Item::new(
@@ -1549,6 +1599,7 @@ mod tests {
         .iter()
         .map(|id| format!("openai-codex/{id}"))
         .collect();
+        assert_eq!(recommended_index(&models), Some(7));
         let pick = |models: &[String], answers: &[&str]| {
             let (send, lines) = mpsc::channel();
             for answer in answers {
@@ -1678,23 +1729,34 @@ mod tests {
                 Some(default),
                 || {
                     assert_eq!(answers.first(), Some(&"login"));
-                    Ok(vec!["another/one".into(), "openai-codex/new".into()])
+                    Ok(vec![
+                        "another/one".into(),
+                        "openai-codex/new".into(),
+                        RECOMMENDED_CHAT.into(),
+                    ])
                 },
             )
         };
         let id = "anthropic/one";
         assert!(choose(&[], id).is_err());
         assert!(choose(&["default"], "stale/missing").is_err());
-        assert_eq!(choose(&["default"], id).ok().as_deref(), Some(id));
-        assert_eq!(choose(&["skip"], id).ok().as_deref(), Some(""));
+        let other = |model: &str| Some(ChatChoice::Other(model.into()));
+        assert_eq!(choose(&["default"], id).ok(), other(id));
+        assert_eq!(choose(&["skip"], id).ok(), other(""));
         assert_eq!(
-            choose(&["provider:openai-codex", "1"], id).ok().as_deref(),
-            Some("openai-codex/two")
+            choose(&["provider:openai-codex", "1"], id).ok(),
+            other("openai-codex/two")
         );
         assert!(choose(&["provider:openai"], id).is_err());
+        assert_eq!(choose(&["login", "1"], id).ok(), other("openai-codex/new"));
+        assert!(choose(&["login"], id).is_err());
         assert_eq!(
-            choose(&["login", "1"], id).ok().as_deref(),
-            Some("openai-codex/new")
+            choose(&["login", "2"], id).ok(),
+            Some(ChatChoice::Recommended)
+        );
+        assert_eq!(
+            choose(&["manual", RECOMMENDED_CHAT], id).ok(),
+            other(RECOMMENDED_CHAT)
         );
     }
 

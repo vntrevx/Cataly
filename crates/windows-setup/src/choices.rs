@@ -1,6 +1,6 @@
 //! Native choices carry a protocol answer, independent of the translated label.
 
-use crate::prompt::{Choice, Label, Prompt};
+use crate::prompt::{Choice, Label, Prompt, RECOMMENDED_CHAT};
 
 pub(super) type Menu = Vec<(String, String)>;
 
@@ -71,6 +71,9 @@ pub(super) fn localize(Choice(label, value): Choice<String>, korean: bool) -> (S
         Label::KeepChat(model) => {
             format!("{}\n{model}", tr("Keep current model", "현재 모델 유지"))
         }
+        Label::DefaultChat(model) if model == RECOMMENDED_CHAT => {
+            format!("{}\n{model}", tr("Recommended by Cataly", "Cataly 추천"))
+        }
         Label::DefaultChat(model) => format!(
             "{}\n{model}",
             tr("Use my OMP default", "OMP 기본 모델 그대로 쓰기")
@@ -78,7 +81,13 @@ pub(super) fn localize(Choice(label, value): Choice<String>, korean: bool) -> (S
         Label::Provider(name) => provider_card(&name, korean),
         Label::Model => value.split_once('/').map_or_else(
             || value.clone(),
-            |(provider, name)| format!("{name}\n{provider}"),
+            |(provider, name)| {
+                if value == RECOMMENDED_CHAT {
+                    format!("{name} ({})\n{provider}", tr("recommended", "추천"))
+                } else {
+                    format!("{name}\n{provider}")
+                }
+            },
         ),
         Label::Login => tr(
             "Sign in to ChatGPT\nOpen your browser to sign in with your ChatGPT account.",
@@ -180,6 +189,25 @@ mod tests {
         }
         assert!(decode_prompt(r#"{"CodexSignIn":"\nstart"}"#).is_none());
         assert!(decode_prompt("Current chat: fake/primary").is_none());
+    }
+
+    #[test]
+    fn recommendation_distinguishes_codex_from_the_api_in_both_menus() {
+        for (korean, hint) in [(true, "추천"), (false, "recommended")] {
+            let shortcut = Choice(
+                Label::DefaultChat(RECOMMENDED_CHAT.into()),
+                "default".into(),
+            );
+            let (label, reply) = localize(shortcut, korean);
+            assert!(label.to_lowercase().contains(hint));
+            assert!(label.ends_with(RECOMMENDED_CHAT));
+            assert_eq!(reply, "default");
+            for model in [RECOMMENDED_CHAT, "openai/gpt-6.2-sol"] {
+                let (label, reply) = localize(Choice(Label::Model, model.into()), korean);
+                assert_eq!(label.contains(hint), model == RECOMMENDED_CHAT);
+                assert_eq!(reply, model);
+            }
+        }
     }
 
     #[test]

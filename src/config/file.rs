@@ -261,6 +261,21 @@ pub(crate) fn set_omp_path(text: &str, path: &str) -> Result<String, String> {
     source::set_table_setting(text, settings, omp.span(), "path", &rendered, "path")
 }
 
+/// Keep the existing work table's spelling, including the legacy `[lanes]` name.
+pub(crate) fn set_work_model(text: &str, model: &str) -> Result<String, String> {
+    let document = source::document(text)?;
+    let root = document.get_ref();
+    let section = super::WORK_SECTION
+        .select(|key| root.contains_key(key))
+        .ok_or("[work] and [lanes] cannot be declared together")?;
+    let rendered = toml_string(model);
+    let Some(work) = root.get(section) else {
+        return Ok(append_setting(text, section, "model", &rendered));
+    };
+    let settings = work.get_ref().as_table().ok_or("[work] must be a table")?;
+    source::set_table_setting(text, settings, work.span(), "model", &rendered, "cwd")
+}
+
 /// Update Discord's watch list and, when needed, pin a previously implicit home.
 pub(crate) fn watched_channels(
     text: &str,

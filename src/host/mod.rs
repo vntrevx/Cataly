@@ -585,6 +585,13 @@ impl SessionEvent {
     }
 }
 
+/// OMP rejected this inbox wake before invoking the agent. Not a transcript receipt.
+#[derive(Debug)]
+pub(crate) struct WakeRefusal {
+    pub(crate) delivery: String,
+    pub(crate) reason: String,
+}
+
 /// The status snapshot (HOST req. 35-41). Reads never wait for it.
 // Independent facts the snapshot reports; none implies another.
 #[allow(clippy::struct_excessive_bools)]
@@ -620,6 +627,8 @@ pub(crate) struct Snapshot {
     /// behind the running turn, from there (`host::inbox`).
     #[serde(skip)]
     pub(crate) turn_ended_ms: Option<i64>,
+    #[serde(skip)]
+    pub(crate) wake_refusal: Option<Arc<WakeRefusal>>,
     #[serde(skip)]
     pub(crate) activity: Activity,
     /// The hub's own interrupt ended a turn that still awaits background work: OMP starts no turn
@@ -749,6 +758,7 @@ impl Snapshot {
             requested_model: spec.model.clone(),
             turn_started_ms: None,
             turn_ended_ms: None,
+            wake_refusal: None,
             activity: Activity::Other,
             background_pending: false,
             reason: None,

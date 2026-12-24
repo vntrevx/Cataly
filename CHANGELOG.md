@@ -4,6 +4,12 @@
 
 ## 0.3.0 (unreleased candidate)
 
+- New setups prefer GPT-6.2 Sol for chat and new work sessions when OMP lists it. Existing
+  model choices are kept.
+- If OMP rejects an automatic wake before a turn starts, Cataly keeps the notification for
+  the next wake and shows the error in `cataly health`. An uncertain automatic notification
+  no longer wakes the same chat to report its own delivery.
+
 - Windows Setup and updates can install a new version while another process still has
   the checked installer files open for reading. This avoids an intermittent “Access is
   denied” error without requiring administrator privileges.

@@ -4,6 +4,9 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Only this exact OMP catalog entry is Cataly's recommendation.
+pub(crate) const RECOMMENDED_CHAT: &str = "openai-codex/gpt-6.2-sol";
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Choice<T>(pub(crate) Label<T>, pub(crate) T);
 

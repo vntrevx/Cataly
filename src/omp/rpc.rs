@@ -419,17 +419,18 @@ impl Rpc {
     }
 
     async fn reply(&self, request: Prepared, within: Duration) -> Result<RpcResponse, RpcError> {
-        self.call_at(request, within, || true).await.0
+        self.call_at(request, within, |_| true).await.0
     }
 
     /// Like [`Rpc::call`], and also returns when the command line was completely written, which is
     /// `None` when nothing reached OMP's stdin. A reply whose echoed command differs from the one
-    /// sent ends in a protocol error (HOST req. 30). `before_write` runs under the writer lock.
+    /// sent ends in a protocol error (HOST req. 30). `before_write` gets the request ID under the
+    /// writer lock, before any event for this command can arrive.
     pub(crate) async fn call_at(
         &self,
         request: Prepared,
         within: Duration,
-        before_write: impl FnOnce() -> bool,
+        before_write: impl FnOnce(&str) -> bool,
     ) -> (Result<RpcResponse, RpcError>, Option<Instant>) {
         let deadline = tokio::time::Instant::now() + within;
         let Prepared { kind, id, line } = request;
@@ -452,7 +453,7 @@ impl Rpc {
             forget();
             return (Err(RpcError::Closed), None);
         }
-        if let Err(e) = timeout(within, self.write(&line, within, before_write))
+        if let Err(e) = timeout(within, self.write(&line, within, || before_write(&id)))
             .await
             .unwrap_or(Err(RpcError::Timeout("write to stdin")))
         {
@@ -841,7 +842,7 @@ pub(crate) mod tests {
         let ready = std::cell::Cell::new(true);
         let (result, ()) = tokio::join!(
             biased;
-            rpc.call_at(rpc.prepare(&FollowUpCommand { message: "later".into(), images: None }), RESPONSE_TIMEOUT, || ready.get()),
+            rpc.call_at(rpc.prepare(&FollowUpCommand { message: "later".into(), images: None }), RESPONSE_TIMEOUT, |_| ready.get()),
             async {
                 ready.set(false);
                 drop(writer);

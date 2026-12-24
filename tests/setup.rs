@@ -831,6 +831,61 @@ fn a_script_sets_up_with_yes_and_flags() {
 }
 
 #[test]
+fn setup_prefers_listed_codex_sol_only_for_unset_models() {
+    const SOL: &str = "openai-codex/gpt-6.2-sol";
+    let (hub, _fake) = sandbox(false);
+    let setup = |settings: &str, flags: &[&str]| {
+        hub.write_config(&format!(
+            "{settings}\n[telegram]\nowner = 7\n[setup]\nservice = false\nbackup = false\n"
+        ));
+        let (ok, report, stderr) = json_run(&hub, flags);
+        assert!(ok, "{stderr}\n{report}");
+        let saved: toml::Table = read(&hub.config_path()).parse().unwrap();
+        let work = saved.get("work").or_else(|| saved.get("lanes"));
+        (
+            saved["cataly"]["model"].as_str().unwrap().to_string(),
+            work.and_then(|w| w.get("model")?.as_str())
+                .map(str::to_owned),
+        )
+    };
+    let apply = &["--yes"];
+    hub.fixture(
+        "omp",
+        "models.json",
+        Some(r#"{"models":[{"provider":"openai-codex","id":"gpt-6.2-sol"}]}"#),
+    );
+    assert_eq!(setup("", apply), (SOL.into(), Some(SOL.into())));
+    assert_eq!(
+        setup("lanes = { eval = 'ask' }", apply),
+        (SOL.into(), Some(SOL.into()))
+    );
+    assert_eq!(
+        setup("[work]\nmodel = 'other/work'", apply),
+        (SOL.into(), Some("other/work".into()))
+    );
+    assert_eq!(
+        setup("[cataly]\nmodel = 'other/saved'", apply),
+        ("other/saved".into(), None)
+    );
+    assert_eq!(setup("", &["--yes", "--model", SOL]), (SOL.into(), None));
+    assert_eq!(
+        setup("", &["--yes", "--model", "other/explicit"]),
+        ("other/explicit".into(), None)
+    );
+
+    hub.fixture(
+        "omp",
+        "models.json",
+        Some(
+            r#"{"models":[{"provider":"openai","id":"gpt-6.2-sol"},
+               {"provider":"proxy","id":"gpt-6.2-sol"},
+               {"provider":"openai-codex","id":"gpt-6.2-sol-preview"}]}"#,
+        ),
+    );
+    assert_eq!(setup("", apply), (MODEL.into(), None));
+}
+
+#[test]
 fn setup_preview_reports_jobs_blocked_by_occupied_names() {
     use std::fmt::Write as _;
 

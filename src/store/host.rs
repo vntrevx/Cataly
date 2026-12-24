@@ -278,6 +278,11 @@ pub(crate) enum HostWrite {
         state: String,
         detail: Option<String>,
     },
+    /// OMP refused an automatic lead wake before invocation. Keep its notes for the next wake.
+    DeferWake {
+        id: String,
+        reason: String,
+    },
     /// Records positive transcript evidence only if the batch is still in doubt.
     ConfirmDoubted {
         id: String,
@@ -420,6 +425,7 @@ pub(super) fn write(
             Ok(HostDone::Admitted(admitted))
         }
         HostWrite::Resolve { id, state, detail } => resolve(tx, id, state, detail.as_deref(), now),
+        HostWrite::DeferWake { id, reason } => defer_wake(tx, id, reason, now),
         HostWrite::ConfirmDoubted { id } => confirm_doubted(tx, id, now),
         HostWrite::Retire { target } => tx
             .execute(
@@ -454,6 +460,34 @@ pub(super) fn write(
             )
             .map(HostDone::Rows),
     }
+}
+
+fn defer_wake(
+    tx: &Transaction<'_>,
+    id: &str,
+    reason: &str,
+    now: i64,
+) -> rusqlite::Result<HostDone> {
+    let rows = tx.execute(
+        "UPDATE deliveries SET state = 'superseded', detail = ?2 \
+         WHERE id = ?1 AND target = ?3 AND kind = 'wake' AND state = 'sent' AND resent = 0",
+        params![id, reason, LEAD],
+    )?;
+    if rows == 0 {
+        return Ok(HostDone::Rows(0));
+    }
+    // Admission could not retire a latest note while it was sent. Keep its replacement instead.
+    tx.execute(
+        "UPDATE inbox AS i SET urgent = 0, delivery_id = NULL, updated_ms = ?2, \
+         state = CASE WHEN substr(i.identity, 1, length(?3)) = ?3 AND EXISTS (\
+             SELECT 1 FROM inbox n WHERE n.target = i.target AND n.identity = i.identity \
+             AND n.id > i.id AND n.state IN ('pending', 'sent', 'in_doubt') AND n.state IS 'pending'\
+         ) THEN 'failed' ELSE 'pending' END \
+         WHERE target = ?4 AND delivery_id = ?1 AND owner = 0 \
+         AND state IN ('pending', 'sent', 'in_doubt') AND state IS 'sent'",
+        params![id, now, LATEST_PREFIX, LEAD],
+    )?;
+    Ok(HostDone::Rows(rows))
 }
 
 fn confirm_doubted(tx: &Transaction<'_>, id: &str, now: i64) -> rusqlite::Result<HostDone> {
@@ -1371,6 +1405,52 @@ mod tests {
                 reads.0.execute("DELETE FROM inbox", [])?;
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_wake_keeps_only_the_newest_note() -> Result<(), crate::store::StoreError> {
+        let dir = crate::sys::fs::tests::scratch("deferred-wake");
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        crate::store::schema::migrate(&mut db, &dir.join("backup"))?;
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "INSERT INTO deliveries (id, target, handle, session_id, session_file, kind, text,
+                                     state, created_ms, sent_ms) VALUES
+             ('d1', 'lead', 'h', 's', '/f', 'wake', 'batch', 'sent', 1, 1),
+             ('d2', 'lead', 'h', 's', '/f', 'wake', 'other', 'sent', 2, 2);
+             INSERT INTO inbox (id, target, sender, text, urgent, owner, identity, state,
+                                delivery_id, created_ms, updated_ms) VALUES
+             (1, 'lead', 'hub', 'old', 1, 0, 'latest:recap', 'sent', 'd1', 1, 1),
+             (2, 'lead', 'hub', 'keep', 1, 0, 'event:1', 'sent', 'd1', 1, 1),
+             (3, 'lead', 'hub', 'other', 1, 0, 'event:2', 'sent', 'd2', 2, 2),
+             (4, 'lead', 'hub', 'new', 1, 0, 'latest:recap', 'pending', NULL, 3, 3);",
+        )?;
+        resolve(&tx, "d2", "delivered", Some("confirmed"), 4)?;
+        for id in ["d1", "d2"] {
+            let refusal = HostWrite::DeferWake {
+                id: id.into(),
+                reason: "refused".into(),
+            };
+            write(&tx, &refusal, 5)?;
+        }
+        tx.commit()?;
+        let reads = Reads(db);
+        let attempt = reads.delivery("d1")?.unwrap();
+        assert_eq!(attempt.state, "superseded");
+        assert_eq!(attempt.detail.as_deref(), Some("refused"));
+        assert_eq!(reads.inbox_row(1)?.unwrap().state, "failed");
+        let kept = reads.inbox_row(2)?.unwrap();
+        assert_eq!(kept.state, "pending");
+        assert!(!kept.urgent);
+        assert_eq!(kept.delivery_id, None);
+        assert_eq!(kept.identity.as_deref(), Some("event:1"));
+        assert_eq!(kept.text, "keep");
+        assert_eq!(reads.delivery("d2")?.unwrap().state, "delivered");
+        assert_eq!(reads.inbox_row(3)?.unwrap().state, "delivered");
+        let newer = reads.inbox_row(4)?.unwrap();
+        assert_eq!(newer.state, "pending");
+        assert!(newer.urgent);
         Ok(())
     }
 

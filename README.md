@@ -198,8 +198,8 @@ Installation progress counts completed steps; the OMP download reports bytes rec
 After 30 seconds without progress, Setup shows how long it has been since the last update.
 If Setup asks you to change an incompatible OMP, apply your choice and reopen Setup to update.
 If installation or recovery times out, wait before reopening Setup: work may still be running.
-For chat, click **Use my OMP default** to keep the model shown, or click a service card
-such as **Claude (Anthropic)** to choose a model for an account linked to OMP. If you don't
+For a new chat, Setup recommends **GPT-6.2 Sol** when OMP lists it. Choose the suggested
+model or click a service card such as **Claude (Anthropic)** to use another linked account. If you don't
 see the option you want, check the next page for more cards. OMP keeps your login and
 manages multiple accounts for the same provider. API accounts can incur separate charges.
 Click **Sign in to ChatGPT** to sign in through your browser. To connect Discord without

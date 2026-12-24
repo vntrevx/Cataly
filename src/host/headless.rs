@@ -758,6 +758,12 @@ impl Settings {
     }
 }
 
+/// The one inbox wake still eligible for proof that OMP never invoked the lead.
+struct PendingWake {
+    request: String,
+    delivery: String,
+}
+
 #[derive(Default)]
 #[allow(clippy::struct_excessive_bools)]
 struct State {
@@ -783,6 +789,9 @@ struct State {
     /// Inputs written to OMP so far, counted before each write: a run's end, read on the event
     /// task, always sees the inputs written before it, however soon after the write it comes.
     inputs: u64,
+    pending_wake: Option<PendingWake>,
+    /// A new command acknowledgement isn't recovery; the next agent start is.
+    wake_refusal: Option<Arc<super::WakeRefusal>>,
     /// A follow-up may already be queued when the previous run fails. Its delivery
     /// distinguishes two failures even when they see the same write count.
     failure_told: Option<(u64, Option<String>)>,
@@ -1382,6 +1391,25 @@ impl Session {
                 return DeliverOutcome::wrong_timing(Inner::status_of(&st).0);
             }
         }
+        self.write_input(d, workflow, idle).await
+    }
+
+    async fn write_input(
+        &self,
+        d: Delivery,
+        workflow: Option<Workflow>,
+        idle: bool,
+    ) -> DeliverOutcome {
+        let inner = &self.inner;
+        // Read only the original leading marker, before a managed workflow fences the batch.
+        let wake = if inner.role == Role::Lead && idle && !d.steer {
+            super::inbox::delivery_id(&d.text)
+                .filter(|id| id.len() <= 32)
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let marked = wake.is_some();
         let text = delivery_text(d.text, workflow, inner.settings.workflow_store.is_some());
         let command = if d.steer {
             inner.rpc.prepare(&SteerCommand {
@@ -1403,13 +1431,17 @@ impl Session {
         let prompt = command.kind == PromptCommand::NAME;
         let (result, written) = inner
             .rpc
-            .call_at(command, RESPONSE_TIMEOUT, || {
+            .call_at(command, RESPONSE_TIMEOUT, |request| {
                 let mut st = inner.lock();
                 if !d.timing.permits(&inner.snapshot.borrow(), d.steer) {
                     return false;
                 }
                 // OMP may end the run it starts before the reply is read here.
                 st.inputs += 1;
+                st.pending_wake = wake.map(|delivery| PendingWake {
+                    request: request.to_owned(),
+                    delivery,
+                });
                 true
             })
             .await;
@@ -1429,7 +1461,11 @@ impl Session {
                     .agent_invoked
                     != Some(false);
             if turn_started {
-                inner.lock().turn.wake_written = written;
+                let mut st = inner.lock();
+                // A terminal event or agent start can beat the acknowledgement.
+                if !marked || st.pending_wake.is_some() {
+                    st.turn.wake_written = written;
+                }
             }
             Ok(DeliverOutcome::Delivered {
                 turn_started,
@@ -1581,7 +1617,7 @@ impl Session {
                 return Err(e);
             }
             let mut wait = changes::InFlight(Some(inner));
-            let (result, _) = inner.rpc.call_at(request, RESPONSE_TIMEOUT, || true).await;
+            let (result, _) = inner.rpc.call_at(request, RESPONSE_TIMEOUT, |_| true).await;
             wait.0 = None;
             match result {
                 Ok(reply) if reply.success => {}
@@ -1733,6 +1769,7 @@ impl Inner {
                 .clone()
                 .or_else(|| st.pending.as_ref().map(|p| p.reason(st))),
             quota_blocked: st.quota_blocked.clone(),
+            wake_refusal: st.wake_refusal.clone(),
             fallback: st.fallback.as_ref().map(|f| f.notice.clone()),
             dialogs: st.dialogs.clone(),
             recent: st.ring.recent(),
@@ -1844,6 +1881,9 @@ impl Inner {
                 } else if required || st.transcript_seen {
                     fault = Some("the transcript is missing after a completed turn".into());
                 }
+            }
+            if state.streaming {
+                st.pending_wake = None;
             }
             if settled || (st.turn.background() && state.quiet()) {
                 st.turn.idle();
@@ -2252,6 +2292,7 @@ impl Inner {
         );
         let mut st = self.lock();
         st.fresh = false;
+        st.pending_wake = None;
         st.turn.awaiting = awaiting;
         st.turn_done = (!will_continue).then(|| Self::terminal_requires_file(frame));
         if !will_continue
@@ -2300,6 +2341,8 @@ impl Inner {
                 // Only a retry keeps its interrupt token. After a yield the next run
                 // can start without an intervening settled readback.
                 let continuing = st.turn_done.is_none() && !st.turn.awaiting;
+                st.pending_wake = None;
+                st.wake_refusal = None;
                 st.turn.start(continuing, &self.settings.agent_start);
                 self.emit(&mut st, SessionEvent::TurnStarted);
                 self.publish_and_read_back(st);
@@ -2319,29 +2362,7 @@ impl Inner {
                     self.publish(&mut st);
                 }
             }
-            "prompt_result" => {
-                if let Ok(result) = PromptResultEvent::deserialize(&frame) {
-                    let code = result
-                        .error
-                        .as_ref()
-                        .and_then(|e| e.code.as_ref())
-                        .map(|_| "cost_cap");
-                    self.on_prompt_result(result.status, result.error.map(|e| e.message), code);
-                } else if let Some(status) = frame
-                    .get("status")
-                    .and_then(|s| PromptStatus::deserialize(s).ok())
-                {
-                    // Pre-v2 responses can omit settlement flags and carry provider quota codes.
-                    self.on_prompt_result(
-                        status,
-                        frame
-                            .pointer("/error/message")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
-                        frame.pointer("/error/code").and_then(Value::as_str),
-                    );
-                }
-            }
+            "prompt_result" => self.on_prompt_result(&frame),
             "session_settled" => {
                 let mut st = self.lock();
                 st.fresh = false;
@@ -2398,10 +2419,14 @@ impl Inner {
                 stop_reason(message),
                 Some(StopReason::Stop | StopReason::ToolUse | StopReason::Length)
             );
-        if answered {
+        {
             let mut st = self.lock();
-            st.cost_capped = false;
-            st.failure_told = None;
+            // Even a user message with no displayable text contradicts non-invocation.
+            st.pending_wake = None;
+            if answered {
+                st.cost_capped = false;
+                st.failure_told = None;
+            }
         }
         let final_text = if role == "assistant" {
             crate::omp::transcript::final_text(message)
@@ -2536,20 +2561,83 @@ impl Inner {
         }
     }
 
-    fn on_prompt_result(
-        self: &Arc<Self>,
-        status: PromptStatus,
-        message: Option<String>,
-        code: Option<&str>,
-    ) {
-        let mut st = self.lock();
-        st.fresh = false;
-        if status == PromptStatus::Error && code == Some("cost_cap") {
-            self.cost_capped(&mut st, message.as_deref());
-        } else if status == PromptStatus::Error
-            && st.quota_blocked.is_none()
-            && is_usage_limit(code, message.as_deref())
+    /// Consume the first matching terminal, even if malformed. Only the SDK's full outcome
+    /// can prove non-invocation; neither a local acknowledgement nor settlement does.
+    fn finish_wake(
+        &self,
+        st: &mut State,
+        frame: &Value,
+        result: Option<&PromptResultEvent>,
+    ) -> Option<String> {
+        let id = match result {
+            Some(result) => result.id.as_deref(),
+            None => frame.get("id").and_then(Value::as_str),
+        }?;
+        let wake = st.pending_wake.take_if(|wake| wake.request == id)?;
+        let result = result?;
+        if result.status != PromptStatus::Error
+            || result.agent_invoked
+            || st.fault.is_some()
+            || self.rpc.dropped_events() != 0
         {
+            return None;
+        }
+        let masked = crate::sys::secrets::mask_all(&result.error.as_ref()?.message);
+        let reason = crate::jobs::event::one_line(
+            masked
+                .trim()
+                .lines()
+                .next()
+                .unwrap_or("OMP refused the prompt"),
+            crate::jobs::event::TEXT_MAX,
+        );
+        st.turn.wake_written = None;
+        st.wake_refusal = Some(Arc::new(super::WakeRefusal {
+            delivery: wake.delivery,
+            reason: reason.clone(),
+        }));
+        Some(reason)
+    }
+
+    fn on_prompt_result(self: &Arc<Self>, frame: &Value) {
+        let result = PromptResultEvent::deserialize(frame).ok();
+        let mut st = self.lock();
+        let refusal = self.finish_wake(&mut st, frame, result.as_ref());
+        let (status, message, code) = if let Some(result) = result {
+            let code = result
+                .error
+                .as_ref()
+                .and_then(|e| e.code.as_ref())
+                .map(|_| "cost_cap");
+            (result.status, result.error.map(|e| e.message), code)
+        } else {
+            // Pre-v2 responses can omit settlement flags and carry provider quota codes.
+            let Some(status) = frame
+                .get("status")
+                .and_then(|s| PromptStatus::deserialize(s).ok())
+            else {
+                return;
+            };
+            (
+                status,
+                frame
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                frame.pointer("/error/code").and_then(Value::as_str),
+            )
+        };
+        st.fresh = false;
+        // Classify the original error, but publish only the short reason for a refused wake.
+        let capped = status == PromptStatus::Error && code == Some("cost_cap");
+        let quota = status == PromptStatus::Error
+            && !capped
+            && st.quota_blocked.is_none()
+            && is_usage_limit(code, message.as_deref());
+        let message = refusal.or(message);
+        if capped {
+            self.cost_capped(&mut st, message.as_deref());
+        } else if quota {
             let text = message
                 .clone()
                 .unwrap_or_else(|| "usage limit reached".into());
@@ -3442,6 +3530,112 @@ mod tests {
                 assert!(matches!(outcome, DeliverOutcome::InDoubt(_)));
                 assert_eq!(session.snapshot().status, Status::Error);
             }
+        }
+    }
+
+    fn marked_wake(fake: &Fake) -> Delivery {
+        Delivery {
+            expected_session: fake.session_id(),
+            text: "[cataly:batch] from hub\nnotice".into(),
+            timing: Timing::Idle,
+            steer: false,
+            fresh: false,
+        }
+    }
+
+    fn wake_error(id: &Value) -> Value {
+        json!({"type":"prompt_result", "id":id, "status":"error",
+            "agentInvoked":false, "sessionSettled":true,
+            "error":{"message":"Unavailable: token=test-only\n\nUse /login for details", "retryable":false}})
+    }
+
+    fn prompt_ack(id: &Value) -> Value {
+        json!({"type":"response", "command":"prompt", "id":id, "success":true})
+    }
+
+    #[tokio::test]
+    async fn wake_refusal_can_beat_the_ack_and_survives_until_an_agent_starts() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        fake.set(|s| s.answer_prompts = false);
+        let mut events = session.subscribe();
+        let input = session.deliver_now(marked_wake(&fake), Some(Workflow::Super));
+        let reply = async {
+            let prompt = fake.wait_seen("prompt", 1).await;
+            // Neither an unrelated result nor an unkeyed one can use up this wake.
+            for id in [json!("other"), Value::Null] {
+                session.inner.on_frame(wake_error(&id)).await;
+                assert!(session.snapshot().wake_refusal.is_none());
+                assert!(matches!(
+                    events.try_recv().unwrap().1,
+                    SessionEvent::Settled { .. }
+                ));
+            }
+            fake.push(wake_error(&prompt["id"]));
+            fake.wait_for(&session, |s| s.wake_refusal.is_some()).await;
+            fake.push(prompt_ack(&prompt["id"]));
+        };
+        let (outcome, ()) = tokio::join!(input, reply);
+        assert!(matches!(outcome, DeliverOutcome::Delivered { .. }));
+        let snapshot = session.snapshot();
+        let refusal = snapshot.wake_refusal.as_ref().unwrap();
+        assert_eq!(refusal.delivery, "batch");
+        assert_eq!(refusal.reason, "Unavailable: token=[masked]");
+        assert!(matches!(
+            events.try_recv().unwrap().1,
+            SessionEvent::Settled { error: Some(error), .. } if error == refusal.reason
+        ));
+
+        let (outcome, ()) = tokio::join!(session.deliver(marked_wake(&fake)), async {
+            let prompt = fake.wait_seen("prompt", 2).await;
+            fake.push(prompt_ack(&prompt["id"]));
+        });
+        assert!(matches!(outcome, DeliverOutcome::Delivered { .. }));
+        assert!(session.snapshot().wake_refusal.is_some());
+        fake.push(json!({"type":"agent_start"}));
+        fake.wait_for(&session, |s| s.wake_refusal.is_none()).await;
+    }
+
+    #[tokio::test]
+    async fn wake_refusal_requires_the_exact_prompt_and_a_typed_uninvoked_error() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        fake.set(|s| s.answer_prompts = false);
+        let mut invoked = wake_error(&Value::Null);
+        invoked["agentInvoked"] = json!(true);
+        let mut aborted = wake_error(&Value::Null);
+        aborted["status"] = json!("aborted");
+        let mut malformed = wake_error(&Value::Null);
+        malformed["error"] = json!({"message":"missing retryable"});
+        let mut missing = wake_error(&Value::Null);
+        missing["error"] = Value::Null;
+        for (n, mut first) in [
+            invoked,
+            aborted,
+            malformed,
+            missing,
+            json!({"type":"prompt_result","status":"error","error":{"message":"legacy"}}),
+            json!({"type":"message_end","message":{"role":"user","content":[]}}),
+            json!({"type":"agent_start"}),
+            json!({"type":"agent_end","messages":[]}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (outcome, id) = tokio::join!(session.deliver(marked_wake(&fake)), async {
+                let prompt = fake.wait_seen("prompt", n + 1).await;
+                fake.push(prompt_ack(&prompt["id"]));
+                prompt["id"].clone()
+            });
+            assert!(matches!(outcome, DeliverOutcome::Delivered { .. }));
+            assert!(session.snapshot().wake_refusal.is_none());
+            if first["type"] == "prompt_result" {
+                first["id"] = id.clone();
+            }
+            session.inner.on_frame(first).await;
+            // A contradictory duplicate terminal cannot resurrect a retired wake.
+            session.inner.on_frame(wake_error(&id)).await;
+            assert!(session.snapshot().wake_refusal.is_none(), "case {n}");
         }
     }
 

@@ -52,6 +52,10 @@ rooms can catch up in the meantime, in message order within each room.
 When a reply seems late, `cataly status` distinguishes a queued message, confirmation from
 OMP, a running turn or tool, and a post awaiting delivery. A long turn is not by itself a
 reason to resend the message.
+If OMP rejects an automatic notification before starting a turn, `cataly health` shows the
+reason. Cataly keeps the notification as a quiet note for the next wake instead of waking the
+same chat to warn about it. If delivery is uncertain, Cataly keeps the original entry in
+`cataly chat inbox` and does not replay it.
 A work session's line also shows its todo progress and how full its context window is, as OMP last
 reported them (`progress` in `--json`); `cataly status chat` shows the same for Cataly's session.
 The Ops panel and its work-session list show the same TODO counts and context percentage when
@@ -177,7 +181,7 @@ Then the defaults, each applied only where the config says nothing yet:
 | Owner | the application's owner (the team's owner for a team application) | `--owner <id>` |
 | Channels | the text channels `#cataly` (your talks with Cataly) and `#cataly-ops` (the [status panel and alerts](#ops)) are reused, missing ones created inside a category named `Cataly` (found by that name in any letter case, such as `CATALY`, else made once; an existing channel is never moved, and no category is made when no channel is to be created; a new channel takes the category's permissions); no other channel is touched. Cataly's channel the file already names (`[discord] home`, or its one watched channel) and a `cataly-ops` destination already in the file are kept by their IDs, even renamed, and then no channel is created for them. Only when Discord says such a channel is gone (unknown channel) does setup say so, create it again and point the file at the new one; when Discord cannot be read, setup stops and changes nothing. A channel made again goes in the category the other one the file names sits in, under whatever name you gave that category; only when that one is outside a category does setup look for `Cataly` by name. A `cataly-ops` destination given by name, or not on Discord, is kept as it is | |
 | Work-session forum | the forum `#cataly-work`, where each [work session](#work) opens as a post tagged with where it stands (진행 / 확인 필요 / 끝남, or In progress / Needs you / Done in English, after `[hub] language`): a watched forum that already carries these tags is kept whatever its name, else a forum of that name is reused, else one is created in the `Cataly` category like the channels above. Setup adds the forum to `channels` and makes `#cataly` the `home` when several channels are watched. When Discord refuses the forum (a server without forums, for one), setup says so and carries on without it; work sessions then open threads on your messages, and a later run tries again | |
-| Cataly | the model OMP starts with (`omp config get modelRoles`) | `--model provider/id`, `--cwd` |
+| Cataly | `openai-codex/gpt-6.2-sol` when listed by OMP, otherwise OMP's default (`omp config get modelRoles`) | `--model provider/id`, `--cwd` |
 | Remote approvals | on: OMP's permission requests get buttons; only your presses count | `--approvals on\|off` |
 | Bot profile | Cataly's avatar and banner on the bot (`PATCH /users/@me`) and the avatar as the application's icon (`PATCH /applications/@me`), each only where there is none or still the one Cataly set; your own images are kept, including one you chose in chat with Cataly (`avatar.set`: an image attached to your own message, taken only from Discord's CDN, recorded in `discord-profile.json` as your choice) | `--profile` re-applies Cataly's |
 | Home backup | to `<gh login>/cataly-home`, private, created if absent, when `gh` is logged in (see [Home backup](#home-backup)) | `--backup on\|off`, `--backup-repo owner/name` |
@@ -1120,7 +1124,7 @@ Defaults for work sessions that Cataly opens and the rules they run under.
 
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|
-| `model` | string | OMP's default | `provider/id` | Model of new work sessions. |
+| `model` | string | OMP's default if unset | `provider/id` | Model of new work sessions. Setup also sets this to `openai-codex/gpt-6.2-sol` when applying the Sol recommendation, unless you already chose a work model. |
 | `cwd` | string | none | absolute path | Default working folder of new work sessions. |
 | `thread_member` | boolean | `true` | | Add you to work session threads the hub creates. |
 | `owner_alerts` | boolean | `true` | | Post work session alerts directly to you in the work session's thread, its original room, or your home room. With `false` and `[cataly]` configured, alerts go only to Cataly, even when stopped or set not to start (`autostart = false`). An urgent alert can wake a sleeping Cataly. If Cataly does not start, the alert stays queued and you get no direct notice. Without `[cataly]`, urgent alerts still reach you. Alerts use your `[hub] language`. |

@@ -545,6 +545,7 @@ impl Port {
             requested_model: self.requested_model.clone(),
             turn_started_ms: st.turn.started_ms,
             turn_ended_ms: st.turn.ended_ms,
+            wake_refusal: None,
             // The bridge steers only a turn OMP streams: between its start and its end.
             activity: match st.idle {
                 Some(false) if st.turn.started_ms.is_some() => Activity::Streaming,

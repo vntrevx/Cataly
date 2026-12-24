@@ -23,7 +23,7 @@ credentials = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]   # passed from the hub's 
 
 # Cataly's chat session, on a configured model.
 [cataly]
-model = "anthropic/claude-sonnet-4-5"   # provider/id
+model = "openai-codex/gpt-6.2-sol"      # provider/id
 # worker_memory = true                 # opt in to a private lexical worker-memory store for chat
 thinking = "medium"
 cwd = "/home/owner/work"
@@ -75,7 +75,7 @@ escalate_after = "30m"                  # "0s" calls at once
 
 # Defaults for work sessions.
 [work]
-model = "anthropic/claude-sonnet-4-5"
+model = "openai-codex/gpt-6.2-sol"
 eval = "on"                             # as [cataly] eval; only you can approve a work session's eval run
 
 # Refuse outgoing text that still holds placeholders.

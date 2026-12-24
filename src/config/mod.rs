@@ -1861,8 +1861,8 @@ dry_run = true
         let text = adapted.as_str();
         let c =
             parse(text).unwrap_or_else(|e| panic!("docs/config-example.toml: {}", describe(&e)));
-        let lead = c.lead.as_ref().expect("[lead]");
-        assert_eq!(lead.model, "anthropic/claude-sonnet-4-5");
+        let lead = c.lead.as_ref().expect("[cataly]");
+        assert_eq!(c.lanes.model.as_ref(), Some(&lead.model));
         assert!(c.discord.intake());
         assert!(matches!(
             c.destinations["owner-dm"],
