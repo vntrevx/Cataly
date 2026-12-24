@@ -3172,29 +3172,11 @@ fn hub_restart_brings_lanes_back_on_their_files() {
         &json!({ "key": "a-3", "reason": "owner said wait" }),
     )
     .unwrap();
-    let before: Vec<Value> = ["a-1", "a-2", "a-3"]
-        .iter()
-        .map(|k| record(&hub, k))
-        .collect();
+    let keys = ["a-1", "a-2", "a-3"];
+    let before = keys.map(|key| record(&hub, key));
     hub.stop();
     start(&mut hub);
-    let after: Vec<Value> = hub.until(WAIT, || {
-        let r: Vec<Value> = ["a-1", "a-2", "a-3"]
-            .iter()
-            .map(|k| record(&hub, k))
-            .collect();
-        (r[0]["live"] == true && r[1]["live"] == true && r[2]["live"] == false).then_some(r)
-    });
-    for (b, a) in before.iter().zip(&after) {
-        assert_eq!(a["session_id"], b["session_id"], "{a}");
-        assert_eq!(a["session_file"], b["session_file"]);
-    }
-    hub.until(WAIT, || {
-        (goal(&hub, &after[1]["session_id"]) == "active").then_some(())
-    });
-    assert_eq!(goal(&hub, &after[0]["session_id"]), "active");
-    assert_eq!(after[2]["state"], "closed");
-    assert_eq!(after[2]["live"], false);
+    // Binding precedes goal restoration. Only the restart summary waits for both lanes.
     let resumed = hub.until(WAIT, || {
         let events: Vec<_> = events_of(&hub, "hub.resumed")
             .into_iter()
@@ -3209,6 +3191,17 @@ fn hub_restart_brings_lanes_back_on_their_files() {
     );
     assert_eq!(resumed[0]["urgent"], false);
     assert!(resumed[0]["body"].is_null(), "{resumed:?}");
+    let after = keys.map(|key| record(&hub, key));
+    for (b, a) in before.iter().zip(&after) {
+        assert_eq!(a["session_id"], b["session_id"], "{a}");
+        assert_eq!(a["session_file"], b["session_file"]);
+    }
+    for lane in &after[..2] {
+        assert_eq!(lane["live"], true, "{lane}");
+        assert_eq!(goal(&hub, &lane["session_id"]), "active", "{lane}");
+    }
+    assert_eq!(after[2]["state"], "closed");
+    assert_eq!(after[2]["live"], false);
     hub.stop();
 }
 
