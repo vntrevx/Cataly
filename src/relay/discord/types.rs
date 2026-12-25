@@ -4,7 +4,7 @@
 
 use serde::Deserialize;
 use serde_json::Value;
-use twilight_model::application::command::CommandType;
+use twilight_model::application::command::{CommandOptionType, CommandType};
 use twilight_model::application::interaction::{
     InteractionType,
     application_command::{CommandDataOption, CommandOptionValue},
@@ -13,7 +13,7 @@ use twilight_model::channel::message::{MessageFlags, MessageType, component::Com
 
 use super::Snowflake;
 use super::tap::{OwnerVoiceCommand, VoiceCommand};
-use crate::relay::{Inbound, superkit::Command};
+use crate::relay::{Inbound, superkit::Command, usage_reset};
 
 /// Interaction tokens longer than this are refused.
 const TOKEN_MAX: usize = 512;
@@ -409,10 +409,40 @@ impl Press {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum NativeCommand {
     Superkit(Command),
+    UsageReset(usage_reset::Command),
     WorkResume,
+}
+
+fn usage_reset_options(data: &Value) -> usage_reset::Command {
+    use usage_reset::Command::{self, Help};
+
+    let options = match data.get("options") {
+        None => return Command::options(None, None),
+        Some(Value::Array(options)) => options,
+        _ => return Help,
+    };
+    let mut account = None;
+    let mut count = None;
+    for option in options {
+        let kind = CommandOptionType::deserialize(&option["type"]).ok();
+        match (text_of(option, "name"), kind, &option["value"]) {
+            (Some("account"), Some(CommandOptionType::String), Value::String(value))
+                if account.is_none() =>
+            {
+                account = Some(value.as_str());
+            }
+            (Some("count"), Some(CommandOptionType::Integer), value)
+                if count.is_none() && value.is_i64() =>
+            {
+                count = value.as_i64();
+            }
+            _ => return Help,
+        }
+    }
+    Command::options(account, count)
 }
 
 /// A native chat command delivered by the Gateway, not a channel message.
@@ -453,6 +483,7 @@ impl CommandInteraction {
                 };
                 NativeCommand::Superkit(Command::arguments(setting))
             }
+            "usage-reset" => NativeCommand::UsageReset(usage_reset_options(data)),
             "work-resume"
                 if data
                     .get("options")
@@ -593,6 +624,44 @@ mod tests {
         assert!(normalise(&msg(&json!({})), None, &[owner()]).unwrap().plain);
         let bad = msg(&json!({"attachments": [{"url": "u"}]}));
         assert!(normalise(&bad, None, &[owner()]).is_err());
+    }
+
+    #[test]
+    fn usage_reset_requires_exactly_one_typed_account_and_count_to_spend() {
+        let parse = |options| {
+            let raw = json!({
+                "id": "1", "token": "abc", "application_id": "8", "channel_id": "7",
+                "type": 2, "user": {"id": "42"},
+                "data": {"type": 1, "name": "usage-reset", "options": options}
+            });
+            let NativeCommand::UsageReset(command) =
+                CommandInteraction::parse(&raw).unwrap().command
+            else {
+                panic!("expected a reset command")
+            };
+            command
+        };
+        let account = json!({"name": "account", "type": 3, "value": "openai-codex/2"});
+        let count = json!({"name": "count", "type": 4, "value": 1});
+        assert!(matches!(parse(json!([])), usage_reset::Command::List));
+        assert!(matches!(
+            parse(json!([count, account])),
+            usage_reset::Command::Use(id) if id == "openai-codex/2"
+        ));
+        for options in [
+            Value::Null,
+            json!([account]),
+            json!([count]),
+            json!([account, account, count]),
+            json!([account, count, count]),
+            json!([account, count, {"name": "other", "type": 4, "value": 1}]),
+            json!([account, {"name": "count", "type": 3, "value": 1}]),
+            json!([account, {"name": "count", "type": 4, "value": "1"}]),
+            json!([account, {"name": "count", "type": 4, "value": 2}]),
+            json!([{"name": "account", "type": 4, "value": "openai-codex/2"}, count]),
+        ] {
+            assert!(matches!(parse(options), usage_reset::Command::Help));
+        }
     }
 
     #[test]

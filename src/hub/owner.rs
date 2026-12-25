@@ -42,7 +42,7 @@ pub(super) const CHILD_ENV: [&str; 7] = [
     "PI_CONFIG_DIR",
 ];
 /// `worker add` connects and checks over SSH; `omp usage reset` asks the provider.
-const CHILD_WAIT: Duration = Duration::from_mins(3);
+pub(crate) const CHILD_WAIT: Duration = Duration::from_mins(3);
 /// Allow both termination waits and pipe drainage before the bridge gives up on a reset.
 pub(super) const RESET_BRIDGE_WAIT_MS: u64 =
     (CHILD_WAIT.as_secs() + 2 * KILL_GRACE.as_secs() + 10) * 1000;
@@ -765,7 +765,7 @@ async fn worker_add(input: &Value) -> Result<String, String> {
 
 /// OMP accepts provider aliases and compares decimal IDs as JavaScript numbers. A moving
 /// selector like `active` cannot identify an account across retries.
-fn reset_target(raw: &str) -> Result<String, String> {
+pub(crate) fn reset_target(raw: &str) -> Result<String, String> {
     const INVALID: &str = "reset: use the listed <provider>/<numeric credential id>, not active";
     let (provider, id) = raw.split_once('/').ok_or(INVALID)?;
     let provider = match provider.trim().to_ascii_lowercase().as_str() {
@@ -794,15 +794,34 @@ async fn reset(hub: &Hub, word: &Word, input: &Value) -> Result<String, String> 
         return crate::omp::usage::saved_resets(&omp, &config.ops.accounts, CHILD_WAIT).await;
     }
     let target = reset_target(p::RESET.some(input)?)?;
-    let _guard = hub.reset_in_progress.try_lock().map_err(|_| {
+    spend_reset(
+        &hub.store,
+        &hub.lead.reset_in_progress,
+        &omp,
+        word.admission("omp.reset"),
+        target,
+    )
+    .await
+}
+
+/// Claim one canonical [`reset_target`] before starting OMP. The result may contain raw
+/// child output; direct relay commands must not forward it.
+pub(crate) async fn spend_reset(
+    store: &Store,
+    gate: &tokio::sync::Mutex<()>,
+    omp: &std::path::Path,
+    owner: crate::store::lead::OwnerAdmission,
+    target: String,
+) -> Result<String, String> {
+    let _guard = gate.try_lock().map_err(|_| {
         "another reset is still running; this call did not start. Wait for the first result \
          before proceeding with any other requested account"
     })?;
     let claim = LeadWrite::ResetOnce {
-        owner: word.admission("omp.reset"),
+        owner,
         target: target.clone(),
     };
-    if let LeadDone::Refused(why) = hub.store.lead(claim).await.map_err(|e| e.to_string())? {
+    if let LeadDone::Refused(why) = store.lead(claim).await.map_err(|e| e.to_string())? {
         return Err(format!(
             "{why}; each account runs once per owner message. No new attempt was made. \
              This does not establish the previous outcome; check the original result and list balances."

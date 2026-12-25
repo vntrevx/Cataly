@@ -143,7 +143,7 @@ command name for all six commands; `get_state` fields including `model`, `sessio
 | `--mode rpc-ui`, `--approval-mode always-ask`, `--config <overlay>`, `--model provider/id`, `--thinking`, `--session-dir`, `--resume=<path>`, `--append-system-prompt`, `--tools`, `--max-cost`, `--no-session`, `--no-extensions`, `--no-skills`, `--no-rules`, `--no-context-files`, `--no-tools`, `--offline`, `--profile`, `-e` | Launch (section 4), probe, tests | help (rpc-ui, approval-mode, no-* and offline also live) |
 | `omp usage --json` | Quota job, limits view | help (JSON schema unverified: parsed defensively, unknown shape = "unavailable") |
 | `omp session lease --json -- <ids>` → `{held, unknown}` | Crash recovery (HOST-28) | help, docs; rpc `get_session_lease` live |
-| `omp usage reset` | Only through the owner-bound `omp.reset` op. The shell veto refuses recognizable submitted commands (9.2), not a sandbox | help |
+| `omp usage reset` | The owner-bound `omp.reset` op and `/usage-reset` command share a single execution path. The shell veto refuses recognizable submitted commands (9.2), not a sandbox | help |
 | rpc `ready`, `negotiate_protocol`, `rpc_chunk` reassembly, 1 MiB frame cap | Transport | live (chunk rules docs) |
 | rpc `get_state` (`model`, `thinkingLevel`, `sessionId`, `sessionFile`, `isStreaming`, `isCompacting`, `queuedMessageCount`, `isSettled`, `hasPendingAsyncWork`, `goal`, `usageLimit`) | Status, identity, readback | live (`sessionFile`, `usageLimit` docs) |
 | rpc `prompt` with `streamingBehavior`, `follow_up`, `steer`, `abort` | Delivery, interrupt | docs |
@@ -708,7 +708,9 @@ not establish a hard no-spend guarantee:
   `codexResets.autoRedeemWeekly`, `claudeResets.autoRedeem5h`, `claudeResets.autoRedeemWeekly` and
   `claudeResets.autoRedeemFable`. This stops only OMP's automatic redemption in the configured session.
   An explicit CLI/API request with usable credentials need not consult those settings. The hub runs
-  `omp usage reset` only for Cataly's `omp.reset`. The read-only `--json` listing pairs each
+  `omp usage reset` only through the owner-bound `omp.reset` tool or direct `/usage-reset`
+  command. The latter works without a model turn and requires a listed, usable account and
+  an explicit count of one. The read-only `--json` listing for the lead pairs each
   credential ID with its configured `[ops.accounts]` name, saved balance and usable balance.
   The lead matches explicit choices, honors exclusions and asks only about ambiguous names.
   A lost response is not proof that nothing was spent: read the original result and check balances
@@ -1292,7 +1294,7 @@ From `docs/decisions.md`. These rows record the original design decisions; see t
 | 4 | Windows | Native Windows 11 x64 builds, CI and shared relay intake since 0.2.15 | A5 |
 | 5 | Lane goals | Lanes use OMP goals over rpc `goal` (verified present in 19.1.1, against HOST req. 65) | C2 |
 | 6 | Helper session | The lead is the only standing session | C5, part of A26 |
-| 7 | Model fallback | On: overlay pins `retry.modelFallback: true` and `cooldown-expiry` revert; chains from the owner's config; resets, credits and overage refused in code, except one reset per account the owner requests in a message through the lead's `omp.reset` (plan §7); model job reports instead of repairing (4.2, 6.1, 9.2) | A1 |
+| 7 | Model fallback | Inherited from the owner's OMP settings unless legacy `[fallback]` is set. No automatic reset redemption. The owner can request a reset through `omp.reset` or `/usage-reset`. The model job reports instead of repairing (4.2, 6.1, 9.2) | A1 |
 | 8 | Stuck OMP exit | End input, 15 s, SIGTERM, 5 s, SIGKILL, own children only (4.2) | A4 |
 | 9 | Hub restart | Running lanes resume their exact session only after writer-exit and free-lease checks. Explicit reopen continues its persisted episode, run, note and step. Owner-paused or held lanes without that intent stay down; no kickoff or reopen note is replayed (OPC-34). | A7 |
 | 10 | Slack senders | Allowlist, default the owner only | part of A20 |

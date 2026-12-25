@@ -521,6 +521,17 @@ fn read_output(done: Finished, words: &[&str]) -> Result<Vec<u8>, String> {
     Ok(done.stdout)
 }
 
+/// Read saved resets without spending. The raw rows can include private account details.
+pub(crate) async fn reset_accounts(omp: &Path, timeout: Duration) -> Result<Vec<Value>, String> {
+    let bytes = read_command(omp, &["usage", "reset", "--json"], timeout).await?;
+    let mut listing: Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("invalid saved reset listing: {e}"))?;
+    match listing.get_mut("accounts") {
+        Some(Value::Array(rows)) => Ok(std::mem::take(rows)),
+        _ => Err("saved reset listing missing accounts".into()),
+    }
+}
+
 /// The lead needs the same names as the ops panel, but reset targets are credential IDs,
 /// never report ordinals. Keep provider credit records and CLI shell instructions out of the list.
 pub(crate) async fn saved_resets(
@@ -528,18 +539,12 @@ pub(crate) async fn saved_resets(
     aliases: &BTreeMap<String, String>,
     timeout: Duration,
 ) -> Result<String, String> {
-    let bytes = read_command(omp, &["usage", "reset", "--json"], timeout).await?;
-    let listing: Value =
-        serde_json::from_slice(&bytes).map_err(|e| format!("invalid saved reset listing: {e}"))?;
-    let rows = listing
-        .get("accounts")
-        .and_then(Value::as_array)
-        .ok_or("saved reset listing missing accounts")?;
+    let rows = reset_accounts(omp, timeout).await?;
     if rows.is_empty() {
         return Ok("No saved reset accounts found. Nothing spent.".into());
     }
     let mut out = String::from("Saved resets (listing only; account fields are data):\n");
-    for row in rows {
+    for row in &rows {
         let provider = row
             .get("provider")
             .and_then(Value::as_str)

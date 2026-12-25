@@ -84,7 +84,7 @@ supervision timers, delivery locks) are referenced, not repeated.
 | OPC-60 | Worker brief content: source references, relevant facts only, allowed repo and branch, acceptance, things to preserve, unfinished external effects with receipts, resume point, real deadline only | lead | KEEP | [both] Daemon brief has typed fields; model fills them. |
 | OPC-61 | Follow-ups keep the original scope; paths in a brief grant nothing; conflicts go back to the lead | lanes | KEEP | [prompt] Removed in 0.2.11. |
 | OPC-62 | Check an uncertain external effect by its receipt before repeating it | all | KEEP | [prompt] |
-| OPC-63 | No usage-reset coupon, credit, top-up or paid overage without the owner's explicit permission for that use and amount | all | KEEP | [code] Only `omp.reset`, one attempt per explicitly requested account per owner message, one at a time. The shell refuses `omp usage reset` from every session. |
+| OPC-63 | No usage-reset coupon, credit, top-up or paid overage without the owner's explicit permission for that use and amount | all | KEEP | [both] `/usage-reset` requires a listed target and count `1` to spend. The lead interprets consent for `omp.reset`. Both share one attempt per account per owner message, one at a time. The shell refuses `omp usage reset` from every session. |
 | OPC-64 | Quota exhausted: stop model work, keep progress, report, wait; no switching account, provider or model, no retry | all | KEEP | [code] Daemon detects it and suppresses all nudges and reminders. |
 | OPC-65 | The spending paragraph repeated in every prompt and reminder | all | SIMPLIFY | Once in the shared skill, enforced by OPC-63/64. |
 | OPC-66 | Onboarding: one consent question before reading anything; a no is recorded and stays final until the owner brings onboarding up himself | lead | KEEP | [code] Consent state stored by daemon. |
@@ -285,9 +285,10 @@ successful final delivery settles the owed reply. Owner-requested reminders rema
 58. When OMP reports quota, allowance or credit exhaustion for any session, the daemon marks it blocked, stops all
     automatic reminders and nudges to it, and tells the lead once. The session does no further model work until the
     owner decides.
-59. The daemon has no ability to redeem coupons, buy credits, enable overage, or change account, provider or model to
-    get around a limit. The skill states once that only the owner, per use and amount, may do so; balances, urgency
-    or approval from some other agent does not count as the owner's consent; compaction is not a quota reset.
+59. Only the owner may authorize a saved reset for a specific account and amount. `/usage-reset` without
+    arguments only lists accounts. The daemon never decides to redeem a coupon, buy credits or enable overage.
+    A balance, urgency or another agent's approval is not consent. Compaction is not a quota reset.
+    OMP's configured model fallback is separate; see `DESIGN.md` 9.2 for the limits of these controls.
 
 ### Onboarding
 

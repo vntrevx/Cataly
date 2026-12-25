@@ -247,6 +247,75 @@ fn superkit_setting(hub: &TestHub) -> String {
 }
 
 #[test]
+fn telegram_usage_reset_requires_a_fresh_original_owner_command_to_this_bot() {
+    let tg = FakeTelegram::start();
+    let mut hub = relay_hub(Some(&tg), None, "\n[hub]\nlanguage = \"en\"\n");
+    hub.start();
+    ready(&hub, &["telegram"]);
+    let log = hub.root.join("bin/omp-data/resets");
+    let command = "/usage_reset@cataly_bot openai-codex/2 1";
+    let message = |id| FakeTelegram::message(id, FakeTelegram::dm(), 7, command);
+    let send = |id, from, text| {
+        tg.push(
+            "message",
+            FakeTelegram::message(id, FakeTelegram::dm(), from, text),
+        )
+    };
+    let reply = |id| tg.wait(WAIT, |f| tg_replies_to(f, id).pop()).body;
+
+    let mut stale = message(100);
+    stale["date"] = json!(stale["date"].as_u64().unwrap() - 31 * 60);
+    tg.push("message", stale);
+    reply(100);
+    let mut edit = message(101);
+    edit["edit_date"] = edit["date"].clone();
+    tg.push("edited_message", edit);
+    let mut quoted = message(102);
+    quoted["entities"] = json!([{"type": "blockquote", "offset": 0, "length": command.len()}]);
+    tg.push("message", quoted);
+    let mut forward = message(103);
+    forward["forward_origin"] = json!({"type": "hidden_user", "sender_user_name": "elsewhere"});
+    tg.push("message", forward);
+    send(104, 7, "/usage_reset@other_bot openai-codex/2 1");
+    send(105, 8, command);
+    send(106, 7, "/usage_reset@cataly_bot");
+    let inventory = reply(106);
+    let text = inventory["text"].as_str().unwrap();
+    assert!(text.contains("openai-codex/1") && text.contains("openai-codex/2"));
+    assert!(!text.contains("PRO@example.invalid") && !text.contains("team-id"));
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "usage reset --json\n"
+    );
+    assert!(tg_replies_to(&tg, 105).is_empty());
+
+    let use_one = message(107);
+    tg.push("message", use_one.clone());
+    let result = reply(107);
+    let text = result["text"].as_str().unwrap();
+    assert!(text.contains("openai-codex/2") && text.contains('1'));
+    assert!(!text.contains("spent openai-codex"));
+    // A new update ID carrying the same message must not authorize a second spend.
+    tg.push("message", use_one);
+    send(108, 7, "/usage-reset");
+    let after = reply(108);
+    assert!(after["text"].as_str().unwrap().contains("openai-codex/2"));
+    assert_eq!(tg_replies_to(&tg, 107).len(), 1);
+    lead_idle(&hub);
+    for id in [100, 106, 107, 108] {
+        assert_eq!(
+            requests(&hub, &format!("[telegram 7/{id}]")),
+            Vec::<String>::new()
+        );
+    }
+    assert!(hub.stop().success());
+    assert_eq!(
+        std::fs::read_to_string(log).unwrap(),
+        "usage reset --json\nusage reset --json\nusage reset openai-codex/2\nusage reset --json\n"
+    );
+}
+
+#[test]
 fn telegram_superkit_commands_use_the_owner_gate_and_original_messages() {
     let tg = FakeTelegram::start();
     let mut hub = relay_hub(Some(&tg), None, "\n[hub]\nlanguage = \"en\"\n");

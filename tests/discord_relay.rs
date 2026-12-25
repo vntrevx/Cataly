@@ -7515,6 +7515,166 @@ fn bot_reply(fake: &FakeDiscord, id: u64) -> String {
     reply.body["content"].as_str().unwrap().to_string()
 }
 
+/// No lead model or RPC turn engine: even a successful reset must be a local command.
+fn usage_reset_hub(fake: &FakeDiscord) -> TestHub {
+    let mut hub = TestHub::new("");
+    let omp = hub.install_fake("omp");
+    let token = hub.private_file("token", "fake-token");
+    fake.channel(CH, 0, None);
+    hub.write_config(&format!(
+        "[hub]\nlanguage = \"en\"\n[omp]\npath = \"{}\"\n{}",
+        omp.display(),
+        fake.config(&token, OWNER, &[CH])
+    ));
+    hub.start();
+    hub.until(WAIT, || (status(&hub)["healthy"] == true).then_some(()));
+    hub
+}
+
+fn assert_reset_notice(text: &str) {
+    for private in ["PRO@example.invalid", "team-id", "spent openai-codex"] {
+        assert!(!text.contains(private), "{text}");
+    }
+}
+
+#[test]
+fn discord_usage_reset_native_is_private_and_requires_both_owner_options() {
+    let fake = FakeDiscord::start();
+    let mut hub = usage_reset_hub(&fake);
+    let log = hub.root.join("bin/omp-data/resets");
+    let registration = fake.wait(WAIT, |f| {
+        f.calls("POST", "/commands")
+            .into_iter()
+            .find(|call| call.body["name"] == "usage-reset")
+    });
+    let options = registration.body["options"].as_array().unwrap();
+    assert_eq!(options.len(), 2);
+    assert!(options.iter().all(|option| option["required"] != true));
+    assert_eq!(options[0]["name"], "account");
+    assert_eq!(options[0]["type"], 3);
+    assert_eq!(options[1]["name"], "count");
+    assert_eq!(options[1]["type"], 4);
+    let choices = options[1]["choices"].as_array().unwrap();
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0]["value"], 1);
+
+    let base = id_now(0);
+    let invoke = |n: u64, token, room, user, options| {
+        fake.gw(Gw::Dispatch(
+            "INTERACTION_CREATE",
+            json!({
+                "id": (base + n).to_string(),
+                "application_id": support::discord::APP, "type": 2,
+                "channel_id": room, "guild_id": GUILD, "token": token,
+                "member": {"user": {"id": user}},
+                "data": {"name": "usage-reset", "type": 1, "options": options}
+            }),
+        ));
+    };
+    let original = |token: &str| {
+        let msg = fake.wait(WAIT, |f| {
+            f.original(token).filter(|m| m["content"].is_string())
+        });
+        assert_eq!(msg["flags"], 64);
+        let text = msg["content"].as_str().unwrap();
+        assert_reset_notice(text);
+        text.to_string()
+    };
+    let account = json!({"name": "account", "type": 3, "value": "openai-codex/2"});
+    let count = json!({"name": "count", "type": 4, "value": 1});
+    let spend = json!([account, count]);
+    invoke(1, "foreign", CH, OTHER, spend.clone());
+    assert!(!original("foreign").contains("openai-codex/2"));
+    invoke(2, "unwatched", "600000000000000099", OWNER, spend.clone());
+    assert!(!original("unwatched").contains("openai-codex/2"));
+    invoke(3, "private-list", CH, OTHER, json!([]));
+    assert!(!original("private-list").contains("openai-codex/2"));
+    invoke(4, "no-count", CH, OWNER, json!([account]));
+    assert!(original("no-count").contains("/usage-reset"));
+    invoke(5, "no-account", CH, OWNER, json!([count]));
+    assert!(original("no-account").contains("/usage-reset"));
+    invoke(
+        6,
+        "two",
+        CH,
+        OWNER,
+        json!([account, {"name": "count", "type": 4, "value": 2}]),
+    );
+    assert!(original("two").contains("/usage-reset"));
+    assert!(!log.exists());
+
+    invoke(7, "use", CH, OWNER, spend.clone());
+    let success = original("use");
+    assert!(success.contains("openai-codex/2") && success.contains('1'));
+    // Re-deliver the same interaction, then wait for a new command behind it.
+    invoke(7, "use", CH, OWNER, spend);
+    invoke(8, "list", CH, OWNER, json!([]));
+    let inventory = original("list");
+    assert!(inventory.contains("openai-codex/1") && inventory.contains("openai-codex/2"));
+    assert_eq!(original("use"), success);
+    assert!(fake.creates().is_empty());
+    assert!(hub.stop().success());
+    assert_eq!(
+        std::fs::read_to_string(log).unwrap(),
+        "usage reset --json\nusage reset openai-codex/2\nusage reset --json\n"
+    );
+}
+
+#[test]
+fn discord_usage_reset_text_checks_inventory_and_spends_once_without_a_model() {
+    let fake = FakeDiscord::start();
+    let mut hub = usage_reset_hub(&fake);
+    let log = hub.root.join("bin/omp-data/resets");
+    let base = id_now(0);
+    let command = "/usage-reset openai-codex/2 1";
+    fake.say(FakeDiscord::message(CH, base, OTHER, command));
+    let ask = |n: u64, text| {
+        fake.say(FakeDiscord::message(CH, base + n, OWNER, text));
+        let reply = bot_reply(&fake, base + n);
+        assert_reset_notice(&reply);
+        reply
+    };
+    for (n, invalid) in [
+        (1, "/usage-reset openai-codex/2"),
+        (2, "/usage-reset openai-codex/2 2"),
+        (3, "/usage-reset openai-codex/2 1 extra"),
+        (4, "/usage-reset PRO@example.invalid 1"),
+    ] {
+        assert!(ask(n, invalid).contains("/usage-reset"));
+    }
+    assert!(!log.exists());
+    let unavailable = ask(5, "/usage-reset openai-codex/1 1");
+    assert!(unavailable.contains("openai-codex/1"));
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "usage reset --json\n"
+    );
+
+    let success = ask(6, command);
+    assert!(success.contains("openai-codex/2") && success.contains('1'));
+    fake.gw(Gw::Dispatch(
+        "MESSAGE_CREATE",
+        FakeDiscord::message(CH, base + 6, OWNER, command),
+    ));
+    let inventory = ask(7, "/usage-reset");
+    assert!(inventory.contains("openai-codex/1") && inventory.contains("openai-codex/2"));
+    assert!(hub.stop().success());
+    assert_eq!(
+        std::fs::read_to_string(log).unwrap(),
+        "usage reset --json\nusage reset --json\nusage reset openai-codex/2\nusage reset --json\n"
+    );
+    let replies = fake.creates();
+    let count = |id: u64| {
+        let id = id.to_string();
+        replies
+            .iter()
+            .filter(|m| reference(m).as_deref() == Some(id.as_str()))
+            .count()
+    };
+    assert_eq!(count(base), 0);
+    assert_eq!(count(base + 6), 1);
+}
+
 #[test]
 fn discord_superkit_supports_watched_text_and_native_owner_interactions() {
     let fake = FakeDiscord::start();

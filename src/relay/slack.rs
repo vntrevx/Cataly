@@ -46,6 +46,7 @@ use super::http::{self, ApiError, Base, Kind, Policy, Request};
 use super::intake::{self, Env, Round, Shared, Stop};
 use super::superkit::Command;
 use super::text::{self, Checks};
+use super::usage_reset::Command as UsageReset;
 use super::{Facts, Inbound, PartOutcome, Relay};
 use crate::config::Config;
 use crate::config::relays::slack_channel;
@@ -631,6 +632,34 @@ impl SlackRelay {
     }
 }
 
+/// A share can have ordinary-looking fallback text. Only direct rich-text sections can
+/// supply a plain command, never a quote, code example or forwarded attachment.
+fn plain_message(m: &Value) -> bool {
+    fn direct_block(block: &Value) -> bool {
+        let Some(elements) = block.get("elements").and_then(Value::as_array) else {
+            return false;
+        };
+        match field(block, "type") {
+            Some("rich_text") => elements
+                .iter()
+                .all(|part| field(part, "type") == Some("rich_text_section") && direct_block(part)),
+            Some("rich_text_section") => elements.iter().all(|item| {
+                matches!(field(item, "type"), Some("user" | "text"))
+                    && item.pointer("/style/code") != Some(&Value::Bool(true))
+            }),
+            _ => false,
+        }
+    }
+    ["attachments", "files"].iter().all(|&key| {
+        m.get(key)
+            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+    }) && m.get("subtype").is_none_or(Value::is_null)
+        && m.get("blocks").is_none_or(|v| {
+            v.as_array()
+                .is_some_and(|blocks| blocks.iter().all(direct_block))
+        })
+}
+
 impl Relay for SlackRelay {
     const NAME: &'static str = NAME;
     const REFUSED_FALLBACK: bool = false;
@@ -669,7 +698,7 @@ impl Relay for SlackRelay {
             sent_ms: field(&m, "ts").and_then(ts_seq).map(|us| us / 1000),
             control_start: Some(control_start),
             reply_to: None,
-            plain: attachments.is_empty(),
+            plain: plain_message(&m),
             authenticated_owner: field(&m, "user") == Some(self.owner.as_str())
                 && m.get("bot_id").is_none(),
             // Live `message_changed` events are dropped; history returns the edited message.
@@ -899,6 +928,33 @@ impl<'a> Message<'a> {
     }
 }
 
+#[derive(serde::Serialize)]
+struct Ephemeral<'a> {
+    channel: &'a str,
+    user: &'a str,
+    text: &'a str,
+}
+
+/// A native usage request must not start until its envelope has been acknowledged.
+enum Admission {
+    Ack(Option<String>),
+    Reset {
+        command: UsageReset,
+        channel: String,
+        trigger: String,
+        received_ms: i64,
+    },
+}
+
+fn report_reset_task(result: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = result {
+        log::warn(
+            "Slack usage command interrupted",
+            &[("error", &error.to_string())],
+        );
+    }
+}
+
 /// The Socket Mode connection and its catch-up reads.
 struct Socket<T: Runtime> {
     relay: Arc<SlackRelay>,
@@ -913,12 +969,15 @@ struct Socket<T: Runtime> {
 impl<T: Runtime> Socket<T> {
     async fn run(self, mut shutdown: watch::Receiver<bool>) -> Stop {
         let mut backoff = Backoff::new(BACKOFF_FIRST, BACKOFF_MAX);
-        loop {
+        // Keep an acknowledged request alive across socket reconnects, but not past this
+        // supervised source. Never queue multiple spends behind a slow child.
+        let mut resets = tokio::task::JoinSet::new();
+        let end = loop {
             let started = Instant::now();
-            let down = self.connect(&mut shutdown).await;
+            let down = self.connect(&mut shutdown, &mut resets).await;
             match down {
-                Down::Shutdown => return Stop::Shutdown,
-                Down::Fatal(why) => return Stop::Fatal(why),
+                Down::Shutdown => break Stop::Shutdown,
+                Down::Fatal(why) => break Stop::Fatal(why),
                 Down::Again(why) => {
                     log::info("Slack socket reconnecting", &[("reason", &why)]);
                     self.shared.set(|h| {
@@ -932,9 +991,13 @@ impl<T: Runtime> Socket<T> {
             let wait = backoff.next_delay();
             tokio::select! {
                 () = tokio::time::sleep(wait) => {}
-                _ = shutdown.changed() => return Stop::Shutdown,
+                _ = shutdown.changed() => break Stop::Shutdown,
             }
+        };
+        while let Some(result) = resets.join_next().await {
+            report_reset_task(result);
         }
+        end
     }
 
     /// Opens one Socket Mode connection; a halt wins over each step.
@@ -969,7 +1032,11 @@ impl<T: Runtime> Socket<T> {
         }
     }
 
-    async fn connect(&self, shutdown: &mut watch::Receiver<bool>) -> Down {
+    async fn connect(
+        &self,
+        shutdown: &mut watch::Receiver<bool>,
+        resets: &mut tokio::task::JoinSet<()>,
+    ) -> Down {
         self.round.recovering(None).await;
         let mut ws = match self.open(shutdown).await {
             Ok(ws) => ws,
@@ -990,6 +1057,10 @@ impl<T: Runtime> Socket<T> {
             let frame = tokio::select! {
                 biased;
                 _ = shutdown.changed() => return Down::Shutdown,
+                Some(result) = resets.join_next(), if !resets.is_empty() => {
+                    report_reset_task(result);
+                    continue;
+                }
                 result = &mut catch_up, if catching_up => {
                     catching_up = false;
                     match result {
@@ -1037,19 +1108,63 @@ impl<T: Runtime> Socket<T> {
             };
             let admit = self.admit_envelope(&v, read_at);
             if let Ok(Ok(reply)) = tokio::time::timeout(ADMIT_WITHIN, admit).await
-                && let Err(e) = acknowledge(&mut ws, envelope, reply).await
+                && let Err(e) = self.respond(&mut ws, envelope, reply, resets).await
             {
                 return Down::Again(e);
             }
         }
     }
 
-    /// Returns a response to acknowledge, or leaves a failed admission eligible for redelivery.
-    async fn admit_envelope(
+    async fn respond(
         &self,
-        envelope: &Value,
-        read_at: Instant,
-    ) -> Result<Option<String>, ()> {
+        ws: &mut http::WebSocket,
+        envelope: &str,
+        reply: Admission,
+        resets: &mut tokio::task::JoinSet<()>,
+    ) -> Result<(), String> {
+        let (command, channel, trigger, received_ms) = match reply {
+            Admission::Ack(text) => return acknowledge(ws, envelope, text).await,
+            Admission::Reset {
+                command,
+                channel,
+                trigger,
+                received_ms,
+            } => (command, channel, trigger, received_ms),
+        };
+        if !resets.is_empty() {
+            let busy = match self.round.core.superkit_language() {
+                crate::config::Language::English => "Another /usage-reset is in progress.",
+                crate::config::Language::Korean => "다른 /usage-reset 요청을 처리 중입니다.",
+            };
+            return acknowledge(ws, envelope, Some(busy.into())).await;
+        }
+        acknowledge(ws, envelope, None).await?;
+        let core = Arc::clone(&self.round.core);
+        let relay = Arc::clone(&self.relay);
+        resets.spawn(crate::sys::boxed_task(async move {
+            let text = core
+                .usage_reset_reply(command, &channel, &trigger, Some(received_ms), true)
+                .await;
+            // Never follow a response_url from the payload. Post only to the verified owner.
+            let body = Ephemeral {
+                channel: &channel,
+                user: &relay.owner,
+                text: &text,
+            };
+            if relay
+                .api
+                .post("chat.postEphemeral", body, Kind::Once)
+                .await
+                .is_err()
+            {
+                log::warn("Slack usage command reply not confirmed", &[]);
+            }
+        }));
+        Ok(())
+    }
+
+    /// Returns a response to acknowledge, or leaves a failed admission eligible for redelivery.
+    async fn admit_envelope(&self, envelope: &Value, read_at: Instant) -> Result<Admission, ()> {
         match field(envelope, "type") {
             Some("events_api") => {
                 if let Some(event) = envelope.get("payload").and_then(|p| p.get("event"))
@@ -1057,33 +1172,34 @@ impl<T: Runtime> Socket<T> {
                 {
                     return Err(());
                 }
-                Ok(None)
+                Ok(Admission::Ack(None))
             }
             Some("slash_commands")
                 if envelope.get("accepts_response_payload") == Some(&Value::Bool(true)) =>
             {
                 self.slash_command(envelope, now_ms())
                     .await
-                    .transpose()
+                    .unwrap_or(Ok(Admission::Ack(None)))
                     .map_err(|e| {
                         log::warn("Slack command admission failed", &[("error", &e)]);
                     })
             }
-            _ => Ok(None),
+            _ => Ok(Admission::Ack(None)),
         }
     }
 
-    /// A native `/superkit` configured on the Slack app is delivered on the authenticated socket.
-    /// Its short-lived Slack trigger ID is independent of the envelope's delivery attempts.
+    /// Native commands configured on the Slack app arrive on the authenticated socket.
+    /// The short-lived Slack trigger ID is independent of the envelope's delivery attempts.
     async fn slash_command(
         &self,
         envelope: &Value,
         received_ms: i64,
-    ) -> Option<Result<String, String>> {
+    ) -> Option<Result<Admission, String>> {
         let envelope_id =
             field(envelope, "envelope_id").filter(|id| !id.is_empty() && id.len() <= 512)?;
         let payload = envelope.get("payload")?;
-        if field(payload, "command") != Some("/superkit")
+        let name = field(payload, "command")?;
+        if !matches!(name, "/superkit" | "/usage-reset")
             || field(payload, "team_id") != Some(self.team.as_str())
         {
             return None;
@@ -1096,38 +1212,73 @@ impl<T: Runtime> Socket<T> {
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         })?;
         let user = field(payload, "user_id")?;
-        let command = if user == self.relay.owner.as_str() {
-            Command::arguments(field(payload, "text").unwrap_or(""))
+        let owner = user == self.relay.owner.as_str();
+        let text = field(payload, "text").unwrap_or("");
+        // Slash commands lack issue times. Never assign a new admission time to a retry.
+        let first = envelope
+            .get("retry_attempt")
+            .is_none_or(|n| n.as_u64() == Some(0))
+            && envelope
+                .get("retry_reason")
+                .is_none_or(|why| why.as_str() == Some(""));
+        intake::touched(&self.shared);
+        if name == "/usage-reset" {
+            if !first
+                || !self.team.starts_with('T')
+                || !crate::config::relays::slack_id(&self.team)
+                || !user.starts_with(['U', 'W'])
+                || !crate::config::relays::slack_id(user)
+                || user == self.account
+                || !id.bytes().any(|b| b.is_ascii_alphanumeric())
+                || !envelope_id.bytes().any(|b| b.is_ascii_alphanumeric())
+                || !envelope_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                || payload.get("bot_id").is_some()
+                || payload.get("edited").is_some()
+                || !plain_message(payload)
+            {
+                return None;
+            }
+            let command = UsageReset::arguments(text);
+            if !owner || matches!(command, UsageReset::Help) {
+                let text = self
+                    .round
+                    .core
+                    .usage_reset_reply(command, room, id, Some(received_ms), owner)
+                    .await;
+                return Some(Ok(Admission::Ack(Some(text))));
+            }
+            return Some(Ok(Admission::Reset {
+                command,
+                channel: room.into(),
+                trigger: id.into(),
+                received_ms,
+            }));
+        }
+        let command = if owner {
+            Command::arguments(text)
         } else {
             Command::OwnerOnly
         };
-        intake::touched(&self.shared);
         Some(
             command
                 .native(
                     &self.store,
                     self.round.core.superkit_language(),
-                    |enabled| {
-                        // Slash commands lack issue times. Never assign a new admission time to a retry.
-                        let first = envelope
-                            .get("retry_attempt")
-                            .is_none_or(|n| n.as_u64() == Some(0))
-                            && envelope
-                                .get("retry_reason")
-                                .is_none_or(|why| why.as_str() == Some(""));
-                        LeadWrite::SlackSuperkit {
-                            source: SuperkitSource {
-                                relay: NAME.into(),
-                                room: room.into(),
-                                message: id.into(),
-                            },
-                            envelope_id: envelope_id.into(),
-                            first_received_ms: first.then_some(received_ms),
-                            enabled,
-                        }
+                    |enabled| LeadWrite::SlackSuperkit {
+                        source: SuperkitSource {
+                            relay: NAME.into(),
+                            room: room.into(),
+                            message: id.into(),
+                        },
+                        envelope_id: envelope_id.into(),
+                        first_received_ms: first.then_some(received_ms),
+                        enabled,
                     },
                 )
-                .await,
+                .await
+                .map(|text| Admission::Ack(Some(text))),
         )
     }
 
@@ -1486,6 +1637,58 @@ mod tests {
         listener.accept().await.unwrap().0
     }
 
+    #[test]
+    fn slack_shared_and_quoted_fallback_text_is_not_a_plain_command() {
+        for message in [
+            json!({"attachments": [{"is_msg_unfurl": true}]}),
+            json!({"blocks": [{"type": "rich_text", "elements": [{"type": "rich_text_quote"}]}]}),
+            json!({"blocks": [{"type": "rich_text", "elements": [{
+                "type": "rich_text_section", "elements": [{"type": "text", "style": {"code": true}}]
+            }]}]}),
+        ] {
+            assert!(!plain_message(&message));
+        }
+    }
+
+    #[tokio::test]
+    async fn only_first_owner_slash_delivery_can_defer_a_usage_spend() {
+        let (socket, writer, _dir) = socket(Base::parse("http://127.0.0.1:9").unwrap());
+        let envelope = json!({
+            "type": "slash_commands", "accepts_response_payload": true, "envelope_id": "original",
+            "payload": {"team_id": "T0TEAM", "channel_id": "C1", "user_id": "U0OWNER",
+                "command": "/usage-reset", "trigger_id": "stable.1.hash", "text": "openai-codex/2 1"}
+        });
+        let admitted = socket.slash_command(&envelope, 123).await.unwrap().unwrap();
+        assert!(
+            matches!(admitted, Admission::Reset { command, channel, trigger, received_ms: 123 }
+            if command.spend() && channel == "C1" && trigger == "stable.1.hash")
+        );
+        for (path, replacement) in [
+            ("/payload/team_id", "T0OTHER"),
+            ("/payload/channel_id", "C1:thread"),
+            ("/payload/trigger_id", "bad/id"),
+            ("/payload/user_id", "U0OTHER"),
+            ("/payload/text", "openai-codex/2 2"),
+        ] {
+            let mut invalid = envelope.clone();
+            *invalid.pointer_mut(path).unwrap() = json!(replacement);
+            assert!(!matches!(
+                socket.slash_command(&invalid, 123).await,
+                Some(Ok(Admission::Reset { .. }))
+            ));
+        }
+        for (key, value) in [
+            ("retry_attempt", json!(1)),
+            ("retry_reason", json!("timeout")),
+        ] {
+            let mut retry = envelope.clone();
+            retry[key] = value;
+            assert!(socket.slash_command(&retry, 123).await.is_none());
+        }
+        drop(socket);
+        writer.join().unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn a_slack_superkit_retry_cannot_replace_a_newer_setting() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1513,11 +1716,14 @@ mod tests {
             "payload": {"team_id": "T0TEAM", "channel_id": "C1", "user_id": "U0OWNER",
                 "command": "/superkit", "trigger_id": "superseded.1.hash", "text": "off"}
         });
-        let original = socket
+        let Admission::Ack(Some(original)) = socket
             .slash_command(&envelope, newer - 1)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected immediate Superkit reply");
+        };
         assert!(original.contains("superseded"), "{original}");
 
         let (halt, halted) = watch::channel(false);

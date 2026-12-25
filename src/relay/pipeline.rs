@@ -23,6 +23,7 @@ use super::intake::{AnswerLatency, LeadAnswer, Shared};
 use super::review;
 use super::stop::{self, Aim, Refusal};
 use super::superkit::Command;
+use super::usage_reset::Command as UsageReset;
 use super::{Inbound, PartOutcome, Relay};
 use crate::config::{Config, Language};
 use crate::host::inbox::{self, Message, Receipt, ReceiptState};
@@ -33,7 +34,7 @@ use crate::lanes::MadeThread;
 use crate::log;
 use crate::omp::transcript::{self, Reply};
 use crate::store::Store;
-use crate::store::lead::{LeadWrite, SuperkitSource};
+use crate::store::lead::{LeadWrite, OwnerAdmission, SuperkitSource};
 use crate::store::relay::{
     Arrived, FINAL_SUFFIX, HandoffRow, OWED_WINDOW_MS, OwnerWords, PROGRESS_SUFFIX, PartRow,
     QueueKey, QueueRow, RESTART_RESULT_SUFFIX, Recall, RelayDone, RelayWrite, STOP_TARGET,
@@ -565,6 +566,13 @@ impl<T: Runtime> Core<T> {
         };
         if let Some(step) = self.resume(row, &inbound, read_at).await? {
             return Ok(Break(step));
+        }
+        // Recognize direct examples too, so even an ineligible reset never becomes a model
+        // request. Only the platform's own control text can authorize the command.
+        let text = inbound.control_text().unwrap_or(&inbound.text);
+        if let Some(command) = UsageReset::message(text, self.relay.bot_username()) {
+            self.usage_reset_message(row, &inbound, command).await?;
+            return Ok(Break(Step::Done));
         }
         if let Some(step) = self.superkit(row, &inbound).await? {
             return Ok(Break(step));
@@ -1922,6 +1930,85 @@ impl<T: Runtime> Core<T> {
                 .lead
                 .as_ref()
                 .is_some_and(|l| l.is_stop_word(&inbound.text))
+    }
+
+    /// Claim the local control before starting OMP. The local hand-off marker also blocks
+    /// Slack redeliveries and makes a restart between these writes finish without executing.
+    async fn usage_reset_message(
+        self: &Arc<Self>,
+        row: &QueueRow,
+        inbound: &Inbound,
+        command: UsageReset,
+    ) -> Result<(), String> {
+        self.store
+            .relay(RelayWrite::Handed {
+                relay: self.name.into(),
+                room: row.room.clone(),
+                message: row.message.clone(),
+                seq: row.seq,
+                target: SUPERKIT_TARGET.into(),
+                request_id: self.request_id(&row.room, &row.message),
+                digest: inbox::digest("relay", &inbound.stable),
+                words: None,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        self.finish(&row.room, &row.message, Some("delivered"))
+            .await?;
+        if inbound.edited
+            || !inbound.plain
+            || inbound.control_text().is_none()
+            || inbound.reply_to.is_some()
+            || !inbound.attachments.is_empty()
+            || !inbound.data.is_empty()
+        {
+            return Ok(());
+        }
+        let me = Arc::clone(self);
+        let (room, message) = (row.room.clone(), row.message.clone());
+        let (sent_ms, owner) = (inbound.sent_ms, inbound.authenticated_owner);
+        crate::sys::spawn_detached(async move {
+            let text = me
+                .usage_reset_reply(command, &room, &message, sent_ms, owner)
+                .await;
+            me.control_reply(&room, &message, "usage-reset", &text)
+                .await;
+        });
+        Ok(())
+    }
+
+    pub(super) async fn usage_reset_reply(
+        &self,
+        command: UsageReset,
+        room: &str,
+        message: &str,
+        sent_ms: Option<i64>,
+        owner: bool,
+    ) -> String {
+        let config = Arc::clone(&self.config.borrow());
+        if !owner {
+            return match config.hub.language {
+                Language::English => "Only the owner can use /usage-reset.",
+                Language::Korean => "소유자만 /usage-reset을 사용할 수 있습니다.",
+            }
+            .into();
+        }
+        if command.spend() && !stop::fresh(sent_ms, now_ms()) {
+            return match config.hub.language {
+                Language::English => "No reset: the request is too old or has no send time.",
+                Language::Korean => {
+                    "요청이 너무 오래되었거나 전송 시각이 없어 초기화하지 않았습니다."
+                }
+            }
+            .into();
+        }
+        let source = OwnerAdmission {
+            identity: format!("omp.reset:{}:{room}/{message}", self.name),
+            admitted_ms: sent_ms.unwrap_or_else(now_ms),
+        };
+        command
+            .execute(&self.store, &self.lead.reset_in_progress, &config, source)
+            .await
     }
 
     pub(super) fn superkit_language(&self) -> Language {
