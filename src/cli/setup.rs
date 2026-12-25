@@ -196,11 +196,8 @@ impl Terminal {
             .filter(|reply| choices.iter().any(|choice| choice.1.as_ref() == reply))
     }
 
-    fn confirm_apply(&self) -> bool {
-        let prompt = Prompt::Apply {
-            yes: "yes",
-            no: "no",
-        };
+    fn confirm_apply(&self, items: &[Item]) -> bool {
+        let prompt = apply_prompt(items);
         match self.ask(prompt, "Apply these changes? [Y/n]").as_deref() {
             Some(answer) if out::wizard_active() => answer == "yes",
             Some("") => true,
@@ -796,7 +793,7 @@ pub(super) fn run_setup(
     if !as_json {
         print_summary(paths, &decided.items, creating, pending);
     }
-    let go = pending && (p.flag("--yes") || term.is_some_and(Terminal::confirm_apply));
+    let go = pending && (p.flag("--yes") || term.is_some_and(|t| t.confirm_apply(&decided.items)));
     let mut notes = Vec::new();
     if go {
         file::check_unchanged(&paths.config_file, &before).map_err(Failure::Refused)?;
@@ -1345,24 +1342,29 @@ fn service(
     Ok((text, step))
 }
 
+fn apply_prompt(items: &[Item]) -> Prompt<&'static str> {
+    Prompt::Apply {
+        yes: "yes",
+        no: "no",
+        sets_work_model: items.iter().any(|i| i.what == "work" && i.change),
+    }
+}
+
 /// The one short summary.
 fn print_summary(paths: &Paths, items: &[Item], creating: bool, pending: bool) {
     if out::wizard_active() {
         for item in items {
-            if matches!(
-                item.what,
-                "discord"
-                    | "token"
-                    | "intent"
-                    | "channels"
-                    | "omp"
-                    | "Cataly"
-                    | "voice"
-                    | "voice cost"
-                    | "voice access"
-                    | "folders"
-            ) {
-                out::line(&item.value);
+            match item.what {
+                "Cataly" if item.change => out::line(&format!("Chat model: {}", item.value)),
+                "work" if item.change => {
+                    out::line(&format!(
+                        "Default model for new work sessions: {}",
+                        item.value
+                    ));
+                }
+                "discord" | "token" | "intent" | "channels" | "omp" | "Cataly" | "voice"
+                | "voice cost" | "voice access" | "folders" => out::line(&item.value),
+                _ => {}
             }
         }
         out::line(if pending {
@@ -1654,6 +1656,23 @@ mod tests {
             "fake/primary"
         );
         assert_eq!(choose(&chosen, &["keep"]).ok(), Some(chosen));
+    }
+
+    #[test]
+    fn wizard_previews_work_only_when_the_plan_changes_it() {
+        let mut items = vec![Item::new("Cataly", RECOMMENDED_CHAT, true)];
+        let previews_work = |items: &[Item]| {
+            matches!(
+                apply_prompt(items),
+                Prompt::Apply {
+                    sets_work_model: true,
+                    ..
+                }
+            )
+        };
+        assert!(!previews_work(&items));
+        items.push(Item::new("work", RECOMMENDED_CHAT, true));
+        assert!(previews_work(&items));
     }
 
     #[test]

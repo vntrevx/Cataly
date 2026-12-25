@@ -73,6 +73,8 @@ pub(crate) enum Prompt<T> {
     Apply {
         yes: T,
         no: T,
+        #[serde(default)]
+        sets_work_model: bool,
     },
     CodexRequired {
         retry: T,

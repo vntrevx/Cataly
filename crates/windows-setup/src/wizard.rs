@@ -448,15 +448,7 @@ impl Wizard {
                 tr("&Check again", "다시 확인"),
                 stop,
             ),
-            Stage::Apply => (
-                tr("Review your settings", "저장할 설정을 확인하세요"),
-                tr(
-                    "Saving starts Cataly in the background. Chat uses your chosen account.",
-                    "저장하면 Cataly가 실행돼요. 채팅은 선택한 계정의 사용량을 써요.",
-                ),
-                tr("&Apply", "저장하고 시작"),
-                stop,
-            ),
+            Stage::Apply => ("", "", tr("&Apply", "저장하고 시작"), stop),
             Stage::Finish => (
                 self.finish_link().map_or("", |link| link.heading),
                 self.result_text(),
@@ -984,11 +976,14 @@ impl Wizard {
                 self.action.hwnd().SetFocus();
                 Ok(())
             }
-            Prompt::Apply { yes, .. } => {
+            Prompt::Apply {
+                yes,
+                sets_work_model,
+                ..
+            } => {
                 self.primary_reply = yes;
-                self.screen(Stage::Apply)?;
-                self.action.hwnd().SetFocus();
-                Ok(())
+                let (heading, hint) = crate::guide::apply(sets_work_model, *KOREAN);
+                self.display_prompt(Stage::Apply, heading, hint)
             }
             Prompt::MessageContent(reply) => {
                 self.primary_reply = reply;

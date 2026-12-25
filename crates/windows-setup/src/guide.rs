@@ -20,6 +20,28 @@ pub(super) fn credential(kind: Credential, korean: bool) -> CopyPair {
     if korean { ko } else { en }
 }
 
+pub(super) fn apply(sets_work_model: bool, korean: bool) -> CopyPair {
+    if korean {
+        (
+            "저장할 설정을 확인하세요",
+            if sets_work_model {
+                "저장하면 Cataly가 실행돼요.\n채팅과 새 작업 세션은 선택한 모델과 계정을 사용해요."
+            } else {
+                "저장하면 Cataly가 실행돼요. 채팅은 선택한 계정의 사용량을 써요."
+            },
+        )
+    } else {
+        (
+            "Review your settings",
+            if sets_work_model {
+                "Saving starts Cataly in the background.\nChat and new work sessions use your chosen model and account."
+            } else {
+                "Saving starts Cataly in the background. Chat uses your chosen account."
+            },
+        )
+    }
+}
+
 pub(super) fn field(kind: Field, korean: bool) -> CopyPair {
     let (en, ko) = match kind {
         Field::VoiceChannel => (
@@ -103,6 +125,17 @@ fn voice_key(english: &'static str, korean: &'static str) -> (CopyPair, CopyPair
 mod tests {
     use super::*;
     use crate::{choices::decode_prompt, prompt::Prompt};
+
+    #[test]
+    fn apply_distinguishes_chat_from_new_work_sessions_in_both_languages() {
+        for (korean, chat, work) in [(true, "채팅", "새 작업"), (false, "Chat", "new work")] {
+            for sets_work_model in [false, true] {
+                let (_, hint) = apply(sets_work_model, korean);
+                assert!(hint.contains(chat));
+                assert_eq!(hint.contains(work), sets_work_model);
+            }
+        }
+    }
 
     #[test]
     fn credentials_never_decode_as_visible_fields_or_other_secrets() {

@@ -383,7 +383,7 @@ fn reply_to_prompt(
         Prompt::Field(Field::DiscordOwner) => support::discord::APP_OWNER.into(),
         Prompt::Secret(Credential::OpenAiKey | Credential::GeminiKey) => VOICE_KEY.into(),
         Prompt::Secret(Credential::DiscordToken { .. }) => TEST_BOT_TOKEN.into(),
-        Prompt::Apply { yes, no } => {
+        Prompt::Apply { yes, no, .. } => {
             if apply {
                 yes
             } else {

@@ -22,11 +22,16 @@ pub(super) fn set_table_setting(
 ) -> Result<String, String> {
     let (range, contents) = if let Some(value) = settings.get(key) {
         (value.span(), rendered.to_owned())
-    } else if let Some((anchor_key, anchor_value)) = settings.get_key_value(anchor).or_else(|| {
-        settings
-            .iter()
-            .find(|(_, value)| value.get_ref().as_table().is_none())
-    }) {
+    } else if let Some((anchor_key, anchor_value)) = settings
+        .get_key_value(anchor)
+        .into_iter()
+        .chain(settings.iter())
+        // A nested table can be an assignment (including a dotted key), but not a
+        // child header: inserting beside its key would write inside the brackets.
+        .find(|(name, _)| {
+            line_prefix(text, name.span().start).is_some_and(|prefix| !prefix.starts_with('['))
+        })
+    {
         insert_setting(
             text,
             layout,
@@ -36,7 +41,15 @@ pub(super) fn set_table_setting(
             rendered,
         )?
     } else {
-        insert_in_empty_table(text, layout, key, rendered)?
+        let source = text
+            .get(layout.clone())
+            .ok_or("invalid config table span")?;
+        if !source.starts_with(['[', '{']) {
+            // Only child headers, e.g. [lanes.oversight]. The implicit parent's
+            // span is its key, including quotes, and it may now be declared.
+            return Ok(super::append_setting(text, source, key, rendered));
+        }
+        insert_in_empty_table(text, layout, source, key, rendered)
     };
     let mut output = text.to_owned();
     output.replace_range(range, &contents);
@@ -46,27 +59,26 @@ pub(super) fn set_table_setting(
 fn insert_in_empty_table(
     text: &str,
     table: Range<usize>,
+    source: &str,
     key: &str,
     rendered: &str,
-) -> Result<(Range<usize>, String), String> {
-    let source = text.get(table.clone()).ok_or("invalid config table span")?;
+) -> (Range<usize>, String) {
     if source.starts_with('{') {
         let start = table.start + 1;
-        return Ok((start..start, format!("{key} = {rendered}")));
+        return (start..start, format!("{key} = {rendered}"));
     }
-    if source.starts_with('[') {
-        let after = text.get(table.end..).ok_or("invalid config table span")?;
-        let newline = newline(text);
-        if let Some(line_end) = after.find('\n') {
-            let start = table.end + line_end + 1;
-            return Ok((start..start, format!("{key} = {rendered}{newline}")));
-        }
-        let end = text.len();
-        return Ok((end..end, format!("{newline}{key} = {rendered}{newline}")));
+    let newline = newline(text);
+    if let Some(line_end) = text.get(table.end..).and_then(|after| after.find('\n')) {
+        let start = table.end + line_end + 1;
+        return (start..start, format!("{key} = {rendered}{newline}"));
     }
-    Err(format!(
-        "cannot insert {key}: no explicit config table or setting"
-    ))
+    let end = text.len();
+    (end..end, format!("{newline}{key} = {rendered}{newline}"))
+}
+
+fn line_prefix(text: &str, key_start: usize) -> Option<&str> {
+    let line = text.get(..key_start)?.rsplit('\n').next()?;
+    Some(line.trim_start_matches(['\u{feff}', ' ', '\t']))
 }
 
 pub(super) fn insert_setting(
@@ -180,9 +192,7 @@ pub(super) fn assignment(
     // An inline table span covers its entries. Standard and dotted table spans
     // cover the header or the parent key, respectively.
     if !table.contains(&key_start) {
-        let before = text.get(..key_start).ok_or(invalid_span)?;
-        let line = before.rsplit('\n').next().unwrap_or_default();
-        let prefix = line.trim_start_matches(['\u{feff}', ' ', '\t']);
+        let prefix = line_prefix(text, key_start).ok_or(invalid_span)?;
         return Ok(Assignment {
             prefix: key_start - prefix.len()..key_start,
             layout: Layout::Line,

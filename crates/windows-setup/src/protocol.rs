@@ -163,6 +163,7 @@ fn legacy_input(text: &str, mut add: impl FnMut(Label<String>, &str)) -> Option<
         "Apply these changes? [Y/n]" => Prompt::Apply {
             yes: "y".into(),
             no: "n".into(),
+            sets_work_model: false,
         },
         "Select Continue after saving the change in Discord." | "Press Enter once it is on:" => {
             Prompt::MessageContent(String::new())
@@ -285,7 +286,7 @@ mod tests {
         assert_eq!(options, ["", "Codex", "OpenAI", "Gemini", "Off"]);
         assert!(matches!(
             record("P", "Apply these changes? [Y/n]")?.0,
-            Some(Prompt::Apply { yes, no }) if yes == "y" && no == "n"
+            Some(Prompt::Apply { yes, no, .. }) if yes == "y" && no == "n"
         ));
         let (prompt, options) = record(
             "P",
@@ -370,7 +371,7 @@ mod tests {
         let mut typed = Questions::default();
         assert!(matches!(
             typed.decode("Q", r#"{"Apply":{"yes":"accept","no":"decline"}}"#, |_| {})?,
-            Some(Prompt::Apply { yes, no }) if yes == "accept" && no == "decline"
+            Some(Prompt::Apply { yes, no, sets_work_model: false }) if yes == "accept" && no == "decline"
         ));
         assert!(typed.decode("S", token, |_| {}).is_err());
         Ok(())

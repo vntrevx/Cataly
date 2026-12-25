@@ -36,7 +36,7 @@ pub(super) fn decode_prompt(text: &str) -> Option<Prompt<String>> {
     let prompt = serde_json::from_str::<Prompt<String>>(text).ok()?;
     let valid = |value: &str| !value.chars().any(char::is_control);
     let ok = match &prompt {
-        Prompt::Apply { yes, no } => valid(yes) && valid(no),
+        Prompt::Apply { yes, no, .. } => valid(yes) && valid(no),
         Prompt::CodexRequired { retry, skip } => valid(retry) && valid(skip),
         Prompt::CodexSignIn(value) | Prompt::MessageContent(value) => valid(value),
         Prompt::Menu { .. } | Prompt::Field(_) | Prompt::Secret(_) => true,

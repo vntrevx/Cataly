@@ -745,6 +745,39 @@ mod tests {
     }
 
     #[test]
+    fn adding_work_model_preserves_empty_and_nested_tables() {
+        for (before, insertion) in [
+            ("work = {} # keep\n", "model = \"fake/a\""),
+            (
+                "lanes = { oversight = { enabled = false } } # keep\n",
+                "model = \"fake/a\", ",
+            ),
+            (
+                "'work' = { oversight.enabled = false } # keep\n",
+                "model = \"fake/a\", ",
+            ),
+            (
+                "  'lanes' . oversight.enabled = false # keep\r\n",
+                "'lanes' . model = \"fake/a\"\r\n  ",
+            ),
+            ("[work] # keep\n", "model = \"fake/a\"\n"),
+            (
+                "[lanes] # keep\n[lanes.oversight]\nenabled = false\n",
+                "model = \"fake/a\"\n",
+            ),
+            (
+                "[ 'work' . oversight ] # keep\r\nenabled = false\r\n",
+                "\r\n['work']\r\nmodel = \"fake/a\"\r\n",
+            ),
+        ] {
+            let edited = set_work_model(before, "fake/a").unwrap();
+            let config = config::parse(&edited).unwrap();
+            assert_eq!(config.lanes.model.as_deref(), Some("fake/a"), "{edited}");
+            assert_eq!(edited.replacen(insertion, "", 1), before, "{edited}");
+        }
+    }
+
+    #[test]
     fn set_key_replaces_adds_and_keeps_the_rest() {
         let text = "# mine\n[hub]\nlog_level = \"warn\" # loud\n\n[jobs.x]\nkind = \"once\"\n";
         let out = set_key(text, "hub", "log_level", "debug");
