@@ -1,7 +1,7 @@
 //! Lanes (DESIGN 1, 2.2; LANE, EVR, WS oversight and COORD addresses of milestone 3a): one actor per
 //! lane key that serialises lifecycle actions, the lane record in the store, the start sequence with
 //! the model check and an OMP goal, reports with evidence, done checks, lead-to-lane messages through
-//! the lane's inbox, shell rules for the bridge, thread routing and posting, and oversight.
+//! the lane's inbox, thread routing and posting, and oversight.
 //!
 //! Who may do what is decided here by the caller the hub assigned (DESIGN 9.1): the owner and the
 //! lead run lifecycle operations; a lane, through its bridge connection, only reports, records steps,
@@ -1268,30 +1268,7 @@ impl<R: Runtime> Lanes<R> {
         barrier.or_else(|| self.session(key).and_then(|s| s.model_check()))
     }
 
-    /// The veto for one shell or subagent-spawn call of a lane session (EXT req. 32-34). The
-    /// bridge sends the tool, the command and whether the session file exists; any doubt blocks.
-    pub(crate) async fn veto(&self, handle: &str, call: &Value) -> (bool, String) {
-        let no = |why: &str| {
-            (
-                false,
-                format!("No command ran: {why}. Report a blocker (kind waiting)."),
-            )
-        };
-        match (s(call, "tool"), call.get("command").and_then(Value::as_str)) {
-            (Some("task"), _) if call.get("saved").and_then(Value::as_bool) != Some(true) => {
-                no("the session is not on disk yet, so a subagent could not inherit its rules")
-            }
-            (Some("task"), _) => match self.hello(handle).await {
-                Some(_) => (true, String::new()),
-                None => no("this session belongs to no open work session"),
-            },
-            (Some("bash"), Some(command)) => self.shell(handle, command).await,
-            _ => no("the call has no command string"),
-        }
-    }
-
-    /// What the bridge of a lane session needs at hello: key, model pin and whether shell rules
-    /// apply (EXT req. 4, 38, 32). `None` for a handle no open lane holds.
+    /// The open work session's key and model pin for this bridge handle.
     pub(crate) async fn hello(&self, handle: &str) -> Option<(String, String)> {
         let key = self.key_of(handle).await?;
         let (rec, _) = self.load(&key).await.ok()?;
@@ -1306,36 +1283,6 @@ impl<R: Runtime> Lanes<R> {
     pub(crate) async fn worker_of(&self, handle: &str) -> Option<String> {
         let key = self.key_of(handle).await?;
         self.load(&key).await.ok()?.0.worker
-    }
-
-    /// The shell veto for one command of a lane session or its subagents (LANE-30, EXT-31).
-    pub(crate) async fn shell(&self, handle: &str, command: &str) -> (bool, String) {
-        let Some(key) = self.key_of(handle).await else {
-            return (
-                false,
-                "Blocked: this session belongs to no open work session. No command ran.".into(),
-            );
-        };
-        // Read-only veto: no lane turn is needed, so a concurrent lifecycle operation cannot
-        // bounce a model's shell command with "busy".
-        let Ok((rec, _)) = self.load(&key).await else {
-            return (
-                false,
-                "Blocked: the work session record is unreadable. No command ran.".into(),
-            );
-        };
-        // A closed lane's run holds no shell rights; its handle may outlive it (fail closed).
-        if !rec.open() || rec.handle.as_deref() != Some(handle) {
-            return (
-                false,
-                "Blocked: this session belongs to no open work session. No command ran.".into(),
-            );
-        }
-        if crate::hub::shell_rule::rule_zero(command) {
-            (false, "No command ran: built-in shell rule 0 refuses spending through omp usage reset. Only an owner-bound op can spend.".into())
-        } else {
-            (true, String::new())
-        }
     }
 
     /// Lifecycle operations can use an owner message delivered to this key.
@@ -3260,16 +3207,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(lanes.owner("discord", "10").await.unwrap(), None);
-    }
-
-    #[tokio::test]
-    async fn shell_veto_does_not_need_the_busy_lane_turn() {
-        let (store, _writer, dir) = crate::store::tests::open_temp("shell-no-turn");
-        let (lanes, rec) = registration_lane(store, &dir).await;
-        let _turn = lanes.turn(&rec.key).await.unwrap();
-        assert!(lanes.shell("handle", "git push origin main").await.0);
-        assert!(!lanes.shell("handle", "omp usage reset").await.0);
-        assert!(!lanes.shell("unknown", "ls").await.0);
     }
 
     #[tokio::test]

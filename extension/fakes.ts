@@ -51,8 +51,7 @@ export function ctxOf(pi: ReturnType<typeof fakePi>, kind = "main") {
 	};
 }
 
-/** A fake hub for a lane: the pin, and verdicts as the hub gives them (it blocks `git push`, a
- * spawn from an unsaved session and any model but the pin or the announced fallback). */
+/** A lane hub refusing saved resets and models other than the pin or announced fallback. */
 export function laneHub(sent: any[], wires: { close?: () => void }): Deps["connect"] {
 	return async (_path, onLine, onClose): Promise<Wire> => {
 		wires.close = onClose;
@@ -72,10 +71,7 @@ export function laneHub(sent: any[], wires: { close?: () => void }): Deps["conne
 						pin: "fake/primary",
 						shell: true,
 					});
-				if (msg.method === "bridge.shell") {
-					const allow = p.tool === "task" ? p.saved : typeof p.command === "string" && !p.command.includes("git push");
-					reply({ allow, reason: allow ? "" : "Blocked by shell rule 1 (command sha256 ab)" });
-				}
+				if (msg.method === "bridge.shell") reply({ allow: false, reason: "No command ran: built-in shell rule 0 blocks saved resets" });
 				if (msg.method === "bridge.model") reply({ allow: p.model === "fake/primary" || p.model === p.fallback });
 			},
 			close() {},

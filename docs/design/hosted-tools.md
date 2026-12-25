@@ -117,7 +117,7 @@ The hide column gives the corresponding setting in **both 19.1.1 and 19.2.1**, u
 | `debug` | O: owner-enabled debugging, not containment | Arbitrary adapter/debuggee launch, evaluate, memory mutation, remote attach | `debug.enabled: false` |
 | `lsp` | O: essential code intelligence, trusted executable config | Configured servers; `cargo check`, `npx tsc`, `go build`, `pyright`; executeCommand | `lsp.enabled: false` / `--no-lsp` (also disables edit/write hooks) |
 | `find` | O: optional semantic search | Judge/provider requests; not arbitrary shell source | `find.enabled: off` (enum `auto`, `on`, `off`; boolean `false` is rejected by stock 19.2.1) |
-| `task` | O: delegation | Child tools, model calls, isolation helpers; child bash veto is inherited | `task.maxRecursionDepth: 0`, or CLI omit |
+| `task` | O: delegation | Child tools, model calls, isolation helpers; the reset guard also applies to child bash calls | `task.maxRecursionDepth: 0`, or CLI omit |
 | `wait` | O: coordination | Waits for existing work; does not introduce arbitrary execution | CLI omit; gate also depends on async, IRC and launch availability |
 | `todo` | O: coordination | Session metadata only | `todo.enabled: false` |
 | `ask` | O: owner questions | UI/host dispatch, not arbitrary code | `ask.enabled: false` |
@@ -166,9 +166,9 @@ There is no finite truthful list of *all owner-configured* MCP/extension tools w
 
 ## What protects authority and money
 
-**The shell veto is an accidental-command guard, not a security sandbox.** It catches recognizable Cataly
-mutations/reset commands and mis-spelled direct-tool usage. It resolves some inline variables/quoted commands,
-but cannot inspect arbitrary scripts, decoded `base64 … | sh`, inherited variables, aliases or later subprocesses.
+**The reset guard is not a security sandbox.** Only bash input that could spend a saved OMP reset or
+change reset settings goes to the hub for inspection. OMP handles ordinary commands and delegation.
+The guard cannot inspect arbitrary scripts, decoded `base64 … | sh`, inherited variables, aliases or later subprocesses.
 Writing a script/config and then running it defeats any assertion that filtering the outer line contains execution.
 Debug/LSP probes above demonstrate the second path without even a bash call. Do not grow a shell parser into a sandbox.
 

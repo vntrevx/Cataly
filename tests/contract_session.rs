@@ -9,8 +9,8 @@
 //! folder its session recorded after the default folder changed, and the
 //! fallback chain moves a usage-limited lead to the backup model (acceptance check 9). The bridge
 //! case: inert in an ordinary session (check 11), its start-up cost, and an accepted lead. The lead's
-//! tool and read-only commands run without asking, its tool named in `bash` is refused without a
-//! dialog, a write still asks, the CLI stays refused and `eval` follows `[lead] eval`. An idle lead sleeps and an owner
+//! tool and ordinary shell commands follow OMP's approvals, reset settings stay protected,
+//! and `eval` follows `[lead] eval`. An idle lead sleeps and an owner
 //! message wakes it on the same session (debug builds, with the measurements of the lead's sleep).
 
 #![allow(
@@ -1781,13 +1781,9 @@ fn restart_lead(hub: &mut TestHub, work: &Path, extra: &str) {
     });
 }
 
-/// The owner's lines from the first runs of 0.1.1, where every one asked for approval: the bridge
-/// registers the lead's tool `essential`, so stock OMP 19.1.1 offers it only as a direct call that
-/// runs without asking (its `policy: allow`), and the hub's shell veto refuses a `bash` line that
-/// names it, before OMP's approval, with a pointer to the direct call. Approvals follow the owner's
-/// own OMP settings (decision 19, DESIGN 12.2 A13): under OMP's default a command runs without a
-/// dialog; with the owner's `tools.approvalMode: always-ask` a write asks and the dialog reaches
-/// the hub. Rule 0 still refuses the CLI's `lead send` in the lead's shell. `eval` is offered by
+/// The lead's tool is a direct call. Shell commands, even ones naming the tool, follow the owner's
+/// OMP approvals: under OMP's default a command runs without a dialog; with `always-ask` a write
+/// asks and the dialog reaches the hub. Rule 0 still protects reset settings. `eval` is offered by
 /// default and, like any offered tool, runs without a dialog under OMP's default; with
 /// `[lead] eval = "ask"` every cell asks even under OMP's default, so it never runs before the
 /// owner's answer; with `[lead] eval = "deny"` it is unavailable and never asks.
@@ -1805,18 +1801,10 @@ fn lead_follows_the_owners_omp_approval_settings_in_stock_omp() {
         v["phase"] == "live" && v["bridge"]["connected"] == true
     });
     let model = &lead_box.model;
-    // The bash form, as the owner's lead wrote it: refused by the hub without a dialog.
-    for line in [
-        format!("{LEAD_TOOL} work.status 2>&1; echo ---; {LEAD_TOOL} jobs 2>&1"),
-        format!("{LEAD_TOOL} work.open --help 2>&1 | head -30"),
-        "cataly_lead --help 2>&1 | head -60".to_string(),
-    ] {
-        let shell = lead_calls(&hub, model, "bash", &json!({ "command": line }));
-        assert!(
-            shell.contains("cataly is a tool, not a shell command"),
-            "{shell}"
-        );
-    }
+    // The shell sees the names, without ever executing an installed Cataly binary.
+    let line = "true || cataly work.status; true || cataly_lead --help; echo SHELL-OK";
+    let shell = lead_calls(&hub, model, "bash", &json!({ "command": line }));
+    assert!(shell.contains("SHELL-OK"), "{shell}");
     // The direct call is offered and runs without asking.
     assert!(
         model
@@ -1838,8 +1826,8 @@ fn lead_follows_the_owners_omp_approval_settings_in_stock_omp() {
         &json!({ "command": "echo made > made.txt" }),
     );
     assert!(work.join("made.txt").exists(), "{wrote}");
-    // A shell veto points at the direct owner-bound tool. Setting `no` is harmless if run.
-    let spend = json!({ "command": "omp config set claudeResets.autoRedeem5h no" });
+    // The reset check points at the owner-bound tool. Never invoke a real omp on regression.
+    let spend = json!({ "command": "./fake/omp config set claudeResets.autoRedeem5h no" });
     let refused = lead_calls(&hub, model, "bash", &spend);
     assert!(
         refused.contains("rule 0") && refused.contains("omp.reset"),

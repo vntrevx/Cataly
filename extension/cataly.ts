@@ -157,6 +157,22 @@ function upstreamOf(model: Model | undefined): string | undefined {
 
 const lastThinking = (ctx: Ctx) => safe(() => ctx.sessionManager.getEntries().findLast(entry => entry.type === "thinking_level_change"));
 
+/** Cheap shortlist only. Leave quoting, runners, variable resolution and the decision to Rust's rule 0. */
+function resetCandidate(command: string): boolean {
+	// A literal reset, or a possible quote/escape inside it. Don't copy ordinary commands.
+	if (!/reset|[rset]['"\\]/i.test(command)) return false;
+	const text = command.replace(/\\\r?\n|['"\\]/g, "");
+	const exe = /(?:\bomp|-\w*Somp|\$(?:\w+|\{\w+\}\w*))\s/.exec(text);
+	if (!exe) return false;
+	const args = text.slice(exe.index + exe[0].length);
+	if (!(/\busage\b/.test(args) && /\breset\b/.test(args) ||
+		/resets/i.test(args) && /\bconfig\b/.test(args) && /\bset\b/.test(args))) return false;
+	// Searching, printing or writing examples is not execution. Chains and substitutions still need a verdict.
+	if (/^\s*(?:[ef]?grep|rg|git|echo|printf|cat|tee)\s/.test(text) && !/[;&|(`]/.test(text))
+		return text.includes("\n") && !/^[^\n]*<<-?[ \t]*(\w+)\b[^\n]*\n[\s\S]*\n\t*\1\s*$/.test(text);
+	return true;
+}
+
 /** Agent registry IDs of this realm's accepted sessions and subagents, with the session the hub knows. */
 const owners = new Map<string, string>();
 
@@ -187,7 +203,7 @@ export class Bridge {
 
 	/** Session start or switch: a candidate connects; anything else stays inert (EXT req. 1-3). A subagent of an
 	 * accepted session connects as `sub` with its parent: its spawner's session in this realm, else (inside a hub
-	 * launch) its header's parent file, which the hub resolves. Its veto stands first, so no verdict blocks (EXT req. 9). */
+	 * launch) its header's parent file, which the hub resolves. Protect saved resets even during its first hello. */
 	async consider(ctx: Ctx, transition?: Json): Promise<void> {
 		const sub = ctx?.agent?.kind === "sub";
 		if (sub && (this.wired || this.parent)) return;
@@ -213,7 +229,7 @@ export class Bridge {
 			const header = this.token ? safe(() => ctx.sessionManager.getHeader()?.parentSession) : undefined;
 			[this.parent, this.token] = [owners.get(String(ctx.agent.parentId)) ?? header ?? "", undefined];
 			if (!this.parent) return;
-			this.pi.on("tool_call", (e, c) => this.veto(e, c));
+			this.pi.on("tool_call", (e, c) => this.checkReset(e, c));
 		} else if (!this.token && !marked(ctx)) return;
 		[this.ctx, this.session, this.sessionFile] = [ctx, id, file];
 		if (!sub && ctx.mode === "rpc" && this.deps.env.CATALY_MANAGED_SUPERKIT === "on") this.keywordEnabled = await keywordSettings(ctx);
@@ -400,9 +416,9 @@ export class Bridge {
 		return promise;
 	}
 
-	/** Only an unsent veto or model check may wait for a welcome, within its original deadline.
+	/** Only an unsent reset or model check may wait for a welcome, within its original deadline.
 	 * A reconnect rotates the key, not the session or the role that owns the call. Never replay a request. */
-	private async verdict(method: "bridge.shell" | "bridge.model", facts: (file: string) => Json | Promise<Json>): Promise<{ answer?: Json; offline?: string }> {
+	private async verdict(method: "bridge.shell" | "bridge.model", facts: () => Json): Promise<{ answer?: Json; offline?: string }> {
 		const deadline = performance.now() + SHELL_MS, remaining = () => deadline - performance.now(), { session, revision, parent } = this;
 		let file = this.sessionFile;
 		// OMP can mutate its session manager before the switch hook, or switch away and back between polls.
@@ -415,8 +431,8 @@ export class Bridge {
 		if (!current()) return changed;
 		if (!wire || this.connecting || !this.key || remaining() <= 0)
 			return { offline: !wire ? "the connection to Cataly is down" : "Cataly has not accepted this session's connection" };
-		const params = await withTimeout(Promise.resolve(facts(file)), remaining()), ms = remaining();
-		if (!params || ms <= 0 || wire !== this.wire || !current()) return changed;
+		const params = facts(), ms = remaining();
+		if (ms <= 0 || wire !== this.wire || !current()) return changed;
 		const answer = await this.request(method, { session, ...params }, ms);
 		return wire === this.wire && current() ? { answer: remaining() > 0 ? answer : undefined } : changed;
 	}
@@ -489,7 +505,7 @@ export class Bridge {
 		pi.on("before_agent_start", async (e, ctx) => (await this.barrier(ctx), this.guide(e, ctx)));
 		// Lane and terminal hooks, added only once the hub said they apply (EXT req. 1, 32, 34, 38, 42).
 		if ((this.shell || this.tern) && !this.parent)
-			pi.on("tool_call", (e, ctx) => (this.tern && e.toolName === "ask" ? this.form(e, ctx) : this.shell ? this.veto(e, ctx) : undefined));
+			pi.on("tool_call", (e, ctx) => (this.tern && e.toolName === "ask" ? this.form(e, ctx) : this.shell ? this.checkReset(e, ctx) : undefined));
 		if (this.tern) [pi.on("session_before_switch", this.guard), pi.on("session_before_branch", this.guard), pi.on("session_before_tree", this.guard)];
 		pi.on("retry_fallback_applied", e => void (this.fallbackTo = e.to));
 		pi.on("session_stop", (_e, ctx) => this.stop(ctx));
@@ -622,17 +638,17 @@ export class Bridge {
 			: `The user answered (at ${won.by}): ${JSON.stringify(won.answer)}` };
 	}
 
-	/** Shell and spawn calls (EXT req. 32-35): the hub judges their facts; no answer blocks. */
-	async veto(e: ToolCallEvent, ctx: Ctx): Promise<ToolCallEventResult | undefined> {
-		const tool = String(e.toolName ?? "");
-		if (tool !== "bash" && tool !== "task") return undefined;
-		const { answer, offline } = await this.verdict("bridge.shell", async file => ({
-			agent: ctx?.agent?.id, call: e.toolCallId, tool, command: (e.input as Json | undefined)?.command,
-			saved: tool === "task" && file !== "" && (await Bun.file(file).exists()),
-		}));
-		if (answer?.allow) return undefined;
-		const silent = `No command ran: ${offline ?? "Cataly did not answer within 2 s"}. Report a blocker (kind waiting).`;
-		return { block: true, reason: String(answer?.reason || silent) };
+	/** OMP owns shell and spawn approvals. Only a possible saved-reset spend needs a hub answer. */
+	private checkReset(e: ToolCallEvent, ctx: Ctx): Promise<ToolCallEventResult | undefined> | undefined {
+		if (e.toolName !== "bash") return;
+		const command = (e.input as Json | undefined)?.command;
+		if (typeof command !== "string" || !resetCandidate(command)) return;
+		return this.verdict("bridge.shell", () => ({ agent: ctx?.agent?.id, call: e.toolCallId, tool: "bash", command }))
+			.then(({ answer, offline }) => {
+				if (answer?.allow) return;
+				const silent = `No command ran: ${offline ?? "Cataly did not answer within 2 s"}. Report a blocker (kind waiting).`;
+				return { block: true, reason: String(answer?.reason || silent) };
+			});
 	}
 
 	/** Model barrier (EXT req. 38-39): the hub judges what OMP runs; a hold or no answer aborts. */

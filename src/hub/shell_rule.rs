@@ -1,8 +1,7 @@
 //! Shell rule 0 (DESIGN 9.2) and the one shell tokeniser, for every session's shell (the lead's,
 //! each lane's and their subagents'). Rule 0 cannot be granted: no `omp usage reset` and no
 //! `omp config set` of a reset setting, because those spend a saved usage reset and no session
-//! spends on its own. The session's bridge tool is a direct call; mistaken shell invocations get
-//! a pointer to that call. When the tool name is also the `cataly` CLI, only tool operations match.
+//! spends on its own.
 //! The control socket's roles still refuse a session's owner verbs (DESIGN 8). Rule 0 guards
 //! against mistakes, not against deliberate escape.
 
@@ -24,16 +23,6 @@ const KEYWORDS: [&str; 9] = [
 /// Nesting depth for quoted commands and command substitutions.
 const NESTING: usize = 4;
 
-/// One shell line as simple-command segments of words, the way the shell splits it: `;`, `&`, `|`,
-/// `(`, `)`, backquotes, `$(` and line breaks end a segment; quotes are removed and backslash
-/// escapes applied; `${…}` stays in its word. A quoted word keeps its spaces.
-fn segments(command: &str) -> Vec<Vec<String>> {
-    words(command)
-        .into_iter()
-        .map(|segment| segment.into_iter().map(|w| w.text).collect())
-        .collect()
-}
-
 /// A word of a segment, and where the shell substitutes a command inside it: a backquote or `$(`
 /// in double quotes, or one inside an unquoted `${…}`. One in single quotes or after a backslash is
 /// text. Each is read again from where it starts, so a quote character before it in the same word
@@ -43,7 +32,7 @@ struct Word {
     subs: Vec<usize>,
 }
 
-/// [`segments`] with each word's [`Word::subs`]. `&` right after an unquoted `<` or `>` belongs to
+/// Simple-command segments with each word's substitutions. `&` right after `<` or `>` belongs to
 /// the redirection (`2>&1`, `>&2`), not a segment break. Where the shell's quoting cannot be
 /// followed here (a here-document, `$'…'`, a quote left open), every word holding a backquote or
 /// `$(` is read again whole, as written.
@@ -380,40 +369,9 @@ pub(crate) fn rule_zero(command: &str) -> bool {
     blocked_at(command, 0)
 }
 
-/// Whether a segment of `command` runs the session's own bridge tool `tool` by name, past leading
-/// assignments. OMP offers that tool only as a direct call (`loadMode: essential`, DESIGN 12.2 A13),
-/// so a mistaken shell invocation is refused before OMP would ask. For the `cataly` tool, match
-/// only namespaced operations and the two unqualified ops, never a valid CLI invocation. A path
-/// or a runner in front reaches a program on `PATH` and is judged as usual.
-pub(crate) fn runs_tool(command: &str, tool: &str) -> bool {
-    segments(command).iter().any(|words| {
-        let mut argv = words.iter().skip_while(|w| assignment(w).is_some());
-        argv.next().is_some_and(|w| w == tool)
-            && (tool != crate::omp::tools::LEAD_BRIDGE.name
-                || argv
-                    .next()
-                    .is_some_and(|op| op.contains('.') || matches!(op.as_str(), "jobs" | "answer")))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn one_tokeniser_splits_like_the_shell() {
-        assert_eq!(
-            segments(r#"a 'b c' "d\"e" x\ y; f|g && $(h i) `j`"#),
-            [
-                vec!["a", "b c", "d\"e", "x y"],
-                vec!["f"],
-                vec!["g"],
-                vec!["h", "i"],
-                vec!["j"]
-            ]
-        );
-        assert_eq!(segments("echo ${a}b $c"), [vec!["echo", "${a}b", "$c"]]);
-    }
 
     #[test]
     fn rule_zero_ignores_order_and_follows_indirection() {
@@ -576,56 +534,5 @@ mod tests {
             let verdict = rx.recv_timeout(std::time::Duration::from_secs(10));
             assert!(verdict.is_ok(), "{prefix}");
         }
-    }
-
-    #[test]
-    fn a_line_that_runs_the_sessions_own_tool_by_name_is_found() {
-        // The owner's lead's lines (DESIGN 12.2 A13), with redirections, pipes and chains.
-        for cmd in [
-            "cataly_lead onboarding.start 2>&1; echo ---; cataly_lead requests 2>&1",
-            "cataly_lead question.ask --help 2>&1 | head -30",
-            "cataly_lead --help 2>&1 | head -60",
-            "cataly_lead request.close --id 1 --text \"a; b\" 2>&1; cataly_lead request.next --id 2",
-            "ls && X=1 cataly_lead requests",
-            "cataly_lead requests; cataly lead send hi",
-        ] {
-            assert!(runs_tool(cmd, "cataly_lead"), "{cmd}");
-        }
-        assert!(runs_tool(
-            "cataly_lane report --kind progress",
-            "cataly_lane"
-        ));
-        for cmd in [
-            "cataly lead send hi",
-            "cataly onboarding.start",
-            "/usr/bin/cataly_lead requests",
-            "env cataly_lead requests",
-            "grep -rn cataly_lead src",
-            "echo 'cataly_lead requests'",
-            "cataly_lane report",
-            "",
-        ] {
-            assert!(!runs_tool(cmd, "cataly_lead"), "{cmd}");
-        }
-        for cmd in [
-            "cataly work.status",
-            "cataly chat.restart",
-            "echo before; X=1 cataly lane.open 2>&1 | head",
-            "cataly jobs",
-            "cataly answer",
-        ] {
-            assert!(runs_tool(cmd, "cataly"), "{cmd}");
-        }
-        for cmd in [
-            "cataly chat status",
-            "cataly work interrupt session",
-            "cataly status work session",
-            "cataly lead status",
-            "cataly lane answer session dialog true",
-            "cataly --help",
-        ] {
-            assert!(!runs_tool(cmd, "cataly"), "{cmd}");
-        }
-        assert!(runs_tool("cataly_work report", "cataly_work"));
     }
 }

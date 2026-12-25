@@ -58,7 +58,7 @@ discord-outbound (DISC-OUT-09, DISC-OUT-15 to DISC-OUT-19). This spec states onl
 | EXT-29 | Special case for a goal that a cold terminal start pauses before a messenger wake | lanes | DROP | Old wake path through a terminal resume; the daemon resumes sessions itself. |
 | EXT-30 | Mirroring OMP's interactive form to Discord and returning the answer (ASK) | lead, lanes | MERGE into DISC-OUT-15 | Extension share: forward the form, apply the answer. |
 | EXT-31 | Per-lane shell command rules checked on every shell call, fail closed, inherited by subagents | lanes | DROP | Per-lane rules go with LANE-30 in 0.2.9; the shell hook stays only for the hub's spend rule. |
-| EXT-32 | Refuse spawning a subagent when the parent is not on disk and a rule set applies | lanes | KEEP | Without a parent file the child could escape the rules. |
+| EXT-32 | Require a parent file before spawning a subagent | lanes | DROP | OMP owns delegation. |
 | EXT-33 | Installation discovery: home, configuration file and state directory found from the extension's real path | all | SIMPLIFY | The extension needs only the daemon's socket address. |
 | EXT-34 | Health file written every second with process identity, source hash and child jobs | health check | DROP | Connection liveness and a version handshake replace it (WS-05). |
 | EXT-35 | Taking ownership of a resumed transcript before announcing the session (append, then flush to disk) | daemon | KEEP | Ensures the announced session ID is the one this process writes. |
@@ -105,7 +105,7 @@ logic can move to Rust, leaving the extension as a forwarder.
 | EXT-29 | goal_updated | Dropped. |
 | EXT-30 | tool_call before the form tool runs; tool_execution_end | Routing and exchange in daemon; interception stays for tern. |
 | EXT-31 | tool_call block result | Rule evaluation in daemon; hook stays. |
-| EXT-32 | before_subagent_spawn block result | Local check; stays. |
+| EXT-32 | none | OMP owns delegation. |
 | EXT-33 | none | Yes; only the socket address remains. |
 | EXT-34 | none (timer, file) | Dropped. |
 | EXT-35 | appendEntry; session flush to disk | Must stay in the extension. |
@@ -169,13 +169,11 @@ logic can move to Rust, leaving the extension as a forwarder.
    role for shell rules only: its welcome lists no tool and carries the subagent guidance (rule 36), and the
    daemon answers every tool call on that connection with the error "a subagent has no Cataly tool" without
    running it. If the parent cannot be
-   determined, the daemon answers "unknown parent" and, when the parent lineage has shell rules, every shell
-   call of the worker is blocked (rule 33).
+   determined, the worker gains no Cataly authority.
 10. If the daemon is unreachable at hello time, including a timeout or connection loss before its answer, a
     candidate retains its launch identity and retries with backoff 1, 2, 4, 8, 16, 30, 30 ... seconds and shows one
     warning. An explicit error or role-none reply is a refusal, not an unreachable daemon, and is not retried.
-    Until accepted it behaves as a role session with no tools and with shell calls blocked
-    when its marker says lane (fail closed), and as an ordinary session otherwise.
+    Until accepted it has no Cataly tools. Ordinary bash calls do not depend on hello.
 
 ### Event forwarding (EXT-06, EXT-08, EXT-09, EXT-10)
 
@@ -269,15 +267,11 @@ logic can move to Rust, leaving the extension as a forwarder.
 
 ### Shell rules (EXT-31, EXT-32)
 
-32. When the daemon says shell rules apply, every shell tool call of the session's main agent and subagents is
-    sent to the daemon before it runs (command text, session, agent, call ID). The daemon answers allow or block
-    with a reason (LANE-30). Timeout 2 s. The extension's hook runs before OMP's own approval prompt.
-33. Any failure blocks the call: timeout, disconnect, malformed input (no command string), unknown parent
-    lineage, or a daemon error. The block reason says no command ran and asks the agent to report a blocker.
-    The veto is returned as OMP's block result from the hook; a thrown error is never relied on to stop a call.
-34. When shell rules apply and the session is not yet on disk, spawning a subagent is refused with a reason, so
-    the child cannot start without a parent file to inherit from.
-35. Sessions without shell rules pay no round trip: the hook returns immediately.
+32. Only bash calls that could spend a saved OMP reset or change reset settings go to the daemon
+    for rule 0. The guard applies to main agents and subagents.
+33. If that decision is unavailable, block the guarded call using OMP's block result.
+34. OMP controls delegation. Cataly does not require a parent file to launch a subagent.
+35. Ordinary bash and task calls need no hub decision, including when text names a Cataly tool.
 
 ### Prompt guidance and model barrier (EXT-12, EXT-14)
 
@@ -287,7 +281,8 @@ logic can move to Rust, leaving the extension as a forwarder.
     blocks, nothing is changed. A subagent of an accepted session gets the short subagent guidance on its own
     connection the same way (changed in 0.2.11: OMP passes no parent guidance to a subagent, so without it a
     subagent had no rule against spending through eval); ordinary sessions get nothing.
-37. The guidance text is owned by the daemon's configuration, at most 4 KiB, and covers: what the role owns; that
+37. Tool schemas describe arguments. The kickoff supplies the facts of the current work.
+    Role guidance covers what the role owns; that
     merging, deploying, publishing, spending money and destroying data each need an explicit grant, which a review
     or a nudge to keep going is not; that work under a paused goal stays stopped until the user says to resume;
     that running out of provider quota means stop, save progress and report; and that a message the daemon
@@ -334,7 +329,7 @@ The extension's whole job, in order of necessity:
 4. Register two forwarding tools and apply the daemon's visibility rule.
 5. Compute tool-result fingerprints and background-job completion facts from the live branch.
 6. Execute daemon commands: deliver text, interrupt, set model, shut down; report message-end entry IDs.
-7. Hooks that only exist inside OMP: shell-call veto, subagent-spawn veto, system prompt append, provider-request
+7. Hooks that only exist inside OMP: reset guard, system prompt append, provider-request
    model barrier, stop continuation, form interception.
 8. Append the session marker and take ownership of a resumed transcript before announcing it.
 
@@ -357,7 +352,7 @@ native bank and speaks only the typed memory commands.
   agent_start, agent_end, turn_start, turn_end, message_end, tool_call, tool_execution_start,
   tool_execution_update, tool_execution_end, tool_approval_requested, tool_approval_resolved,
   plan_review_requested, plan_review_resolved, before_agent_start (system prompt replacement),
-  before_provider_request, before_subagent_spawn, session_stop (continue with added context);
+  before_provider_request, session_stop (continue with added context);
   sendMessage (trigger turn, aside, next turn), sendUserMessage (steer, aside), appendEntry, setModel, thinking
   level read, abort, shutdown, idle and pending-message checks, async job snapshot, session manager (ID, file,
   branch, header with parent session, flush to disk), model registry (resolve, available models, subscription

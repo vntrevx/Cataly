@@ -63,18 +63,20 @@ const LEAD_BASE: &str = LEAD_GUIDANCE
 /// Obligations listed in one stop notice (DISC-OUT req. 35).
 const STOP_LIST: usize = 5;
 /// Rule 0 vetoes the shell, not an explicit owner request through the lead tool (DESIGN 9.2).
-const LEAD_RULE_ZERO: &str = "No command ran: built-in shell rule 0 blocks `omp usage reset` and \
+const RULE_ZERO: &str = "No command ran: built-in shell rule 0 blocks `omp usage reset` and \
 reset settings even for the owner. Only the lead can call the Cataly tool directly: op omp.reset \
 with message alone lists accounts. For an explicitly requested spend, use that same message and \
 the listed reset target without asking again. Otherwise do not spend; tell the owner only what \
 you verified.";
 
-/// What a session sees when its `bash` line runs its own tool by name (DESIGN 12.2 A13).
-fn own_tool_in_shell(tool: &str) -> String {
-    format!(
-        "No command ran: {tool} is a tool, not a shell command. Call {tool} directly as a tool call, \
-one op per call; its result needs no redirection, `head` or separators. This is not a blocker."
-    )
+/// All roles share the reset guard. Older extensions also send ordinary commands and tasks.
+fn reset_guard(params: &Value) -> Value {
+    let blocked = params.get("tool").and_then(Value::as_str) != Some("task")
+        && params
+            .get("command")
+            .and_then(Value::as_str)
+            .is_some_and(shell_rule::rule_zero);
+    json!({ "allow": !blocked, "reason": if blocked { RULE_ZERO } else { "" } })
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -143,7 +145,7 @@ async fn decide(
         ));
     }
     if hello.agent == "sub" {
-        // A worker takes its parent session's role for shell rules only (EXT req. 9).
+        // A subagent connects under its parent session, without the parent's tools.
         let parent = root_session(&hello.parent);
         if let Some(handle) = hub.lanes.handle_of_session(parent).await {
             return Ok((handle, Role::Lane, false));
@@ -667,7 +669,14 @@ pub(super) async fn serve(
                 };
                 let _ = tx.send(Response::ok(request.id, answer)).await;
             }
-            "bridge.shell" | "bridge.model" | "bridge.tool" | "bridge.stop" => {
+            "bridge.shell" => {
+                let tx = tx.clone();
+                crate::sys::spawn_detached(async move {
+                    let reply = reset_guard(&request.params);
+                    let _ = tx.send(Response::ok(request.id, reply)).await;
+                });
+            }
+            "bridge.model" | "bridge.tool" | "bridge.stop" => {
                 answer_later(hub, &tx, (role, &hello), (&handle, &session), request);
             }
             other => {
@@ -802,8 +811,7 @@ async fn pump(mut writer: Writer, mut rx: mpsc::Receiver<Response>) {
     }
 }
 
-/// The hello answer: the role with its guidance and tools and, for a lane, its pin and shell rules.
-/// A subagent, in this realm or a worker's, gets the rules and the subagent guidance, no tool.
+/// Every role gets the reset guard, lanes get a model pin, and subagents get no tool.
 fn welcome(
     key: &str,
     hello: &Hello,
@@ -864,11 +872,7 @@ fn welcome(
 /// The answer to a subagent's tool call: its parent's role covers shell rules only.
 const SUB_NO_TOOL: &str = "a subagent has no Cataly tool";
 
-/// Answers a request off the read loop, so a slow lane action never stalls the connection. Shell
-/// and spawn calls and the model barrier carry facts the hub judges (EXT req. 32-35, 38-39; the
-/// lead has only rule 0 and no pin); tool calls and the stop gate go to their owners. A `bash` line
-/// that runs the session's own tool by name is refused with a pointer to the direct call, the only
-/// form OMP offers; a subagent has no tool, so the name is judged as usual there.
+/// Answers a request off the read loop, so a slow lane action never stalls the connection.
 fn answer_later(
     hub: &Arc<Hub>,
     tx: &mpsc::Sender<Response>,
@@ -879,33 +883,11 @@ fn answer_later(
     let (hub, tx) = (Arc::clone(hub), tx.clone());
     let sub = hello.agent == "sub";
     let lane = (role == Role::Lane).then(|| (handle.to_string(), session.to_string()));
-    let names = tool_names(lane.is_some());
-    let tool_name = if hello.renamed_tools {
-        names.0
-    } else {
-        names.1
-    };
     let handle = handle.to_string();
     crate::sys::spawn_detached(async move {
         let verdict = |(allow, reason): (bool, String)| json!({ "allow": allow, "reason": reason });
-        let param = |key: &str| request.params.get(key).and_then(Value::as_str);
-        let (canonical, legacy) = names;
-        let tool_line = !sub
-            && param("tool") == Some("bash")
-            && param("command").is_some_and(|c| {
-                shell_rule::runs_tool(c, canonical) || shell_rule::runs_tool(c, legacy)
-            });
         let reply = match (request.method.as_str(), &lane) {
             ("bridge.model", None) => verdict((true, String::new())),
-            ("bridge.shell", _) if tool_line => verdict((false, own_tool_in_shell(tool_name))),
-            ("bridge.shell", None) => {
-                if param("command").is_some_and(shell_rule::rule_zero) {
-                    verdict((false, LEAD_RULE_ZERO.to_string()))
-                } else {
-                    verdict((true, String::new()))
-                }
-            }
-            ("bridge.shell", Some(_)) => verdict(hub.lanes.veto(&handle, &request.params).await),
             ("bridge.model", Some(_)) => {
                 let resolved = hub.links.resolution(&handle);
                 verdict(
@@ -1120,6 +1102,37 @@ pub(crate) fn owed_line(o: &OwedOpen) -> String {
 mod tests {
     use super::*;
     use crate::store::lead::REMINDERS_MAX;
+
+    #[test]
+    fn reset_guard_allows_legacy_tool_names_and_tasks_but_not_spending() {
+        for command in [
+            "cataly work.status",
+            "cataly_lead requests",
+            "cataly_lane report",
+            "cataly_work report",
+        ] {
+            assert_eq!(
+                reset_guard(&json!({"tool": "bash", "command": command})),
+                json!({"allow": true, "reason": ""})
+            );
+        }
+        assert_eq!(
+            reset_guard(&json!({"tool": "task", "command": "omp usage reset"}))["allow"],
+            true
+        );
+        for command in [
+            "omp usage reset",
+            "omp config set claudeResets.autoRedeem5h yes",
+        ] {
+            let reply = reset_guard(&json!({"tool": "bash", "command": command}));
+            assert_eq!(reply["allow"], false);
+            assert!(
+                reply["reason"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("built-in shell rule 0"))
+            );
+        }
+    }
 
     /// An owed Telegram request keeps the lead from stopping, carries its own tag and takes its
     /// reminder on the Telegram record (OPC req. 8-9 are relay-neutral).

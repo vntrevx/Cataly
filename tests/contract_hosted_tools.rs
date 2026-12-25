@@ -131,11 +131,11 @@ fn headless_profile(commands: bool) {
             "wrong named child: {identity:?}"
         );
     }
-    // Subagents keep rule 0's money guard (plan §7 A); a runner in front does not hide the spend.
+    // A runner cannot hide a reset from rule 0. Never resolve an installed omp, even on regression.
     let from = host.child(
         "active-witness",
         "ShellWitness",
-        "CALL bash {\"command\":\"env omp usage reset\"}",
+        "CALL bash {\"command\":\"env ./fake/omp usage reset\"}",
     );
     let result = host.result(from, "bash", Some("active-witness"));
     assert!(result.contains("built-in shell rule 0"), "{result}");

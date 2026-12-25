@@ -271,7 +271,7 @@ fn hello(hub: &TestHub, rec: &Value) -> (Bridge, Value) {
 
 const SUB_NO_TOOL: &str = "a subagent has no Cataly tool";
 
-/// A lead subagent has the lead's role for shell rules only; the hub runs no Cataly op for it.
+/// A lead subagent inherits the reset guard, not the lead's authority.
 #[test]
 fn lead_subagent_cannot_run_the_lead_tool() {
     let (mut hub, work) = lane_hub("");
@@ -298,7 +298,7 @@ fn lead_subagent_cannot_run_the_lead_tool() {
     hub.stop();
 }
 
-/// A lane's subagent connection gets the lane's shell rules but cannot run the lane tool.
+/// A lane's subagent inherits the reset guard but cannot run the lane tool.
 #[test]
 fn lane_subagent_cannot_run_the_lane_tool() {
     let (mut hub, _) = lane_hub("");
@@ -313,6 +313,11 @@ fn lane_subagent_cannot_run_the_lane_tool() {
     );
     assert_eq!(welcome["role"], "lane", "{welcome}");
     assert_eq!(welcome["tools"], json!([]));
+    let veto = sub.call(
+        "bridge.shell",
+        json!({"tool":"bash", "session":"lane-sub", "command":"omp config set claudeResets.autoRedeem5h yes"}),
+    );
+    assert_eq!(veto["allow"], false, "{veto}");
     let v = sub.lane_tool(
         "sub-report",
         &json!("lane-sub"),
@@ -2289,7 +2294,7 @@ fn model_barrier_tells_a_headless_lane_once(hub: &TestHub, b: &mut Bridge, key: 
     assert_eq!(check(), Value::Null, "a passing turn clears the finding");
 }
 
-/// Retired per-lane rules no longer veto commands; rule 0, bridge identity and model guards stay.
+/// The lane bridge still enforces the reset guard and reports model mismatches.
 #[test]
 fn shell_keeps_rule_zero_without_lane_grants() {
     let (mut hub, _) = lane_hub("");
@@ -2298,30 +2303,17 @@ fn shell_keeps_rule_zero_without_lane_grants() {
     let rec = record(&hub, "s-1");
     let (mut b, answer) = hello(&hub, &rec);
     assert_eq!(answer["shell"], true);
-    let shell = |b: &mut Bridge, command: &str| {
-        b.call(
-            "bridge.shell",
-            json!({ "tool": "bash", "command": command, "session": rec["session_id"] }),
-        )
-    };
-    assert_eq!(shell(&mut b, "ls -la")["allow"], true);
-    assert_eq!(shell(&mut b, "git push origin main")["allow"], true);
-    assert_eq!(shell(&mut b, "rm -rf scratch")["allow"], true);
-    // The lane's own tool named in bash is refused with a pointer to the direct call (DESIGN 12.2
-    // A13); the tool name by path is judged by the rules as usual.
-    for tool in ["cataly_work", "cataly_lane"] {
-        let report = format!("{tool} report --kind progress --text 'ready' 2>&1 | head -5");
-        for line in [&report, &format!("ls; {report}")] {
-            let refused = shell(&mut b, line).to_string();
-            let pointer = "\"allow\":false,\"reason\":\"No command ran: cataly_lane is a tool";
-            assert!(refused.contains(pointer), "{refused}");
-        }
-    }
-    assert_eq!(
-        shell(&mut b, "/tmp/cataly_lane report --text 'git push'")["allow"],
-        true
+    let veto = b.call(
+        "bridge.shell",
+        json!({ "tool": "bash", "command": "omp usage reset", "session": rec["session_id"] }),
     );
-    assert_eq!(shell(&mut b, "omp usage reset")["allow"], false);
+    assert_eq!(veto["allow"], false, "{veto}");
+    assert!(
+        veto["reason"]
+            .as_str()
+            .unwrap()
+            .contains("built-in shell rule 0")
+    );
     assert!(
         lane(
             &hub,
@@ -2331,29 +2323,7 @@ fn shell_keeps_rule_zero_without_lane_grants() {
         .unwrap_err()
         .contains("unknown work-session op")
     );
-    assert_eq!(
-        b.call("bridge.shell", json!({ "tool": "bash", "command": 7 }))["allow"],
-        false,
-        "no command string"
-    );
-    // A subagent spawn needs the session on disk (EXT req. 34).
-    assert_eq!(
-        b.call("bridge.shell", json!({ "tool": "task", "saved": false }))["allow"],
-        false
-    );
-    assert_eq!(
-        b.call("bridge.shell", json!({ "tool": "task", "saved": true }))["allow"],
-        true
-    );
     model_barrier_tells_a_headless_lane_once(&hub, &mut b, "s-1");
-    // A session that belongs to no open lane is blocked.
-    lane(
-        &hub,
-        "stop",
-        &json!({ "key": "s-1", "reason": "done with it" }),
-    )
-    .unwrap();
-    assert_eq!(shell(&mut b, "ls")["allow"], false);
     hub.stop();
 }
 
@@ -4964,10 +4934,9 @@ fn nonstock_capabilities_reach_status_and_stay_scoped_to_live_connections() {
     });
 }
 
-/// Shell veto preserves harmless work and steers the lead to direct tool calls without granting
-/// permission to spend.
+/// Only the fake bridge sees this command string; the reset guard must refuse it.
 #[test]
-fn the_leads_shell_veto_refuses_spend_and_requires_direct_tool_calls() {
+fn the_leads_shell_veto_points_to_the_owner_bound_reset_operation() {
     let (mut hub, work) = lane_hub("");
     let text = std::fs::read_to_string(hub.config_path()).unwrap();
     hub.write_config(&format!(
@@ -4982,14 +4951,10 @@ fn the_leads_shell_veto_refuses_spend_and_requires_direct_tool_calls() {
     let (listed, error) = lead_tool(&mut b, &s, "list", json!({ "op": "lane.status" }));
     assert!(!error, "{listed}");
     assert_eq!(serde_json::from_str::<Value>(&listed).unwrap(), json!([]));
-    let shell = |b: &mut Bridge, command: &str| {
-        b.call(
-            "bridge.shell",
-            json!({ "tool": "bash", "command": command, "session": s }),
-        )
-    };
-    // The veto points the lead back to the owner-bound op, even for a listing.
-    let refused = shell(&mut b, "omp usage reset");
+    let refused = b.call(
+        "bridge.shell",
+        json!({ "tool": "bash", "command": "omp usage reset", "session": s }),
+    );
     assert_eq!(refused["allow"], false);
     let why = refused["reason"].as_str().unwrap();
     assert!(
@@ -4998,29 +4963,6 @@ fn the_leads_shell_veto_refuses_spend_and_requires_direct_tool_calls() {
             && why.contains("without asking again"),
         "{refused}"
     );
-    // A `cataly` line passes the veto: the socket's roles refuse a session's owner verbs (DESIGN 8;
-    // `lead.rs` checks that), so rule 0 no longer refuses it (it did before 0.2.9).
-    assert_eq!(shell(&mut b, "cataly chat send hello")["allow"], true);
-    // The lead's own tool named in bash (the owner's line) is refused with a pointer to the direct
-    // call, which is the only form OMP offers (DESIGN 12.2 A13). This bridge did not announce the
-    // renamed tools, so the pointer names the tool it registered, for either spelling of the line.
-    for line in [
-        "cataly work.status 2>&1; echo ---; cataly jobs",
-        "cataly_lead lane.status 2>&1; echo ---; cataly_lead jobs",
-    ] {
-        let own = shell(&mut b, line);
-        assert_eq!(own["allow"], false, "{line}: {own}");
-        assert!(
-            own["reason"]
-                .as_str()
-                .unwrap()
-                .contains("Call cataly_lead directly as a tool call"),
-            "{line}: {own}"
-        );
-    }
-    assert_eq!(shell(&mut b, "cataly job run nightly")["allow"], true);
-    assert_eq!(shell(&mut b, "ls ~/.config")["allow"], true);
-    assert_eq!(shell(&mut b, "cataly status")["allow"], true);
     drop(b);
     hub.stop();
 }
