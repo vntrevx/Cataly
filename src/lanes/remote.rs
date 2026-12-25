@@ -23,6 +23,8 @@ use crate::sys::command::{KILL_GRACE, Output, Spec};
 use crate::worker::Place;
 use crate::worker::link::Link;
 
+/// The worker protocol resolves this command to the worker's configured executable.
+const WORKER_OMP: &str = "omp";
 /// Reading the hub checkout's origin, commit and state.
 const LOCAL: Duration = Duration::from_secs(30);
 /// A first clone or a fetch on the worker.
@@ -183,11 +185,6 @@ impl<R: Runtime> Lanes<R> {
         worker: &str,
         owner: bool,
     ) -> Result<super::Admission<'_>, String> {
-        let exe = self
-            .env
-            .omp
-            .path()
-            .ok_or("the OMP executable was not found")?;
         let settings = config
             .workers
             .get(worker)
@@ -206,7 +203,10 @@ impl<R: Runtime> Lanes<R> {
             Ok(())
         })?;
         self.overlay(config).await?;
-        Ok(super::Admission { exe, _slot: slot })
+        Ok(super::Admission {
+            exe: WORKER_OMP.into(),
+            _slot: slot,
+        })
     }
 
     /// The worker's clone of the hub checkout's origin, fetched, and a worktree at the requested
@@ -449,9 +449,7 @@ impl<R: Runtime> Lanes<R> {
 
     /// Whether OMP on `worker` shows the session's lease free; `None` when unknown.
     pub(super) async fn lease_free_on(worker: &str, id: &str) -> Option<bool> {
-        let argv: Vec<String> = ["omp", "session", "lease", "--json", "--", id]
-            .map(str::to_string)
-            .to_vec();
+        let argv = [WORKER_OMP, "session", "lease", "--json", "--", id].map(str::to_string);
         let done = Place::Worker(worker.to_string())
             .run(&Spec {
                 argv: &argv,
@@ -856,6 +854,32 @@ mod tests {
             assert_eq!(history.len(), 1, "{}: {history:?}", case.key);
             assert_eq!(ended, 0, "{}", case.key);
         }
+    }
+
+    #[tokio::test]
+    async fn worker_restart_reports_its_own_refusal_before_any_local_probe() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("worker-unprobed");
+        let mut lanes = test_lanes(store, &dir, Arc::new(AtomicUsize::new(0)));
+        let (stop, stopping) = watch::channel(false);
+        Arc::get_mut(&mut lanes).unwrap().env.events = Arc::new(move |event| {
+            if event.kind == EventKind::HubResumed {
+                stop.send(true).unwrap();
+            }
+        });
+        let mut rec = build_case(&dir, 0, Some("retired"), None, IntentCase::None, None).initial;
+        rec.session_file = Some("worker:retired:/sessions/work.jsonl".into());
+        lanes.save(&rec, None, Some("opened".into())).await.unwrap();
+
+        let pass = Arc::clone(&lanes).run(stopping, crate::lanes::RestartNotice::Quiet);
+        tokio::time::timeout(Duration::from_secs(5), pass)
+            .await
+            .expect("worker recovery waited for the hub's OMP probe")
+            .unwrap();
+        let (saved, _) = lanes.load(&rec.key).await.unwrap();
+        assert_eq!(
+            saved.lost.as_deref(),
+            Some("not restarted: no worker named retired")
+        );
     }
 
     #[tokio::test]

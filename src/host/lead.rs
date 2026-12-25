@@ -66,8 +66,8 @@ const QUOTA_KEY: &str = "lead_quota_blocked";
 /// keeps its TERM grace in full instead of being dropped, and so killed, before its KILL is due.
 pub(crate) const STOP_BUDGET: Duration = Duration::from_secs(30);
 
-/// Builds the runtime of one start from the config in force, the resolved OMP executable and the
-/// runtime the session runs on: the config's for a new session, the stored one for a resume.
+/// Builds one start from the current config, the local executable or worker command, and the
+/// runtime the session runs on: the config's for a new local session, the stored one for a resume.
 pub(crate) type Factory<R> = Box<dyn Fn(&Config, &Path, RuntimeKind) -> R + Send + Sync>;
 /// Records a hub event.
 pub(crate) type Events = Arc<dyn Fn(Emit) + Send + Sync>;

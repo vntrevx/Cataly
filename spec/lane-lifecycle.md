@@ -370,8 +370,9 @@ qualifies. This grants no authority to the work session.
     record with no confirmed kickoff, mark start failed or unconfirmed by the rule in 16. A worker that reconnects
     brings its lanes back the same way. Report a summary line per lane to the lead. Batches written to a lane before
     the restart follow the session-host delivery rule (107): a batch on a worker whose connection dropped is never
-    written again automatically.
-    If local OMP or the bridge was unavailable before launch, resume the same active run once it is ready,
+    written again automatically. Worker starts and restarts depend on the worker's OMP and bridge,
+    not discovery of OMP on the hub.
+    For local work, if OMP or the bridge was unavailable before launch, resume the same active run once it is ready,
     subject to normal admission and ownership checks. A failed goal resume does not make a live session lost.
     Owner-paused or held lanes without a pending explicit reopen intent stay down. A pending reopen continues
     its recorded episode and step (65), not a new reopen. An idle gap resets the retry delay, not the

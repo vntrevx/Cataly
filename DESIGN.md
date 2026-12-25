@@ -327,7 +327,8 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
 ### 4.4 Headless on a worker
 
 - A work session may run on a worker (`docs/design/workers.md`): the headless runtime spawns the worker's own OMP over
-  the worker's SSH stream (`worker::Place`), with no hub credentials. Its session file stays on the worker and
+  the worker's SSH stream (`worker::Place`), with no hub credentials. Admission and recovery use the
+  worker's OMP and bridge, not the local executable or its startup probe. Its session file stays on the worker and
   is recorded as `worker:<name>:<path>`; delivery and resume checks run there with the same parsers.
 - Git worktree operations, preservation checks and declared proof commands run on the worker.
   The worker uses its own bare clone per origin and a worktree per work session at a pushed commit.
@@ -335,7 +336,7 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
 - A drop ends the remote OMP; the work session is lost and comes back through the hub-restart path (decision 9) once
   the worker answers. A delivery the drop left unconfirmed is then found in the session file or ends in doubt
   (9.3); unlike a local process, the remote one ended out of the hub's sight, so its file never proves it
-  absent: only a batch carrying a relayed owner message is resent, once, in doubt. A work session for an offline
+  absent and no uncertain batch is replayed. A work session for an offline
   worker is queued and starts when the worker is reachable.
 
 ## 5. Relays and voice

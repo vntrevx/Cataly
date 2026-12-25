@@ -24,7 +24,7 @@ const REQUEST_NOTES: usize = 300;
 
 /// Why this exact run was selected by the lane pass.
 pub(super) enum Resume {
-    Restart,
+    Restart { local: bool },
     Retry,
     Reattach(String),
     WorkerClose(String),
@@ -290,7 +290,7 @@ impl<R: Runtime> Lanes<R> {
         if self.session(key).is_some() {
             return false;
         }
-        let worker_back = rec.worker.is_some() && !matches!(why, Resume::Restart);
+        let worker_back = rec.worker.is_some() && !matches!(why, Resume::Restart { .. });
         if let Some(run) = self.restart_locked(key, rec, rev, resumable).await {
             // A first restart can also defer. Publish under the turn so a later stop
             // or reopen can cancel it without the task's completion putting it back.

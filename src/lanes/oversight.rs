@@ -53,10 +53,14 @@ struct Recoveries {
 impl Recoveries {
     fn start<R: Runtime>(&mut self, lanes: &Arc<Lanes<R>>, key: String, run: String, why: Resume) {
         self.active.insert(key.clone(), false);
-        let initial = matches!(why, Resume::Restart);
+        let initial = matches!(why, Resume::Restart { .. });
         self.initial += usize::from(initial);
         let lanes = Arc::clone(lanes);
         self.tasks.spawn(async move {
+            // Only local restarts need the hub's first probe. Wait outside the lane turn.
+            if matches!(why, Resume::Restart { local: true }) {
+                lanes.env.omp.first_probe().await;
+            }
             let waiting = Box::pin(lanes.recover_one(&key, &run, why)).await;
             if initial {
                 let (this, key) = (Arc::clone(&lanes), key.clone());
@@ -501,13 +505,7 @@ impl<R: Runtime> Lanes<R> {
         mut stop: watch::Receiver<bool>,
         restart_notice: super::RestartNotice,
     ) -> Result<(), String> {
-        // The probe owns retry timing. A bad first result defers only dependent lanes.
         let mut probes = self.env.omp.report_changes();
-        tokio::select! {
-            biased;
-            _ = stop.wait_for(|stopped| *stopped) => return Ok(()),
-            () = self.env.omp.first_probe() => {}
-        }
         let mut recoveries = Recoveries::default();
         let mut first = Some(restart_notice);
         // A worker that connects or drops wakes the sweep: a lost lane reattaches, a queued one
@@ -605,7 +603,10 @@ impl<R: Runtime> Lanes<R> {
                 continue;
             };
             if first.is_some() {
-                recoveries.start(self, row.key, rec.run_id, Resume::Restart);
+                let restart = Resume::Restart {
+                    local: rec.worker.is_none(),
+                };
+                recoveries.start(self, row.key, rec.run_id, restart);
                 continue;
             }
             self.oversee(&rec).await;

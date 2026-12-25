@@ -1763,6 +1763,8 @@ worker keeps one bare clone per Git origin under `<root>/repos/` and a worktree 
 `<root>/lanes/<key>`, at a commit that must be on the origin; the session file stays under
 `<root>/sessions/`. Remote starts use the worker's `work` cap and always run headless, independent
 of the hub's `[sessions] runtime`; recovery and reopening keep the runtime stored with the session.
+Opening or resuming work there does not need a working OMP installation on the hub.
+Local chat and local work still use the hub's OMP.
 `repos` is placement evidence, not an allow-list.
 
 Only enable memory transfer for workers and repositories you trust to supply text to future

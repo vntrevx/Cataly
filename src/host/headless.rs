@@ -535,7 +535,7 @@ impl Headless {
         .await?;
         super::startup::check_spawn_cancel(cancel)?;
         let argv = Launch {
-            exe: Path::new("omp"),
+            exe: &self.exe,
             model: &spec.model,
             thinking: spec.thinking.as_deref(),
             target: &target,

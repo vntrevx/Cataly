@@ -4,6 +4,11 @@
 
 ## 0.3.0 (unreleased candidate)
 
+- A busy chat or work session can take the next instruction while the previous one waits
+  for its transcript receipt. A late receipt does not cause a duplicate send.
+- A problem with Cataly's optional analyzer settings no longer turns off all language servers.
+- SSH workers can start and resume work even when the hub cannot find its own OMP.
+
 - Replies can include literal examples like `{name}`. Filters you configure still apply.
 - OMP handles ordinary commands and subagents without a second approval round trip.
 - Open work with a direct brief or a delivered owner message. Listing subagents needs only
