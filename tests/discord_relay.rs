@@ -305,63 +305,66 @@ fn owner_message_is_answered_in_linked_parts() {
     assert!(hub.stop().success());
 }
 
-/// Check 2, with steering: a second message while the lead works is steered into its running turn
-/// at the next tool boundary, not held to the turn's end. The turn's one final answer covers both:
-/// it is posted as the reply to the second (the latest owner message of the turn), and the first
-/// is settled by it with its done mark and its owed reply closed. Nothing is posted twice.
+/// Two follow-ups reach a working lead before OMP writes either receipt. One final reply
+/// targets the latest message, and settles all three only after a successful post.
 #[test]
 fn busy_lead_answers_in_order() {
     let fake = FakeDiscord::start();
-    let mut hub = relay_hub(&fake, &["slow"], "");
+    let mut hub = relay_hub(&fake, &["hold-busy", "no-boundary"], "");
+    hub.fixture("omp", "hold", Some("> first"));
     hub.start();
     ready(&hub);
     fake.script_in(CH, &[500; 64]);
+    let ids = [
+        "800000000000000011",
+        "800000000000000012",
+        "800000000000000013",
+    ];
     fake.say(FakeDiscord::message(
         CH,
-        800_000_000_000_000_011,
+        ids[0].parse().unwrap(),
         OWNER,
         "first",
     ));
-    std::thread::sleep(Duration::from_millis(500));
-    fake.say(FakeDiscord::message(
-        CH,
-        800_000_000_000_000_012,
-        OWNER,
-        "second",
-    ));
+    hub.until(WAIT, || (requests(&hub).len() == 1).then_some(()));
+    for (id, text) in [(ids[1], "second"), (ids[2], "third")] {
+        fake.say(FakeDiscord::message(CH, id.parse().unwrap(), OWNER, text));
+        hub.until(WAIT, || {
+            (prompts_with(&hub, &["\"type\":\"steer\"", id]) == 1).then_some(())
+        });
+    }
+    assert_eq!(requests(&hub).len(), 1);
+    hub.fixture("omp", "no-boundary", None);
+    let asked = hub.until(WAIT, || {
+        let entries = requests(&hub);
+        (entries.len() == 3).then_some(entries)
+    });
+    for (request, text) in asked.iter().zip(["> first", "> second", "> third"]) {
+        assert!(request.contains(text), "{asked:?}");
+    }
+    hub.fixture("omp", "release", Some(""));
     fake.wait(WAIT, |f| {
         (!f.calls("POST", &format!("/channels/{CH}/messages"))
             .is_empty())
         .then_some(())
     });
-    assert!(!owed_settled(&hub, "800000000000000011"));
-    assert!(!owed_settled(&hub, "800000000000000012"));
+    assert!(ids.iter().all(|id| !owed_settled(&hub, id)));
     fake.unscript_in(CH);
     let creates = fake.wait_creates(1, WAIT);
-    assert_eq!(
-        reference(&creates[0]).as_deref(),
-        Some("800000000000000012")
-    );
-    let asked = requests(&hub);
-    assert_eq!(asked.len(), 2, "{asked:?}");
-    assert!(asked[0].contains("> first") && asked[1].contains("> second"));
-    // Steered, and taken in before the turn's final message.
-    assert_eq!(prompts_with(&hub, &["\"type\":\"steer\"", "> second"]), 1);
+    assert_eq!(reference(&creates[0]).as_deref(), Some(ids[2]));
     let entries = std::fs::read_to_string(session_file(&hub)).unwrap();
-    let second_at = entries.find("> second").unwrap();
-    let answer_at = entries.find("\"role\":\"assistant\"").unwrap();
-    assert!(second_at < answer_at, "{entries}");
+    assert!(entries.find("> third").unwrap() < entries.find("\"role\":\"assistant\"").unwrap());
     fake.wait(WAIT, |f| {
-        ["800000000000000011", "800000000000000012"]
-            .iter()
-            .all(|m| reactions(f, m) == REPLACED)
+        ids.iter()
+            .all(|id| reactions(f, id) == REPLACED)
             .then_some(())
     });
     hub.until(WAIT, || {
-        (owed_settled(&hub, "800000000000000011") && owed_settled(&hub, "800000000000000012"))
-            .then_some(())
+        ids.iter().all(|id| owed_settled(&hub, id)).then_some(())
     });
-    assert_eq!(answer_state(&hub, "800000000000000011"), "posted");
+    for id in ids {
+        assert_eq!(answer_state(&hub, id), "posted");
+    }
     std::thread::sleep(Duration::from_secs(1));
     assert_eq!(fake.bot_messages(CH).len(), 1, "the retry posted only once");
     assert!(hub.stop().success());

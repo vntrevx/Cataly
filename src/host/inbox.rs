@@ -13,8 +13,8 @@
 //! target session file (OMP's answer to a steer or follow-up only says it was queued). OMP sends a
 //! user message's event before it appends the entry, so the session's owner checks the batch again
 //! 100, 300 and 700 ms after that event ([`Rechecks`]), and every 5 s while it is unconfirmed.
-//! While a written batch is unconfirmed nothing else is sent to that conversation. With the same OMP
-//! process still running, the batch waits for as long as OMP's input queue holds it or the session
+//! An unconfirmed batch holds back another idle wake, not input to the running turn. Each batch
+//! waits for its own entry for as long as the same OMP process queues it or the session
 //! is busy (in a turn or a dialog), since OMP writes a queued entry only when it takes the message
 //! in; once the session is idle, 30 s without the entry (counted from the end of the turn a steer
 //! or follow-up went into) make the batch uncertain. It remains visible but does not block later
@@ -369,7 +369,7 @@ fn outgoing(batch: &DeliveryRow, timing: Timing) -> (String, Delivery) {
 /// What a check of a written batch found.
 enum Check {
     Delivered(i64),
-    /// Only a batch for the current conversation can block new input.
+    /// Still watching for this entry. Other entries can be confirmed independently.
     Wait,
     Parked,
     Resend,
@@ -459,6 +459,19 @@ impl Limits {
     }
 }
 
+/// Only this running conversation can take more input without first settling a written batch.
+/// The ordinary batch and delivery checks still apply, including dialogs and paused goals.
+fn working_binding(s: &Snapshot) -> Option<(&str, &str, &str)> {
+    if s.status != Status::Working {
+        return None;
+    }
+    Some((
+        &s.handle,
+        s.session_id.as_deref()?,
+        s.session_file.as_deref()?,
+    ))
+}
+
 /// A batch ready to be recorded and written.
 struct Batch {
     delivery: DeliveryRow,
@@ -523,32 +536,32 @@ impl Mailbox {
             .filter(|_| live && self.target == LEAD && req.identity.is_none())
             .map(|rid| (wake_id(&self.target, &rid), rid));
         let alive = session.filter(|s| s.alive());
-        // One read decides: nothing written still unconfirmed, the open rows a batch would carry,
-        // and whether the store would admit the early wake's request at once.
+        // A running turn can queue more input without a transcript scan per earlier write.
+        // Use the same view to choose the batch: this exception must never admit an idle wake.
         let (target, wake) = (self.target.clone(), early.clone());
-        let decided = match alive {
-            Some(_) => self
+        let decided = match alive.map(Control::snapshot) {
+            Some(view) => self
                 .store
                 .read(move |r| {
-                    if r.has_sent_deliveries(&target)? {
+                    if r.has_sent_deliveries(&target, working_binding(&view))? {
                         return Ok(None);
                     }
-                    let rows = r.inbox_open(&target)?;
+                    let rows = r.inbox_pending(&target)?;
                     let at_once = match &wake {
                         Some((id, rid)) => r.admits_at_once(&target, rid, id)?,
                         None => false,
                     };
-                    Ok(Some((rows, at_once)))
+                    Ok(Some((view, rows, at_once)))
                 })
                 .await
                 .ok()
                 .flatten(),
             None => None,
         };
-        let batch = match (alive, decided) {
-            (Some(s), Some((rows, at_once))) => self
+        let batch = match decided {
+            Some((view, rows, at_once)) => self
                 .batch(
-                    &s.snapshot(),
+                    &view,
                     limits,
                     Some(req),
                     early.as_ref().map(|(id, _)| id.as_str()),
@@ -911,7 +924,7 @@ impl Mailbox {
     pub(crate) async fn unconfirmed(&self) -> bool {
         let target = self.target.clone();
         self.store
-            .read(move |r| r.has_sent_deliveries(&target))
+            .read(move |r| r.has_sent_deliveries(&target, None))
             .await
             .unwrap_or(false)
     }
@@ -973,6 +986,8 @@ impl Mailbox {
         let sent = self.sent().await?;
         // The check and the next batch must refer to one view, even across transcript I/O.
         let current = session.map(Control::snapshot);
+        let working = current.as_deref().filter(|s| s.status == Status::Working);
+        let mut blocked = false;
         for delivery in sent {
             let mut check = self.check(&delivery, current.as_deref()).await;
             // A transcript entry (even in another session) always beats a prompt result.
@@ -990,7 +1005,8 @@ impl Mailbox {
                                 reason: reason.to_owned(),
                             })
                             .await?;
-                        return Ok(notes);
+                        blocked = true;
+                        continue;
                     }
                     // A size-limited prefix can be all quiet. Putting it back would have the
                     // wake behind it send the same refused prefix over and over.
@@ -1002,15 +1018,20 @@ impl Mailbox {
                     self.resolve(&delivery.id, "delivered", None).await?;
                     notes.push(Note::Confirmed { after_ms });
                 }
-                Check::Wait => return Ok(notes),
+                Check::Wait => {
+                    // Serialize prompts, not confirmation: a later marker may appear first.
+                    blocked |= working.is_none_or(|s| !same_session(&delivery, s));
+                }
                 Check::Parked => {}
-                Check::Resend => match self.resend(&delivery, session, limits).await? {
-                    Some(note) => {
+                Check::Resend => {
+                    if !blocked
+                        && let (Some(session), Some(view)) = (session, current.as_deref())
+                        && let Some(note) = self.resend(&delivery, session, view, limits).await?
+                    {
                         notes.push(note);
-                        return Ok(notes);
                     }
-                    None => return Ok(notes),
-                },
+                    return Ok(notes);
+                }
                 Check::InDoubt(reason) => {
                     notes.push(self.in_doubt(&delivery.id, reason).await?);
                 }
@@ -1051,7 +1072,8 @@ impl Mailbox {
                 }
             }
         }
-        if let (Some(session), Some(view)) = (session, current)
+        if !blocked
+            && let (Some(session), Some(view)) = (session, current)
             && session.alive()
             && let Some(note) = self.send(session, &view, limits).await?
         {
@@ -1243,20 +1265,19 @@ impl Mailbox {
     async fn resend<S: Control>(
         &self,
         d: &DeliveryRow,
-        session: Option<&S>,
+        session: &S,
+        snapshot: &Snapshot,
         limits: Limits,
     ) -> Result<Option<Note>, StoreError> {
         let workflow = batch_workflow(&d.text);
-        let Some(session) = session else {
-            return Ok(None);
-        };
-        let snapshot = session.snapshot();
         let normal = match (snapshot.status, workflow) {
             (Status::Idle, Some(_)) => Timing::Idle,
-            (Status::Idle | Status::Working, None) => Timing::Any,
+            (Status::Idle, None) => Timing::Any,
+            // The previous batch may still be awaiting its marker. Don't race it with a wake.
+            (Status::Working, None) => Timing::Working,
             _ => return Ok(None),
         };
-        let Some(timing) = limits.timing(&snapshot, normal) else {
+        let Some(timing) = limits.timing(snapshot, normal) else {
             return Ok(None);
         };
         let record = |handle: String, sent_ms: i64, resent: bool| HostWrite::Resend {
@@ -1339,14 +1360,14 @@ impl Mailbox {
 
     /// The batch of pending rows, and `extra` (a message being admitted), that may go to `session`
     /// now; `None` when nothing may go. A batch of `extra` alone takes the `early` ID when given.
-    /// `open` is the target's open rows when the caller has just read them.
+    /// `pending` is the target's pending rows when the caller has just read them.
     async fn batch(
         &self,
         snapshot: &Snapshot,
         limits: Limits,
         extra: Option<&Message>,
         early: Option<&str>,
-        open: Option<Vec<InboxRow>>,
+        pending: Option<Vec<InboxRow>>,
     ) -> Result<Option<Batch>, StoreError> {
         let (Some(session_id), Some(file)) = (&snapshot.session_id, &snapshot.session_file) else {
             return Ok(None);
@@ -1377,16 +1398,15 @@ impl Mailbox {
             !limits.quota_blocked || owner || identity.is_some_and(|i| i.starts_with(QUOTA_PREFIX))
         };
         let extra = extra.filter(|m| may_go(m.owner, m.identity.as_deref()));
-        let open = if let Some(rows) = open {
+        let mut rows = if let Some(rows) = pending {
             rows
         } else {
             let target = self.target.clone();
-            self.store.read(move |r| r.inbox_open(&target)).await?
+            self.store.read(move |r| r.inbox_pending(&target)).await?
         };
-        let mut rows: Vec<InboxRow> = open
-            .into_iter()
-            .filter(|r| r.state == "pending" && may_go(r.owner, r.identity.as_deref()))
-            .collect();
+        if limits.quota_blocked {
+            rows.retain(|r| may_go(r.owner, r.identity.as_deref()));
+        }
         // Quiet notes never wake a session (COORD-10).
         if !rows.iter().any(|r| r.urgent || r.owner) && !extra.is_some_and(|m| m.urgent || m.owner)
         {
@@ -2093,6 +2113,8 @@ mod tests {
             request_id: None,
         };
         mailbox.admit(&note).await.unwrap();
+        // The transcript exists; it is only the wake's receipt that is missing.
+        transcript(&fake, "");
         fake.set(|s| s.write_entries = false);
         let commits = || {
             mailbox
@@ -2125,6 +2147,8 @@ mod tests {
         );
         let receipt = mailbox.receipt(Some("r1".into()), id.unwrap()).await;
         assert_eq!(receipt.state, ReceiptState::Sent);
+        fake.wait_for(&session, |s| s.turn_ended_ms.is_some() && s.settled_idle())
+            .await;
         let (_, later, notes) = mailbox
             .deliver(&owner("later", None), Some(&*session), false)
             .await
@@ -2553,6 +2577,10 @@ mod tests {
     async fn a_message_waits_out_a_dialog_and_then_steers_the_turn() {
         let (mailbox, fake, session, _dir) = box_and_session("inbox-dialog").await;
         streaming(&fake, &session).await;
+        mailbox
+            .deliver(&owner("before the dialog", None), Some(&*session), false)
+            .await
+            .unwrap();
         fake.push(
             serde_json::json!({"type": "extension_ui_request", "id": "approval-1",
             "method": "select", "title": "Approve this fake write?",
@@ -2565,7 +2593,7 @@ mod tests {
             .unwrap();
         assert!(notes.is_empty(), "{notes:?}");
         let written = || ["steer", "follow_up", "prompt"].map(|k| fake.seen(k).len());
-        assert_eq!(written(), [0, 0, 0]);
+        assert_eq!(written(), [1, 0, 0]);
         assert_eq!(
             mailbox.receipt(None, id.unwrap()).await.state,
             ReceiptState::Waiting
@@ -2578,9 +2606,9 @@ mod tests {
         session.refresh().await.unwrap();
         let notes = mailbox.flush(Some(&*session), false).await.unwrap();
         assert!(matches!(notes.as_slice(), [Note::Sent { .. }]), "{notes:?}");
-        assert_eq!(written(), [1, 0, 0]);
+        assert_eq!(written(), [2, 0, 0]);
         assert!(
-            fake.seen("steer")[0]["message"]
+            fake.seen("steer")[1]["message"]
                 .as_str()
                 .unwrap()
                 .contains("from owner\nmeanwhile")
@@ -2646,7 +2674,8 @@ mod tests {
         });
         fake.push(serde_json::json!({"type": "agent_end", "isTerminal": false,
             "yielded": true, "awaitingAsyncWork": true}));
-        fake.wait_for(&session, |s| s.fresh && s.status == Status::Working)
+        // Streaming and awaiting both report Working; wait for the actual yield.
+        fake.wait_for(&session, |s| s.activity == Activity::Awaiting)
             .await;
         mailbox
             .deliver(&owner("first", None), Some(&*session), false)
@@ -2715,8 +2744,8 @@ mod tests {
         assert_eq!(session.snapshot().status, Status::Idle);
     }
 
-    /// Messages that wait behind an unconfirmed steer go together in the next one, in arrival order,
-    /// each under its sender; every batch is confirmed exactly once by its own entry.
+    /// An unconfirmed steer doesn't hold the next batch. Pending rows and the new arrival
+    /// still go in order, and each boundary confirms only the batch OMP actually took.
     #[tokio::test]
     async fn waiting_messages_steer_in_order_and_each_is_confirmed_once() {
         let (mailbox, fake, session, _dir) = box_and_session("inbox-steer-order").await;
@@ -2727,38 +2756,58 @@ mod tests {
             owner: false,
             ..owner(text, None)
         };
-        let mut ids = Vec::new();
-        for m in [owner("one", None), owner("two", None), lane("three")] {
-            let (_, id, _) = mailbox.deliver(&m, Some(&*session), false).await.unwrap();
-            ids.push(id.unwrap());
-        }
-        assert_eq!(fake.seen("steer").len(), 1, "the rest wait for its entry");
-        let mut confirmed = 0;
-        for _ in 0..2 {
-            assert!(fake.boundary().is_some());
-            let notes = mailbox.flush(Some(&*session), false).await.unwrap();
-            confirmed += notes
-                .iter()
-                .filter(|n| matches!(n, Note::Confirmed { .. }))
-                .count();
-        }
+        let (_, first, _) = mailbox
+            .deliver(&owner("one", None), Some(&*session), false)
+            .await
+            .unwrap();
+        let (_, second, _) = mailbox
+            .deliver(&owner("two", Some("two")), Some(&*session), false)
+            .await
+            .unwrap();
+        let (_, third) = mailbox.admit(&lane("three")).await.unwrap();
+        let (_, fourth) = mailbox.admit(&owner("four", None)).await.unwrap();
+        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        assert!(matches!(notes.as_slice(), [Note::Sent { .. }]), "{notes:?}");
+        let (again, stored, notes) = mailbox
+            .deliver(&owner("two", Some("two")), Some(&*session), false)
+            .await
+            .unwrap();
+        assert_eq!((again.state, stored), (ReceiptState::Sent, None));
+        assert!(notes.is_empty());
         let steers: Vec<String> = fake
             .seen("steer")
             .iter()
             .map(|s| s["message"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(steers.len(), 2, "{steers:?}");
+        assert_eq!(steers.len(), 3, "{steers:?}");
         assert!(steers[0].ends_with("from owner\none"), "{steers:?}");
-        let second = &steers[1];
-        assert!(
-            second.contains("2 messages queued during your turn, oldest first:"),
-            "{second}"
-        );
-        let at = |part: &str| second.find(part).unwrap_or_else(|| panic!("{part}"));
-        assert!(at("(1) owner, ") < at("\ntwo") && at("\ntwo") < at("(2) lane ci, "));
-        assert!(second.ends_with("\nthree"), "{second}");
-        assert_ne!(delivery_id(&steers[0]), delivery_id(second));
-        assert_eq!(confirmed, 2);
+        assert!(steers[1].ends_with("from owner\ntwo"), "{steers:?}");
+        let batch = &steers[2];
+        assert!(batch.contains("2 messages queued during your turn, oldest first:"));
+        let at = |part: &str| batch.find(part).unwrap_or_else(|| panic!("{part}"));
+        assert!(at("(1) lane ci, ") < at("\nthree") && at("\nthree") < at("(2) owner, "));
+        assert!(batch.ends_with("\nfour"), "{batch}");
+        let ids = [first, second, third, fourth].map(Option::unwrap);
+        past_confirm(&mailbox).await;
+        for (i, steer) in steers.iter().enumerate() {
+            assert_eq!(fake.boundary().as_ref(), Some(steer));
+            let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+            assert!(
+                matches!(notes.as_slice(), [Note::Confirmed { .. }]),
+                "{notes:?}"
+            );
+            for (j, id) in ids.iter().enumerate() {
+                let receipt = mailbox.receipt(None, *id).await;
+                let index = j.min(2);
+                assert_eq!(receipt.delivery_id.as_deref(), delivery_id(&steers[index]));
+                let expected = if index <= i {
+                    ReceiptState::Delivered
+                } else {
+                    ReceiptState::Sent
+                };
+                assert_eq!(receipt.state, expected);
+            }
+        }
         assert!(
             mailbox
                 .flush(Some(&*session), false)
@@ -2766,13 +2815,125 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        for id in ids {
-            assert_eq!(
-                mailbox.receipt(None, id).await.state,
-                ReceiptState::Delivered
-            );
+        assert_eq!(fake.seen("steer").len(), 3);
+    }
+
+    /// A missing wake must neither prevent a live owner steer nor hide the steer's receipt.
+    /// Only when the session becomes idle is the original wake genuinely in doubt.
+    #[tokio::test]
+    async fn a_missing_wake_does_not_hold_a_busy_turn_or_mask_a_later_receipt() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-missing-wake").await;
+        fake.set(|s| s.answer_prompts = false);
+        let original = owner("original", None);
+        let (first, ()) = tokio::join!(mailbox.deliver(&original, Some(&*session), false), async {
+            let prompt = fake.wait_seen("prompt", 1).await;
+            fake.push(serde_json::json!({
+                "type": "response", "command": "prompt", "id": prompt["id"],
+                "success": true, "data": {}
+            }));
+            streaming(&fake, &session).await;
+        });
+        let first = first.unwrap().1.unwrap();
+        past_confirm(&mailbox).await;
+        // Only the owner is eligible; an urgent automatic notification stays pending.
+        let (_, held) = mailbox.admit(&automatic("held", true)).await.unwrap();
+        let limits = Limits {
+            quota_blocked: true,
+            ..Limits::default()
+        };
+        let req = owner("correction", Some("live"));
+        let (_, second, notes) = mailbox
+            .deliver_as(&req, Some(&*session), limits, true)
+            .await
+            .unwrap();
+        let second = second.unwrap();
+        assert!(matches!(notes.as_slice(), [Note::Sent { .. }]), "{notes:?}");
+        let steer = fake.boundary().unwrap();
+        assert!(steer.ends_with("from owner\ncorrection"));
+        assert_eq!(delivery_id(&steer), Some(wake_id(LEAD, "live").as_str()));
+        let notes = mailbox.flush(Some(&*session), true).await.unwrap();
+        assert!(
+            matches!(notes.as_slice(), [Note::Confirmed { .. }]),
+            "{notes:?}"
+        );
+        assert_eq!(mailbox.receipt(None, first).await.state, ReceiptState::Sent);
+        assert_eq!(
+            mailbox.receipt(None, second).await.state,
+            ReceiptState::Delivered
+        );
+        fake.set(|s| {
+            s.streaming = false;
+            s.answer_prompts = true;
+        });
+        fake.push(serde_json::json!({"type":"agent_end","isTerminal":true}));
+        fake.wait_for(&session, |s| s.status == Status::Idle).await;
+        let notes = mailbox.flush(Some(&*session), true).await.unwrap();
+        assert!(matches!(
+            notes.as_slice(),
+            [Note::InDoubt { rows, notify: true, .. }] if rows.len() == 1 && rows[0].id == first
+        ));
+        assert!(
+            mailbox
+                .flush(Some(&*session), true)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            mailbox.receipt(None, first).await.state,
+            ReceiptState::InDoubt
+        );
+        assert_eq!(
+            mailbox.receipt(None, held.unwrap()).await.state,
+            ReceiptState::Waiting
+        );
+        assert_eq!(fake.seen("prompt").len(), 1);
+        assert_eq!(fake.seen("steer").len(), 1);
+    }
+
+    /// Once a dead process's complete transcript proves both steers absent, the first
+    /// replay is an idle prompt. Its retry timestamp must not let the second jump it.
+    #[tokio::test]
+    async fn replayed_steers_wait_for_the_first_idle_prompt_in_original_order() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-replay-order").await;
+        streaming(&fake, &session).await;
+        for text in ["first", "second"] {
+            mailbox
+                .deliver(&owner(text, None), Some(&*session), false)
+                .await
+                .unwrap();
         }
-        assert_eq!(fake.seen("steer").len(), 2);
+        let steers = fake.seen("steer");
+        assert_eq!(steers.len(), 2);
+        past_confirm(&mailbox).await;
+        fake.exit();
+        fake.wait_for(&session, |s| s.stop.is_some()).await;
+        let (next, after) = resumed(&fake, "h2", false).await;
+        mailbox.flush(Some(&*after), false).await.unwrap();
+        next.wait_for(&after, |s| {
+            s.status == Status::Idle && s.turn_ended_ms.is_some()
+        })
+        .await;
+        assert!(
+            mailbox
+                .flush(Some(&*after), false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let prompts = next.seen("prompt");
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0]["message"], steers[0]["message"]);
+        let entry = serde_json::json!({
+            "type": "message", "message": {"role": "user", "content": prompts[0]["message"]}
+        });
+        transcript(&next, &format!("{entry}\n"));
+        next.set(|s| s.write_entries = true);
+        mailbox.flush(Some(&*after), false).await.unwrap();
+        assert_eq!(next.seen("prompt")[1]["message"], steers[1]["message"]);
+        mailbox.flush(Some(&*after), false).await.unwrap();
+        assert!(mailbox.list().await.unwrap().is_empty());
+        assert_eq!(next.seen("prompt").len(), 2);
     }
 
     /// A lost steer acknowledgement plus an incomplete transcript proves neither delivery nor

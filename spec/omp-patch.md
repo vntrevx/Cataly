@@ -91,17 +91,17 @@ it by kind. These rules extend the extension's delivery rules in the extension s
 10. When a "sent" record has no receipt within 30 s of its session being idle, it becomes "in doubt". OMP writes a
     steer's or follow-up's entry only when it takes the message in (a steer at the turn's next tool boundary, a
     follow-up when the turn would end), so while the same process is busy (in a turn or a dialog) or its queue
-    still holds the message, the record waits however long that takes: time alone never makes it in doubt.
+    still holds the message, only that receipt waits. A working session that accepts input can receive
+    later batches in order. Each retains its own ID; confirmation of one never settles another.
     The 30 s run from the end of the turn a steer or follow-up went into, and from the write of a wake. The
     daemon then searches the target session
     file for the delivery ID (bounded to the last 8 MiB of the file and a 2 s budget). Found: delivered. Not
     found: handled by rule 11 (same session still current) or rule 13 (it is not).
-11. Resend policy for an unconfirmed record whose target is still the current session: resend once with the same
-    delivery ID (the extension's per-ID memory makes a duplicate call a no-op). A second failure marks the record
-    "failed" and alerts the owner for wakes that carry human messages; passive notices are only logged.
-12. Reload: when a session event reports the same session ID and file as before (resume or reload with nothing
-    changed), every record for that session that was sent but not yet found in the file is resent once. This
-    replaces the patch's carry-over of queued passive notices on an unchanged reload.
+11. A resend requires a confirmed exit of the old local process, the same conversation and file
+    in the new process, and a complete transcript proving absence. Resend at most once, using
+    the original ID. A dropped worker connection cannot prove absence.
+12. Reload: the same live process reporting an unchanged session ID and file is not evidence
+    of a lost batch. Continue checking its receipt without rewriting it.
 13. Session left: when the current session ID changes away from a record's target, the record stays pending for
     that target without blocking deliveries to the new conversation. If the target becomes current
     again within 24 h, it is handled there; otherwise it expires with a

@@ -301,20 +301,18 @@ operator who configures the daemon (in practice the same person).
 48. The hand-off is confirmed only when the target session file contains a user entry carrying
     that channel and message ID. A returned RPC call alone is not confirmation. The daemon waits
     up to 30 s for the entry to appear, counted as PATCH-01 rule 10 says (a busy session, or one
-    whose OMP queue still holds the message, holds the count until it is idle, however long); after
-    that the attempt is in doubt and req. 50 applies
-    without waiting for a restart.
+    whose OMP queue still holds the message, holds the count until it is idle). This wait
+    does not prevent the next message reaching the same running turn. When the wait expires
+    the attempt is in doubt and req. 50 applies without waiting for a restart.
 49. On confirmation, in one transaction: the attempt is marked delivered, the read position moves
     to the message, and the queue item is removed. A hand-off to a thread session's inbox uses
     the same single transaction for inbox insert, read position and queue removal.
 50. When an attempt is in doubt (found unconfirmed at start, or after the wait in req. 48), the
     daemon searches the recorded session file from the end for the entry. Found: confirm (req.
-    49). Not found and the recorded OMP process is gone: the file is final, so the message was
-    not delivered; send it again.
-    Not found and the process is alive: ask it over RPC to finish writing, then search again once.
-    Still in doubt: it is sent once more, with the same ID into the same session (a copy may arrive
-    twice; none may be lost), and the wait of req. 48 runs again. Still in doubt after that: the
-    message counts as handled and is never sent again. The conversation is not held: nothing is
+    49). Only proven absence after the local process exits permits one resend to the same
+    conversation with the same delivery ID (PATCH-01 rule 11). A missing entry while OMP
+    runs does not prove absence. If still uncertain, the message remains recorded and is
+    not sent again. The conversation is not held: nothing is
     posted in it and its later messages go on. The lead is told once which message is in doubt,
     before its queue item is removed.
     A failed hand-off is different: the owner may explicitly give up the queued failed

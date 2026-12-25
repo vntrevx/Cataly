@@ -1036,6 +1036,16 @@ impl Reads {
             .collect()
     }
 
+    /// Only unsent input belongs in a new batch. Don't load the bodies of earlier writes.
+    pub(crate) fn inbox_pending(&self, target: &str) -> rusqlite::Result<Vec<InboxRow>> {
+        let mut stmt = self.0.prepare(&format!(
+            "SELECT {INBOX_COLUMNS} FROM inbox WHERE target IN (?1, ?2) \
+             AND state IN ('pending', 'sent', 'in_doubt') AND state IS 'pending' ORDER BY id"
+        ))?;
+        stmt.query_map(params![target, workflow_target(target)], inbox_from_row)?
+            .collect()
+    }
+
     /// Whether a pending urgent or owner message waits for the target.
     pub(crate) fn inbox_waking_pending(&self, target: &str) -> rusqlite::Result<bool> {
         // Match the open-state predicate so SQLite can use the partial inbox_open index.
@@ -1255,22 +1265,33 @@ pub(crate) struct NoticeState {
 type DoubtedEntry = (InboxRow, Option<String>);
 
 impl Reads {
-    /// Whether a target has a written delivery that still waits for confirmation.
-    pub(crate) fn has_sent_deliveries(&self, target: &str) -> rusqlite::Result<bool> {
-        // Match the open-state predicate so SQLite can use the partial deliveries_open index.
-        self.0.query_row(
-            "SELECT EXISTS (SELECT 1 FROM deliveries WHERE target IN (?1, ?2) \
-             AND state IN ('sent', 'in_doubt') AND state = 'sent')",
-            params![target, workflow_target(target)],
-            |r| r.get(0),
-        )
+    /// Any unconfirmed delivery, optionally excluding one running binding. A different
+    /// process, even on the same transcript, needs reconciliation before new work.
+    pub(crate) fn has_sent_deliveries(
+        &self,
+        target: &str,
+        except: Option<(&str, &str, &str)>,
+    ) -> rusqlite::Result<bool> {
+        self.0
+            .prepare_cached(
+                "SELECT 1 FROM deliveries WHERE target IN (?1, ?2) \
+                 AND state IN ('sent', 'in_doubt') AND state = 'sent' \
+                 AND (handle, session_id, session_file) IS NOT (?3, ?4, ?5)",
+            )?
+            .exists(params![
+                target,
+                workflow_target(target),
+                except.map(|b| b.0),
+                except.map(|b| b.1),
+                except.map(|b| b.2),
+            ])
     }
 
-    /// Deliveries of a target still `sent` (written, not yet confirmed), oldest first.
+    /// Original write order, even across a resend (which updates `sent_ms`) or a clock tie.
     pub(crate) fn sent_deliveries(&self, target: &str) -> rusqlite::Result<Vec<DeliveryRow>> {
         let mut stmt = self.0.prepare(&format!(
             "SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE target IN (?1, ?2) \
-             AND state IN ('sent', 'in_doubt') AND state = 'sent' ORDER BY sent_ms"
+             AND state IN ('sent', 'in_doubt') AND state = 'sent' ORDER BY rowid"
         ))?;
         stmt.query_map(params![target, workflow_target(target)], delivery_from_row)?
             .collect()

@@ -255,17 +255,14 @@ lane lifecycle area consumes the completion checker, the step records and the pu
 ### Message from the lead to a lane (EVR-33, EVR-34)
 
 59. The lead sends text to a lane by key. Refused, with nothing sent, when the lane is closed, a close is in
-    progress, the lane is suspended or held, it has no confirmed session, its run changed since the lead last read
-    it, or an earlier delivery to it is in doubt (the refusal names that delivery).
+    progress, the lane is suspended or held, it has no confirmed session, or its run changed since the lead last read it.
 60. Deliveries, holds and closes for one lane are serialised in the daemon. A delivery either finishes before a hold
     takes effect or sees the hold and is refused. A caller waits at most 30 s for its turn, then is refused with the
     name of the operation in progress.
-61. Before sending, the daemon records the delivery as in doubt. It then submits the text through OMP rpc (headless)
-    or the extension connection (tern). Outcomes: confirmed when OMP accepts the prompt; failed when OMP refuses it or
-    the session cannot take input (not ready, approval prompt open), recorded and reported with the session state;
-    unconfirmed when the connection drops or no answer arrives within 10 s, which leaves it in doubt.
-62. An in-doubt delivery blocks further deliveries to that lane until the lead inspects the session and releases it
-    with a note. Release only lifts the block; it never resends and never decides what happened.
+61. Mailbox messages wait while the session cannot take input. A written batch is confirmed
+    by its own transcript entry, not merely by an OMP queue acknowledgement (PATCH-01 rules 8-11).
+62. The next eligible instruction can go into a running turn while another receipt is pending.
+    Uncertain deliveries keep their evidence without blocking new instructions or being replayed.
 63. Notices from the lifecycle area (claim recorded, objection) use the same path without waiting; a refused or
     unconfirmed notice is reported to the lead once.
 

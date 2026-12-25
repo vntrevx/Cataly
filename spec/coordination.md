@@ -133,8 +133,9 @@ client) plus the lead's OMP session, and every record has one writer.
 
 14. Every logical target has one mailbox: the lead, and each lane key. A message has sender label, time, text, an
     optional stable identity, and a delivery state (pending, typed, in doubt).
-15. Sending: the daemon appends the message, then tries to deliver at once if the target's agent can read now
-    (idle, or finished its turn). Working, awaiting approval and error mean wait. A terminal session with no agent
+15. Sending: the daemon appends the message, then tries to deliver if the target takes input.
+    A working agent can accept another steer or follow-up before writing earlier transcript entries.
+    Open dialogs and paused goals wait. A terminal session with no agent
     in front never receives text (it would run as a shell command); the sender is told nobody can read it yet.
 16. When an agent turn ends (OMP's turn-end event), the daemon delivers that session's pending messages within
     1 s. No periodic flush is needed; the 5-minute sweep retries anything left.
@@ -143,8 +144,8 @@ client) plus the lead's OMP session, and every record has one writer.
     stays within 256 KiB including its delivery envelope; excess rows wait for later batches in the same order.
     Admission reserves the single-message envelope, including the sender. An older oversized row is attempted
     alone and ends as failed if the session refuses its size, rather than blocking later rows.
-18. On confirmed delivery the batch leaves the mailbox. Messages that arrived during delivery stay for the next
-    turn end.
+18. Writes to one mailbox are serialized. Receipt checks are per batch. Only the batch
+    confirmed by its own transcript entry leaves the mailbox as delivered.
 19. Once-only: a message with a stable identity is added to a mailbox only if no message with that identity is
     pending there or was delivered or confirmed there in the last 30 days. Identities used: reminder (lane run,
     round, number), stall alert (lane run, round), death notice (lane run), item question (item, ask or reminder),

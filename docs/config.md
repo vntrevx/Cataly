@@ -662,13 +662,15 @@ Starting and resuming Cataly. These limits are fixed, not settings:
   The old file stays on disk. **Earlier requests are not sent again.** A tool may have
   already done the work or posted an answer. Check first and send only what remains as a
   new message in the appropriate room.
+- You can send another instruction while OMP is working, even if the previous one has not
+  appeared in the transcript yet. Each is confirmed separately. Open questions, approvals
+  and paused goals still wait for your answer or a resume.
 - Messages wait, untouched, until the conversation is confirmed, and then go once. A message
   written to Cataly just before its OMP stopped is looked up in the whole conversation file.
   It is written again, once at most and under its original ID, only when the complete file proves
   it never arrived; a file that ends mid-entry or cannot be read proves nothing, so the message is
-  reported in doubt instead (`cataly chat inbox` lists it, and you decide). Your own messages from
-  Discord, Telegram or Slack are the exception: one in doubt is written once more under its
-  original ID, so it may reach Cataly twice but is never lost, and its room never waits for it.
+  reported in doubt instead (`cataly chat inbox` lists it). A missing receipt alone never
+  causes a replay, including for Discord, Telegram and Slack.
 - Cataly uses the `cataly` tool's ops `inbox` and `inbox.confirm` to review uncertain messages
   and confirm only those found in their original transcript. The shell's administrative commands
   stay restricted. `relay.recover` can reopen one room held for a legacy uncertainty or

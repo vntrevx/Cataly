@@ -804,10 +804,8 @@ fn steer_request_id_rejects_different_text() {
     hub.stop();
 }
 
-/// The incident of 2026-12-01: the lead writes to a lane deep in one long turn. The message goes
-/// as a steer (not a follow-up held to the turn's end), OMP takes it in at the turn's next tool
-/// boundary, and its entry confirms it while the turn still runs: nothing in doubt, no alert, no
-/// fence.
+/// OMP can queue two steers before the next tool boundary. Each has its own receipt;
+/// neither the first missing transcript entry nor the long turn holds back the second.
 #[test]
 fn a_message_to_a_lane_in_a_long_turn_is_steered_in_and_confirmed() {
     let (mut hub, work) = lane_hub("");
@@ -820,39 +818,38 @@ fn a_message_to_a_lane_in_a_long_turn_is_steered_in_and_confirmed() {
         (lane(&hub, "read", &json!({ "key": "ci-speed" })).unwrap()["status"] == "working")
             .then_some(())
     });
-    lane(
-        &hub,
-        "send",
-        &json!({ "key": "ci-speed", "text": "CI is green now, go on" }),
-    )
-    .unwrap();
-    let prompts = || std::fs::read_to_string(data(&hub).join("prompts")).unwrap_or_default();
-    hub.until(WAIT, || {
-        std::fs::read_to_string(&file)
-            .unwrap()
-            .contains("CI is green now, go on")
-            .then_some(())
-    });
-    let delivery = |hub: &TestHub| -> (String, String) {
-        recovery::db(hub)
-            .query_row(
-                "SELECT kind, state FROM deliveries WHERE target = 'ci-speed' \
-                 AND text LIKE '%CI is green now%'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .unwrap()
+    hub.fixture("omp", "no-boundary", Some(""));
+    let messages = ["CI is green now, go on", "Use the stable branch"];
+    for text in messages {
+        lane(&hub, "send", &json!({ "key": "ci-speed", "text": text })).unwrap();
+        hub.until(WAIT, || {
+            steering_commands(&hub)
+                .iter()
+                .any(|cmd| cmd["message"].as_str().unwrap().contains(text))
+                .then_some(())
+        });
+    }
+    let db = recovery::db(&hub);
+    let count = |state: &str| -> i64 {
+        db.query_row(
+            "SELECT count(*) FROM deliveries WHERE target = 'ci-speed' AND kind = 'steer' AND state = ?1",
+            [state],
+            |r| r.get(0),
+        )
+        .unwrap()
     };
-    hub.until(WAIT, || (delivery(&hub).1 == "delivered").then_some(()));
-    assert_eq!(delivery(&hub).0, "steer");
-    let sent: Vec<Value> = prompts()
-        .lines()
-        .map(|l| serde_json::from_str::<Value>(l).unwrap())
-        .filter(|l| l["message"].as_str().unwrap().contains("CI is green now"))
-        .collect();
-    assert_eq!(sent.len(), 1, "{sent:?}");
-    assert_eq!(sent[0]["type"], "steer");
-    assert!(sent[0]["message"].as_str().unwrap().starts_with("[cataly:"));
+    assert_eq!(count("sent"), 2);
+    hub.fixture("omp", "no-boundary", None);
+    hub.until(WAIT, || (count("delivered") == 2).then_some(()));
+    let transcript = std::fs::read_to_string(file).unwrap();
+    let sent = steering_commands(&hub);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    for (command, text) in sent.iter().zip(messages) {
+        let message = command["message"].as_str().unwrap();
+        assert!(message.starts_with("[cataly:") && message.contains(text));
+        assert_eq!(transcript.matches(text).count(), 1);
+    }
+    assert!(transcript.find(messages[0]).unwrap() < transcript.find(messages[1]).unwrap());
     // The turn still runs: the message reached it before its end.
     assert_eq!(
         lane(&hub, "read", &json!({ "key": "ci-speed" })).unwrap()["status"],
