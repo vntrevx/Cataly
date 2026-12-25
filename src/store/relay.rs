@@ -1978,15 +1978,15 @@ impl Reads {
             .optional()
     }
 
-    /// Only the original direct route can supply the text. The relay records its target
-    /// before delivery, so require the owner's confirmed inbox entry for that exact request.
+    /// The owner's own words, admission time and exact delivered envelope. The relay
+    /// records its target before delivery, so require the matching confirmed inbox entry.
     pub(crate) fn thread_owner_word(
         &self,
         relay: &str,
         room: &str,
         message: &str,
         key: &str,
-    ) -> rusqlite::Result<Option<(String, i64)>> {
+    ) -> rusqlite::Result<Option<(String, i64, String)>> {
         self.0
             .query_row(
                 "SELECT h.thread_owner_text, h.created_ms, r.digest, i.text FROM handoffs h \
@@ -2000,11 +2000,11 @@ impl Reads {
                 |r| {
                     // Retention can remove an inbox row before an open receipt. SQLite
                     // may reuse its ID; the receipt must still match the delivered envelope.
-                    let digest = inbox::prompt_digest("owner", &r.get::<_, String>(3)?);
-                    if digest != r.get::<_, String>(2)? {
+                    let envelope: String = r.get(3)?;
+                    if inbox::prompt_digest("owner", &envelope) != r.get::<_, String>(2)? {
                         return Ok(None);
                     }
-                    Ok(Some((r.get(0)?, r.get(1)?)))
+                    Ok(Some((r.get(0)?, r.get(1)?, envelope)))
                 },
             )
             .optional()
@@ -2797,6 +2797,12 @@ mod tests {
         };
         assert_eq!(get("1").as_deref(), Some("first"));
         assert_eq!(get("2"), None);
+        let origin = crate::hub::owner::request;
+        assert_eq!(
+            origin(&store, "[discord room/1]").await.unwrap(),
+            ("discord:room/1".into(), "body".into())
+        );
+        assert!(origin(&store, "discord:room/2").await.is_err());
         assert!(
             reads
                 .owner_word("discord", "room", "1", inbox::LEAD)
@@ -2825,6 +2831,7 @@ mod tests {
         store.maintain(now + KEEP_MS + 86_400_000).await.unwrap();
         assert_eq!(get("1"), None);
         assert!(reads.receipt("work", "1").unwrap().is_none());
+        assert!(origin(&store, "discord:room/1").await.is_err());
         let words = reads
             .0
             .query_row(

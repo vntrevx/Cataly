@@ -73,10 +73,8 @@ seven-day retention from confirmation and per-session receipt cap apply.
 Neither a channel named as a thread nor a category assignment
 qualifies. This grants no authority to the work session.
 
-- Close accepts the owner's decision despite unsent work or failing completion checks, and records
-  that decision without claiming the checks passed. Worktree preservation still applies.
-- A clean repository with no remote has nothing to send; uncommitted tracked changes still hold
-  a writing lane, not a look-only lane.
+- Close accepts the owner's decision despite failing completion checks and records that decision
+  without claiming the checks passed. Worktree preservation still applies.
 - Open bypasses lane/session counts and pressure holds on the owner's word, not identity, placement,
   file ownership or spending checks. Worker-offline queues reauthenticate the citation at start.
   Changed in 0.2.11: the owner's word bypasses the session or worker cap; there is no pressure hold.
@@ -90,7 +88,7 @@ qualifies. This grants no authority to the work session.
 ### Opening a lane (LANE-01, LANE-02, LANE-04, LANE-05, LANE-06, LANE-07)
 
 1. Only the lead session or the owner may open a lane. A lane session may not open, close or reopen other lanes.
-2. Inputs: key, title, brief (a file path or inline text), completion condition, and optionally messenger thread,
+2. Inputs: key, title, request, and optionally completion checks, messenger thread,
    working directory (default: configured default directory), model (required unless `[work]` sets a default), origin
    message ID, a new git worktree to create (path, branch, base), runtime (headless default, or tern), supervision
    ceilings (wall minutes, tokens, cost; empty means the configured default, an explicit "off" disables one), and
@@ -99,8 +97,7 @@ qualifies. This grants no authority to the work session.
 3. Key rule: 2 to 61 characters, lowercase letters, digits, dot, underscore and hyphen, starting with a letter or
    digit. The word "lead" is reserved. A key already used by any lane record (open or closed) or by a live queued
    launch is refused.
-4. The completion condition must parse as a list of machine-checkable signals (see the completion-signal area).
-   An unparseable or empty condition is refused at open time, never discovered at close time.
+4. Validate declared command and owner checks at open. Omitted `checks` and `[]` both mean no checks.
 5. The origin message ID, when given, must have the exact form of a Discord, Telegram or Slack message reference.
    Anything else is refused. It is metadata: it never proves delivery or completion.
 6. Ceilings must be finite and non-negative; anything else is refused. Removed in 0.2.11.
@@ -116,17 +113,12 @@ qualifies. This grants no authority to the work session.
     outcome, never the brief text.
 11. Every start (first open and each reopen) gets a fresh random run ID, stored on the lane record and passed to
     the lane process, so reports can be tied to the run that wrote them.
-12. Brief assembly: the daemon builds the text the lane receives as owner brief, then a fixed lane instruction
-    block, plus standing rules supplied by the lessons area. It stores this assembled text in its own state and
-    never writes to the owner's brief file. A brief file that is missing or unreadable refuses the open.
-13. The instruction block tells the lane: its key, thread and completion condition; where its brief is; that the
-    lead owns the thread's title and finished state; to keep to the recorded repository, branch and acceptance; to
-    ask the lead about missing or conflicting facts instead of inventing them; never to redeem coupons, spend or buy
-    credits, enable overage or change account, provider or model to evade limits; to relay an explicit
-    model selection from the owner to the hub and to stop and report when a quota is reached;
-    how to report and claim completion through the extension's tools; its ceilings; and the git identity to use
-    per repository when one is configured. It must not contain secrets or channel/user IDs beyond the thread
-    reference. Changed in 0.2.11: no ceilings or git identity in the block.
+12. Use the supplied request or the text of a verified source message. A request file is read
+    without modifying it; a missing or unreadable file refuses the open.
+13. The kickoff supplies the work request and session facts, including any declared checks.
+    Role guidance covers behaviour, including stopping and reporting at quota rather than
+    spending, enabling overage or changing account, provider or model to evade a limit.
+    Tool schemas describe report and submission arguments.
 14. Model rule: the model must be one exact provider/model pair, optionally with one of OMP's thinking-level
     suffixes. Aliases, lists and wildcards are refused before any process starts.
 15. A headless lane uses the lead's start rule (a 60 s attempt, one notice at 15 s, exact-session retries
@@ -299,19 +291,12 @@ qualifies. This grants no authority to the work session.
 
 ### Completion claim and close (LANE-21, LANE-22, LANE-23, LANE-24)
 
-53. Only the lane itself (through the extension tool) or the lead may claim completion. A claim needs evidence text
-    (report ID and shareable receipts; local paths are masked as in a thread post). It is allowed from running and
-    rejected, and refused while a close is in progress.
-54. On a claim the daemon records the claimed state with the evidence, tells the lead once, and tells the lane that it
-    will close automatically at a stated UTC time unless the lead objects, and that it must stay idle.
-55. The lead may object with one or more reasons. The lane goes to rejected and is told the reasons and to claim again
-    after fixing them. An objection after the close intent is recorded is refused.
-56. When the objection window (default 5 minutes after the claim) passes with no objection, the daemon settles the
-    claim. Before closing it checks, in order: no unsent work when required (60); every completion signal
-    reads back live now; no undelivered accepted messages. Unsent work or a failing signal turns into an automatic
-    objection naming the reasons. Undelivered messages or a busy lane postpone the settle; it is retried every 30 s.
-57. A lead close runs exactly the same checks, without the window. It may attach a lesson (rule plus evidence) that
-    is handed to the lessons area only after a successful close. Removed in 0.2.11: the close lesson.
+53. A submission is refused while a close is in progress. Mask local paths as in a thread post.
+54. On submission, evaluate declared checks. Interrupted proof is not a successful submission.
+55. Failed proof returns to the same session. A declared owner check waits for the owner's decision.
+56. Successful submission needs no objection period. A busy session or undelivered accepted messages
+    postpone closure.
+57. A lead close respects declared checks unless the owner explicitly overrides them.
 58. Close commit: confirm the session is idle with no open dialog and matches the record, then record the close intent
     (note, check results, identity including process start time) in the lane record. From then on no claim,
     objection or message changes the decision. Then ask OMP to shut the session down, wait up to 30 s for the process
@@ -320,11 +305,8 @@ qualifies. This grants no authority to the work session.
 59. After the process is gone: run the thread-finished hook (42), ask the supervision area to record cost (failure
     noted, never blocking), remove worktrees (61), and write the receipt: completed, signal results, note, and one
     line per cleanup step. Then report the close to the lead.
-60. Unsent work: for each owned worktree (or, if none, the working directory when it is a git checkout), tracked
-    uncommitted changes or commits on no remote count. Untracked files do not. Git state that cannot be read counts
-    as unsent work. Git commands run with inherited git override variables removed and the C locale.
-    An explicitly look-only lane skips this implicit Git check at submission, settlement and lead close.
-    Empty workspace identity, declared checks, message delivery and worktree preservation (61) still apply.
+60. No implicit Git check blocks submission or close. Unsent changes protect the worktree from
+    deletion (61). Verify an empty workspace's identity and contents before removing it.
 61. Worktree ownership: worktrees created at open, plus worktrees the lane registers through the extension. (The old
     name-prefix guess is a fallback only for lanes migrated without a list; see questions.) Removal has one boundary:
     it needs a durable close intent (or the rollback of a fresh attempt's own unused allocation), the writer proven
@@ -397,7 +379,7 @@ qualifies. This grants no authority to the work session.
     journals may resume only when no attempt ownership was recorded and a fresh lease check proves the saved
     session free; recorded unknown ownership holds instead.
 71. On demand the lead can ask for a drift report: lanes whose session is gone, lanes whose live session ID differs
-    from the record, tern blocks running OMP that belong to no lane, and lanes with an empty completion condition.
+    from the record, and tern blocks running OMP that belong to no lane.
     The report changes nothing.
 
 ### Per-lane shell command rules (LANE-30)
@@ -475,6 +457,8 @@ qualifies. This grants no authority to the work session.
 
 ## Naming correspondence in 0.2.11
 
-A lane is now a **work session**, and the lead is **Cataly**. Configure work sessions under `[work]`. Current ops include `work.open`, `work.send`, `work.status`, `work.stop`, `work.close`, and `work.reopen`. Supply task context with `request` or `request_file`.
+A lane is now a **work session**, and the lead is **Cataly**. Configure work sessions under `[work]`.
+`work.open` can use a `request` or a verified `origin` or `thread_from`, including a message
+handed directly to a Discord work thread. The command line also accepts `request_file`.
 
 See the [0.2.11 naming guide](../docs/config.md#names-in-0211) for current names and compatibility.

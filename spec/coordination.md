@@ -320,6 +320,9 @@ client) plus the lead's OMP session, and every record has one writer.
 
 ## Naming correspondence in 0.2.11
 
-A **work session** is what this spec calls a lane. Cataly is the assistant formerly called the lead. Cataly writes no briefing: a work session starts from the owner's own message (`origin` or `thread_from`) and at most one line of Cataly's (`note`); `request` stays only for the owner's own command line and, for one version, older callers. Use `work.*` for current work-session operations.
+A **work session** is what this spec calls a lane. Cataly is the assistant formerly called the lead.
+`work.open` takes a `request` or a verified owner message (`origin` or `thread_from`), including
+one handed directly to a Discord work thread. `work.subagents` reads the roster by `key` alone.
+Neither operation grants permission for a separate owner action.
 
 See the [0.2.11 naming guide](../docs/config.md#names-in-0211) for current names and compatibility.

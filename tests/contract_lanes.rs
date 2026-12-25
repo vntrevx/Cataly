@@ -933,10 +933,7 @@ fn stock_lane_switches_its_own_model_on_a_direct_owner_thread_request() {
     assert_eq!(next["model"], "secondary");
     assert!(carries(&next, request));
     wait_for_idle_lane(&l, KEY);
-    let mut roster = json!({"op":"work.subagents", "key":KEY});
-    let missing = lead_call(&l, &roster);
-    assert!(missing.contains("owner"), "{missing}");
-    roster["message"] = format!("discord:{THREAD}/{}", ID + 1).into();
+    let roster = json!({"op":"work.subagents", "key":KEY});
     assert_eq!(lead_call(&l, &roster).trim(), "[]");
     assert!(l.hub.stop().success());
 }

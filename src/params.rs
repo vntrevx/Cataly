@@ -372,12 +372,12 @@ params! {
     SINCE: "since", Type::Text, "ISO instant the digest starts at", [Lead], false;
     /// The work session's key.
     KEY: "key", Type::Text, "the work session's key (omit in its own thread); decision.open and decision.close: the decision's key", [Lead, Lane], false;
-    /// The request, from callers before 0.2.11.
-    REQUEST: "request", Type::Text, "deprecated for one version: give origin instead", [Lead], false;
-    /// A request file, from callers before 0.2.11.
-    REQUEST_FILE: "request_file", Type::Text, "deprecated for one version: give origin instead", [Lead], false;
-    /// The completion signals.
-    CHECKS: "checks", Type::Each(&Type::Object(CHECK_FIELDS)), "the completion signals: a non-empty list", [Lead], false;
+    /// A direct work request.
+    REQUEST: "request", Type::Text, "work.open: start with this brief", [Lead], false;
+    /// A file containing a direct work request.
+    REQUEST_FILE: "request_file", Type::Text, "work.open: absolute path to the brief instead of request", [Lead], false;
+    /// Optional completion signals.
+    CHECKS: "checks", Type::Each(&Type::Object(CHECK_FIELDS)), "requested command or owner checks; omit or give [] for none", [Lead], false;
     /// Where the work session starts from.
     THREAD_FROM: "thread_from", Type::Text, "discord:<room>/<message>: the message the work session starts from", [Lead], false;
     /// The first line in a new thread.
@@ -389,7 +389,7 @@ params! {
     /// Whether to interrupt the current turn for a requested model change.
     IMMEDIATE: "immediate", Type::Flag, "work.model or model: true only for the owner's explicit request to interrupt and switch now; omit for next turn or future conditions", [Lead, Lane], false;
     /// The owner's message a work session comes from; its words start the session.
-    ORIGIN: "origin", Type::Text, "the owner's Discord, Telegram or Slack message the work comes from: his words start the session", [Lead], false;
+    ORIGIN: "origin", Type::Text, "work.open: use this delivered owner message instead of a direct request", [Lead], false;
     /// A read-only work session.
     LOOK_ONLY: "look_only", Type::Flag, "read only: no edits and no pushes", [Lead], false;
     /// A worktree.

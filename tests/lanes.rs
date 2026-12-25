@@ -5220,15 +5220,27 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
     // opens a second lane with a thread of its own (Discord nests no threads, so it sits beside
     // the first in the channel).
     let split = 800_000_000_000_000_103u64;
-    fake.say(FakeDiscord::message(
-        &thread_a,
-        split,
-        OWNER,
-        "do the session check in a new thread",
-    ));
+    let request = format!(
+        "do the session check in a new thread\n{}\nInclude the logout timeout.",
+        "Check both contexts. ".repeat(26)
+    );
+    fake.say(FakeDiscord::message(&thread_a, split, OWNER, &request));
+    let source = format!("discord:{thread_a}/{split}");
+    let db = recovery::db(&hub);
+    let message = split.to_string();
     hub.until(WAIT, || {
-        holds(&a["session_file"], "do the session check in a new thread").then_some(())
+        db.query_row(
+            "SELECT 1 FROM handoffs h
+             JOIN receipts r ON r.target=h.target AND r.request_id=h.request_id
+             JOIN inbox i ON i.id=r.inbox_id
+             WHERE h.target='login-fix' AND h.relay='discord' AND h.message=?1
+             AND h.state IN ('handed','delivered') AND i.state='delivered'",
+            [&message],
+            |_| Ok(()),
+        )
+        .ok()
     });
+    assert!(holds(&a["session_file"], "Include the logout timeout."));
     assert!(!holds(&lead_file, "do the session check"));
     lb.lane_tool(
         "r2",
@@ -5238,15 +5250,31 @@ fn the_lead_delegates_to_a_lane_in_a_thread_and_a_split_opens_another() {
     );
     let wt_b = work.join("wt-b");
     let open_b = json!({
-        "op": "lane.open", "key": "session-check", "title": "Check sessions",
-        "brief": "Check sessions.", "checks": [{ "kind": "command", "argv": ["true"] }],
-        "thread_from": format!("discord:{thread_a}/{split}"),
+        "op": "work.open", "key": "session-check", "title": "Check sessions",
+        "checks": [{ "kind": "command", "argv": ["true"] }],
+        "thread_from": source,
         "kickoff": "Checking sessions; done when the check true passes.",
         "cwd": repo, "worktree": { "path": wt_b, "branch": "lane-b", "base": "HEAD" },
     });
     let (text, err) = lead_tool(&mut b, &s, "l2", open_b);
     assert!(!err && text.contains("started"), "{text}");
     let bb = record(&hub, "session-check");
+    assert_eq!(stored_record(&hub, "session-check")["origin"], source);
+    let prompt = first_prompt(&hub, &bb["session_file"]);
+    assert!(
+        prompt.contains("do the session check in a new thread"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("Include the logout timeout."), "{prompt}");
+    // A source handed to the first lane is not authority over its sibling.
+    let (why, refused) = lead_tool(
+        &mut b,
+        &s,
+        "wrong-stop",
+        json!({"op":"work.stop", "key":"session-check", "message":source}),
+    );
+    assert!(refused && why.contains("owner message"), "{why}");
+    assert_eq!(record(&hub, "session-check")["live"], true);
     let thread_b = bb["thread"]
         .as_str()
         .unwrap()
@@ -5313,13 +5341,12 @@ fn first_prompt(hub: &TestHub, file: &Value) -> String {
                     .as_str()
                     .map(str::to_string)
             })
-            .filter(|t| t.contains("Work session instructions"))
     })
 }
 
 /// Cataly writes no request: `work.open` names the owner's message, and the work session starts
 /// from its text as Cataly received it, without Cataly's answer instructions, plus Cataly's one-line
-/// note. Without an owner message to start from, or naming one that is not his, nothing opens.
+/// note. With neither a request nor a verified source, nothing opens.
 #[test]
 fn a_work_session_starts_from_the_owners_own_words() {
     let fake = FakeDiscord::start();
@@ -5361,7 +5388,10 @@ fn a_work_session_starts_from_the_owners_own_words() {
         input
     };
     let (text, err) = lead_tool(&mut b, &s, "o1", open("no-words", json!({})));
-    assert!(err && text.contains("give origin"), "{text}");
+    assert!(
+        err && text.contains("request, origin or thread_from"),
+        "{text}"
+    );
     let bot = FakeDiscord::message(CH, 800_000_000_000_000_122, support::discord::BOT, "hi");
     fake.say(bot);
     let (text, err) = lead_tool(

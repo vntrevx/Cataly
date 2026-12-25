@@ -1,6 +1,7 @@
 //! The owner's word (plan §7, DESIGN 9.1): an op that acts with the owner's authority names the
 //! owner message that asked for it. Only a real hand-off through the relay's owner gate proves it.
-//! The lead may also cite a work session's direct thread hand-off for its lifecycle controls.
+//! The lead may also use a direct work-thread hand-off as a new session's request or cite
+//! it for lifecycle controls on the receiving session.
 //! The work session itself can cite only its own direct thread hand-off, never the lead's.
 //! A non-owner's message, a quote, a forward or an attachment alone is not the owner's word.
 //!
@@ -125,7 +126,7 @@ pub(crate) fn citation(input: &Value) -> Result<(&str, &str, &str), String> {
 /// The owner's word the op's `message` names, or why there is none.
 pub(crate) async fn word(store: &Store, input: &Value) -> Result<Word, String> {
     let named = p::MESSAGE.text(input).ok_or(CITE)?;
-    word_at(store, named, CITE, Recipient::Lead).await
+    word_at(store, named, Recipient::Lead).await
 }
 
 /// The lead may act on the owner's request in this work session's own thread.
@@ -135,13 +136,13 @@ pub(crate) async fn lifecycle_word(
     key: &str,
 ) -> Result<Word, String> {
     let named = p::MESSAGE.text(input).ok_or(CITE)?;
-    word_at(store, named, CITE, Recipient::LeadOrThread(key.into())).await
+    word_at(store, named, Recipient::LeadOrThread(key.into())).await
 }
 
 /// A work session cannot borrow a request handed to the lead, even in the same room.
 pub(crate) async fn thread_word(store: &Store, input: &Value, key: &str) -> Result<Word, String> {
     let named = p::MESSAGE.text(input).ok_or(CITE)?;
-    word_at(store, named, CITE, Recipient::Thread(key.into())).await
+    word_at(store, named, Recipient::Thread(key.into())).await
 }
 
 /// An explicit instruction, not an edit, quote, formatted example, or legacy hand-off.
@@ -190,14 +191,25 @@ enum Recipient {
     Thread(String),
 }
 
-/// The owner's word `named` cites; `cite` says what to send when `named` is no message reference.
-async fn word_at(
-    store: &Store,
-    named: &str,
-    cite: &str,
-    recipient: Recipient,
-) -> Result<Word, String> {
-    let (relay, room, message) = cited(named).ok_or(cite)?;
+fn lead_word(
+    reads: &crate::store::Reads,
+    relay: &str,
+    room: &str,
+    message: &str,
+) -> rusqlite::Result<Option<(String, i64)>> {
+    // Slack also hands the lead allowlisted participants' messages. An
+    // owed reply there proves conversation, not owner authority.
+    if relay == "slack" {
+        return Ok(reads
+            .original_owner_word(relay, room, message)?
+            .map(|(text, _, admitted)| (text, admitted)));
+    }
+    reads.owner_word(relay, room, message, crate::host::inbox::LEAD)
+}
+
+/// The owner's word `named` cites for a specific recipient.
+async fn word_at(store: &Store, named: &str, recipient: Recipient) -> Result<Word, String> {
+    let (relay, room, message) = cited(named).ok_or(CITE)?;
     let (relay, room, message) = (relay.to_string(), room.to_string(), message.to_string());
     let missing = match &recipient {
         Recipient::Lead => {
@@ -216,17 +228,11 @@ async fn word_at(
         let (relay, room, message) = (relay.clone(), room.clone(), message.clone());
         store
             .read(move |r| {
-                let lead = || {
-                    // Slack also hands the lead allowlisted participants' messages. An
-                    // owed reply there proves conversation, not owner authority.
-                    if relay == "slack" {
-                        return Ok(r
-                            .original_owner_word(&relay, &room, &message)?
-                            .map(|(text, _, admitted)| (text, admitted)));
-                    }
-                    r.owner_word(&relay, &room, &message, crate::host::inbox::LEAD)
+                let lead = || lead_word(r, &relay, &room, &message);
+                let thread = |key: &str| {
+                    r.thread_owner_word(&relay, &room, &message, key)
+                        .map(|proof| proof.map(|(text, admitted, _)| (text, admitted)))
                 };
-                let thread = |key: &str| r.thread_owner_word(&relay, &room, &message, key);
                 match recipient {
                     Recipient::Lead => lead(),
                     Recipient::Thread(key) => thread(&key),
@@ -255,33 +261,58 @@ async fn word_at(
     })
 }
 
-/// The owner's request `named` cites, as `<relay>:<room>/<message>` and as it was handed to the
-/// lead: his words, the attachments as data and the context lines, without the lead's own answer
-/// instructions. Once that hand-off is no longer kept, his words as the owed reply holds them (the
-/// first 500 UTF-16 units).
+/// A new work session receives the original envelope, not authority over the session
+/// that received it. Only a lead hand-off can outlive its inbox text as an owed reply.
 pub(crate) async fn request(store: &Store, named: &str) -> Result<(String, String), String> {
     const CITE_ORIGIN: &str = "origin: the owner's message the work comes from, as you received \
                                it (discord:<room>/<message> or [discord <room>/<message>])";
-    let word = word_at(store, named, CITE_ORIGIN, Recipient::Lead).await?;
-    let request_id = format!("{}:{}:{}", word.relay, word.room, word.message);
-    let handed = store
-        .read(move |r| r.received_text(crate::host::inbox::LEAD, &request_id))
+    let (relay, room, message) = cited(named).ok_or(CITE_ORIGIN)?;
+    let tag = format!("{relay}:{room}/{message}");
+    let (relay, room, message) = (relay.to_string(), room.to_string(), message.to_string());
+    let proof = store
+        .read(move |r| {
+            let Some(hand) = r.handoff(&relay, &room, &message)? else {
+                return Ok(None);
+            };
+            if hand.target != crate::host::inbox::LEAD {
+                return Ok(r
+                    .thread_owner_word(&relay, &room, &message, &hand.target)?
+                    .map(|(words, _, envelope)| (words, Some(envelope))));
+            }
+            let Some((words, _)) = lead_word(r, &relay, &room, &message)? else {
+                return Ok(None);
+            };
+            Ok(Some((
+                words,
+                r.received_text(&hand.target, &hand.request_id)?,
+            )))
+        })
         .await
         .map_err(|e| e.to_string())?;
-    let text = if let Some(text) = handed {
-        text.lines()
+    let (words, handed) = proof.ok_or_else(|| {
+        format!("{named} is not an owner message handed to the lead or delivered directly to a work session in its own thread")
+    })?;
+    if words.trim().is_empty() {
+        return Err(format!(
+            "{named} holds no words of the owner's own (a forward or attachment is data)."
+        ));
+    }
+    let text = match handed {
+        Some(text) if text.contains("[answer] ") => text
+            .lines()
             .filter(|l| !l.starts_with("[answer] "))
             .collect::<Vec<_>>()
-            .join("\n")
-    } else {
-        let quoted: Vec<String> = word.text.lines().map(|l| format!("> {l}")).collect();
-        format!(
-            "[{}] request from the owner (authenticated)\nThe owner wrote:\n{}",
-            word.tag(),
-            quoted.join("\n")
-        )
+            .join("\n"),
+        Some(text) => text,
+        None => {
+            let quoted: Vec<String> = words.lines().map(|l| format!("> {l}")).collect();
+            format!(
+                "[{tag}] request from the owner (authenticated)\nThe owner wrote:\n{}",
+                quoted.join("\n")
+            )
+        }
     };
-    Ok((word.tag(), text))
+    Ok((tag, text))
 }
 
 /// Spends `word` on `what` once: the same owner message never runs it a second time.
@@ -1092,6 +1123,14 @@ mod tests {
         let participant = cite("slack:C1/1.0");
         let owner = cite("slack:C1/2.0");
         assert!(word(&store, &participant).await.is_err());
+        assert!(request(&store, "slack:C1/1.0").await.is_err());
+        assert!(
+            request(&store, "slack:C1/2.0")
+                .await
+                .unwrap()
+                .1
+                .contains("list the subagents")
+        );
         assert!(lifecycle_word(&store, &participant, "w-3").await.is_err());
         let authorized = lifecycle_word(&store, &owner, "w-3").await.unwrap();
         assert_eq!(authorized.text, "list the subagents");

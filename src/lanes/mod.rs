@@ -923,13 +923,7 @@ impl<R: Runtime> Lanes<R> {
                 .await?,
             ),
             "read" => self.read(key()?, p::COUNT.uint(input)),
-            "subagents" => {
-                let key = key()?;
-                if caller == Caller::Lead {
-                    crate::hub::owner::lifecycle_word(&self.env.store, input, key).await?;
-                }
-                self.subagents(key).await
-            }
+            "subagents" => self.subagents(key()?).await,
             "interrupt" => {
                 let key = key()?;
                 let _turn = self.turn(key).await?;
@@ -1311,12 +1305,9 @@ impl<R: Runtime> Lanes<R> {
             .map(Some)
     }
 
-    /// The work's words are the owner's (no brief from Cataly): `origin`, else `thread_from`,
-    /// names his message, and its text as handed over goes into `stored` as the request, with
-    /// Cataly's optional one-line `note`. A request of Cataly's own stays accepted for one version.
+    /// A direct request needs no citation. Otherwise copy the verified message into the request.
     async fn owner_words(
         &self,
-        caller: &Caller,
         input: &Value,
         thread_from: Option<&str>,
         note: Option<&str>,
@@ -1329,14 +1320,12 @@ impl<R: Runtime> Lanes<R> {
             if note.is_some() {
                 return Err("note goes with origin: the owner's words start the session".into());
             }
-            if *caller == Caller::Lead {
-                p::deprecated(p::REQUEST.name(), p::ORIGIN.name());
-            }
             return Ok(());
         }
-        let source = p::ORIGIN.text(input).or(thread_from).ok_or(
-            "give origin: the owner's message the work comes from; his words start the work session",
-        )?;
+        let source = p::ORIGIN
+            .text(input)
+            .or(thread_from)
+            .ok_or("give request, origin or thread_from to start a work session")?;
         let (tag, mut text) = crate::hub::owner::request(&self.env.store, source).await?;
         if let Some(note) = note {
             let _ = write!(text, "\n\nCataly's note: {note}");
@@ -1404,7 +1393,7 @@ impl<R: Runtime> Lanes<R> {
             }
         }
         if let Err(e) = self
-            .owner_words(caller, input, thread_from, note.as_deref(), &mut stored)
+            .owner_words(input, thread_from, note.as_deref(), &mut stored)
             .await
         {
             return Err(stop(errors, e));
