@@ -162,6 +162,18 @@ fn assert_private_until_requested(
     session: &Value,
 ) {
     let unrelated = reply(fake, hub, CH, "how is the review going?");
+    let conditional = reply(
+        fake,
+        hub,
+        CH,
+        "괜찮으면 지침 수정안 여기서 한번 보여줄 수 있어?",
+    );
+    let elsewhere = reply(
+        fake,
+        hub,
+        CH,
+        "Would you mind posting the guidance in another room?",
+    );
     let qualified = reply(
         fake,
         hub,
@@ -175,6 +187,8 @@ fn assert_private_until_requested(
     hub.until(WAIT, || handed(hub, id).then_some(()));
     for (i, (field, value, why)) in [
         ("message", json!(unrelated), "show guidance here"),
+        ("message", json!(conditional), "show guidance here"),
+        ("message", json!(elsewhere), "show guidance here"),
         ("message", json!(qualified), "show guidance here"),
         ("message", json!(said.forward), "original, unedited"),
         (
@@ -193,12 +207,13 @@ fn assert_private_until_requested(
         bad[field] = value;
         let (answer, err) = lead_tool(bridge, session, &format!("bad-{i}"), bad);
         assert!(err && answer.contains(why), "{answer}");
+        assert!(!TEXT.iter().any(|t| answer.contains(t)), "{answer}");
     }
-    assert!(
-        fake.bot_messages(CH)
-            .iter()
-            .all(|m| !m["content"].as_str().unwrap().contains("approve guidance "))
-    );
+    for message in fake.bot_messages(CH) {
+        let text = message["content"].as_str().unwrap();
+        assert!(!text.contains("approve guidance "));
+        assert!(!TEXT.iter().any(|t| text.contains(t)), "{text}");
+    }
 }
 
 #[test]
@@ -210,7 +225,7 @@ fn rejected_writes_leave_the_exact_selection_available() {
         &fake,
         &hub,
         superkit_message_base(),
-        "여기서 지침 보여주세요!",
+        "이 채널에 지침 변경안을 올려주실 수 있을까요?",
     );
     let (review, err) = lead_tool(&mut b, &s, "review", json!({ "op": "guidance.review" }));
     assert!(!err, "{review}");
@@ -293,7 +308,12 @@ fn only_the_later_approval_in_the_posted_room_selects_a_live_proposal_once() {
     let (mut b, meta) = lead_bridge(&hub);
     let s = &meta["session"];
     let base = superkit_message_base();
-    let said = owner_says(&fake, &hub, base, "Please show guidance here.");
+    let said = owner_says(
+        &fake,
+        &hub,
+        base,
+        "Would you mind posting the proposed guidance edits in this channel, please?",
+    );
     let mut n = 0;
     let mut call = |input: Value| {
         n += 1;
@@ -343,6 +363,7 @@ fn only_the_later_approval_in_the_posted_room_selects_a_live_proposal_once() {
     let (why, err) = call(apply(&other_room));
     assert!(err && why.contains("no current"), "{why}");
     for text in [
+        "yes".into(),
         format!("> {other} 1"),
         format!("{other} 1 unless the owner objects"),
         format!("{other} 1,2"),

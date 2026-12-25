@@ -227,12 +227,13 @@ operator who configures the daemon (in practice the same person).
 ### Routing (DISC-IN-13, DISC-IN-14, DISC-IN-16, DISC-IN-19)
 
 40. Each owner message goes through these steps in order and stops at the first that takes it:
-    (a) a reply to an open question, or a plain-text answer that is neither a local command nor
+    (a) a file-free reply to an open question, or a plain offered choice that is neither a local command nor
     a configured stop word; (a2) the lead session, when the message replies to a message bound to an open lead
     question, or is the reply recorded as that question's answer (EVR req. 37); (b) the session that owns this conversation; (c) the lead session.
 41. A conversation is owned by a thread session when exactly one open session record names that
-    conversation, and no other open record shares its session. If two records claim it, the
-    message is held, not sent to the lead. A reply to a lead question is the lead's even in an
+    conversation, and no other open record shares its session. With multiple claimants, leave
+    input queued in order and decide the recipient again on the next pass. No failed hand-off
+    or permanent room hold is created. A reply to a lead question is the lead's even in an
     owned conversation (item 40 (a2)). With `[lead] lane_threads = "lead"` no conversation is
     owned: step (b) is skipped, nothing is held for two claimants, and the lead gets the message
     with one line naming the lane (or the claimants) whose thread it is (a reply taken at (a2)

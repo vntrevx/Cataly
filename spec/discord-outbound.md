@@ -439,10 +439,10 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     asks the owner to try again only if the question is still open. An already-acknowledged replay
     is not a new answer or a reason to post a correction. Anyone else gets an ephemeral refusal. While
     one accepted press is being acknowledged, further answers by button are ignored.
-70. Text answers: the owner replies (Discord reply) to the question message with a value or a JSON map
-    of field name to value. If the form accepts plain text, an ordinary owner message in the same
-    channel also counts, but only if exactly one such question is open in that channel and the
-    message is newer than the question; if two are open, the message goes to normal intake.
+70. Free text requires a direct, file-free Discord reply to the question or part. A message
+    with attachments goes to ordinary intake with its caption, even in reply to a question.
+    A plain message can supply an unambiguous offered choice or confirmation only if exactly
+    one eligible question is open in that channel and the message is newer than the question.
     A standalone local command or configured stop word is not an implicit text answer. An
     explicit reply to the question can still supply that text.
 71. Intake hands matching owner messages to the open question before any other routing and does not

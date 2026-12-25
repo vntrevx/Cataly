@@ -135,14 +135,14 @@ fn citation(db: &Connection, id: i64, source: Source, same: bool, input: &mut Va
     }
 }
 
-fn thread_route(run_id: &str, seq: i64, text: &str) -> RelayWrite {
+fn thread_route(key: &str, room: &str, run_id: &str, seq: i64, text: &str) -> RelayWrite {
     RelayWrite::Handed {
         relay: "discord".into(),
-        room: "room".into(),
+        room: room.into(),
         message: seq.to_string(),
         seq,
-        target: "registration".into(),
-        request_id: format!("discord:room:{seq}"),
+        target: key.into(),
+        request_id: format!("discord:{room}:{seq}"),
         digest: "d".into(),
         words: Some(OwnerWords::Thread {
             text: text.into(),
@@ -151,15 +151,146 @@ fn thread_route(run_id: &str, seq: i64, text: &str) -> RelayWrite {
     }
 }
 
-fn thread_input(seq: i64, text: &str) -> Message {
+fn thread_input(room: &str, seq: i64, text: &str) -> Message {
+    let tag = crate::relay::pipeline::tag("discord", room, &seq.to_string());
     Message {
         sender: "owner".into(),
-        text: text.into(),
+        text: format!(
+            "{tag} request from the owner (authenticated), room {room}\nThe owner wrote:\n> {text}"
+        ),
         urgent: true,
         owner: true,
         identity: None,
-        request_id: Some(format!("discord:room:{seq}")),
+        request_id: Some(format!("discord:{room}:{seq}")),
     }
+}
+
+fn thread_env<R: Runtime>(lanes: &mut Arc<Lanes<R>>) -> &mut Env<R> {
+    let env = &mut Arc::get_mut(lanes).unwrap().env;
+    env.threads = Arc::new(crate::relay::discord::threads::DiscordThreads::new(
+        env.config.clone(),
+        Arc::new(|_| Err("Discord is not configured".into())),
+    ));
+    env
+}
+
+fn assert_single_prompt(fake: &crate::host::testing::Fake, expected: &str, excluded: &str) {
+    let prompts = fake.seen("prompt");
+    let [prompt] = prompts.as_slice() else {
+        panic!("expected one prompt, got {prompts:?}");
+    };
+    let text = prompt["message"].as_str().unwrap();
+    assert!(text.contains(expected));
+    assert!(!text.contains(excluded));
+}
+
+#[tokio::test]
+async fn a_paused_claimed_lane_resumes_without_holding_up_the_next_room() {
+    use crate::host::testing::{Fake, spec};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (store, _writer, dir) = crate::store::tests::open_temp("thread-paused");
+    let (mut lanes, mut rec) = tests::registration_lane(store.clone(), &dir).await;
+    let env = thread_env(&mut lanes);
+    let resumed = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&resumed);
+    env.events = Arc::new(move |event| {
+        if event.kind == EventKind::LaneAlert
+            && event
+                .values
+                .iter()
+                .any(|(k, v)| *k == "what" && v == "goal resumed")
+        {
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+
+    let paused = Fake::start();
+    paused.set(|s| s.goal = Some("paused"));
+    let (session, _) = paused.bind(spec("handle", None)).await.unwrap();
+    let (_, rev) = lanes.load(&rec.key).await.unwrap();
+    rec.session_id = Some(paused.session_id());
+    rec.thread = Some("discord:room".into());
+    lanes.save(&rec, Some(rev), None).await.unwrap();
+    lanes
+        .live_map()
+        .insert(rec.key.clone(), Arc::clone(&session));
+    lanes.submit(&rec.key, None, None).await.unwrap();
+    let mut watch = std::pin::pin!(Arc::clone(&lanes).watch(
+        rec.key.clone(),
+        Arc::clone(&session),
+        session.binding_events().unwrap(),
+        lanes.inboxes.gate(&rec.key),
+    ));
+
+    let ready = Fake::start();
+    ready.set(|s| s.session_id = "0b9e7c1a-1111-4222-8333-444455557777".into());
+    let (other_session, _) = ready.bind(spec("other", None)).await.unwrap();
+    let mut other = rec.clone();
+    other.key = "other".into();
+    other.run_id = "other-run".into();
+    other.handle = Some("other".into());
+    other.session_id = Some(ready.session_id());
+    other.thread = Some("discord:next".into());
+    lanes
+        .save(&other, None, Some("opened".into()))
+        .await
+        .unwrap();
+    lanes.live_map().insert(other.key.clone(), other_session);
+
+    // The relay drains rooms serially. Both hand-offs must return before proof lets go.
+    let turn = lanes.turn(&rec.key).await.unwrap();
+    let limit = Duration::from_secs(5);
+    let first = "use the first design";
+    let second = "review the second design";
+    tokio::time::timeout(limit, async {
+        for (lane, room, seq, text) in [(&rec, "room", 1, first), (&other, "next", 2, second)] {
+            let route = thread_route(&lane.key, room, &lane.run_id, seq, text);
+            assert_eq!(store.relay(route).await.unwrap(), RelayDone::Done);
+            let receipt = lanes
+                .hand_off(&lane.key, thread_input(room, seq, text))
+                .await
+                .unwrap();
+            assert_eq!(receipt.state, ReceiptState::Waiting);
+        }
+    })
+    .await
+    .unwrap();
+    let receipt = || lanes.receipt(&rec.key, "discord:room:1");
+    assert_eq!(
+        receipt().await.unwrap().unwrap().state,
+        ReceiptState::Waiting
+    );
+    assert_single_prompt(&ready, second, first);
+
+    // No event or oversight pass is needed, even after an ordinary action would time out.
+    tokio::time::pause();
+    assert!(
+        tokio::time::timeout(TURN_WAIT * 2, &mut watch)
+            .await
+            .is_err()
+    );
+    tokio::time::resume();
+    assert_eq!(paused.seen("prompt").len(), 0);
+    drop(turn);
+    tokio::select! {
+        () = &mut watch => panic!("watch ended before delivery"),
+        result = tokio::time::timeout(limit, lanes.answered.notified()) => result.unwrap(),
+    }
+    assert_eq!(
+        receipt().await.unwrap().unwrap().state,
+        ReceiptState::Delivered
+    );
+    assert_single_prompt(&paused, first, second);
+    assert_eq!(
+        paused
+            .seen("goal")
+            .iter()
+            .filter(|g| g["op"] == "resume")
+            .count(),
+        1
+    );
+    assert_eq!(resumed.load(Ordering::Relaxed), 1);
 }
 
 #[tokio::test]
@@ -170,11 +301,7 @@ async fn thread_handoff_and_ordinary_close_have_one_winner() {
     for close_first in [false, true] {
         let (store, _writer, dir) = crate::store::tests::open_temp("thread-close");
         let (mut lanes, mut rec) = tests::registration_lane(store.clone(), &dir).await;
-        let env = &mut Arc::get_mut(&mut lanes).unwrap().env;
-        env.threads = Arc::new(crate::relay::discord::threads::DiscordThreads::new(
-            env.config.clone(),
-            Arc::new(|_| Err("Discord is not configured".into())),
-        ));
+        thread_env(&mut lanes);
         let fake = Fake::start();
         let (session, _) = fake.bind(spec("handle", None)).await.unwrap();
         let key = rec.key.clone();
@@ -187,11 +314,11 @@ async fn thread_handoff_and_ordinary_close_have_one_winner() {
 
         // Discord has already selected this run, but the mailbox has not admitted the input.
         let text = "check one more thing";
-        let route = thread_route(&rec.run_id, 1, text);
+        let route = thread_route(&key, "room", &rec.run_id, 1, text);
         assert_eq!(store.relay(route).await.unwrap(), RelayDone::Done);
         let _turn = lanes.turn(&key).await.unwrap();
         let gate = lanes.inboxes.gate(&key);
-        let mut handoff = std::pin::pin!(lanes.hand_off(&key, thread_input(1, text)));
+        let mut handoff = std::pin::pin!(lanes.hand_off(&key, thread_input("room", 1, text)));
         if !close_first {
             // Proof holds the lane turn but must not block ordinary thread input.
             handoff.await.unwrap();
@@ -238,8 +365,8 @@ async fn thread_owner_failed_fresh_launch_retires_pending_and_in_flight_requests
         rec.session_id = None;
         let rev = lanes.save(&rec, Some(rev), None).await.unwrap();
         let original = rec.run_id.clone();
-        let route = |seq| thread_route(&original, seq, "stop");
-        let message = |seq| thread_input(seq, "stop");
+        let route = |seq| thread_route("registration", "room", &original, seq, "stop");
+        let message = |seq| thread_input("room", seq, "stop");
         // The first message is in the mailbox. The second is durably routed but
         // has not reached it. A third has only selected its destination.
         for seq in [1, 2] {
@@ -310,12 +437,7 @@ async fn thread_owner_dispatch_table() {
     let (store, _writer, dir) = crate::store::tests::open_temp("thread-owner-table");
     let (mut lanes, mut rec) = tests::registration_lane(store, &dir).await;
     rec.thread = Some("discord:room".into());
-    let env = &mut Arc::get_mut(&mut lanes).unwrap().env;
-    env.events = Arc::new(|event| assert_eq!(event.kind, EventKind::WorkEnded));
-    env.threads = Arc::new(crate::relay::discord::threads::DiscordThreads::new(
-        env.config.clone(),
-        Arc::new(|_| Err("Discord is not configured".into())),
-    ));
+    thread_env(&mut lanes).events = Arc::new(|event| assert_eq!(event.kind, EventKind::WorkEnded));
     rec.checks = vec![checks::Signal::Owner {
         text: "confirm".into(),
     }];

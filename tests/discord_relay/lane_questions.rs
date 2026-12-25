@@ -51,7 +51,7 @@ fn responses(hub: &TestHub) -> Vec<Value> {
 }
 
 // Closing a card and an idle readback can both precede OMP reading the pipe.
-fn wait_responses(hub: &TestHub, count: usize) -> Vec<Value> {
+pub(super) fn wait_responses(hub: &TestHub, count: usize) -> Vec<Value> {
     hub.until(WAIT, || {
         let replies = responses(hub);
         (replies.len() >= count).then_some(replies)
@@ -163,7 +163,11 @@ fn work_text_and_select_answers_reach_the_session_not_its_inbox() {
         );
         let card = posted(&fake, &thread, &title);
         let owner_message = now_id();
-        fake.say(FakeDiscord::message(&thread, owner_message, OWNER, text));
+        let mut answer = FakeDiscord::message(&thread, owner_message, OWNER, text);
+        if method == "input" {
+            answer["message_reference"] = json!({"message_id":card["id"], "channel_id":thread});
+        }
+        fake.say(answer);
         // Idle does not imply the dialog has been answered. Observe the actual wire response.
         let response = hub.until(WAIT, || {
             responses(&hub).into_iter().find(|r| r["id"] == method)

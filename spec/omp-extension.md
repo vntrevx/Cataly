@@ -292,11 +292,11 @@ logic can move to Rust, leaving the extension as a forwarder.
     that running out of provider quota means stop, save progress and report; and that a message the daemon
     authenticated as the owner's counts as an owner request, limited to what it names.
 38. At agent and turn start the main agent may reuse a matching selection only when the
-    daemon grants `local_pin` for ordinary headless work. A temporary loss of the bridge
+    daemon grants `local_pin` for headless work, including a category assignment. A temporary loss of the bridge
     alone does not abort that turn. Subagents keep their own models.
 39. A different conversation, model, route, effort, mode or fallback cannot reuse the grant.
     The daemon decides again; a refusal or unavailable required decision stops the turn.
-    Tern and managed category sessions always require the decision.
+    Tern always requires the decision. A category assignment still rejects a fallback.
 40. The launch readback and confirmation of a requested model switch remain mandatory.
     Neither a local match nor a reported fallback changes the saved selection.
 

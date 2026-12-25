@@ -7,6 +7,8 @@ is the `deny` setting and look-only lanes; see `docs/config.md` `[sessions]`.
 Update 2026-12-07 (owner decision): `eval` now defaults to `on` (`[cataly] eval`, `[work] eval`):
 offered, with its approval left to the owner's OMP settings like any offered tool; `ask` keeps the
 per-cell approval above as an option.
+Update for 0.3.0: absent `eval` now inherits both kernel settings and approvals from OMP.
+Explicit `on`, `ask` and `deny` remain available. Goal availability follows OMP for all roles.
 PR [#300](https://github.com/vntrevx/Cataly/pull/300), Momentum96 (CLA accepted), identifies a real defect.
 
 ## Evidence and scope
@@ -130,7 +132,7 @@ The hide column gives the corresponding setting in **both 19.1.1 and 19.2.1**, u
 | `memory_edit` | O: optional memory maintenance; H in look-only work | Backend mutation | `memory.backend: off` (native tool belongs to mnemopi backend) |
 | `learn`, `manage_skill` | O: optional owner learning | Memory calls / skill-file writes; future execution possible through written content | `autolearn.enabled: false` |
 | `security_scan` | O: optional security workflow | Launches review work; cloud scan can consume allowance | `security.enabled: false` |
-| `goal` | O: lanes only; H: lead | Goal state/continuation; not arbitrary command source | `goal.enabled: false`; also absent without active goal |
+| `goal` | O: follows OMP | Goal state/continuation; not arbitrary command source | `goal.enabled: false`; also absent without active goal |
 | `think` | O: optional scratchpad | No arbitrary code/network action | `externalThinking: false` |
 | `yield` | O: structured child result only | No arbitrary code/network action | Omit structured output requirement; no universal `yield.enabled` setting |
 | `resolve`, `reject` | O: finish/discard proposed operations | Resolve executes a previously staged action; reject discards | No independent toggle; absent when no deferrable tools (stock: `ast_edit`) |

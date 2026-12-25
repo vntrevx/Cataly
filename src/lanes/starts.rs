@@ -210,17 +210,18 @@ impl Starts {
         self.wait(None).await;
     }
 
+    pub(super) fn in_progress(&self, key: Option<&str>) -> bool {
+        let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        key.map_or_else(|| !active.is_empty(), |key| active.contains_key(key))
+    }
+
     pub(super) async fn wait(&self, key: Option<&str>) {
         loop {
             // Register before checking so the last guard's completion cannot be missed.
             let finished = self.finished.notified();
             tokio::pin!(finished);
             finished.as_mut().enable();
-            let done = {
-                let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-                key.map_or_else(|| active.is_empty(), |key| !active.contains_key(key))
-            };
-            if done {
+            if !self.in_progress(key) {
                 return;
             }
             finished.await;

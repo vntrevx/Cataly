@@ -115,9 +115,10 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
     and applies the owner's approval settings. The working directory is
     set as the child's process cwd, and `--allow-home` keeps it when it is the home directory (OMP would
     otherwise move to a temporary directory, and an exact resume would then refuse the recorded cwd).
-20. The owner-only overlay keeps questions open, permits work goals to continue in RPC mode,
-    and leaves goal enablement and approval to OMP. Hosted sessions do not automatically
-    spend saved resets or switch models to bypass a usage limit (DESIGN 4.2 and 9.2).
+20. OMP owns question deadlines, goal availability and approvals. A headless work session
+    defaults to RPC goal continuation only if the owner has not configured the modes.
+    Hosted sessions do not automatically spend saved resets or switch models to bypass a
+    usage limit (DESIGN 4.2 and 9.2).
 21. The child environment starts empty and receives only: PATH, HOME, TMPDIR, LANG, the provider credentials the
     owner listed, the session handle the extension needs to find its record, and the daemon socket path.
     Messenger tokens and Cataly's own secrets are never passed. Secrets never appear in argv.
@@ -444,7 +445,7 @@ OMP public surfaces (installed 19.1.1 checked):
   `--resume=<path>`, `--no-session`, `--append-system-prompt`, `-e`, `--no-extensions`, `--no-skills`,
   `--no-rules`, `--no-context-files`, `--no-tools`, `--offline`, `--allow-home`, `--version`,
   `omp session lease --json`.
-- Settings in an overlay: `ask.timeout`, `goal.continuationModes`.
+- OMP settings registry: scoped `goal.continuationModes` for RPC work.
 - rpc-ui commands: negotiate_protocol, get_state, prompt (with streamingBehavior), steer, follow_up, abort,
   set_model, set_host_tools (health check only). Frames: ready, response, rpc_chunk, rpc_frame_error, events
   agent_start, agent_end, message_end, extension_ui_request, extension_ui_response. End of stdin as shutdown.

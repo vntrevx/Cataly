@@ -1,19 +1,18 @@
 //! The hosted OMP launch (DESIGN 4.2; HOST req. 17-22): the command line built from structured
 //! config, the child environment allow-list and the settings overlay.
 //!
-//! Owner-only overlays pin `ask.timeout: 0`, goal continuation in rpc mode for lanes, and every
-//! per-window saved-reset auto-redeem key to `no` (OJ-13; see [`NO_REDEEM`]). OMP owns goal
-//! availability. Hosted fallback excludes usage limits and never turns on disabled fallback.
+//! Owner-only overlays pin each saved-reset auto-redeem key to `no` (OJ-13; see [`NO_REDEEM`]).
+//! OMP owns question deadlines and goals. The bridge defaults RPC continuation only for
+//! unconfigured work. Hosted fallback excludes usage limits and never enables a disabled chain.
 //! Approvals also follow the owner's OMP settings: no approval mode and no shell patterns are set
 //! here (decision 19, DESIGN 12.2 A13). Every hidden tool comes from the policy table
-//! ([`tools::STOCK`]). Eval follows the role's `eval` setting ([`tools::Eval`]): `on`, the default,
-//! turns both kernels on and leaves its approval to the owner's OMP settings; `ask` also asks for
-//! every call (`tools.approval.eval: prompt`); `deny` hides it by `eval.py: false` and
-//! `eval.js: false` and denies its approval. Only denied eval hides the archive prelude.
+//! ([`tools::STOCK`]). By default OMP decides eval availability per kernel and owns approvals.
+//! Explicit `on` and `ask` turn both kernels on; `ask` also requires approval for every call.
+//! `deny` and look-only work disable both kernels, deny eval and hide the archive prelude.
 //! OMP ranks a setting's own environment variable (`PI_PY`, `PI_JS`)
-//! above `--config` and fills an unset one from `.env` files. Every launch therefore sets each bound
-//! variable to the value of the overlay file it names ([`policy_env`], [`tools::ENV`]), last in its
-//! environment. Normal sessions keep the OMP profile's memory settings unless the owner selects
+//! above `--config` and fills an unset one from `.env` files. Launches therefore set only variables
+//! bound to overrides in the named overlay, last in the environment ([`policy_env`], [`tools::ENV`]).
+//! Normal sessions keep the OMP profile's memory settings unless the owner selects
 //! `mnemopi` or `off` through `[sessions] memory_backend`. The look-only
 //! tool policy still turns memory off. An explicitly opted-in lead instead writes to a separate
 //! private lexical store; ordinary OMP profile and embedding settings are untouched.
@@ -169,7 +168,7 @@ pub(crate) fn policy_env(overlay: &Path) -> Result<Vec<(&'static str, String)>, 
         .ok_or_else(|| format!("{}: not a complete hosted overlay", overlay.display()))
 }
 
-/// A value for every [`tools::ENV`] binding and the lead's sink markers, or `None`.
+/// Each override's [`tools::ENV`] bindings and the lead's sink markers, or `None`.
 pub(crate) fn pins(path: &Path, overlay: &[u8]) -> Option<Vec<(&'static str, String)>> {
     let Ok(Value::Object(root)) = serde_json::from_slice(overlay) else {
         return None;
@@ -181,19 +180,24 @@ pub(crate) fn pins(path: &Path, overlay: &[u8]) -> Option<Vec<(&'static str, Str
     {
         return None;
     }
-    let stock = tools::env(&root);
-    if stock.len() != tools::ENV.len() {
-        return None;
+    for (section, key) in NO_REDEEM {
+        if root.get(section)?.get(key)? != "no" {
+            return None;
+        }
     }
+    let state = path.parent()?;
+    let is_role = |role| {
+        let normal = overlay_path(state, role);
+        path == normal || path == normal.with_extension(NO_FALLBACK)
+    };
+    let stock = tools::env(&root, is_role(Role::LookOnly))?;
     let (enabled, database) = match root.get("mnemopi") {
         None => ("off", ""),
         Some(settings) => {
             let database = settings.get("dbPath")?.as_str()?;
             let db = Path::new(database);
             let directory = db.parent()?;
-            let state = path.parent()?;
-            let lead = overlay_path(state, Role::Lead);
-            if (path != lead && path != lead.with_extension(NO_FALLBACK))
+            if !is_role(Role::Lead)
                 || !db.is_absolute()
                 || !db.ends_with(Path::new(WORKER_MEMORY_DIR).join("mnemopi.db"))
                 || root.get("memory")?.get("backend")?.as_str()? != "mnemopi"
@@ -332,7 +336,6 @@ pub(crate) fn overlay(
     memory: MemoryBackend,
 ) -> Value {
     let mut root = Map::new();
-    root.insert("ask".into(), json!({ "timeout": 0 }));
     // A private server still indexes the whole workspace in every concurrent session.
     // Only an explicit LSP request should start one, not opening a lane or saving a file.
     root.insert(
@@ -345,12 +348,6 @@ pub(crate) fn overlay(
             "formatOnWrite": false,
         }),
     );
-    if role != Role::Lead {
-        root.insert(
-            "goal".into(),
-            json!({ "continuationModes": ["interactive", "rpc"] }),
-        );
-    }
     for (section, key) in NO_REDEEM {
         if let Value::Object(keys) = root
             .entry(section)
@@ -500,14 +497,9 @@ mod tests {
         for role in ROLES {
             let o = overlay(None, role, Eval::On, MemoryBackend::default());
             assert!(o["tools"]["approval"].get("goal").is_none());
-            if role != Role::Lead {
-                assert_eq!(
-                    o["goal"],
-                    json!({ "continuationModes": ["interactive", "rpc"] })
-                );
-            }
+            assert!(o.get("goal").is_none());
         }
-        assert_eq!(plain["ask"]["timeout"], 0);
+        assert!(plain.get("ask").is_none());
         for (section, key) in [
             ("codexResets", "autoRedeem5h"),
             ("codexResets", "autoRedeemWeekly"),
@@ -562,6 +554,54 @@ mod tests {
     }
 
     #[test]
+    fn default_eval_leaves_both_kernels_and_approval_to_omp_except_in_look_only_work() {
+        for role in ROLES {
+            let o = overlay(None, role, Eval::default(), MemoryBackend::Omp);
+            if role == Role::LookOnly {
+                assert_eq!(o, overlay(None, role, Eval::Deny, MemoryBackend::Omp));
+                continue;
+            }
+            assert!(o.get("eval").is_none(), "{role:?}");
+            assert!(o.get("archive").is_none(), "{role:?}");
+            assert!(o["tools"]["approval"].get("eval").is_none(), "{role:?}");
+            assert_eq!(
+                pinned(&o),
+                [
+                    ("CATALY_WORKER_MEMORY_SINK", "off".into()),
+                    ("CATALY_WORKER_MEMORY_DB", String::new()),
+                ],
+                "{role:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn launch_refuses_incomplete_overrides_and_unprotected_look_only_profiles() {
+        let state = Path::new("/state");
+        let lane = overlay_path(state, Role::Lane);
+        let look = overlay_path(state, Role::LookOnly);
+        for eval in [Eval::Omp, Eval::On, Eval::Ask] {
+            let o = overlay(None, Role::Lane, eval, MemoryBackend::Omp).to_string();
+            assert!(pins(&look, o.as_bytes()).is_none());
+            assert!(pins(&look.with_extension(NO_FALLBACK), o.as_bytes()).is_none());
+        }
+        for eval in [Eval::Deny, Eval::Ask, Eval::On] {
+            let mut o = overlay(None, Role::Lane, eval, MemoryBackend::Omp);
+            o["eval"].as_object_mut().unwrap().remove("js");
+            assert!(pins(&lane, o.to_string().as_bytes()).is_none());
+            o["eval"]["js"] = json!(eval == Eval::Deny);
+            assert!(pins(&lane, o.to_string().as_bytes()).is_none());
+            if eval != Eval::On {
+                o.as_object_mut().unwrap().remove("eval");
+                assert!(pins(&lane, o.to_string().as_bytes()).is_none());
+            }
+        }
+        let mut o = overlay(None, Role::Lane, Eval::Omp, MemoryBackend::Omp);
+        o.as_object_mut().unwrap().remove("claudeResets");
+        assert!(pins(&lane, o.to_string().as_bytes()).is_none());
+    }
+
+    #[test]
     /// `on` and `ask` offer eval with both kernels on and change nothing else; `on` leaves its
     /// approval to the owner's OMP settings, `ask` asks for every call. Neither reaches a look-only
     /// lane, and no setting ever approves a call.
@@ -612,7 +652,7 @@ mod tests {
                 assert_eq!(offered, denied, "{eval:?} {role:?}");
             }
         }
-        for eval in [Eval::Deny, Eval::Ask, Eval::On] {
+        for eval in [Eval::Omp, Eval::Deny, Eval::Ask, Eval::On] {
             for role in ROLES {
                 let o = overlay(None, role, eval, MemoryBackend::default());
                 if let Some(approvals) = o["tools"]["approval"].as_object() {
@@ -623,7 +663,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(Eval::default(), Eval::On);
     }
 
     #[test]
@@ -673,7 +712,7 @@ mod tests {
         let absent = state.join("no-such-wrapper");
         for role in [Role::Lead, Role::Lane, Role::LookOnly] {
             let normal =
-                write_overlay(&state, None, role, Eval::On, MemoryBackend::Omp, None).unwrap();
+                write_overlay(&state, None, role, Eval::Omp, MemoryBackend::Omp, None).unwrap();
             let selected = session_overlay(&state, role, &absent, &state, None).await;
             let settings: Value =
                 serde_json::from_slice(&std::fs::read(&selected).unwrap()).unwrap();
@@ -689,7 +728,7 @@ mod tests {
 
     #[test]
     fn approvals_are_left_to_the_owners_omp_settings() {
-        for eval in [Eval::Deny, Eval::Ask, Eval::On] {
+        for eval in [Eval::Omp, Eval::Deny, Eval::Ask, Eval::On] {
             for role in [Role::Lead, Role::Lane] {
                 let o = overlay(None, role, eval, MemoryBackend::default());
                 assert!(o.get("bash").is_none(), "no shell patterns, {role:?}");
@@ -813,8 +852,7 @@ mod tests {
 
     #[test]
     /// OMP ranks `PI_PY`/`PI_JS` above `--config` and fills them from `.env` when unset: every
-    /// launch environment sets them to the value of the overlay file it names, after anything
-    /// passed on.
+    /// explicit override sets them last in the launch environment.
     fn every_bound_setting_is_pinned_last_in_every_launch_environment() {
         let state = crate::sys::fs::tests::scratch("overlay-pins");
         for (eval, value) in [(Eval::Deny, "0"), (Eval::Ask, "1"), (Eval::On, "1")] {

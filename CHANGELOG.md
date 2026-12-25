@@ -4,17 +4,23 @@
 
 ## 0.3.0 (unreleased candidate)
 
-- A normal coverage question or literal shell example no longer looks like a request to spend
-  a reset. Real spend offers still cancel. Hosted OMP stops on usage limits instead of
-  switching models. Goal and archive availability follow your OMP settings.
-- Ordinary headless work can keep using its confirmed model through a brief bridge outage.
-  Long completion checks no longer hide an unexpected exit or consume a failed stop request.
-  A busy session waits before starting fresh checks. An ordinary close can no longer
-  strand a new Discord thread message accepted just as the checks finish.
-- A standalone Discord control no longer answers an unrelated question. You can address
-  Cataly with a screenshot in a reserved review room and start work from a Telegram topic.
-  Long requests retain the owner's persona instructions. Guidance proposals accept polite
-  requests to see them; changing a file still requires numbered approval.
+- A shared Discord thread waits for one recipient and resumes in order when the conflict
+  clears, including after an upgrade. A normal close no longer cancels a recovering session.
+  A paused session can take an answer without delaying other rooms.
+- Headless work, including category assignments, can keep its confirmed model through a
+  brief bridge outage. Long completion checks no longer hide an unexpected exit or consume
+  a failed stop request. An ordinary close won't strand input accepted as checks finish.
+- Reply directly to a Discord question for free text. Other requests and attachments go to
+  normal intake. You can address Cataly with a screenshot in a reserved review room and
+  start work from a Telegram topic. Slack recognizes an addressed stop word and keeps
+  the owner's persona instructions alongside emoji or at the message preview boundary.
+- Form reset questions, coverage discussions and quoted shell documentation no longer
+  look like spending decisions. Real spend offers still cancel. Usage limits stop hosted
+  model fallback. Polite requests can show guidance edits; changing a file still requires
+  separate numbered approval.
+- Unless configured explicitly, Python and JavaScript availability, question timeouts,
+  goal preferences and archive availability follow OMP. Use `eval = "on"` to explicitly
+  enable both kernels. Look-only work still disables them.
 
 - A busy chat or work session can take the next instruction while the previous one waits
   for its transcript receipt. A late receipt does not cause a duplicate send.

@@ -1212,11 +1212,11 @@ impl<R: Runtime> Lanes<R> {
         (rec.open() && rec.handle.as_deref() == Some(handle)).then_some(rec)
     }
 
-    /// Only an ordinary headless lane may reuse a matching readback. Its first hello
-    /// precedes binding; the host still checks the model before admitting input.
+    /// A verified headless selection can be reused. Category work has a stricter
+    /// `check_pin` (no fallback), not a different definition of an unchanged session.
+    /// The first hello precedes binding; the host still checks before admitting input.
     fn local_pin(&self, rec: &Record, facts: &Value) -> bool {
         if rec.runtime != crate::config::session::RuntimeKind::Headless
-            || rec.desk_draft.is_some()
             || rec.model_request.is_some()
             || rec
                 .session_id
@@ -2603,43 +2603,28 @@ impl<R: Runtime> Lanes<R> {
             return Err("the work session is closed or closing".into());
         }
         let session = self.session(key);
-        let mut paused = None;
-        if let Some(s) = session.as_deref() {
+        let paused = if let Some(s) = session.as_deref() {
             let snap = s.snapshot();
             if snap.session_id != rec.session_id {
                 return Err("the work session's identity cannot be verified".into());
             }
-            if snap
-                .goal
+            snap.goal
                 .as_ref()
                 .is_some_and(|g| g.status == crate::host::dialogs::GoalStatus::Paused)
-            {
-                paused = Some(s);
-            }
-        }
-        let mailbox = self.mailbox(key);
-        let (receipt, _, notes) = if let Some(s) = paused
-            && life::is_answer(
-                &message.sender,
-                message.urgent,
-                message.owner,
-                message.identity.as_deref(),
-            ) {
-            // Resuming can need the turn. Store the answer first so a close already
-            // holding that turn sees it, then flush through the usual model gate.
-            let (receipt, row) = mailbox.admit(&message).await?;
-            drop(writer);
-            self.resume_for_answer(key, s, true, turn.is_some()).await;
-            let notes = self
-                .inboxes
-                .flush(&mailbox, Some(s))
-                .await
-                .unwrap_or_default();
-            (receipt, row, notes)
         } else {
-            gate.deliver(writer, &mailbox, &message, session.as_deref())
-                .await?
+            false
         };
+        let mailbox = self.mailbox(key);
+        if paused {
+            // Admission excludes an ordinary close. Only this lane's watch waits for
+            // the turn to resume and flush; the relay can move on to the next room.
+            let (receipt, _) = mailbox.admit(&message).await?;
+            gate.paused_answer.notify_one();
+            return Ok(receipt);
+        }
+        let (receipt, _, notes) = gate
+            .deliver(writer, &mailbox, &message, session.as_deref())
+            .await?;
         drop(turn);
         self.noted(key, notes, false).await;
         // A message the lane's goal keeps out is told at once (LANE req. 47), as for the lead's.
@@ -2829,6 +2814,7 @@ struct Inboxes(Mutex<HashMap<String, Arc<InboxGate>>>);
 struct InboxGate {
     /// While a model request is pending, admit messages without sending them to the old model.
     writer: AsyncMutex<bool>,
+    paused_answer: Notify,
     sent: Notify,
 }
 
@@ -2950,7 +2936,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn only_the_matching_ordinary_headless_launch_gets_a_local_pin() {
+    async fn matching_headless_pins_survive_disconnect_without_relaxing_desk_identity() {
         use crate::config::session::RuntimeKind;
 
         let (store, _writer, dir) = crate::store::tests::open_temp("local-pin");
@@ -2960,8 +2946,8 @@ mod tests {
         let facts = json!({ "session": "session", "model": "fake/primary", "thinking": "high" });
         for (runtime, desk, local) in [
             (RuntimeKind::Headless, None, true),
-            (RuntimeKind::Headless, Some(true), false),
-            (RuntimeKind::Headless, Some(false), false),
+            (RuntimeKind::Headless, Some(true), true),
+            (RuntimeKind::Headless, Some(false), true),
             (RuntimeKind::Tern, None, false),
         ] {
             rec.runtime = runtime;
@@ -2970,9 +2956,14 @@ mod tests {
             lanes.save(&rec, Some(rev), None).await.unwrap();
             let pin = lanes.hello("handle", &facts, None).await.unwrap();
             assert_eq!(pin.local, local, "{pin:?}");
+            assert_eq!(
+                lanes.model_check("handle", &facts, None).await.unwrap(),
+                local
+            );
             let fallback = json!({
-                "model": "fake/other", "fallback": "fake/other", "thinking": "high"
+                "session": "session", "model": "fake/other", "fallback": "fake/other", "thinking": "high"
             });
+            assert!(!lanes.hello("handle", &fallback, None).await.unwrap().local);
             assert_eq!(
                 matches!(rec.check_pin(&fallback, None), PinMatch::Fallback),
                 desk.is_none()

@@ -180,33 +180,127 @@ fn preview(path: &Path, digest: &str, edits: &[Edit], id: &str) -> Result<String
     Ok(text)
 }
 
-/// Match the entire request, including an explicit destination. A mention of the command
-/// inside an example, a condition or a refusal is not permission to disclose the file.
+/// Consume the request, not just keywords: no unaccounted words before, between or
+/// after the action, the guidance and the destination.
+fn english_request(text: &str) -> bool {
+    let text = match text.rsplit_once(char::is_whitespace) {
+        Some((body, last)) if last.eq_ignore_ascii_case("please") => {
+            let body = body.trim_end();
+            body.strip_suffix(',').unwrap_or(body)
+        }
+        _ => text,
+    };
+    let mut words = text.split_whitespace().peekable();
+    let mut take = |choices: &[&str]| {
+        words
+            .next_if(|w| choices.iter().any(|s| w.eq_ignore_ascii_case(s)))
+            .is_some()
+    };
+
+    let please = take(&["please", "please,"]);
+    let question = take(&["can", "could", "would", "will"]);
+    if question && !take(&["you"]) {
+        return false;
+    }
+    let mind = question && take(&["mind"]);
+    if question && !mind && take(&["be"]) && !(take(&["able"]) && take(&["to"])) {
+        return false;
+    }
+    if !please {
+        take(&["please", "please,", "kindly"]);
+    }
+
+    let (show, actions) = if mind {
+        ("showing", ["posting", "sharing", "reviewing"])
+    } else {
+        ("show", ["post", "share", "review"])
+    };
+    if take(&[show]) {
+        take(&["me"]);
+    } else if !take(&actions) {
+        return false;
+    }
+    take(&["the", "my", "your"]);
+    take(&["proposed"]);
+    if !take(&["guidance"]) {
+        return false;
+    }
+    take(&["edits", "changes", "proposal"]);
+    take(&["right"]);
+    let here = take(&["here"])
+        || (take(&["in"]) && take(&["this"]) && take(&["room", "channel", "thread", "chat"]));
+    here && words.next().is_none()
+}
+
+/// Korean allows either noun phrase first, and particles and verb endings need
+/// not be separated by spaces. Only a request ending can finish the action.
+fn korean_request(text: &str) -> bool {
+    fn after<'a>(text: &'a str, choices: &[&str]) -> Option<&'a str> {
+        choices
+            .iter()
+            .find_map(|s| text.strip_prefix(*s))
+            .map(str::trim_start)
+    }
+    fn here(text: &str) -> Option<&str> {
+        if let Some(rest) = after(text, &["여기"]) {
+            return Some(after(rest, &["에서", "에", "서"]).unwrap_or(rest));
+        }
+        let place = after(text, &["이"])?;
+        let particle = after(place, &["방", "채널", "스레드"])?;
+        after(particle, &["에서", "에"])
+    }
+    fn guidance(text: &str) -> Option<&str> {
+        let rest = after(text, &["지침"])?;
+        let rest = after(rest, &["내용", "수정안", "변경안"]).unwrap_or(rest);
+        Some(after(rest, &["을"]).unwrap_or(rest))
+    }
+
+    let Some(rest) = here(text)
+        .and_then(guidance)
+        .or_else(|| guidance(text).and_then(here))
+    else {
+        return false;
+    };
+    let rest = after(rest, &["좀"]).unwrap_or(rest);
+    let rest = after(rest, &["한"])
+        .and_then(|s| after(s, &["번"]))
+        .unwrap_or(rest);
+    let Some(ending) = after(rest, &["보여", "올려", "공유해", "검토해"]) else {
+        return false;
+    };
+    if let Some(can) = after(ending, &["주실", "줄"]).and_then(|s| after(s, &["수"])) {
+        return matches!(
+            can,
+            "있어" | "있어요" | "있나요" | "있을까" | "있을까요" | "있으세요"
+        );
+    }
+    matches!(
+        ending,
+        "줘" | "줘요" | "주세요" | "줄래" | "줄래요" | "주시겠어요" | "주실래요" | "주시겠습니까"
+    )
+}
+
 fn display_request(word: &Word, sent: i64, now: i64) -> bool {
-    static REQUEST: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
-        let here = r"(?:여기(?:에?서|에)?|이\s*(?:방|채널|스레드)에(?:서)?)";
-        let what = r"지침(?:\s*(?:내용|수정안|변경안))?을?";
-        regex::Regex::new(&format!(
-            r"(?ix)\A(?:
-                (?:(?:can|could|would)\s+you\s+)?(?:please,?\s+)?
-                (?:show(?:\s+me)?|post|review)\s+(?:(?:the|my|your)\s+)?
-                (?:proposed\s+)?guidance(?:\s+(?:edits|changes|proposal))?\s+
-                (?:here|in\s+this\s+(?:room|channel|thread|chat))(?:,?\s+please)?
-              | (?:{here}\s*{what}|{what}\s*{here})\s*(?:좀\s*)?
-                (?:보여|올려|검토해)\s*
-                (?:줘요?|주세요|줄래요?|주시겠어요|주실래요|주실\s*수\s*있나요)
-            )[.!?。！？]*\z"
-        ))
-        .ok()
-    });
-    [sent, word.admitted_ms]
+    if [sent, word.admitted_ms]
         .into_iter()
-        .all(|at| (0..DAY_MS).contains(&now.saturating_sub(at)))
-        && !crate::store::relay::owner_preview(&word.text).1
-        && !word.text.contains(['\r', '\n'])
-        && REQUEST
-            .as_ref()
-            .is_some_and(|r| r.is_match(word.text.trim()))
+        .any(|at| !(0..DAY_MS).contains(&now.saturating_sub(at)))
+        || crate::store::relay::owner_preview(&word.text).1
+        || word.text.contains([
+            '\r', '\n', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+        ])
+    {
+        return false;
+    }
+    let text = word
+        .text
+        .trim()
+        .trim_end_matches(['.', '!', '?', '。', '！', '？'])
+        .trim_end();
+    if text.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        english_request(text)
+    } else {
+        korean_request(text)
+    }
 }
 
 /// Register only the exact reply the relay confirmed, never a pending draft.
@@ -432,11 +526,18 @@ mod tests {
             "Please show guidance here",
             "Could you please show me the guidance edits here?",
             "Post the guidance changes in this thread, please!",
+            "Please, could you share my proposed guidance changes right here?",
+            "Would you mind posting the proposed guidance edits in this channel, please?",
+            "Would you be able to show me the guidance proposal in this chat?",
+            "Can you kindly review the guidance here?",
             "여기서 지침 보여줘",
             "여기서 지침 보여주세요",
             "지침을 여기에 좀 보여 줄래요?",
             "이 채널에서 지침 변경안을 보여 주세요！",
             "여기서 지침을 보여 주실 수 있나요?",
+            "이 채널에 지침 변경안을 올려주실 수 있을까요?",
+            "지침 수정안 여기서 한번 보여줄 수 있어?",
+            "지침 내용을 이 방에 좀 한 번 공유해 주시겠어요?",
         ] {
             request.text = text.into();
             assert!(display_request(&request, DAY_MS, DAY_MS), "{text}");
@@ -448,6 +549,15 @@ mod tests {
             "do not show guidance here!",
             "show guidance here only if I ask",
             "show guidance here\nunless private",
+            "Would you mind not sharing the guidance here?",
+            "Would you mind posting the guidance in another channel?",
+            "Would you mind sharing the guidance here if it's safe?",
+            "Would you mind sharing the guidance here and in this thread?",
+            "Sharing guidance here",
+            "Could you please edit the guidance here?",
+            "Could you please share the changes here?",
+            "Could you please share the guidance?",
+            "Could you please share the guidance\u{2028}here?",
             "‘show guidance here’",
             "`show guidance here`",
             "> show guidance here",
@@ -455,6 +565,14 @@ mod tests {
             "여기서 지침 보여주지 마세요",
             "여기서 지침 보여줘 라고 하면 돼?",
             "“여기서 지침 보여주세요”",
+            "이 채널에 지침 변경안을 올려주실 수 있을까요? 라고 물어봐",
+            "다른 채널에 지침 변경안을 올려주실 수 있을까요?",
+            "지침 수정안 여기서 한번 안 보여줄 수 있어?",
+            "괜찮으면 지침 수정안 여기서 한번 보여줄 수 있어?",
+            "지침 수정안 여기서 한번\n보여줄 수 있어?",
+            "지침 수정안 여기서 한번 적용해 주세요",
+            "이 채널에 변경안을 올려주실 수 있을까요?",
+            "지침 수정안을 한번 보여줄 수 있어?",
             "approve guidance 1234 1",
         ] {
             request.text = text.into();

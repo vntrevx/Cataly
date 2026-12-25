@@ -295,6 +295,49 @@ fn goal_ids(entries: &[Value]) -> BTreeSet<&str> {
         .collect()
 }
 
+/// A work session opts into RPC continuation only when OMP has no explicit preference.
+#[test]
+fn stock_work_goal_continuation_respects_an_explicit_omp_profile() {
+    if !enabled() {
+        return;
+    }
+    for (configured, expected) in [
+        ("", json!(["interactive", "rpc"])),
+        (
+            "goal:\n  continuationModes: [interactive]\n",
+            json!(["interactive"]),
+        ),
+    ] {
+        let mut l = Lanes::new();
+        let agent = l.hub.root.join("agent");
+        let profile = agent.join("config.yml");
+        let settings = format!("startup:\n  setupWizard: false\n{configured}");
+        std::fs::write(&profile, &settings).unwrap();
+        let witness = l.hub.root.join("continuation.json");
+        std::fs::write(
+            agent.join("extensions/modes.ts"),
+            r#"import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
+import { writeFileSync } from "node:fs";
+export default function (pi: any) {
+  pi.on("before_provider_request", () => {
+    writeFileSync(OUTPUT, JSON.stringify(lookup("goal.continuationModes").get(pi.pi.settings)));
+  });
+}"#
+            .replace("OUTPUT", &serde_json::to_string(&witness).unwrap()),
+        )
+        .unwrap();
+        l.start();
+        let opened = l.open("modes");
+        assert!(opened.to_string().contains("started"), "{opened}");
+        let observed: Value = l.hub.until(WAIT, || {
+            serde_json::from_slice(&std::fs::read(&witness).ok()?).ok()
+        });
+        assert_eq!(observed, expected);
+        assert!(l.hub.stop().success());
+        assert_eq!(std::fs::read_to_string(&profile).unwrap(), settings);
+    }
+}
+
 /// The real lead chooses methods through its tool, then real stock OMP and the official release
 /// activate them in the lane against the fake provider. No network or user installation writes.
 #[test]
@@ -1309,7 +1352,7 @@ fn spawn_calling(name: &str, args: &Value) -> String {
     format!("Spawn a worker.\nCALL task {task}")
 }
 
-/// Under the default `[lanes] eval = "on"` eval's approval is the owner's OMP setting: with OMP's
+/// Unconfigured eval uses the owner's OMP availability and approval settings: with OMP's
 /// default a lane's own eval cell and its subagent's both run, and neither opens an eval dialog.
 /// The subagent's model requests carry the shipped subagent guidance, the lane's do not.
 #[test]

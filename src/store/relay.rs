@@ -296,9 +296,8 @@ pub(crate) enum RelayWrite {
         room: String,
         message: String,
     },
-    /// Releases the rooms earlier versions held for a hand-off in doubt, or because the lead's
-    /// transcript could not be searched; their messages stay queued. `only` limits it to one exact
-    /// `(relay, room)`, every relay without it. The rooms released come back.
+    /// Releases legacy uncertainty and transcript-search holds. At startup (`only: None`)
+    /// also restore queued thread conflicts that never reached a recipient. No message is removed.
     ReleaseDoubts { only: Option<(String, String)> },
     Flag {
         relay: String,
@@ -1257,7 +1256,8 @@ fn write_queue(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
 /// [`RelayWrite::ReleaseDoubts`]: a room held for a queued hand-off of it in doubt (the hold names
 /// its message), or because the lead's transcript could not be searched, loses its hold. Its
 /// message stays queued for the relay: one in doubt is told to the lead and finished, never handed
-/// again; one with no hand-off yet is decided by the transcript first.
+/// again; one with no hand-off yet is decided by the transcript first. An old thread conflict
+/// predates the hand-off: only restore that exact queued item to ordinary routing at startup.
 fn release_doubts(
     tx: &Transaction<'_>,
     only: Option<&(String, String)>,
@@ -1268,10 +1268,12 @@ fn release_doubts(
             "SELECT p.relay, p.room FROM positions p WHERE p.held IS NOT NULL \
              AND (?1 IS NULL OR (p.relay = ?1 AND p.room = ?2)) AND ( \
              p.held LIKE 'message %: the lead''s transcript could not be searched%' OR EXISTS ( \
-             SELECT 1 FROM arrival_queue q JOIN handoffs h ON h.relay = q.relay \
-             AND h.room = q.room AND h.message = q.message \
-             WHERE q.relay = p.relay AND q.room = p.room AND h.state = 'in_doubt' \
-             AND p.held LIKE 'message ' || q.message || ':%')) \
+             SELECT 1 FROM arrival_queue q LEFT JOIN handoffs h USING (relay, room, message) \
+             WHERE q.relay = p.relay AND q.room = p.room AND ( \
+                 (h.state = 'in_doubt' AND p.held LIKE 'message ' || q.message || ':%') OR \
+                 (?1 IS NULL AND h.message IS NULL AND q.relay = 'discord' AND \
+                  p.held GLOB 'message ' || q.message || ': work sessions ?*, ?* all claim this thread') \
+             ))) \
              ORDER BY p.relay, p.room",
         )?;
         let (relay, room) = only.map(|(relay, room)| (relay, room)).unzip();
@@ -4123,6 +4125,32 @@ mod tests {
                 .unwrap(),
             released(&[])
         );
+    }
+
+    #[tokio::test]
+    async fn startup_restores_only_unrouted_thread_conflicts_without_discarding_input() {
+        let (store, _w, _dir) = open_temp("relay-shared-upgrade");
+        let conflict = "message 12: work sessions parser, tests all claim this thread";
+        for room in ["unrouted", "different"] {
+            store.relay(arrive(room, 12)).await.unwrap();
+            store.relay(arrive(room, 13)).await.unwrap();
+            hold(&store, room, conflict).await;
+        }
+        hold(&store, "different", &conflict.replace("12:", "11:")).await;
+        held_for(&store, "failed", "failed", conflict).await;
+        let before = queued(&store).await;
+        let released = store
+            .relay(RelayWrite::ReleaseDoubts { only: None })
+            .await
+            .unwrap();
+        assert_eq!(
+            released,
+            RelayDone::Released(vec![("discord".into(), "unrouted".into())])
+        );
+        assert_eq!(held(&store, "unrouted").await, None);
+        assert!(held(&store, "different").await.is_some());
+        assert_eq!(held(&store, "failed").await.as_deref(), Some(conflict));
+        assert_eq!(queued(&store).await, before);
     }
 
     fn release(room: &str, message: &str) -> RelayWrite {

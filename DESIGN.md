@@ -255,21 +255,21 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
 - Chat and ordinary work keep OMP's profile and project memory settings unless the owner
   explicitly selects `mnemopi` or `off` through `[sessions] memory_backend`. The selector
   overlays only `memory.backend`; look-only work always disables it.
-- Overlay file (mode 0600): `ask.timeout: 0`, work goal continuation in `rpc`, all five
-  saved-reset keys `no`. Hosted retry excludes usage-limit fallback (9.2).
+- OMP owns `ask.timeout` and goal settings. For authenticated headless work, include `rpc`
+  in goal continuation only when the OMP setting is unconfigured. The overlay (mode 0600)
+  sets all five saved-reset keys to `no` and excludes usage-limit fallback (9.2).
 - One hosted-tool policy table generates hiding settings and execution denial across hosted roles.
-  `eval` follows `[cataly] eval` and `[work] eval`: `on` (default) sets `eval.py: true` and
+  `eval` follows `[cataly] eval` and `[work] eval`: `omp` (default) inherits each kernel and
+  its approval from OMP. Explicit `on` sets `eval.py: true` and
   `eval.js: true` and leaves eval's approval to the owner's OMP settings; `ask` also sets
   `tools.approval.eval: prompt` (every cell asks the owner, in every approval mode); `deny` sets
   `eval.py: false`, `eval.js: false` and `tools.approval.eval: deny`, without unavailable
   eval-helper guidance. Look-only work sessions always deny eval. With eval available,
   OMP decides whether to offer its archive helper. OMP ranks a setting's own
-  environment variable above `--config` and fills an unset or empty one from `.env` files (the working
-  tree's included), so the table also lists every stock variable bound to a pinned setting (`PI_PY`,
-  `PI_JS` in 19.1.1 and 19.2.1) and each launch reads it from the overlay file it names and sets it
-  to that value (`1` with `on` or `ask`, `0` with `deny`), last: headless environments, the Tern block's environment assignments (the tab otherwise
-  inherits the terminal's environment) and a worker's spawn. Removing the variable would not do: `.env`
-  would refill it. `contract_hosted_env` fails when stock OMP binds a pinned setting the table omits.
+  environment variable above `--config` and fills an unset or empty one from `.env` files.
+  Explicit overrides and look-only work therefore pin `PI_PY` and `PI_JS` last in headless,
+  Tern and worker launches (`1` with `on` or `ask`, `0` with `deny`). With `omp` neither
+  variable is pinned. `contract_hosted_env` checks the bindings against stock OMP.
   Debug and LSP remain offered when owner-enabled; offered tools retain owner approvals.
   Hosted language servers are private and start on demand: neither session startup nor
   automatic diagnostics or formatting on file changes should allocate a workspace index.
@@ -495,8 +495,8 @@ The `model` job reports a fallback and a later recovery once each. The hub retur
 to its requested model before the next turn after a refusal, which OMP 19.x otherwise pins
 without a cooldown. OMP still owns the cooldown for any rate-limit fallback it reports.
 
-The launch readback (HOST req. 27) and model switches require confirmation. An ordinary
-headless work session can reuse its verified selection across turns (EXT-14). A mismatch
+The launch readback (HOST req. 27) and model switches require confirmation. Headless work,
+including category assignments, can reuse a verified selection across turns (EXT-14). A mismatch
 goes to the hub for a new decision. An unexpected model is reported; a managed category
 or Tern session must still satisfy its model restrictions. A fallback never replaces the pin.
 
@@ -616,7 +616,7 @@ veto, model checks, bridge hellos and a worker's parent lookup read only the wor
 - **Bridge link.** Same socket: `hello` (protocol version, OMP version, launch token, session ID and file, PID,
   cwd, agent kind, run mode) → role answer with guidance text, tools to show, model pin, shell-rules flag.
   Both this answer and `bridge.model` may explicitly allow `local_pin` reuse for an unchanged
-  ordinary headless selection. Without that grant a pinned session still asks the hub. Then
+  headless selection. Without that grant a pinned session still asks the hub. Then
   events with per-connection sequence numbers, heartbeats every 15 s (45 s = closed), bounded buffering on the
   bridge side (1,000 events or 1 MiB), snapshot on reconnect (EXT requirements 3-16). An unanswered first hello
   retries with the same session and private random hello ID; the launch token stays bound to that identity until

@@ -10,7 +10,8 @@
 #                               lease-stall delays the next check past its deadline; each
 #                               check consumes one line, then lease.json answers as usual
 #                               hold-retry-lease gates the lease recheck after slow-resume
-#                               until removed, marking rechecking-lease
+#                               until removed, marking rechecking-lease. If nonempty,
+#                               gate only the specified session, not the capability probe.
 #   omp config get modelRoles --json -> omp-data/model-roles.json; exit 1 when absent
 #   omp models --json        -> omp-data/models.json; exit 1 when absent
 #   rpc mode (--mode rpc-ui) -> exit 3 (no rpc-ui in this fake) unless omp-data/rpc exists; then a
@@ -747,7 +748,8 @@ usage)
     fi
     ;;
 session)
-    if [ -f "$dir/slow-resume.used" ] && [ -f "$dir/hold-retry-lease" ]; then
+    if [ -f "$dir/slow-resume.used" ] && [ -f "$dir/hold-retry-lease" ] &&
+        { [ ! -s "$dir/hold-retry-lease" ] || [ "${5:-}" = "$(cat "$dir/hold-retry-lease")" ]; }; then
         touch "$dir/rechecking-lease"
         while [ -f "$dir/hold-retry-lease" ]; do sleep 0.05; done
     fi

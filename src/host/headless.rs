@@ -3948,6 +3948,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeated_form_reset_questions_still_allow_answers_and_delivery() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        let id = fake.session_id();
+        for (n, label) in [
+            "Use reset() to clear the form?",
+            "Use reset to clear the form?",
+            "Apply a reset to clear the form?",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            fake.push(
+                json!({"type":"extension_ui_request", "id":"form", "method":"confirm",
+                "title":"Form validation", "message":label}),
+            );
+            fake.wait_for(&session, |s| s.status == Status::Blocked)
+                .await;
+            session
+                .answer(&id, "form", &json!({"confirmed":true}))
+                .await
+                .unwrap();
+            let response = fake.wait_seen("extension_ui_response", 2 * n + 1).await;
+            assert_eq!(response["confirmed"], true);
+
+            fake.push(
+                json!({"type":"extension_ui_request", "id":"form", "method":"select",
+                "title":"How should Cancel work?", "options":[label, "Preserve input"]}),
+            );
+            fake.wait_for(&session, |s| s.status == Status::Blocked)
+                .await;
+            session
+                .answer(&id, "form", &json!({"value":label}))
+                .await
+                .unwrap();
+            let response = fake.wait_seen("extension_ui_response", 2 * n + 2).await;
+            assert_eq!(response["value"], label);
+        }
+        let outcome = session.deliver(marked_wake(&fake)).await;
+        assert!(
+            matches!(outcome, DeliverOutcome::Delivered { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_repeated_quota_reset_choice_is_cancelled_and_fences() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        for n in 1..=2 {
+            fake.push(
+                json!({"type":"extension_ui_request", "id":"limit", "method":"select",
+                "title":"Quota exceeded", "options":["Use reset", "Wait"]}),
+            );
+            let response = fake.wait_seen("extension_ui_response", n).await;
+            assert_eq!(response["id"], "limit");
+            assert_eq!(response["cancelled"], true);
+            assert!(response.get("value").is_none());
+        }
+        let fault = fake.wait_for(&session, |s| s.status == Status::Error).await;
+        assert!(fault.reason.as_deref().unwrap().contains("stayed"));
+        assert_eq!(fault.dialogs.len(), 0);
+    }
+
+    #[tokio::test]
     async fn repeated_coverage_questions_remain_answerable_but_a_repeated_offer_fences() {
         let fake = Fake::start();
         let session = started(&fake).await;

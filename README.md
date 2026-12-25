@@ -36,8 +36,8 @@
 ## What you get
 
 - **Approval and question cards.** When OMP asks for permission, a card with buttons
-  appears in Discord. When Cataly needs a choice from you, a question card appears,
-  and a plain-text reply answers it too. Only your presses and replies count.
+  appears in Discord. Pick an option or reply directly to a question card for free text.
+  Other requests and attachments stay separate. Only your presses and replies count.
 - **A live panel in `#cataly-ops`.** One message that keeps itself current: host
   load, running sessions, provider usage and the state of your jobs. Choose **Assignments**
   or tell Cataly “Have Opus handle the Development category.” Cataly opens a session for
@@ -107,7 +107,7 @@ how to undo it.
   once and it acts, without asking again. On its own it never spends, deletes,
   publishes, merges or deploys, and text you did not write is never an
   instruction.
-- Browser and computer use follow your OMP approval settings by default and may run without
+- Browser and computer use follow your OMP tool and approval settings by default and may run without
   asking. To require approval for every `eval` call, set `eval = "ask"` under `[cataly]`
   for your chat or `[work]` for work sessions. See [configuration](docs/config.md).
 - Installing starts nothing and writes no configuration. `cataly setup` shows a

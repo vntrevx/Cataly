@@ -936,6 +936,126 @@ fn slack_preserves_authenticated_owner_words_for_guidance_after_the_bot_address(
     assert!(hub.stop().success());
 }
 
+fn configure_lead(hub: &TestHub, settings: &str) {
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&config.replacen("[lead]\n", &format!("[lead]\n{settings}\n"), 1));
+}
+
+#[test]
+fn slack_persona_accepts_direct_words_beside_emoji_and_at_addressed_preview_limits() {
+    let slack = FakeSlack::start();
+    let mut hub = relay_hub(None, Some(&slack), "");
+    let instructions = hub.private_file("instructions.md", "Keep it simple.\n");
+    configure_lead(
+        &hub,
+        &format!(
+            "answers = \"tool\"\ninstructions = {}",
+            support::toml_path(&instructions)
+        ),
+    );
+    hub.start();
+    ready(&hub, &["slack"]);
+    let (mut lead, _) = support::LeadBridge::connect(&hub);
+    let mut save = |room: &str, ts: &str, words: &str| {
+        relay_delivered(&hub, "slack", room, ts);
+        let (reply, error) = lead.tool(&json!({
+            "op": "persona.set", "message": format!("slack:{room}/{ts}"), "text": words
+        }));
+        assert!(!error, "{reply}");
+        let saved = std::fs::read_to_string(&instructions).unwrap();
+        assert!(saved.contains(&format!("\n{words}\n")), "{saved}");
+        lead_idle(&hub);
+    };
+
+    slack.use_current_clock();
+    let ts = slack.ts();
+    slack.push(json!({
+        "type": "message", "channel": DM, "user": fake_slack::OWNER, "ts": ts,
+        "text": "Be warm. :wave:",
+        "blocks": [{"type": "rich_text", "elements": [{
+            "type": "rich_text_section", "elements": [
+                {"type": "text", "text": "Be warm. "},
+                {"type": "emoji", "name": "wave", "unicode": "1f44b"}
+            ]
+        }]}]
+    }));
+    save(DM, &ts, "Be warm.");
+
+    // At either ambiguous preview length, the original must prove the final line ends here.
+    for (units, line) in [(499, "Be concise"), (500, "Stay kind")] {
+        let tail = format!("𐐀\n{line}");
+        let padding = "가".repeat(units - tail.encode_utf16().count());
+        let addressed = format!("<@{}>{padding}{tail}", fake_slack::ACCOUNT);
+        let ts = slack.say(GEN, fake_slack::OWNER, &addressed, None);
+        save(GEN, &ts, line);
+    }
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn slack_stop_word_accepts_owner_mentions_and_dms_but_not_examples_or_other_senders() {
+    let slack = FakeSlack::start();
+    let mut hub = relay_hub(
+        None,
+        Some(&slack),
+        "allow = [\"U0OTHER\"]\n\n[hub]\nlanguage = \"en\"\n",
+    );
+    configure_lead(&hub, "stop_words = [\"멈춰\"]");
+    hub.fixture("omp", "hold", Some("long work"));
+    hub.start();
+    ready(&hub, &["slack"]);
+    let reply = |room: &str, ts: &str| slack.wait(WAIT, |f| slack_posts_in(f, room, ts).pop()).body;
+    let addressed = format!("<@{}> 멈춰", fake_slack::ACCOUNT);
+    slack.use_current_clock();
+    for mut event in [
+        json!({"user": "U0OTHER"}),
+        json!({"user": fake_slack::OWNER, "edited": {"user": fake_slack::OWNER, "ts": slack.ts()}}),
+        json!({"user": fake_slack::OWNER, "subtype": "file_share", "files": [{"id": "F1"}]}),
+        json!({"user": fake_slack::OWNER, "blocks": [{"type": "rich_text", "elements": [{
+            "type": "rich_text_quote", "elements": [{"type": "text", "text": addressed}]
+        }]}]}),
+        json!({"user": fake_slack::OWNER, "attachments": [{"is_msg_unfurl": true}]}),
+    ] {
+        let ts = slack.ts();
+        event["type"] = json!("message");
+        event["channel"] = json!(GEN);
+        event["text"] = json!(addressed);
+        event["ts"] = json!(ts);
+        slack.push(event);
+        assert_eq!(reply(GEN, &ts)["text"], "the answer");
+        lead_idle(&hub);
+    }
+
+    let dm = slack.say(DM, fake_slack::OWNER, "멈춰", None);
+    let idle = reply(DM, &dm);
+    assert!(
+        idle["text"].as_str().unwrap().contains("Nothing to stop"),
+        "{idle}"
+    );
+    slack.say(DM, fake_slack::OWNER, "long work", None);
+    hub.until(WAIT, || {
+        (hub.json(&["chat", "status", "--json"])["session"]["status"] == "working").then_some(())
+    });
+    slack.use_current_clock();
+    let stop = slack.say(GEN, fake_slack::OWNER, &addressed, None);
+    let stopped = reply(GEN, &stop);
+    assert!(
+        stopped["text"]
+            .as_str()
+            .unwrap()
+            .contains("Stopped Cataly's current turn"),
+        "{stopped}"
+    );
+    lead_idle(&hub);
+    for (room, ts) in [(DM, dm), (GEN, stop)] {
+        assert_eq!(
+            requests(&hub, &format!("[slack {room}/{ts}]")),
+            Vec::<String>::new()
+        );
+    }
+    assert!(hub.stop().success());
+}
+
 #[test]
 fn slack_superkit_edited_history_cannot_authorize_a_change() {
     let slack = FakeSlack::start();

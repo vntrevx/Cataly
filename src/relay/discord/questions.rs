@@ -723,42 +723,49 @@ fn pick(choices: &[String], item: &str) -> Option<usize> {
     if let Ok(n) = item.parse::<usize>() {
         return (1..=choices.len()).contains(&n).then(|| n - 1);
     }
-    let hits: Vec<usize> = choices
+    let mut hits = choices
         .iter()
         .enumerate()
-        .filter(|(_, c)| c.eq_ignore_ascii_case(item))
-        .map(|(i, _)| i)
-        .collect();
-    match hits.as_slice() {
-        [one] => Some(*one),
-        _ => None,
+        .filter(|(_, c)| c.eq_ignore_ascii_case(item));
+    let (one, _) = hits.next()?;
+    hits.next().is_none().then_some(one)
+}
+
+/// Every item must name an offered choice, even in a comma-separated answer.
+fn picks<T>(
+    choices: &[String],
+    text: &str,
+    multi: bool,
+    value: impl Fn(usize) -> Option<T>,
+) -> Option<Vec<T>> {
+    let item = |s: &str| pick(choices, s).and_then(&value);
+    if multi {
+        text.split(',').map(item).collect()
+    } else {
+        Some(vec![item(text)?])
     }
 }
 
-/// A typed answer (DISC-OUT req. 70, 72) to a card with one part: an option number, a unique
-/// label, or for `ask` free text. A card with several parts takes [`typed::part_value`].
-fn typed_answer(card: &Card, text: &str, words: &typed::Words) -> Result<Value, String> {
+/// A typed answer (DISC-OUT req. 70, 72) to a card with one part. Only a reply can supply
+/// free text; `None` leaves an ordinary message for intake.
+fn typed_answer(
+    card: &Card,
+    text: &str,
+    reply: bool,
+    words: &typed::Words,
+) -> Result<Option<Value>, String> {
     let text = text.trim();
     if text.is_empty() || text.chars().count() > DISCORD_LIMIT {
         return Err(words.length.into());
     }
-    let pick = |item: &str| pick(&card.choices, item);
     match &card.kind {
         Kind::Ask { question, multi } => {
-            let items: Vec<&str> = if *multi {
-                text.split(',').collect()
-            } else {
-                vec![text]
-            };
-            let picked: Option<Vec<&String>> = items
-                .iter()
-                .map(|i| pick(i).and_then(|n| card.choices.get(n)))
-                .collect();
-            Ok(match picked {
-                Some(labels) => json!({"answers": [{"id": question, "selectedOptions": labels}]}),
-                None => {
+            let labels = picks(&card.choices, text, *multi, |n| card.choices.get(n));
+            Ok(match labels {
+                Some(labels) => Some(json!({"answers": [{"id": question, "selectedOptions": labels}]})),
+                None => reply.then(|| {
                     json!({"answers": [{"id": question, "selectedOptions": [], "customInput": text}]})
-                }
+                }),
             })
         }
         Kind::Fields { .. } | Kind::Asks { .. } => Err(words.which.into()),
@@ -770,31 +777,32 @@ fn typed_answer(card: &Card, text: &str, words: &typed::Words) -> Result<Value, 
             multi,
             limits,
         } => {
-            if *free {
+            let value = if *free {
+                if !reply {
+                    return Ok(None);
+                }
                 words.check(&neutral(field), limits, text)?;
-                return Ok(form_data(field, hidden, json!(text)));
-            }
-            let items: Vec<&str> = if *multi {
-                text.split(',').collect()
+                json!(text)
             } else {
-                vec![text]
+                let picked = picks(&card.choices, text, *multi, |n| values.get(n))
+                    .ok_or_else(|| words.number(card.choices.len()))?;
+                if *multi {
+                    json!(picked)
+                } else {
+                    json!(picked.first())
+                }
             };
-            let picked: Option<Vec<&String>> = items
-                .iter()
-                .map(|i| pick(i).and_then(|n| values.get(n)))
-                .collect();
-            match picked {
-                Some(v) if *multi => Ok(form_data(field, hidden, json!(v))),
-                Some(v) => Ok(form_data(field, hidden, json!(v.first()))),
-                None => Err(words.number(card.choices.len())),
-            }
+            Ok(Some(form_data(field, hidden, value)))
         }
-        Kind::Select | Kind::Confirm => match pick(text) {
-            Some(i) if card.kind == Kind::Select => Ok(json!({ "value": card.choices.get(i) })),
-            Some(i) => Ok(json!({ "confirmed": i == 0 })),
-            None => Err(words.number(card.choices.len())),
-        },
-        Kind::Text => Ok(json!({ "value": text })),
+        Kind::Select | Kind::Confirm => {
+            let i = pick(&card.choices, text).ok_or_else(|| words.number(card.choices.len()))?;
+            Ok(Some(if card.kind == Kind::Select {
+                json!({ "value": card.choices.get(i) })
+            } else {
+                json!({ "confirmed": i == 0 })
+            }))
+        }
+        Kind::Text => Ok(reply.then(|| json!({ "value": text }))),
         Kind::Approval => Err("approvals are answered with the buttons".into()),
         Kind::Proof { .. } => Err("proof cards are answered with the buttons".into()),
         Kind::Restart { .. } => Err("a restart offer is taken with its button".into()),
@@ -1680,11 +1688,13 @@ impl<T: Runtime> Intake<T> {
         }
     }
 
-    /// An owner message that answers an open question (DISC-OUT req. 70-73): a reply to the question
-    /// (or to one part of it), or a plain message in its channel when exactly one question is open
-    /// there. On a card with several parts it answers one part; the others stay open. A plain
-    /// message that does not parse as an answer is not one: it goes to normal intake, uncorrected.
+    /// A file-free reply can answer a question or one of its parts. A plain message can only
+    /// choose an offered option on the sole open question (DISC-OUT req. 70-73). A file belongs
+    /// with its caption in the request envelope, even when sent as a reply to the card.
     pub(super) async fn answer_by_text(&self, row: &QueueRow, inbound: &Inbound) -> bool {
+        if !inbound.attachments.is_empty() || !inbound.authenticated_owner {
+            return false;
+        }
         let target = {
             let inner = self.cards.lock();
             let here: Vec<&Card> = inner
@@ -1706,7 +1716,7 @@ impl<T: Runtime> Intake<T> {
             });
             match (replied, here.as_slice()) {
                 (Some((c, part)), _) => Some(((*c).clone(), part, true)),
-                // Free input is a fallback, not a claim on explicit local commands.
+                // Even an exact option label cannot claim a local command.
                 (None, [one])
                     if inbound.plain
                         && row.seq > one.message.seq()
@@ -1721,9 +1731,7 @@ impl<T: Runtime> Intake<T> {
         let Some((card, part, reply)) = target else {
             return false;
         };
-        if !inbound.authenticated_owner
-            || self.jobs.ctx().config.borrow().discord.owners() != self.owners
-        {
+        if self.jobs.ctx().config.borrow().discord.owners() != self.owners {
             return false;
         }
         let words = typed::words(self.language);
@@ -1732,8 +1740,9 @@ impl<T: Runtime> Intake<T> {
                 .answer_part(row, inbound, &card, part, reply, &words)
                 .await;
         }
-        let answer = match typed_answer(&card, &inbound.text, &words) {
-            Ok(a) => a,
+        let answer = match typed_answer(&card, &inbound.text, reply, &words) {
+            Ok(Some(a)) => a,
+            Ok(None) => return false,
             Err(problem) => {
                 if reply {
                     self.correct(&card, row, &words.retry(&problem)).await;
@@ -1770,8 +1779,9 @@ impl<T: Runtime> Intake<T> {
             }
             return reply;
         };
-        let val = match typed::part_value(card, n, &inbound.text, words) {
-            Ok(v) => v,
+        let val = match typed::part_value(card, n, &inbound.text, reply, words) {
+            Ok(Some(v)) => v,
+            Ok(None) => return false,
             Err(problem) => {
                 if reply {
                     self.correct(card, row, &words.retry(&problem)).await;
@@ -1837,7 +1847,7 @@ mod tests {
     use crate::host::dialogs::dialog_of;
 
     fn typed_answer(card: &Card, text: &str) -> Result<Value, String> {
-        super::typed_answer(card, text, &typed::words(Language::English))
+        super::typed_answer(card, text, true, &typed::words(Language::English)).map(Option::unwrap)
     }
 
     /// Local-only dialogs are remembered while open and forgotten once gone.
@@ -2262,7 +2272,7 @@ mod tests {
         let ko = typed::words(Language::Korean);
         assert_eq!(
             ko.hint,
-            "번호를 누르거나, 원하는 답을 채팅으로 보내 주세요."
+            "이 메시지에 파일 없이 답장해 주세요. 선택지가 있으면 번호나 이름만 보내셔도 돼요."
         );
         assert_eq!(ko.answered, "주인님이 채팅으로 답했습니다.");
         assert_eq!(
@@ -2273,7 +2283,7 @@ mod tests {
         let en = typed::words(Language::English);
         assert_eq!(
             en.hint,
-            "Reply to this message with a number or your answer."
+            "Reply here without files. If there are options, you can also send a number or label."
         );
         assert_eq!(
             en.retry("x"),
@@ -2282,9 +2292,12 @@ mod tests {
         let confirm = dialog_of(&json!({"id": "c", "method": "confirm", "title": "Go?"})).unwrap();
         let mut cc = card(&confirm);
         cc.kind = Kind::Confirm;
-        assert_eq!(super::typed_answer(&cc, "maybe", &ko), Err(ko.number(2)));
         assert_eq!(
-            super::typed_answer(&cc, " ", &ko),
+            super::typed_answer(&cc, "maybe", true, &ko),
+            Err(ko.number(2))
+        );
+        assert_eq!(
+            super::typed_answer(&cc, " ", true, &ko),
             Err(ko.length.to_string())
         );
     }
@@ -2301,41 +2314,59 @@ mod tests {
         assert_eq!(typed::part_of(&c, None), None, "three parts open");
         assert_eq!(typed::part_of(&c, Some(1)), Some(1));
         assert_eq!(
-            typed::part_value(&c, 1, "2", &en),
-            Ok(panel::Val::Picks(vec![1]))
+            typed::part_value(&c, 1, "2", false, &en),
+            Ok(Some(panel::Val::Picks(vec![1])))
         );
         assert_eq!(
-            typed::part_value(&c, 0, "b", &en),
-            Ok(panel::Val::Picks(vec![1]))
+            typed::part_value(&c, 0, "b", true, &en),
+            Ok(Some(panel::Val::Picks(vec![1])))
         );
-        // OMP takes custom input for an `ask` question.
+        // A reply can supply custom input even when an `ask` part offers choices.
+        assert_eq!(typed::part_value(&c, 0, "neither", false, &en), Ok(None));
         assert_eq!(
-            typed::part_value(&c, 0, "neither", &en),
-            Ok(panel::Val::Text("neither".into()))
-        );
-        assert_eq!(
-            typed::part_value(&c, 2, "because", &en),
-            Ok(panel::Val::Text("because".into()))
+            typed::part_value(&c, 0, "neither", true, &en),
+            Ok(Some(panel::Val::Text("neither".into())))
         );
         c.draft[0] = panel::Val::Picks(vec![0]);
         c.draft[1] = panel::Val::Picks(vec![1]);
         assert_eq!(typed::part_of(&c, None), Some(2), "the only open part");
-        c.draft[2] = panel::Val::Text("because".into());
+        assert_eq!(typed::part_value(&c, 2, "because", false, &en), Ok(None));
+        c.draft[2] = typed::part_value(&c, 2, "because", true, &en)
+            .unwrap()
+            .unwrap();
         let a = panel::answer(&c.kind, c.items.as_deref().unwrap(), &c.draft, &en).unwrap();
         assert_eq!(a["answers"][2]["customInput"], "because");
         // A form's choice field takes only its options.
         let html = r#"<form><p>Release</p><fieldset><legend>Channel</legend><label><input type="radio" name="channel" value="s"> Stable</label><label><input type="radio" name="channel" value="b"> Beta</label></fieldset><label>Note <input type="text" name="note" maxlength="5"></label></form>"#;
         let f = card(&dialog_of(&json!({"id": "f", "method": "form", "html": html})).unwrap());
         assert_eq!(
-            typed::part_value(&f, 0, "beta", &en),
-            Ok(panel::Val::Picks(vec![1]))
+            typed::part_value(&f, 0, "beta", true, &en),
+            Ok(Some(panel::Val::Picks(vec![1])))
         );
-        assert_eq!(typed::part_value(&f, 0, "gamma", &en), Err(en.number(2)));
-        assert!(typed::part_value(&f, 1, "too long", &en).is_err());
+        assert_eq!(
+            typed::part_value(&f, 0, "gamma", true, &en),
+            Err(en.number(2))
+        );
+        assert!(typed::part_value(&f, 1, "too long", true, &en).is_err());
         assert_eq!(
             en.recorded("Channel"),
             "Taken for Channel; fill in the rest, then press Submit."
         );
+    }
+
+    #[test]
+    fn plain_ask_answers_must_match_every_choice_unambiguously() {
+        let en = typed::words(Language::English);
+        let mut c = card(&ask(None, true));
+        assert_eq!(
+            super::typed_answer(&c, "1, blue", false, &en),
+            Ok(Some(
+                json!({"answers":[{"id":"q1","selectedOptions":["Red","Blue"]}]})
+            ))
+        );
+        assert_eq!(super::typed_answer(&c, "1, green", false, &en), Ok(None));
+        c.choices.push("RED".into());
+        assert_eq!(super::typed_answer(&c, "red", false, &en), Ok(None));
     }
 
     #[test]

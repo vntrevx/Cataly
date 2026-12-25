@@ -5063,6 +5063,104 @@ fn holds(file: &Value, text: &str) -> bool {
         .is_some_and(|t| t.contains(text))
 }
 
+fn open_shared_thread(hub: &TestHub, work: &Path) {
+    let options = json!({ "thread": format!("discord:{THREAD}"), "cwd": work });
+    for key in ["shared-a", "shared-b"] {
+        open(hub, key, &options);
+    }
+}
+
+#[test]
+fn a_shared_work_thread_waits_for_one_recipient_without_approving() {
+    let (mut hub, work) = lane_hub("");
+    let fake = owner_room(&hub);
+    fake.thread(THREAD, CH);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!(
+        "{config}remote_approvals = true\n[cataly]\nmodel = 'fake/primary'\ncwd = \"{}\"\n\
+         work_threads = 'work'\n",
+        work.display()
+    ));
+    hub.fixture("omp", "evalask", Some(""));
+    start(&mut hub);
+    let discord = || hub.json(&["status", "discord", "--json"]);
+    hub.until(WAIT, || (discord()["healthy"] == true).then_some(()));
+    open_shared_thread(&hub, &work);
+    let remaining = record(&hub, "shared-b");
+    lane(
+        &hub,
+        "send",
+        &json!({ "key": "shared-b", "text": "run the EVALASK cell" }),
+    )
+    .unwrap();
+    fake.wait(WAIT, |f| {
+        f.bot_messages(THREAD)
+            .into_iter()
+            .find(|m| m["components"].as_array().is_some_and(|c| !c.is_empty()))
+    });
+
+    let first = live_id();
+    let second = first + 1;
+    fake.say(FakeDiscord::message(THREAD, first, OWNER, "Approve"));
+    fake.say(FakeDiscord::message(THREAD, second, OWNER, "check logout"));
+    hub.until(WAIT, || (discord()["counts"]["queued"] == 2).then_some(()));
+
+    // A later message elsewhere goes through a whole round while both claimants are live.
+    let other = first + 2;
+    fake.say(FakeDiscord::message(CH, other, OWNER, "check the index"));
+    let other = other.to_string();
+    fake.wait(WAIT, |f| {
+        f.bot_messages(CH)
+            .into_iter()
+            .find(|m| m["message_reference"]["message_id"] == other)
+    });
+    assert_eq!(discord()["counts"]["held"], 0);
+    let claimed: i64 = recovery::db(&hub)
+        .query_row(
+            "SELECT COUNT(*) FROM handoffs WHERE relay = 'discord' AND room = ?1",
+            [THREAD],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(claimed, 0);
+    assert_eq!(record(&hub, "shared-b")["dialogs"][0]["id"], "eval-1");
+
+    // Only an explicit dialog answer settles the approval. No room release or new message.
+    lane(
+        &hub,
+        "answer",
+        &json!({ "key": "shared-b", "dialog": "eval-1", "answer": { "value": "Deny" } }),
+    )
+    .unwrap();
+    hub.until(WAIT, || {
+        (record(&hub, "shared-b")["agent"] == "idle").then_some(())
+    });
+    lane(&hub, "close", &json!({ "key": "shared-a", "note": "done" })).unwrap();
+    hub.until(WAIT, || (discord()["counts"]["queued"] == 0).then_some(()));
+    assert_eq!(record(&hub, "shared-b")["run_id"], remaining["run_id"]);
+    let text = std::fs::read_to_string(remaining["session_file"].as_str().unwrap()).unwrap();
+    let first = format!("[discord {THREAD}/{first}]");
+    let second = format!("[discord {THREAD}/{second}]");
+    assert_eq!(text.matches(&first).count(), 1);
+    assert_eq!(text.matches(&second).count(), 1);
+    assert!(text.find(&first).unwrap() < text.find(&second).unwrap());
+    assert!(text.contains("> Approve") && text.contains("> check logout"));
+    hub.stop();
+}
+
+#[test]
+fn cataly_takes_a_shared_work_thread_with_both_claimants() {
+    let (fake, mut hub, work) = discord_lane_hub_with(|_| "work_threads = 'cataly'\n".into());
+    open_shared_thread(&hub, &work);
+    let id = live_id();
+    fake.say(FakeDiscord::message(THREAD, id, OWNER, "check both tasks"));
+    let tag = format!("[discord {THREAD}/{id}]");
+    let (_, text) = lead_received(&hub, &tag);
+    let prompt = text.lines().find(|line| line.contains(&tag)).unwrap();
+    assert!(prompt.contains("shared-a") && prompt.contains("shared-b"));
+    hub.stop();
+}
+
 /// Two lanes on one post in the work-session forum: its status is the post's tag, and the status
 /// word an earlier version put in its title comes off with the first change. The first completed
 /// close leaves the tag alone for the other lane; the last one tags it done. The post is never
@@ -5081,13 +5179,7 @@ fn a_completed_lane_leaves_a_post_another_lane_uses_open() {
         fake.config(&token, OWNER, &[CH, FORUM])
     ));
     start(&mut hub);
-    for key in ["shared-a", "shared-b"] {
-        open(
-            &hub,
-            key,
-            &json!({ "thread": format!("discord:{THREAD}"), "cwd": work }),
-        );
-    }
+    open_shared_thread(&hub, &work);
     let edits = |f: &FakeDiscord| f.calls("PATCH", &format!("/channels/{THREAD}"));
     let (working, done) = (format!("{FORUM}1"), format!("{FORUM}3"));
     // The working tag, and the old status word off the title.

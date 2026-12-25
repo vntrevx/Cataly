@@ -150,12 +150,14 @@ const lastThinking = (ctx: Ctx) => safe(() => ctx.sessionManager.getEntries().fi
 /** Agent registry IDs of this realm's accepted sessions and subagents, with the session the hub knows. */
 const owners = new Map<string, string>();
 
+const literalPaths = /(?:[ \t>./\w-]|'[^'\n]*'|"[^"$`\\\n]*")*/.source;
+const literalSink = new RegExp(String.raw`^[ \t\n]*(?:cat|tee)(?=[ \t<>])${literalPaths}<<(-?)[ \t]*(['"])([\w-]+)\2(?=[ \t>\n])${literalPaths}\n`);
+
 /** Only literal input to a plain data sink is inert. Leave pipelines, substitutions and
  * shell input intact for rule 0. Stop at the first terminator: later commands still run. */
 function possibleReset(command: string): boolean {
 	if (!/reset|[rset]['"\\]|\$/i.test(command)) return false;
-	const sink = /^[ \t\n]*(?:cat|tee)(?=[ \t<>])[ \t>./\w-]*<<(-?)[ \t]*(['"])([\w-]+)\2(?=[ \t>\n])[ \t>./\w-]*\n/;
-	for (let head; (head = sink.exec(command));) {
+	for (let head; (head = literalSink.exec(command));) {
 		const end = new RegExp(`\\n${head[1] ? "\\t*" : ""}${head[3]}(?:\\n|$)`).exec(command);
 		if (!end) break;
 		command = command.slice(end.index + end[0].length);
@@ -179,7 +181,8 @@ export class Bridge {
 	// Host capabilities and turn state.
 	toolsActive: Promise<unknown> = Promise.resolve(); private reportedCapabilities?: string;
 	private registered = new Set<string>(); private activeBridgeTools = new Set<string>();
-	private keywordEnabled?: (id: string) => boolean; memory?: Promise<WorkerMemory | undefined>;
+	private keywordEnabled?: (id: string) => boolean; private workDefaults?: () => void;
+	memory?: Promise<WorkerMemory | undefined>;
 	jobs = new Set<string>(); lastAnswer = false; private activeTurn?: string;
 	pin?: string; fallbackTo = ""; private localPin?: { facts: Json; file: string };
 	private thinkingStart?: string; private thinkingJournal: { launch?: boolean; saved_auto?: boolean; changed_auto?: boolean } = {};
@@ -220,11 +223,13 @@ export class Bridge {
 			this.pi.on("tool_call", this.toolCall);
 		} else if (!this.token && !marked(ctx)) return;
 		[this.ctx, this.session, this.sessionFile] = [ctx, id, file];
-		// Capture the optional setting handles in OMP's session scope, not in a later socket callback.
-		if (!sub && ctx.mode === "rpc" && this.deps.env.CATALY_MANAGED_SUPERKIT === "on") {
-			const [registry, settings] = await Promise.all([import("@oh-my-pi/pi-coding-agent/config/registry"), import("@oh-my-pi/pi-coding-agent/config/settings")]).catch(() => []);
-			const scope = safe(() => settings?.findScopedSettings(ctx.cwd));
-			this.keywordEnabled = scope ? id => safe(() => registry?.lookup(`magicKeywords.${id}`)?.get(scope)) === true : undefined;
+		// Only OMP's plugin loader supplies the registry; the standalone bridge has no runtime SDK dependency.
+		// Capture this session's scope here but change it only after the hub authenticates a work session.
+		if (!sub && ctx.mode === "rpc" && this.pi.pi?.settings) {
+			const registry = await import("@oh-my-pi/pi-coding-agent/config/registry").catch(() => undefined);
+			const scope = this.pi.pi.settings, modes = registry?.lookup("goal.continuationModes");
+			this.workDefaults = () => { if (modes && !modes.isConfigured(scope)) modes.override(scope, ["interactive", "rpc"]); };
+			this.keywordEnabled = id => safe(() => registry?.lookup(`magicKeywords.${id}`)?.get(scope)) === true;
 		}
 		await this.anchorThinking(ctx, transition?.reason);
 		await this.connect();
@@ -490,6 +495,7 @@ export class Bridge {
 	/** Install handlers once; commands wait for role-tool activation so goal mode cannot drop a pending tool. */
 	wire_up(): void {
 		this.wired = true; const pi = this.pi;
+		if (this.role === "lane") this.workDefaults?.();
 		this.timer(() => this.capabilities(true), HEARTBEAT_MS, true);
 		pi.on("before_agent_start", async (e, ctx) => (await this.barrier(ctx), this.guide(e, ctx)));
 		// A subagent already installed this hook before its first hello.
@@ -613,8 +619,7 @@ export class Bridge {
 		const local = new AbortController(), { promise, resolve } = Promise.withResolvers<unknown>();
 		this.forms.set(call, resolve);
 		const here = Promise.resolve(safe(() => ask.call(ctx.ui, (e.input as Json)?.questions as ExtensionAskDialogQuestion[], { signal: local.signal })));
-		const { by, answer } = await Promise.race([here.catch(() => undefined).then(answer => ({ by: "the terminal", answer })),
-			promise.then(answer => ({ by: "Discord", answer }))]);
+		const { by, answer } = await Promise.race([here.catch(() => undefined).then(answer => ({ by: "the terminal", answer })), promise.then(answer => ({ by: "Discord", answer }))]);
 		this.forms.delete(call); local.abort();
 		this.event("form_closed", { call, by });
 		return { block: true, reason: answer === undefined ? "The user dismissed the question." : `The user answered (at ${by}): ${JSON.stringify(answer)}` };
@@ -634,7 +639,7 @@ export class Bridge {
 		this.localPin = answer.local_pin === true && !this.tern && facts?.model ? { facts, file: this.sessionFile } : undefined;
 	}
 
-	/** EXT req. 38-39: an unchanged ordinary headless pin needs no connection. Any change
+	/** EXT req. 38-39: an unchanged verified headless pin needs no connection. Any change
 	 * retires that observation, including a return from a mismatch that the hub must clear. */
 	async barrier(ctx: Ctx): Promise<void> {
 		if (!this.pin || ctx?.agent?.kind === "sub") return;

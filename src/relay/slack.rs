@@ -635,17 +635,30 @@ impl SlackRelay {
 /// Shares can have ordinary-looking fallback text. Only direct rich-text sections
 /// supply the owner's own words, never a quote, code example or shared attachment.
 fn original_text(m: &Value) -> bool {
-    fn direct_block(block: &Value) -> bool {
+    fn direct_block(block: &Value, words: &mut bool) -> bool {
         let Some(elements) = block.get("elements").and_then(Value::as_array) else {
             return false;
         };
         match field(block, "type") {
-            Some("rich_text") => elements
-                .iter()
-                .all(|part| field(part, "type") == Some("rich_text_section") && direct_block(part)),
+            Some("rich_text") => elements.iter().all(|part| {
+                field(part, "type") == Some("rich_text_section") && direct_block(part, words)
+            }),
             Some("rich_text_section") => elements.iter().all(|item| {
-                matches!(field(item, "type"), Some("user" | "text"))
-                    && item.pointer("/style/code") != Some(&Value::Bool(true))
+                if item.pointer("/style/code") == Some(&Value::Bool(true)) {
+                    return false;
+                }
+                match field(item, "type") {
+                    Some("text") => {
+                        let Some(text) = field(item, "text") else {
+                            return false;
+                        };
+                        *words |= !text.trim().is_empty();
+                        true
+                    }
+                    Some("user") => true,
+                    Some("emoji") => field(item, "name").is_some_and(|n| !n.trim().is_empty()),
+                    _ => false,
+                }
             }),
             _ => false,
         }
@@ -653,8 +666,11 @@ fn original_text(m: &Value) -> bool {
     m.get("attachments")
         .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
         && m.get("blocks").is_none_or(|v| {
-            v.as_array()
-                .is_some_and(|blocks| blocks.iter().all(direct_block))
+            // Mentions and emoji can accompany words, not supply them via fallback text.
+            v.as_array().is_some_and(|blocks| {
+                let mut words = false;
+                blocks.is_empty() || (blocks.iter().all(|b| direct_block(b, &mut words)) && words)
+            })
         })
 }
 
@@ -1654,7 +1670,21 @@ mod tests {
             json!({"attachments": [{"is_msg_unfurl": true}]}),
             json!({"blocks": [{"type": "rich_text", "elements": [{"type": "rich_text_quote"}]}]}),
             json!({"blocks": [{"type": "rich_text", "elements": [{
-                "type": "rich_text_section", "elements": [{"type": "text", "style": {"code": true}}]
+                "type": "rich_text_section", "elements": [
+                    {"type": "text", "text": "멈춰", "style": {"code": true}},
+                    {"type": "emoji", "name": "wave"}
+                ]
+            }]}]}),
+            json!({"text": "멈춰", "blocks": [{"type": "rich_text", "elements": [{
+                "type": "rich_text_section", "elements": [
+                    {"type": "user", "user_id": "U1"}, {"type": "text", "text": " "},
+                    {"type": "emoji", "name": "wave"}
+                ]
+            }]}]}),
+            json!({"blocks": [{"type": "rich_text", "elements": [{
+                "type": "rich_text_section", "elements": [
+                    {"type": "text", "text": "멈춰"}, {"type": "emoji", "name": ""}
+                ]
             }]}]}),
         ] {
             assert!(!plain_message(&message));

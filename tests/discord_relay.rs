@@ -3795,55 +3795,21 @@ fn questions_are_answered_by_the_owner_once() {
 /// another request.
 #[test]
 fn plain_non_answers_to_choice_questions_reach_the_lead() {
-    for mut dialog in [
+    for dialog in [
         json!({"method": "confirm", "title": "Continue?"}),
         json!({"method": "select", "title": "Pick a color", "options": ["Red", "Blue"]}),
         json!({"method": "form", "html": "<form><label>Color <select name=\"color\"><option value=\"Red\">Red</option><option value=\"Blue\">Blue</option></select></label></form>"}),
     ] {
         let fake = FakeDiscord::start();
-        let mut hub = relay_hub(&fake, &["ask"], "");
-        dialog["type"] = json!("extension_ui_request");
-        dialog["id"] = json!("d1");
-        hub.fixture("omp", "ask.json", Some(&dialog.to_string()));
-        hub.start();
-        ready(&hub);
-        assert!(hub.cli(&["chat", "send", "ASK"]).status.success());
-        let q = question(&fake);
-        let qid = q["id"].as_str().unwrap();
+        let (mut hub, qid) = open_question(&fake, dialog);
         let plain = qid.parse::<u64>().unwrap() + 1;
         let text = "tell me the current status";
         let plain_id = plain.to_string();
         fake.say(FakeDiscord::message(CH, plain, OWNER, text));
-        // The lead's inbox accepts the request while its open dialog delays delivery to OMP.
-        // The old path posts a correction instead, so wait for either observable outcome.
-        let inbox = hub.until(WAIT, || {
-            let inbox = hub.json(&["chat", "inbox", "--json"]).to_string();
-            (inbox.contains(&plain_id)
-                || fake
-                    .creates()
-                    .iter()
-                    .any(|c| reference(c).as_deref() == Some(plain_id.as_str())))
-            .then_some(inbox)
-        });
-        assert!(
-            inbox.contains(&plain_id),
-            "plain owner request was consumed as an answer: {dialog}; inbox: {inbox}"
-        );
-        assert!(
-            !fake
-                .creates()
-                .iter()
-                .any(|c| reference(c).as_deref() == Some(plain_id.as_str())),
-            "a plain non-answer is not corrected: {dialog}"
-        );
-        assert_eq!(
-            hub.json(&["chat", "status", "--json"])["session"]["dialogs"][0]["id"],
-            "d1",
-            "the plain message leaves the question open"
-        );
+        waiting_request(&hub, &fake, plain);
 
         let reply = plain + 100;
-        fake.say(reply_to(reply, qid, "1"));
+        fake.say(reply_to(reply, &qid, "1"));
         let forwarded = hub.until(WAIT, || {
             let forwarded = requests(&hub);
             (forwarded.iter().any(|r| r.contains(&plain_id))
@@ -3865,7 +3831,7 @@ fn local_commands_take_precedence_over_implicit_free_input() {
     hub.fixture(
         "omp",
         "ask.json",
-        Some(r#"{"type":"extension_ui_request","method":"ask","id":"d1","questions":[{"id":"q","question":"Which command?","options":[{"label":"Help"},{"label":"Other"}]}]}"#),
+        Some(r#"{"type":"extension_ui_request","method":"ask","id":"d1","questions":[{"id":"q","question":"Which command?","options":[{"label":"!review cataly"},{"label":"/STOP"}]}]}"#),
     );
     hub.start();
     ready(&hub);
@@ -3916,59 +3882,173 @@ fn local_commands_take_precedence_over_implicit_free_input() {
     assert!(hub.stop().success());
 }
 
-/// A plain owner message that parses as an answer still answers the only open question: free text
-/// for Ask and text forms, an option number or label for Confirm, Select and a select form.
+/// Open a lead question without a Discord request, including cards with no buttons.
+fn open_question(fake: &FakeDiscord, mut dialog: Value) -> (TestHub, String) {
+    let mut hub = relay_hub(fake, &["ask"], "");
+    dialog["type"] = json!("extension_ui_request");
+    dialog["id"] = json!("d1");
+    hub.fixture("omp", "ask.json", Some(&dialog.to_string()));
+    hub.start();
+    ready(&hub);
+    assert!(hub.cli(&["chat", "send", "ASK"]).status.success());
+    let q = fake.wait(WAIT, |f| {
+        f.bot_messages(CH).into_iter().find(|m| {
+            m["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("**Cataly의 질문**") || s.contains("**Cataly가 "))
+        })
+    });
+    (hub, q["id"].as_str().unwrap().to_string())
+}
+
+/// The open dialog delays the hand-off to OMP. The request must wait in the inbox, not close
+/// the question or receive a correction instead.
+fn waiting_request(hub: &TestHub, fake: &FakeDiscord, id: u64) {
+    let id = id.to_string();
+    hub.until(WAIT, || {
+        let inbox = hub.json(&["chat", "inbox", "--json"]).to_string();
+        assert!(
+            !fake
+                .creates()
+                .iter()
+                .any(|c| reference(c).as_deref() == Some(id.as_str())),
+            "request {id} was corrected as an answer"
+        );
+        inbox.contains(&id).then_some(())
+    });
+    assert_eq!(
+        hub.json(&["chat", "status", "--json"])["session"]["dialogs"][0]["id"],
+        "d1",
+        "request {id} answered the question"
+    );
+}
+
+fn expect_question_answer(hub: &TestHub, mut expected: Value) {
+    expected["type"] = json!("extension_ui_response");
+    expected["id"] = json!("d1");
+    assert_eq!(lane_questions::wait_responses(hub, 1), [expected]);
+}
+
 #[test]
-fn plain_owner_messages_still_answer_questions() {
-    for (mut dialog, answer) in [
+fn free_text_requires_a_reply_to_the_question() {
+    for (dialog, expected) in [
         (
             json!({"method": "ask", "questions": [{"id": "q1", "question": "Pick a color", "options": [{"label": "Red"}, {"label": "Blue"}]}]}),
-            "!reviewing is not a command",
+            json!({"answers":[{"id":"q1", "selectedOptions":[], "customInput":"neither"}]}),
         ),
         (
             json!({"method": "form", "html": "<form><label>Note <input type=\"text\" name=\"note\"></label></form>"}),
-            "a custom answer",
+            json!({"data":{"note":"neither"}}),
         ),
         (
             json!({"method": "form", "html": "<form><label>Note <textarea name=\"note\"></textarea></label></form>"}),
-            "a custom answer",
+            json!({"data":{"note":"neither"}}),
         ),
-        (json!({"method": "confirm", "title": "Continue?"}), "yes"),
+        // The checked radio leaves only the text field open.
+        (
+            json!({"method":"form", "html":r#"<form><label><input type="radio" name="color" value="red" checked> Red</label><label>Note <input name="note" required></label></form>"#}),
+            json!({"data":{"color":"red","note":"neither"}}),
+        ),
+    ] {
+        let fake = FakeDiscord::start();
+        let (mut hub, qid) = open_question(&fake, dialog);
+        let plain = qid.parse::<u64>().unwrap() + 1;
+        let request = "지금 진행 상황 알려줘";
+        fake.say(FakeDiscord::message(CH, plain, OWNER, request));
+        waiting_request(&hub, &fake, plain);
+        fake.say(reply_to(plain + 1, &qid, "neither"));
+        expect_question_answer(&hub, expected);
+        let forwarded = hub.until(WAIT, || {
+            let forwarded = requests(&hub);
+            forwarded
+                .iter()
+                .any(|r| r.contains(request))
+                .then_some(forwarded)
+        });
+        assert_eq!(forwarded.len(), 1, "the explicit reply is only an answer");
+        assert!(hub.stop().success());
+    }
+}
+
+#[test]
+fn replies_with_files_reach_the_lead_instead_of_answering_the_card() {
+    let fake = FakeDiscord::start();
+    let (mut hub, qid) = open_question(
+        &fake,
+        json!({"method": "ask", "questions": [{"id": "q1", "question": "Pick a color", "options": [{"label": "Red"}, {"label": "Blue"}]}]}),
+    );
+    let base = qid.parse::<u64>().unwrap();
+    for (id, text, name) in [(base + 1, "", "log.txt"), (base + 2, "Red", "shot.png")] {
+        let mut message = reply_to(id, &qid, text);
+        message["attachments"] = json!([{
+            "filename": name, "size": 42, "url": format!("https://cdn/{name}")
+        }]);
+        fake.say(message);
+        waiting_request(&hub, &fake, id);
+    }
+    fake.say(reply_to(base + 3, &qid, "2"));
+    expect_question_answer(
+        &hub,
+        json!({"answers":[{"id":"q1","selectedOptions":["Blue"]}]}),
+    );
+    let forwarded = hub.until(WAIT, || {
+        let forwarded = requests(&hub).join("\n");
+        (forwarded.contains("log.txt") && forwarded.contains("shot.png")).then_some(forwarded)
+    });
+    assert_eq!(
+        forwarded.matches("[file] attachment").count(),
+        2,
+        "{forwarded}"
+    );
+    assert!(forwarded.contains("https://cdn/log.txt"), "{forwarded}");
+    assert!(forwarded.contains("https://cdn/shot.png"), "{forwarded}");
+    assert!(forwarded.contains("> Red"), "{forwarded}");
+    assert!(hub.stop().success());
+}
+
+/// An unambiguous option number or label still answers the sole open question without a reply.
+#[test]
+fn plain_owner_messages_still_answer_questions() {
+    for (dialog, answer, expected) in [
+        (
+            json!({"method": "ask", "questions": [{"id": "q1", "question": "Pick a color", "options": [{"label": "Red"}, {"label": "Blue"}]}]}),
+            "blue",
+            json!({"answers":[{"id":"q1", "selectedOptions":["Blue"]}]}),
+        ),
+        (
+            json!({"method": "confirm", "title": "Continue?"}),
+            "yes",
+            json!({"confirmed": true}),
+        ),
+        (
+            json!({"method": "confirm", "title": "Continue?"}),
+            "NO",
+            json!({"confirmed": false}),
+        ),
         (
             json!({"method": "select", "title": "Pick a color", "options": ["Red", "Blue"]}),
             "2",
+            json!({"value":"Blue"}),
         ),
         (
             json!({"method": "form", "html": "<form><label>Color <select name=\"color\"><option value=\"Red\">Red</option><option value=\"Blue\">Blue</option></select></label></form>"}),
             "Red",
+            json!({"data":{"color":"Red"}}),
         ),
     ] {
         let fake = FakeDiscord::start();
-        let mut hub = relay_hub(&fake, &["ask"], "");
-        dialog["type"] = json!("extension_ui_request");
-        dialog["id"] = json!("d1");
-        hub.fixture("omp", "ask.json", Some(&dialog.to_string()));
-        hub.start();
-        ready(&hub);
-        assert!(hub.cli(&["chat", "send", "ASK"]).status.success());
-        // `[hub] language` defaults to Korean: the card heads are Cataly's own words.
-        let q = fake.wait(WAIT, |f| {
-            f.bot_messages(CH).into_iter().find(|m| {
-                m["content"]
-                    .as_str()
-                    .is_some_and(|s| s.contains("**Cataly의 질문**") || s.contains("**Cataly가 "))
-            })
-        });
-        let plain = q["id"].as_str().unwrap().parse::<u64>().unwrap() + 1;
+        let (mut hub, qid) = open_question(&fake, dialog);
+        let plain = qid.parse::<u64>().unwrap() + 1;
         fake.say(FakeDiscord::message(CH, plain, OWNER, answer));
         hub.until(WAIT, || {
             (hub.json(&["chat", "status", "--json"])["session"]["dialogs"] == json!([])
                 && queued(&hub, plain) == 0)
                 .then_some(())
         });
+        expect_question_answer(&hub, expected);
         assert!(
             requests(&hub).is_empty(),
-            "the plain message answers {dialog}"
+            "the plain message answers the card"
         );
         assert!(hub.stop().success());
     }

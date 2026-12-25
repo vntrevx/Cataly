@@ -56,6 +56,9 @@ async fn concurrent_first_launches_share_one_pair_of_lane_profiles() {
     assert_eq!(seen, other.await.unwrap());
     let [lane, look_only] = &seen;
     assert_eq!(lane.get("retry"), look_only.get("retry"));
+    assert!(lane.get("eval").is_none());
+    assert_eq!(look_only["eval"]["py"], false);
+    assert_eq!(look_only["eval"]["js"], false);
 
     let reloaded = config::parse("[fallback]\non = 'usage-limit'").unwrap();
     lanes.overlay(&reloaded).await.unwrap();

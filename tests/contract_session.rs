@@ -1860,7 +1860,7 @@ fn lead_follows_the_owners_omp_approval_settings_in_stock_omp() {
         refused.contains("rule 0") && refused.contains("omp.reset"),
         "{refused}"
     );
-    // `eval = "on"` (the default): the owner's OMP default asks nothing, so the cell runs.
+    // Unconfigured eval follows OMP: its default offers both kernels and asks nothing.
     let cell = json!({ "language": "js", "code": "console.log('EVAL' + '-RAN')" });
     let ran = lead_calls(&hub, model, "eval", &cell);
     assert!(ran.contains("EVAL-RAN"), "{ran}");

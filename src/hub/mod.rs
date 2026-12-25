@@ -1246,15 +1246,15 @@ fn hub_events(jobs: &Jobs) -> Events {
     })
 }
 
-/// A hand-off in doubt no longer holds its room: rooms an earlier version held for one are released
-/// before intake starts ([`crate::store::relay::RelayWrite::ReleaseDoubts`]); nothing is resent.
+/// Restore queued messages held by earlier versions before intake starts. An uncertain
+/// hand-off is never resent; an unresolved thread assignment goes back through routing.
 async fn release_doubt_holds(store: &Store) {
     use crate::store::relay::{RelayDone, RelayWrite};
     match store.relay(RelayWrite::ReleaseDoubts { only: None }).await {
         Ok(RelayDone::Released(rooms)) => {
             for (relay, room) in rooms {
                 log::info(
-                    "room held for a hand-off in doubt released",
+                    "legacy room hold released, pending input retained",
                     &[("relay", &relay), ("room", &room)],
                 );
             }

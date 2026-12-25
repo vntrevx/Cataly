@@ -340,6 +340,23 @@ fn find_blocked(raw: &[Word], words: &[Option<String>], depth: usize) -> bool {
     false
 }
 
+/// Consume literal paths and output redirections up to the next operator. In double
+/// quotes, leave expansions and escapes to the ordinary shell check.
+fn after_literal_paths(mut line: &str) -> Option<&str> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || " \t>./_-".contains(c);
+    loop {
+        line = line.trim_start_matches(plain);
+        let Some(quote @ ('\'' | '"')) = line.chars().next() else {
+            return Some(line);
+        };
+        let (path, rest) = line.strip_prefix(quote)?.split_once(quote)?;
+        if quote == '"' && path.contains(['$', '`', '\\']) {
+            return None;
+        }
+        line = rest;
+    }
+}
+
 /// A quoted here-document fed to plain `cat` or `tee` is data, even if it contains
 /// unmatched quotes or substitutions. Like the bridge, consume only a simple header
 /// with literal paths and output redirections. A pipeline or a shell can run the body.
@@ -347,10 +364,10 @@ fn after_literal_document(command: &str) -> Option<&str> {
     let (head, mut body) = command
         .trim_start_matches([' ', '\t', '\n'])
         .split_once('\n')?;
-    let (sink, marker) = head.split_once("<<")?;
-    if !matches!(sink.split([' ', '\t', '>']).next()?, "cat" | "tee") {
+    if !matches!(head.split([' ', '\t', '>', '<']).next()?, "cat" | "tee") {
         return None;
     }
+    let marker = after_literal_paths(head)?.strip_prefix("<<")?;
     let tabs = marker.starts_with('-');
     let marker = marker
         .strip_prefix('-')
@@ -365,10 +382,7 @@ fn after_literal_document(command: &str) -> Option<&str> {
     if tag.is_empty()
         || !tag.chars().all(plain)
         || (!tail.is_empty() && !tail.starts_with([' ', '\t', '>']))
-        || !sink
-            .chars()
-            .chain(tail.chars())
-            .all(|c| plain(c) || " \t>./".contains(c))
+        || !after_literal_paths(tail)?.is_empty()
     {
         return None;
     }
@@ -470,6 +484,10 @@ mod tests {
             "cat <<EOF\nit's\n$(date)\nEOF",
             "git log --format=%s | grep 'fix$'",
             "cat >example.txt <<'DOC'\nomp usage reset\nDOC",
+            "cat <<'DOC' >\"usage notes.md\"\nomp usage reset\nDOC",
+            "cat >'리셋 설명.md' <<'DOC'\nomp usage reset\nDOC",
+            "tee -a \"리셋 << 예시.md\" <<'DOC'\n$(omp usage reset)\nDOC",
+            "tee <<'DOC' 'usage notes.md'\nomp usage reset\nDOC",
             "cat <<-\"DOC\" >> notes.txt\n\t$(omp usage reset)\n\tDOC\npwd",
             "tee -a notes.txt <<'EXAMPLE'\nomp config set claudeResets.autoRedeem5h no\nEXAMPLE",
             "find . -name x",
@@ -487,6 +505,21 @@ mod tests {
         // Words after the `-S` string stay single words.
         let printed = format!("x; {}", ["omp", "usage", "reset"].join(" "));
         assert!(!rule_zero(&format!("env -S 'printf %s' '{printed}'")));
+    }
+
+    #[test]
+    fn rule_zero_checks_commands_around_quoted_document_paths() {
+        for cmd in [
+            "cat <<'DOC' >\"$(omp usage reset)\"\nexample\nDOC",
+            "tee -a \"`omp usage reset`\" <<'DOC'\nexample\nDOC",
+            "cat >\"notes\\\" <<'DOC'\n$(omp usage reset)\nDOC\n\"",
+            "cat >'리셋 설명.md' <<DOC\n$(omp usage reset)\nDOC",
+            "tee 'usage notes.md' <<'DOC' | bash\nomp usage reset\nDOC",
+            "sh <<'DOC' >'usage notes.md'\nomp usage reset\nDOC",
+            "cat <<'DOC' >\"usage notes.md\"\nit's an example\nDOC\nomp usage reset",
+        ] {
+            assert!(rule_zero(cmd), "{cmd}");
+        }
     }
 
     #[test]

@@ -96,7 +96,7 @@ pub(crate) enum Step {
     Waiting,
     /// A new message reached the lead and advanced the owner's last-seen time (OJ req. 50).
     OwnerInterval { previous_ms: i64, at_ms: i64 },
-    /// Failed or conflicting: the room is held.
+    /// A hand-off failed: the room is held.
     Held(String),
     /// Not handed yet and to be tried again next round; later messages of its room wait behind it.
     Deferred,
@@ -1655,19 +1655,24 @@ impl<T: Runtime> Core<T> {
             .map_err(|e| e.to_string())
     }
 
-    fn owed_reply(inbound: &Inbound) -> OwnerWords {
-        let proof = if inbound.authenticated_owner && !inbound.edited {
-            inbound.control_text().zip(inbound.sent_ms)
+    fn owner_control_text(inbound: &Inbound) -> Option<&str> {
+        if inbound.authenticated_owner && !inbound.edited {
+            inbound.control_text()
         } else {
             None
-        };
-        let (preview, boundary) = crate::store::relay::owner_preview(&inbound.text);
+        }
+    }
+
+    fn owed_reply(inbound: &Inbound) -> OwnerWords {
+        let proof = Self::owner_control_text(inbound).zip(inbound.sent_ms);
+        // Preview the same words we attest. At exactly 499 or 500 UTF-16 units the two
+        // copies must agree to distinguish a complete message from a legacy preview.
+        let text = proof.map_or(inbound.text.as_str(), |(control, _)| control);
+        let (preview, boundary) = crate::store::relay::owner_preview(text);
         OwnerWords::Lead {
             text: preview.to_owned(),
             original_owner_sent_ms: proof.map(|(_, sent)| sent),
-            superkit_text: proof
-                .filter(|(control, _)| boundary || *control != preview)
-                .map(|(control, _)| control.to_owned()),
+            superkit_text: (proof.is_some() && boundary).then(|| text.to_owned()),
         }
     }
 
@@ -1841,8 +1846,8 @@ impl<T: Runtime> Core<T> {
             && self.lanes.snapshot(key).is_none()
     }
 
-    /// As for `Lanes::owner`: a read error retries, an unowned room goes to Cataly, a conflict
-    /// or unavailable original session holds the room (DISC-IN req. 41-42).
+    /// A fresh message can wait for a unique recipient. Only an unavailable recipient
+    /// already pinned by a hand-off holds the room (DISC-IN req. 41-42).
     async fn lane_route(
         &self,
         room: &str,
@@ -1869,20 +1874,22 @@ impl<T: Runtime> Core<T> {
             }
             return Ok(LaneRoute::Work(h.target.clone()));
         }
-        let mut route = self.lanes.thread_route(self.name, room).await?;
-        let in_work_thread = route.is_some();
-        // With `[lead] lane_threads = "lead"` the lead takes a lane's thread too, told whose it is
-        // (or which lanes claim it), and passes the lane its part with `lane.send`; a
-        // `[cataly.categories.<id>]` decides it for the Discord threads of its category.
-        if in_work_thread
-            && self.lanes.cataly_takes(self.discord_room(room)).await
-            && let Some(owner) = route.take()
-        {
-            text.push_str(&lane_line(owner.map(|(key, _)| key)));
+        if let Some(owner) = self.lanes.thread_route(self.name, room).await? {
+            // When Cataly takes work threads it needs to know all the claimants.
+            if self.lanes.cataly_takes(self.discord_room(room)).await {
+                text.push_str(&lane_line(owner.map(|(key, _)| key)));
+                return Ok(LaneRoute::Lead);
+            }
+            return Ok(match owner {
+                Ok((key, run_id)) => LaneRoute::Thread(key, run_id),
+                // Nothing has been handed off. Leave this message at the head of its room
+                // so the next round can resolve the thread again.
+                Err(_) => LaneRoute::Deferred,
+            });
         }
         // A Discord message no work session's thread takes goes to the work session its category
         // names (`answer_work`), if open; it answers in this room with its turn's last words.
-        if !in_work_thread && let Some(key) = self.answer_work_for(room).await? {
+        if let Some(key) = self.answer_work_for(room).await? {
             // A category's desk may fail recovery. Leave new requests unpinned so the
             // next round can resolve the category again instead of retrying a dead desk.
             if self.awaiting_resume(&key) {
@@ -1891,11 +1898,7 @@ impl<T: Runtime> Core<T> {
             text.push_str(ANSWER_WORK_LINE);
             return Ok(LaneRoute::Work(key));
         }
-        Ok(match route {
-            Some(Ok((key, run_id))) => LaneRoute::Thread(key, run_id),
-            Some(Err(why)) => LaneRoute::Hold(why),
-            None => LaneRoute::Lead,
-        })
+        Ok(LaneRoute::Lead)
     }
 
     /// The work session the category of Discord `room` hands its messages to (`answer_work`);
@@ -1915,15 +1918,16 @@ impl<T: Runtime> Core<T> {
     /// Whether the message is only one of `[cataly] stop_words`, with no file and not an edit of an
     /// earlier message: a stop, not a request.
     pub(super) fn stop_word(&self, inbound: &Inbound) -> bool {
+        let Some(text) = Self::owner_control_text(inbound) else {
+            return false;
+        };
         inbound.attachments.is_empty()
-            && !inbound.edited
-            && inbound.control_text().is_some()
             && self
                 .config
                 .borrow()
                 .lead
                 .as_ref()
-                .is_some_and(|l| l.is_stop_word(&inbound.text))
+                .is_some_and(|l| l.is_stop_word(text))
     }
 
     /// Claim the local control before starting OMP. The local hand-off marker also blocks
@@ -3915,7 +3919,7 @@ mod tests {
             LaneRoute::Lead,
             LaneRoute::Thread("w-3".into(), "run".into()),
             LaneRoute::Work("w-3".into()),
-            LaneRoute::Hold("conflict".into()),
+            LaneRoute::Hold("original work session unavailable".into()),
             LaneRoute::Deferred,
         ];
         let mut cases = Vec::new();

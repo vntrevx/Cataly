@@ -191,7 +191,7 @@ Then the defaults, each applied only where the config says nothing yet:
 | Voice | First interactive Discord setup asks which provider to use. Blank keeps the current setting (off if new). `--voice off` keeps the other keys. See [Voice](#voice). | `--voice on\|off`, `--voice-provider openai\|gemini\|codex`, `--voice-auto-join on\|off` (Codex only), `--voice-channel <id\|name>`, `--voice-daily-minutes <n>`, `--voice-cap-usd <usd>` (API only), `--voice-key-file <path>` (API only) |
 
 Setup then shows one short summary (a `+` marks what this run changes; it also shows whether
-browser and computer use are on, from `[cataly] eval` and `[work] eval`) and asks once; nothing
+browser and computer use follow OMP or have a Cataly override) and asks once; nothing
 changes before you say yes. `--yes` says yes in a script; without it and without a terminal setup
 only reports. A run on a configured machine shows what is set and changes nothing. Setup records
 which avatar and banner it set in `discord-profile.json` in the state folder, so it can tell them
@@ -371,7 +371,10 @@ Before rolling back to a Cataly release without this key, remove it from your Ca
 OMP's `eval` tool runs Python and JavaScript cells, and OMP's browser and computer-use helpers
 run inside it. Both runtimes, including on remote workers, use `[cataly] eval` and `[work] eval`:
 
-- `on` (the default): the overlay turns both kernels on (`eval.py: true`, `eval.js: true`) and
+- `omp` (the default): OMP decides which kernels are available and when to ask. Its stock
+  profile enables both. If you disabled one in OMP, Cataly will not turn it back on.
+  Before rolling back to a version without `omp`, omit the key or set an explicit mode it supports.
+- `on`: the overlay turns both kernels on (`eval.py: true`, `eval.js: true`) and
   sets no approval for eval, so it asks exactly when your OMP approval settings ask: under OMP's
   default (`tools.approvalMode: yolo`) a cell runs without asking, and with your own
   `tools.approval.eval: prompt` or a stricter `tools.approvalMode` it asks as below. A work
@@ -385,21 +388,22 @@ run inside it. Both runtimes, including on remote workers, use `[cataly] eval` a
   Cataly can deny the approval, but cannot grant it. A work session's subagents cannot be asked,
   so OMP refuses their eval calls.
 - `deny`: the overlay sets `eval.py: false`, `eval.js: false` and `tools.approval.eval: deny`, so
-  neither eval nor its helper instructions are advertised. Cataly and work sessions are told to name
-  `eval = "on"` to you when a task needs a browser or the desktop.
+  neither eval nor its helper instructions are advertised.
 
 Look-only work sessions always deny eval. When eval is available, its past-session archive
 follows your OMP settings. Goal availability and approval also follow OMP. Cataly sets no
-standing goal for chat. A work session can run even if OMP refuses its goal.
+standing goal for chat. A work session can run even if OMP refuses its goal. For headless
+work, Cataly includes `rpc` in the default continuation modes only if you have not configured
+`goal.continuationModes` in OMP. Your profile and project files are not changed.
+OMP's `ask.timeout` applies to ordinary forms. It cannot authorize tools or spending.
 
-OMP lets `PI_PY` and `PI_JS` outrank the overlay and reads them from `.env`
-files (the working tree's included) when they are unset, so every launch sets both last to the
-overlay's own value (`1` with `on` or `ask`, `0` with `deny`); a Tern tab's inherited values, a
-`.env` file or a `credentials` entry of the same name cannot change it. The overlays are written
+OMP lets `PI_PY` and `PI_JS` outrank the overlay, including values in a project's `.env`.
+With `omp`, OMP resolves them as usual. Explicit `on` and `ask` pin both to `1`; `deny`
+and look-only work pin both to `0`, even on workers and Tern. The overlays are written
 once per hub run, so a change of `eval` takes effect when the hub restarts (`cataly config reload`
 alone does not change it).
 
-Risk of `on` and `ask`: a cell runs with your user's rights, outside the shell rules, so the shell
+When eval is enabled, a cell runs with your user's rights, outside the shell rules, so the shell
 veto's spend guard (rule 0) does not see what it runs. It can drive the browser you are logged in
 to and, when you turned on OMP's computer use (`computer.enabled`), your desktop. With `on` and
 OMP's default approvals nothing asks first; with `ask`, read the code on each approval before you
@@ -537,12 +541,12 @@ has no chat session to answer messages.
 | `guidance_files` | list of strings | `[]` | at most 16 absolute paths, each once | More files a [guidance review](#guidance-review) covers besides `instructions`. Takes effect on reload. Remove this key before rolling back to a version that does not recognize it. |
 | `autostart` | boolean | `true` | | Start Cataly when the hub starts. |
 | `worker_memory` | boolean | `false` | requires `[sessions] memory_backend = "mnemopi"` | Opt in to private lexical worker memory for Cataly chat only. Applies after a hub restart. |
-| `work_threads` | string | `"work"` | `work`, `cataly` | Who takes your messages in a work session's Discord thread. `work`: the session that owns the thread; two sessions claiming it hold the message. `cataly`: Cataly receives it with a line naming the work session, answers you in the thread, and passes the session its part with `work.send`, even when it is busy. Replies and presses answering Cataly's questions go to Cataly either way. With `cataly` the thread is Cataly's: the hub posts none of the work session's reports or last words there; they wake Cataly instead, which decides what you read there. Cataly's answer to the message a work session's thread was started from goes into that thread after its kickoff, not into the channel as the reply. Every work session alert reaches Cataly too, besides those you are told. |
+| `work_threads` | string | `"work"` | `work`, `cataly` | Who takes your messages in a work session's Discord thread. `work`: the session that owns the thread. While several sessions claim it, messages stay queued in order and resume automatically when the conflict clears. `cataly`: Cataly receives the message with a line naming the work sessions, answers you in the thread and passes each session its part with `work.send`, even when busy. Replies and presses answering Cataly's questions go to Cataly either way. With `cataly`, the hub sends reports, last words and alerts to Cataly instead of posting work session text directly. Cataly's answer follows the kickoff into the thread. |
 | `idle_sleep` | duration | `"2h"` | `"0s"` (off), or `"5m"` to `"720h"` | Put Cataly to sleep after it has been fully idle this long: no turn or background work running, no message waiting to wake it or awaiting confirmation, no open question or approval card, no open work session by default and no message of yours still unanswered with a reminder to come. Quiet notes wait for the next turn; uncertain deliveries remain visible but do not keep Cataly awake. The hub stops Cataly's OMP cleanly and keeps its session. Your next message, an urgent event, a work report requesting Cataly's attention or `cataly chat send` resumes the same session. `cataly chat stop` and `cataly chat start` work as usual when Cataly is asleep, and an update keeps it asleep. |
 | `idle_sleep_with_work` | boolean | `false` | | Allow idle chat to sleep even while work sessions are open. Work keeps running. Quiet progress waits; urgent reports still wake chat. This saves memory at the cost of starting OMP again on the next wake. `idle_sleep = "0s"` still disables sleep. Takes effect on reload. Remove this key before rolling back to a version that does not recognize it. |
 | `answers` | string | `"final"` | `final`, `tool` | How Cataly answers your messages. `final`: the hub posts the final message from the turn your message started and the text of later turns after it. `tool`: Cataly posts no turn text by itself; each message handed to Cataly says to answer it with its tool (`cataly` op `answer`), which posts it the same way (split, into the thread started from your message), settles the owed reply and can add follow-ups. An `answer` is final by default; `progress: true` posts a nonfinal progress report that leaves the owed reply open, and only a successfully delivered final answer settles it. Unanswered messages still bring reminders. A change applies from your next message: a message already handed keeps the way it was handed with, so the turn text of one handed with `tool` is never posted, also after a change back to `final`. Either way, a turn started only by notices (a work session report or alert, a watched job's line) answers none of your messages, and its text is not posted: Cataly tells you with its tool, in the room the matter belongs to. |
-| `eval` | string | `"on"` | `on`, `ask`, `deny` | Cataly's OMP `eval` tool (browser and computer use). `on`: offered, and it asks only when your OMP approval settings ask. `ask`: offered, and every cell waits for your approval. `deny`: hidden and refused. Applies after a hub restart. See [`[sessions]`](#sessions) for what each sets and the risk. |
-| `stop_words` | list of strings | `[]` (off) | at most 16, each 1–32 characters on one line; matched whole, ignoring case and surrounding blanks | A message of yours that is exactly one of these, with no file, stops the turn under way instead of reaching anyone: in a work session's thread that work session's, elsewhere Cataly's. It is not handed on, it is taken once however often the messenger delivers it, and a reply says what was stopped or that nothing was running. It stops only a turn that was already running when you sent it (one waiting on a question or approval included), and only when it reaches Cataly less than a minute after you sent it, also when it comes late over a lost connection; a turn that started after you sent it (after a restart, for one), or a stop that comes over a minute late, stops nothing, and the reply asks you to send it again. A session in a terminal (`runtime = "tern"`) is not stopped this way; stop it at its terminal. Nothing else is stripped: on Telegram `/stop@your_bot` is not `/stop`. Stopping keeps the conversation; it ends only the turn under way. |
+| `eval` | string | `"omp"` | `omp`, `on`, `ask`, `deny` | Browser and computer use in chat. `omp`: inherit OMP. `on`: enable both kernels with OMP approvals. `ask`: every cell waits for your approval. `deny`: hidden and refused. Applies after a hub restart. See [`[sessions]`](#sessions) for what each sets and the risk. |
+| `stop_words` | list of strings | `[]` (off) | at most 16, each 1–32 characters on one line; matched whole, ignoring case and surrounding blanks | A message of yours that is exactly one of these, with no file, stops the turn under way instead of reaching anyone: in a work session's thread that work session's, elsewhere Cataly's. It is not handed on, it is taken once however often the messenger delivers it, and a reply says what was stopped or that nothing was running. It stops only a turn that was already running when you sent it (one waiting on a question or approval included), and only when it reaches Cataly less than a minute after you sent it. A late stop or a turn that started later stops nothing. Stop a Tern session at its terminal. In Slack a leading bot mention does not count as part of the word. On Telegram `/stop@your_bot` is not `/stop`. Stopping keeps the conversation; it ends only the turn under way. |
 
 **Assign a category without editing the file.** Tell Cataly “Have Opus handle the
 Development category”, “Who handles each category?” or “Unassign Development”.
@@ -700,7 +704,7 @@ it suggests, without quoting your files. If a scheduled review finds nothing to 
 nothing. A timer never authorizes posting the file text or changing anything.
 
 To see the exact edits, ask explicitly in the room where it is safe to show them, for example
-`Please show guidance here` or `여기서 지침 보여주세요`. Use a new message of your own,
+`Please show guidance here` or `이 채널에 지침 변경안을 올려주실 수 있을까요?`. Use a new message of your own,
 not a quote or a forwarded example. Permission to show the proposals expires after 24 hours.
 Cataly explains what would change and why. Asking to see a proposal never approves it.
 
@@ -779,7 +783,7 @@ when both `owner` and `channels` are set; setting one without the other is an er
 | `follow_threads` | boolean | `true` | | Also take threads under watched channels. Answers go into owner-started threads and other threads Cataly opens outside work sessions. A thread owned by a work session keeps its kickoff first and Cataly's pointer in the channel; with `[cataly] work_threads = "cataly"` Cataly's answer goes into that thread too, after the kickoff. A definite refusal may move the remaining answer to the channel; an uncertain part stays at its saved destination, even after a restart or closure. Off: answers stay in the channel. | |
 | `home` | string | the one watched channel, if there is exactly one | one of `channels` | Where OMP questions go when no request of yours is waiting: a question in a run you started goes to the room your request came from (its thread, when there is one). Questions in a run started only by work session events go to that work session's room when known, otherwise here. Setup also posts its fixed completion greeting here. | `#cataly` when there are several |
 | `remote_approvals` | boolean | `false` | | Let you approve OMP permission requests by button, on a card in `[hub] language` with the command (or an eval cell's code) in a code block. A work session's eval approvals get such a card in the work session's thread. Cataly's own tools never ask; other approvals follow your OMP settings. Cataly adds no fixed read-only command list. The card replies to your message that started Cataly's run; in a run that work session events woke, it goes to that work session's thread (else the room it started from); with neither, the request is denied. | `--approvals on\|off` (setup's default: on) |
-| `form_default_after` | duration | unset | 1s–1h | Set, an OMP question with one recommended choice takes it after this long. Unset, every question waits for your answer. | |
+| `form_default_after` | duration | unset | 1s–1h | A question with one recommended choice takes it after this long. Unset, Discord does not choose for you. OMP's own `ask.timeout` can still settle an ordinary form. Neither timer approves tools. | |
 | `profile` | boolean | `true` | | `cataly setup` puts Cataly's avatar and banner on the bot where the bot has none (or still has Cataly's older ones); an image you set yourself is kept. Off: setup leaves the profile alone. | `--profile` re-applies them |
 | `away` | duration | `"3h"` | 1s–720h | You count as back when your message comes this long after your previous one. | |
 | `presence` | string | `"online"` | `online`, `auto` | What the bot shows in the member list. `online`: always online, no status text. `auto`: follows Cataly, with its state as the custom status in `[hub] language` (`Cataly: 작업 중`): online while it runs or waits, idle (moon) while it starts, recovers or sleeps, do not disturb while it is held, stopped or failed. A turn starting or ending shows within about 15 seconds (Discord takes few presence updates); a change with no turn behind it (held, starting, asleep) can take up to about 45 seconds while the hub is otherwise quiet. Everyone who can see the bot in any server it shares sees this status. | |
@@ -804,9 +808,11 @@ message without a model. This is a routing choice, not a request to start a revi
   changing one thread does not change its siblings. Reservations survive restart and are
   cleared by resetting the Discord binding. Older versions do not enforce this routing.
 
-If one question is open, ordinary text can answer it. Standalone commands like `!review status`
-and configured stop words still run as controls. To use that text as an answer, reply
-directly to the question.
+Reply directly to the question card to give a free-text answer. With one open question,
+a plain number or label matching an offered choice, or a confirmation such as `yes`, can
+still answer it. Other messages are new requests. Attachments always stay with the request,
+even in a reply. Standalone commands like `!review status` and configured stop words still
+run as controls; reply directly without a file to use that text as an answer.
 
 **Work-session forum.** A forum in `channels` that is in `guild` and has a tag for every status
 (진행 / 확인 필요 / 끝남, or In progress / Needs you / Done; either language's names are recognised)
@@ -1162,7 +1168,7 @@ Defaults for work sessions that Cataly opens and the rules they run under.
 | `cwd` | string | none | absolute path | Default working folder of new work sessions. |
 | `thread_member` | boolean | `true` | | Add you to work session threads the hub creates. |
 | `owner_alerts` | boolean | `true` | | Post work session alerts directly to you in the work session's thread, its original room, or your home room. With `false` and `[cataly]` configured, alerts go only to Cataly, even when stopped or set not to start (`autostart = false`). An urgent alert can wake a sleeping Cataly. If Cataly does not start, the alert stays queued and you get no direct notice. Without `[cataly]`, urgent alerts still reach you. Alerts use your `[hub] language`. |
-| `eval` | string | `"on"` | `on`, `ask`, `deny` | The work sessions' OMP `eval` tool (browser and computer use). `on`: offered, and it asks only when your OMP approval settings ask. `ask`: offered, and every cell waits for your approval on a card in the work session's thread; Cataly cannot approve it. `deny`: hidden and refused. Look-only work sessions always deny. Applies after a hub restart. See [`[sessions]`](#sessions). |
+| `eval` | string | `"omp"` | `omp`, `on`, `ask`, `deny` | Browser and computer use in work sessions. `omp`: inherit OMP. `on`: enable both kernels with OMP approvals. `ask`: every cell needs your approval, never Cataly's. `deny`: hidden and refused. Look-only work always denies. Applies after a hub restart. See [`[sessions]`](#sessions). |
 
 Cataly can open a work session with a `request` or use `origin` or `thread_from` to pass on
 your verified message. This includes a message handed directly to a Discord work thread:
@@ -1579,9 +1585,9 @@ one. New follow-ups wait for the switch; messages already accepted by OMP may fi
 saves the new pin only after OMP confirms it and reports the result. A pending choice survives
 a hub restart on the same conversation, not a stop and reopen or a different conversation.
 
-An ordinary headless work session does not need a new hub approval each turn to keep using
-its confirmed model. A brief bridge interruption alone does not cancel that work. Tern and
-managed category sessions still enforce their model restrictions.
+Headless work, including a category assignment, can keep using its confirmed model through
+a brief bridge interruption. A change of session, model, route, effort or fallback needs a
+new decision. A category assignment still requires its chosen model. Tern verifies each turn.
 
 To wait for a failure instead of the end of this turn, say “Switch the parser to provider/id
 if its checks fail.” This arms one change for the current run, without holding back messages.

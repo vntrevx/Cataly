@@ -1132,6 +1132,7 @@ fn lead(
 fn eval_item(planned: &Config) -> Item {
     use crate::omp::tools::Eval;
     let shown = |eval| match eval {
+        Eval::Omp => "follows OMP settings",
         Eval::On => "on",
         Eval::Ask => "on, each run needs your approval",
         Eval::Deny => "off",

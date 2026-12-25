@@ -300,8 +300,10 @@ qualifies. This grants no authority to the work session.
 55. Failed proof returns to the same session. A declared owner check waits for the owner's decision.
 56. Successful submission needs no objection period. A busy session or undelivered accepted messages
     postpone closure.
-57. A lead close respects declared checks unless the owner explicitly overrides them. Before
-    running new checks, verify the session is ready to close. Check again before committing.
+57. An ordinary close never cancels startup or recovery. Before binding it reports busy;
+    once the session is live it waits for startup to finish. A lead close
+    respects declared checks unless the owner explicitly overrides them. Before running new
+    checks, verify the session is ready to close. Check again before committing.
 58. Ordinary close: confirm the session is idle with no open dialog and matches the record, then record the close
     intent (note, check results, identity including process start time). The final readiness check and recording
     the intent are indivisible with respect to thread input. An undelivered message accepted first postpones

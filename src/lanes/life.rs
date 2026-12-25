@@ -13,6 +13,7 @@ use crate::host::{Control, Runtime, SessionEvent, Snapshot, Status};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::store::host::InboxRow;
 use crate::store::lanes::Revision;
+use crate::store::lead::OwnerAdmission;
 use crate::sys::now_ms;
 
 /// How often a lane's unconfirmed batch is checked against its session file.
@@ -475,10 +476,35 @@ impl<R: Runtime> Lanes<R> {
         note: &str,
         owner: Option<crate::hub::owner::Word>,
     ) -> Result<String, String> {
-        self.starts.cancel(key, None);
-        self.starts.wait(Some(key)).await;
+        let authorized = if let Some(word) = owner {
+            let (before, _) = self.load(key).await?;
+            let op = format!("lane.close:{key}");
+            // A recorded intent needs only replay. A new override, like stop, can interrupt
+            // only its own run and spends the instruction with the durable intent.
+            if before.intent.is_none() {
+                crate::hub::owner::preflight(&self.env.store, &word, &op).await?;
+                self.starts.cancel(key, Some(&before.run_id));
+            }
+            self.starts.wait(Some(key)).await;
+            Some((before.run_id, word.admission(&op), word))
+        } else {
+            // A new writer has nothing to close before binding. Once visible, let
+            // startup finish publishing it rather than rejecting a live session.
+            if self.starts.in_progress(Some(key)) {
+                if !self.live_map().contains_key(key) {
+                    return Err(CLOSE_BUSY.into());
+                }
+                self.starts.wait(Some(key)).await;
+            }
+            None
+        };
         let _turn = self.turn(key).await?;
-        let (rec, rev) = self.load(key).await?;
+        let (mut rec, rev) = self.load(key).await?;
+        if let Some((run, _, _)) = &authorized
+            && *run != rec.run_id
+        {
+            return Err("the requested run has already been reopened".into());
+        }
         if rec.intent.is_some() {
             return self.finish_close(rec, rev).await;
         }
@@ -486,7 +512,7 @@ impl<R: Runtime> Lanes<R> {
         // before this retry gets the turn. Reopen clears the outcome and receipt.
         if rec.state == State::Closed
             && rec.empty_workspace.is_some()
-            && owner.is_none()
+            && authorized.is_none()
             && let Some(outcome) = rec.outcome.as_deref()
         {
             return Ok(super::preservation::close_answer(outcome, &rec.receipt));
@@ -500,18 +526,26 @@ impl<R: Runtime> Lanes<R> {
                 rec.state.name()
             ));
         }
-        if let Some(word) = owner {
-            crate::hub::owner::once(&self.env.store, &word, &format!("lane.close:{key}")).await?;
+        if let Some((_, admission, word)) = authorized {
             let note = format!("{note}; owner {}: {}", word.tag(), word.text);
             let receipt = if rec.checks.is_empty() {
                 "closed on the owner's word"
             } else {
                 "closed on the owner's word; completion checks waived"
             };
-            return self
-                .commit_close(rec, rev, &note, vec![receipt.into()], None)
-                .await;
+            let rev = self
+                .begin_close(&mut rec, rev, &note, vec![receipt.into()], Some(admission))
+                .await?;
+            return self.finish_close(rec, rev).await;
         }
+        let receipt = self.completion_receipt(&rec).await?;
+        let gate = self.inboxes.gate(key);
+        let writer = self.close_guard(&rec, &gate).await.ok_or(CLOSE_BUSY)?;
+        self.commit_close(rec, rev, note, receipt, Some(writer))
+            .await
+    }
+
+    async fn completion_receipt(&self, rec: &Record) -> Result<Vec<String>, String> {
         // A submission's proof stands once recorded: its checks are not run again, since one that
         // passed may not pass after the work went on (a merged pull request, a deploy).
         let fresh;
@@ -532,7 +566,7 @@ impl<R: Runtime> Lanes<R> {
                 );
             }
             Standing::Ready(results) => {
-                self.verify_empty_workspace(&rec).await.map_err(|why| {
+                self.verify_empty_workspace(rec).await.map_err(|why| {
                     format!("not closed: empty workspace identity not verified: {why}")
                 })?;
                 results
@@ -540,9 +574,9 @@ impl<R: Runtime> Lanes<R> {
             Standing::Open => {
                 // Identity and owner requirements can rule out a close even while busy.
                 // Only run commands when idle, then check again for input during proof.
-                fresh = if let Err(failure) = self.workspace_proof(&rec).await {
+                fresh = if let Err(failure) = self.workspace_proof(rec).await {
                     vec![failure]
-                } else if !rec.checks.is_empty() && !self.ready_to_close(&rec).await {
+                } else if !rec.checks.is_empty() && !self.ready_to_close(rec).await {
                     let owners: Vec<_> = rec
                         .checks
                         .iter()
@@ -553,7 +587,7 @@ impl<R: Runtime> Lanes<R> {
                     }
                     owners
                 } else {
-                    self.read_checks(&rec).await
+                    self.read_checks(rec).await
                 };
                 &fresh
             }
@@ -571,11 +605,7 @@ impl<R: Runtime> Lanes<R> {
                 owner_items(results)
             ));
         }
-        let gate = self.inboxes.gate(key);
-        let writer = self.close_guard(&rec, &gate).await.ok_or(CLOSE_BUSY)?;
-        let receipt = super::proof::lines(results);
-        self.commit_close(rec, rev, note, receipt, Some(writer))
-            .await
+        Ok(super::proof::lines(results))
     }
 
     /// A thread hand-off need not take the lane turn. Hold its inbox writer from the last
@@ -589,8 +619,7 @@ impl<R: Runtime> Lanes<R> {
         self.ready_to_close(rec).await.then_some(writer)
     }
 
-    /// Records the close intent before stopping the session or touching its worktrees.
-    /// Only an explicit owner close and retirement of an unused desk bypass `close_guard`.
+    /// Only retirement of an unused desk bypasses `close_guard` without the owner's word.
     pub(super) async fn commit_close(
         &self,
         mut rec: Record,
@@ -599,6 +628,20 @@ impl<R: Runtime> Lanes<R> {
         lines: Vec<String>,
         writer: Option<tokio::sync::MutexGuard<'_, bool>>,
     ) -> Result<String, String> {
+        let rev = self.begin_close(&mut rec, rev, note, lines, None).await?;
+        drop(writer);
+        self.finish_close(rec, rev).await
+    }
+
+    /// Records the close intent before stopping the session or touching its worktrees.
+    async fn begin_close(
+        &self,
+        rec: &mut Record,
+        rev: Revision,
+        note: &str,
+        lines: Vec<String>,
+        owner: Option<OwnerAdmission>,
+    ) -> Result<Revision, String> {
         if let Some(s) = self.session(&rec.key)
             && s.snapshot().session_id != rec.session_id
         {
@@ -615,11 +658,8 @@ impl<R: Runtime> Lanes<R> {
         });
         rec.prev = Some(rec.state);
         rec.state = State::Closing;
-        let rev = self
-            .save(&rec, Some(rev), Some(format!("close intent: {note}")))
-            .await?;
-        drop(writer);
-        self.finish_close(rec, rev).await
+        self.save_record(rec, Some(rev), Some(format!("close intent: {note}")), owner)
+            .await
     }
 
     /// Stops the writer before the close journal can advance to file preservation.
@@ -850,6 +890,19 @@ impl<R: Runtime> Lanes<R> {
             let got = tokio::select! {
                 got = events.recv() => Some(got),
                 () = inbox.sent.notified() => None,
+                () = inbox.paused_answer.notified() => {
+                    // A proof can outlast TURN_WAIT. Keep the wake, then recheck the
+                    // binding and the pending inbox, not the hand-off's old snapshot.
+                    let turn = self.wait_turn(&key).await;
+                    if let Ok((rec, _, live)) = self.control_session(&key, None).await
+                        && rec.intent.is_none() && Arc::ptr_eq(&session, &live)
+                    {
+                        self.flush_inbox(&key, &session, true).await;
+                    }
+                    drop(turn);
+                    self.nudge.notify_one();
+                    continue;
+                }
                 () = &mut beat, if armed => {
                     let changed = self.drive_model(&key, &session, &inbox, false).await;
                     armed = *inbox.writer.lock().await || self.mailbox(&key).unconfirmed().await;
@@ -1112,6 +1165,46 @@ mod tests {
 
         let (_starting, cancel) = lanes.starts.enter(&rec.key, &rec.run_id).unwrap();
         let replay = tokio::time::timeout(Duration::from_secs(5), stop())
+            .await
+            .unwrap();
+        assert!(replay.unwrap_err().contains("once per owner message"));
+        assert!(!*cancel.borrow());
+    }
+
+    #[tokio::test]
+    async fn a_close_override_interrupts_only_its_run_and_spends_only_on_commit() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("lane-close-retry");
+        let (lanes, rec) = super::super::tests::registration_lane(store, &dir).await;
+        let word = crate::hub::owner::Word {
+            relay: "discord".into(),
+            room: "1".into(),
+            message: "2".into(),
+            text: "close this work".into(),
+            admitted_ms: now_ms(),
+        };
+        let close = || lanes.close(&rec.key, "done", Some(word.clone()));
+        let (starting, mut cancel) = lanes.starts.enter(&rec.key, &rec.run_id).unwrap();
+        let mut first = std::pin::pin!(close());
+        tokio::select! {
+            result = &mut first => panic!("closed before startup settled: {result:?}"),
+            changed = cancel.changed() => changed.unwrap(),
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("startup not interrupted"),
+        }
+        assert!(*cancel.borrow());
+        // A reopen won the turn before the override. Its run needs a new close request.
+        let (mut next, rev) = lanes.load(&rec.key).await.unwrap();
+        next.run_id = "next".into();
+        lanes.save(&next, Some(rev), None).await.unwrap();
+        drop(starting);
+        assert!(first.await.unwrap_err().contains("already been reopened"));
+        assert_eq!(lanes.load(&rec.key).await.unwrap().0.state, State::Running);
+        assert_eq!(close().await.unwrap(), "closed completed");
+
+        let (_, rev) = lanes.load(&rec.key).await.unwrap();
+        next.run_id = "later".into();
+        lanes.save(&next, Some(rev), None).await.unwrap();
+        let (_starting, cancel) = lanes.starts.enter(&rec.key, &next.run_id).unwrap();
+        let replay = tokio::time::timeout(Duration::from_secs(5), close())
             .await
             .unwrap();
         assert!(replay.unwrap_err().contains("once per owner message"));

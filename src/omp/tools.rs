@@ -24,27 +24,20 @@ pub(crate) enum Class {
     Hidden,
 }
 
-/// The owner's eval setting for a role (`[cataly] eval`, `[work] eval`). `On`, the default, offers
-/// eval and leaves its approval to the owner's OMP settings, like any offered tool; `Ask` offers it
-/// with every call held for the owner's approval (`tools.approval.eval: prompt`); `Deny` hides and
-/// denies it. Look-only lanes always deny. Generic subagents inherit their lane's overlay: under
-/// `Ask` OMP refuses their eval calls, since a headless subagent cannot answer a prompt.
+/// `[cataly] eval` and `[work] eval`. OMP normally decides kernel availability and approval.
+/// `On` forces both kernels on; `Ask` also holds each call for approval. `Deny` hides and denies
+/// eval, as do look-only lanes. Generic subagents inherit their lane's overlay: under `Ask` OMP
+/// refuses their eval calls, since a headless subagent cannot answer a prompt.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub(crate) enum Eval {
-    Deny,
-    Ask,
     #[default]
+    Omp,
     On,
+    Ask,
+    Deny,
 }
 
-impl Eval {
-    fn offers(self, role: Role) -> bool {
-        self != Self::Deny && role != Role::LookOnly
-    }
-}
-
-/// What an offered eval (`on` or `ask`) sets instead of its hiding: both kernels on (the browser and
-/// computer-use preludes run in either). The archive prelude follows OMP.
+/// Explicit `on` and `ask` enable both kernels. The archive prelude follows OMP.
 const EVAL_OFFERED: &[(&str, SettingValue)] = &[
     ("eval.py", SettingValue::Bool(true)),
     ("eval.js", SettingValue::Bool(true)),
@@ -150,19 +143,23 @@ pub(crate) const ENV: &[EnvBinding] = &[
     },
 ];
 
-/// Adds only H settings and H denials, except that an offered eval ([`Eval::On`], [`Eval::Ask`])
-/// turns its kernels on ([`EVAL_OFFERED`]), and `Ask` holds every call for the owner. Never approves
-/// any tool: an offered tool's approval is the owner's OMP setting. A launch pins the completed
-/// overlay's bound settings ([`env`]).
+/// Hide and deny unavailable tools. Only an explicit eval override can enable kernels or require
+/// a prompt. Never approve a call. A launch pins the completed overlay's bound settings ([`env`]).
 pub(crate) fn apply(root: &mut Map<String, Value>, role: Role, eval: Eval) {
     let mut approval = Map::new();
     for tool in STOCK.iter().filter(|t| t.class(role) == Class::Hidden) {
-        if tool.name == "eval" && eval.offers(role) {
-            set(root, EVAL_OFFERED);
-            if eval == Eval::Ask {
-                approval.insert(tool.name.into(), json!("prompt"));
+        if tool.name == "eval" && role != Role::LookOnly {
+            match eval {
+                Eval::Omp => continue,
+                Eval::On | Eval::Ask => {
+                    set(root, EVAL_OFFERED);
+                    if eval == Eval::Ask {
+                        approval.insert(tool.name.into(), json!("prompt"));
+                    }
+                    continue;
+                }
+                Eval::Deny => {}
             }
-            continue;
         }
         match tool.hiding {
             Hiding::Features(settings) => set(root, settings),
@@ -212,21 +209,27 @@ fn set(root: &mut Map<String, Value>, settings: &[(&str, SettingValue)]) {
     }
 }
 
-/// Each [`ENV`] binding whose setting `root` pins, as the text OMP parses to the pinned value:
-/// booleans `1`/`0` (OMP's flag parser), other values as written. Unpinned settings stay the owner's.
-pub(crate) fn env(root: &Map<String, Value>) -> Vec<(&'static str, String)> {
+/// Only an unmodified OMP profile can omit both kernel pins. A partial override must not leave
+/// either kernel to an inherited variable or `.env`, especially on a look-only launch.
+pub(crate) fn env(
+    root: &Map<String, Value>,
+    look_only: bool,
+) -> Option<Vec<(&'static str, String)>> {
+    let approval = root.get("tools").and_then(|v| v.pointer("/approval/eval"));
+    let denied = approval.is_some_and(|v| v == "deny");
+    if !denied && (look_only || approval.is_some_and(|v| v != "prompt")) {
+        return None;
+    }
+    if approval.is_none() && !root.contains_key("eval") {
+        return Some(Vec::new());
+    }
+    let text = if denied { "0" } else { "1" };
     ENV.iter()
-        .filter_map(|binding| {
+        .map(|binding| {
             let mut segments = binding.setting.split('.');
             let first = root.get(segments.next()?)?;
             let value = segments.try_fold(first, |value, segment| value.get(segment))?;
-            let text = match value {
-                Value::Null => return None,
-                Value::Bool(on) => if *on { "1" } else { "0" }.to_owned(),
-                Value::String(text) => text.clone(),
-                Value::Number(_) | Value::Array(_) | Value::Object(_) => value.to_string(),
-            };
-            Some((binding.name, text))
+            (value.as_bool()? != denied).then(|| (binding.name, text.into()))
         })
         .collect()
 }

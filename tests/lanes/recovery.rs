@@ -181,6 +181,48 @@ fn a_lane_waiting_for_a_lease_does_not_block_other_lanes() {
 }
 
 #[test]
+fn an_ordinary_close_leaves_pending_recovery_free_to_finish() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    open(&hub, "recover", &json!({"brief": "original kickoff"}));
+    let before = record(&hub, "recover");
+    hub.stop();
+
+    // Gate the lease probe inside the supervised attempt, before it can launch OMP.
+    hub.fixture("omp", "slow-resume.used", Some(""));
+    hub.fixture("omp", "hold-retry-lease", before["session_id"].as_str());
+    start(&mut hub);
+    hub.until(WAIT, || {
+        data(&hub).join("rechecking-lease").exists().then_some(())
+    });
+    let pending = stored_record(&hub, "recover");
+    let why = lane(&hub, "close", &json!({"key":"recover"})).unwrap_err();
+    assert!(why.contains("busy"), "{why}");
+    assert_eq!(stored_record(&hub, "recover"), pending);
+    assert!(!data(&hub).join("resume-pids").exists());
+
+    hub.fixture("omp", "hold-retry-lease", None);
+    hub.until(WAIT, || {
+        hub.json(&["status", "--json"])["resumed"]
+            .is_object()
+            .then_some(())
+    });
+    let after = record(&hub, "recover");
+    assert_eq!(after["live"], true);
+    assert_eq!(after["recovering"], false);
+    assert!(after["lost"].is_null());
+    assert_recovery_identity(&before, &after);
+    assert_eq!(after["run_id"], before["run_id"]);
+    assert_eq!(after["state"], "running");
+    assert_eq!(reopen::prompt_count(&hub, "original kickoff"), 1);
+    assert_eq!(
+        lane(&hub, "close", &json!({"key":"recover"})).unwrap(),
+        "closed completed"
+    );
+    hub.stop();
+}
+
+#[test]
 fn a_stalled_start_does_not_block_a_siblings_lease_retry() {
     let (mut hub, _) = lane_hub("");
     start(&mut hub);
@@ -215,6 +257,11 @@ fn a_stalled_start_does_not_block_a_siblings_lease_retry() {
     }
     assert_eq!(record(&hub, "alpha")["live"], false);
     assert!(hub.json(&["status", "--json"])["resumed"].is_null());
+    // Alpha's child is already launching. Only the explicit stop may interrupt it.
+    let pending = stored_record(&hub, "alpha");
+    let why = lane(&hub, "close", &json!({"key":"alpha"})).unwrap_err();
+    assert!(why.contains("busy"), "{why}");
+    assert_eq!(stored_record(&hub, "alpha"), pending);
     lane(
         &hub,
         "stop",

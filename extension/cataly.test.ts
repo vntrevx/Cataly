@@ -721,6 +721,10 @@ test.each(["connected", "offline"])("OMP owns ordinary bash and task without wai
 			"grep -n 'omp usage reset' DESIGN.md", "git commit -m 'omp usage reset is refused'",
 			"git log --format=%s | grep 'fix$'", "x=1; git log | grep 'fix$'", "git log --format=%s | grep \"fix$pattern\"",
 			"cat >example.txt <<'DOC'\nomp usage reset\nDOC",
+			"cat <<'DOC' >\"usage notes.md\"\nomp usage reset\nDOC",
+			"cat >'리셋 설명.md' <<'DOC'\nomp usage reset\nDOC",
+			"tee -a \"리셋 << 예시.md\" <<'DOC'\n$(omp usage reset)\nDOC",
+			"tee <<'DOC' 'usage notes.md'\nomp usage reset\nDOC",
 			"cat <<-\"DOC\" >> notes.txt\n\t$(omp usage reset)\n\tDOC\npwd",
 			"tee -a notes.txt <<'EXAMPLE'\nomp config set claudeResets.autoRedeem5h no\nEXAMPLE",
 			"cat <<'DOC'\nomp usage reset\nomp config set claudeResets.autoRedeem5h no\nDOC",
@@ -739,7 +743,16 @@ test("only plausible reset spends reach rule 0, with the original command intact
 	const pi = fakePi(), sent: { method: string; params: unknown }[] = [], ctx = ctxOf(pi);
 	bridge(pi, { env: { CATALY_LAUNCH: "lane-token" }, connect: laneHub(sent, {}), uid: () => 1 });
 	await pi.emit("session_start", {}, ctx);
-	const commands = Object.values(resetCases).flat();
+	const commands = [
+		...Object.values(resetCases).flat(),
+		"cat <<'DOC' >\"$(omp usage reset)\"\nexample\nDOC",
+		"tee -a \"`omp usage reset`\" <<'DOC'\nexample\nDOC",
+		"cat >\"notes\\\" <<'DOC'\n$(omp usage reset)\nDOC\n\"",
+		"cat >'리셋 설명.md' <<DOC\n$(omp usage reset)\nDOC",
+		"tee 'usage notes.md' <<'DOC' | bash\nomp usage reset\nDOC",
+		"sh <<'DOC' >'usage notes.md'\nomp usage reset\nDOC",
+		"cat <<'DOC' >\"usage notes.md\"\nit's an example\nDOC\nomp usage reset",
+	];
 	for (const [i, command] of commands.entries()) {
 		const denied = await pi.emit("tool_call", { toolName: "bash", toolCallId: `c${i}`, input: { command } }, ctx);
 		expect(denied, command).toEqual({ block: true, reason: "No command ran: built-in shell rule 0 blocks saved resets" });
@@ -839,9 +852,9 @@ test("a changed route, effort, mode or fallback requires a new decision; a hold 
 	expect(aborts.n).toBe(1);
 });
 
-test.each(["desk", "tern", "changed pin"])("%s still needs a binding answer after disconnect", async kind => {
+test.each(["unverified pin", "tern", "changed pin"])("%s still needs a binding answer after disconnect", async kind => {
 	const pi = fakePi(), aborts = { n: 0 };
-	const policy = { local_pin: kind !== "desk", tern: kind === "tern" };
+	const policy = { local_pin: kind !== "unverified pin", tern: kind === "tern" };
 	const hub = pinHub([], {}, policy);
 	const connect: Deps["connect"] = async (path, onLine, onClose) => {
 		const wire = await hub(path, onLine, onClose);

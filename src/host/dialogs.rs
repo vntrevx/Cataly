@@ -371,7 +371,8 @@ impl Dialog {
     }
 }
 
-/// An action label or a direct request, not a mention of a billing term in prose.
+/// A direct spend request. "Redeem" and "spend" imply consumption; "use" and "apply"
+/// need a specific resource. In particular, a reset by itself is not a usage reset.
 fn spend_action(text: &str) -> bool {
     static ACTION: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
@@ -381,19 +382,55 @@ fn spend_action(text: &str) -> bool {
                 this\s+will|confirm|yes,)\s+)?
             (?:
                 redeem
+              | (?:redeem|spend)\s+(?:(?:a|an|one(?:\s+of)?|your|1)\s+)*(?:resets?|coupons?)
               | (?:redeem|use|apply|spend)\s+(?:(?:a|an|one(?:\s+of)?|your|1)\s+)*
-                (?:(?:saved|usage|rate[\s-]limit|5h|5[\s-]hour|weekly)\s+)*(?:resets?|coupons?)
-              | (?:buy|purchase|add|activate|spend|use)\s+(?:(?:more|your|additional|\d+)\s+)?credits
-              | (?:enable|turn\s+on|allow|use|continue\s+with)\s+(?:paid\s+)?(?:overage|extra\s+usage)
+                (?:(?:saved|usage|rate[\s-]limit|5h|5[\s-]hour|weekly)\s+)+(?:resets?|coupons?)
+              | (?:buy|purchase|add|activate|spend)\s+(?:(?:more|your|additional|\d+)\s+)?credits
+              | use\s+(?:more|your|additional|\d+)\s+credits
+              | (?:enable|turn\s+on|allow|continue\s+with)\s+(?:paid\s+)?(?:overage|extra\s+usage)
+              | use\s+paid\s+(?:overage|extra\s+usage)
               | (?:(?:enable|turn\s+on)\s+)?pay[\s-]as[\s-]you[\s-]go
               | top[\s-]up(?:\s+(?:your\s+)?(?:credits|balance|account))?
               | upgrade\s+(?:your\s+)?plan
+              | (?:use|apply)\s+(?:(?:a|an|one(?:\s+of)?|your|1)\s+)*coupons?
+              | use\s+(?:credits|extra\s+usage|overage)(?:\s+(?:now|to\s+continue))?[\s.!?]*$
             )
             (?:\s*$|[.!?](?:\s|$)|\s*[(\[—]|\s+(?:now|for|to|and|with|at)\b)",
         )
         .ok()
     });
     ACTION.as_ref().is_none_or(|action| action.is_match(text))
+}
+
+/// Short labels only describe a spend when OMP is asking how to handle an exhausted limit.
+fn limit_prompt(text: &str) -> bool {
+    static LIMIT: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?ix) ^\s*
+            (?:
+                (?:your\s+)?(?:(?:usage|rate)[\s-]limit|quota)\s+
+                (?:(?:has\s+been|is)\s+)?(?:reached|exceeded|exhausted)
+              | you(?:['’]ve|\s+have)?\s+(?:hit|reached|exceeded|exhausted)\s+your\s+
+                (?:(?:usage|rate)[\s-]limit|quota)
+            )\s*(?:$|[.!?:\n—])",
+        )
+        .ok()
+    });
+    LIMIT.as_ref().is_none_or(|limit| limit.is_match(text))
+}
+
+fn limit_choice(text: &str) -> bool {
+    static CHOICE: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?ix) (?:^|[.!?:\n—])\s*
+            (?:(?:would\s+you\s+like\s+to|(?:do\s+you\s+)?want\s+to)\s+)?
+            (?:(?:use|apply)\s+(?:(?:a|one|your|1)\s+)*)?
+            (?:(?:(?:saved|usage)\s+)?resets?|coupons?|credits|extra\s+usage|(?:paid\s+)?overage)
+            (?:\s+(?:now|to\s+continue))?[\s.!?]*$",
+        )
+        .ok()
+    });
+    CHOICE.as_ref().is_none_or(|choice| choice.is_match(text))
 }
 
 /// OMP presents offers as confirmations or selections. An ask, HTML form, text field or
@@ -407,32 +444,14 @@ pub(crate) fn spend_offer(dialog: &Dialog, owner_phrases: &[String]) -> bool {
         DialogKind::Select => dialog.options.as_deref().unwrap_or_default(),
         _ => return false,
     };
-    let title = dialog.title.as_deref().unwrap_or_default();
-    // A bare resource name is only a spend choice in a limit prompt.
-    let prompt = title.trim().trim_end_matches(['.', '!', ':']);
-    let limit = [
-        "usage limit reached",
-        "rate limit reached",
-        "quota exhausted",
-        "quota exceeded",
-    ]
-    .iter()
-    .any(|label| prompt.eq_ignore_ascii_case(label));
-    spend_action(title)
-        || choices.iter().any(|choice| {
-            let label = choice.trim().trim_end_matches('?');
-            spend_action(choice)
-                || (limit
-                    && [
-                        "saved reset",
-                        "usage reset",
-                        "reset now",
-                        "extra usage",
-                        "overage",
-                    ]
-                    .iter()
-                    .any(|resource| label.eq_ignore_ascii_case(resource)))
-        })
+    let mut actions = dialog.title.iter().chain(choices);
+    actions.clone().any(|text| spend_action(text))
+        || (dialog
+            .title
+            .iter()
+            .chain(&dialog.message)
+            .any(|text| limit_prompt(text))
+            && actions.any(|text| limit_choice(text)))
 }
 
 pub(crate) fn question_of(item: &Value) -> Option<Question> {
@@ -1388,6 +1407,10 @@ mod tests {
     fn billing_references_and_coverage_are_not_spend_offers() {
         for mut request in [
             json!({"method":"confirm", "title":"테스트 coverage 보고서를 생성할까요?"}),
+            json!({"method":"confirm", "title":"Use reset() to clear the form?"}),
+            json!({"method":"confirm", "title":"Use credits to list contributors?"}),
+            json!({"method":"select", "title":"Usage limit reached",
+                "options":["Use reset to clear the form?", "Wait"]}),
             json!({"method":"confirm", "title":"Review saved reset policy?",
                 "message":"Do not buy credits or enable paid overage."}),
             json!({"method":"select", "title":"Which test?",
@@ -1409,13 +1432,48 @@ mod tests {
     }
 
     #[test]
+    fn short_spend_choices_need_a_limit_prompt() {
+        for action in [
+            "Use reset?",
+            "Apply a reset",
+            "Reset now",
+            "Extra usage",
+            "Overage",
+        ] {
+            for mut request in [
+                json!({"id":"d", "method":"confirm", "message":action}),
+                json!({"id":"d", "method":"select", "options":["Wait", action]}),
+            ] {
+                request["title"] = json!("Quota reporting");
+                assert!(!spend_offer(&dialog(&request), &[]), "{request}");
+                request["title"] = json!("Quota exhausted");
+                assert!(spend_offer(&dialog(&request), &[]), "{request}");
+            }
+        }
+        for request in [
+            json!({"id":"d", "method":"confirm", "title":"Use a reset?",
+                "message":"You've reached your usage limit."}),
+            json!({"id":"d", "method":"confirm", "title":"Rate limit reached. Use reset?"}),
+            json!({"id":"d", "method":"select", "title":"Usage limit reached",
+                "options":["Use a reset to continue", "Wait"]}),
+        ] {
+            assert!(spend_offer(&dialog(&request), &[]), "{request}");
+        }
+    }
+
+    #[test]
     fn spend_actions_in_a_confirmation_or_choice_are_cancelled() {
         let reset = dialog(&json!({"id":"o", "method":"select",
             "title":"Usage limit reached", "options":["Wait", "Reset now"]}));
         assert!(spend_offer(&reset, &[]));
         for action in [
             "Redeem",
+            "Redeem a reset?",
             "Use a saved reset?",
+            "Apply your weekly reset?",
+            "Use a coupon?",
+            "Use one of your coupons (2 left)?",
+            "Use credits to continue?",
             "Would you like to redeem a usage reset?",
             "Redeem one of your saved 5-hour resets?",
             "Redeem a coupon (1 left)",

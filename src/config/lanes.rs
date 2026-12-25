@@ -43,7 +43,7 @@ pub(crate) struct LaneSettings {
     /// `post_raw = false`), by path. Ignored: the text posts unless the thread is Cataly's
     /// (`[cataly] work_threads = "cataly"`); `config check` says so.
     pub(crate) quiet_posts: Vec<String>,
-    /// The lanes' eval setting (`on` by default); generic subagents inherit it, look-only lanes deny.
+    /// Inherit OMP's eval settings unless configured. Look-only work always denies eval.
     pub(crate) eval: Eval,
 }
 
@@ -168,7 +168,7 @@ mod tests {
                 "lanes.shell"
             ]
         );
-        assert_eq!(config.lanes.eval, crate::omp::tools::Eval::On);
+        assert_eq!(config.lanes.eval, crate::omp::tools::Eval::Omp);
         let ask = crate::config::parse("[lanes]\neval = \"ask\"\n").unwrap();
         assert_eq!(ask.lanes.eval, crate::omp::tools::Eval::Ask);
         let deny = crate::config::parse("[lanes]\neval = \"deny\"\n").unwrap();
