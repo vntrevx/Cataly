@@ -105,13 +105,6 @@ fn headless_profile(commands: bool) {
         "lane after activation: {lane:?}"
     );
     lane.witness(Role::Lane, "lane active goal");
-    let goal = host.lead("CALL goal {\"op\":\"set\",\"text\":\"hidden-lead-goal-marker\"}");
-    let result = host.result(goal, "goal", None);
-    assert_eq!(
-        execution_violations(&result, false),
-        [],
-        "lead goal: {result}"
-    );
     for language in ["py", "js"] {
         let marker = host.hub.root.join(format!("child-{language}-executed"));
         let name = format!("PolicyWitness{language}");

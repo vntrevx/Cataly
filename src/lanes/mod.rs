@@ -338,6 +338,57 @@ fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|t| !t.is_empty())
 }
 
+/// An accepted lane's selector and whether the bridge can reuse this exact readback.
+#[derive(Debug)]
+pub(crate) struct LanePin {
+    pub(crate) key: String,
+    pub(crate) selector: String,
+    pub(crate) local: bool,
+}
+
+enum PinMatch<'a> {
+    Pinned,
+    Fallback,
+    Other(crate::host::model::ModelState<'a>),
+}
+
+impl Record {
+    fn check_pin<'a>(
+        &self,
+        facts: &'a Value,
+        resolved: Option<&'a crate::host::model::Resolution>,
+    ) -> PinMatch<'a> {
+        let launch = resolved.and_then(|r| r.launch_mode);
+        let mut live = crate::host::model::ModelState::from_bridge(facts, launch);
+        if facts.get("thinking_journal").is_none() && facts.get("configured_thinking").is_none() {
+            // Older bridges can rely on RPC readback to prove a fresh headless auto launch.
+            live.configured = resolved
+                .and_then(|r| r.configured.as_deref())
+                .filter(|level| *level == "auto");
+        }
+        let (matches, thinking) = resolved.map_or_else(
+            || {
+                (
+                    live.matches_legacy_selector(&self.model),
+                    self.thinking.as_deref(),
+                )
+            },
+            |r| (r.matches_model(live), r.requested.as_deref()),
+        );
+        if thinking.is_none_or(|level| live.reported_effort(level) == Some(level)) {
+            if matches {
+                return PinMatch::Pinned;
+            }
+            if self.desk_draft.is_none()
+                && s(facts, "fallback").is_some_and(|selector| live.matches_fallback(selector))
+            {
+                return PinMatch::Fallback;
+            }
+        }
+        PinMatch::Other(live)
+    }
+}
+
 /// `opened:length`, the revision a caller saw (LANE req. 30, 33).
 pub(crate) fn revision_text(r: Revision) -> String {
     format!("{}:{}", r.0, r.1)
@@ -478,10 +529,13 @@ impl<R: Runtime> Lanes<R> {
         (self.env.events)(emit);
     }
 
+    async fn wait_turn(&self, key: &str) -> OwnedMutexGuard<()> {
+        turn_lock(&self.turns, key).lock_owned().await
+    }
+
     /// The lane's turn: actions on one lane run one at a time (LANE req. 31).
     async fn turn(&self, key: &str) -> Result<OwnedMutexGuard<()>, String> {
-        let lock = turn_lock(&self.turns, key);
-        tokio::time::timeout(TURN_WAIT, lock.lock_owned())
+        tokio::time::timeout(TURN_WAIT, self.wait_turn(key))
             .await
             .map_err(|_| format!("busy: another action on work session {key} holds it"))
     }
@@ -876,22 +930,15 @@ impl<R: Runtime> Lanes<R> {
             "history" | "reports" => self.ledger(op, key()?).await,
             "stop" => {
                 let key = key()?;
-                if caller != Caller::Owner {
-                    let word = self
-                        .lifecycle_word(&caller, input, key)
-                        .await?
-                        .ok_or("stopping work requires the owner's message")?;
-                    crate::hub::owner::once(&self.env.store, &word, &format!("work.stop:{key}"))
-                        .await?;
+                let reason = p::REASON.text(input).unwrap_or("owner requested stop");
+                if caller == Caller::Owner {
+                    return text(self.stop(key, None, reason).await?);
                 }
-                text(
-                    self.stop(
-                        key,
-                        None,
-                        p::REASON.text(input).unwrap_or("owner requested stop"),
-                    )
-                    .await?,
-                )
+                let word = self
+                    .lifecycle_word(&caller, input, key)
+                    .await?
+                    .ok_or("stopping work requires the owner's message")?;
+                text(self.stop_run(key, None, reason, Some(&word)).await?)
             }
             "submit" => text(self.submit(key()?, None, p::EVIDENCE.text(input)).await?),
             "close" => {
@@ -919,6 +966,7 @@ impl<R: Runtime> Lanes<R> {
                     p::REVISION.text(input),
                     p::ID.text(input),
                     Self::send_mode(&caller, input)?,
+                    caller == Caller::Owner,
                 )
                 .await?,
             ),
@@ -1158,6 +1206,35 @@ impl<R: Runtime> Lanes<R> {
         })
     }
 
+    async fn pin_record(&self, handle: &str) -> Option<Record> {
+        let key = self.key_of(handle).await?;
+        let (rec, _) = self.load(&key).await.ok()?;
+        (rec.open() && rec.handle.as_deref() == Some(handle)).then_some(rec)
+    }
+
+    /// Only an ordinary headless lane may reuse a matching readback. Its first hello
+    /// precedes binding; the host still checks the model before admitting input.
+    fn local_pin(&self, rec: &Record, facts: &Value) -> bool {
+        if rec.runtime != crate::config::session::RuntimeKind::Headless
+            || rec.desk_draft.is_some()
+            || rec.model_request.is_some()
+            || rec
+                .session_id
+                .as_deref()
+                .is_some_and(|id| s(facts, "session") != Some(id))
+        {
+            return false;
+        }
+        let Some(session) = self.session(&rec.key) else {
+            return rec.state == State::Starting;
+        };
+        let snap = session.snapshot();
+        snap.runtime == "headless"
+            && Some(&snap.handle) == rec.handle.as_ref()
+            && snap.quota_blocked.is_none()
+            && session.model_recovery().is_none()
+    }
+
     /// The model barrier's judgement for a lane's main agent (EXT req. 38-39). The bridge reports
     /// the model OMP runs, its thinking level and the fallback OMP announced; the pin or that
     /// fallback (decision 7) passes, except that managed category sessions require their pin.
@@ -1165,46 +1242,22 @@ impl<R: Runtime> Lanes<R> {
     /// working, and the finding is told once and shown in its status
     /// (O11). The pin is what OMP resolved the lane's selector to (`resolved`, HOST req. 27);
     /// before the bridge proved one, the record's model and thinking as written.
+    /// On success only `true` permits reusing this observation without asking again.
     pub(crate) async fn model_check(
         &self,
         handle: &str,
         facts: &Value,
         resolved: Option<crate::host::model::Resolution>,
-    ) -> (bool, String) {
-        let found = match self.key_of(handle).await {
-            Some(key) => self.load(&key).await.ok().filter(|(r, _)| r.open()),
-            None => None,
+    ) -> Result<bool, String> {
+        let Some(rec) = self.pin_record(handle).await else {
+            return Err("this session belongs to no open lane".into());
         };
-        let Some((rec, _)) = found else {
-            return (false, "this session belongs to no open lane".into());
-        };
-        let fact = |key: &str| s(facts, key).filter(|value| !value.is_empty());
-        let launch = resolved.as_ref().and_then(|r| r.launch_mode);
-        let mut live = crate::host::model::ModelState::from_bridge(facts, launch);
-        if facts.get("thinking_journal").is_none() && facts.get("configured_thinking").is_none() {
-            // Older bridges can rely on RPC readback to prove a fresh headless auto launch.
-            live.configured = resolved
-                .as_ref()
-                .and_then(|r| r.configured.as_deref())
-                .filter(|level| *level == "auto");
-        }
-        let now = live.routed_model();
-        let fell_back = fact("fallback").is_some_and(|selector| live.matches_fallback(selector));
-        let (matches, thinking) = resolved.as_ref().map_or_else(
-            || {
-                (
-                    live.matches_legacy_selector(&rec.model),
-                    rec.thinking.as_deref(),
-                )
-            },
-            |r| (r.matches_model(live), r.requested.as_deref()),
-        );
-        if (matches || fell_back && rec.desk_draft.is_none())
-            && thinking.is_none_or(|level| live.reported_effort(level) == Some(level))
-        {
+        let check = rec.check_pin(facts, resolved.as_ref());
+        let PinMatch::Other(live) = check else {
             self.found_model(&rec.key, None);
-            return (true, String::new());
-        }
+            return Ok(matches!(check, PinMatch::Pinned) && self.local_pin(&rec, facts));
+        };
+        let now = live.routed_model();
         let pin = rec
             .thinking
             .as_ref()
@@ -1226,15 +1279,12 @@ impl<R: Runtime> Lanes<R> {
             if before.as_deref() != Some(detail.as_str()) && !told_at_start {
                 self.alert(&rec.key, "model check", &detail, false).await;
             }
-            return (true, String::new());
+            return Ok(false);
         }
         self.alert(&rec.key, "model hold", &detail, true).await;
-        (
-            false,
-            format!(
-                "Cataly held this turn: {detail}. Cataly was told; never switch models yourself."
-            ),
-        )
+        Err(format!(
+            "Cataly held this turn: {detail}. Cataly was told; never switch models yourself."
+        ))
     }
 
     /// Records the model barrier's finding for a headless lane, or clears it; returns the one
@@ -1263,14 +1313,25 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// The open work session's key and model pin for this bridge handle.
-    pub(crate) async fn hello(&self, handle: &str) -> Option<(String, String)> {
-        let key = self.key_of(handle).await?;
-        let (rec, _) = self.load(&key).await.ok()?;
-        let pin = match &rec.thinking {
+    pub(crate) async fn hello(
+        &self,
+        handle: &str,
+        facts: &Value,
+        resolved: Option<crate::host::model::Resolution>,
+    ) -> Option<LanePin> {
+        let rec = self.pin_record(handle).await?;
+        let local = matches!(rec.check_pin(facts, resolved.as_ref()), PinMatch::Pinned)
+            && self.local_pin(&rec, facts)
+            && self.model_finding(&rec.key).is_none();
+        let selector = match rec.thinking {
             Some(t) => format!("{}:{t}", rec.model),
-            None => rec.model.clone(),
+            None => rec.model,
         };
-        rec.open().then_some((key, pin))
+        Some(LanePin {
+            key: rec.key,
+            selector,
+            local,
+        })
     }
 
     /// The worker the lane holding this session handle runs on; `None` for a lane here or none.
@@ -2034,6 +2095,7 @@ impl<R: Runtime> Lanes<R> {
         revision: Option<&str>,
         id: Option<&str>,
         mode: SendMode,
+        owner: bool,
     ) -> Result<String, String> {
         let turn = self.turn(key).await?;
         let (mut rec, rev) = self.load(key).await?;
@@ -2096,7 +2158,7 @@ impl<R: Runtime> Lanes<R> {
             sender,
             text: text.to_string(),
             urgent: true,
-            owner: false,
+            owner,
             identity: None,
             request_id: id.map(str::to_string),
         };
@@ -2768,7 +2830,7 @@ impl Inboxes {
         if *waiting {
             return Ok(Vec::new());
         }
-        let notes = mailbox.flush(session, false).await?;
+        let notes = mailbox.flush(session).await?;
         gate.wake_after_send(&notes);
         Ok(notes)
     }
@@ -2785,7 +2847,7 @@ impl Inboxes {
             let (receipt, row) = mailbox.admit(message).await?;
             return Ok((receipt, row, Vec::new()));
         }
-        let result = mailbox.deliver(message, session, false).await?;
+        let result = mailbox.deliver(message, session).await?;
         gate.wake_after_send(&result.2);
         Ok(result)
     }
@@ -2850,6 +2912,47 @@ mod tests {
         });
         lanes.save(&rec, None, Some("opened".into())).await.unwrap();
         (lanes, rec)
+    }
+
+    #[tokio::test]
+    async fn only_the_matching_ordinary_headless_launch_gets_a_local_pin() {
+        use crate::config::session::RuntimeKind;
+
+        let (store, _writer, dir) = crate::store::tests::open_temp("local-pin");
+        let (lanes, mut rec) = registration_lane(store, &dir).await;
+        rec.state = State::Starting;
+        rec.thinking = Some("high".into());
+        let facts = json!({ "session": "session", "model": "fake/primary", "thinking": "high" });
+        for (runtime, desk, local) in [
+            (RuntimeKind::Headless, None, true),
+            (RuntimeKind::Headless, Some(true), false),
+            (RuntimeKind::Headless, Some(false), false),
+            (RuntimeKind::Tern, None, false),
+        ] {
+            rec.runtime = runtime;
+            rec.desk_draft = desk;
+            let (_, rev) = lanes.load(&rec.key).await.unwrap();
+            lanes.save(&rec, Some(rev), None).await.unwrap();
+            let pin = lanes.hello("handle", &facts, None).await.unwrap();
+            assert_eq!(pin.local, local, "{pin:?}");
+            let fallback = json!({
+                "model": "fake/other", "fallback": "fake/other", "thinking": "high"
+            });
+            assert_eq!(
+                matches!(rec.check_pin(&fallback, None), PinMatch::Fallback),
+                desk.is_none()
+            );
+            for (field, change) in [
+                ("session", "other"),
+                ("model", "fake/other"),
+                ("upstream", "other"),
+                ("thinking", "low"),
+            ] {
+                let mut changed = facts.clone();
+                changed[field] = json!(change);
+                assert!(!lanes.hello("handle", &changed, None).await.unwrap().local);
+            }
+        }
     }
 
     #[tokio::test]

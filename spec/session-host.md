@@ -110,14 +110,14 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
 18. Extra flags may not choose mode, session directory, resume, continue, restore, fork, print, goal, plan, approval
     mode, auto-approve or working directory, and may not add initial prompt text. Such a flag fails config
     validation at daemon start, not at session start.
-19. The daemon always adds: `--mode rpc-ui`, `--approval-mode always-ask`, `--config <overlay>`, `--model
-    <provider/id>`, the optional `--thinking <level>`, the Cataly extension with `-e <path>`, and for role
-    sessions `--append-system-prompt <owner-only file>` holding the role instructions. The working directory is
+19. The daemon adds `--mode rpc-ui`, `--config <overlay>`, `--model <provider/id>` and
+    the optional `--thinking <level>` for headless sessions. OMP loads the installed bridge
+    and applies the owner's approval settings. The working directory is
     set as the child's process cwd, and `--allow-home` keeps it when it is the home directory (OMP would
     otherwise move to a temporary directory, and an exact resume would then refuse the recorded cwd).
-20. The overlay file is written once per daemon run, owner-only, and sets two public OMP settings: questions from
-    the ask tool never time out (`ask.timeout` 0), and goals may continue in rpc mode (`goal.continuationModes`
-    includes rpc).
+20. The owner-only overlay keeps questions open, permits work goals to continue in RPC mode,
+    and leaves goal enablement and approval to OMP. Hosted sessions do not automatically
+    spend saved resets or switch models to bypass a usage limit (DESIGN 4.2 and 9.2).
 21. The child environment starts empty and receives only: PATH, HOME, TMPDIR, LANG, the provider credentials the
     owner listed, the session handle the extension needs to find its record, and the daemon socket path.
     Messenger tokens and Cataly's own secrets are never passed. Secrets never appear in argv.

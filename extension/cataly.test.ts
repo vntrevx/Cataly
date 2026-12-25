@@ -719,6 +719,10 @@ test.each(["connected", "offline"])("OMP owns ordinary bash and task without wai
 		...[
 			"ls", "git push", "git reset --hard", "omp usage --json", "omp config set theme dark",
 			"grep -n 'omp usage reset' DESIGN.md", "git commit -m 'omp usage reset is refused'",
+			"git log --format=%s | grep 'fix$'", "x=1; git log | grep 'fix$'", "git log --format=%s | grep \"fix$pattern\"",
+			"cat >example.txt <<'DOC'\nomp usage reset\nDOC",
+			"cat <<-\"DOC\" >> notes.txt\n\t$(omp usage reset)\n\tDOC\npwd",
+			"tee -a notes.txt <<'EXAMPLE'\nomp config set claudeResets.autoRedeem5h no\nEXAMPLE",
 			"cat <<'DOC'\nomp usage reset\nomp config set claudeResets.autoRedeem5h no\nDOC",
 			"cataly work.status; cataly_work report", "cat <<'DOC'\ncataly_lane report\ncataly_lead --help\nDOC",
 		].map((command, i) => pi.emit("tool_call", { toolName: "bash", toolCallId: `cmd${i}`, input: { command } }, ctx)),
@@ -742,6 +746,117 @@ test("only plausible reset spends reach rule 0, with the original command intact
 	}
 	expect(sent.filter(m => m.method === "bridge.shell").map(m => m.params)).toEqual(commands.map((command, i) =>
 		({ session: "s1", agent: "a1", call: `c${i}`, tool: "bash", command })));
+});
+
+type PinFrame = { method: string; params: Record<string, unknown> };
+
+function pinHub(sent: PinFrame[], wires: { close?: () => void }, policy: { local_pin: boolean; tern?: boolean }): Deps["connect"] {
+	const hub = laneHub(sent, wires);
+	return (path, onLine, onClose) => hub(path, line => {
+		const reply = JSON.parse(line);
+		if (reply.ok?.role || reply.ok?.allow) Object.assign(reply.ok, policy);
+		onLine(JSON.stringify(reply));
+	}, onClose);
+}
+
+test("an unchanged headless pin needs no verdict even during a disconnect, and replays turn events", async () => {
+	const pi = fakePi(), sent: PinFrame[] = [], wires: { close?: () => void } = {}, aborts = { n: 0 };
+	const policy = { local_pin: true };
+	const b = bridge(pi, { env: { CATALY_LAUNCH: "tok" }, connect: pinHub(sent, wires, policy), uid: () => 1 });
+	const ctx = { ...laneCtx(pi, { provider: "fake", id: "primary" }, aborts), setTimeout: () => 0 };
+	await pi.emit("session_start", {}, ctx);
+	const turn = async () => {
+		expect(await pi.emit("before_agent_start", { systemPrompt: ["BASE"] }, ctx)).toEqual({ systemPrompt: ["BASE", "LANE"] });
+		await pi.emit("turn_start", {}, ctx);
+	};
+	await turn();
+	wires.close?.();
+	await turn();
+	expect(aborts.n).toBe(0);
+	policy.local_pin = false;
+	await b.connect();
+	expect(sent.filter(m => m.params.kind === "turn_start")).toHaveLength(2);
+	expect(sent.some(m => m.method === "bridge.model")).toBe(false);
+	await turn();
+	expect(sent.filter(m => m.method === "bridge.model")).toHaveLength(2);
+});
+
+test("a local pin covers only the model and transcript that said hello", async () => {
+	const pi = fakePi(), sent: PinFrame[] = [], aborts = { n: 0 };
+	const model = { provider: "fake", id: "primary" };
+	const hub = pinHub(sent, {}, { local_pin: true });
+	const connect: Deps["connect"] = (path, onLine, onClose) => hub(path, line => {
+		if (JSON.parse(line).ok?.role) model.id = "other";
+		onLine(line);
+	}, onClose);
+	const ctx = laneCtx(pi, model, aborts);
+	bridge(pi, { env: { CATALY_LAUNCH: "tok" }, connect, uid: () => 1 });
+	await pi.emit("session_start", {}, ctx);
+	await pi.emit("turn_start", {}, ctx);
+	expect(aborts.n).toBe(1);
+	model.id = "primary";
+	await pi.emit("turn_start", {}, ctx);
+	expect(aborts.n).toBe(1);
+	ctx.sessionManager.getSessionFile = () => "/s/copy.jsonl";
+	await pi.emit("turn_start", {}, ctx);
+	expect(aborts.n).toBe(2);
+	expect(sent.filter(m => m.method === "bridge.model").map(m => m.params.model)).toEqual(["fake/other", "fake/primary"]);
+});
+
+test("a changed route, effort, mode or fallback requires a new decision; a hold retires the old pin", async () => {
+	let effort = "medium";
+	const pi = Object.assign(fakePi(), { getThinkingLevel: () => effort }), sent: PinFrame[] = [], aborts = { n: 0 };
+	const model = { provider: "fake", id: "primary", baseUrl: "https://openrouter.ai", compat: { openRouterRouting: { only: ["one"] } } };
+	const ctx = laneCtx(pi, model, aborts);
+	Object.assign(ctx.sessionManager, { getEntries: () => pi.entries });
+	bridge(pi, { env: { CATALY_LAUNCH: "tok" }, connect: pinHub(sent, {}, { local_pin: true }), uid: () => 1 });
+	await pi.emit("session_start", {}, ctx);
+	const next = async () => {
+		await pi.emit("before_agent_start", { systemPrompt: [] }, ctx);
+		await pi.emit("turn_start", {}, ctx);
+	};
+	model.compat.openRouterRouting.only = ["two"];
+	await next();
+	effort = "high";
+	await next();
+	pi.entries.push({ id: "a", type: "thinking_level_change", configured: "auto" });
+	await next();
+	await pi.emit("retry_fallback_applied", { to: "fake/other" }, ctx);
+	await next();
+	model.id = "forbidden";
+	await pi.emit("turn_start", {}, ctx);
+	expect(aborts.n).toBe(1);
+	model.id = "primary";
+	await next();
+	const checks = sent.filter(m => m.method === "bridge.model").map(m => m.params);
+	expect(checks).toHaveLength(6);
+	expect(checks[0]).toMatchObject({ upstream: "two", thinking: "medium" });
+	expect(checks[1]).toMatchObject({ thinking: "high" });
+	expect(checks[2]).toMatchObject({ thinking_journal: { changed_auto: true } });
+	expect(checks[3].fallback).toBe("fake/other");
+	expect(checks[4].model).toBe("fake/forbidden");
+	expect(checks[5].model).toBe("fake/primary");
+	expect(aborts.n).toBe(1);
+});
+
+test.each(["desk", "tern", "changed pin"])("%s still needs a binding answer after disconnect", async kind => {
+	const pi = fakePi(), aborts = { n: 0 };
+	const policy = { local_pin: kind !== "desk", tern: kind === "tern" };
+	const hub = pinHub([], {}, policy);
+	const connect: Deps["connect"] = async (path, onLine, onClose) => {
+		const wire = await hub(path, onLine, onClose);
+		return { write(line) {
+			if (JSON.parse(line).method === "bridge.model") return onClose();
+			wire.write(line);
+		}, close: onClose };
+	};
+	const model = { provider: "fake", id: "primary" };
+	const ctx = { ...laneCtx(pi, model, aborts), setTimeout: () => 0 };
+	bridge(pi, { env: { CATALY_LAUNCH: "tok" }, connect, uid: () => 1 });
+	await pi.emit("session_start", {}, ctx);
+	if (kind === "changed pin") model.id = "other";
+	await pi.emit("turn_start", {}, ctx);
+	expect(aborts.n).toBe(1);
 });
 
 test("a lane gets its tool and the model barrier allows only the pin or the announced fallback", async () => {

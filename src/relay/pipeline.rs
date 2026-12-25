@@ -45,8 +45,6 @@ use crate::sys::{now_ms, secrets};
 
 /// Delivered text over this size goes to a private file (DISC-IN req. 45).
 const SPILL_BYTES: usize = 64 * 1024;
-/// The owed reply keeps this much of the request (DISC-OUT req. 32).
-const OWED_UNITS: usize = 500;
 /// A work session has a day from inbox admission to take a category message into its journal.
 const DESK_WAIT_MS: i64 = 24 * 60 * 60 * 1000;
 /// Lookups of an answer room that may fail per request before its answer stays in the request's
@@ -120,23 +118,17 @@ enum LaneRoute {
     Deferred,
 }
 
-fn bounded_words(text: &str) -> String {
-    let mut units = 0;
-    text.chars()
-        .take_while(|c| {
-            units += c.len_utf16();
-            units <= OWED_UNITS
-        })
-        .collect()
-}
-
 impl LaneRoute {
     fn thread_words(&self, inbound: &Inbound, source: &HandoffSource<'_>) -> Option<String> {
         (matches!(self, Self::Thread(..))
             && matches!(source, HandoffSource::Thread)
             && inbound.authenticated_owner
             && !inbound.edited)
-            .then(|| bounded_words(&inbound.text))
+            .then(|| {
+                crate::store::relay::owner_preview(&inbound.text)
+                    .0
+                    .to_owned()
+            })
     }
 }
 
@@ -1669,12 +1661,13 @@ impl<T: Runtime> Core<T> {
         } else {
             None
         };
+        let (preview, boundary) = crate::store::relay::owner_preview(&inbound.text);
         OwnerWords::Lead {
-            text: bounded_words(&inbound.text),
+            text: preview.to_owned(),
             original_owner_sent_ms: proof.map(|(_, sent)| sent),
             superkit_text: proof
-                .filter(|(control, _)| *control != inbound.text.as_str())
-                .map(|(control, _)| bounded_words(control)),
+                .filter(|(control, _)| boundary || *control != preview)
+                .map(|(control, _)| control.to_owned()),
         }
     }
 
@@ -1921,9 +1914,10 @@ impl<T: Runtime> Core<T> {
 
     /// Whether the message is only one of `[cataly] stop_words`, with no file and not an edit of an
     /// earlier message: a stop, not a request.
-    fn stop_word(&self, inbound: &Inbound) -> bool {
+    pub(super) fn stop_word(&self, inbound: &Inbound) -> bool {
         inbound.attachments.is_empty()
             && !inbound.edited
+            && inbound.control_text().is_some()
             && self
                 .config
                 .borrow()

@@ -349,60 +349,90 @@ impl Dialog {
                 .any(|tool| tool.trim().trim_matches('`') == "eval")
     }
 
-    /// Every visible word of the dialog, lower-cased, for the spend-offer test.
-    fn text(&self) -> String {
-        let mut all = String::new();
-        let mut push = |part: &str| {
-            all.push_str(part);
-            all.push('\n');
-        };
-        for part in [&self.title, &self.message, &self.html]
-            .into_iter()
-            .flatten()
-        {
-            push(part);
-        }
-        for option in self.options.iter().flatten() {
-            push(option);
-        }
-        for q in self.questions.iter().flatten() {
-            push(&q.text);
-            for option in &q.options {
-                push(option);
-            }
-        }
-        if all.is_ascii() {
-            all.make_ascii_lowercase();
-            all
-        } else {
-            all.to_lowercase()
-        }
+    /// Owner-configured phrases deliberately apply to all dialog kinds (DESIGN 9.2).
+    fn matches_owner_phrase(&self, phrases: &[String]) -> bool {
+        !phrases.is_empty()
+            && self
+                .title
+                .iter()
+                .chain(&self.message)
+                .chain(&self.html)
+                .chain(self.options.iter().flatten())
+                .chain(
+                    self.questions
+                        .iter()
+                        .flatten()
+                        .flat_map(|q| std::iter::once(&q.text).chain(&q.options)),
+                )
+                .any(|field| {
+                    let text = field.to_lowercase();
+                    phrases.iter().any(|p| !p.is_empty() && text.contains(p))
+                })
     }
 }
 
-/// Phrases that mark an offer to spend: redeem a saved reset, buy credits, enable overage (DESIGN 9.2).
-const SPEND_PHRASES: [&str; 12] = [
-    "redeem",
-    "saved reset",
-    "usage reset",
-    "reset now",
-    "buy credits",
-    "purchase credits",
-    "add credits",
-    "extra usage",
-    "overage",
-    "pay as you go",
-    "top up",
-    "upgrade your plan",
-];
+/// An action label or a direct request, not a mention of a billing term in prose.
+fn spend_action(text: &str) -> bool {
+    static ACTION: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?ix)
+            (?:^|[.!?\n])\s*
+            (?:(?:would\s+you\s+like\s+to|(?:do\s+you\s+)?want\s+to|should\s+(?:i|we)|
+                this\s+will|confirm|yes,)\s+)?
+            (?:
+                redeem
+              | (?:redeem|use|apply|spend)\s+(?:(?:a|an|one(?:\s+of)?|your|1)\s+)*
+                (?:(?:saved|usage|rate[\s-]limit|5h|5[\s-]hour|weekly)\s+)*(?:resets?|coupons?)
+              | (?:buy|purchase|add|activate|spend|use)\s+(?:(?:more|your|additional|\d+)\s+)?credits
+              | (?:enable|turn\s+on|allow|use|continue\s+with)\s+(?:paid\s+)?(?:overage|extra\s+usage)
+              | (?:(?:enable|turn\s+on)\s+)?pay[\s-]as[\s-]you[\s-]go
+              | top[\s-]up(?:\s+(?:your\s+)?(?:credits|balance|account))?
+              | upgrade\s+(?:your\s+)?plan
+            )
+            (?:\s*$|[.!?](?:\s|$)|\s*[(\[—]|\s+(?:now|for|to|and|with|at)\b)",
+        )
+        .ok()
+    });
+    ACTION.as_ref().is_none_or(|action| action.is_match(text))
+}
 
-/// Whether a dialog offers to spend money or a saved reset.
+/// OMP presents offers as confirmations or selections. An ask, HTML form, text field or
+/// tool approval is not a billing decision, even when its content quotes an entire offer.
 pub(crate) fn spend_offer(dialog: &Dialog, owner_phrases: &[String]) -> bool {
-    let text = dialog.text();
-    SPEND_PHRASES.iter().any(|p| text.contains(p))
-        || owner_phrases
-            .iter()
-            .any(|p| !p.is_empty() && text.contains(p.as_str()))
+    if dialog.matches_owner_phrase(owner_phrases) {
+        return true;
+    }
+    let choices = match dialog.kind {
+        DialogKind::Confirm => dialog.message.as_slice(),
+        DialogKind::Select => dialog.options.as_deref().unwrap_or_default(),
+        _ => return false,
+    };
+    let title = dialog.title.as_deref().unwrap_or_default();
+    // A bare resource name is only a spend choice in a limit prompt.
+    let prompt = title.trim().trim_end_matches(['.', '!', ':']);
+    let limit = [
+        "usage limit reached",
+        "rate limit reached",
+        "quota exhausted",
+        "quota exceeded",
+    ]
+    .iter()
+    .any(|label| prompt.eq_ignore_ascii_case(label));
+    spend_action(title)
+        || choices.iter().any(|choice| {
+            let label = choice.trim().trim_end_matches('?');
+            spend_action(choice)
+                || (limit
+                    && [
+                        "saved reset",
+                        "usage reset",
+                        "reset now",
+                        "extra usage",
+                        "overage",
+                    ]
+                    .iter()
+                    .any(|resource| label.eq_ignore_ascii_case(resource)))
+        })
 }
 
 pub(crate) fn question_of(item: &Value) -> Option<Question> {
@@ -1352,6 +1382,62 @@ mod tests {
         let plain = dialog(&fixture_approval());
         assert!(!spend_offer(&plain, &[]));
         assert!(spend_offer(&plain, &["fake write".to_string()]));
+    }
+
+    #[test]
+    fn billing_references_and_coverage_are_not_spend_offers() {
+        for mut request in [
+            json!({"method":"confirm", "title":"테스트 coverage 보고서를 생성할까요?"}),
+            json!({"method":"confirm", "title":"Review saved reset policy?",
+                "message":"Do not buy credits or enable paid overage."}),
+            json!({"method":"select", "title":"Which test?",
+                "options":["Coverage", "Overage reporting", "Buy credits button copy", "Skip"]}),
+            json!({"method":"select", "title":"Quota reporting",
+                "options":["Saved reset", "Extra usage", "Overage"]}),
+            json!({"method":"select", "title":"Allow tool: eval\nBuy credits?",
+                "options":["Approve Once", "Deny"]}),
+            json!({"method":"input", "title":"Buy credits?"}),
+            json!({"method":"editor", "title":"Redeem a saved reset?"}),
+            json!({"method":"ask", "questions":[{"id":"a", "question":"Which label?",
+                "options":[{"label":"Buy credits"}, {"label":"Enable extra usage"}]}]}),
+            json!({"method":"form", "html":"<form><label>Redeem a saved reset?</label></form>"}),
+        ] {
+            request["id"] = json!("d");
+            let prompt = dialog(&request);
+            assert!(!spend_offer(&prompt, &[]), "{request}");
+        }
+    }
+
+    #[test]
+    fn spend_actions_in_a_confirmation_or_choice_are_cancelled() {
+        let reset = dialog(&json!({"id":"o", "method":"select",
+            "title":"Usage limit reached", "options":["Wait", "Reset now"]}));
+        assert!(spend_offer(&reset, &[]));
+        for action in [
+            "Redeem",
+            "Use a saved reset?",
+            "Would you like to redeem a usage reset?",
+            "Redeem one of your saved 5-hour resets?",
+            "Redeem a coupon (1 left)",
+            "Buy credits",
+            "Purchase 100 credits for $5?",
+            "Add credits to continue",
+            "ACTIVATE CREDITS",
+            "Spend credits now?",
+            "Enable extra usage",
+            "Limit reached. Do you want to enable paid overage?",
+            "Turn on pay-as-you-go?",
+            "Top up your balance",
+            "Upgrade your plan",
+        ] {
+            for request in [
+                json!({"id":"o", "method":"confirm", "title":action, "message":"Proceed?"}),
+                json!({"id":"o", "method":"confirm", "title":"Continue?", "message":action}),
+                json!({"id":"o", "method":"select", "title":"Continue?", "options":["Wait", action]}),
+            ] {
+                assert!(spend_offer(&dialog(&request), &[]), "{request}");
+            }
+        }
     }
 
     /// Snapshots share the output ring while it is unchanged, and its entries always (#306). It

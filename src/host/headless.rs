@@ -266,7 +266,10 @@ impl Headless {
         mut cancel: watch::Receiver<bool>,
     ) -> Result<(Arc<Session>, Started), StartError> {
         let role = spec.tool_role();
-        let overlay = crate::omp::launch::overlay_path(&self.state, role);
+        let overlay =
+            crate::omp::launch::session_overlay(&self.state, role, &self.exe, &spec.cwd, None)
+                .await;
+        super::startup::check_spawn_cancel(&cancel)?;
         let mut pins = crate::omp::launch::policy_env(&overlay).map_err(StartError::Refused)?;
         let (package, deadline) = self
             .prepare_local_superkit(&spec, deadline, &mut cancel)
@@ -580,7 +583,14 @@ impl Headless {
             ])
         };
         let role = spec.tool_role();
-        let overlay = crate::omp::launch::overlay_path(&self.state, role);
+        let overlay = crate::omp::launch::session_overlay(
+            &self.state,
+            role,
+            &self.exe,
+            &spec.cwd,
+            Some((&link, spec.workspace.as_ref())),
+        )
+        .await;
         let (overlay_there, instructions_there) =
             (there(&overlay), spec.instructions.as_deref().map(there));
         let read = |local: &Path| {
@@ -2475,15 +2485,7 @@ impl Inner {
                 self.emit(&mut st, SessionEvent::DialogOpened { dialog });
                 self.publish(&mut st);
             }
-            UiFrame::Cancel(id) => {
-                let mut st = self.lock();
-                let before = st.dialogs.len();
-                st.dialogs.retain(|d| d.id != id);
-                if st.dialogs.len() != before {
-                    self.emit(&mut st, SessionEvent::DialogClosed { id });
-                    self.publish(&mut st);
-                }
-            }
+            UiFrame::Cancel(id) => self.close_dialog(&id),
             UiFrame::Notice(entry) => {
                 let mut st = self.lock();
                 st.ring.push(entry);
@@ -2493,9 +2495,20 @@ impl Inner {
         }
     }
 
+    fn close_dialog(&self, id: &str) {
+        let mut st = self.lock();
+        if let Some(index) = st.dialogs.iter().position(|d| d.id == id) {
+            let id = st.dialogs.remove(index).id;
+            self.emit(&mut st, SessionEvent::DialogClosed { id });
+            self.publish(&mut st);
+        }
+    }
+
     /// Cancels a spend offer at once (DESIGN 9.2): never "no", never a remembered choice. A repeat of a
     /// cancelled dialog, or the third offer in 10 minutes, fences the session.
     async fn cancel_offer(&self, dialog: Dialog) {
+        // A replacement invalidates the previous opening before any answer can race the cancel.
+        self.close_dialog(&dialog.id);
         let sent = self.rpc.send(&dialogs::cancel(&dialog.id)).await;
         let now = now_ms();
         let (count, repeat) = {
@@ -2510,11 +2523,7 @@ impl Inner {
                 st.spend_offers.pop_front();
             }
             let count = st.spend_offers.len();
-            let title = dialog
-                .title
-                .clone()
-                .or_else(|| dialog.message.clone())
-                .unwrap_or_else(|| dialog.id.clone());
+            let title = dialog.title.or(dialog.message).unwrap_or(dialog.id);
             self.emit(&mut st, SessionEvent::SpendOffer { title, count });
             self.publish(&mut st);
             (count, repeat)
@@ -3936,6 +3945,59 @@ mod tests {
             "{outcome:?}"
         );
         assert_eq!(fake.seen("prompt").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn repeated_coverage_questions_remain_answerable_but_a_repeated_offer_fences() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        let id = fake.session_id();
+        for n in 1..=3 {
+            fake.push(
+                json!({"type":"extension_ui_request", "id":"same", "method":"confirm",
+                "title":"Tests", "message":"Generate the coverage report?"}),
+            );
+            fake.wait_for(&session, |s| s.status == Status::Blocked)
+                .await;
+            session
+                .answer(&id, "same", &json!({"confirmed":true}))
+                .await
+                .unwrap();
+            assert_eq!(
+                fake.wait_seen("extension_ui_response", n).await["confirmed"],
+                true
+            );
+        }
+
+        fake.push(
+            json!({"type":"extension_ui_request", "id":"same", "method":"confirm",
+            "title":"Review overage policy?"}),
+        );
+        let pending = fake.wait_for(&session, |s| !s.dialogs.is_empty()).await;
+        let opening = DialogOpening::new(pending.view, &id, &pending.dialogs[0]);
+        let offer = json!({"type":"extension_ui_request", "id":"same", "method":"confirm",
+            "title":"Continue?", "message":"Enable paid overage?"});
+        fake.push(offer.clone());
+        assert_eq!(
+            fake.wait_seen("extension_ui_response", 4).await["cancelled"],
+            true
+        );
+        fake.wait_for(&session, |s| s.dialogs.is_empty()).await;
+        assert!(
+            session
+                .answer_at(&opening, &json!({"confirmed":true}))
+                .await
+                .is_err()
+        );
+        assert_ne!(session.snapshot().status, Status::Error);
+
+        fake.push(offer);
+        assert_eq!(
+            fake.wait_seen("extension_ui_response", 5).await["cancelled"],
+            true
+        );
+        let fault = fake.wait_for(&session, |s| s.status == Status::Error).await;
+        assert!(fault.reason.as_deref().unwrap().contains("stayed"));
     }
 
     /// Acceptance check 8: a spend offer is cancelled within 1 s and reported; three in 10 minutes fence.

@@ -152,21 +152,18 @@ limits view and health report of the watch-schedule area (WS-xx), on dialogs and
 
 ### E. Spend-offer guard (OJ-13)
 
-33. Every session the daemon starts gets OMP's `codexResets.autoRedeem` set to `no` in its overlay configuration,
-    so OMP does not offer or perform saved-reset spending on its own.
-34. Every dialog from a headless session (HOST-14) is classified as soon as its frame arrives, and again on a 60 s
-    sweep of pending dialogs. A dialog is a spend offer when its title, message or any option matches a spend
-    phrase: built-in phrases (saved reset, rate-limit reset, redeem, extra usage, overage, buy or purchase
-    credits, top up, upgrade plan) plus owner-added ones. Built-in phrases cannot be removed.
-35. A spend offer is answered with cancel within 1 s, never with "no" or a remembered choice, so no preference is
-    stored. The daemon then expects the dialog's removal within 5 s; if it stays, it cancels once more, holds the
-    session's input, and sends an urgent alert to the lead and the owner's destinations.
+33. Hosted sessions disable OMP's automatic redemption for all five provider and window settings.
+34. A headless confirmation or choice offering a reset, credit purchase or paid usage is a spend
+    offer. Ordinary questions, approval descriptions and incidental references such as “coverage”
+    are not offers. The owner's explicit extra phrases apply to all dialog kinds.
+35. Cancel an offer rather than saving a preference. Reopening the same offer ID fences the
+    session. An ordinary question remains answerable and never contributes to this count.
 36. Every declined offer is reported (session, time, matched phrase), to the session's thread or the default
     destination, and to the lead. Three offers from one session within 10 minutes hold its input and alert once.
 37. Sessions in the terminal runtime show dialogs to the person at the terminal; the daemon cannot answer them and
     sends an urgent alert to the owner's destinations when OMP reports such a dialog.
-38. The daemon never runs OMP's reset-spending usage subcommand. The lane command guard (LANE) blocks it in every
-    session as a non-overridable rule.
+38. Only `omp.reset` and `/usage-reset` may spend a reset through the hub, on a specific
+    owner instruction. The shell rule blocks direct redemption, not literal documentation.
 
 ### F. Backup (OJ-15)
 
@@ -300,9 +297,8 @@ messages; `[discord] others`, `others_alert` and `others_drop` are accepted, war
 
 ## Questions for the owner
 
-1. OMP can fall back to another model or provider on errors, including exhausted quota. Should the daemon turn
-   OMP's model fallback off for every session (this spec's safe reading of the never-spend rule), allow it only
-   for outages, or leave it as configured today?
+1. Resolved (decision 7): hosted sessions stop at usage limits and leave fallback for other
+   failures to OMP within the owner's settings.
 2. Reading your group DMs, searching your mentions and posting as you all need your personal Discord token, which
    Discord's terms forbid. Drop them (this spec), or keep them as an opt-in you accept the risk for?
 3. Should the quota hold also pause scheduled jobs that start sessions, and should its default level stay at 85 %?

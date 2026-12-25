@@ -180,17 +180,33 @@ fn preview(path: &Path, digest: &str, edits: &[Edit], id: &str) -> Result<String
     Ok(text)
 }
 
-/// A timer or an unrelated message in another room is not permission to display private
-/// text there. Slack may leave a space after removing the bot's address.
+/// Match the entire request, including an explicit destination. A mention of the command
+/// inside an example, a condition or a refusal is not permission to disclose the file.
 fn display_request(word: &Word, sent: i64, now: i64) -> bool {
-    word.text.len() <= 100
-        && matches!(
-            word.text.trim_start_matches(' '),
-            "show guidance here" | "review guidance here" | "여기서 지침 보여줘"
-        )
-        && [sent, word.admitted_ms]
-            .into_iter()
-            .all(|at| (0..DAY_MS).contains(&now.saturating_sub(at)))
+    static REQUEST: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        let here = r"(?:여기(?:에?서|에)?|이\s*(?:방|채널|스레드)에(?:서)?)";
+        let what = r"지침(?:\s*(?:내용|수정안|변경안))?을?";
+        regex::Regex::new(&format!(
+            r"(?ix)\A(?:
+                (?:(?:can|could|would)\s+you\s+)?(?:please,?\s+)?
+                (?:show(?:\s+me)?|post|review)\s+(?:(?:the|my|your)\s+)?
+                (?:proposed\s+)?guidance(?:\s+(?:edits|changes|proposal))?\s+
+                (?:here|in\s+this\s+(?:room|channel|thread|chat))(?:,?\s+please)?
+              | (?:{here}\s*{what}|{what}\s*{here})\s*(?:좀\s*)?
+                (?:보여|올려|검토해)\s*
+                (?:줘요?|주세요|줄래요?|주시겠어요|주실래요|주실\s*수\s*있나요)
+            )[.!?。！？]*\z"
+        ))
+        .ok()
+    });
+    [sent, word.admitted_ms]
+        .into_iter()
+        .all(|at| (0..DAY_MS).contains(&now.saturating_sub(at)))
+        && !crate::store::relay::owner_preview(&word.text).1
+        && !word.text.contains(['\r', '\n'])
+        && REQUEST
+            .as_ref()
+            .is_some_and(|r| r.is_match(word.text.trim()))
 }
 
 /// Register only the exact reply the relay confirmed, never a pending draft.
@@ -198,7 +214,9 @@ pub(super) async fn propose(hub: &Hub, input: &Value) -> Result<String, String> 
     let (request, sent) = owner::original_word_at(&hub.store, p::MESSAGE.some(input)?).await?;
     if !display_request(&request, sent, now_ms()) {
         return Err(
-            "ask the owner to send “show guidance here” in the room for the proposal".into(),
+            "ask the owner to request the text in this room, e.g. “Please show guidance here” \
+             or “여기서 지침 보여주세요”"
+                .into(),
         );
     }
     let path = Path::new(p::PATH.need(input, 4096, true)?);
@@ -395,7 +413,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_old_display_request_cannot_disclose_a_new_review() {
+    fn disclosure_needs_a_fresh_standalone_request_for_this_room() {
         let mut request = Word {
             relay: "discord".into(),
             room: "room".into(),
@@ -403,10 +421,45 @@ mod tests {
             text: "show guidance here".into(),
             admitted_ms: DAY_MS,
         };
-        assert!(!display_request(&request, 0, DAY_MS + 1));
-        assert!(display_request(&request, DAY_MS, DAY_MS + 1));
-        request.text = "show guidance here only if I ask".into();
-        assert!(!display_request(&request, DAY_MS, DAY_MS + 1));
+        for (sent, admitted) in [(0, DAY_MS), (DAY_MS, 0), (DAY_MS + 1, DAY_MS)] {
+            request.admitted_ms = admitted;
+            assert!(!display_request(&request, sent, DAY_MS));
+        }
+        request.admitted_ms = DAY_MS;
+        for text in [
+            "show guidance here",
+            " review guidance here ",
+            "Please show guidance here",
+            "Could you please show me the guidance edits here?",
+            "Post the guidance changes in this thread, please!",
+            "여기서 지침 보여줘",
+            "여기서 지침 보여주세요",
+            "지침을 여기에 좀 보여 줄래요?",
+            "이 채널에서 지침 변경안을 보여 주세요！",
+            "여기서 지침을 보여 주실 수 있나요?",
+        ] {
+            request.text = text.into();
+            assert!(display_request(&request, DAY_MS, DAY_MS), "{text}");
+        }
+        for text in [
+            "yes",
+            "review guidance",
+            "please show guidance elsewhere",
+            "do not show guidance here!",
+            "show guidance here only if I ask",
+            "show guidance here\nunless private",
+            "‘show guidance here’",
+            "`show guidance here`",
+            "> show guidance here",
+            "Can I say show guidance here?",
+            "여기서 지침 보여주지 마세요",
+            "여기서 지침 보여줘 라고 하면 돼?",
+            "“여기서 지침 보여주세요”",
+            "approve guidance 1234 1",
+        ] {
+            request.text = text.into();
+            assert!(!display_request(&request, DAY_MS, DAY_MS), "{text}");
+        }
     }
 
     #[test]

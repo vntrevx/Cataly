@@ -40,7 +40,7 @@ discord-outbound (DISC-OUT-09, DISC-OUT-15 to DISC-OUT-19). This spec states onl
 | EXT-11 | Tool visibility per role and agent kind (lead tool, lane tool, goal tool, nothing for subagents) | lead, lanes | SIMPLIFY | Keep the visibility rule; drop the goal-tool dance once the daemon sets goals. |
 | EXT-12 | Role guidance appended to the system prompt of root sessions every turn | lead, lanes | SIMPLIFY | Keep a short block; its text comes from the daemon, not from extension source. |
 | EXT-13 | Extra prompt block for one model family about batching bookkeeping | lanes | DROP | Model-specific patch; same as EVR-37. |
-| EXT-14 | Exact launch model guard with readback (requested, observed, billing, thinking level) | lanes | SIMPLIFY | Keep a local, fail-closed barrier on provider requests; the comparison rules live in the daemon. |
+| EXT-14 | Exact launch model guard with readback (requested, observed, billing, thinking level) | lanes | SIMPLIFY | Reuse an unchanged, verified headless selection locally. Keep strict checks for managed and Tern sessions. |
 | EXT-15 | Lane report tool, with registration, ownership and run checks inside the extension | lanes | SIMPLIFY | A forwarding tool; acceptance belongs to the daemon (EVR-01, EVR-11). |
 | EXT-16 | Tool-call observation for evidence (start directory, duplicate IDs, background job completion binding) | report tool | SIMPLIFY | Keep only what needs the live branch: fingerprint and completion facts. |
 | EXT-17 | Background command tool with batching, filters, restarts, silence alerts, oversize spill and resume restore | lead | MERGE into WS-02 | Jobs run in the daemon; the extension tool forwards. |
@@ -87,7 +87,7 @@ logic can move to Rust, leaving the extension as a forwarder.
 | EXT-11 | registerTool (inactive default), getActiveTools, setActiveTools | Rule in daemon; extension applies the list. |
 | EXT-12 | before_agent_start system prompt replacement | Text in daemon; append must stay in the extension. |
 | EXT-13 | before_agent_start | Dropped. |
-| EXT-14 | before_provider_request, before_agent_start, abort, model registry, thinking level | Pin and comparison rules in daemon; the barrier must stay local (no round trip per request). |
+| EXT-14 | before_agent_start, turn_start, abort, model registry, thinking level | The daemon decides when a selection can be reused without a round trip. |
 | EXT-15 | registerTool | Yes, entirely. |
 | EXT-16 | tool_execution_start/update/end; session branch read | Refusal rules in daemon; fingerprinting needs the live branch, so it stays. |
 | EXT-17 | registerTool; sendMessage | Yes, entirely (WS-02). |
@@ -273,6 +273,9 @@ logic can move to Rust, leaving the extension as a forwarder.
 33. If that decision is unavailable, block the guarded call using OMP's block result.
 34. OMP controls delegation. Cataly does not require a parent file to launch a subagent.
 35. Ordinary bash and task calls need no hub decision, including when text names a Cataly tool.
+    A regular expression's end anchor is not a variable expansion. Literal documentation
+    written to a file by a quoted here-document is not a command. Commands following that
+    document, shell input and executable substitutions still need the usual checks.
 
 ### Prompt guidance and model barrier (EXT-12, EXT-14)
 
@@ -288,15 +291,14 @@ logic can move to Rust, leaving the extension as a forwarder.
     or a nudge to keep going is not; that work under a paused goal stays stopped until the user says to resume;
     that running out of provider quota means stop, save progress and report; and that a message the daemon
     authenticated as the owner's counts as an owner request, limited to what it names.
-38. When the daemon pins a model for a lane, the extension compares the actual provider and model on every
-    provider request of the lane's main agent and before each agent start. On mismatch it aborts the turn and
-    fails the request with a hold reason; it never substitutes a model. Subagents keep their own models.
-39. The daemon may update the pin (after a lead-approved model change, rule 30). The comparison is exact on
-    provider and model ID, case-insensitive; a thinking-level suffix in the pin is compared against OMP's current
-    thinking level.
-40. At hello and after every model change the extension reports a model readback: requested, observed,
-    subscription or metered billing as OMP's model registry reports it, thinking level, and time. If the registry
-    is unavailable the status is "unknown", which the daemon treats as a hold (LANE-05).
+38. At agent and turn start the main agent may reuse a matching selection only when the
+    daemon grants `local_pin` for ordinary headless work. A temporary loss of the bridge
+    alone does not abort that turn. Subagents keep their own models.
+39. A different conversation, model, route, effort, mode or fallback cannot reuse the grant.
+    The daemon decides again; a refusal or unavailable required decision stops the turn.
+    Tern and managed category sessions always require the decision.
+40. The launch readback and confirmation of a requested model switch remain mandatory.
+    Neither a local match nor a reported fallback changes the saved selection.
 
 ### Stop gate (EXT-24)
 

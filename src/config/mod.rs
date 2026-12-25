@@ -196,7 +196,7 @@ impl Default for SetupSettings {
 pub(crate) struct OmpSettings {
     pub(crate) path: String,
     pub(crate) journals: BTreeMap<String, journals::Journal>,
-    /// Validated OMP `retry` for hosted sessions only; absent inherits OMP's own settings.
+    /// Legacy hosted retry overrides, applied before the usage-limit exclusion.
     pub(crate) retry: Option<serde_json::Value>,
 }
 
@@ -1821,7 +1821,6 @@ dry_run = true
         assert_eq!(
             c.omp.retry,
             Some(serde_json::json!({
-                "modelFallback": true,
                 "fallbackRevertPolicy": "cooldown-expiry",
                 "fallbackChains": {"default": ["p/b", "q/c"], "fast": []},
             }))

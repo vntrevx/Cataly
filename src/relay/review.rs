@@ -100,6 +100,16 @@ pub(crate) async fn control(
     }
 }
 
+/// Only a standalone owner command can inspect or change the assignment directly.
+pub(super) fn command(inbound: &Inbound) -> Option<&str> {
+    if !inbound.authenticated_owner || inbound.edited || !inbound.plain {
+        return None;
+    }
+    let text = inbound.text.trim();
+    let (name, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    (name == "!review").then(|| arg.trim())
+}
+
 /// Only new Discord messages reach here. Existing hand-offs and answers to open questions
 /// keep their destinations. A bound work thread always has its own routing, even under a
 /// channel reserved for external review.
@@ -109,13 +119,7 @@ pub(super) async fn route(
     stop: bool,
     language: Language,
 ) -> Result<Route, String> {
-    let original = inbound.authenticated_owner && !inbound.edited;
-    let command = (original && inbound.plain)
-        .then(|| inbound.text.trim())
-        .and_then(|text| {
-            let (name, arg) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
-            (name == "!review").then(|| arg.trim())
-        });
+    let command = command(inbound);
     let room = inbound.room.clone();
     let parent = inbound.parent.clone();
     let direct = command.is_some();
@@ -190,7 +194,12 @@ pub(super) async fn route(
             ),
         }));
     }
-    if original && (inbound.plain || inbound.reply_to.is_some()) && addressed(&inbound.text) {
+    // A screenshot can accompany an address. Only the owner's own words count, never
+    // the attachment, quoted context or a forward.
+    if inbound.authenticated_owner
+        && !inbound.edited
+        && inbound.control_text().is_some_and(addressed)
+    {
         return Ok(Route::Addressed(format!(
             "\n[review] External review reserved by Discord room {}. This address is not a transfer. Do not implement, dispatch, copy or resume work. Only explicit reassignment via review.release changes this. State the scope of any stop; independent publishers may still post under this bot name.",
             rule.room

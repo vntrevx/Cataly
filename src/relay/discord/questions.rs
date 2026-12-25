@@ -1706,7 +1706,13 @@ impl<T: Runtime> Intake<T> {
             });
             match (replied, here.as_slice()) {
                 (Some((c, part)), _) => Some(((*c).clone(), part, true)),
-                (None, [one]) if inbound.plain && row.seq > one.message.seq() => {
+                // Free input is a fallback, not a claim on explicit local commands.
+                (None, [one])
+                    if inbound.plain
+                        && row.seq > one.message.seq()
+                        && crate::relay::review::command(inbound).is_none()
+                        && !self.pipeline.stop_word(inbound) =>
+                {
                     Some(((*one).clone(), None, false))
                 }
                 _ => None,

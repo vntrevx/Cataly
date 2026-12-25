@@ -82,7 +82,7 @@ pub(crate) struct Word {
     pub(crate) relay: String,
     pub(crate) room: String,
     pub(crate) message: String,
-    /// The owner's own words (at most 500 UTF-16 units), never data lines.
+    /// The owner's own words, never data lines. Only persona uses the full original.
     pub(crate) text: String,
     pub(crate) admitted_ms: i64,
 }
@@ -390,6 +390,29 @@ async fn review_word(
     Ok((word, message.seq()))
 }
 
+/// Unlike a control, a persona can cite a whole sentence anywhere in the original.
+async fn persona_word(store: &Store, input: &Value) -> Result<(Word, bool), String> {
+    let (relay, room, message) = citation(input)?;
+    let (relay, room, message) = (relay.to_owned(), room.to_owned(), message.to_owned());
+    store
+        .read(move |r| {
+            Ok(r.persona_word(&relay, &room, &message)?
+                .map(|(text, admitted_ms, complete)| {
+                    let word = Word {
+                        relay,
+                        room,
+                        message,
+                        text,
+                        admitted_ms,
+                    };
+                    (word, complete)
+                }))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "persona.set needs an original, unedited owner message".into())
+}
+
 /// Runs one owner-bound op of [`OPS`] on the owner's word.
 pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<String, String> {
     match op {
@@ -410,6 +433,12 @@ pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<Strin
                 config.hub.language,
             )
             .await?;
+            record(hub, op, &word, &done, false).await;
+            return Ok(done);
+        }
+        "persona.set" => {
+            let (word, complete) = persona_word(&hub.store, input).await?;
+            let done = Box::pin(super::persona::set(hub, &word, complete, input)).await?;
             record(hub, op, &word, &done, false).await;
             return Ok(done);
         }
@@ -468,7 +497,6 @@ pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<Strin
             let watch = p::ALL.flag(input);
             Box::pin(super::category::change(hub, &word, name, model, watch)).await?
         }
-        "persona.set" => Box::pin(super::persona::set(hub, &word, input)).await?,
         "avatar.set" => Box::pin(super::avatar::set(hub, &word)).await?,
         "worker.add" => worker_add(input).await?,
         "omp.reset" => reset(hub, &word, input).await?,
@@ -1040,6 +1068,41 @@ mod tests {
             .await
             .unwrap_err();
         assert!(why.starts_with("message:"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn persona_proof_distinguishes_whole_words_from_legacy_previews() {
+        let (store, _h, _dir) = open_temp("persona-word");
+        let boundary = "x".repeat(499);
+        let long = format!("{boundary}𐐀\nCall yourself 나리.");
+        for (id, control, complete) in [
+            ("1", None, false),
+            ("2", Some(&boundary), true),
+            ("3", Some(&long), true),
+        ] {
+            store
+                .relay(RelayWrite::Handed {
+                    relay: "discord".into(),
+                    room: "7".into(),
+                    message: id.into(),
+                    seq: id.parse().unwrap(),
+                    target: crate::host::inbox::LEAD.into(),
+                    request_id: format!("r{id}"),
+                    digest: "d".into(),
+                    words: Some(OwnerWords::Lead {
+                        text: boundary.clone(),
+                        original_owner_sent_ms: Some(1),
+                        superkit_text: control.cloned(),
+                    }),
+                })
+                .await
+                .unwrap();
+            let input = cite(&format!("discord:7/{id}"));
+            let (proof, whole) = persona_word(&store, &input).await.unwrap();
+            assert_eq!(whole, complete);
+            assert_eq!(&proof.text, control.unwrap_or(&boundary));
+            assert_eq!(original_word(&store, &input).await.unwrap().text, boundary);
+        }
     }
 
     #[tokio::test]

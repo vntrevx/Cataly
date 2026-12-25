@@ -4,7 +4,6 @@
 use super::{Hiding, Role, SettingValue, Tool};
 
 const ALL: &[Role] = &[Role::Lead, Role::Lane, Role::Subagent, Role::LookOnly];
-const LANES: &[Role] = &[Role::Lane, Role::Subagent, Role::LookOnly];
 const MEMORY_ROLES: &[Role] = &[Role::Lead, Role::Lane, Role::Subagent];
 
 macro_rules! off {
@@ -180,14 +179,7 @@ pub(crate) const STOCK: &[Tool] = &[
         "optional security workflow; may consume allowance",
         off!("security.enabled")
     ),
-    Tool {
-        offered_in: LANES,
-        ..tool!(
-            "goal",
-            "lanes continue goals; the lead holds none",
-            off!("goal.enabled")
-        )
-    },
+    tool!("goal", "owner-enabled goals", off!("goal.enabled")),
     tool!("think", "optional scratchpad", off!("externalThinking")),
     tool!("yield", "structured child result only", Hiding::NoSwitch),
     tool!("resolve", "finish a proposed operation", Hiding::NoSwitch),

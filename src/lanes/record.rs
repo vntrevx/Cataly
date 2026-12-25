@@ -377,7 +377,14 @@ pub(crate) fn origin_ok(origin: &str) -> bool {
     match relay {
         "discord" => digits(room, 17, 20) && digits(message, 17, 20),
         "telegram" => {
-            digits(room.strip_prefix('-').unwrap_or(room), 1, 20) && digits(message, 1, 12)
+            // Use the relay's chat[:topic] parser, but accept only emitted spellings:
+            // integer parsing alone would also allow a leading '+' or padded IDs.
+            let unpadded = |id: &str| matches!(id.bytes().next(), Some(b'1'..=b'9'));
+            let ids = room.strip_prefix('-').unwrap_or(room);
+            crate::relay::telegram::room_of(room).is_some()
+                && ids.split(':').all(unpadded)
+                && unpadded(message)
+                && digits(message, 1, 12)
         }
         "slack" => {
             (2..=24).contains(&room.len())
@@ -727,6 +734,22 @@ mod tests {
         assert!(origin_ok("discord:123456789012345678/123456789012345679"));
         assert!(origin_ok("slack:C0123/1700000000.000100"));
         assert!(origin_ok("telegram:-100123/42"));
+        assert!(origin_ok("telegram:-100:1/77"));
+        assert!(origin_ok("telegram:-100:5/77"));
+        for malformed in [
+            "telegram:-100:/77",
+            "telegram:-100:0/77",
+            "telegram:-100:-5/77",
+            "telegram:-100:+5/77",
+            "telegram:-100:05/77",
+            "telegram:-100:5:6/77",
+            "telegram:-100:9223372036854775808/77",
+            "telegram::5/77",
+            "telegram:-100:5/0",
+            "telegram:-100:5/77.12",
+        ] {
+            assert!(!origin_ok(malformed), "{malformed}");
+        }
         let mut i = input();
         i.look_only = true;
         let v = validate(&i, &settings).unwrap();

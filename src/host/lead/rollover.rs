@@ -40,9 +40,8 @@ impl<R: Runtime> Lead<R> {
             .is_some_and(|lead| lead.session_id.is_none())
     }
 
-    pub(super) fn limits(&self, session: Option<&R::Session>) -> inbox::Limits {
+    pub(super) fn limits(&self) -> inbox::Limits {
         inbox::Limits {
-            quota_blocked: session.is_some_and(|s| s.snapshot().quota_blocked.is_some()),
             unpinned: self.unpinned(),
         }
     }

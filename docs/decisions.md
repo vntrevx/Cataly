@@ -12,7 +12,7 @@ concern the project's origin, which `docs/provenance.md` covers.
 | 4 | Windows | Native Windows 11 x64 builds and CI since 0.2.15. The same relay implementations run on Windows. |
 | 5 | Lane goals | Lanes use OMP goals. |
 | 6 | Helper session | No always-on second model session. The lead is the only standing session. |
-| 7 | Model fallback | On. When a model's quota runs out, the session may fall back to another configured model. Cataly disables OMP's automatic reset redemption and refuses recognized spend commands and dialogs. These are accidental-spend guards, not a hard no-spend guarantee; metered fallback and already-enabled overage can still cost money. See decision 19 and `DESIGN.md` 9.2. |
+| 7 | Model fallback | Stop on quota exhaustion. OMP controls fallback for other failures within the owner's settings. Cataly disables automatic reset redemption and refuses recognized spend commands and dialogs. These controls are not a billing cap: metered models and already-enabled overage can still cost money. See decision 19 and `DESIGN.md` 9.2. |
 | 8 | Stuck OMP exit | The hub may terminate, then kill, an OMP child that does not exit after its input is closed. |
 | 9 | Hub restart | Running lanes are brought back from their session files. |
 | 10 | Slack senders | Restricted to an allowlist. Default: the owner only. |

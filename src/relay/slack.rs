@@ -632,9 +632,9 @@ impl SlackRelay {
     }
 }
 
-/// A share can have ordinary-looking fallback text. Only direct rich-text sections can
-/// supply a plain command, never a quote, code example or forwarded attachment.
-fn plain_message(m: &Value) -> bool {
+/// Shares can have ordinary-looking fallback text. Only direct rich-text sections
+/// supply the owner's own words, never a quote, code example or shared attachment.
+fn original_text(m: &Value) -> bool {
     fn direct_block(block: &Value) -> bool {
         let Some(elements) = block.get("elements").and_then(Value::as_array) else {
             return false;
@@ -650,14 +650,23 @@ fn plain_message(m: &Value) -> bool {
             _ => false,
         }
     }
-    ["attachments", "files"].iter().all(|&key| {
-        m.get(key)
-            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
-    }) && m.get("subtype").is_none_or(Value::is_null)
+    m.get("attachments")
+        .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
         && m.get("blocks").is_none_or(|v| {
             v.as_array()
                 .is_some_and(|blocks| blocks.iter().all(direct_block))
         })
+}
+
+/// A caption can contain the owner's words without being a standalone command.
+fn plain_message(m: &Value) -> bool {
+    original_text(m) && standalone(m)
+}
+
+fn standalone(m: &Value) -> bool {
+    m.get("subtype").is_none_or(Value::is_null)
+        && m.get("files")
+            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
 }
 
 impl Relay for SlackRelay {
@@ -672,10 +681,12 @@ impl Relay for SlackRelay {
     fn normalise(&self, row: &QueueRow) -> Result<Inbound, String> {
         let mut m: Value = serde_json::from_str(&row.raw).map_err(|e| e.to_string())?;
         let text = take_string(&mut m, "text").unwrap_or_default();
-        let control_start = text
-            .trim_start()
-            .strip_prefix(self.mention.as_str())
-            .map_or(0, |rest| text.len() - rest.len());
+        let original = original_text(&m);
+        let control_start = original.then(|| {
+            text.trim_start()
+                .strip_prefix(self.mention.as_str())
+                .map_or(0, |rest| text.len() - rest.len())
+        });
         let attachments: Vec<String> = m
             .get("files")
             .and_then(Value::as_array)
@@ -696,9 +707,9 @@ impl Relay for SlackRelay {
             message: row.message.clone(),
             seq: row.seq,
             sent_ms: field(&m, "ts").and_then(ts_seq).map(|us| us / 1000),
-            control_start: Some(control_start),
+            control_start,
             reply_to: None,
-            plain: plain_message(&m),
+            plain: original && standalone(&m),
             authenticated_owner: field(&m, "user") == Some(self.owner.as_str())
                 && m.get("bot_id").is_none(),
             // Live `message_changed` events are dropped; history returns the edited message.
@@ -1647,7 +1658,16 @@ mod tests {
             }]}]}),
         ] {
             assert!(!plain_message(&message));
+            assert!(!original_text(&message));
         }
+        let caption = json!({
+            "subtype": "file_share", "files": [{"id":"F1"}],
+            "blocks": [{"type":"rich_text","elements":[{
+                "type":"rich_text_section","elements":[{"type":"text","text":"Call yourself Mi."}]
+            }]}]
+        });
+        assert!(original_text(&caption));
+        assert!(!plain_message(&caption));
     }
 
     fn slash_envelope(command: &str, trigger: &str, text: &str) -> Value {

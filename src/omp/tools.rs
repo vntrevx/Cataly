@@ -44,11 +44,10 @@ impl Eval {
 }
 
 /// What an offered eval (`on` or `ask`) sets instead of its hiding: both kernels on (the browser and
-/// computer-use preludes run in either) and the archive prelude still off.
+/// computer-use preludes run in either). The archive prelude follows OMP.
 const EVAL_OFFERED: &[(&str, SettingValue)] = &[
     ("eval.py", SettingValue::Bool(true)),
     ("eval.js", SettingValue::Bool(true)),
-    ("archive.enabled", SettingValue::Bool(false)),
 ];
 
 /// The settings schema's scalar values used by stock feature gates.
@@ -173,6 +172,9 @@ pub(crate) fn apply(root: &mut Map<String, Value>, role: Role, eval: Eval) {
         }
         approval.insert(tool.name.into(), json!("deny"));
     }
+    if approval.is_empty() {
+        return;
+    }
     if !root.get("tools").is_some_and(Value::is_object) {
         root.insert("tools".into(), Value::Object(Map::new()));
     }
@@ -260,7 +262,8 @@ mod tests {
             "tools": {
                 "custom": true,
                 "approval": {
-                    "bash": "prompt"
+                    "bash": "prompt",
+                    "goal": "prompt"
                 }
             }
         })
@@ -290,7 +293,7 @@ mod tests {
             root.get("tools")
                 .and_then(|v| v.get("approval"))
                 .and_then(|v| v.get("goal")),
-            Some(&json!("deny"))
+            Some(&json!("prompt"))
         );
         assert_eq!(
             root.get("eval").and_then(|v| v.get("py")),

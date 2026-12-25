@@ -997,9 +997,20 @@ fn confirmed_model_change_clears_the_binding_model_check() {
     assert_eq!(pin["model"], "fake/primary");
     assert_eq!(pin["thinking"], "low");
 
-    let (mut bridge, _) = hello(&hub, &status());
-    let verdict = bridge.call("bridge.model", json!({ "model": "fake/other" }));
+    let current = status();
+    let session = &current["session_id"];
+    let (mut bridge, welcome) = Bridge::connect(
+        &hub,
+        json!({ "ext": 1, "key": bridge_key(&hub, session), "session": session, "agent": "main",
+            "model": "fake/primary", "thinking": "low" }),
+    );
+    assert_eq!(welcome["local_pin"], true, "{welcome}");
+    let verdict = bridge.call(
+        "bridge.model",
+        json!({ "session": session, "model": "fake/other" }),
+    );
     assert_eq!(verdict["allow"], true);
+    assert_eq!(verdict["local_pin"], false);
     assert!(
         status()["model_check"]
             .as_str()
@@ -1007,9 +1018,10 @@ fn confirmed_model_change_clears_the_binding_model_check() {
     );
     let verdict = bridge.call(
         "bridge.model",
-        json!({ "model": "fake/primary", "thinking": "low" }),
+        json!({ "session": session, "model": "fake/primary", "thinking": "low" }),
     );
     assert_eq!(verdict["allow"], true);
+    assert_eq!(verdict["local_pin"], true);
     assert_eq!(status()["model_check"], Value::Null);
     hub.stop();
 }
@@ -1795,10 +1807,13 @@ fn reopen_after_proof(hub: &TestHub) {
     let close = json!({ "key": "c-ok", "note": "done" });
     let refused = lane(hub, "close", &close).unwrap_err();
     assert!(refused.contains("the work session is busy"), "{refused}");
+    let checks = || std::fs::read_to_string(hub.root.join("work/c-ok-proof")).unwrap();
+    assert_eq!(checks(), "checked\n", "only the original submission");
 
     hub.fixture("omp", "release", Some(""));
     hub.until(WAIT, || (read()["status"] == "idle").then_some(()));
     lane(hub, "close", &close).unwrap();
+    assert_eq!(checks(), "checked\nchecked\n", "once per run");
     hub.fixture("omp", "hold", None);
     hub.fixture("omp", "release", None);
 }
@@ -2067,7 +2082,8 @@ fn submission_returns_failures_and_close_survives_a_crash() {
     assert!(retried["receipt"].to_string().contains("pass command git"));
     assert_eq!(git(&repo, &["show", ":a.txt"]), b"2");
     // Successful proof needs no vote. The submitted evidence is masked before it leaves the hub.
-    open(&hub, "c-ok", &json!({}));
+    let check = json!({"kind": "command", "argv": ["sh", "-c", "echo checked >> c-ok-proof"]});
+    open(&hub, "c-ok", &json!({"checks": [check]}));
     let evidence = "report 1, log /home/someone/proj/test.log";
     lane(
         &hub,
@@ -4437,6 +4453,18 @@ fn work_stop_requires_the_owners_word_and_cannot_repeat_on_a_reopened_run() {
         assert_eq!(record(&hub, "owner-stop")["live"], true);
     }
     let input = json!({"op": "work.stop", "key": "owner-stop", "message": said.own});
+    // A failed intent write must roll back the use of this very instruction.
+    let db = recovery::db(&hub);
+    db.execute_batch(
+        "CREATE TRIGGER refuse_stop BEFORE UPDATE ON lanes
+         WHEN OLD.key = 'owner-stop' AND json_extract(NEW.record, '$.intent.outcome') = 'parked'
+         BEGIN SELECT RAISE(ABORT, 'forced stop failure'); END;",
+    )
+    .unwrap();
+    let (why, error) = lead_tool(&mut bridge, session, "stop-refused-write", input.clone());
+    assert!(error && why.contains("forced stop failure"), "{why}");
+    assert_eq!(record(&hub, "owner-stop")["live"], true);
+    db.execute_batch("DROP TRIGGER refuse_stop;").unwrap();
     let (result, error) = lead_tool(&mut bridge, session, "stop-once", input.clone());
     assert!(!error, "{result}");
     let stopped = record(&hub, "owner-stop");
@@ -5339,6 +5367,67 @@ fn first_prompt(hub: &TestHub, file: &Value) -> String {
                     .map(str::to_string)
             })
     })
+}
+
+#[test]
+fn work_open_uses_the_verified_telegram_topic_not_just_the_chat() {
+    use support::telegram::{FakeTelegram, TOKEN};
+
+    let tg = FakeTelegram::start();
+    let (mut hub, work) = lane_hub("");
+    let token = hub.private_file("telegram-token", TOKEN);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!(
+        "{config}[lead]\nmodel = \"fake/primary\"\nanswers = \"tool\"\ncwd = \"{}\"\n{}",
+        work.display(),
+        tg.config(&token)
+    ));
+    start(&mut hub);
+    hub.until(WAIT, || {
+        (hub.json(&["status", "telegram", "--json"])["healthy"] == true).then_some(())
+    });
+    let (mut bridge, meta) = lead_bridge(&hub);
+    let words = "inspect the forum login failure";
+    let topic = |id, author| {
+        let mut message = FakeTelegram::message(id, FakeTelegram::forum(), author, words);
+        message["is_topic_message"] = json!(true);
+        message["message_thread_id"] = json!(5);
+        message
+    };
+    tg.push("message", topic(76, 8));
+    tg.push("message", topic(77, 7));
+    let file = hub.json(&["chat", "status", "--json"])["session"]["session_file"].clone();
+    hub.until(WAIT, || holds(&file, "[telegram -100:5/77]").then_some(()));
+    let mut open = |key: &str, origin: &str| {
+        lead_tool(
+            &mut bridge,
+            &meta["session"],
+            key,
+            json!({
+                "op": "work.open", "key": key, "title": "Investigate login",
+                "origin": origin, "cwd": work,
+                "checks": [{"kind": "command", "argv": ["true"]}]
+            }),
+        )
+    };
+    for (key, origin) in [
+        ("stranger", "telegram:-100:5/76"),
+        ("other-topic", "telegram:-100:6/77"),
+        ("no-topic", "telegram:-100/77"),
+    ] {
+        let (text, error) = open(key, origin);
+        assert!(error && text.contains("not an owner message"), "{text}");
+        assert!(record(&hub, key).is_null());
+    }
+    let (text, error) = open("forum-login", "[telegram -100:5/77]");
+    assert!(!error, "{text}");
+    let rec = stored_record(&hub, "forum-login");
+    assert_eq!(rec["origin"], "telegram:-100:5/77");
+    let prompt = first_prompt(&hub, &rec["session_file"]);
+    assert!(prompt.contains(words), "{prompt}");
+    assert!(!prompt.contains("[answer]"), "{prompt}");
+    drop(bridge);
+    hub.stop();
 }
 
 /// Cataly writes no request: `work.open` names the owner's message, and the work session starts

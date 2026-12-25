@@ -1753,8 +1753,7 @@ impl<R: Runtime> Lead<R> {
         delay
     }
 
-    /// Writes the lead's overlay once per hub run (DESIGN 4.2): goal mode off (OPC-36), with the
-    /// configured eval and memory settings.
+    /// Writes the lead's overlays once per hub run with the configured eval and memory settings.
     fn overlay(&self, config: &Config) -> Result<PathBuf, String> {
         if let Some(path) = self.overlay.get() {
             return Ok(path.clone());
@@ -1822,7 +1821,7 @@ impl<R: Runtime> Lead<R> {
             .admit(&Message {
                 sender: HUB_SENDER.into(),
                 text: format!(
-                    "[quota exhausted] {message}. OMP's configured fallback is exhausted or absent. \
+                    "[quota exhausted] {message}. Do not switch models to bypass the limit. \
                      Stop, save progress and report; only owner requests reach you until it clears."
                 ),
                 urgent: false,
@@ -2051,7 +2050,7 @@ impl<R: Runtime> Lead<R> {
         let sending = Instant::now();
         let notes = self
             .mailbox
-            .flush_with(session.as_deref(), self.limits(session.as_deref()))
+            .flush_with(session.as_deref(), self.limits())
             .await
             .map_err(|e| e.to_string())?;
         self.report(notes, sending).await;
@@ -2185,12 +2184,7 @@ impl<R: Runtime> Lead<R> {
             let sending = Instant::now();
             let (receipt, stored, notes) = self
                 .mailbox
-                .deliver_as(
-                    &request,
-                    session.as_deref(),
-                    self.limits(session.as_deref()),
-                    live,
-                )
+                .deliver_as(&request, session.as_deref(), self.limits(), live)
                 .await?;
             self.track_wake(stored, &request, Wake { called, relay });
             self.report(notes, sending).await;

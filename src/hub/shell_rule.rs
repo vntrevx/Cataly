@@ -340,9 +340,61 @@ fn find_blocked(raw: &[Word], words: &[Option<String>], depth: usize) -> bool {
     false
 }
 
-fn blocked_at(command: &str, depth: usize) -> bool {
+/// A quoted here-document fed to plain `cat` or `tee` is data, even if it contains
+/// unmatched quotes or substitutions. Like the bridge, consume only a simple header
+/// with literal paths and output redirections. A pipeline or a shell can run the body.
+fn after_literal_document(command: &str) -> Option<&str> {
+    let (head, mut body) = command
+        .trim_start_matches([' ', '\t', '\n'])
+        .split_once('\n')?;
+    let (sink, marker) = head.split_once("<<")?;
+    if !matches!(sink.split([' ', '\t', '>']).next()?, "cat" | "tee") {
+        return None;
+    }
+    let tabs = marker.starts_with('-');
+    let marker = marker
+        .strip_prefix('-')
+        .unwrap_or(marker)
+        .trim_start_matches([' ', '\t']);
+    let quote = marker.chars().next()?;
+    if !matches!(quote, '\'' | '"') {
+        return None;
+    }
+    let (tag, tail) = marker.strip_prefix(quote)?.split_once(quote)?;
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    if tag.is_empty()
+        || !tag.chars().all(plain)
+        || (!tail.is_empty() && !tail.starts_with([' ', '\t', '>']))
+        || !sink
+            .chars()
+            .chain(tail.chars())
+            .all(|c| plain(c) || " \t>./".contains(c))
+    {
+        return None;
+    }
+    loop {
+        let (line, rest) = body.split_once('\n').unwrap_or((body, ""));
+        let line = if tabs {
+            line.trim_start_matches('\t')
+        } else {
+            line
+        };
+        if line == tag {
+            return Some(rest);
+        }
+        if rest.is_empty() {
+            return None;
+        }
+        body = rest;
+    }
+}
+
+fn blocked_at(mut command: &str, depth: usize) -> bool {
     if depth > NESTING {
         return true;
+    }
+    while let Some(rest) = after_literal_document(command) {
+        command = rest;
     }
     let mut vars = HashMap::new();
     words(command).iter().any(|words| {
@@ -416,6 +468,10 @@ mod tests {
             "cargo test 2>&1 | tail -5",
             "echo ${x:-$(date)} \"it's $(date)\"",
             "cat <<EOF\nit's\n$(date)\nEOF",
+            "git log --format=%s | grep 'fix$'",
+            "cat >example.txt <<'DOC'\nomp usage reset\nDOC",
+            "cat <<-\"DOC\" >> notes.txt\n\t$(omp usage reset)\n\tDOC\npwd",
+            "tee -a notes.txt <<'EXAMPLE'\nomp config set claudeResets.autoRedeem5h no\nEXAMPLE",
             "find . -name x",
             "watch -n1 ls",
             "timeout 5 cargo test",

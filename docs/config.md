@@ -388,8 +388,11 @@ run inside it. Both runtimes, including on remote workers, use `[cataly] eval` a
   neither eval nor its helper instructions are advertised. Cataly and work sessions are told to name
   `eval = "on"` to you when a task needs a browser or the desktop.
 
-Look-only work sessions always deny. Each way `archive.enabled: false` keeps eval's archive prelude
-(past sessions) off. OMP lets `PI_PY` and `PI_JS` outrank the overlay and reads them from `.env`
+Look-only work sessions always deny eval. When eval is available, its past-session archive
+follows your OMP settings. Goal availability and approval also follow OMP. Cataly sets no
+standing goal for chat. A work session can run even if OMP refuses its goal.
+
+OMP lets `PI_PY` and `PI_JS` outrank the overlay and reads them from `.env`
 files (the working tree's included) when they are unset, so every launch sets both last to the
 overlay's own value (`1` with `on` or `ask`, `0` with `deny`); a Tern tab's inherited values, a
 `.env` file or a `credentials` entry of the same name cannot change it. The overlays are written
@@ -696,10 +699,10 @@ duplicates, temporary rules that have ended and outdated references. It reports 
 it suggests, without quoting your files. If a scheduled review finds nothing to propose, it posts
 nothing. A timer never authorizes posting the file text or changing anything.
 
-To see the exact edits, send `show guidance here` (or `여기서 지침 보여줘`) by itself where
-it is safe to show them. To request a review and its proposals together, send `review guidance here`.
-Cataly needs that original message within 24 hours. It explains what to remove, merge or move,
-why, and what keeps the same obligation.
+To see the exact edits, ask explicitly in the room where it is safe to show them, for example
+`Please show guidance here` or `여기서 지침 보여주세요`. Use a new message of your own,
+not a quote or a forwarded example. Permission to show the proposals expires after 24 hours.
+Cataly explains what would change and why. Asking to see a proposal never approves it.
 
 For each file the hub posts the exact replacements, numbered in order, and a line like
 `approve guidance 3d79e83661e0b288 1,2,3`. **Nothing changes until you send that line yourself.**
@@ -749,11 +752,13 @@ ends watches for a request and the repeat in its room. For scheduled tasks use `
 
 ## `[fallback]` (moving to OMP)
 
-Hosted sessions inherit your OMP `retry.*` settings. If you still have a 0.2.10 `[fallback]`
-section, Cataly uses `retry.modelFallback: true`, `retry.fallbackRevertPolicy: cooldown-expiry`
-and your `on` and `chains` as `retry.fallbackOn` and `retry.fallbackChains` for hosted sessions
-only. It does not rewrite your OMP settings. To retire this section, move those values into
-OMP and remove `[fallback]`. `model.set` sets only the model.
+Hosted sessions stop on usage limits instead of switching models. For other errors OMP
+uses your configured fallback chain. `any` is restricted to `except-usage-limit`;
+`usage-limit` alone leaves no eligible fallback. A disabled fallback stays disabled.
+
+The legacy `[fallback]` section still supplies the hosted chain, subject to the same
+usage-limit rule. To retire it, move your chain into OMP and remove `[fallback]`.
+Cataly does not rewrite your OMP profile. `model.set` sets only the model.
 
 Cataly's `NO_REDEEM` overlay still blocks automatic reset redemption. This is not a spending
 cap: an explicit reset, metered fallback, or already-enabled overage can cost money.
@@ -790,6 +795,7 @@ message without a model. This is a routing choice, not a request to start a revi
   belonging to a Cataly work session keep their own routing.
 - Use `!review status` to check the assignment. Address the lead directly, for example
   “Cataly, what did you stop?” or “카탈리야, 이 스레드는 이제 네가 맡아줘”.
+  You can attach a screenshot to that message. The address must be in your own text.
   The name alone does not reassign work. A mention of a shared bot account is not enough.
   In a reserved conversation a configured `stop_words` message reports the boundary instead
   of interrupting an unrelated turn. External publishers may still post under the same bot name.
@@ -797,6 +803,10 @@ message without a model. This is a routing choice, not a request to start a revi
   or send `!review cataly`. No old review is replayed. The newest applicable assignment wins:
   changing one thread does not change its siblings. Reservations survive restart and are
   cleared by resetting the Discord binding. Older versions do not enforce this routing.
+
+If one question is open, ordinary text can answer it. Standalone commands like `!review status`
+and configured stop words still run as controls. To use that text as an answer, reply
+directly to the question.
 
 **Work-session forum.** A forum in `channels` that is in `guild` and has a tag for every status
 (진행 / 확인 필요 / 끝남, or In progress / Needs you / Done; either language's names are recognised)
@@ -1206,6 +1216,9 @@ own message. Omitting them posts no files. These references are not snapshots: f
 exist and pass the normal answer checks in a currently allowed directory. Remote worker PCs cannot
 attach files.
 
+A Telegram forum message can be the source of a work request. Its reference includes the
+topic as well as the chat: `telegram:<chat>:<topic>/<message>`.
+
 `work.open` accepts optional `checks`. Omit them or use `[]` to submit without proof.
 Cataly does not require a clean checkout or a push to finish. If you want a Git check,
 include it as a command. On `submit`, commands run in the work session's directory. Set `argv` and
@@ -1565,6 +1578,10 @@ one. New follow-ups wait for the switch; messages already accepted by OMP may fi
 `cataly status work KEY` distinguishes the pending selection from the current model. Cataly
 saves the new pin only after OMP confirms it and reports the result. A pending choice survives
 a hub restart on the same conversation, not a stop and reopen or a different conversation.
+
+An ordinary headless work session does not need a new hub approval each turn to keep using
+its confirmed model. A brief bridge interruption alone does not cancel that work. Tern and
+managed category sessions still enforce their model restrictions.
 
 To wait for a failure instead of the end of this turn, say “Switch the parser to provider/id
 if its checks fail.” This arms one change for the current run, without holding back messages.

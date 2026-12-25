@@ -433,8 +433,8 @@ pub(super) fn eval(errors: &mut Vec<ConfigError>, s: &mut Section<'_>) -> Eval {
     }
 }
 
-/// Translate `[fallback]` once. Even an empty section pinned these two settings in 0.2.10;
-/// omitted triggers and chains must still come from OMP.
+/// Legacy chains and reversion still apply, but never turn model fallback on. A usage-only
+/// trigger has no overlap with the failures eligible for hosted fallback.
 fn retry(
     errors: &mut Vec<ConfigError>,
     root: &mut Section<'_>,
@@ -442,17 +442,17 @@ fn retry(
 ) -> Option<Value> {
     let mut f = root.table(errors, "fallback")?;
     warnings.push(
-        "[fallback] overrides OMP only for hosted sessions: retry.modelFallback, \
-         retry.fallbackRevertPolicy and, when set, retry.fallbackOn and retry.fallbackChains"
+        "[fallback] sets hosted retry.fallbackRevertPolicy and any retry.fallbackChains. \
+         Hosted retry.fallbackOn excludes usage limits; usage-limit alone disables \
+         retry.modelFallback, and a disabled OMP fallback stays off."
             .into(),
     );
     let mut retry = serde_json::Map::new();
-    retry.insert("modelFallback".into(), true.into());
     retry.insert("fallbackRevertPolicy".into(), "cooldown-expiry".into());
     if let Some(on) = f.string(errors, "on") {
-        if FALLBACK_ON.contains(&on) {
-            retry.insert("fallbackOn".into(), on.into());
-        } else {
+        if on == "usage-limit" {
+            retry.insert("modelFallback".into(), false.into());
+        } else if !FALLBACK_ON.contains(&on) {
             errors.push(f.error("on", &format!("expected one of {}", FALLBACK_ON.join(", "))));
         }
     }

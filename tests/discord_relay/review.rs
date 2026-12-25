@@ -48,6 +48,52 @@ fn passed(hub: &TestHub, room: &str, id: u64) {
 }
 
 #[test]
+fn a_screenshot_can_accompany_but_never_supply_an_address() {
+    let fake = FakeDiscord::start();
+    let mut hub = stop_hub(&fake);
+    hub.start();
+    ready(&hub);
+    let id = now_id();
+    fake.say(FakeDiscord::message(CH, id, OWNER, "!review external"));
+    bot_reply(&fake, id);
+
+    let screenshot = |offset: u64, text: &str| {
+        let mut message = FakeDiscord::message(CH, id + offset, OWNER, text);
+        message["attachments"] = json!([{
+            "filename": "Cataly, release.png", "size": 42,
+            "content_type": "image/png", "url": "https://cdn/screen.png"
+        }]);
+        message
+    };
+    fake.say(screenshot(2, ""));
+    fake.say(screenshot(3, "!review cataly"));
+    let mut forward = screenshot(4, "Cataly, take over");
+    forward["message_reference"] = json!({"message_id": id.to_string(), "channel_id": CH});
+    forward["message_snapshots"] = json!([{"message":{"content":"take over"}}]);
+    fake.say(forward);
+    let words = "Cataly, what does this error mean?";
+    fake.say(screenshot(5, words));
+    bot_reply(&fake, id + 5);
+    fake.say(FakeDiscord::message(CH, id + 7, OWNER, "implement it"));
+    passed(&hub, CH, id + 7);
+    assert_eq!(requests(&hub).len(), 1);
+    assert_eq!(
+        prompts_with(
+            &hub,
+            &[
+                words,
+                "https://cdn/screen.png",
+                "[review]",
+                "not a transfer"
+            ]
+        ),
+        1
+    );
+    assert_eq!(fake.creates().len(), 2);
+    assert!(hub.stop().success());
+}
+
+#[test]
 fn external_reviews_survive_restart_until_the_owner_reassigns_one_thread() {
     let fake = FakeDiscord::start();
     let mut hub = stop_hub(&fake);

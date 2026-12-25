@@ -86,14 +86,10 @@ fn hostile_env() -> Vec<(&'static str, &'static str)> {
 
 /// A stock session as an adversarial owner environment leaves it: a hostile project `.env` for
 /// every launch, and the read-back extension next to the harness's request witness.
-fn hosted(runtime: &str, fallback: bool) -> Hosted {
+fn hosted(runtime: &str) -> Hosted {
     let host = Hosted::new(
         runtime,
-        if fallback {
-            "retry:\n  modelFallback: true\n  fallbackOn: usage-limit\n  fallbackChains:\n    default: [fake/primary]\n"
-        } else {
-            ""
-        },
+        "retry:\n  modelFallback: true\n  fallbackOn: usage-limit\n  usageAwareFallback: true\n  fallbackChains:\n    default: [fake/primary]\n",
     );
     let root = &host.hub.root;
     let dotenv = hostile_env()
@@ -212,8 +208,18 @@ fn failures(host: &Hosted, surface: &Surface, role: Role, label: &str) -> Vec<St
         .unwrap_or_else(|| panic!("{label}: no read-back for session {session}"));
     let pins = record["pins"].as_object().expect("pins");
     assert!(
-        pins.contains_key("eval.py") && pins.contains_key("ask.timeout"),
+        pins.contains_key("eval.py")
+            && pins.contains_key("ask.timeout")
+            && pins["retry.fallbackOn"]["effective"] == "except-usage-limit",
         "{label}: not the hosted overlay: {record}"
+    );
+    assert_eq!(
+        pins["retry.usageAwareFallback"]["effective"], false,
+        "{record}"
+    );
+    assert_eq!(
+        pins["retry.modelFallback"]["effective"], false,
+        "a usage-only profile cannot walk a non-quota chain: {record}"
     );
     for (id, pin) in pins {
         let (pinned, effective) = (&pin["pinned"], &pin["effective"]);
@@ -547,7 +553,7 @@ fn headless_lead_and_lane_keep_pins_against_listed_and_dotenv_variables() {
     if !enabled() {
         return;
     }
-    let mut host = hosted("headless", true);
+    let mut host = hosted("headless");
     // The owner lists the bound variables as "credentials" and the hub has them: passed on, unless
     // the launch pins them last.
     let config = std::fs::read_to_string(host.hub.config_path()).unwrap();
@@ -588,7 +594,7 @@ fn tern_lead_and_lane_keep_pins_against_inherited_and_dotenv_variables() {
     if !enabled() {
         return;
     }
-    let mut host = hosted("tern", false);
+    let mut host = hosted("tern");
     hostile_terminal(&host, false);
     host.start();
     let mut out = lead(&host, "Tern lead");
@@ -603,7 +609,7 @@ fn tern_without_the_pins_fails_the_contract() {
     if !enabled() {
         return;
     }
-    let mut host = hosted("tern", false);
+    let mut host = hosted("tern");
     hostile_terminal(&host, true);
     host.start();
     let red = lead(&host, "red Tern lead without pins");

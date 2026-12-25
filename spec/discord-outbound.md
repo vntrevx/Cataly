@@ -443,6 +443,8 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     of field name to value. If the form accepts plain text, an ordinary owner message in the same
     channel also counts, but only if exactly one such question is open in that channel and the
     message is newer than the question; if two are open, the message goes to normal intake.
+    A standalone local command or configured stop word is not an implicit text answer. An
+    explicit reply to the question can still supply that text.
 71. Intake hands matching owner messages to the open question before any other routing and does not
     also treat them as new requests. They still get the read receipt. If a press or submission
     prevents taking a typed answer or draft edit, the daemon tells the owner it was not recorded

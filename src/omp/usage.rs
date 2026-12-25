@@ -477,13 +477,22 @@ pub(crate) fn parse_lease(bytes: &[u8]) -> Result<Lease, String> {
 
 /// Runs one bounded OMP read command and returns its stdout.
 async fn read_command(omp: &Path, words: &[&str], limit: Duration) -> Result<Vec<u8>, String> {
-    let done = run_read(omp, &Place::Local, None, words, limit).await?;
+    let done = run_read(omp, ReadHost::Place(&Place::Local), None, words, limit).await?;
     read_output(done, words)
 }
 
-async fn run_read(
+/// Launches on workers already have a verified link and may require workspace-bound execution.
+pub(super) enum ReadHost<'a> {
+    Place(&'a Place),
+    Worker(
+        &'a crate::worker::link::Link,
+        Option<&'a crate::worker::WorkspaceIdentity>,
+    ),
+}
+
+pub(super) async fn run_read(
     omp: &Path,
-    place: &Place,
+    host: ReadHost<'_>,
     cwd: Option<&Path>,
     words: &[&str],
     limit: Duration,
@@ -491,9 +500,9 @@ async fn run_read(
     let mut argv = Vec::with_capacity(words.len() + 1);
     argv.push(omp.display().to_string());
     argv.extend(words.iter().map(|a| (*a).to_string()));
-    let env = match place {
-        Place::Local => super::child_env(),
-        Place::Worker(_) => Vec::new(),
+    let env = match host {
+        ReadHost::Place(Place::Local) => super::child_env(),
+        ReadHost::Place(Place::Worker(_)) | ReadHost::Worker(..) => Vec::new(),
     };
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let spec = Spec {
@@ -505,7 +514,14 @@ async fn run_read(
         output_cap: OUTPUT_CAP,
         output: Output::Capture,
     };
-    place.run(&spec).await
+    match host {
+        ReadHost::Place(place) => place.run(&spec).await,
+        ReadHost::Worker(link, Some(identity)) => link.exec_in_workspace(&spec, identity).await,
+        ReadHost::Worker(link, None) => {
+            let cwd = cwd.and_then(Path::to_str).ok_or("missing worker cwd")?;
+            link.exec(&argv, Some(cwd), &[], limit).await
+        }
+    }
 }
 
 fn read_output(done: Finished, words: &[&str]) -> Result<Vec<u8>, String> {
@@ -588,7 +604,14 @@ pub(crate) async fn lease_once(omp: &Path, ids: &[&str]) -> Result<Option<Lease>
     let mut args = Vec::with_capacity(4 + ids.len());
     args.extend(["session", "lease", "--json", "--"]);
     args.extend_from_slice(ids);
-    let done = run_read(omp, &Place::Local, None, &args, LEASE_TIMEOUT).await?;
+    let done = run_read(
+        omp,
+        ReadHost::Place(&Place::Local),
+        None,
+        &args,
+        LEASE_TIMEOUT,
+    )
+    .await?;
     if done.timed_out && done.exit != Exit::Unknown && !done.cancelled && !done.pipes_held {
         return Ok(None);
     }
@@ -660,7 +683,14 @@ pub(crate) async fn model_suggestions(omp: &Path, place: &Place, cwd: &Path) -> 
         key: &str,
     ) -> Result<Vec<String>, String> {
         let args = ["config", "get", key, "--json"];
-        let done = run_read(omp, place, Some(cwd), &args, Duration::from_secs(2)).await?;
+        let done = run_read(
+            omp,
+            ReadHost::Place(place),
+            Some(cwd),
+            &args,
+            Duration::from_secs(2),
+        )
+        .await?;
         let bytes = read_output(done, &args)?;
         let parsed: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         let roles = parsed

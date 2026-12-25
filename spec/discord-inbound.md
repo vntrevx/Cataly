@@ -227,8 +227,8 @@ operator who configures the daemon (in practice the same person).
 ### Routing (DISC-IN-13, DISC-IN-14, DISC-IN-16, DISC-IN-19)
 
 40. Each owner message goes through these steps in order and stops at the first that takes it:
-    (a) the approval-form component, when the message is a reply or plain text that answers an
-    open question; (a2) the lead session, when the message replies to a message bound to an open lead
+    (a) a reply to an open question, or a plain-text answer that is neither a local command nor
+    a configured stop word; (a2) the lead session, when the message replies to a message bound to an open lead
     question, or is the reply recorded as that question's answer (EVR req. 37); (b) the session that owns this conversation; (c) the lead session.
 41. A conversation is owned by a thread session when exactly one open session record names that
     conversation, and no other open record shares its session. If two records claim it, the
@@ -279,7 +279,8 @@ operator who configures the daemon (in practice the same person).
      The independent reader gets the original in Discord: advance past feedback without copying
      it into a session, sending an answer, or scheduling a reminder. Reassignment is prospective.
      In a reserved room a stop word reports the boundary instead of targeting another session.
-     A direct address to Cataly carries the review scope; it does not itself transfer ownership.
+     An owner can address Cataly in the message body even with an attachment. The address
+     carries the review scope; neither the address nor the attachment transfers ownership.
      State what was stopped, and distinguish independent publishers even under the same bot name.
 44. After a successful hand-off to step (a) or (b), the daemon adds a ⏳ reaction to the owner's
     message. A failed reaction is logged and never causes a second hand-off. The lead's own read

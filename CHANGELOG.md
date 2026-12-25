@@ -4,6 +4,17 @@
 
 ## 0.3.0 (unreleased candidate)
 
+- A normal coverage question or literal shell example no longer looks like a request to spend
+  a reset. Real spend offers still cancel. Hosted OMP stops on usage limits instead of
+  switching models. Goal and archive availability follow your OMP settings.
+- Ordinary headless work can keep using its confirmed model through a brief bridge outage.
+  Long completion checks no longer hide an unexpected exit or consume a failed stop request.
+  A busy session waits before starting fresh checks.
+- A standalone Discord control no longer answers an unrelated question. You can address
+  Cataly with a screenshot in a reserved review room and start work from a Telegram topic.
+  Long requests retain the owner's persona instructions. Guidance proposals accept polite
+  requests to see them; changing a file still requires numbered approval.
+
 - A busy chat or work session can take the next instruction while the previous one waits
   for its transcript receipt. A late receipt does not cause a duplicate send.
 - A problem with Cataly's optional analyzer settings no longer turns off all language servers.

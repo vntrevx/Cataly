@@ -123,13 +123,29 @@ pub(crate) struct OwedRow {
     pub(crate) settled_ms: Option<i64>,
 }
 
+/// Owed replies show at most 500 UTF-16 units. A preview ending after 499 units could
+/// also be clipped: the next scalar might need two. Return that ambiguity with the slice.
+pub(crate) fn owner_preview(text: &str) -> (&str, bool) {
+    if text.len() < 499 {
+        return (text, false);
+    }
+    let mut units = 0;
+    for (at, c) in text.char_indices() {
+        units += c.len_utf16();
+        if units > 500 {
+            return (text.get(..at).unwrap_or_default(), true);
+        }
+    }
+    (text, units >= 499)
+}
+
 /// What the relay can attest at the first hand-off. A work thread never owes a lead reply.
 #[derive(Debug, Clone)]
 pub(crate) enum OwnerWords {
     Lead {
         text: String,
         original_owner_sent_ms: Option<i64>,
-        /// Only present if the relay removed its own address from the words.
+        /// Original control text when the preview might be clipped or includes a bot address.
         superkit_text: Option<String>,
     },
     Thread {
@@ -1716,14 +1732,29 @@ fn original_owner_word(
     message: &str,
     waiting_seq: Option<i64>,
 ) -> rusqlite::Result<Option<(String, i64, i64)>> {
+    read_original(db, relay, room, message, waiting_seq, |r| {
+        let (preview, _) = owner_preview(r.get_ref(0)?.as_str()?);
+        Ok((preview.to_owned(), r.get(1)?, r.get(2)?))
+    })
+}
+
+fn read_original<T>(
+    db: &rusqlite::Connection,
+    relay: &str,
+    room: &str,
+    message: &str,
+    waiting_seq: Option<i64>,
+    read: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+) -> rusqlite::Result<Option<T>> {
     db.query_row(
-        "SELECT COALESCE(o.superkit_text, o.text), o.original_owner_sent_ms, o.admitted_ms \
+        "SELECT COALESCE(o.superkit_text, o.text), o.original_owner_sent_ms, o.admitted_ms, \
+         o.superkit_text IS o.text \
          FROM handoffs h JOIN owed_replies o USING (relay, room, message) \
          WHERE h.relay = ?1 AND h.room = ?2 AND h.message = ?3 AND h.target = ?4 \
          AND h.state IN ('handed', 'delivered') AND o.original_owner_sent_ms IS NOT NULL \
          AND (?5 IS NULL OR (h.seq = ?5 AND h.answer = 'waiting'))",
         params![relay, room, message, inbox::LEAD, waiting_seq],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        read,
     )
     .optional()
 }
@@ -2020,6 +2051,22 @@ impl Reads {
         message: &str,
     ) -> rusqlite::Result<Option<(String, i64, i64)>> {
         original_owner_word(&self.0, relay, room, message, None)
+    }
+
+    /// Verbatim owner evidence, and whether its end proves a sentence boundary. Older
+    /// writers kept only a preview, even for the separate text after a Slack address.
+    pub(crate) fn persona_word(
+        &self,
+        relay: &str,
+        room: &str,
+        message: &str,
+    ) -> rusqlite::Result<Option<(String, i64, bool)>> {
+        read_original(&self.0, relay, room, message, None, |r| {
+            let text: String = r.get(0)?;
+            let (preview, boundary) = owner_preview(&text);
+            let complete = !boundary || preview.len() < text.len() || r.get::<_, bool>(3)?;
+            Ok((text, r.get(2)?, complete))
+        })
     }
 
     /// A proposal is one exact, confirmed answer part. Bind the actual destination, including

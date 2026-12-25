@@ -418,7 +418,11 @@ pub(super) async fn serve(
         Err(e) => Err(e),
     };
     let lane_pin = match &decided {
-        Ok((handle, Role::Lane, _)) => hub.lanes.hello(handle).await,
+        Ok((handle, Role::Lane, _)) => {
+            hub.lanes
+                .hello(handle, &raw, hub.links.resolution(handle))
+                .await
+        }
         _ => None,
     };
     let (key, sub) = (crate::host::random_hex(16), hello.agent == "sub");
@@ -589,7 +593,9 @@ pub(super) async fn serve(
                 let next = match next {
                     Some((h, r)) if placed(hub, &h, r, worker).await.is_ok() => {
                         let pin = if r == Role::Lane {
-                            hub.lanes.hello(&h).await
+                            hub.lanes
+                                .hello(&h, &request.params, hub.links.resolution(&h))
+                                .await
                         } else {
                             None
                         };
@@ -810,7 +816,7 @@ async fn pump(mut writer: Writer, mut rx: mpsc::Receiver<Response>) {
 fn welcome(
     key: &str,
     hello: &Hello,
-    lane: Option<&(String, String)>,
+    lane: Option<&crate::lanes::LanePin>,
     has_work_model: bool,
 ) -> Value {
     let sub = hello.agent == "sub";
@@ -840,16 +846,17 @@ fn welcome(
         Cow::Owned(guidance.replace(&format!("`{canonical}` tool"), &format!("`{name}` tool")))
     };
     match lane {
-        Some((lane_key, pin)) => json!({
+        Some(pin) => json!({
             "role": "lane",
             "key": key,
-            "lane": lane_key,
+            "lane": pin.key,
             "guidance": guidance.as_ref(),
             "tools": if sub { json!([]) } else { json!([lane_tool(name)]) },
-            "pin": pin,
+            "pin": pin.selector,
+            "local_pin": !sub && pin.local,
             "shell": true,
             "sub": sub,
-            "status": format!("work session {lane_key}"),
+            "status": format!("work session {}", pin.key),
         }),
         None => json!({
             "role": "lead",
@@ -880,16 +887,18 @@ fn answer_later(
     let lane = (role == Role::Lane).then(|| (handle.to_string(), session.to_string()));
     let handle = handle.to_string();
     crate::sys::spawn_detached(async move {
-        let verdict = |(allow, reason): (bool, String)| json!({ "allow": allow, "reason": reason });
         let reply = match (request.method.as_str(), &lane) {
-            ("bridge.model", None) => verdict((true, String::new())),
+            ("bridge.model", None) => json!({ "allow": true, "reason": "" }),
             ("bridge.model", Some(_)) => {
                 let resolved = hub.links.resolution(&handle);
-                verdict(
-                    hub.lanes
-                        .model_check(&handle, &request.params, resolved)
-                        .await,
-                )
+                match hub
+                    .lanes
+                    .model_check(&handle, &request.params, resolved)
+                    .await
+                {
+                    Ok(local) => json!({ "allow": true, "reason": "", "local_pin": !sub && local }),
+                    Err(reason) => json!({ "allow": false, "reason": reason }),
+                }
             }
             // The welcome gives a subagent no tool; the hub runs none for it (EXT req. 9).
             ("bridge.tool", _) if sub => json!({ "text": SUB_NO_TOOL, "error": true }),
@@ -1412,9 +1421,8 @@ mod tests {
         );
     }
 
-    /// The lead and lanes address the owner as "주인님" in Korean and "Master" in English.
     #[test]
-    fn guidance_addresses_the_owner_as_master() {
+    fn welcome_scopes_role_guidance_and_phone_tools() {
         let guidance = |lane| {
             welcome(
                 "k",
@@ -1440,19 +1448,23 @@ mod tests {
             def["parameters"]["properties"]["auth_token"].is_object(),
             cfg!(feature = "phone")
         );
-        assert!(
-            lead.contains("Address the owner as \"주인님\" in Korean and \"Master\" in English.")
-        );
-        let lane = ("a".to_string(), "pin".to_string());
+        let lane = crate::lanes::LanePin {
+            key: "a".into(),
+            selector: "pin".into(),
+            local: true,
+        };
         let lane = guidance(Some(&lane)).unwrap();
         assert_eq!(lane, include_str!("../../assets/lane.md"));
-        assert!(lane.contains("Address him as \"주인님\" in Korean and \"Master\" in English."));
     }
 
     /// A subagent, lead's or lane's, gets the subagent guidance and no tool, whatever its tool names.
     #[test]
     fn a_subagent_gets_the_subagent_guidance_and_no_tool() {
-        let lane = ("a".to_string(), "pin".to_string());
+        let lane = crate::lanes::LanePin {
+            key: "a".into(),
+            selector: "pin".into(),
+            local: true,
+        };
         for parent in [None, Some(&lane)] {
             for renamed_tools in [true, false] {
                 let hello = Hello {
@@ -1466,6 +1478,7 @@ mod tests {
                     "{parent:?} {renamed_tools}"
                 );
                 assert_eq!(answer["tools"], json!([]), "{parent:?} {renamed_tools}");
+                assert_ne!(answer["local_pin"], true);
             }
             let main = welcome("k", &Hello::default(), parent, false);
             assert_ne!(main["guidance"], SUB_GUIDANCE, "{parent:?}");

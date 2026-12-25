@@ -255,15 +255,15 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
 - Chat and ordinary work keep OMP's profile and project memory settings unless the owner
   explicitly selects `mnemopi` or `off` through `[sessions] memory_backend`. The selector
   overlays only `memory.backend`; look-only work always disables it.
-- Overlay file (mode 0600): `ask.timeout: 0`, `goal.continuationModes` including `rpc` and all five
-  saved-reset keys `no`. Retry settings belong to OMP unless imported at config load (9.2).
+- Overlay file (mode 0600): `ask.timeout: 0`, work goal continuation in `rpc`, all five
+  saved-reset keys `no`. Hosted retry excludes usage-limit fallback (9.2).
 - One hosted-tool policy table generates hiding settings and execution denial across hosted roles.
   `eval` follows `[cataly] eval` and `[work] eval`: `on` (default) sets `eval.py: true` and
   `eval.js: true` and leaves eval's approval to the owner's OMP settings; `ask` also sets
   `tools.approval.eval: prompt` (every cell asks the owner, in every approval mode); `deny` sets
   `eval.py: false`, `eval.js: false` and `tools.approval.eval: deny`, without unavailable
-  eval-helper guidance. Look-only work sessions always deny; `archive.enabled: false` (eval's
-  archive prelude) holds each way. OMP ranks a setting's own
+  eval-helper guidance. Look-only work sessions always deny eval. With eval available,
+  OMP decides whether to offer its archive helper. OMP ranks a setting's own
   environment variable above `--config` and fills an unset or empty one from `.env` files (the working
   tree's included), so the table also lists every stock variable bound to a pinned setting (`PI_PY`,
   `PI_JS` in 19.1.1 and 19.2.1) and each launch reads it from the overlay file it names and sets it
@@ -490,21 +490,15 @@ Every timed or watching behaviour is a row in one `jobs` table plus a built-in *
 | Ops panel publication | Ops room | on change, ≤ 1 per 60 s per destination | body difference; separate work-session board removed in 0.2.9 |
 | `update` (release notice) | IR-21, IR-22 | 24 h | new version |
 
-**Model watch with fallback on (owner decision 7).** A session on a different model than requested is now
-expected after a quota wall, so the `model` job reports, it does not repair: one quiet event per distinct
-fallback (`retry_fallback_applied`: from, to, reason), one note when the requested model serves again, and an
-urgent event only for "no model" or for a model OMP did not report as a fallback. Returning to the requested
-model is OMP's own `cooldown-expiry` revert, pinned in the overlay (OJ-11), for every fallback OMP reverts: a
-usage or rate limit, whose cooldown OMP holds. OMP 19.x never reverts a refusal's fallback (it pins it and sets
-no cooldown), although a refusal concerns one message and not the model's availability. So for a fallback whose
-reason names no usage or rate limit the hub returns the session to its requested model through OMP's public
-`set_model` before the next turn it starts, which ends OMP's fallback state before OMP's own check at that
-prompt, so the two never race. The old 10/20/40-minute recovery ladder is not built. If a session is still off
-model an hour after the requested provider's reset time from the quota job, the owner is told once. The work session
-model pin follows the
-same rule: the bridge's barrier (EXT-14) accepts the requested model and any model OMP itself announced as the
-fallback target in that session, and aborts on anything else. The start-time readback (HOST req. 27) still
-requires the requested model exactly.
+**Model watch (owner decision 7).** OMP owns configured fallback for non-quota failures.
+The `model` job reports a fallback and a later recovery once each. The hub returns a session
+to its requested model before the next turn after a refusal, which OMP 19.x otherwise pins
+without a cooldown. OMP still owns the cooldown for any rate-limit fallback it reports.
+
+The launch readback (HOST req. 27) and model switches require confirmation. An ordinary
+headless work session can reuse its verified selection across turns (EXT-14). A mismatch
+goes to the hub for a new decision. An unexpected model is reported; a managed category
+or Tern session must still satisfy its model restrictions. A fallback never replaces the pin.
 
 A job instance is configuration: name, kind, enabled, cadence or trigger, per-tick deadline, dry-run flag,
 destinations, kind settings (OJ-01). Several instances of one kind may exist (two backups, two mail watches).
@@ -620,7 +614,9 @@ veto, model checks, bridge hellos and a worker's parent lookup read only the wor
   latest mode it replays the selected range from its old end, possibly repeating newer events
   already shown. The CLI prints this hint on stderr, leaving JSON event lines unchanged.
 - **Bridge link.** Same socket: `hello` (protocol version, OMP version, launch token, session ID and file, PID,
-  cwd, agent kind, run mode) → role answer with guidance text, tools to show, model pin, shell-rules flag. Then
+  cwd, agent kind, run mode) → role answer with guidance text, tools to show, model pin, shell-rules flag.
+  Both this answer and `bridge.model` may explicitly allow `local_pin` reuse for an unchanged
+  ordinary headless selection. Without that grant a pinned session still asks the hub. Then
   events with per-connection sequence numbers, heartbeats every 15 s (45 s = closed), bounded buffering on the
   bridge side (1,000 events or 1 MiB), snapshot on reconnect (EXT requirements 3-16). An unanswered first hello
   retries with the same session and private random hello ID; the launch token stays bound to that identity until
@@ -684,8 +680,8 @@ inviting the bot.
   an override. Omitted or empty `checks` require no proof. Git state protects worktree removal,
   not completion; declared checks and delivery of accepted messages still apply.
 - Work session tools cannot open, close, post to the owner or lift their own limits (OPC-57).
-- Cataly's goal tool may not create goals (Cataly idles without one, OPC-36); work session goals are set by the
-  hub from the request and done checks. If OMP refuses the goal, Cataly warns the owner and the session runs.
+- OMP owns goal availability and approval. Chat has no standing goal. For a work session the
+  hub requests a goal from the brief and declared checks. A refusal warns but does not stop work.
 
 OMP handles ordinary bash calls and subagent launches without a Cataly round trip. Only bash
 input that could spend a saved OMP reset or change reset settings goes to `bridge.shell`.
@@ -694,7 +690,8 @@ This is an accidental-command guard, not a sandbox. The hub checks recognizable 
 words after a command that runs its arguments (`env`, `sudo`, `doas`, `xargs`, `timeout`, `nohup`,
 `nice`, `exec`, `command`, `time`, `stdbuf`, `setsid`, `eval`, `ssh` or a shell), the command lines
 given to `eval`, `ssh` and shells and in an `env -S` string, the commands `find -exec`, `-execdir`,
-`-ok` and `-okdir` run, and command substitutions; other words are text), but cannot contain
+`-ok` and `-okdir` run, and command substitutions; literal documentation fed to `cat` or `tee`
+by a quoted here-document is data, not an executed command), but cannot contain
 arbitrary scripts, decoded commands, inherited variables or later subprocesses. It does not judge
 `cataly` commands; the role checks above refuse a session's owner verbs. Debug adapters and
 language servers can execute without a bash call. Owner-installed MCP and extensions are trusted
@@ -708,9 +705,9 @@ code and external brokers are outside this accidental-command threat model (sect
 
 ### 9.2 Accidental-spend guards (fallback allowed)
 
-Owner decision 7 permits fallback to another configured model when a quota runs out. Cataly guards
-against accidental reset redemption, credit purchases and enabling paid overage; these controls do
-not establish a hard no-spend guarantee:
+Owner decision 7 excludes usage limits from model fallback. Cataly also guards against
+accidental reset redemption, credit purchases and enabling paid overage. These controls
+are not a provider billing cap:
 
 - `NO_REDEEM` pins all five OMP auto-redeem keys to `no`: `codexResets.autoRedeem5h`,
   `codexResets.autoRedeemWeekly`, `claudeResets.autoRedeem5h`, `claudeResets.autoRedeemWeekly` and
@@ -729,14 +726,16 @@ not establish a hard no-spend guarantee:
   every account, as does a rollback to a message-only reader. A failed attempt stays claimed.
   The bridge refuses recognizable submitted reset commands from every session as a non-overridable
   shell rule (OJ-13, OJ requirement 38), not as containment of other execution paths.
-- Spend-offer dialogs (built-in phrases plus owner phrases) are answered with cancel within 1 s, never with
-  "no" or a remembered choice; a dialog that stays is cancelled again, the session is fenced, and the owner is
-  alerted. Three offers in 10 minutes fence the session.
+- Cancel direct spend confirmations and choices, not ordinary questions or mentions of billing.
+  The owner's extra spend phrases still apply across dialog kinds. Repeating an offer ID or
+  presenting three offers in ten minutes fences the session.
 - `get_state.usageLimit` reporting `extraUsage` fences the session before its next request, because that
   request could bill overage.
-- **Fallback is OMP's, not Cataly's.** Without a legacy `[fallback]` section the hub sends no
-  retry override. When present, configuration loading normalizes it to the hosted-only `retry`
-  object once; launching a session does not rebuild a chain or change global OMP settings.
+- **Fallback is OMP's, not Cataly's.** Hosted sessions exclude usage-limit errors and pre-turn
+  usage-based switching. A usage-only trigger leaves no fallback; a disabled fallback stays
+  disabled. The session host checks the trigger in the actual working directory at launch.
+  An unavailable setting disables fallback, not the session. Legacy `[fallback]` can supply
+  the hosted chain. No global OMP settings change.
 - Cataly does not pick another provider, account or model to escape a limit. The owner can name
   a model for future chats (`model.set`) or a particular live work session (`work.model`). The
   work tool resolves shorthand against that OMP session's model list; an ambiguous name never
@@ -758,9 +757,9 @@ not establish a hard no-spend guarantee:
   For Cataly's chat, which cannot answer then, it goes to the owner directly
   (`session.cost_capped`, the home room like the other owner notices); for a work session, as an
   urgent alert in its thread. Tern sessions show the cap in their terminal only.
-- Quota exhausted for good (a turn ends with a usage-limit error in `prompt_result`, meaning the chain is
-  exhausted or absent) marks the session quota-blocked: no nudges, reminders or deliveries other than owner
-  requests; Cataly is told once (OPC-58, OPC-64). A completed turn ends the block. Cataly's block
+- A usage-limit error in `prompt_result` marks the session quota-blocked: no automatic
+  messages are batched for chat or work until an owner request succeeds. Only owner
+  requests can wake it; Cataly is told once (OPC-58, OPC-64). A completed turn ends the block. Cataly's block
   is kept in `meta` (`lead_quota_blocked`), so its next session after a sleep, a restart or a hub
   restart starts blocked too.
 - A headless work session's run that OMP ends for good on a model error (its last assistant message
@@ -1306,7 +1305,7 @@ From `docs/decisions.md`. These rows record the original design decisions; see t
 | 4 | Windows | Native Windows 11 x64 builds, CI and shared relay intake since 0.2.15 | A5 |
 | 5 | Lane goals | Lanes use OMP goals over rpc `goal` (verified present in 19.1.1, against HOST req. 65) | C2 |
 | 6 | Helper session | The lead is the only standing session | C5, part of A26 |
-| 7 | Model fallback | Inherited from the owner's OMP settings unless legacy `[fallback]` is set. No automatic reset redemption. The owner can request a reset through `omp.reset` or `/usage-reset`. The model job reports instead of repairing (4.2, 6.1, 9.2) | A1 |
+| 7 | Model fallback | OMP settings and legacy `[fallback]` chains apply only outside usage limits. No automatic reset redemption. The owner can request a reset through `omp.reset` or `/usage-reset` (4.2, 6.1, 9.2) | A1 |
 | 8 | Stuck OMP exit | End input, 15 s, SIGTERM, 5 s, SIGKILL, own children only (4.2) | A4 |
 | 9 | Hub restart | Running lanes resume their exact session only after writer-exit and free-lease checks. Explicit reopen continues its persisted episode, run, note and step. Owner-paused or held lanes without that intent stay down; no kickoff or reopen note is replayed (OPC-34). | A7 |
 | 10 | Slack senders | Allowlist, default the owner only | part of A20 |
@@ -1350,8 +1349,8 @@ numbers are kept from the first draft so references stay stable; decided rows mo
 | A10 | Queued launches (LANE Q4), auto close after 5 min (LANE Q7) | Queued launches kept; no objection window after successful submission | Declared owner checks wait for confirmation. |
 | A11 | systemd scopes per lane (LANE Q5) | Not in the first release | Linux-only addition in the `sys` module. |
 | A12 | Worktrees without a list (LANE Q6) | No migration exists (IR-43), so unrecorded worktrees are always kept | — |
-| A13 | Hosted tools and approval mode (HOST-05) | Owner decision 19 (`docs/decisions.md`): approvals follow the owner's OMP settings, with no forced `--approval-mode` or `bash.patterns`. One hosted-tool policy table renders `eval` from `[cataly] eval` and `[work] eval`: `on` (default) turns both kernels on and leaves eval's approval to the owner's OMP settings, `ask` also sets `tools.approval.eval: prompt`, so every cell waits for the owner (a lane's on an owner-only card in its thread; the lead may deny but never approve it), and `deny` hides and denies it (both kernels disabled), removing unavailable helper guidance; look-only lanes always deny, and `archive.enabled: false` holds each way. Each launch reads the stock variables bound to those pins (`PI_PY`, `PI_JS`) from the overlay file it names and sets them last in every launch environment, headless, Tern and worker, because they outrank `--config` and `.env` files refill an unset one. Debug and LSP remain offered when owner-enabled, without overriding approvals. Owner-installed MCP and extensions are trusted and their live non-stock tools reported at startup. Cataly's tools remain `loadMode: essential`, `policy: allow`; shell misuse points to direct calls. The shell veto is an accidental-command guard, not a sandbox; `NO_REDEEM` stops only OMP's automatic redemption. Hard no-spend needs credential isolation, which is not built (9.2). Dialogs go to the lead (LANE-31) and, when enabled, owner-only approval cards. Print reviewers keep `always-ask`. Latest-stock-OMP contracts gate PRs and releases alongside the minimum. | Forcing approvals duplicates the owner's OMP configuration; hostile-code containment requires a separate credential and OS boundary, not more tool bans. |
-| A14 | OMP's automatic rotation between the owner's own logged-in accounts | Not controlled by Cataly (no documented switch); allowed like a configured fallback | If the owner counts it as "switching account", keep one login per provider. |
+| A13 | Hosted tools and approval mode (HOST-05) | Follow the owner's OMP settings. The hosted policy table applies the chosen eval mode and its environment pins (4.2, decision 19). Look-only lanes always deny eval. OMP owns goal controls and the archive helper when eval is available. Dialogs go to the lead and, when enabled, owner-only approval cards. Print reviewers keep `always-ask`. | Forcing approvals duplicates the owner's OMP configuration; hostile-code containment requires a separate credential and OS boundary, not more tool bans (9.2). |
+| A14 | OMP's automatic rotation between logged-in accounts | OMP manages credentials separately from model fallback. Cataly does not select accounts to bypass quota. | Isolate credentials at the provider boundary when only one login is permitted. |
 | A15 | Discord: all-channels mode, lookup, auto resend, busy lead, rejected intents (DISC-IN Q1-5) | Dropped; lookup opt-in and off; auto resend when the file is final; a busy lead is steered (its next tool boundary), the turn's final answer covering every request in it; intake stays down | Each is a small switch except REST polling, which stays out. |
 | A16 | Hub posts final answers (DISC-OUT Q1) | Yes, lead and lanes | Model-driven replies need the stop-gate machinery as the main path. |
 | A17 | Form timing (DISC-OUT Q2) | 3 minutes for a single recommended choice; no timeout otherwise | Config. |

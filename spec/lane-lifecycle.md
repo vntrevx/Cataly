@@ -99,7 +99,8 @@ qualifies. This grants no authority to the work session.
    launch is refused.
 4. Validate declared command and owner checks at open. Omitted `checks` and `[]` both mean no checks.
 5. The origin message ID, when given, must have the exact form of a Discord, Telegram or Slack message reference.
-   Anything else is refused. It is metadata: it never proves delivery or completion.
+   Telegram forum messages include the topic (`telegram:<chat>:<topic>/<message>`).
+   Anything else is refused. A well-formed reference alone never proves delivery or completion.
 6. Ceilings must be finite and non-negative; anything else is refused. Removed in 0.2.11.
 7. The working directory must exist and is stored in canonical form (symlinks resolved).
 8. A preview option runs every validation and prints the assembled brief and warnings, then stops. It writes no
@@ -197,8 +198,9 @@ qualifies. This grants no authority to the work session.
     lane's revision. Every lifecycle action notes the revision it observed and commits only if the revision is
     unchanged; otherwise it reports "the lane moved on" and records nothing. Bookkeeping fields do not change the
     revision.
-31. Actions on one lane are serialised in the daemon. An action that cannot get its turn within 30 s fails with
-    "busy" and names what holds the lane.
+31. Actions on one lane are serialised in the daemon. A request that cannot get its turn within
+    30 s fails with "busy" without consuming a stop instruction. A process exit is not a request:
+    the daemon handles it when the current action finishes, only for the same live session.
 32. Listing shows key, title, thread, state, outcome, opened and closed times, filterable by thread and by open/closed.
     A held or parked filter adds the reason, the free-text resume condition (default "explicit instruction") and
     whether continuing needs resume or reopen.
@@ -285,6 +287,8 @@ qualifies. This grants no authority to the work session.
     the session is quiet (goal paused, absent or finished, no running turn); close only this lane's session; confirm
     the process is gone; record closed with outcome parked or abandoned and a receipt: reason, time, "worktrees
     kept", whether the session was live, and any unsent-work warnings.
+    A lead stop consumes its owner message in the same commit as the stop intent. A refusal
+    before that commit leaves the instruction available for the same work.
 52. Worktrees and files are never removed. If any step fails after the intent is recorded, the lane stays held with
     the intent, and repeating the same command finishes it without changing the reason or condition. A different
     outcome than the recorded intent is refused.
@@ -296,7 +300,8 @@ qualifies. This grants no authority to the work session.
 55. Failed proof returns to the same session. A declared owner check waits for the owner's decision.
 56. Successful submission needs no objection period. A busy session or undelivered accepted messages
     postpone closure.
-57. A lead close respects declared checks unless the owner explicitly overrides them.
+57. A lead close respects declared checks unless the owner explicitly overrides them. Before
+    running new checks, verify the session is ready to close. Check again before committing.
 58. Close commit: confirm the session is idle with no open dialog and matches the record, then record the close intent
     (note, check results, identity including process start time) in the lane record. From then on no claim,
     objection or message changes the decision. Then ask OMP to shut the session down, wait up to 30 s for the process
@@ -350,9 +355,9 @@ qualifies. This grants no authority to the work session.
 
 ### Death, crash and reconciliation (LANE-26, LANE-27)
 
-67. Headless: when a lane's OMP process exits or its rpc channel closes while the lane is not closing, the daemon marks
-    the lane lost at once (keeping its state underneath) and tells the lead once, with the exit status and the last
-    few transcript lines.
+67. Headless: keep an unexpected process exit even if a slow action owns the lane (31).
+    After the action, mark only the same open session lost. Schedule eligible local recovery
+    (69); otherwise tell the lead. A close, stop or replacement invalidates the old exit.
 68. Tern: the extension keeps a connection to the daemon. If it closes, or tern reports the block gone, the lane is
     marked lost the same way. A connection that misses heartbeats for 45 s is treated as closed.
 69. A lost lane is never deleted and its worktrees are kept. Recovery is a reopen-style restart of the same session

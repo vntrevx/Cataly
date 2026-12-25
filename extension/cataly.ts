@@ -160,6 +160,24 @@ const lastThinking = (ctx: Ctx) => safe(() => ctx.sessionManager.getEntries().fi
 /** Agent registry IDs of this realm's accepted sessions and subagents, with the session the hub knows. */
 const owners = new Map<string, string>();
 
+/** Only literal input to a plain data sink is inert. Leave pipelines, substitutions and
+ * shell input intact for rule 0. Stop at the first terminator: later commands still run. */
+function possibleReset(command: string): boolean {
+	if (!/reset|[rset]['"\\]|\$/i.test(command)) return false;
+	for (;;) {
+		const head = /^[ \t\n]*(?:cat|tee)(?=[ \t<>])[ \t>./\w-]*<<(-?)[ \t]*(['"])([\w-]+)\2(?=[ \t>\n])[ \t>./\w-]*\n/.exec(command);
+		if (!head) break;
+		const end = new RegExp(`\\n${head[1] ? "\\t*" : ""}${head[3]}(?:\\n|$)`).exec(command);
+		if (!end) break;
+		command = command.slice(end.index + end[0].length);
+	}
+	if (/^\s*(?:[ef]?grep|rg|git|echo|printf|cat|tee)\s/.test(command) && !/[;&|(`\n]/.test(command)) return false;
+	const text = command.replace(/\\\r?\n|['"\\]/g, "");
+	// Assembled words need an assignment and an adjacent variable expansion, not an option's `=` or a regexp's `$`.
+	const joined = /(?:^|[\s;(&|`])\w+=/.test(text) && /\w\$\{?\w|\$\{\w+\}(?:\w|\$\{?\w)/.test(text);
+	return joined || /omp|\$\S/.test(text) && /reset/i.test(text) && (/\busage\b/.test(text) || /\bconfig\b/.test(text) && /\bset\b/.test(text));
+}
+
 /** The bridge state of one OMP process. */
 export class Bridge {
 	wired = false; role = "none"; key: string | undefined; toolsActive: Promise<unknown> = Promise.resolve();
@@ -180,6 +198,7 @@ export class Bridge {
 	private registered = new Set<string>(); private activeBridgeTools = new Set<string>();
 	private switchTo: Json | undefined; private thinkingStart: string | undefined;
 	private thinkingJournal: { launch?: boolean; saved_auto?: boolean; changed_auto?: boolean } = {};
+	private localPin?: { facts: Json; file: string };
 	private keywordEnabled?: (id: string) => boolean;
 	memory?: Promise<WorkerMemory | undefined>;
 
@@ -238,7 +257,10 @@ export class Bridge {
 	private observeThinking(ctx: Ctx): void {
 		if (ctx.sessionManager.getSessionId() !== this.session || this.file() !== (ctx.sessionManager.getSessionFile() ?? "")) return;
 		const entry = lastThinking(ctx);
-		if (entry && entry.id !== this.thinkingStart) this.thinkingJournal.changed_auto = (entry.configured ?? entry.thinkingLevel) === "auto";
+		if (!entry || entry.id === this.thinkingStart) return;
+		const changed_auto = (entry.configured ?? entry.thinkingLevel) === "auto";
+		// A checked readback retains its journal evidence even if the effective effort stays the same.
+		if (changed_auto !== this.thinkingJournal.changed_auto) this.thinkingJournal = { ...this.thinkingJournal, changed_auto };
 	}
 
 	private liveModelFacts(ctx: Ctx) {
@@ -268,10 +290,11 @@ export class Bridge {
 		this.wire = wire; this.lastRx = Date.now();
 		const [cwd, agent, mode] = [this.ctx.cwd ?? "", this.ctx.agent?.kind ?? "main", this.ctx.mode ?? ""].map(String);
 		const change = this.switchTo, revision = this.revision;
+		const facts = { ...this.facts(this.ctx), fallback: this.fallbackTo };
 		const hello = { ext: PROTOCOL, version: VERSION, token: this.token, key: this.key, session: this.session, file: this.file(), parent: this.parent,
 			continuation: continuing(change?.reason) ? change?.reason : undefined, hello_id: this.helloId ??= crypto.randomUUID(),
 			model_resolution_version: MODEL_RESOLUTION, model_change_proof: true, model_catalog: true, renamed_tools: true, memory_version: 1,
-			pid: process.pid, cwd, agent, mode, marker: marked(this.ctx), managed_superkit: this.deps.env.CATALY_MANAGED_SUPERKIT === "on", ...this.facts(this.ctx) };
+			pid: process.pid, cwd, agent, mode, marker: marked(this.ctx), managed_superkit: this.deps.env.CATALY_MANAGED_SUPERKIT === "on", ...facts };
 		let answer = await this.request("bridge.hello", hello, TOOL_MS);
 		if (!answer || this.wire !== wire || revision !== this.revision) return this.retry();
 		this.token = undefined;
@@ -283,7 +306,7 @@ export class Bridge {
 			this.switchTo = undefined;
 		}
 		const freshLane = !this.wired && answer.role === "lane" && !this.parent && mode === "rpc" && !hello.marker;
-		this.reportedCapabilities = undefined; this.apply(answer);
+		this.reportedCapabilities = undefined; this.apply(answer, change ? undefined : facts);
 		if (this.role === "none") return void (this.connecting = false);
 		if (!this.wired) this.wire_up();
 		// OMP normally delays creating the file until the first reply. The hub needs the user entry even without a reply.
@@ -294,7 +317,7 @@ export class Bridge {
 		this.capabilities(); if (this.live === wire && revision === this.revision) this.status(answer.status as string | undefined);
 	}
 
-	apply(answer: Json): void {
+	apply(answer: Json, facts?: Json): void {
 		const previousRole = this.role; this.role = String(answer.role ?? previousRole);
 		if (this.wired && (previousRole !== this.role || this.lane !== answer.lane)) this.revision++;
 		this.lane = answer.lane;
@@ -302,6 +325,7 @@ export class Bridge {
 		if (typeof answer.guidance === "string") this.guidance = answer.guidance;
 		if ("pin" in answer || this.role !== "lane") this.pin = typeof answer.pin === "string" ? answer.pin : undefined;
 		if (typeof answer.tern === "boolean") this.tern = answer.tern;
+		this.rememberPin(answer, facts);
 		if (Array.isArray(answer.tools) || this.role !== previousRole) this.set_tools(answer);
 		// The authenticated hub supplies a machine-local path only for enrolled sessions.
 		const { session, wire } = this, path = answer.memory_module;
@@ -624,22 +648,34 @@ export class Bridge {
 	private toolCall = (e: ToolCallEvent, ctx: Ctx) => {
 		if (this.tern && e.toolName === "ask") return this.form(e, ctx);
 		const command = e.toolName === "bash" && (this.parent || this.role !== "none") && (e.input as Json)?.command;
-		if (typeof command !== "string" || !/reset|[rset]['"\\]|\$/i.test(command)) return;
-		if (/^\s*(?:[ef]?grep|rg|git|echo|printf|cat|tee)\s/.test(command) && !/[;&|(`\n]/.test(command)) return;
-		if (/^\s*(?:cat|tee)\s+<<-?[ \t]*(['"])(\w+)\1[^\n;&|(`]*\n[\s\S]*\n\t*\2\s*$/.test(command)) return;
-		const text = command.replace(/\\\r?\n|['"\\]/g, "");
-		// Assigned fragments may assemble a word that is never present literally. Forward the original, not a reconstruction.
-		const joined = text.includes("=") && /\w\$|\$\{\w+\}[\w$]/.test(text);
-		if (!joined && !(/omp|\$/.test(text) && /reset/i.test(text) && (/\busage\b/.test(text) || /\bconfig\b/.test(text) && /\bset\b/.test(text)))) return;
+		if (typeof command !== "string" || !possibleReset(command)) return;
 		return this.verdict("bridge.shell", () => ({ agent: ctx?.agent?.id, call: e.toolCallId, tool: "bash", command })).then(({ answer, offline }) =>
 			answer?.allow ? undefined : { block: true, reason: String(answer?.reason || `No command ran: ${offline ?? "Cataly did not answer within 2 s"}. Report a blocker (kind waiting).`) });
 	};
 
-	/** Model barrier (EXT req. 38-39): the hub judges what OMP runs; a hold or no answer aborts. */
+	/** The hub, not the OMP mode or the selector spelling, decides which readbacks can be reused. */
+	private rememberPin(answer: Json, facts?: Json): void {
+		this.localPin = undefined;
+		if (answer.local_pin !== true || this.tern || !facts?.model) return;
+		const { model, upstream, thinking, thinking_journal, fallback } = facts;
+		this.localPin = { facts: { model, upstream, thinking, thinking_journal, fallback }, file: this.sessionFile };
+	}
+
+	/** EXT req. 38-39: an unchanged ordinary headless pin needs no connection. Any change
+	 * retires that observation, including a return from a mismatch that the hub must clear. */
 	async barrier(ctx: Ctx): Promise<void> {
 		if (!this.pin || ctx?.agent?.kind === "sub") return;
-		const { answer, offline } = await this.verdict("bridge.model", () => ({ ...this.liveModelFacts(ctx), fallback: this.fallbackTo }));
-		if (answer?.allow) return;
+		if (this.localPin && !this.switchTo && !this.changing && !this.shutting) {
+			const { facts } = this.localPin, live = this.liveModelFacts(ctx);
+			const file = ctx.sessionManager.getSessionFile() ?? "";
+			if (ctx.sessionManager.getSessionId() === this.session && (this.localPin.file ||= file) === file &&
+				facts.model === live.model && facts.upstream === live.upstream && facts.thinking === live.thinking &&
+				facts.thinking_journal === live.thinking_journal && facts.fallback === this.fallbackTo) return;
+		}
+		this.localPin = undefined;
+		let sent: Json | undefined;
+		const { answer, offline } = await this.verdict("bridge.model", () => sent = { ...this.liveModelFacts(ctx), fallback: this.fallbackTo });
+		if (answer?.allow) return this.rememberPin(answer, sent);
 		if (offline) safe(() => ctx?.ui?.notify?.(`Turn stopped: ${offline}.`, "warning"));
 		safe(() => ctx?.abort?.());
 	}

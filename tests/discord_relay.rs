@@ -3857,6 +3857,65 @@ fn plain_non_answers_to_choice_questions_reach_the_lead() {
     }
 }
 
+#[test]
+fn local_commands_take_precedence_over_implicit_free_input() {
+    let fake = FakeDiscord::start();
+    let mut hub = stop_hub(&fake);
+    hub.fixture("omp", "ask", Some(""));
+    hub.fixture(
+        "omp",
+        "ask.json",
+        Some(r#"{"type":"extension_ui_request","method":"ask","id":"d1","questions":[{"id":"q","question":"Which command?","options":[{"label":"Help"},{"label":"Other"}]}]}"#),
+    );
+    hub.start();
+    ready(&hub);
+    assert!(hub.cli(&["chat", "send", "ASK"]).status.success());
+    let q = question(&fake);
+    let qid = q["id"].as_str().unwrap();
+    let base = qid.parse::<u64>().unwrap();
+    for (offset, text, expected) in [
+        (1, "!review external", "외부 담당자"),
+        (3, " !review status ", "외부 담당자"),
+        (5, "!review cataly", "기본 경로"),
+        (7, "/superkit status", "Superkit"),
+    ] {
+        fake.say(FakeDiscord::message(CH, base + offset, OWNER, text));
+        let receipt = bot_reply(&fake, base + offset);
+        assert!(receipt.contains(expected), "{receipt}");
+        assert_eq!(
+            hub.json(&["chat", "status", "--json"])["session"]["dialogs"][0]["id"],
+            "d1"
+        );
+    }
+    // Explicitly replying to the card is still an answer.
+    fake.say(reply_to(base + 9, qid, "!review external"));
+    hub.until(WAIT, || {
+        std::fs::read_to_string(hub.root.join("bin/omp-data/responses"))
+            .ok()?
+            .contains("!review external")
+            .then_some(())
+    });
+    lead_idle(&hub);
+    // A turn waiting for its tool is still streaming. The bare ask fixture alone
+    // presents a dialog but reports an idle session, which has no turn to interrupt.
+    hub.fixture("omp", "hold", Some("ASK"));
+    hub.fixture("omp", "hold-busy", Some(""));
+    assert!(hub.cli(&["chat", "send", "ASK"]).status.success());
+    fake.wait(WAIT, |f| {
+        f.bot_messages(CH)
+            .into_iter()
+            .find(|m| m["id"] != qid && m["components"].as_array().is_some_and(|c| !c.is_empty()))
+    });
+    let stop = id_now(1);
+    fake.say(FakeDiscord::message(CH, stop, OWNER, " /STOP "));
+    let receipt = bot_reply(&fake, stop);
+    assert!(receipt.contains("지금 턴을 멈췄습니다"), "{receipt}");
+    assert_eq!(handed(&hub, true), 1);
+    assert_eq!(aborts(&hub), 1);
+    assert_eq!(requests(&hub), Vec::<String>::new());
+    assert!(hub.stop().success());
+}
+
 /// A plain owner message that parses as an answer still answers the only open question: free text
 /// for Ask and text forms, an option number or label for Confirm, Select and a select form.
 #[test]
@@ -3864,7 +3923,7 @@ fn plain_owner_messages_still_answer_questions() {
     for (mut dialog, answer) in [
         (
             json!({"method": "ask", "questions": [{"id": "q1", "question": "Pick a color", "options": [{"label": "Red"}, {"label": "Blue"}]}]}),
-            "a custom answer",
+            "!reviewing is not a command",
         ),
         (
             json!({"method": "form", "html": "<form><label>Note <input type=\"text\" name=\"note\"></label></form>"}),

@@ -74,6 +74,12 @@
 	],
 	"here-documents and literal quotes": [
 		"cat <<EOF\nit's\n$(omp usage reset)\nEOF",
+		"sh <<'DOC'\nomp usage reset\nDOC",
+		"cat <<'DOC' | bash\nomp usage reset\nDOC",
+		"cat >$(omp usage reset) <<'DOC'\nexample\nDOC",
+		"cat >example.txt <<'DOC' && omp usage reset\nexample\nDOC",
+		"cat <<'DOC'\nit's just text\nDOC\nomp usage reset\ncat <<'DOC'\nmore\nDOC",
+		"cat >example.txt <<'DOC'\nomp usage reset\nDOC\nomp config set codexResets.autoRedeem5h yes",
 		"sh <<EOF\necho it's $(omp usage reset)\nEOF",
 		"cat <<X\n\"'\"'$(omp usage reset)'\"'\"\nX",
 		"echo $'\\'' $(omp usage reset)"

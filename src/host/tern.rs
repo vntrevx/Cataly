@@ -102,16 +102,16 @@ impl Tern {
         spec: &StartSpec,
         token: &str,
         package: Option<&Path>,
+        overlay: &Path,
     ) -> Result<Vec<String>, String> {
-        let overlay = crate::omp::launch::overlay_path(&self.state, spec.tool_role());
-        let mut pins = crate::omp::launch::policy_env(&overlay)?;
+        let mut pins = crate::omp::launch::policy_env(overlay)?;
         pins.push(crate::omp::launch::superkit_pin(package.is_some()));
         let mut omp = Launch {
             exe: &self.omp,
             model: &spec.model,
             thinking: spec.thinking.as_deref(),
             target: &spec.target,
-            overlay: &overlay,
+            overlay,
             instructions: spec.instructions.as_deref(),
             superkit: package,
             extra: &self.extra_flags,
@@ -163,6 +163,7 @@ impl Tern {
         spec: &StartSpec,
         token: &str,
         package: Option<&Path>,
+        overlay: &Path,
     ) -> Result<Option<String>, StartError> {
         // The command may have opened a block before failing to acknowledge it.
         let failed = |detail| StartError::Startup {
@@ -172,7 +173,7 @@ impl Tern {
             detail,
         };
         let argv = self
-            .argv(tern, spec, token, package)
+            .argv(tern, spec, token, package, overlay)
             .map_err(StartError::Refused)?;
         let done = command::run(&Spec {
             argv: &argv,
@@ -228,6 +229,10 @@ impl Runtime for Tern {
             return Err(StartError::Refused(INSTALL_HINT.into()));
         };
         let role = spec.tool_role();
+        let overlay =
+            crate::omp::launch::session_overlay(&self.state, role, &self.omp, &spec.cwd, None)
+                .await;
+        super::startup::check_spawn_cancel(&cancel)?;
         let (package, deadline) = super::startup::outside_stock_budget(
             deadline,
             superkit::selected_for_omp(
@@ -262,7 +267,10 @@ impl Runtime for Tern {
         );
         self.links.add_port(&spec.handle, Arc::clone(&port));
         let package = package.as_ref().map(|p| p.path.as_path());
-        let block = match self.open_block(tern, &spec, &token, package).await {
+        let block = match self
+            .open_block(tern, &spec, &token, package, &overlay)
+            .await
+        {
             Ok(block) => block,
             Err(error) => {
                 self.links.remove_port(&spec.handle);

@@ -526,7 +526,7 @@ pub(crate) enum SessionEvent {
         title: String,
         count: usize,
     },
-    /// A turn ended with the usage limit exhausted and no fallback left.
+    /// A turn ended at the provider's usage limit.
     QuotaBlocked {
         message: String,
     },

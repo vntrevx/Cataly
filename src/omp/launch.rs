@@ -1,18 +1,16 @@
 //! The hosted OMP launch (DESIGN 4.2; HOST req. 17-22): the command line built from structured
 //! config, the child environment allow-list and the settings overlay.
 //!
-//! The overlays (one for the lead, one for lanes) are written once per hub run, owner-only. They pin
-//! `ask.timeout: 0` (questions never time out), goal mode on with continuation in rpc mode for lanes
-//! and off for the lead, every per-window saved-reset auto-redeem key to `no` (OJ-13; the five keys
-//! OMP 19.1.1 defines, see [`NO_REDEEM`]). Retry follows the owner's OMP settings unless the
-//! validated config supplies a hosted `retry` override.
+//! Owner-only overlays pin `ask.timeout: 0`, goal continuation in rpc mode for lanes, and every
+//! per-window saved-reset auto-redeem key to `no` (OJ-13; see [`NO_REDEEM`]). OMP owns goal
+//! availability. Hosted fallback excludes usage limits and never turns on disabled fallback.
 //! Approvals also follow the owner's OMP settings: no approval mode and no shell patterns are set
 //! here (decision 19, DESIGN 12.2 A13). Every hidden tool comes from the policy table
 //! ([`tools::STOCK`]). Eval follows the role's `eval` setting ([`tools::Eval`]): `on`, the default,
 //! turns both kernels on and leaves its approval to the owner's OMP settings; `ask` also asks for
 //! every call (`tools.approval.eval: prompt`); `deny` hides it by `eval.py: false` and
-//! `eval.js: false` and denies its approval. Each way `archive.enabled: false` keeps its archive
-//! prelude off. OMP ranks a setting's own environment variable (`PI_PY`, `PI_JS`)
+//! `eval.js: false` and denies its approval. Only denied eval hides the archive prelude.
+//! OMP ranks a setting's own environment variable (`PI_PY`, `PI_JS`)
 //! above `--config` and fills an unset one from `.env` files. Every launch therefore sets each bound
 //! variable to the value of the overlay file it names ([`policy_env`], [`tools::ENV`]), last in its
 //! environment. Normal sessions keep the OMP profile's memory settings unless the owner selects
@@ -27,7 +25,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use super::tools::{self, Class, Eval, Role};
+use super::tools::{self, Eval, Role};
 use crate::config::session::MemoryBackend;
 use crate::sys::fs::{FsError, check_private_dir, ensure_private_dir, write_atomic};
 
@@ -176,6 +174,13 @@ pub(crate) fn pins(path: &Path, overlay: &[u8]) -> Option<Vec<(&'static str, Str
     let Ok(Value::Object(root)) = serde_json::from_slice(overlay) else {
         return None;
     };
+    let retry = root.get("retry")?;
+    if retry.get("fallbackOn")?.as_str()? != "except-usage-limit"
+        || retry.get("usageAwareFallback")?.as_bool()?
+        || retry.get("modelFallback").is_some_and(|v| v != false)
+    {
+        return None;
+    }
     let stock = tools::env(&root);
     if stock.len() != tools::ENV.len() {
         return None;
@@ -187,7 +192,8 @@ pub(crate) fn pins(path: &Path, overlay: &[u8]) -> Option<Vec<(&'static str, Str
             let db = Path::new(database);
             let directory = db.parent()?;
             let state = path.parent()?;
-            if path != overlay_path(state, Role::Lead).as_path()
+            let lead = overlay_path(state, Role::Lead);
+            if (path != lead && path != lead.with_extension(NO_FALLBACK))
                 || !db.is_absolute()
                 || !db.ends_with(Path::new(WORKER_MEMORY_DIR).join("mnemopi.db"))
                 || root.get("memory")?.get("backend")?.as_str()? != "mnemopi"
@@ -250,14 +256,59 @@ fn worker_memory_settings(database: &str) -> Value {
     })
 }
 
-/// The overlay file of a session kind in the state directory. Lanes run OMP goals (decision 5);
-/// the lead holds no standing goal (OPC-36, DESIGN 9.1), so its overlay turns goal mode off and OMP
-/// itself refuses a goal and hides the goal tool there.
+/// The overlay file of a session kind in the state directory.
 pub(crate) fn overlay_path(state: &Path, role: Role) -> PathBuf {
     state.join(match role {
         Role::Lead => "omp-overlay.yml",
         Role::Lane | Role::Subagent => "omp-overlay-lane.yml",
         Role::LookOnly => "omp-overlay-look-only.yml",
+    })
+}
+
+const NO_FALLBACK: &str = "no-fallback.yml";
+
+/// Resolve the owner's trigger before `--config` masks it. The project can differ for each
+/// launch, including concurrent lanes on one worker. Never rewrite an overlay in use.
+pub(crate) async fn session_overlay(
+    state: &Path,
+    role: Role,
+    omp: &Path,
+    cwd: &Path,
+    worker: Option<(
+        &crate::worker::link::Link,
+        Option<&crate::worker::WorkspaceIdentity>,
+    )>,
+) -> PathBuf {
+    use super::usage::{ReadHost, run_read};
+
+    let mut path = overlay_path(state, role);
+    let host = match worker {
+        Some((link, identity)) => ReadHost::Worker(link, identity),
+        None => ReadHost::Place(&crate::worker::Place::Local),
+    };
+    let done = run_read(
+        omp,
+        host,
+        Some(cwd),
+        &["config", "get", "retry.fallbackOn", "--json"],
+        std::time::Duration::from_secs(2),
+    )
+    .await;
+    if !done.is_ok_and(|d| d.success() && !d.truncated && permits_fallback(&d.stdout)) {
+        path.set_extension(NO_FALLBACK);
+    }
+    path
+}
+
+/// Unknown keys, wrappers without `config get`, and usage-only profiles must not gain a
+/// non-quota fallback. `retry.modelFallback` itself remains OMP's setting, never forced on.
+fn permits_fallback(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(bytes).is_ok_and(|v| {
+        v.get("key").and_then(Value::as_str) == Some("retry.fallbackOn")
+            && matches!(
+                v.get("value").and_then(Value::as_str),
+                Some("any" | "except-usage-limit")
+            )
     })
 }
 
@@ -294,13 +345,12 @@ pub(crate) fn overlay(
             "formatOnWrite": false,
         }),
     );
-    root.insert(
-        "goal".into(),
-        json!({
-            "enabled": tools::STOCK.iter().any(|t| t.name == "goal" && t.class(role) == Class::Offered),
-            "continuationModes": ["interactive", "rpc"],
-        }),
-    );
+    if role != Role::Lead {
+        root.insert(
+            "goal".into(),
+            json!({ "continuationModes": ["interactive", "rpc"] }),
+        );
+    }
     for (section, key) in NO_REDEEM {
         if let Value::Object(keys) = root
             .entry(section)
@@ -309,9 +359,14 @@ pub(crate) fn overlay(
             keys.insert(key.into(), json!("no"));
         }
     }
-    if let Some(retry) = retry {
-        root.insert("retry".into(), retry.clone());
-    }
+    let mut retry = retry
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    retry.insert("fallbackOn".into(), json!("except-usage-limit"));
+    // The pre-turn usage reserve check is independent of failure-triggered fallback.
+    retry.insert("usageAwareFallback".into(), json!(false));
+    root.insert("retry".into(), Value::Object(retry));
     let backend = match memory {
         MemoryBackend::Mnemopi => Some("mnemopi"),
         MemoryBackend::Off => Some("off"),
@@ -325,7 +380,7 @@ pub(crate) fn overlay(
     Value::Object(root)
 }
 
-/// Writes the overlay file of a session kind (mode 0600, atomically) and returns its path.
+/// Publish both profiles once (0600, atomic per file) before a launch can select either one.
 pub(crate) fn write_overlay(
     state: &Path,
     retry: Option<&Value>,
@@ -344,15 +399,21 @@ pub(crate) fn write_overlay(
             worker_memory_settings(&database.to_string_lossy()),
         );
     }
-    let mut text = settings.to_string();
-    text.push('\n');
-    write_atomic(&path, text.as_bytes())?;
+    write_atomic(&path, settings.to_string().as_bytes())?;
+    if let Some(Value::Object(policy)) = settings.get_mut("retry") {
+        policy.insert("modelFallback".into(), json!(false));
+        write_atomic(
+            &path.with_extension(NO_FALLBACK),
+            settings.to_string().as_bytes(),
+        )?;
+    }
     Ok(path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::omp::tools::Class;
 
     #[test]
     fn argv_puts_hub_flags_last() {
@@ -435,11 +496,17 @@ mod tests {
     #[test]
     fn overlay_pins_safety() {
         let plain = overlay(None, Role::Lead, Eval::Deny, MemoryBackend::default());
-        assert_eq!(plain["goal"]["enabled"], false, "the lead holds no goal");
-        assert_eq!(
-            overlay(None, Role::Lane, Eval::Deny, MemoryBackend::default())["goal"]["enabled"],
-            true
-        );
+        assert!(plain.get("goal").is_none());
+        for role in ROLES {
+            let o = overlay(None, role, Eval::On, MemoryBackend::default());
+            assert!(o["tools"]["approval"].get("goal").is_none());
+            if role != Role::Lead {
+                assert_eq!(
+                    o["goal"],
+                    json!({ "continuationModes": ["interactive", "rpc"] })
+                );
+            }
+        }
         assert_eq!(plain["ask"]["timeout"], 0);
         for (section, key) in [
             ("codexResets", "autoRedeem5h"),
@@ -521,7 +588,8 @@ mod tests {
                     json!({ "py": true, "js": true }),
                     "{role:?}"
                 );
-                assert_eq!(offered["archive"]["enabled"], false, "{role:?}");
+                assert!(offered.get("archive").is_none(), "{role:?}");
+                assert_eq!(denied["archive"]["enabled"], false, "{role:?}");
                 assert_eq!(
                     offered["tools"]["approval"]["eval"].as_str(),
                     approval,
@@ -539,6 +607,7 @@ mod tests {
                 );
                 // Every other setting and approval stays as the default renders it.
                 offered["eval"] = denied["eval"].clone();
+                offered["archive"] = denied["archive"].clone();
                 offered["tools"]["approval"]["eval"] = json!("deny");
                 assert_eq!(offered, denied, "{eval:?} {role:?}");
             }
@@ -546,45 +615,75 @@ mod tests {
         for eval in [Eval::Deny, Eval::Ask, Eval::On] {
             for role in ROLES {
                 let o = overlay(None, role, eval, MemoryBackend::default());
-                let approvals = o["tools"]["approval"].as_object().unwrap();
-                assert!(
-                    approvals.values().all(|v| v == "deny" || v == "prompt"),
-                    "nothing is approved by Cataly: {eval:?} {role:?} {approvals:?}"
-                );
+                if let Some(approvals) = o["tools"]["approval"].as_object() {
+                    assert!(
+                        approvals.values().all(|v| v == "deny" || v == "prompt"),
+                        "nothing is approved by Cataly: {eval:?} {role:?} {approvals:?}"
+                    );
+                }
             }
         }
         assert_eq!(Eval::default(), Eval::On);
     }
 
     #[test]
-    fn retry_follows_omp_unless_a_0_2_10_fallback_is_still_set() {
-        let retry = |text| crate::config::parse(text).unwrap().omp.retry;
-        let plain = retry("");
-        let old =
-            retry("[fallback]\non = 'usage-limit'\n[fallback.chains]\ndefault = ['p/backup']");
-        let empty = retry("[fallback]");
-        for role in ROLES {
-            for eval in [Eval::Deny, Eval::Ask, Eval::On] {
-                let o = overlay(plain.as_ref(), role, eval, MemoryBackend::default());
-                assert!(o.get("retry").is_none(), "{role:?} {eval:?}: {o}");
-                let kept = overlay(old.as_ref(), role, eval, MemoryBackend::default());
-                assert_eq!(
-                    kept["retry"],
-                    json!({
-                        "modelFallback": true,
-                        "fallbackRevertPolicy": "cooldown-expiry",
-                        "fallbackOn": "usage-limit",
-                        "fallbackChains": { "default": ["p/backup"] },
-                    }),
-                    "{role:?} {eval:?}"
-                );
-                assert_eq!(pinned(&kept), pinned(&o), "{role:?} {eval:?}");
-                let bare = overlay(empty.as_ref(), role, eval, MemoryBackend::default());
-                assert_eq!(
-                    bare["retry"],
-                    json!({ "modelFallback": true, "fallbackRevertPolicy": "cooldown-expiry" })
-                );
+    fn fallback_never_enables_a_disabled_profile_or_bypasses_quota() {
+        for text in [
+            "",
+            "[fallback]",
+            "[fallback]\non = 'any'",
+            "[fallback]\non = 'except-usage-limit'",
+            "[fallback]\non = 'usage-limit'\n[fallback.chains]\ndefault = ['p/backup']",
+        ] {
+            let retry = crate::config::parse(text).unwrap().omp.retry;
+            for role in ROLES {
+                let o = overlay(retry.as_ref(), role, Eval::On, MemoryBackend::default());
+                let settings = &o["retry"];
+                assert_eq!(settings["fallbackOn"], "except-usage-limit");
+                assert_eq!(settings["usageAwareFallback"], false);
+                if text.contains("chains") {
+                    assert_eq!(settings["modelFallback"], false);
+                    assert_eq!(settings["fallbackChains"]["default"], json!(["p/backup"]));
+                } else {
+                    assert!(settings.get("modelFallback").is_none());
+                    assert!(settings.get("fallbackChains").is_none());
+                }
             }
+        }
+    }
+
+    #[test]
+    fn usage_only_or_unreadable_profiles_never_gain_non_quota_fallback() {
+        for (on, permitted) in [
+            ("any", true),
+            ("except-usage-limit", true),
+            ("usage-limit", false),
+            ("unknown", false),
+        ] {
+            let bytes = json!({"key": "retry.fallbackOn", "value": on}).to_string();
+            assert_eq!(permits_fallback(bytes.as_bytes()), permitted);
+        }
+        assert!(!permits_fallback(br#"{"key":"other","value":"any"}"#));
+        assert!(!permits_fallback(b"not a settings response"));
+    }
+
+    #[tokio::test]
+    async fn unavailable_config_reader_keeps_the_session_but_disables_fallback() {
+        let state = crate::sys::fs::tests::scratch("fallback-profile");
+        let absent = state.join("no-such-wrapper");
+        for role in [Role::Lead, Role::Lane, Role::LookOnly] {
+            let normal =
+                write_overlay(&state, None, role, Eval::On, MemoryBackend::Omp, None).unwrap();
+            let selected = session_overlay(&state, role, &absent, &state, None).await;
+            let settings: Value =
+                serde_json::from_slice(&std::fs::read(&selected).unwrap()).unwrap();
+            assert_eq!(settings["retry"]["modelFallback"], false);
+            assert_eq!(policy_env(&selected).unwrap(), policy_env(&normal).unwrap());
+            let mut original: Value =
+                serde_json::from_slice(&std::fs::read(normal).unwrap()).unwrap();
+            assert!(original["retry"].get("modelFallback").is_none());
+            original["retry"]["modelFallback"] = json!(false);
+            assert_eq!(settings, original);
         }
     }
 
@@ -633,6 +732,10 @@ mod tests {
         );
         assert!(env.contains(&("CATALY_WORKER_MEMORY_SINK".into(), "on".into())));
         assert!(env.contains(&("CATALY_WORKER_MEMORY_DB".into(), db.display().to_string())));
+        assert_eq!(
+            policy_env(&path.with_extension(NO_FALLBACK)).unwrap(),
+            policy_env(&path).unwrap()
+        );
         assert!(pins(&overlay_path(&state, Role::Lane), &bytes).is_none());
         let mut not_lexical = value;
         not_lexical["mnemopi"]["noEmbeddings"] = json!(false);
@@ -730,7 +833,7 @@ mod tests {
                     "{role:?} {eval:?}"
                 );
                 let o = overlay(None, role, eval, MemoryBackend::default());
-                assert_eq!(o["archive"]["enabled"], false, "{role:?}");
+                assert_eq!(o.get("archive").is_some(), eval == Eval::Deny);
                 for binding in tools::ENV {
                     let setting = binding
                         .setting
