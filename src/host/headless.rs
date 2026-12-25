@@ -811,6 +811,8 @@ struct State {
     fallback: Option<ActiveFallback>,
     /// OMP's latest fallback report, until a readback shows its model in use.
     fallback_report: Option<RetryFallbackAppliedEvent>,
+    /// The launch selector until a verified model change replaces it.
+    requested_model: String,
     /// What OMP resolved the expected selector to, as the bridge proved it.
     resolution: Option<Resolution>,
     /// The unexpected model already reported, so one model is reported once (DESIGN 6.1).
@@ -966,7 +968,6 @@ struct Inner {
     role: Role,
     cwd: String,
     started_ms: i64,
-    requested_model: String,
     view: u64,
     pid: Option<u32>,
     /// The worker the OMP runs on: its session file is recorded as `worker:<name>:<path>`.
@@ -989,9 +990,6 @@ struct Inner {
 pub(crate) struct Session {
     inner: Arc<Inner>,
 }
-
-/// How OMP and providers word a usage limit.
-const USAGE_LIMIT: [&str; 4] = ["usage limit", "quota", "limit reached", "limit exceeded"];
 
 fn wire_name<'a, T: Deserialize<'a>>(name: &'a str) -> Result<T, serde_json::Error> {
     T::deserialize(StrDeserializer::new(name))
@@ -1081,23 +1079,62 @@ fn filtered(message: &Value, why: &str) -> bool {
     FILTERED.iter().any(|p| why.contains(p))
 }
 
+/// A provider code takes precedence over prose. Without one, match the *subject* of
+/// the failure, not a suffix shared by context, disk and other local limits.
 fn is_usage_limit(code: Option<&str>, message: Option<&str>) -> bool {
-    let message = message.unwrap_or_default().to_lowercase();
-    matches!(
-        code,
-        Some("usage_limit" | "usage_limit_exceeded" | "quota_exceeded" | "insufficient_quota")
-    ) || USAGE_LIMIT.iter().any(|p| message.contains(p))
+    static USAGE: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?ix)
+            (?:^|:\s*"?|[.!?]\s+)\s*(?:(?:http\s+)?(?:402|429)\s+)?
+            (?:
+                (?:your\s+)?(?:(?:provider|account|api|plan|usage|weekly|monthly)\s+)?
+                (?:usage[\s_-]limit|quota|allowance|credits)
+                (?:\s+(?:has\s+been|have\s+been|is|are))?[\s_-]+(?:reached|exceeded|exhausted)\b
+              | (?:you(?:['’]ve|\s+have)?\s+)?(?:hit|reached|exceeded|exhausted)\s+
+                (?:your|the)\s+(?:(?:current|plan|weekly|monthly)\s+)?
+                (?:usage[\s-]limit|quota|allowance|credits)\b
+              | insufficient[\s_]+(?:quota|credits)\b
+              | (?:your\s+)?credit\s+balance\s+is\s+too\s+low\b
+              | usage[\s_-]limit\s*(?:$|[.!?:"])
+            )"#,
+        )
+        .ok()
+    });
+    match code {
+        Some(code) => matches!(
+            code,
+            "usage_limit"
+                | "usage_limit_reached"
+                | "usage_limit_exceeded"
+                | "quota_exceeded"
+                | "quota_exhausted"
+                | "insufficient_quota"
+                | "insufficient_credits"
+                | "credits_exhausted"
+                | "allowance_exhausted"
+        ),
+        None => message.is_some_and(|text| USAGE.as_ref().is_none_or(|usage| usage.is_match(text))),
+    }
 }
 
 /// Whether a fallback reason names a usage or rate limit of the model OMP left (`429
 /// rate_limit_error`, `usage_limit_reached` read with spaces): the cooldown OMP then holds ends the
 /// fallback (see [`OnFallback::limit`]).
 fn limit_reached(reason: &str) -> bool {
-    let reason = reason.to_lowercase().replace('_', " ");
-    USAGE_LIMIT
-        .iter()
-        .chain(&["rate limit", "too many requests"])
-        .any(|p| reason.contains(p))
+    static RATE: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?ix)
+            (?:^|:\s*"?|[.!?]\s+)\s*(?:(?:http\s+)?429\s+)?
+            (?:
+                rate[\s_-]limit(?:[\s_-](?:error|exceeded|reached)\b|\s*(?:$|[.!?:"]))
+              | too\s+many\s+requests\b
+              | (?:this\s+request\s+would\s+exceed|you(?:['’]ve|\s+have)?\s+(?:hit|reached|exceeded))
+                \s+your\s+(?:account['’]s\s+)?rate[\s-]limit\b
+            )"#,
+        )
+        .ok()
+    });
+    is_usage_limit(None, Some(reason)) || RATE.as_ref().is_none_or(|rate| rate.is_match(reason))
 }
 
 fn state_reply(reply: omp_rpc::RpcResponse) -> Result<ReadState, String> {
@@ -1139,13 +1176,13 @@ impl Session {
             role: spec.role,
             cwd: spec.cwd.display().to_string(),
             started_ms: now,
-            requested_model: spec.model.clone(),
             view: super::next_view(),
             pid,
             worker,
             rpc,
             proc: AsyncMutex::new(Some(proc)),
             state: Mutex::new(State {
+                requested_model: spec.model.clone(),
                 quota_blocked: spec.quota_blocked.clone(),
                 ..State::default()
             }),
@@ -1691,8 +1728,9 @@ impl Session {
         let result = if let Some(primary) = primary {
             self.apply_model(primary, None, &Switch::Fallback).await
         } else {
-            self.prepare_model(&self.inner.requested_model).await?;
-            self.change_model(&self.inner.requested_model, None, &Switch::Fallback)
+            let requested = self.snapshot();
+            self.prepare_model(&requested.requested_model).await?;
+            self.change_model(&requested.requested_model, None, &Switch::Fallback)
                 .await
         };
         result.map(|_| ()).map_err(|e| {
@@ -1763,7 +1801,7 @@ impl Inner {
             upstream: latest.and_then(|s| s.upstream.clone()),
             thinking: latest.and_then(|s| s.thinking.clone()),
             progress: latest.and_then(|s| s.progress.clone()),
-            requested_model: self.requested_model.clone(),
+            requested_model: st.requested_model.clone(),
             turn_started_ms: st.turn.started_ms,
             turn_ended_ms: st.turn.ended_ms,
             activity: match latest.filter(|_| st.fresh) {
@@ -1771,6 +1809,7 @@ impl Inner {
                 Some(s) if st.turn.awaiting && s.quiet() && s.async_pending != Some(false) => {
                     Activity::Awaiting
                 }
+                Some(s) if s.idle() && s.async_pending != Some(true) => Activity::Settled,
                 _ => Activity::Other,
             },
             background_pending: st.background_pending(),
@@ -1967,6 +2006,7 @@ impl Inner {
     fn install_model(&self, st: &mut State, r: Resolution) {
         st.fallback_report = None;
         st.model_check = None;
+        st.requested_model = r.model();
         self.settings.links.resolved(&self.handle, r.clone());
         st.resolution = Some(r);
     }
@@ -1995,7 +2035,7 @@ impl Inner {
         }
         // The requested route is not a surprise while its pin is being saved. An
         // unexpected-model alert would itself wake the lead as soon as the hold lifts.
-        let expected = self.expects(st, live)
+        let expected = Self::expects(st, live)
             || st.pending.as_ref().is_some_and(|p| p.targets(live))
             || st.fallback.as_ref().is_some_and(|f| f.matches(live));
         if expected {
@@ -2006,7 +2046,7 @@ impl Inner {
             let requested = st
                 .resolution
                 .as_ref()
-                .map_or(self.requested_model.as_str(), |r| r.selector.as_str())
+                .map_or(st.requested_model.as_str(), |r| r.selector.as_str())
                 .to_owned();
             st.unexpected = Some(model.clone());
             self.emit(st, SessionEvent::ModelUnexpected { model, requested });
@@ -2015,10 +2055,10 @@ impl Inner {
 
     /// Whether `model` is the one the hub expects: what OMP resolved the selector to once the
     /// bridge proved it (HOST req. 27), else the selector read as `provider/id[:level]`.
-    fn expects(&self, st: &State, live: ModelState<'_>) -> bool {
+    fn expects(st: &State, live: ModelState<'_>) -> bool {
         match &st.resolution {
             Some(r) => r.matches_model(live),
-            None => live.matches_legacy_selector(&self.requested_model),
+            None => live.matches_legacy_selector(&st.requested_model),
         }
     }
 
@@ -2032,7 +2072,7 @@ impl Inner {
             .fallback_report
             .as_ref()
             .is_some_and(|r| live.matches_fallback(&r.to));
-        let on_primary = self.expects(st, live)
+        let on_primary = Self::expects(st, live)
             && st
                 .resolution
                 .as_ref()
@@ -2612,13 +2652,10 @@ impl Inner {
         let result = PromptResultEvent::deserialize(frame).ok();
         let mut st = self.lock();
         let refusal = self.finish_wake(&mut st, frame, result.as_ref());
-        let (status, message, code) = if let Some(result) = result {
-            let code = result
-                .error
-                .as_ref()
-                .and_then(|e| e.code.as_ref())
-                .map(|_| "cost_cap");
-            (result.status, result.error.map(|e| e.message), code)
+        // The SDK knows the cost cap, but provider-specific codes can also be on the wire.
+        let code = frame.pointer("/error/code").and_then(Value::as_str);
+        let (status, message) = if let Some(result) = result {
+            (result.status, result.error.map(|e| e.message))
         } else {
             // Pre-v2 responses can omit settlement flags and carry provider quota codes.
             let Some(status) = frame
@@ -2633,7 +2670,6 @@ impl Inner {
                     .pointer("/error/message")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
-                frame.pointer("/error/code").and_then(Value::as_str),
             )
         };
         st.fresh = false;
@@ -3948,7 +3984,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn repeated_form_reset_questions_still_allow_answers_and_delivery() {
+    async fn repeated_ordinary_questions_still_allow_answers_and_delivery() {
         let fake = Fake::start();
         let session = started(&fake).await;
         let id = fake.session_id();
@@ -3956,6 +3992,8 @@ mod tests {
             "Use reset() to clear the form?",
             "Use reset to clear the form?",
             "Apply a reset to clear the form?",
+            "Add credits to the README for contributors?",
+            "Add credits for the authors?",
         ]
         .into_iter()
         .enumerate()
@@ -4732,6 +4770,62 @@ mod tests {
         assert_eq!(kinds, ["prompt"], "{sent:?}");
         fake.wait_for(&session, |s| s.status == Status::Idle).await;
         assert_eq!(session.snapshot().model.as_deref(), Some("fake/backup"));
+    }
+
+    #[test]
+    fn only_provider_exhaustion_counts_as_a_usage_limit() {
+        for reason in [
+            "Context length limit exceeded",
+            "Disk quota exceeded",
+            "Session time limit reached",
+            "CPU usage limit reached",
+            "Frame rate limit exceeded",
+            "Quota reporting unavailable",
+            "Limit exceeded",
+        ] {
+            assert!(!is_usage_limit(None, Some(reason)), "{reason}");
+            assert!(
+                !limit_reached(&format!("Request failed: {reason}")),
+                "{reason}"
+            );
+        }
+        for reason in [
+            "Quota exhausted",
+            "You've exceeded your current quota, please check your plan.",
+            "You have hit your usage limit for this plan",
+            "Your allowance has been exhausted",
+            "Insufficient credits",
+            r#"429 {"error":{"code":"usage_limit_reached"}}"#,
+        ] {
+            assert!(is_usage_limit(None, Some(reason)), "{reason}");
+            assert!(
+                limit_reached(&format!("Request failed: {reason}")),
+                "{reason}"
+            );
+        }
+        assert!(limit_reached("Request failed: 429 rate_limit_error"));
+        assert!(limit_reached("Too many requests"));
+        assert!(limit_reached(
+            "This request would exceed your account's rate limit."
+        ));
+    }
+
+    #[tokio::test]
+    async fn unrelated_prompt_limits_do_not_quota_block() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        for error in [
+            json!({"message":"Context length limit exceeded", "retryable":false}),
+            json!({"message":"disk quota exceeded", "retryable":false}),
+            json!({"code":"context_length_exceeded", "message":"Usage limit reached", "retryable":false}),
+        ] {
+            session
+                .inner
+                .on_frame(json!({"type":"prompt_result", "status":"error",
+                "agentInvoked":true, "sessionSettled":true, "error":error}))
+                .await;
+            assert!(session.snapshot().quota_blocked.is_none());
+        }
     }
 
     #[tokio::test]

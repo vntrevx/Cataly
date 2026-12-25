@@ -7,6 +7,8 @@ use std::time::Instant;
 use super::record::{Record, State};
 use super::{Lanes, record, supervisor};
 use crate::config::Config;
+use crate::config::session::thinking_suffix;
+use crate::host::dialogs::same_model;
 use crate::host::inbox::ReceiptState;
 use crate::host::{Control as _, Role, Runtime, StartError, StartSpec};
 use crate::jobs::event::{Emit, EventKind, Severity};
@@ -32,7 +34,22 @@ fn record_binding(
     rec: &mut Record,
     started: crate::host::Started,
     ownership: &Ownership,
+    session: &impl crate::host::Control,
 ) -> Option<String> {
+    // Fresh starts pass the entire selector to OMP. Only split off an effort for
+    // restart when OMP verified the shorter ID. Never reinterpret an existing pin.
+    if ownership.identity().is_none()
+        && rec.thinking.is_none()
+        && let Some((base, level)) = thinking_suffix(&rec.model)
+        && let Some(model) = started.model.as_deref()
+        && (same_model(base, model)
+            || (base.contains('@') && session.snapshot().routed_model().as_deref() == Some(base)))
+        && started.held.is_none()
+        && session.model_check().is_none()
+    {
+        rec.thinking = Some(level.to_owned());
+        rec.model.truncate(base.len());
+    }
     if rec.session_id.as_ref() != Some(&started.session_id) {
         rec.clear_model_choices();
     }
@@ -146,7 +163,7 @@ impl<R: Runtime> Lanes<R> {
                     .await;
             }
         };
-        let held = record_binding(&mut rec, started, &ownership);
+        let held = record_binding(&mut rec, started, &ownership, &*session);
         let inbox = self.inboxes.gate(&rec.key);
         *inbox.writer.lock().await = rec.model_request.is_some();
         self.live_map()

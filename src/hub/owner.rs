@@ -24,7 +24,7 @@ use crate::log;
 use crate::params as p;
 use crate::proto::{Incoming, method};
 use crate::store::Store;
-use crate::store::lead::{LeadDone, LeadWrite};
+use crate::store::lead::{LeadDone, LeadWrite, SuperkitSource};
 use crate::sys::command::{self, KILL_GRACE, Output, Spec};
 
 /// How long an op that ends the hub waits for the lead's reply to be posted.
@@ -52,12 +52,14 @@ const CHILD_OUTPUT: u64 = 8 * 1024;
 
 /// The owner-bound ops besides `update.install` (`hub::updater`).
 /// `pr.follow` and `pr.unfollow` are not among them ([`follow`]).
-pub(crate) const OPS: [&str; 18] = [
+pub(crate) const OPS: [&str; 20] = [
     "hub.restart",
     "chat.restart",
     "config.reload",
     "job.enable",
     "job.disable",
+    "superkit.enable",
+    "superkit.disable",
     "voice.restart",
     "voice.reply",
     "model.set",
@@ -413,10 +415,39 @@ async fn persona_word(store: &Store, input: &Value) -> Result<(Word, bool), Stri
         .ok_or_else(|| "persona.set needs an original, unedited owner message".into())
 }
 
+async fn superkit(hub: &Hub, op: &str, input: &Value) -> Result<String, String> {
+    if input.as_object().is_none_or(|args| args.len() != 2) {
+        return Err(format!("{op} takes only op and message"));
+    }
+    let (word, sent_ms) = original_word_at(&hub.store, p::MESSAGE.some(input)?).await?;
+    let enabled = op == "superkit.enable";
+    let write = LeadWrite::Superkit {
+        source: SuperkitSource {
+            relay: word.relay.clone(),
+            room: word.room.clone(),
+            message: word.message.clone(),
+        },
+        sent_ms,
+        enabled,
+    };
+    match hub.store.lead(write).await.map_err(|e| e.to_string())? {
+        LeadDone::Done => {}
+        LeadDone::Refused(why) => return Err(why),
+        LeadDone::Count(_) => return Err("the store did not confirm the Superkit setting".into()),
+    }
+    let language = hub.config().hub.language;
+    let done = crate::relay::superkit::Command::Set(enabled)
+        .notice(&hub.store, language)
+        .await?;
+    record(hub, op, &word, done, false).await;
+    Ok(done.into())
+}
+
 /// Runs one owner-bound op of [`OPS`] on the owner's word.
 pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<String, String> {
     match op {
         "voice.reply" => return voice_reply(hub, input).await,
+        "superkit.enable" | "superkit.disable" => return superkit(hub, op, input).await,
         "review.reserve" | "review.release" | "review.status" => {
             let config = hub.config();
             let (word, seq) = review_word(&hub.store, &config.discord, input).await?;

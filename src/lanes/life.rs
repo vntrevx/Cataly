@@ -147,12 +147,21 @@ pub(super) async fn goal_to<S: Control>(
     op: &str,
     ok: &[GoalStatus],
 ) -> Result<GoalStatus, String> {
+    settle_goal(session, op, ok, GOAL_SETTLE).await
+}
+
+async fn settle_goal<S: Control>(
+    session: &S,
+    op: &str,
+    ok: &[GoalStatus],
+    window: Duration,
+) -> Result<GoalStatus, String> {
     let from = match op {
         "pause" => Some(GoalStatus::Active),
         "resume" => Some(GoalStatus::Paused),
         _ => None,
     };
-    let until = tokio::time::Instant::now() + GOAL_SETTLE;
+    let until = tokio::time::Instant::now() + window;
     loop {
         let (goal, refused) = match session.goal(op, None).await {
             Ok(g) => (g, None),
@@ -368,7 +377,23 @@ impl<R: Runtime> Lanes<R> {
         {
             return;
         }
-        match goal_to(session, "resume", &GOING).await {
+        // Once the restoration window ran out, a later pass gets one read-backed
+        // attempt, not another burst of mutations or repeated warnings.
+        let window = if rec.watch.held_back.is_some() {
+            // The last operation's readback may itself have failed. Never
+            // reissue it on the strength of the old paused snapshot alone.
+            if !session
+                .goal("get", None)
+                .await
+                .is_ok_and(|goal| goal.status == GoalStatus::Paused)
+            {
+                return;
+            }
+            Duration::ZERO
+        } else {
+            GOAL_SETTLE
+        };
+        match settle_goal(session, "resume", &GOING, window).await {
             Ok(_) => {
                 self.alert(
                     key,
@@ -379,12 +404,13 @@ impl<R: Runtime> Lanes<R> {
                 )
                 .await;
             }
-            Err(e) => {
+            Err(e) if !window.is_zero() => {
                 crate::log::warn(
                     "the lane's own paused goal was not resumed",
                     &[("lane", &key), ("error", &e)],
                 );
             }
+            Err(_) => {}
         }
     }
 
@@ -884,6 +910,8 @@ impl<R: Runtime> Lanes<R> {
         // made before this watch began; later wakes never postpone a check already due.
         let mut beat = std::pin::pin!(tokio::time::sleep(CONFIRM_BEAT));
         let mut armed = true;
+        let mut retry_after = None;
+        let mut states = session.states();
         let mut rechecks = crate::host::inbox::Rechecks::default();
         let mut spoken = Spoken::new(now_ms());
         loop {
@@ -891,16 +919,19 @@ impl<R: Runtime> Lanes<R> {
                 got = events.recv() => Some(got),
                 () = inbox.sent.notified() => None,
                 () = inbox.paused_answer.notified() => {
-                    // A proof can outlast TURN_WAIT. Keep the wake, then recheck the
-                    // binding and the pending inbox, not the hand-off's old snapshot.
-                    let turn = self.wait_turn(&key).await;
-                    if let Ok((rec, _, live)) = self.control_session(&key, None).await
-                        && rec.intent.is_none() && Arc::ptr_eq(&session, &live)
+                    if retry_after.is_none_or(|due| tokio::time::Instant::now() >= due)
+                        || session.snapshot().takes_input()
                     {
-                        self.flush_inbox(&key, &session, true).await;
+                        retry_after = self.flush_answer(&key, &session).await;
                     }
-                    drop(turn);
-                    self.nudge.notify_one();
+                    continue;
+                }
+                // A terminal resume publishes state, not necessarily a turn or any
+                // numbered event. The current value also covers an update mid-flush.
+                true = async { states.wait_for(|s| s.takes_input()).await.is_ok() },
+                    if retry_after.is_some() => {
+                    retry_after = None;
+                    inbox.paused_answer.notify_one();
                     continue;
                 }
                 () = &mut beat, if armed => {

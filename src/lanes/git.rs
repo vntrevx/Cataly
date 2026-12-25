@@ -94,8 +94,8 @@ pub(super) async fn holds_repository(
     Ok(!done.stdout.is_empty())
 }
 
-/// Creates a worktree on a new branch; refused when the path exists (LANE req. 15b).
-pub(crate) async fn add_worktree(
+/// Side-effect-free checks shared by owner admission and the actual Git operation.
+pub(super) fn check_worktree(
     repo: &Path,
     path: &str,
     branch: &str,
@@ -115,6 +115,17 @@ pub(crate) async fn add_worktree(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("cannot check the worktree path {path}: {e}")),
     }
+    Ok(())
+}
+
+/// Creates a worktree on a new branch; refused when the path exists (LANE req. 15b).
+pub(crate) async fn add_worktree(
+    repo: &Path,
+    path: &str,
+    branch: &str,
+    base: &str,
+) -> Result<(), String> {
+    check_worktree(repo, path, branch, base)?;
     let (ok, _) = git(
         &Place::Local,
         repo,

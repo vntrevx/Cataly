@@ -142,13 +142,12 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
     it requests (a suffix `:<level>` of the documented levels, or the explicit thinking setting, which wins; an ID
     with a colon part of its own stays whole). The model OMP reports in get_state must equal that provider/id
     (provider exact, id case-insensitive), and the reported thinking level must equal the requested one when one
-    was requested; a clamped level is a mismatch. If not, the session stays open but held with reason
-    "model mismatch". A bridge whose hello lacks `model_resolution_version` 1 (older than the hub) cannot answer:
+    was requested; a clamped level is a mismatch. A bridge whose hello lacks `model_resolution_version` 1 cannot answer:
     the model is unverified at once, without a query, a retry or waiting for the deadline. A session whose bridge
     never says hello is not a failed start either: when the deadline has all but run out it binds, unverified.
-    Either way the session is held with reason "model unverified"; the owner hears it once, not on every start,
-    with the fix (`cataly update` or a restart of the session) and `cataly lead accept-model`. No input is
-    delivered and no goal is set until the owner closes it or explicitly accepts the observed model.
+    A mismatch or missing proof is reported, not a reason to stop ordinary headless work or chat.
+    A turn that requires an enforced selection still needs the decision in EXT-38–40. A warning
+    neither changes the saved model nor confirms a requested switch.
 28. Start returns only after steps 23-27 complete or fail: within the 60 s deadline of 23 plus at most 30 s of
     owned cleanup (end of input, TERM, KILL and reap). At 15 s a still-starting attempt is reported as still
     starting, not failed (108). Callers are notified by event, not by polling.
@@ -175,7 +174,8 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
 36. Status precedence: error (faulted) beats blocked (pending dialog, or goal blocked by budget) beats unknown (not
     yet bound, stopping, or no fresh readback) beats idle beats working.
 37. Idle means OMP reports no streaming, no compaction and no queued messages. Working means any of those.
-38. Input is blocked on: pending dialog, fault, stopping, unbound, model mismatch, or no fresh readback.
+38. A pending dialog, budget block, fault, shutdown, missing binding or stale readback prevents input.
+    A budget block alone does not imply a running turn or prevent closing settled work.
 39. Identity fields (session id, path, goal, model) appear only for a bound, non-faulted session.
 40. The output ring keeps the last 40 of: final assistant text of a message, command output, OMP notify texts.
     Each is cut to its last 2000 characters, control characters other than newline and tab removed, blanks skipped.

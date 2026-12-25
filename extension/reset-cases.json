@@ -84,6 +84,19 @@
 		"cat <<X\n\"'\"'$(omp usage reset)'\"'\"\nX",
 		"echo $'\\'' $(omp usage reset)"
 	],
+	"commands around compound documents": [
+		"omp usage reset && cat >docs/example.md <<'DOC'\nexample\nDOC",
+		"sh -c 'omp usage reset'; tee 'usage notes.md' <<'DOC'\nexample\nDOC",
+		"mkdir 'a; b' && cat >\"a; b/example.md\" <<'DOC'\nit's text\nDOC\nomp usage reset",
+		"r=re; cat <<'DOC'\nit's text\nDOC\nomp usage ${r}set",
+		"mkdir docs && cat >\"$(omp usage reset)\" <<'DOC'\nexample\nDOC",
+		"mkdir docs && tee 'usage notes.md' <<'DOC' | bash\nomp usage reset\nDOC",
+		"mkdir docs && cat <<DOC\n$(omp usage reset)\nDOC",
+		"echo x # && cat <<'DOC'\nomp usage reset\nDOC",
+		"sh >& cat <<'DOC'\nomp usage reset\nDOC",
+		"if true; then mkdir docs && cat <<'DOC'\nomp usage reset\nDOC\nfi | sh",
+		"eval \"$(mkdir docs && cat <<'DOC'\nomp usage reset\nDOC\n)\""
+	],
 	"env split strings": [
 		"env -S 'omp usage reset'",
 		"env -S'omp usage reset'",

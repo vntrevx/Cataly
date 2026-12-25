@@ -269,6 +269,7 @@ fn telegram_usage_reset_requires_a_fresh_original_owner_command_to_this_bot() {
     reply(100);
     let mut edit = message(101);
     edit["edit_date"] = edit["date"].clone();
+    let edit_tag = format!("[telegram 7/101.{}]", edit["edit_date"]);
     tg.push("edited_message", edit);
     let mut quoted = message(102);
     quoted["entities"] = json!([{"type": "blockquote", "offset": 0, "length": command.len()}]);
@@ -302,7 +303,11 @@ fn telegram_usage_reset_requires_a_fresh_original_owner_command_to_this_bot() {
     assert!(after["text"].as_str().unwrap().contains("openai-codex/2"));
     assert_eq!(tg_replies_to(&tg, 107).len(), 1);
     lead_idle(&hub);
-    for id in [100, 106, 107, 108] {
+    for id in [101, 102] {
+        assert!(reply(id)["text"].as_str().unwrap().contains("No reset"));
+    }
+    assert_eq!(requests(&hub, &edit_tag), Vec::<String>::new());
+    for id in [100, 102, 106, 107, 108] {
         assert_eq!(
             requests(&hub, &format!("[telegram 7/{id}]")),
             Vec::<String>::new()
@@ -313,6 +318,76 @@ fn telegram_usage_reset_requires_a_fresh_original_owner_command_to_this_bot() {
         std::fs::read_to_string(log).unwrap(),
         "usage reset --json\nusage reset --json\nusage reset openai-codex/2\nusage reset --json\n"
     );
+}
+
+#[test]
+fn telegram_usage_reset_keeps_reports_and_refuses_spend_captions() {
+    let tg = FakeTelegram::start();
+    let mut hub = relay_hub(Some(&tg), None, "\n[hub]\nlanguage = \"en\"\n");
+    hub.start();
+    ready(&hub, &["telegram"]);
+    let caption = |id, text| {
+        let mut message = FakeTelegram::message(id, FakeTelegram::dm(), 7, "");
+        message.as_object_mut().unwrap().remove("text");
+        message["caption"] = json!(text);
+        message["photo"] = json!([{"file_id":"shot","width":10,"height":10}]);
+        message["reply_to_message"] = json!({"message_id":3,"text":"inventory"});
+        tg.push("message", message);
+        tg.wait(WAIT, |f| tg_replies_to(f, id).pop()).body
+    };
+    let report = "/usage_reset@cataly_bot shows wrong count; investigate screenshot";
+    assert_eq!(caption(100, report)["text"], "the answer");
+    let prompts = requests(&hub, "[telegram 7/100]").join("\n");
+    assert!(prompts.contains(report));
+    assert!(prompts.contains("[file] photo shot"));
+    assert!(prompts.contains("replying to message 3: inventory"));
+
+    let reply = caption(101, "/usage_reset@cataly_bot openai-codex/2 1");
+    assert!(reply["text"].as_str().unwrap().contains("No reset"));
+    assert_eq!(requests(&hub, "[telegram 7/101]"), Vec::<String>::new());
+    assert!(!hub.root.join("bin/omp-data/resets").exists());
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn slack_usage_reset_keeps_mentioned_reports_but_not_quoted_spend_commands() {
+    let slack = FakeSlack::start();
+    let mut hub = relay_hub(None, Some(&slack), "\n[hub]\nlanguage = \"en\"\n");
+    hub.start();
+    ready(&hub, &["slack"]);
+    slack.use_current_clock();
+    let send = |text: &str, mut event: Value| {
+        let ts = slack.ts();
+        event["ts"] = json!(ts);
+        event["type"] = json!("message");
+        event["channel"] = json!(GEN);
+        event["user"] = json!(fake_slack::OWNER);
+        event["text"] = json!(format!("<@{}> {text}", fake_slack::ACCOUNT));
+        slack.push(event);
+        let reply = slack.wait(WAIT, |f| slack_posts_in(f, GEN, &ts).pop());
+        (ts, reply.body)
+    };
+    let report = "/usage-reset shows wrong count; investigate screenshot";
+    let (ts, reply) = send(
+        report,
+        json!({"subtype":"file_share","files":[{"id":"F1","name":"shot.png"}]}),
+    );
+    assert_eq!(reply["text"], "the answer");
+    let prompts = requests(&hub, &format!("[slack {GEN}/{ts}]")).join("\n");
+    assert!(prompts.contains(report));
+    assert!(prompts.contains("[file] file F1 shot.png"));
+
+    let (ts, reply) = send(
+        "/usage-reset openai-codex/2 1",
+        json!({"attachments":[{"is_msg_unfurl":true}]}),
+    );
+    assert!(reply["text"].as_str().unwrap().contains("No reset"));
+    assert_eq!(
+        requests(&hub, &format!("[slack {GEN}/{ts}]")),
+        Vec::<String>::new()
+    );
+    assert!(!hub.root.join("bin/omp-data/resets").exists());
+    assert!(hub.stop().success());
 }
 
 #[test]
@@ -357,8 +432,13 @@ fn telegram_superkit_commands_use_the_owner_gate_and_original_messages() {
     assert_eq!(superkit_setting(&hub), "off");
 
     topic(102, 8, "/superkit@cataly_bot on");
-    send(103, 7, "/superkit on extra");
-    assert_eq!(reply(103)["text"], "Usage: /superkit on|off|status");
+    send(103, 7, "/superkit on 말고");
+    assert_eq!(reply(103)["text"], "the answer");
+    assert!(
+        requests(&hub, "[telegram 7/103]")
+            .join("\n")
+            .contains("/superkit on 말고")
+    );
     assert!(tg_replies_to(&tg, 102).is_empty(), "stranger was dropped");
     assert_eq!(superkit_setting(&hub), "off");
 
@@ -385,14 +465,14 @@ fn telegram_superkit_commands_use_the_owner_gate_and_original_messages() {
     assert_eq!(result["chat_id"], -100);
     assert_eq!(result["message_thread_id"], 5);
     assert_eq!(superkit_setting(&hub), "on");
-    for tag in [
-        "7/100",
-        "7/101",
-        "-100:5/102",
-        "7/103",
-        "-100:5/106",
-        "7/107",
-    ] {
+
+    let discussion = "/superkit@cataly_bot off 설명해 줘. 설정은 그대로 둬.";
+    send(108, 7, discussion);
+    assert_eq!(reply(108)["text"], "the answer");
+    let forwarded = requests(&hub, "[telegram 7/108]");
+    assert!(matches!(forwarded.as_slice(), [prompt] if prompt.contains(discussion)));
+    assert_eq!(superkit_setting(&hub), "on");
+    for tag in ["7/100", "7/101", "-100:5/102", "-100:5/106", "7/107"] {
         assert_eq!(
             requests(&hub, &format!("[telegram {tag}]")),
             Vec::<String>::new()
@@ -447,7 +527,7 @@ fn telegram_superkit_text_and_caption_examples_do_not_authorize_controls() {
                 .contains(text)
         );
         let (why, error) = lead.tool(&json!({
-            "op": "guidance.apply", "message": format!("telegram:7/{id}")
+            "op": "superkit.enable", "message": format!("telegram:7/{id}")
         }));
         assert!(error && why.contains("not an owner message"), "{why}");
         assert!(tg_replies_to(&tg, id).is_empty());
@@ -466,6 +546,9 @@ fn telegram_superkit_text_and_caption_examples_do_not_authorize_controls() {
             .contains(ask_on)
     );
     assert_eq!(superkit_setting(&hub), "off");
+    let (done, error) = lead.tool(&json!({"op": "superkit.enable", "message": "telegram:7/109"}));
+    assert!(!error && done.contains("Superkit is on"), "{done}");
+    assert_eq!(superkit_setting(&hub), "on");
     assert!(hub.stop().success());
 }
 
@@ -828,6 +911,13 @@ fn slack_superkit_supports_socket_commands_and_mentioned_text_for_the_owner() {
     assert!(native_reply(&status).contains("Superkit is off"));
     let private = native(fake_slack::TEAM, "U0OTHER", "106.1.hash", "status");
     assert!(native_reply(&private).contains("Only the owner"));
+    let prose = native(
+        fake_slack::TEAM,
+        fake_slack::OWNER,
+        "107.1.hash",
+        "on 이 무슨 뜻이야? 설정은 건드리지 마",
+    );
+    assert_eq!(native_reply(&prose), "Usage: /superkit on|off|status");
     assert!(slack.acks().iter().any(|(id, _)| id == &foreign));
     assert!(slack.slash_reply(&foreign).is_none());
     assert_eq!(superkit_setting(&hub), "off");

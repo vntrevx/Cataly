@@ -185,6 +185,114 @@ fn assert_single_prompt(fake: &crate::host::testing::Fake, expected: &str, exclu
 }
 
 #[tokio::test]
+async fn a_claimed_answer_survives_the_goal_restoration_window() {
+    pending_answer(crate::config::session::RuntimeKind::Headless).await;
+}
+
+#[tokio::test]
+async fn a_terminal_answer_waits_for_manual_resume_without_a_turn_event() {
+    pending_answer(crate::config::session::RuntimeKind::Tern).await;
+}
+
+async fn pending_answer(runtime: crate::config::session::RuntimeKind) {
+    use crate::config::session::RuntimeKind;
+    use crate::host::testing::{Fake, spec};
+
+    let (store, _writer, dir) = crate::store::tests::open_temp("pending-answer");
+    let (mut lanes, mut rec) = tests::registration_lane(store.clone(), &dir).await;
+    let blocked = Arc::new(Notify::new());
+    let notice = Arc::clone(&blocked);
+    thread_env(&mut lanes).events = Arc::new(move |event| {
+        if event.kind == EventKind::LaneAlert
+            && event
+                .values
+                .iter()
+                .any(|(k, v)| *k == "what" && v == "messages undelivered")
+        {
+            notice.notify_one();
+        }
+    });
+    let fake = Fake::start();
+    fake.set(|s| {
+        s.goal = Some("paused");
+        s.goal_refusals = ["not restored yet"; 100].into();
+    });
+    let (session, _) = fake.bind(spec("handle", None)).await.unwrap();
+    let (_, rev) = lanes.load(&rec.key).await.unwrap();
+    rec.runtime = runtime;
+    rec.session_id = Some(fake.session_id());
+    rec.thread = Some("discord:room".into());
+    lanes.save(&rec, Some(rev), None).await.unwrap();
+    lanes
+        .live_map()
+        .insert(rec.key.clone(), Arc::clone(&session));
+    lanes.submit(&rec.key, None, None).await.unwrap();
+    let mut watch = Box::pin(Arc::clone(&lanes).watch(
+        rec.key.clone(),
+        Arc::clone(&session),
+        session.binding_events().unwrap(),
+        lanes.inboxes.gate(&rec.key),
+    ));
+    let text = "use the approved design";
+    let route = thread_route(&rec.key, "room", &rec.run_id, 1, text);
+    assert_eq!(store.relay(route).await.unwrap(), RelayDone::Done);
+    let receipt = lanes
+        .hand_off(&rec.key, thread_input("room", 1, text))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.state, ReceiptState::Waiting);
+    if runtime == RuntimeKind::Headless {
+        tokio::select! {
+            () = &mut watch => panic!("watch ended before resume"),
+            _ = fake.wait_seen("goal", 1) => {}
+        }
+        tokio::time::pause();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(15), &mut watch)
+                .await
+                .is_err()
+        );
+        tokio::time::resume();
+    }
+    let limit = Duration::from_secs(5);
+    tokio::select! {
+        () = &mut watch => panic!("watch ended while blocked"),
+        result = tokio::time::timeout(limit, blocked.notified()) => result.unwrap(),
+    }
+    assert_eq!(fake.seen("prompt"), [] as [serde_json::Value; 0]);
+    let (claimed, _) = lanes.load(&rec.key).await.unwrap();
+    assert_eq!(claimed.state, State::Claimed);
+    if runtime == RuntimeKind::Headless {
+        fake.set(|s| s.goal_refusals.clear());
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_mins(2)).await;
+        tokio::time::resume();
+        lanes.check_answers(&claimed, &session.snapshot()).await;
+    } else {
+        fake.set(|s| s.goal = Some("active"));
+        session.refresh().await.unwrap();
+    }
+    tokio::select! {
+        () = &mut watch => panic!("watch ended before delivery"),
+        result = tokio::time::timeout(limit, lanes.answered.notified()) => result.unwrap(),
+    }
+    assert_single_prompt(&fake, text, "not restored yet");
+    if runtime == RuntimeKind::Tern {
+        assert_eq!(fake.seen("goal"), [] as [serde_json::Value; 0]);
+    }
+    assert_eq!(
+        lanes
+            .receipt(&rec.key, "discord:room:1")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        ReceiptState::Delivered
+    );
+}
+
+#[tokio::test]
 async fn a_paused_claimed_lane_resumes_without_holding_up_the_next_room() {
     use crate::host::testing::{Fake, spec};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -250,6 +358,7 @@ async fn a_paused_claimed_lane_resumes_without_holding_up_the_next_room() {
             let receipt = lanes
                 .hand_off(&lane.key, thread_input(room, seq, text))
                 .await
+                .unwrap()
                 .unwrap();
             assert_eq!(receipt.state, ReceiptState::Waiting);
         }
@@ -294,9 +403,88 @@ async fn a_paused_claimed_lane_resumes_without_holding_up_the_next_room() {
 }
 
 #[tokio::test]
+async fn a_busy_category_defers_its_pinned_message_until_the_desk_is_free() {
+    use crate::host::testing::{Fake, spec};
+
+    let (store, _writer, dir) = crate::store::tests::open_temp("busy-desk");
+    let (lanes, mut rec) = tests::registration_lane(store.clone(), &dir).await;
+    let fake = Fake::start();
+    let (session, started) = fake.bind(spec("handle", None)).await.unwrap();
+    let (_, rev) = lanes.load(&rec.key).await.unwrap();
+    rec.desk_draft = Some(true);
+    rec.session_id = Some(started.session_id);
+    rec.session_file = Some(started.file);
+    rec.model = session.set_model("fake/chosen").await.unwrap().model();
+    lanes.save(&rec, Some(rev), None).await.unwrap();
+    lanes
+        .live_map()
+        .insert(rec.key.clone(), Arc::clone(&session));
+
+    let id = "discord:category:1";
+    let input = || thread_input("category", 1, "answer this request");
+    store
+        .relay(RelayWrite::Handed {
+            relay: "discord".into(),
+            room: "category".into(),
+            message: "1".into(),
+            seq: 1,
+            target: rec.key.clone(),
+            request_id: id.into(),
+            digest: "d".into(),
+            words: None,
+        })
+        .await
+        .unwrap();
+    let turn = lanes.turn(&rec.key).await.unwrap();
+    let waiting = tokio::time::timeout(Duration::from_secs(5), lanes.hand_off(&rec.key, input()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(waiting.is_none());
+    assert!(lanes.receipt(&rec.key, id).await.unwrap().is_none());
+    let pinned = store
+        .read(|r| r.handoff("discord", "category", "1"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pinned.target, rec.key);
+    assert_eq!(pinned.state, "handed");
+    drop(turn);
+
+    // A temporary fallback must return to the confirmed choice, not the launch model.
+    fake.set(|s| s.model = ("fake".into(), "backup".into()));
+    fake.push(
+        json!({"type":"retry_fallback_applied", "from":"fake/chosen",
+        "to":"fake/backup", "role":"default", "reason":"Request failed: network"}),
+    );
+    fake.wait_for(&session, |s| s.fresh && s.fallback.is_some())
+        .await;
+    assert_eq!(
+        lanes.desk_model(&rec.key).await.as_deref(),
+        Some("fake/chosen")
+    );
+    let receipt = lanes.hand_off(&rec.key, input()).await.unwrap().unwrap();
+    assert_eq!(receipt.state, ReceiptState::Waiting);
+    assert_eq!(
+        lanes.load(&rec.key).await.unwrap().0.desk_draft,
+        Some(false)
+    );
+    assert_eq!(session.snapshot().model.as_deref(), Some("fake/chosen"));
+    let prompts = fake.seen("prompt");
+    let [input] = prompts.as_slice() else {
+        panic!("unexpected prompts: {prompts:?}")
+    };
+    assert!(
+        input["message"]
+            .as_str()
+            .unwrap()
+            .contains("answer this request")
+    );
+}
+
+#[tokio::test]
 async fn thread_handoff_and_ordinary_close_have_one_winner() {
     use crate::host::testing::{Fake, spec};
-    use futures_util::FutureExt;
 
     for close_first in [false, true] {
         let (store, _writer, dir) = crate::store::tests::open_temp("thread-close");
@@ -318,10 +506,10 @@ async fn thread_handoff_and_ordinary_close_have_one_winner() {
         assert_eq!(store.relay(route).await.unwrap(), RelayDone::Done);
         let _turn = lanes.turn(&key).await.unwrap();
         let gate = lanes.inboxes.gate(&key);
-        let mut handoff = std::pin::pin!(lanes.hand_off(&key, thread_input("room", 1, text)));
+        let handoff = || lanes.hand_off(&key, thread_input("room", 1, text));
         if !close_first {
             // Proof holds the lane turn but must not block ordinary thread input.
-            handoff.await.unwrap();
+            handoff().await.unwrap().unwrap();
             assert!(lanes.close_guard(&rec, &gate).await.is_none());
             assert!(
                 lanes
@@ -335,13 +523,12 @@ async fn thread_handoff_and_ordinary_close_have_one_winner() {
 
         // Stop immediately after the last readiness check and start a real hand-off.
         let writer = lanes.close_guard(&rec, &gate).await.unwrap();
-        assert!(handoff.as_mut().now_or_never().is_none());
-        let (input, close) = tokio::join!(
-            handoff,
-            lanes.commit_close(rec, rev, "done", Vec::new(), Some(writer))
-        );
+        assert!(handoff().await.unwrap().is_none());
+        let close = lanes
+            .commit_close(rec, rev, "done", Vec::new(), Some(writer))
+            .await;
         assert_eq!(close.unwrap(), "closed completed");
-        assert!(input.unwrap_err().contains("closed or closing"));
+        assert!(handoff().await.unwrap_err().contains("closed or closing"));
         assert!(
             lanes
                 .receipt(&key, "discord:room:1")
@@ -372,7 +559,7 @@ async fn thread_owner_failed_fresh_launch_retires_pending_and_in_flight_requests
         for seq in [1, 2] {
             assert_eq!(store.relay(route(seq)).await.unwrap(), RelayDone::Done);
         }
-        let pending = lanes.hand_off(&rec.key, message(1)).await.unwrap();
+        let pending = lanes.hand_off(&rec.key, message(1)).await.unwrap().unwrap();
         assert_eq!(pending.state, ReceiptState::Waiting);
         let result = lanes
             .start_failed(

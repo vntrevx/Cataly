@@ -3336,6 +3336,136 @@ fn hub_restart_brings_lanes_back_on_their_files() {
     hub.stop();
 }
 
+#[test]
+fn lane_model_start_keeps_literal_ids_and_pins_only_proven_effort() {
+    let (mut hub, _) = lane_hub("");
+    hub.fixture("omp", "literal", Some("fake/glm:high"));
+    start(&mut hub);
+    let cases = [
+        ("literal", "fake/glm:high", "fake/glm:high", None),
+        ("effort", "fake/primary:high", "fake/primary", Some("high")),
+        ("both", "fake/glm:high:low", "fake/glm:high", Some("low")),
+    ];
+    for (key, selector, _, _) in cases {
+        let opened = open(&hub, key, &json!({"model": selector}));
+        assert_eq!(opened["outcome"], "started", "{opened}");
+    }
+    let check = |hub: &TestHub| {
+        for (key, _, model, level) in cases {
+            let rec = hub.until(WAIT, || {
+                let row = record(hub, key);
+                (row["live"] == true).then_some(row)
+            });
+            assert_eq!(rec["model"], model, "{rec}");
+            assert_eq!(rec["live_model"], model, "{rec}");
+            assert_eq!(rec["thinking"], json!(level), "{rec}");
+            assert_eq!(rec["live_thinking"], json!(level), "{rec}");
+            assert!(rec["model_check"].is_null(), "{rec}");
+        }
+    };
+    check(&hub);
+    assert!(hub.stop().success());
+    // A new catalog row must not turn an already pinned effort into another model.
+    hub.fixture("omp", "literal", Some("fake/glm:high\nfake/primary:high"));
+    start(&mut hub);
+    check(&hub);
+    hub.stop();
+}
+
+#[test]
+fn lane_model_start_never_repins_an_unverified_selector_from_readback() {
+    let (mut hub, _) = lane_hub("");
+    hub.fixture("omp", "unresolvable", Some(""));
+    start(&mut hub);
+    open(&hub, "unknown", &json!({"model": "fake/primary:high"}));
+    let rec = record(&hub, "unknown");
+    assert_eq!(rec["live_model"], "fake/primary");
+    assert_eq!(rec["model"], "fake/primary:high");
+    assert!(rec["thinking"].is_null());
+    assert!(
+        rec["model_check"]
+            .as_str()
+            .unwrap()
+            .starts_with("model unverified")
+    );
+    hub.stop();
+}
+
+#[test]
+fn managed_desk_restores_the_switched_model_after_nonlimit_fallback() {
+    const CATEGORY: &str = "700000000000000001";
+    const ROOM: &str = "600000000000000003";
+    let (mut hub, _) = lane_hub("[lead]\nmodel = 'fake/primary'\n");
+    let fake = FakeDiscord::start();
+    fake.channel(CH, 0, None);
+    fake.named(CATEGORY, "Development", 4, GUILD);
+    fake.in_category(ROOM, "work", CATEGORY);
+    let token = hub.private_file("token", "fake-token");
+    let path = hub.config_path();
+    let config = std::fs::read_to_string(&path).unwrap();
+    hub.write_config(&format!(
+        "{config}{}guild = '{GUILD}'\nhome = '{CH}'\n",
+        fake.config(&token, OWNER, &[CH, ROOM])
+    ));
+    std::fs::set_permissions(
+        path.parent().unwrap(),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    hub.fixture("omp", "literal", Some("fake/glm:high"));
+    hub.fixture("omp", "fallback", Some("Refusal: request rejected"));
+    hub.fixture("omp", "fallback-thinking", Some("high"));
+    lane_says(&hub);
+    start(&mut hub);
+    hub.until(WAIT, || {
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
+    });
+    let (mut bridge, meta) = lead_bridge(&hub);
+    let id = live_id();
+    fake.say(FakeDiscord::message(CH, id, OWNER, "Assign fake/glm:high"));
+    hub.until(WAIT, || handed(&hub, id).then_some(()));
+    let (reply, error) = lead_tool(
+        &mut bridge,
+        &meta["session"],
+        "assign",
+        json!({"op":"category.set", "name":CATEGORY, "model":"fake/glm:high",
+            "message":format!("discord:{CH}/{id}")}),
+    );
+    assert!(!error, "{reply}");
+    drop(bridge);
+    let rows = lane(&hub, "status", &json!({})).unwrap();
+    let desk = &rows[0];
+    assert_eq!(desk["live_model"], "fake/glm:high", "{desk}");
+    assert!(desk["thinking"].is_null(), "{desk}");
+    let key = desk["key"].as_str().unwrap();
+    let changed = lane(
+        &hub,
+        "model",
+        &json!({"key":key, "model":"fake/second:low"}),
+    );
+    assert_eq!(changed, Ok(json!("fake/second")));
+    for (prompt, model) in [("FALLBACK", "fake/backup"), ("Next request", "fake/second")] {
+        let id = live_id();
+        fake.say(FakeDiscord::message(ROOM, id, OWNER, prompt));
+        let message = id.to_string();
+        let reply = fake.wait(WAIT, |f| {
+            f.bot_messages(ROOM)
+                .into_iter()
+                .find(|m| m["message_reference"]["message_id"] == message)
+        });
+        let content = reply["content"].as_str().unwrap();
+        assert_eq!(content.lines().next(), Some(LANE_WORDS), "{reply}");
+        assert!(content.contains(&format!("`{model}`")), "{reply}");
+        hub.until(WAIT, || {
+            let row = record(&hub, key);
+            (row["agent"] == "idle" && row["live_model"] == model).then_some(())
+        });
+    }
+    let restored = record(&hub, key);
+    assert_eq!(restored["live_thinking"], "low", "{restored}");
+    hub.stop();
+}
+
 /// `lane model` pins what OMP resolved the selector to: a literal colon ID stays whole and a level
 /// suffix stays the thinking level, so the lane restarts on exactly that model.
 #[test]
@@ -3541,7 +3671,7 @@ fn clean_repository_without_a_remote_has_nothing_to_send() {
 
 #[test]
 fn owner_word_opens_past_session_cap() {
-    let (fake, mut hub, _) = discord_lane_hub();
+    let (fake, mut hub, work) = discord_lane_hub();
     open(&hub, "limit-one", &json!({}));
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
     hub.write_config(&format!("{config}\n[sessions]\ncap = 2\n"));
@@ -3570,11 +3700,31 @@ fn owner_word_opens_past_session_cap() {
         assert!(error, "{why}");
         assert_eq!(record(&hub, "limit-two"), Value::Null);
     }
+    let repo = pushed_repo(&work);
+    let tree = work.join("limit-two");
+    std::fs::create_dir(&tree).unwrap();
     let mut input = call;
     input["message"] = json!(words.own);
-    let (why, error) = lead_tool(&mut bridge, session, "open-owner", input);
+    input["request_id"] = json!("limit-two-open");
+    input["cwd"] = json!(repo);
+    input["worktree"] = json!({ "path": tree, "branch": "limit-two", "base": "HEAD" });
+    let (why, error) = lead_tool(&mut bridge, session, "open-blocked", input.clone());
+    assert!(
+        error && why.contains("worktree path") && why.contains("exists"),
+        "{why}"
+    );
+    assert!(record(&hub, "limit-two").is_null());
+
+    // Nothing ran. Clearing the obstruction is enough; no new owner word or key is needed.
+    std::fs::remove_dir(&tree).unwrap();
+    let (why, error) = lead_tool(&mut bridge, session, "open-owner", input.clone());
     assert!(!error, "{why}");
-    assert_eq!(record(&hub, "limit-two")["state"], "running");
+    let opened = record(&hub, "limit-two");
+    assert_eq!(opened["state"], "running");
+    assert!(tree.join("a.txt").is_file());
+    let (why, error) = lead_tool(&mut bridge, session, "open-replay", input);
+    assert!(!error, "{why}");
+    assert_eq!(record(&hub, "limit-two")["run_id"], opened["run_id"]);
     hub.stop();
 }
 
@@ -4373,7 +4523,7 @@ fn superkit_saved_setting(db: &rusqlite::Connection) -> String {
 }
 
 #[test]
-fn superkit_changes_only_by_owner_command_and_leaves_running_sessions_alone() {
+fn superkit_accepts_original_owner_requests_and_leaves_running_sessions_alone() {
     let (fake, mut hub, _) = discord_lane_hub_with(|_| {
         "answers = \"tool\"\n[sessions]\nsuperkit_auto_update = false\n".into()
     });
@@ -4384,34 +4534,87 @@ fn superkit_changes_only_by_owner_command_and_leaves_running_sessions_alone() {
         .unwrap();
     let base = superkit_message_base();
     let db = recovery::db(&hub);
+    let stale = base - (3_600_000_u64 << 22);
+    fake.say(FakeDiscord::message(CH, stale, OWNER, "슈퍼킷 켜줘"));
+    superkit_delivered(&hub, &db, stale);
+    let (why, error) = lead_tool(
+        &mut bridge,
+        session,
+        "stale",
+        json!({"op": "superkit.enable", "message": format!("discord:{CH}/{stale}")}),
+    );
+    assert!(error && why.contains("no longer fresh"), "{why}");
+
     fake.say(FakeDiscord::message(CH, base, OWNER, "/superkit on"));
     superkit_receipt_posted(&hub, &db, base);
     assert_eq!(superkit_saved_setting(&db), "on");
 
     let next = base + (1 << 22);
-    fake.say(FakeDiscord::message(
-        CH,
-        next,
-        OWNER,
-        "Please turn Superkit off for Cataly.",
-    ));
-    superkit_delivered(&hub, &db, next);
-    let source = format!("discord:{CH}/{next}");
-    let (why, error) = lead_tool(
-        &mut bridge,
-        session,
-        "turn-off",
-        json!({"op": "superkit.set", "message": source, "enabled": false}),
-    );
-    assert!(error && why.contains("unknown op"), "{why}");
-    assert_eq!(superkit_saved_setting(&db), "on");
+    let said = owner_says(&fake, &hub, next, "결정했어. 이제부터 슈퍼킷 꺼줘.");
+    let mut edited = FakeDiscord::message(CH, next + 4, OWNER, "슈퍼킷 꺼줘");
+    edited["edited_timestamp"] = json!("2026-01-01T00:00:00Z");
+    fake.say(edited);
+    superkit_delivered(&hub, &db, next + 4);
+    for (call, source) in [
+        ("stranger", said.stranger),
+        ("forward", said.forward),
+        ("edited", format!("discord:{CH}/{}", next + 4)),
+    ] {
+        let (why, error) = lead_tool(
+            &mut bridge,
+            session,
+            call,
+            json!({"op": "superkit.disable", "message": source}),
+        );
+        assert!(error, "{call}: {why}");
+        assert_eq!(superkit_saved_setting(&db), "on");
+    }
     let (receipt, error) = lead_tool(
         &mut bridge,
         session,
-        "answer",
-        json!({"op": "answer", "message": source, "text": "Use /superkit off."}),
+        "turn-off",
+        json!({"op": "superkit.disable", "message": said.own}),
     );
-    assert!(!error, "{receipt}");
+    assert!(!error && receipt.contains("Superkit"), "{receipt}");
+    assert_eq!(superkit_saved_setting(&db), "off");
+    let (status, error) = lead_tool(
+        &mut bridge,
+        session,
+        "status",
+        json!({"op": "superkit.status"}),
+    );
+    assert!(!error, "{status}");
+    assert_eq!(status, receipt);
+    let (why, error) = lead_tool(
+        &mut bridge,
+        session,
+        "replay",
+        json!({"op": "superkit.enable", "message": said.own}),
+    );
+    assert!(error && why.contains("already used"), "{why}");
+    assert_eq!(superkit_saved_setting(&db), "off");
+
+    let older = next + (1 << 22);
+    let latest = older + (1 << 22);
+    fake.say(FakeDiscord::message(CH, older, OWNER, "슈퍼킷 계속 꺼둬"));
+    fake.say(FakeDiscord::message(CH, latest, OWNER, "슈퍼킷 다시 켜줘"));
+    superkit_delivered(&hub, &db, older);
+    superkit_delivered(&hub, &db, latest);
+    let (done, error) = lead_tool(
+        &mut bridge,
+        session,
+        "turn-on",
+        json!({"op": "superkit.enable", "message": format!("discord:{CH}/{latest}")}),
+    );
+    assert!(!error && done != receipt, "{done}");
+    let (why, error) = lead_tool(
+        &mut bridge,
+        session,
+        "late",
+        json!({"op": "superkit.disable", "message": format!("discord:{CH}/{older}")}),
+    );
+    assert!(error && why.contains("superseded"), "{why}");
+    assert_eq!(superkit_saved_setting(&db), "on");
     assert_eq!(
         hub.json(&["chat", "status", "--json"])["session"]["pid"].as_u64(),
         Some(pid),
@@ -5114,7 +5317,20 @@ fn a_shared_work_thread_waits_for_one_recipient_without_approving() {
             .into_iter()
             .find(|m| m["message_reference"]["message_id"] == other)
     });
-    assert_eq!(discord()["counts"]["held"], 0);
+    let status = discord();
+    assert_eq!(status["counts"]["held"], 0);
+    let conflicts = status["thread_conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1);
+    let waiting = conflicts.first().unwrap();
+    assert_eq!(waiting["room"], THREAD);
+    assert_eq!(waiting["message"], first.to_string());
+    assert_eq!(waiting["claimants"], json!(["shared-a", "shared-b"]));
+    assert!(waiting["reason"].as_str().unwrap().contains("claim"));
+    assert!(waiting["next"].as_str().unwrap().contains("one claimant"));
+    let human = String::from_utf8(hub.cli(&["status", "discord"]).stdout).unwrap();
+    assert!(human.contains(&format!("discord:{THREAD}/{first}")));
+    assert!(human.contains("shared-a, shared-b"));
+    assert!(human.contains(waiting["next"].as_str().unwrap()));
     let claimed: i64 = recovery::db(&hub)
         .query_row(
             "SELECT COUNT(*) FROM handoffs WHERE relay = 'discord' AND room = ?1",
@@ -5137,6 +5353,7 @@ fn a_shared_work_thread_waits_for_one_recipient_without_approving() {
     });
     lane(&hub, "close", &json!({ "key": "shared-a", "note": "done" })).unwrap();
     hub.until(WAIT, || (discord()["counts"]["queued"] == 0).then_some(()));
+    assert_eq!(discord()["thread_conflicts"], json!([]));
     assert_eq!(record(&hub, "shared-b")["run_id"], remaining["run_id"]);
     let text = std::fs::read_to_string(remaining["session_file"].as_str().unwrap()).unwrap();
     let first = format!("[discord {THREAD}/{first}]");
@@ -5150,14 +5367,26 @@ fn a_shared_work_thread_waits_for_one_recipient_without_approving() {
 
 #[test]
 fn cataly_takes_a_shared_work_thread_with_both_claimants() {
-    let (fake, mut hub, work) = discord_lane_hub_with(|_| "work_threads = 'cataly'\n".into());
+    let (fake, mut hub, work) = discord_lane_hub_with(|_| "work_threads = 'work'\n".into());
     open_shared_thread(&hub, &work);
     let id = live_id();
     fake.say(FakeDiscord::message(THREAD, id, OWNER, "check both tasks"));
+    let id = id.to_string();
+    hub.until(WAIT, || {
+        let status = hub.json(&["status", "discord", "--json"]);
+        (status["thread_conflicts"][0]["message"] == id).then_some(())
+    });
+
+    // Changing the recipient should drain the original message without closing either lane.
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&config.replace("work_threads = 'work'", "work_threads = 'cataly'"));
+    assert!(hub.cli(&["config", "reload"]).status.success());
     let tag = format!("[discord {THREAD}/{id}]");
     let (_, text) = lead_received(&hub, &tag);
     let prompt = text.lines().find(|line| line.contains(&tag)).unwrap();
     assert!(prompt.contains("shared-a") && prompt.contains("shared-b"));
+    let status = hub.json(&["status", "discord", "--json"]);
+    assert_eq!(status["thread_conflicts"], json!([]));
     hub.stop();
 }
 
@@ -5578,12 +5807,12 @@ fn a_work_session_starts_from_the_owners_own_words() {
         "o2",
         open(
             "not-his",
-            json!({ "origin": format!("discord:{CH}/800000000000000122") }),
+            json!({ "origin": format!("discord:{CH}/800000000000000122"), "note": "one\ntwo" }),
         ),
     );
     assert!(err && text.contains("not an owner message"), "{text}");
     assert!(record(&hub, "not-his").is_null() && record(&hub, "no-words").is_null());
-    let note = "the form is in src/auth/login.rs";
+    let note = "the form is in\r\n  \n  src/auth/login.rs";
     let (text, err) = lead_tool(
         &mut b,
         &s,
@@ -5613,7 +5842,10 @@ fn a_work_session_starts_from_the_owners_own_words() {
         start.contains("> fix the login bug\n> the form loses the password"),
         "{start}"
     );
-    assert!(start.contains(&format!("Cataly's note: {note}")), "{start}");
+    assert!(
+        start.contains("Cataly's note: the form is in src/auth/login.rs"),
+        "{start}"
+    );
     assert!(
         !start.contains("[answer]"),
         "the lead's answer instructions stay its own: {start}"

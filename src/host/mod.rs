@@ -270,12 +270,13 @@ trait Settle: Send + Sync + 'static {
     }
 }
 
-/// The distinction within a working readback that matters to inbox delivery. An interrupted
-/// background wait is idle for input, but still awaiting for rollover.
+/// OMP activity behind the displayed status. An interrupted background wait is idle for
+/// input, but still awaiting for rollover. A budget block can hide a settled readback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Activity {
     Streaming,
     Awaiting,
+    Settled,
     Other,
 }
 
@@ -344,7 +345,7 @@ impl Workflow {
 /// Largest delivered text, including its inbox envelope (HOST req. 50).
 const TEXT_MAX: usize = 256 * 1024;
 
-fn goal_block(goal: Option<&Goal>) -> Option<&'static str> {
+pub(crate) fn goal_block(goal: Option<&Goal>) -> Option<&'static str> {
     match goal?.status {
         dialogs::GoalStatus::Paused => Some("the goal is paused"),
         dialogs::GoalStatus::Blocked => Some("the goal is blocked by its budget"),
@@ -798,10 +799,27 @@ impl Snapshot {
     }
 
     /// Idle with nothing OMP still runs: no turn, and no background work the hub's own interrupt
-    /// left running. Idle-sleep, rollover and a work session's close add their own conditions to
-    /// this, so work the hub interrupted is never cut off (HOST req. 62).
+    /// left running. Idle-sleep and rollover add their own conditions to this, so work the hub
+    /// interrupted is never cut off (HOST req. 62).
     pub(crate) fn settled_idle(&self) -> bool {
         self.status == Status::Idle && !self.background_pending
+    }
+
+    /// A goal budget blocks input, not completion. Only OMP's own settlement can
+    /// distinguish that block from a turn still running behind it.
+    pub(crate) fn idle_for_close(&self) -> bool {
+        self.fresh
+            && self.dialogs.is_empty()
+            && !self.background_pending
+            && (self.status == Status::Idle
+                || (self.status == Status::Blocked
+                    && !self.input_blocked
+                    && self.activity == Activity::Settled
+                    && self.turn_started_ms.is_none()
+                    && self
+                        .goal
+                        .as_ref()
+                        .is_some_and(|g| g.status == dialogs::GoalStatus::Blocked)))
     }
 
     pub(crate) fn idle_for_memory(&self) -> bool {

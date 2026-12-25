@@ -313,8 +313,8 @@ pub(crate) struct Validated {
     pub(crate) thread: Option<String>,
     /// Absent only for an explicitly empty worker workspace.
     pub(crate) checkout: Option<Checkout>,
+    /// Only the session's OMP knows whether a final `:high` is part of the ID.
     pub(crate) model: String,
-    pub(crate) thinking: Option<String>,
     pub(crate) origin: Option<String>,
     pub(crate) look_only: bool,
     pub(super) workflow: Option<crate::host::Workflow>,
@@ -432,7 +432,7 @@ pub(crate) fn validate(input: &OpenInput, settings: &LaneSettings) -> Result<Val
             Some(brief),
             Some(checks),
             Some(()),
-            Some((model, thinking)),
+            Some(model),
             Some((worker, checkout)),
             Some(thread),
         ) if errors.is_empty() => Ok(Validated {
@@ -443,7 +443,6 @@ pub(crate) fn validate(input: &OpenInput, settings: &LaneSettings) -> Result<Val
             thread,
             checkout,
             model,
-            thinking,
             origin: input.origin.clone(),
             look_only: input.look_only,
             workflow: input.workflow,
@@ -496,19 +495,16 @@ fn origin(given: Option<&str>) -> Result<(), String> {
     }
 }
 
-fn model(input: &OpenInput, settings: &LaneSettings) -> Result<(String, Option<String>), String> {
+fn model(input: &OpenInput, settings: &LaneSettings) -> Result<String, String> {
     let model = input
         .model
-        .clone()
-        .or_else(|| settings.model.clone())
+        .as_ref()
+        .or(settings.model.as_ref())
         .ok_or("no model: give one or set [work] model")?;
-    if let Some(e) = model_error(&model) {
+    if let Some(e) = model_error(model) {
         return Err(e);
     }
-    Ok(match thinking_suffix(&model) {
-        Some((b, t)) => (b.to_string(), Some(t.to_string())),
-        None => (model, None),
-    })
+    Ok(model.clone())
 }
 
 fn placement(
@@ -718,13 +714,6 @@ mod tests {
             i.model = Some(model.into());
             assert!(validate(&i, &settings).is_err(), "{model}");
         }
-        let mut i = input();
-        i.model = Some("p/m:high".into());
-        let v = validate(&i, &settings).unwrap();
-        assert_eq!(
-            (v.model.as_str(), v.thinking.as_deref()),
-            ("p/m", Some("high"))
-        );
         let mut i = input();
         i.checks = json!([{ "kind": "pr_merged" }]);
         assert!(validate(&i, &settings).is_err());

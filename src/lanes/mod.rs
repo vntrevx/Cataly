@@ -142,6 +142,15 @@ pub(crate) enum Category {
     Unresolved,
 }
 
+impl Category {
+    fn id(self) -> Option<Snowflake> {
+        match self {
+            Self::Known(id) => id,
+            Self::Unresolved => None,
+        }
+    }
+}
+
 /// What lanes need from the relay for their threads (DISC-OUT-11 to 13, EVR-14).
 pub(crate) trait Threads: Send + Sync {
     /// Posts `text` once (the seed makes the nonce) into a thread, with `files` attached to its
@@ -175,6 +184,10 @@ pub(crate) trait Threads: Send + Sync {
     /// The Discord category of the channel a thread sits in (of the channel itself when `room` is
     /// no thread), for `[cataly.categories]`.
     fn category<'a>(&'a self, room: &'a str) -> BoxFut<'a, Category>;
+    /// The current routing observation, if this transport has one. Status never fetches it.
+    fn cached_category(&self, _room: Snowflake) -> Option<Category> {
+        None
+    }
     /// Replaces the receipt mark on the owner's message `message` in `thread` with the failed
     /// mark: the work session took it in and its turn ended on an error, without an answer.
     fn failed<'a>(&'a self, thread: &'a str, message: &'a str) -> BoxFut<'a, Result<(), String>>;
@@ -367,12 +380,7 @@ impl Record {
                 .filter(|level| *level == "auto");
         }
         let (matches, thinking) = resolved.map_or_else(
-            || {
-                (
-                    live.matches_legacy_selector(&self.model),
-                    self.thinking.as_deref(),
-                )
-            },
+            || live.legacy_pin(&self.model, self.thinking.as_deref()),
             |r| (r.matches_model(live), r.requested.as_deref()),
         );
         if thinking.is_none_or(|level| live.reported_effort(level) == Some(level)) {
@@ -1244,7 +1252,7 @@ impl<R: Runtime> Lanes<R> {
     /// before the bridge proved one, the record's model and thinking as written.
     /// On success only `true` permits reusing this observation without asking again.
     pub(crate) async fn model_check(
-        &self,
+        self: &Arc<Self>,
         handle: &str,
         facts: &Value,
         resolved: Option<crate::host::model::Resolution>,
@@ -1277,7 +1285,12 @@ impl<R: Runtime> Lanes<R> {
             // The start told its own finding; a turn tells only a change from it.
             let told_at_start = before.is_none() && session.and_then(|s| s.model_check()).is_some();
             if before.as_deref() != Some(detail.as_str()) && !told_at_start {
-                self.alert(&rec.key, "model check", &detail, false).await;
+                // Discord can outlast the bridge's decision deadline. Record and deduplicate
+                // the finding here, but never make permission to continue wait for its post.
+                let lanes = Arc::clone(self);
+                crate::sys::spawn_detached(async move {
+                    lanes.alert(&rec.key, "model check", &detail, false).await;
+                });
             }
             return Ok(false);
         }
@@ -1676,7 +1689,7 @@ impl<R: Runtime> Lanes<R> {
                 },
             ),
             model: v.model.clone(),
-            thinking: v.thinking.clone(),
+            thinking: None,
             origin: v.origin.clone(),
             look_only: v.look_only,
             workflow: v.workflow,
@@ -1818,6 +1831,17 @@ impl<R: Runtime> Lanes<R> {
         rec.empty_kickoff_pending = empty && has_kickoff;
         self.tern_spend(&rec).await?;
         if !empty && let Some(word) = &valid.owner_word {
+            // Refuse known bad inputs before spending the override on a thread or checkout.
+            // The path is checked again at Git time, after any thread creation.
+            if let Some(source) = thread_from {
+                Self::thread_source(source)?;
+            }
+            if valid.worker.is_none()
+                && let Some(checkout) = &valid.checkout
+                && let Some(w) = &checkout.worktree
+            {
+                git::check_worktree(&checkout.cwd, &w.path, &w.branch, &w.base)?;
+            }
             crate::hub::owner::once(&self.env.store, word, &format!("lane.open:{}", valid.key))
                 .await?;
         }
@@ -1947,12 +1971,23 @@ impl<R: Runtime> Lanes<R> {
     /// Cataly's note on an opening: one line, so the owner's words stay the request.
     fn note_line(text: &str) -> Result<String, String> {
         let text = text.trim();
-        if text.is_empty() || text.contains('\n') || text.chars().count() > NOTE_MAX {
-            return Err(format!(
-                "note must be one line of 1 to {NOTE_MAX} characters"
-            ));
+        if text.is_empty() || text.chars().nth(NOTE_MAX).is_some() {
+            return Err(format!("note must be 1 to {NOTE_MAX} characters"));
         }
-        Ok(text.to_string())
+        let mut line = String::with_capacity(text.len());
+        for part in text
+            .split([
+                '\r', '\n', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+            ])
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+        {
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(part);
+        }
+        Ok(line)
     }
 
     /// The lead's kickoff line for a new thread: one line, only with `thread_from`.
@@ -2162,7 +2197,6 @@ impl<R: Runtime> Lanes<R> {
             identity: None,
             request_id: id.map(str::to_string),
         };
-        self.resume_for_answer(key, &session, true, true).await;
         let (receipt, _, notes) = self
             .inboxes
             .deliver(&mailbox, &message, Some(&*session))
@@ -2406,11 +2440,22 @@ impl<R: Runtime> Lanes<R> {
     /// The category is read only while a category sets `work_threads`; `None` (no Discord room)
     /// follows `[cataly]`.
     pub(crate) async fn cataly_takes(&self, room: Option<&str>) -> bool {
-        let category = match self.thread_category(room).await {
-            Category::Known(id) => id,
-            Category::Unresolved => None,
+        let category = self.thread_category(room).await;
+        self.cfg().lead_takes_lane_threads(category.id())
+    }
+
+    /// Only report a conflict when the current thread policy is known without Discord I/O.
+    pub(crate) fn cached_cataly_takes(&self, room: &str) -> Option<bool> {
+        let cfg = self.cfg();
+        let category = if cfg.lane_threads_by_category() {
+            self.env
+                .threads
+                .cached_category(Snowflake::parse(room)?)?
+                .id()
+        } else {
+            None
         };
-        self.cfg().lead_takes_lane_threads(category)
+        Some(cfg.lead_takes_lane_threads(category))
     }
 
     async fn thread_category(&self, room: Option<&str>) -> Category {
@@ -2573,21 +2618,28 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    /// Hands an owner message from a lane's thread to that lane (DISC-IN req. 42).
-    /// Read the destination under the same writer that guards an ordinary close's last
-    /// inbox check and intent. A route chosen earlier is not permission to write now.
+    /// `None` leaves the pinned hand-off in its room's queue. Never wait for a
+    /// lane lock in the relay's serial drain, or mistake contention for a failure.
     pub(crate) async fn hand_off(
         &self,
         key: &str,
         message: Message,
-    ) -> Result<crate::host::inbox::Receipt, String> {
+    ) -> Result<Option<Receipt>, String> {
         let gate = self.inboxes.gate(key);
-        let mut writer = gate.writer.lock().await;
+        let Ok(mut writer) = gate.writer.try_lock() else {
+            return Ok(None);
+        };
+        // An ordinary close holds this writer through its last check and intent.
         let (mut rec, _) = self.load(key).await?;
         let turn = if rec.desk_draft.is_some() {
             drop(writer);
-            let turn = self.turn(key).await?;
-            writer = gate.writer.lock().await;
+            let Ok(turn) = turn_lock(&self.turns, key).try_lock_owned() else {
+                return Ok(None);
+            };
+            let Ok(available) = gate.writer.try_lock() else {
+                return Ok(None);
+            };
+            writer = available;
             let run = rec.run_id;
             let rev;
             (rec, rev) = self.load(key).await?;
@@ -2603,25 +2655,13 @@ impl<R: Runtime> Lanes<R> {
             return Err("the work session is closed or closing".into());
         }
         let session = self.session(key);
-        let paused = if let Some(s) = session.as_deref() {
-            let snap = s.snapshot();
-            if snap.session_id != rec.session_id {
-                return Err("the work session's identity cannot be verified".into());
-            }
-            snap.goal
-                .as_ref()
-                .is_some_and(|g| g.status == crate::host::dialogs::GoalStatus::Paused)
-        } else {
-            false
-        };
-        let mailbox = self.mailbox(key);
-        if paused {
-            // Admission excludes an ordinary close. Only this lane's watch waits for
-            // the turn to resume and flush; the relay can move on to the next room.
-            let (receipt, _) = mailbox.admit(&message).await?;
-            gate.paused_answer.notify_one();
-            return Ok(receipt);
+        if session
+            .as_ref()
+            .is_some_and(|s| s.snapshot().session_id != rec.session_id)
+        {
+            return Err("the work session's identity cannot be verified".into());
         }
+        let mailbox = self.mailbox(key);
         let (receipt, _, notes) = gate
             .deliver(writer, &mailbox, &message, session.as_deref())
             .await?;
@@ -2629,7 +2669,7 @@ impl<R: Runtime> Lanes<R> {
         self.noted(key, notes, false).await;
         // A message the lane's goal keeps out is told at once (LANE req. 47), as for the lead's.
         self.nudge.notify_one();
-        Ok(receipt)
+        Ok(Some(receipt))
     }
 
     /// The receipt of a hand-off by request ID.
@@ -2832,8 +2872,20 @@ impl InboxGate {
         message: &Message,
         session: Option<&S>,
     ) -> Result<(Receipt, Option<i64>, Vec<Note>), String> {
-        if *waiting {
+        // Both work.send and relay answers must be durable before a resume.
+        // Only this lane's watch waits for its turn or for a terminal goal change.
+        let paused = life::is_answer(
+            &message.sender,
+            message.urgent,
+            message.owner,
+            message.identity.as_deref(),
+        ) && session
+            .is_some_and(|s| crate::host::goal_block(s.snapshot().goal.as_ref()).is_some());
+        if *waiting || paused {
             let (receipt, row) = mailbox.admit(message).await?;
+            if paused && receipt.state == ReceiptState::Waiting {
+                self.paused_answer.notify_one();
+            }
             return Ok((receipt, row, Vec::new()));
         }
         let result = mailbox.deliver(message, session).await?;
@@ -3029,14 +3081,14 @@ mod tests {
             "key": "two-faults",
             "title": "Two faults",
             "request": "Do the thing",
-            "note": "one\ntwo",
+            "note": "x".repeat(NOTE_MAX + 1),
             "cwd": dir.display().to_string(),
             "checks": [{ "kind": "command", "argv": ["true"] }],
         });
         assert_eq!(
             lanes.open(&Caller::Lead, &input).await.err(),
             Some(format!(
-                "note must be one line of 1 to {NOTE_MAX} characters; and \
+                "note must be 1 to {NOTE_MAX} characters; and \
                  no model: give one or set [work] model"
             ))
         );

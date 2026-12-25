@@ -225,7 +225,7 @@ fn rejected_writes_leave_the_exact_selection_available() {
         &fake,
         &hub,
         superkit_message_base(),
-        "이 채널에 지침 변경안을 올려주실 수 있을까요?",
+        "이 채널에 지침 변경 사항을 올려 주세요.",
     );
     let (review, err) = lead_tool(&mut b, &s, "review", json!({ "op": "guidance.review" }));
     assert!(!err, "{review}");
@@ -312,7 +312,7 @@ fn only_the_later_approval_in_the_posted_room_selects_a_live_proposal_once() {
         &fake,
         &hub,
         base,
-        "Would you mind posting the proposed guidance edits in this channel, please?",
+        "Please show the proposed changes to my guidance here",
     );
     let mut n = 0;
     let mut call = |input: Value| {
@@ -411,7 +411,7 @@ fn persona_uses_the_full_original_not_the_owed_reply_preview() {
     let session = &meta["session"];
     // The next scalar needs two UTF-16 units, so the preview stops after "Be direct".
     let preview = format!("{}\nBe direct", "가".repeat(489));
-    let text = format!("{preview}𐐀 only sometimes.\nCall yourself 나리. Be warm, never curt");
+    let text = format!("{preview}𐐀 only sometimes.\nCall yourself “나리.” Be warm, never curt");
     let said = owner_says(&fake, &hub, superkit_message_base(), &text);
     let db = recovery::db(&hub);
     let (_, id) = said.own.rsplit_once('/').unwrap();

@@ -10,4 +10,4 @@ Set `workflow` on `work.open` or `work.send` when the owner asks for a method or
 - `super` chooses a procedure; `super-plan`, `super-run`, `super-research` and `super-graph` select one directly.
 - `superstack` routes this turn, `orchestrate` coordinates implementation, `workflowz` batches independent work and `jevify` judges against a rubric. These are keywords, not slash commands.
 
-The owner manages loading with `/superkit status`, `/superkit on` or `/superkit off` in the relay. Changes apply to new or restarted sessions.
+Choosing a workflow does not change whether new sessions load Superkit.

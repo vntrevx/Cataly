@@ -283,7 +283,8 @@ successful final delivery settles the owed reply. Owner-requested reminders rema
 
 58. When OMP reports quota, allowance or credit exhaustion for any session, the daemon marks it blocked, stops all
     automatic reminders and nudges to it, and tells the lead once. The session does no further model work until the
-    owner decides.
+    owner decides. Use provider error codes where available. A disk quota or context length limit
+    is not provider exhaustion.
 59. Only the owner may authorize a saved reset for a specific account and amount. `/usage-reset` without
     arguments only lists accounts. The daemon never decides to redeem a coupon, buy credits or enable overage.
     A balance, urgency or another agent's approval is not consent. Compaction is not a quota reset.

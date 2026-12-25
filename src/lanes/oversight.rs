@@ -631,7 +631,6 @@ impl<R: Runtime> Lanes<R> {
         }
         if rec.state == State::Claimed {
             self.start_proof(rec);
-            return;
         }
         let Some(session) = self.session(&rec.key) else {
             return;
@@ -640,12 +639,13 @@ impl<R: Runtime> Lanes<R> {
             return;
         }
         let snap = session.snapshot();
-        self.dialogs(rec, &snap.dialogs).await;
-        if !matches!(rec.state, State::Running | State::Rejected) {
-            return;
+        if rec.state != State::Claimed {
+            self.dialogs(rec, &snap.dialogs).await;
         }
-        self.held_back(rec, &session).await;
-        self.goal_idle(rec, &session).await;
+        self.check_answers(rec, &snap).await;
+        if matches!(rec.state, State::Running | State::Rejected) {
+            self.goal_idle(rec, &session).await;
+        }
     }
 
     /// A session whose goal is active takes turns by itself; settled idle past
@@ -696,29 +696,63 @@ impl<R: Runtime> Lanes<R> {
         self.keep(&rec.key, |r| r.watch.dialogs = set).await;
     }
 
-    /// Messages from the owner or the lead that the lane's goal keeps out (HOST req. 50). A goal
-    /// the lane paused itself is resumed for them and they are delivered ([`Lanes::flush_inbox`]);
-    /// when the goal still refuses (blocked by its budget, or the resume failed) the lead hears
-    /// the real reason once, and again only when it changes (LANE req. 47).
-    async fn held_back(&self, rec: &Record, session: &R::Session) {
-        let goal = || session.snapshot().goal.as_ref().map(|g| g.status);
-        // Count answers before attempting resume. A hand-off arriving after that attempt
-        // must not be reported as blocked by a pause it has not yet had a chance to lift.
-        let status = goal();
-        let waiting = match status {
-            Some(GoalStatus::Paused | GoalStatus::Blocked) => {
-                self.mailbox(&rec.key).list().await.map_or(0, |rows| {
-                    rows.iter()
-                        .filter(|(_, row)| super::life::answers(row))
-                        .count()
-                })
-            }
-            _ => 0,
-        };
-        if waiting > 0 && status == Some(GoalStatus::Paused) {
-            self.flush_inbox(&rec.key, session, false).await;
+    /// The sweep only signals the lane's watch. Neither proof nor a slow resume
+    /// may hold up another lane, and pending answers have no sent-batch beat.
+    pub(super) async fn check_answers(&self, rec: &Record, snap: &crate::host::Snapshot) {
+        if !matches!(rec.state, State::Running | State::Rejected | State::Claimed) {
+            return;
         }
-        let why = match goal() {
+        if rec.watch.held_back.is_some()
+            || (matches!(
+                snap.goal.as_ref().map(|g| g.status),
+                Some(GoalStatus::Paused | GoalStatus::Blocked)
+            ) && self
+                .mailbox(&rec.key)
+                .list()
+                .await
+                .is_ok_and(|rows| rows.iter().any(|(_, row)| super::life::answers(row))))
+        {
+            self.inboxes.gate(&rec.key).paused_answer.notify_one();
+        }
+    }
+
+    /// Keep the wake behind even a long proof. Recheck the binding and pending
+    /// answers under the turn, not the snapshot that first saw the pause.
+    pub(super) async fn flush_answer(
+        &self,
+        key: &str,
+        session: &Arc<R::Session>,
+    ) -> Option<tokio::time::Instant> {
+        let turn = self.wait_turn(key).await;
+        let (rec, _, live) = self.control_session(key, None).await.ok()?;
+        if !Arc::ptr_eq(session, &live)
+            || !matches!(rec.state, State::Running | State::Rejected | State::Claimed)
+            || rec.intent.is_some()
+            || rec.model_request.is_some()
+            || rec.pending_reopen.is_some()
+            || rec.lost.is_some()
+        {
+            return None;
+        }
+        let waiting = self
+            .mailbox(key)
+            .list()
+            .await
+            .ok()?
+            .iter()
+            .filter(|(_, row)| super::life::answers(row))
+            .count();
+        let goal = || session.snapshot().goal.as_ref().map(|g| g.status);
+        let mut status = goal();
+        if waiting > 0
+            && status != Some(GoalStatus::Blocked)
+            && !(status == Some(GoalStatus::Paused)
+                && rec.runtime == crate::config::session::RuntimeKind::Tern)
+        {
+            self.flush_inbox(key, session, true).await;
+            status = goal();
+        }
+        let why = match status {
             Some(GoalStatus::Paused)
                 if rec.runtime == crate::config::session::RuntimeKind::Tern =>
             {
@@ -729,12 +763,18 @@ impl<R: Runtime> Lanes<R> {
             _ => None,
         };
         let why = why.filter(|_| waiting > 0);
-        if rec.watch.held_back.as_deref() == why {
-            return;
+        let changed = rec.watch.held_back.as_deref() != why;
+        if changed {
+            self.keep_locked(key, |r| r.watch.held_back = why.map(str::to_owned))
+                .await;
         }
-        if let Some(why) = why {
+        drop(turn);
+        if why.is_none() && (changed || waiting > 0) {
+            self.nudge.notify_one();
+        }
+        if changed && let Some(why) = why {
             let next = if rec.runtime == crate::config::session::RuntimeKind::Tern
-                && goal() == Some(GoalStatus::Paused)
+                && status == Some(GoalStatus::Paused)
             {
                 if rec.thread.as_deref().is_some_and(|t| t.starts_with("discord:")) {
                     "The owner can run /work-resume in this work session's Discord thread, or \
@@ -762,8 +802,7 @@ impl<R: Runtime> Lanes<R> {
             )
             .await;
         }
-        let why = why.map(str::to_string);
-        self.keep(&rec.key, |r| r.watch.held_back = why).await;
+        why.map(|_| tokio::time::Instant::now() + BACKSTOP)
     }
 }
 

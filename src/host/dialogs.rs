@@ -373,6 +373,8 @@ impl Dialog {
 
 /// A direct spend request. "Redeem" and "spend" imply consumption; "use" and "apply"
 /// need a specific resource. In particular, a reset by itself is not a usage reset.
+/// Bare "add credits" is an offer, but a destination needs billing context: the
+/// credits can be acknowledgements added to a document.
 fn spend_action(text: &str) -> bool {
     static ACTION: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
@@ -381,12 +383,19 @@ fn spend_action(text: &str) -> bool {
             (?:(?:would\s+you\s+like\s+to|(?:do\s+you\s+)?want\s+to|should\s+(?:i|we)|
                 this\s+will|confirm|yes,)\s+)?
             (?:
+              add\s+credits
+              (?:\s*$|[.!?](?:\s|$)|\s*[(\[—]|\s+(?:now|and|with)\b
+                |\s+(?:to|for|at)\s+
+                  (?:(?:my|your|our|the|this|an?)\s+)?
+                  (?:continue|resume|unlock|enable|keep|pay|more|usage|[$€£¥₩]?\d+
+                    |(?:(?:team|billing|api)\s+)?(?:account|balance|plan|wallet|subscription))\b)
+            | (?:
                 redeem
               | (?:redeem|spend)\s+(?:(?:a|an|one(?:\s+of)?|your|1)\s+)*(?:resets?|coupons?)
               | (?:redeem|use|apply|spend)\s+(?:(?:a|an|one(?:\s+of)?|your|1)\s+)*
                 (?:(?:saved|usage|rate[\s-]limit|5h|5[\s-]hour|weekly)\s+)+(?:resets?|coupons?)
-              | (?:buy|purchase|add|activate|spend)\s+(?:(?:more|your|additional|\d+)\s+)?credits
-              | use\s+(?:more|your|additional|\d+)\s+credits
+              | (?:buy|purchase|activate|spend)\s+(?:(?:more|your|additional|\d+)\s+)?credits
+              | (?:add|use)\s+(?:more|your|additional|\d+)\s+credits
               | (?:enable|turn\s+on|allow|continue\s+with)\s+(?:paid\s+)?(?:overage|extra\s+usage)
               | use\s+paid\s+(?:overage|extra\s+usage)
               | (?:(?:enable|turn\s+on)\s+)?pay[\s-]as[\s-]you[\s-]go
@@ -395,7 +404,8 @@ fn spend_action(text: &str) -> bool {
               | (?:use|apply)\s+(?:(?:a|an|one(?:\s+of)?|your|1)\s+)*coupons?
               | use\s+(?:credits|extra\s+usage|overage)(?:\s+(?:now|to\s+continue))?[\s.!?]*$
             )
-            (?:\s*$|[.!?](?:\s|$)|\s*[(\[—]|\s+(?:now|for|to|and|with|at)\b)",
+            (?:\s*$|[.!?](?:\s|$)|\s*[(\[—]|\s+(?:now|for|to|and|with|at)\b)
+            )",
         )
         .ok()
     });
@@ -1401,6 +1411,9 @@ mod tests {
         let plain = dialog(&fixture_approval());
         assert!(!spend_offer(&plain, &[]));
         assert!(spend_offer(&plain, &["fake write".to_string()]));
+        let attribution = dialog(&json!({"id":"d", "method":"confirm",
+            "title":"Add credits to the README for contributors?"}));
+        assert!(spend_offer(&attribution, &["add credits".to_string()]));
     }
 
     #[test]
@@ -1409,6 +1422,10 @@ mod tests {
             json!({"method":"confirm", "title":"테스트 coverage 보고서를 생성할까요?"}),
             json!({"method":"confirm", "title":"Use reset() to clear the form?"}),
             json!({"method":"confirm", "title":"Use credits to list contributors?"}),
+            json!({"method":"confirm", "title":"Add credits to the README for contributors?"}),
+            json!({"method":"confirm", "message":"Should we add credits for the authors?"}),
+            json!({"method":"select", "title":"What should we edit?",
+                "options":["Add credits to the documentation", "Leave as is"]}),
             json!({"method":"select", "title":"Usage limit reached",
                 "options":["Use reset to clear the form?", "Wait"]}),
             json!({"method":"confirm", "title":"Review saved reset policy?",
@@ -1480,6 +1497,11 @@ mod tests {
             "Buy credits",
             "Purchase 100 credits for $5?",
             "Add credits to continue",
+            "Add credits",
+            "Add credits to your account?",
+            "Add credits for $5?",
+            "Add 100 credits for the team",
+            "Add credits to the README. Buy credits?",
             "ACTIVATE CREDITS",
             "Spend credits now?",
             "Enable extra usage",

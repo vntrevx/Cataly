@@ -78,6 +78,7 @@ qualifies. This grants no authority to the work session.
 - Open bypasses lane/session counts and pressure holds on the owner's word, not identity, placement,
   file ownership or spending checks. Worker-offline queues reauthenticate the citation at start.
   Changed in 0.2.11: the owner's word bypasses the session or worker cap; there is no pressure hold.
+  Refusing an invalid local worktree path before any effect leaves the override available.
 - `lane.ceiling` takes `ceilings: {cost: <higher number or "off">}` and the owner's `message`.
   The new cap and reopen intent are recorded together, then the same conversation is reopened so
   OMP receives its new launch cap. It does not merely resume under the old `--max-cost`.
@@ -269,6 +270,8 @@ qualifies. This grants no authority to the work session.
     paused, the daemon may resume the goal only if no reopen intent or in-doubt input remains. A budget-blocked
     goal is never resumed this way. Tern cannot prove who paused a goal and never automatically resumes it for
     an answer. While a paused or blocked goal keeps messages out, the lead is told once with the reason.
+    Keep an accepted answer pending through a transient resume failure, including after
+    submission. A terminal resume can release pending input without starting another turn first.
     The owner can explicitly resume an idle paused Tern goal in its terminal or with the native
     `/work-resume` command in its watched Discord thread. The command must come from the owner,
     be acknowledged once by Discord, and select exactly one open lane and its same live Tern
@@ -299,7 +302,8 @@ qualifies. This grants no authority to the work session.
 54. On submission, evaluate declared checks. Interrupted proof is not a successful submission.
 55. Failed proof returns to the same session. A declared owner check waits for the owner's decision.
 56. Successful submission needs no objection period. A busy session or undelivered accepted messages
-    postpone closure.
+    postpone closure. A goal's budget stop alone is not activity: require a fresh, settled
+    readback with no work or dialogs pending and never lift the budget stop to close.
 57. An ordinary close never cancels startup or recovery. Before binding it reports busy;
     once the session is live it waits for startup to finish. A lead close
     respects declared checks unless the owner explicitly overrides them. Before running new
@@ -350,7 +354,7 @@ qualifies. This grants no authority to the work session.
     condition and history. Continue (45); send the optional note once, retaining its receipt even if
     unconfirmed. Hub shutdown cancels the active attempt. A restart continues the same episode from
     its recorded step without creating another run or repeating the note. A preflight refusal leaves
-    the original record unchanged.
+    the original record unchanged and cannot cancel another accepted startup or recovery.
 66. After a non-retryable start or identity failure, the lane stays registered in held state with its
     session, run, thread, mailbox, goal and worktree ownership. The reason is reported for inspection.
     A failed resume never removes a record or a worktree. Removed worktrees are not recreated.

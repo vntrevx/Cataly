@@ -220,12 +220,25 @@ fn english_request(text: &str) -> bool {
     } else if !take(&actions) {
         return false;
     }
-    take(&["the", "my", "your"]);
-    take(&["proposed"]);
-    if !take(&["guidance"]) {
-        return false;
+    // The same edits can be named on either side of "guidance". In the
+    // reverse order require the link to guidance, not just a request for edits.
+    let determiners = ["the", "my", "your"];
+    let edits = ["edits", "changes", "updates", "revisions"];
+    take(&determiners);
+    take(&["proposed", "suggested", "draft"]);
+    if take(&["guidance"]) {
+        if !take(&edits) {
+            take(&["proposal", "draft"]);
+        }
+    } else {
+        if !(take(&edits) && take(&["to"])) {
+            return false;
+        }
+        take(&determiners);
+        if !take(&["guidance"]) {
+            return false;
+        }
     }
-    take(&["edits", "changes", "proposal"]);
     take(&["right"]);
     let here = take(&["here"])
         || (take(&["in"]) && take(&["this"]) && take(&["room", "channel", "thread", "chat"]));
@@ -246,12 +259,19 @@ fn korean_request(text: &str) -> bool {
             return Some(after(rest, &["에서", "에", "서"]).unwrap_or(rest));
         }
         let place = after(text, &["이"])?;
-        let particle = after(place, &["방", "채널", "스레드"])?;
+        let particle = after(place, &["방", "채널", "스레드", "채팅방", "대화방"])?;
         after(particle, &["에서", "에"])
     }
     fn guidance(text: &str) -> Option<&str> {
+        let text = after(text, &["내", "제"]).unwrap_or(text);
         let rest = after(text, &["지침"])?;
-        let rest = after(rest, &["내용", "수정안", "변경안"]).unwrap_or(rest);
+        // Keep 안 attached in 변경안 and 수정안: a separate 안 can negate the verb.
+        let rest = after(rest, &["내용", "초안", "수정안", "변경안"])
+            .or_else(|| {
+                after(rest, &["수정", "변경"]).and_then(|s| after(s, &["사항", "내용", "내역"]))
+            })
+            .unwrap_or(rest);
+        let rest = after(rest, &["들"]).unwrap_or(rest);
         Some(after(rest, &["을"]).unwrap_or(rest))
     }
 
@@ -530,6 +550,9 @@ mod tests {
             "Would you mind posting the proposed guidance edits in this channel, please?",
             "Would you be able to show me the guidance proposal in this chat?",
             "Can you kindly review the guidance here?",
+            "Please show the proposed changes to my guidance here",
+            "Would you mind sharing the suggested edits to the guidance in this room?",
+            "Could you show me the draft guidance revisions right here, please?",
             "여기서 지침 보여줘",
             "여기서 지침 보여주세요",
             "지침을 여기에 좀 보여 줄래요?",
@@ -538,6 +561,9 @@ mod tests {
             "이 채널에 지침 변경안을 올려주실 수 있을까요?",
             "지침 수정안 여기서 한번 보여줄 수 있어?",
             "지침 내용을 이 방에 좀 한 번 공유해 주시겠어요?",
+            "이 채널에 지침 변경 사항을 올려 주세요.",
+            "제 지침 수정사항들을 여기서 보여 주실 수 있나요?",
+            "이 채팅방에서 지침 변경 내용을 검토해 주세요.",
         ] {
             request.text = text.into();
             assert!(display_request(&request, DAY_MS, DAY_MS), "{text}");
@@ -557,6 +583,12 @@ mod tests {
             "Could you please edit the guidance here?",
             "Could you please share the changes here?",
             "Could you please share the guidance?",
+            "Please show the proposed changes to my guidance",
+            "Please show the proposed changes to my guidance here if approved",
+            "Please do not show the proposed changes to my guidance here",
+            "Please show the proposed changes to my guidance in another room",
+            "Please show the changes to my guidance here and apply them",
+            "“Please show the proposed changes to my guidance here”",
             "Could you please share the guidance\u{2028}here?",
             "‘show guidance here’",
             "`show guidance here`",
@@ -573,6 +605,12 @@ mod tests {
             "지침 수정안 여기서 한번 적용해 주세요",
             "이 채널에 변경안을 올려주실 수 있을까요?",
             "지침 수정안을 한번 보여줄 수 있어?",
+            "이 채널에 지침 변경 안 올려 주세요.",
+            "이 채널에 지침 변경 사항을 안 올려 주세요.",
+            "이 채널에 지침 변경 사항을 올리지 말아 주세요.",
+            "지침 변경 사항을 올려 주세요.",
+            "이 채널에 지침 변경 사항을 올려 주세요, 괜찮으면.",
+            "이 채널에 지침 변경 사항을 적용해 주세요.",
             "approve guidance 1234 1",
         ] {
             request.text = text.into();

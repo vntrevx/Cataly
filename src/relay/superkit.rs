@@ -22,7 +22,14 @@ impl Command {
                 .strip_prefix("/superkit@")
                 .zip(bot_name)
                 .is_some_and(|(to, bot)| to.eq_ignore_ascii_case(bot));
-        addressed.then(|| Self::arguments(args))
+        if !addressed {
+            return None;
+        }
+        // Only a standalone control bypasses the conversation.
+        match Self::arguments(args) {
+            Self::Help if !args.trim().is_empty() => None,
+            command => Some(command),
+        }
     }
 
     pub(super) fn arguments(text: &str) -> Self {
@@ -58,7 +65,7 @@ impl Command {
     }
 
     /// Only a status request reads the policy. A change acknowledges its own committed value.
-    pub(super) async fn notice(
+    pub(crate) async fn notice(
         self,
         store: &Store,
         language: Language,

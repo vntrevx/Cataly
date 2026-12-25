@@ -181,6 +181,91 @@ fn a_lane_waiting_for_a_lease_does_not_block_other_lanes() {
 }
 
 #[test]
+fn overlapping_reopens_leave_the_accepted_run_and_note_to_its_retry() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    open(&hub, "again", &json!({}));
+    let before = record(&hub, "again");
+    lane(&hub, "stop", &json!({"key":"again"})).unwrap();
+
+    let id = &before["session_id"];
+    let unknown = format!(r#"{{"held":[],"unknown":[{id}]}}"#);
+    hub.fixture("omp", "lease.json", Some(&unknown));
+    hub.fixture("omp", "slow-resume.used", Some(""));
+    hub.fixture("omp", "hold-retry-lease", id.as_str());
+    let first = reopen::reopen_in_background(&hub, "again", "ACCEPTED-NOTE");
+    let refuse_contender = || {
+        hub.until(WAIT, || {
+            data(&hub).join("rechecking-lease").exists().then_some(())
+        });
+        let pending = stored_record(&hub, "again");
+        let reply = lane(&hub, "reopen", &json!({"key":"again","note":"OTHER-NOTE"})).unwrap();
+        assert!(reply.as_str().unwrap().contains("busy"), "{reply}");
+        assert_eq!(stored_record(&hub, "again"), pending);
+        pending["pending_reopen"].clone()
+    };
+    let accepted = refuse_contender();
+    assert_eq!(accepted["note"], "ACCEPTED-NOTE");
+
+    // Let the first attempt defer, then contend with the pass rather than the requester.
+    hub.fixture("omp", "rechecking-lease", None);
+    hub.fixture("omp", "hold-retry-lease", None);
+    first.set_read_timeout(Some(WAIT)).unwrap();
+    let mut line = String::new();
+    BufReader::new(first).read_line(&mut line).unwrap();
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert!(
+        reply["ok"].as_str().unwrap().starts_with("recovering:"),
+        "{reply}"
+    );
+    hub.fixture("omp", "hold-retry-lease", id.as_str());
+    assert_eq!(refuse_contender(), accepted);
+
+    hub.fixture("omp", "lease.json", None);
+    hub.fixture("omp", "hold-retry-lease", None);
+    let after = hub.until(WAIT, || {
+        let rec = record(&hub, "again");
+        (rec["live"] == true
+            && rec["state"] == "running"
+            && stored_record(&hub, "again")["pending_reopen"].is_null())
+        .then_some(rec)
+    });
+    assert_recovery_identity(&before, &after);
+    assert_eq!(after["run_id"], accepted["step"]["starting"]["run_id"]);
+    assert_eq!(reopen::reopen_count(&hub, "again"), 1);
+    assert_eq!(reopen::prompt_count(&hub, "ACCEPTED-NOTE"), 1);
+    assert_eq!(reopen::prompt_count(&hub, "OTHER-NOTE"), 0);
+    let pids = std::fs::read_to_string(data(&hub).join("resume-pids")).unwrap();
+    assert_eq!(pids.lines().count(), 1);
+    hub.stop();
+}
+
+#[test]
+fn a_refused_reopen_does_not_cancel_a_fresh_start() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    hub.fixture("omp", "slow-start", Some(""));
+    let mut opening = UnixStream::connect(hub.socket()).unwrap();
+    opening.set_write_timeout(Some(WAIT)).unwrap();
+    writeln!(
+        opening,
+        "{}",
+        json!({"v":1,"id":1,"method":"lane","params":{
+            "op":"open","key":"fresh","title":"Fresh work","brief":"Start fresh."
+        }})
+    )
+    .unwrap();
+    hub.until(WAIT, || {
+        data(&hub).join("slow-start.used").exists().then_some(())
+    });
+    let pending = stored_record(&hub, "fresh");
+    let reply = lane(&hub, "reopen", &json!({"key":"fresh"})).unwrap();
+    assert!(reply.as_str().unwrap().contains("busy"), "{reply}");
+    assert_eq!(stored_record(&hub, "fresh"), pending);
+    hub.stop();
+}
+
+#[test]
 fn an_ordinary_close_leaves_pending_recovery_free_to_finish() {
     let (mut hub, _) = lane_hub("");
     start(&mut hub);

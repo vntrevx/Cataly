@@ -885,7 +885,8 @@ async fn relay_status(
     caller: &Authority,
 ) -> Result<Value, Failure> {
     let since = crate::sys::now_ms() - crate::store::relay::OWED_WINDOW_MS;
-    let (counts, positions, owed, held, outstanding) = hub
+    let show_conflicts = relay == "discord" && *caller == Authority::Owner;
+    let (counts, positions, owed, held, outstanding, conflicts) = hub
         .store
         .read(move |s| {
             let positions = s.positions(relay)?;
@@ -899,13 +900,20 @@ async fn relay_status(
                     });
                 }
             }
+            // Count every obligation. Only the recent body list has a time cutoff.
+            let counts = s.relay_counts(relay, i64::MIN)?;
+            let conflicts = if show_conflicts && counts.queued > 0 {
+                s.discord_thread_conflicts()?
+            } else {
+                Vec::new()
+            };
             Ok((
-                // Count every obligation. Only the recent body list has a time cutoff.
-                s.relay_counts(relay, i64::MIN)?,
+                counts,
                 positions,
                 s.owed(relay, since)?,
                 held,
                 s.relay_waits(Some(relay))?,
+                conflicts,
             ))
         })
         .await
@@ -937,7 +945,7 @@ async fn relay_status(
         .receive_lag
         .summary()
         .map(proto::LatencySummary::from);
-    ok(&serde_json::json!({
+    let mut status = serde_json::json!({
         "health": health,
         "healthy": healthy,
         "replies_pending": replies_pending,
@@ -947,7 +955,24 @@ async fn relay_status(
         "rooms": rooms,
         "owed": open,
         "receive_lag": lag,
-    }))
+    });
+    if show_conflicts && let Some(fields) = status.as_object_mut() {
+        let waiting = conflicts
+                .into_iter()
+                .filter(|(head, _)| hub.lanes.cached_cataly_takes(&head.room) == Some(false))
+                .map(|(head, claimants)| {
+                    serde_json::json!({
+                        "room": head.room,
+                        "message": head.message,
+                        "claimants": claimants,
+                        "reason": "Multiple work sessions claim this thread",
+                        "next": "Leave one claimant open or set work_threads = \"cataly\" and reload the config. Queued messages resume automatically.",
+                    })
+                })
+                .collect();
+        fields.insert("thread_conflicts".into(), Value::Array(waiting));
+    }
+    Ok(status)
 }
 
 /// `slack.upload`: one file into a conversation (SLACK req. 47); its file ID.

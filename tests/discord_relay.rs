@@ -3930,6 +3930,45 @@ fn expect_question_answer(hub: &TestHub, mut expected: Value) {
 }
 
 #[test]
+fn discord_superkit_is_a_question_answer_only_on_an_explicit_reply() {
+    let fake = FakeDiscord::start();
+    let (mut hub, qid) = open_question(
+        &fake,
+        json!({"method": "ask", "questions": [{"id": "q1", "question": "Which command?",
+            "options": [{"label": "/superkit off"}, {"label": "/superkit on"}]}]}),
+    );
+    // Different send times so ordering alone cannot fence a misrouted change.
+    let base = id_now(1);
+    let standalone = base - (1 << 22);
+    fake.say(FakeDiscord::message(CH, standalone, OWNER, "/superkit off"));
+    let off = bot_reply(&fake, standalone);
+    assert!(off.contains("Superkit"), "{off}");
+
+    let discussion = "/superkit on 이 무슨 뜻이야? 설정은 건드리지 마";
+    fake.say(FakeDiscord::message(CH, base + 1, OWNER, discussion));
+    waiting_request(&hub, &fake, base + 1);
+
+    fake.say(reply_to(base + 2, &qid, "/superkit on"));
+    expect_question_answer(
+        &hub,
+        json!({"answers":[{"id":"q1","selectedOptions":["/superkit on"]}]}),
+    );
+    fake.say(FakeDiscord::message(
+        CH,
+        base + 3,
+        OWNER,
+        "/superkit status",
+    ));
+    assert_eq!(bot_reply(&fake, base + 3), off);
+    let forwarded = hub.until(WAIT, || {
+        let forwarded = requests(&hub);
+        (!forwarded.is_empty()).then_some(forwarded)
+    });
+    assert!(matches!(forwarded.as_slice(), [prompt] if prompt.contains(discussion)));
+    assert!(hub.stop().success());
+}
+
+#[test]
 fn free_text_requires_a_reply_to_the_question() {
     for (dialog, expected) in [
         (
@@ -3978,7 +4017,12 @@ fn replies_with_files_reach_the_lead_instead_of_answering_the_card() {
         json!({"method": "ask", "questions": [{"id": "q1", "question": "Pick a color", "options": [{"label": "Red"}, {"label": "Blue"}]}]}),
     );
     let base = qid.parse::<u64>().unwrap();
-    for (id, text, name) in [(base + 1, "", "log.txt"), (base + 2, "Red", "shot.png")] {
+    let report = "/usage-reset shows wrong count; investigate screenshot";
+    for (id, text, name) in [
+        (base + 1, "", "log.txt"),
+        (base + 2, "Red", "shot.png"),
+        (base + 3, report, "resets.png"),
+    ] {
         let mut message = reply_to(id, &qid, text);
         message["attachments"] = json!([{
             "filename": name, "size": 42, "url": format!("https://cdn/{name}")
@@ -3986,20 +4030,24 @@ fn replies_with_files_reach_the_lead_instead_of_answering_the_card() {
         fake.say(message);
         waiting_request(&hub, &fake, id);
     }
-    fake.say(reply_to(base + 3, &qid, "2"));
+    fake.say(reply_to(base + 4, &qid, "2"));
     expect_question_answer(
         &hub,
         json!({"answers":[{"id":"q1","selectedOptions":["Blue"]}]}),
     );
     let forwarded = hub.until(WAIT, || {
         let forwarded = requests(&hub).join("\n");
-        (forwarded.contains("log.txt") && forwarded.contains("shot.png")).then_some(forwarded)
+        (forwarded.contains("log.txt")
+            && forwarded.contains("shot.png")
+            && forwarded.contains(report))
+        .then_some(forwarded)
     });
     assert_eq!(
         forwarded.matches("[file] attachment").count(),
-        2,
+        3,
         "{forwarded}"
     );
+    assert!(forwarded.contains("https://cdn/resets.png"), "{forwarded}");
     assert!(forwarded.contains("https://cdn/log.txt"), "{forwarded}");
     assert!(forwarded.contains("https://cdn/shot.png"), "{forwarded}");
     assert!(forwarded.contains("> Red"), "{forwarded}");
@@ -7802,6 +7850,10 @@ fn discord_usage_reset_text_checks_inventory_and_spends_once_without_a_model() {
     ));
     let inventory = ask(7, "/usage-reset");
     assert!(inventory.contains("openai-codex/1") && inventory.contains("openai-codex/2"));
+    fake.say(reply_to(base + 8, &(base + 7).to_string(), command));
+    let refused = bot_reply(&fake, base + 8);
+    assert_reset_notice(&refused);
+    assert!(refused.contains("No reset"), "{refused}");
     assert!(hub.stop().success());
     assert_eq!(
         std::fs::read_to_string(log).unwrap(),
@@ -7860,8 +7912,8 @@ fn discord_superkit_supports_watched_text_and_native_owner_interactions() {
     assert!(bot_reply(&fake, off).contains("Superkit is off"));
     assert_eq!(setting(), "off");
     let stranger = say(1, OTHER, "/superkit on");
-    let invalid = say(2, OWNER, "/superkit invalid");
-    assert_eq!(bot_reply(&fake, invalid), "Usage: /superkit on|off|status");
+    let help = say(2, OWNER, "/superkit");
+    assert_eq!(bot_reply(&fake, help), "Usage: /superkit on|off|status");
     assert_eq!(setting(), "off");
     assert!(
         fake.creates()

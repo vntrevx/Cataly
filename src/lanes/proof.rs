@@ -299,10 +299,9 @@ impl<R: Runtime> Lanes<R> {
     pub(super) async fn ready_to_close(&self, rec: &Record) -> bool {
         rec.lost.is_none()
             && self.undelivered(&rec.key).await == 0
-            && self.session(&rec.key).is_some_and(|s| {
-                let snap = s.snapshot();
-                snap.settled_idle() && snap.dialogs.is_empty()
-            })
+            && self
+                .session(&rec.key)
+                .is_some_and(|s| s.snapshot().idle_for_close())
     }
 
     pub(super) fn start_proof(self: &std::sync::Arc<Self>, rec: &Record) {
@@ -801,6 +800,78 @@ mod tests {
     use super::*;
     use crate::lanes::record::{OpenInput, validate};
     use crate::relay::discord::Snowflake;
+
+    #[tokio::test]
+    async fn a_budget_blocked_lane_closes_only_after_omp_settles() {
+        use crate::host::Status;
+        use crate::host::testing::{Fake, spec};
+        use crate::lanes::checks::Signal;
+
+        for submitted in [false, true] {
+            let (store, _writer, dir) = crate::store::tests::open_temp("lane-budget-close");
+            let (lanes, mut rec) = super::super::tests::registration_lane(store, &dir).await;
+            let fake = Fake::start();
+            let (session, _) = fake.bind(spec("handle", None)).await.unwrap();
+            rec.session_id = Some(fake.session_id());
+            rec.checks.clear();
+            if submitted {
+                rec.checks.push(Signal::Owner {
+                    text: "Review the result".into(),
+                });
+            }
+            let (_, rev) = lanes.load(&rec.key).await.unwrap();
+            lanes.save(&rec, Some(rev), None).await.unwrap();
+            lanes.live_map().insert(rec.key.clone(), session.clone());
+
+            fake.set(|s| {
+                s.goal = Some(omp_rpc::GoalStatus::BudgetLimited.as_str());
+                s.streaming = true;
+            });
+            session.refresh().await.unwrap();
+            assert_eq!(session.snapshot().status, Status::Blocked);
+            let close = || lanes.close(&rec.key, "done", None);
+            let refusal = close().await.unwrap_err();
+            let reason = if submitted {
+                "the owner confirms"
+            } else {
+                "busy"
+            };
+            assert!(refusal.contains(reason), "{refusal}");
+
+            fake.set(|s| {
+                s.streaming = false;
+                s.awaiting = true;
+            });
+            session.refresh().await.unwrap();
+            if submitted {
+                lanes.submit(&rec.key, None, None).await.unwrap();
+                Box::pin(lanes.advance_submission(&rec.key)).await.unwrap();
+                let (mut pending, _) = lanes.load(&rec.key).await.unwrap();
+                let id = &pending.submission().unwrap().id;
+                lanes.answer_proof(&rec.key, id, true).await.unwrap();
+                Box::pin(lanes.advance_submission(&rec.key)).await.unwrap();
+                let (waiting, _) = lanes.load(&rec.key).await.unwrap();
+                assert!(matches!(waiting.standing(), Standing::Ready(_)));
+            } else {
+                assert!(close().await.unwrap_err().contains("busy"));
+            }
+
+            fake.set(|s| s.awaiting = false);
+            session.refresh().await.unwrap();
+            let settled = session.snapshot();
+            assert_eq!(settled.status, Status::Blocked);
+            assert!(!settled.takes_input());
+            if submitted {
+                Box::pin(lanes.advance_submission(&rec.key)).await.unwrap();
+            } else {
+                close().await.unwrap();
+            }
+            let (closed, _) = lanes.load(&rec.key).await.unwrap();
+            assert_eq!(closed.state, State::Closed);
+            assert_eq!(closed.outcome.as_deref(), Some("completed"));
+            assert_eq!(fake.seen("goal"), [] as [serde_json::Value; 0]);
+        }
+    }
 
     #[test]
     fn unchecked_submission_shares_the_note_without_claiming_a_pass() {

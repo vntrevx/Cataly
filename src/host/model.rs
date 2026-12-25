@@ -351,11 +351,27 @@ impl<'a> ModelState<'a> {
         })
     }
 
-    /// Compatibility for a startup or lane pin which has no canonical proof yet.
+    /// Until startup proof arrives the record still holds the whole selector. A matching
+    /// base must also satisfy its effort; a literal ID inherits no such requirement.
+    pub(crate) fn legacy_pin<'s>(
+        self,
+        selector: &'s str,
+        explicit: Option<&'s str>,
+    ) -> (bool, Option<&'s str>) {
+        let effort = self.model.and_then(|model| {
+            selector_effort(selector, self.upstream, &|base| same_model(base, model))
+        });
+        let level = explicit.or_else(|| match effort {
+            Some(matched) => matched.level(),
+            // A different model cannot disambiguate a selector. Keep the effort
+            // constraint on any reported fallback until the bridge proves the pin.
+            None => thinking_suffix(selector).map(|(_, level)| level),
+        });
+        (effort.is_some(), level)
+    }
+
     pub(crate) fn matches_legacy_selector(self, selector: &str) -> bool {
-        self.model.is_some_and(|model| {
-            selector_effort(selector, self.upstream, &|base| same_model(base, model)).is_some()
-        })
+        self.legacy_pin(selector, None).0
     }
 }
 
@@ -859,6 +875,27 @@ mod tests {
         assert!(matches!(newer, Proof::Unverified(_)), "{newer:?}");
         assert!(Proof::from_reply(&json!({ "refused": "not current" })).is_err());
         assert!(!accepts("OMP switched transcripts"));
+    }
+
+    #[test]
+    fn legacy_pins_require_effort_only_after_matching_the_literal_id() {
+        let literal = live(Some("p/base:high"), "low");
+        assert_eq!(literal.legacy_pin("p/base:high", None), (true, None));
+        assert_eq!(
+            literal.legacy_pin("p/base:high:medium", None),
+            (true, Some("medium"))
+        );
+        let base = live(Some("p/base"), "low");
+        assert_eq!(base.legacy_pin("p/base:high", None), (true, Some("high")));
+        assert_eq!(
+            base.legacy_pin("p/base:high", Some("low")),
+            (true, Some("low"))
+        );
+        let fallback = live(Some("p/backup"), "low");
+        assert_eq!(
+            fallback.legacy_pin("p/base:high", None),
+            (false, Some("high"))
+        );
     }
 
     #[test]

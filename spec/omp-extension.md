@@ -297,6 +297,8 @@ logic can move to Rust, leaving the extension as a forwarder.
 39. A different conversation, model, route, effort, mode or fallback cannot reuse the grant.
     The daemon decides again; a refusal or unavailable required decision stops the turn.
     Tern always requires the decision. A category assignment still rejects a fallback.
+    An advisory model warning on ordinary headless work cannot delay an allowed decision
+    while Discord confirms the post.
 40. The launch readback and confirmation of a requested model switch remain mandatory.
     Neither a local match nor a reported fallback changes the saved selection.
 

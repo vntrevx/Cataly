@@ -889,8 +889,8 @@ fn thread_switch_model(tag: String) -> FakeModel {
     })
 }
 
-/// The provider scripts the tool call for one Discord envelope, not an interpretation of Korean.
-/// OMP must return the queued result on the old model and bring the same history to the new one.
+/// The loopback provider scripts the calls, not an interpretation of Korean. One authenticated
+/// message must support both the report and the corrected switch without losing the calculation.
 #[test]
 fn stock_lane_switches_its_own_model_on_a_direct_owner_thread_request() {
     use support::discord::FakeDiscord;
@@ -899,13 +899,16 @@ fn stock_lane_switches_its_own_model_on_a_direct_owner_thread_request() {
     const THREAD: &str = "800000000000000001";
     const ID: u64 = 950_000_000_000_000_001;
     const KEY: &str = "thread-switch";
+    const BRIEF: &str = "Keep working on the calculation of 347 times 29.";
     if !enabled() {
         return;
     }
     let fake = FakeDiscord::start();
     fake.channel(CHANNEL, 0, None);
     fake.thread(THREAD, CHANNEL);
-    let model = thread_switch_model(format!("[discord {THREAD}/{ID}]"));
+    let tag = format!("[discord {THREAD}/{ID}]");
+    let origin = format!("{tag} request from the owner (authenticated)");
+    let model = thread_switch_model(tag);
     let mut l = Lanes::with_provider(
         "",
         "[lead]\nmodel = \"fake/primary\"\ncwd = \"{work}\"\n",
@@ -925,7 +928,7 @@ fn stock_lane_switches_its_own_model_on_a_direct_owner_thread_request() {
     l.lane(
         "open",
         &json!({
-            "key": KEY, "title":"Thread switch", "brief":"Keep working on the calculation.",
+            "key": KEY, "title":"Thread switch", "brief":BRIEF,
             "thread":format!("discord:{THREAD}"),
             "checks":[{"kind":"command","argv":["true"]}]
         }),
@@ -933,7 +936,8 @@ fn stock_lane_switches_its_own_model_on_a_direct_owner_thread_request() {
     .unwrap();
     wait_for_idle_lane(&l, KEY);
     let before = work_status(&l, KEY);
-    let request = "이 작업은 유지하고 다음 턴부터 fake/secondary로 바꿔 줘.";
+    let request = "다음 턴부터 fake/second-test로 바꿔 줘. 아니, fake/second-test 말고 fake/secondary로. \
+                   바꾸기 전에 그 모델을 찾았는지 먼저 보고하고, 하던 계산은 그대로 이어 가 줘.";
     fake.say(FakeDiscord::message(THREAD, ID, OWNER, request));
     // Neither miss nor a progress report with the same citation spends the owner's request.
     let replies = l.hub.until(WAIT, || {
@@ -942,8 +946,13 @@ fn stock_lane_switches_its_own_model_on_a_direct_owner_thread_request() {
             let Some(tail) = body["messages"].as_array().and_then(|m| m.last()) else {
                 continue;
             };
-            if tail["role"] == "tool" && latest(&body, "user").contains(request) {
-                assert_eq!(body["model"], "primary");
+            let user = latest(&body, "user");
+            if !user.contains(&origin) {
+                continue;
+            }
+            assert!(user.contains(request), "{user}");
+            assert_eq!(body["model"], "primary");
+            if tail["role"] == "tool" {
                 replies.push(content(tail));
             }
         }
@@ -955,6 +964,7 @@ fn stock_lane_switches_its_own_model_on_a_direct_owner_thread_request() {
     assert!(replies[1].contains("model not found"), "{replies:?}");
     assert_model_choices(&replies[2], KEY, &before, &["fake/secondary"]);
     let reports = l.lane("reports", &json!({"key":KEY})).unwrap();
+    assert_eq!(reports.as_array().unwrap().len(), 1, "{reports}");
     assert_eq!(reports[0]["text"], "Found fake/secondary.", "{replies:?}");
     assert!(replies[4].contains("queued"), "{replies:?}");
     let after = l.hub.until(WAIT, || {
@@ -974,8 +984,10 @@ fn stock_lane_switches_its_own_model_on_a_direct_owner_thread_request() {
             .find(|body| latest(body, "user").contains(follow_up))
     });
     assert_eq!(next["model"], "secondary");
+    assert!(carries(&next, BRIEF));
     assert!(carries(&next, request));
     wait_for_idle_lane(&l, KEY);
+    assert!(l.model.seen().iter().all(|id| id != "second-test"));
     let roster = json!({"op":"work.subagents", "key":KEY});
     assert_eq!(lead_call(&l, &roster).trim(), "[]");
     assert!(l.hub.stop().success());

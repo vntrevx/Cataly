@@ -321,6 +321,23 @@ fn relay_lines(relay: &str, v: &Value) -> Vec<String> {
         text(c, "owed_open")
     ));
     lines.extend(wait_lines(v));
+    for conflict in v["thread_conflicts"].as_array().into_iter().flatten() {
+        let keys = conflict["claimants"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(clean_line)
+            .collect::<Vec<_>>();
+        lines.push(format!(
+            "waiting  {relay}:{}/{}: {}: {}. {}",
+            text(conflict, "room"),
+            text(conflict, "message"),
+            text(conflict, "reason"),
+            keys.join(", "),
+            text(conflict, "next")
+        ));
+    }
     for held in v
         .get("held")
         .and_then(Value::as_array)

@@ -560,6 +560,7 @@ impl Port {
                 Some(true) if st.turn.awaiting && st.async_pending == Some(true) => {
                     Activity::Awaiting
                 }
+                Some(true) if st.async_pending == Some(false) => Activity::Settled,
                 _ => Activity::Other,
             },
             background_pending: st.turn.background(),
@@ -854,7 +855,9 @@ impl Port {
         st.last_rx = Some(Instant::now());
         match kind {
             "snapshot" => {
-                if text_of(params, "session").is_some_and(|id| st.current_id() != Some(id)) {
+                if (params.get("session").is_some() || params.get("goal").is_some())
+                    && text_of(params, "session") != st.current_id()
+                {
                     return;
                 }
                 Self::read_facts(&mut st, params);
@@ -891,7 +894,15 @@ impl Port {
                 self.close_dialog(&mut st, text_of(params, "call").unwrap_or(kind));
             }
             "goal_updated" => {
-                st.goal = dialogs::goal_mode(params);
+                // A waiting inbox may flush on this snapshot alone. A stale or
+                // unreadable update is not evidence that a pause has ended.
+                if text_of(params, "session") != st.current_id() {
+                    return;
+                }
+                let Some(goal) = dialogs::goal_mode(params) else {
+                    return;
+                };
+                st.goal = Some(goal);
             }
             "session_switch" | "session_branch" | "session_tree" | "session_current" => {
                 if let (Some(id), Some(file)) =

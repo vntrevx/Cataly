@@ -2074,6 +2074,12 @@ impl<T: Runtime> Intake<T> {
             self.pipeline.taken(row).await?;
             return Ok(Step::Done);
         }
+        // Only a reply not taken by a card can still be a Superkit command.
+        if inbound.reply_to.is_some()
+            && let Some(step) = self.pipeline.superkit(row, &inbound).await?
+        {
+            return Ok(step);
+        }
         // A configured work session can claim any snowflake. Only Discord's watch
         // scope can attest that it really names a thread, including a listed one.
         let source =

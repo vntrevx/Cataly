@@ -38,8 +38,12 @@ The ops panel and `cataly status [area]` show the same state. Areas are `hub` (t
 Use `cataly status work [key] --all` to include closed sessions, and `--json` for structured data.
 `cataly health` diagnoses problems; `cataly status --install` checks the installation.
 With Discord intake configured, `cataly status` shows its health separately from the hub.
-`cataly status discord` shows the live channel count, queue and last error. A connected
-Gateway alone does not mean messages are being handled. If no watched channel is readable,
+`cataly status discord` shows the live channel count, queue and last error. When several
+work sessions claim a thread, `thread_conflicts` in JSON names the sessions and the first
+message waiting for a recipient. Closing a competing session or assigning `work_threads`
+to `cataly` lets delivery resume in order. This is not a failed hand-off: no release or
+resend is needed. A connected Gateway alone does not mean messages are being handled.
+If no watched channel is readable,
 check that `channels` lists the channels themselves, not their category IDs, and that the
 bot has View Channel and Read Message History. Forums and media channels need `follow_threads`.
 Cataly retries inaccessible channels automatically, also on reconnect, even without scheduled
@@ -453,7 +457,8 @@ Only the configured owner can use this command. To spend **one** saved reset, gi
 listed account and the explicit count `1`. For example, `/usage-reset openai-codex/2 1`
 uses one reset for that account. In the Discord picker set `account` and `count` instead.
 Omitting the count, using `active`, or selecting an unavailable account does not spend one.
-Use an original, recent message, not an edit, forward or quoted example.
+Use an original, recent, standalone message, not an edit, forward or quoted example.
+A screenshot with a caption reporting a problem with `/usage-reset` is not a spend request.
 
 Telegram also accepts `/usage_reset@your_bot`. In Slack address the bot in an admitted
 conversation, or configure `/usage-reset` as a slash command on the app with the `commands`
@@ -478,14 +483,18 @@ frontend references and data, including model-readable instructions, are trusted
 publisher content covered by the ZIP digest; Cataly does not independently reproduce them.
 A failed verification does not replace the last verified version.
 
-Send `/superkit on` or `/superkit off` in a watched Discord room or an admitted Telegram
-conversation. Discord offers the command in its command picker when the app takes interactions on
+Ask Cataly to turn managed Superkit on or off, or to check its status. No command is required.
+To change it without a model turn, send `/superkit on` or `/superkit off` in a watched Discord
+room or an admitted Telegram conversation. Discord offers the command in its command picker when the app takes interactions on
 the Gateway. Telegram also accepts `/superkit@your_bot on`. In Slack, mention the bot with
 `/superkit on` or `/superkit off` in an admitted conversation. For a native Slack slash command,
 configure `/superkit` on the Slack app, grant the `commands` bot scope, and reinstall the app in
-the workspace. `/superkit status` shows the current policy without changing it. Only the
-configured owner can change the setting. Asking the lead in prose, even in an otherwise
-trusted room, no longer changes it.
+the workspace. `/superkit status` shows the current policy without changing it.
+
+Only the configured owner can change the setting. A text command must stand alone.
+Additional words go to the conversation, so you can ask what a command means.
+A text reply to a Discord question card can include `/superkit on` as the answer
+without changing the setting.
 
 Managed Superkit is off until the owner enables it. Upgrading an unchanged installation does
 not contact GitHub for Superkit or load a cached copy. An explicit on or off choice survives
@@ -704,7 +713,7 @@ it suggests, without quoting your files. If a scheduled review finds nothing to 
 nothing. A timer never authorizes posting the file text or changing anything.
 
 To see the exact edits, ask explicitly in the room where it is safe to show them, for example
-`Please show guidance here` or `이 채널에 지침 변경안을 올려주실 수 있을까요?`. Use a new message of your own,
+`Please show the proposed changes to my guidance here` or `이 채널에 지침 변경 사항을 올려 주세요.` Use a new message of your own,
 not a quote or a forwarded example. Permission to show the proposals expires after 24 hours.
 Cataly explains what would change and why. Asking to see a proposal never approves it.
 
@@ -756,8 +765,9 @@ ends watches for a request and the repeat in its room. For scheduled tasks use `
 
 ## `[fallback]` (moving to OMP)
 
-Hosted sessions stop on usage limits instead of switching models. For other errors OMP
-uses your configured fallback chain. `any` is restricted to `except-usage-limit`;
+Hosted sessions stop on provider usage limits instead of switching models. A context
+length or disk quota error does not suspend automatic notifications as a billing limit.
+For other errors OMP uses your configured fallback chain. `any` is restricted to `except-usage-limit`;
 `usage-limit` alone leaves no eligible fallback. A disabled fallback stays disabled.
 
 The legacy `[fallback]` section still supplies the hosted chain, subject to the same
@@ -870,6 +880,9 @@ topic = 1
 
 Cataly takes part as the Slack app's bot user, which sees only conversations it is in. Intake runs
 when `owner` is set. Only your messages, and those of members in `allow`, are taken.
+In a channel, mention the bot or reply in a thread it has joined. If you reply while
+Slack is still confirming the bot's first post, Cataly waits for the thread record
+or lets Slack redeliver rather than acknowledging and discarding the reply.
 
 | Key | Type | Default | Allowed | What it does | Setup |
 |---|---|---|---|---|---|
@@ -1186,11 +1199,16 @@ uses no launch slot, and you can stop it. The same rule applies after an update 
 again during recovery. If the conversation cannot be verified or the previous process might
 still be writing to it, Cataly keeps the conversation, messages and worktrees and reports the
 reason for the hold. An explicit `work.reopen` answers `resumed`, `recovering` (the final result
-follows in the work session's thread), or `held`.
+follows in the work session's thread), or `held`. A conflicting reopen does not
+cancel an accepted attempt or replace its note. A goal stopped by its budget can
+close once OMP has settled and all required checks and messages are complete.
+Closing does not resume the goal or authorize further model work.
 
 On your own message, Cataly can close despite failed checks, open past the
 session or worker cap, or restart a live work session now.
 These overrides cite your admitted message, not forwarded text, and do not ask you again.
+If the local worktree path is already taken, Cataly can correct it and retry with
+the same permission before creating anything.
 
 Closing a work session removes a worktree only when nothing in it would be lost. A worktree with
 uncommitted or untracked changes, commits on no remote, or ignored files (build caches and other
@@ -1578,6 +1596,9 @@ high.” Cataly checks the model list in that live session, including sessions o
 Discord category or the hub's default provider. A short name must identify a single choice; if
 it matches several, Cataly asks which one without stopping the turn. You can ask what is available
 without changing anything. An exact `provider/id` needs no list lookup.
+When opening a session, a literal catalog ID ending in `:high` takes precedence over
+interpreting `high` as a thinking level. After a live switch, a category session uses
+the confirmed model as its return target after a temporary non-limit fallback.
 
 A queued change is not a completed switch. The latest selection replaces an earlier pending
 one. New follow-ups wait for the switch; messages already accepted by OMP may finish first.

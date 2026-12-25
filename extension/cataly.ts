@@ -150,17 +150,17 @@ const lastThinking = (ctx: Ctx) => safe(() => ctx.sessionManager.getEntries().fi
 /** Agent registry IDs of this realm's accepted sessions and subagents, with the session the hub knows. */
 const owners = new Map<string, string>();
 
-const literalPaths = /(?:[ \t>./\w-]|'[^'\n]*'|"[^"$`\\\n]*")*/.source;
-const literalSink = new RegExp(String.raw`^[ \t\n]*(?:cat|tee)(?=[ \t<>])${literalPaths}<<(-?)[ \t]*(['"])([\w-]+)\2(?=[ \t>\n])${literalPaths}\n`);
+const resetHint = /reset|[rset]['"\\]|\$/i, literalWords = /(?:[ \t>./\w-]|'[^'\n]*'|"[^"$`\\\n]*")*/.source;
+const literalSink = new RegExp(String.raw`^((?:${literalWords}(?:(?<!>)&&?(?!&)|\|\||[;\n]))*)[ \t]*(?:cat|tee)(?=[ \t<>])${literalWords}<<(-?)[ \t]*(['"])([\w-]+)\3(?=[ \t>\n])${literalWords}\n`);
 
-/** Only literal input to a plain data sink is inert. Leave pipelines, substitutions and
- * shell input intact for rule 0. Stop at the first terminator: later commands still run. */
+/** Exclude only plain literal documents after inert prefixes. Leave assignments,
+ * possible resets, pipelines and ambiguous syntax to Rust with the original input. */
 function possibleReset(command: string): boolean {
-	if (!/reset|[rset]['"\\]|\$/i.test(command)) return false;
-	for (let head; (head = literalSink.exec(command));) {
-		const end = new RegExp(`\\n${head[1] ? "\\t*" : ""}${head[3]}(?:\\n|$)`).exec(command);
-		if (!end) break;
-		command = command.slice(end.index + end[0].length);
+	if (!resetHint.test(command)) return false;
+	for (let head; command.includes("<<") && (head = literalSink.exec(command));) {
+		const body = command.slice(head[0].length - 1), end = new RegExp(`\\n${head[2] ? "\\t*" : ""}${head[4]}(?:\\n|$)`).exec(body);
+		if (!end || resetHint.test(head[1]) || /=|\b(?:if|then|elif|else|while|until|do)\b/.test(head[1])) break;
+		command = body.slice(end.index + end[0].length);
 	}
 	if (/^\s*(?:[ef]?grep|rg|git|echo|printf|cat|tee)\s/.test(command) && !/[;&|(`\n]/.test(command)) return false;
 	const text = command.replace(/\\\r?\n|['"\\]/g, "");

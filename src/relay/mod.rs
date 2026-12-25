@@ -124,6 +124,12 @@ pub(crate) trait Relay: Send + Sync + 'static {
         None
     }
 
+    /// Remove the leading bot address, if present. Unlike `Inbound::control_text`, this
+    /// can identify an example to refuse but cannot authorize a command.
+    fn unaddressed<'a>(&self, text: &'a str) -> &'a str {
+        text
+    }
+
     /// Another room bound to `source` that takes the whole answer to it instead of a reply in `room`
     /// (Discord: the thread started from that message). `None` keeps the reply in `room`; `Err`
     /// when the lookup failed for now, which the pipeline asks again a bounded number of times.
@@ -193,6 +199,8 @@ pub(crate) trait AnyRelay: Send + Sync {
 
     fn bot_username(&self) -> Option<&str>;
 
+    fn unaddressed<'a>(&self, text: &'a str) -> &'a str;
+
     fn answer_room<'a>(
         &'a self,
         room: &'a str,
@@ -241,6 +249,10 @@ impl<R: Relay> AnyRelay for R {
 
     fn bot_username(&self) -> Option<&str> {
         Relay::bot_username(self)
+    }
+
+    fn unaddressed<'a>(&self, text: &'a str) -> &'a str {
+        Relay::unaddressed(self, text)
     }
 
     fn answer_room<'a>(

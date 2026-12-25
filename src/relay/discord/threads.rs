@@ -268,15 +268,7 @@ impl DiscordThreads {
         let Some(room) = Snowflake::parse(room) else {
             return Category::Unresolved;
         };
-        let kept = self
-            .categories
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&room)
-            .copied();
-        if let Some((until, category)) = kept
-            && Instant::now() < until
-        {
+        if let Some(category) = self.cached_category(room) {
             return category;
         }
         let result = self.read_category(room).await;
@@ -678,6 +670,16 @@ impl Threads for DiscordThreads {
         Box::pin(self.category_now(room))
     }
 
+    fn cached_category(&self, room: Snowflake) -> Option<Category> {
+        let (until, category) = self
+            .categories
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&room)
+            .copied()?;
+        (Instant::now() < until).then_some(category)
+    }
+
     fn failed<'a>(&'a self, thread: &'a str, message: &'a str) -> BoxFut<'a, Result<(), String>> {
         Box::pin(self.failed_now(thread, message))
     }
@@ -811,10 +813,14 @@ mod tests {
             let mut cache = threads.categories.lock().unwrap();
             cache.get_mut(&Snowflake::parse("50").unwrap()).unwrap().0 = Instant::now();
         };
+        let room = Snowflake::parse("50").unwrap();
+        assert_eq!(threads.cached_category(room), None);
         assert_eq!(threads.category("50").await, Category::Unresolved);
+        assert_eq!(threads.cached_category(room), Some(Category::Unresolved));
         assert_eq!(threads.category("50").await, Category::Unresolved);
         assert_eq!(requests(&seen).len(), 1);
         expire();
+        assert_eq!(threads.cached_category(room), None);
         let known = Category::Known(Snowflake::parse("7"));
         assert_eq!(threads.category("50").await, known);
         expire();

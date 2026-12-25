@@ -476,6 +476,32 @@ async fn an_end_before_the_model_interrupt_reply_needs_proof_to_release_the_run(
 }
 
 #[tokio::test]
+async fn only_the_current_terminal_goal_can_release_a_waiting_answer() {
+    let (session, seen) = bound(|_| json!({ "sent": true })).await;
+    let port = &session.port;
+    port.event(&json!({"kind": "goal_updated", "session": "s1", "status": "paused"}));
+    for update in [
+        json!({"kind": "goal_updated", "session": "s2", "status": "active"}),
+        json!({"kind": "goal_updated", "status": "active"}),
+        json!({"kind": "goal_updated", "session": "s1"}),
+        json!({"kind": "snapshot", "session": "s2", "goal": {"status": "active"}}),
+        json!({"kind": "snapshot", "goal": {"status": "active"}}),
+    ] {
+        port.event(&update);
+        assert!(matches!(
+            session.deliver(delivery("answer", false)).await,
+            DeliverOutcome::NotReady(..)
+        ));
+    }
+    assert!(seen.lock().unwrap().is_empty());
+    port.event(&json!({"kind": "goal_updated", "session": "s1", "status": "active"}));
+    assert!(matches!(
+        session.deliver(delivery("answer", false)).await,
+        DeliverOutcome::Delivered { .. }
+    ));
+}
+
+#[tokio::test]
 async fn interrupt_model_goal_and_shutdown_are_bridge_commands() {
     // A create is refused "busy" once (OMP restoring its saved modes), then enters goal mode.
     let refused = AtomicBool::new(false);
@@ -542,6 +568,31 @@ async fn interrupt_model_goal_and_shutdown_are_bridge_commands() {
     let record = session.close(false).await.unwrap();
     assert_eq!(record.how, "clean");
     assert!(!session.alive());
+}
+
+#[tokio::test]
+async fn a_budget_blocked_terminal_needs_positive_settlement_to_close() {
+    let (session, _) = bound(|_| json!({})).await;
+    let port = &session.port;
+    port.event(&json!({
+        "kind": "goal_updated", "session": "s1",
+        "status": omp_rpc::GoalStatus::BudgetLimited.as_str()
+    }));
+    // The hello reported idle, but did not report background work.
+    assert!(!session.snapshot().idle_for_close());
+    for (idle, pending) in [(false, false), (true, true), (true, false)] {
+        port.event(&json!({"kind": "snapshot", "idle": idle, "async_pending": pending}));
+        let snap = session.snapshot();
+        assert_eq!(snap.status, Status::Blocked);
+        assert!(!snap.takes_input());
+        assert_eq!(snap.idle_for_close(), idle && !pending);
+    }
+    port.event(&json!({"kind": "tool_approval_requested", "call": "one"}));
+    assert!(!session.snapshot().idle_for_close());
+    port.event(&json!({"kind": "tool_approval_resolved", "call": "one"}));
+    assert!(session.snapshot().idle_for_close());
+    port.detach("k1");
+    assert!(!session.snapshot().idle_for_close());
 }
 
 /// The hub's own interrupt ends a turn that only waited for background work: OMP folds that work's

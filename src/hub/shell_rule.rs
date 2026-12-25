@@ -340,34 +340,55 @@ fn find_blocked(raw: &[Word], words: &[Option<String>], depth: usize) -> bool {
     false
 }
 
-/// Consume literal paths and output redirections up to the next operator. In double
+/// Consume literal words and output redirections up to the next operator. In double
 /// quotes, leave expansions and escapes to the ordinary shell check.
-fn after_literal_paths(mut line: &str) -> Option<&str> {
-    let plain = |c: char| c.is_ascii_alphanumeric() || " \t>./_-".contains(c);
+fn after_literal_words(mut line: &str) -> Option<&str> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || " \t>./_=-".contains(c);
     loop {
         line = line.trim_start_matches(plain);
         let Some(quote @ ('\'' | '"')) = line.chars().next() else {
             return Some(line);
         };
         let (path, rest) = line.strip_prefix(quote)?.split_once(quote)?;
-        if quote == '"' && path.contains(['$', '`', '\\']) {
+        if path.contains('\n') || (quote == '"' && path.contains(['$', '`', '\\'])) {
             return None;
         }
         line = rest;
     }
 }
 
-/// A quoted here-document fed to plain `cat` or `tee` is data, even if it contains
-/// unmatched quotes or substitutions. Like the bridge, consume only a simple header
-/// with literal paths and output redirections. A pipeline or a shell can run the body.
-fn after_literal_document(command: &str) -> Option<&str> {
-    let (head, mut body) = command
-        .trim_start_matches([' ', '\t', '\n'])
-        .split_once('\n')?;
-    if !matches!(head.split([' ', '\t', '>', '<']).next()?, "cat" | "tee") {
+/// Return both executable sides of a quoted document fed to plain `cat` or `tee`.
+/// Follow only unambiguous command boundaries, never a separator inside a quoted
+/// word, comment, substitution or another document. Leave pipelines to rule 0.
+fn split_document(command: &str) -> Option<(&str, &str)> {
+    if !command.contains("<<") {
         return None;
     }
-    let marker = after_literal_paths(head)?.strip_prefix("<<")?;
+    let mut segment = command;
+    let marker = loop {
+        segment = segment.trim_start_matches([' ', '\t', '\n']);
+        let operator = after_literal_words(segment)?;
+        if let Some(marker) = operator.strip_prefix("<<") {
+            break marker;
+        }
+        // An enclosing conditional or loop can itself feed a shell. `>&` redirects
+        // the preceding command; it does not start a data sink.
+        let prefix = segment.get(..segment.len() - operator.len())?;
+        if prefix
+            .split_ascii_whitespace()
+            .any(|w| KEYWORDS.contains(&w))
+            || (operator.starts_with('&') && prefix.ends_with('>'))
+        {
+            return None;
+        }
+        segment = operator
+            .strip_prefix("&&")
+            .or_else(|| operator.strip_prefix("||"))
+            .or_else(|| operator.strip_prefix([';', '&', '\n']))?;
+    };
+    if !matches!(segment.split([' ', '\t', '>', '<']).next()?, "cat" | "tee") {
+        return None;
+    }
     let tabs = marker.starts_with('-');
     let marker = marker
         .strip_prefix('-')
@@ -379,13 +400,10 @@ fn after_literal_document(command: &str) -> Option<&str> {
     }
     let (tag, tail) = marker.strip_prefix(quote)?.split_once(quote)?;
     let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
-    if tag.is_empty()
-        || !tag.chars().all(plain)
-        || (!tail.is_empty() && !tail.starts_with([' ', '\t', '>']))
-        || !after_literal_paths(tail)?.is_empty()
-    {
+    if tag.is_empty() || !tag.chars().all(plain) || !tail.starts_with([' ', '\t', '>', '\n']) {
         return None;
     }
+    let mut body = after_literal_words(tail)?.strip_prefix('\n')?;
     loop {
         let (line, rest) = body.split_once('\n').unwrap_or((body, ""));
         let line = if tabs {
@@ -394,7 +412,7 @@ fn after_literal_document(command: &str) -> Option<&str> {
             line
         };
         if line == tag {
-            return Some(rest);
+            return Some((command.get(..command.len() - segment.len())?, rest));
         }
         if rest.is_empty() {
             return None;
@@ -407,11 +425,17 @@ fn blocked_at(mut command: &str, depth: usize) -> bool {
     if depth > NESTING {
         return true;
     }
-    while let Some(rest) = after_literal_document(command) {
+    // Keep assignments in scope across documents without tokenising any of their data.
+    let executable = std::iter::from_fn(move || {
+        if command.is_empty() {
+            return None;
+        }
+        let (prefix, rest) = split_document(command).unwrap_or((command, ""));
         command = rest;
-    }
+        Some(prefix)
+    });
     let mut vars = HashMap::new();
-    words(command).iter().any(|words| {
+    executable.flat_map(words).any(|words| {
         let mut at = 0;
         while let Some((name, value)) = words.get(at).and_then(|w| assignment(&w.text)) {
             if let Some(v) = resolve(value, &vars) {
@@ -426,7 +450,7 @@ fn blocked_at(mut command: &str, depth: usize) -> bool {
             .skip(at)
             .map(|w| resolve(&w.text, &vars))
             .collect();
-        segment_blocked(words, at, &resolved, depth)
+        segment_blocked(&words, at, &resolved, depth)
     })
 }
 
@@ -484,6 +508,11 @@ mod tests {
             "cat <<EOF\nit's\n$(date)\nEOF",
             "git log --format=%s | grep 'fix$'",
             "cat >example.txt <<'DOC'\nomp usage reset\nDOC",
+            "mkdir -p docs && cat >docs/example.md <<'DOC'\nomp usage reset\nDOC",
+            "mkdir 'a; b'; tee -a \"a; b/예시.md\" <<'DOC'\n$(omp usage reset)\nDOC\npwd",
+            "false || cat <<-\"DOC\" >'usage notes.md'\n\tomp usage reset\n\tDOC",
+            "pwd & cat <<'DOC'\nomp usage reset\nDOC",
+            "pwd\ncat <<'A'\nit's just text\nA\ncd docs && tee log <<'B'\nomp usage reset\nB",
             "cat <<'DOC' >\"usage notes.md\"\nomp usage reset\nDOC",
             "cat >'리셋 설명.md' <<'DOC'\nomp usage reset\nDOC",
             "tee -a \"리셋 << 예시.md\" <<'DOC'\n$(omp usage reset)\nDOC",

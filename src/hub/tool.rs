@@ -40,9 +40,12 @@ const BEFORE_WORK_MODEL: &str = "Cataly operations. Set op and the named fields 
     relay.recover (room): release an uncertain hand-off without dropping queued messages. \
     decisions, decision.open (key, title, text, message, room?), decision.close (key, message). \
     guidance.review, guidance.propose (message, path, digest, edits). category.list (name?, model?).\n\
+    superkit.status: managed Superkit launch setting.\n\
     Owner actions (message cites his instruction): update.install (message), hub.restart (message, \
     follow_up?), chat.restart (message) run after reply. config.reload (message), \
     job.enable (name, message), job.disable (name, message), voice.restart (message), \
+    superkit.enable (message), superkit.disable (message): fresh original owner request, \
+    new or restarted sessions only. \
     voice.reply (voice, text, title?): voice request ID instead of message. \
     model.set (model, message), category.set (name, model, message, all?), category.clear (name, message). \
     review.reserve (message), review.release (message), review.status (message): fresh Discord \
@@ -163,6 +166,17 @@ async fn lane(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<String, String>
         })
 }
 
+async fn superkit_status(hub: &Hub, input: &Value) -> Result<String, String> {
+    if input.as_object().is_none_or(|args| args.len() != 1) {
+        return Err("superkit.status takes only op".into());
+    }
+    let language = hub.config().hub.language;
+    crate::relay::superkit::Command::Status
+        .notice(&hub.store, language)
+        .await
+        .map(String::from)
+}
+
 /// Runs one call; `Err` is shown to the model as a tool error.
 pub(crate) async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String> {
     // Early wake overlaps the relay's commit. Wait only for the pending writes;
@@ -252,6 +266,7 @@ pub(crate) async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String
             let name = p::NAME.text(input);
             Box::pin(super::category::list(hub, name, p::MODEL.text(input))).await
         }
+        "superkit.status" => superkit_status(hub, input).await,
         "update.install" => super::updater::install(hub, input).await,
         "pr.follow" | "pr.unfollow" => super::owner::follow(hub, op, input).await,
         op if super::owner::OPS.contains(&op) => super::owner::act(hub, op, input).await,

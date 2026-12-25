@@ -1846,6 +1846,41 @@ impl Reads {
         .collect()
     }
 
+    /// Only an unclaimed head can wait for a thread recipient. Rank before excluding
+    /// hand-offs: a pinned retry blocks later arrivals even if their route is ambiguous.
+    pub(crate) fn discord_thread_conflicts(
+        &self,
+    ) -> rusqlite::Result<Vec<(QueueKey, Vec<String>)>> {
+        let mut stmt = self.0.prepare(
+            "WITH ranked AS (
+                SELECT room, message, seq,
+                       row_number() OVER (PARTITION BY room ORDER BY seq, id) AS place
+                FROM arrival_queue WHERE relay = 'discord'
+             )
+             SELECT q.room, q.message, q.seq FROM ranked q
+             JOIN positions p ON p.relay = 'discord' AND p.room = q.room
+             WHERE q.place = 1 AND p.held IS NULL AND NOT EXISTS (
+                SELECT 1 FROM handoffs h
+                WHERE h.relay = 'discord' AND h.room = q.room AND h.message = q.message
+             ) ORDER BY q.room",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut conflicts = Vec::new();
+        while let Some(row) = rows.next()? {
+            let room: String = row.get(0)?;
+            let owners = self.open_keys_in_thread(&format!("discord:{room}"))?;
+            if owners.len() > 1 {
+                let head = QueueKey {
+                    room,
+                    message: row.get(1)?,
+                    seq: row.get(2)?,
+                };
+                conflicts.push((head, owners.into_iter().map(|(key, _)| key).collect()));
+            }
+        }
+        Ok(conflicts)
+    }
+
     /// One queued message; `None` once it left the queue.
     pub(crate) fn queue_row(
         &self,

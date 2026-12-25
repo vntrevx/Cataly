@@ -561,20 +561,25 @@ impl<T: Runtime> Core<T> {
         }
         // Recognize direct examples too, so even an ineligible reset never becomes a model
         // request. Only the platform's own control text can authorize the command.
-        let text = inbound.control_text().unwrap_or(&inbound.text);
+        let text = inbound
+            .control_text()
+            .unwrap_or_else(|| self.relay.unaddressed(&inbound.text));
         if let Some(command) = UsageReset::message(text, self.relay.bot_username()) {
             self.usage_reset_message(row, &inbound, command).await?;
             return Ok(Break(Step::Done));
         }
-        if let Some(step) = self.superkit(row, &inbound).await? {
+        // Discord checks explicit replies against its open cards first. Standalone
+        // controls still precede an implicit match on a choice label.
+        if (inbound.reply_to.is_none() || self.name != super::discord::intake::NAME)
+            && let Some(step) = self.superkit(row, &inbound).await?
+        {
             return Ok(Break(step));
         }
         Ok(Continue((inbound, read_at)))
     }
 
-    /// Local controls precede question answers, lane routing and lead wakes. The source message
-    /// has already gone through the relay's owner gate (Slack also admits allowlisted senders).
-    async fn superkit(
+    /// The message has passed the relay's owner gate (Slack also admits allowlisted senders).
+    pub(super) async fn superkit(
         self: &Arc<Self>,
         row: &QueueRow,
         inbound: &Inbound,
@@ -1807,11 +1812,14 @@ impl<T: Runtime> Core<T> {
             {
                 return Ok(Step::Deferred);
             }
-            self.mark_seen(&row.room, &row.message);
             let message =
                 Self::owner_message(self.handoff_text(inbound, &routing).await, request_id);
             return match self.lanes.hand_off(&key, message).await {
-                Ok(r) => self.apply(row, &r, &key).await,
+                Ok(Some(r)) => {
+                    self.mark_seen(&row.room, &row.message);
+                    self.apply(row, &r, &key).await
+                }
+                Ok(None) => Ok(Step::Deferred),
                 Err(refused) => self.hold(&row.room, &row.message, &refused).await,
             };
         }
@@ -1953,22 +1961,30 @@ impl<T: Runtime> Core<T> {
             .map_err(|e| e.to_string())?;
         self.finish(&row.room, &row.message, Some("delivered"))
             .await?;
-        if inbound.edited
-            || !inbound.plain
-            || inbound.control_text().is_none()
-            || inbound.reply_to.is_some()
-            || !inbound.attachments.is_empty()
-            || !inbound.data.is_empty()
-        {
-            return Ok(());
-        }
+        let standalone = inbound.plain
+            && !inbound.edited
+            && inbound.control_text().is_some()
+            && inbound.reply_to.is_none()
+            && inbound.attachments.is_empty()
+            && inbound.data.is_empty();
         let me = Arc::clone(self);
         let (room, message) = (row.room.clone(), row.message.clone());
         let (sent_ms, owner) = (inbound.sent_ms, inbound.authenticated_owner);
         crate::sys::spawn_detached(async move {
-            let text = me
-                .usage_reset_reply(command, &room, &message, sent_ms, owner)
-                .await;
+            let text = if standalone {
+                me.usage_reset_reply(command, &room, &message, sent_ms, owner)
+                    .await
+            } else {
+                match me.config.borrow().hub.language {
+                    Language::English => {
+                        "No reset: /usage-reset requires an original, standalone text message."
+                    }
+                    Language::Korean => {
+                        "리셋권을 사용하지 않았습니다. /usage-reset은 새 텍스트 메시지로만 보낼 수 있습니다."
+                    }
+                }
+                .into()
+            };
             me.control_reply(&room, &message, "usage-reset", &text)
                 .await;
         });

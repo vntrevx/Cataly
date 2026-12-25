@@ -4,20 +4,29 @@
 
 ## 0.3.0 (unreleased candidate)
 
-- A shared Discord thread waits for one recipient and resumes in order when the conflict
-  clears, including after an upgrade. A normal close no longer cancels a recovering session.
-  A paused session can take an answer without delaying other rooms.
+- A refused reopen no longer cancels recovery. A pending answer survives a slow goal
+  resume. Settled work can close without lifting a goal's budget stop.
+- `cataly status discord` names the sessions sharing a thread and the message waiting
+  for one recipient. Delivery resumes in order when the conflict clears, including after
+  an upgrade. A busy category session no longer makes other rooms wait for its lock.
 - Headless work, including category assignments, can keep its confirmed model through a
   brief bridge outage. Long completion checks no longer hide an unexpected exit or consume
   a failed stop request. An ordinary close won't strand input accepted as checks finish.
-- Reply directly to a Discord question for free text. Other requests and attachments go to
-  normal intake. You can address Cataly with a screenshot in a reserved review room and
-  start work from a Telegram topic. Slack recognizes an addressed stop word and keeps
-  the owner's persona instructions alongside emoji or at the message preview boundary.
-- Form reset questions, coverage discussions and quoted shell documentation no longer
-  look like spending decisions. Real spend offers still cancel. Usage limits stop hosted
-  model fallback. Polite requests can show guidance edits; changing a file still requires
-  separate numbered approval.
+- Discord model warnings no longer delay an allowed turn. Model IDs ending in an effort
+  name stay intact. A category session returns to its confirmed selection after a temporary
+  non-limit fallback.
+- Reply directly to a Discord question for free text, including examples of settings
+  commands. Screenshots reporting a reset-command problem stay with the request.
+  Slack keeps fast replies while the bot's first thread post is being confirmed.
+- You can address Cataly with a screenshot in a reserved review room and start work from
+  a Telegram topic. Slack recognizes an addressed stop word and keeps the owner's
+  persona instructions alongside emoji or at the message preview boundary.
+- Form resets, contributor credits, coverage discussions and quoted shell documentation
+  no longer look like spending decisions. Context and disk limits are not provider quota
+  exhaustion. Real spend offers still cancel. Usage limits stop hosted model fallback.
+- Ask for guidance edits in English or Korean; changing a file still requires separate
+  numbered approval. Persona instructions can follow a quoted sentence. A refused local
+  worktree path no longer consumes permission to open work above the session cap.
 - Unless configured explicitly, Python and JavaScript availability, question timeouts,
   goal preferences and archive availability follow OMP. Use `eval = "on"` to explicitly
   enable both kernels. Look-only work still disables them.
@@ -82,8 +91,9 @@
 - Follow-ups now require a confirmed answer and `promise.set` with a deadline, interval or
   work key. Existing watches continue. Unread answers from 0.2.32 are processed once, locally,
   without a judge. New answers are not reclassified on rollback. `promise_jev` is ignored.
-- Only the owner's `/superkit on` and `/superkit off` change managed Superkit. Use
-  `/superkit status` to check it without changing the next session.
+- The owner can ask Cataly to turn managed Superkit on or off in plain language. Standalone
+  `/superkit on`, `/superkit off` and `/superkit status` still work without a model turn.
+  Running sessions stay unchanged.
 
 - Work sessions recover independently even during slow startups. An exit while saving a session
   is no longer missed. Stopping an automatic restart and pending reopen notes survive hub restarts.

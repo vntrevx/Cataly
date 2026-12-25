@@ -41,16 +41,16 @@ impl<R: Runtime> Lanes<R> {
         note: Option<&str>,
         owner: Option<crate::hub::owner::Word>,
     ) -> Result<String, String> {
-        self.starts.cancel(key, None);
-        self.starts.wait(Some(key)).await;
+        // Share the key with fresh opens through preflight and note delivery. A retry
+        // belongs to the recovery pass, not to a new request for the same key.
+        let _opening = super::Opening::enter(&self.opening, key)?;
+        if self.starts.in_progress(Some(key)) {
+            return Err(format!("busy: lane {key} is already starting"));
+        }
         let _turn = self.turn(key).await?;
         let (mut rec, mut rev) = self.load(key).await?;
-        reopen_allowed(&rec, owner.is_some())?;
         let worktree_use = self.worktree_use.read().await;
-        let (id, file) = self.reopen_source(&rec, note).await?;
-        if self.session(key).is_some() && owner.is_none() {
-            return Err("a live session already runs this session".into());
-        }
+        let (id, file) = self.reopen_source(&rec, note, owner.is_some()).await?;
         let config = self.cfg();
         let authorized = owner.is_some() || rec.pending_reopen.as_ref().is_some_and(|p| p.owner);
         let admission = self
@@ -150,7 +150,9 @@ impl<R: Runtime> Lanes<R> {
         &self,
         rec: &super::record::Record,
         note: Option<&str>,
+        owner: bool,
     ) -> Result<(String, String), String> {
+        reopen_allowed(rec, owner)?;
         if let Some(pending) = &rec.pending_reopen
             && note.is_some()
             && note != pending.note.as_deref()
@@ -177,6 +179,9 @@ impl<R: Runtime> Lanes<R> {
             return Err("the saved session file is missing or its header names another session or directory".into());
         }
         super::preservation::canonical_path(&rec.place(), &rec.cwd).await?;
+        if !owner && self.session(&rec.key).is_some() {
+            return Err("a live session already runs this session".into());
+        }
         Ok((id, file))
     }
 

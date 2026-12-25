@@ -24,8 +24,9 @@
 //!   before any byte is sent. The receipt is `hourglass_flowing_sand`, replaced by
 //!   `white_check_mark` once the answer is posted (SLACK req. 48).
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt as _, StreamExt as _};
@@ -39,7 +40,7 @@ use slack_morphism::prelude::{
     SlackApiReactionsRemoveRequest, SlackChannelId, SlackClientHttpApiUri, SlackFileId,
     SlackMessageResponseType, SlackReactionName, SlackTextFormat as _, SlackTs, SlackUserId,
 };
-use tokio::sync::watch;
+use tokio::sync::{RwLock, watch};
 use tokio_tungstenite::tungstenite::Message as Frame;
 
 use super::http::{self, ApiError, Base, Kind, Policy, Request};
@@ -80,9 +81,22 @@ pub(crate) const UPLOAD_MAX: u64 = 32 * 1024 * 1024;
 /// How long an untagged thread reply whose thread is not recorded waits for posts in flight; well
 /// inside [`ADMIT_WITHIN`].
 const RECORD_WAIT: Duration = Duration::from_secs(1);
-/// Held shared by every post until its thread is recorded (SLACK req. 40-41): the owner can answer a
-/// post before its response arrives, and the reply must not be judged before the record exists.
-static POSTING: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+/// Jobs and intake use separate API clients. Share a rendezvous only for overlapping posts in
+/// the same channel; a new thread's root isn't known until Slack confirms the post.
+static POSTING: std::sync::Mutex<BTreeMap<String, Weak<RwLock<()>>>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn channel_posts(channel: &str) -> Arc<RwLock<()>> {
+    let mut posts = POSTING.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(active) = posts.get(channel).and_then(Weak::upgrade) {
+        return active;
+    }
+    // Keep only live channels when adding a key, including after cancellation.
+    posts.retain(|_, lock| lock.strong_count() != 0);
+    let active = Arc::new(RwLock::new(()));
+    posts.insert(channel.to_owned(), Arc::downgrade(&active));
+    active
+}
 
 /// A `digits.digits` message timestamp.
 pub(crate) fn valid_ts(ts: &str) -> bool {
@@ -380,17 +394,35 @@ async fn remember(store: &Store, channel: &str, root: &str, posted: &str) -> Res
         .map_err(|e| e.to_string())
 }
 
-/// Whether a thread room is recorded.
-async fn recorded(store: &Store, room: &str) -> bool {
-    store
-        .read(|s| s.positions(NAME))
+/// None means the thread's eligibility is unresolved: leave the envelope for redelivery.
+async fn recorded(store: &Store, channel: &str, room: &str) -> Option<bool> {
+    // Snapshot before reading: a concurrent post may finish recording during the read.
+    let active = POSTING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(channel)
+        .and_then(Weak::upgrade);
+    let known = || async {
+        store
+            .read(|s| s.positions(NAME))
+            .await
+            .ok()
+            .map(|rooms| rooms.iter().any(|p| p.room == room))
+    };
+    let found = known().await?;
+    let Some(active) = active.filter(|_| !found) else {
+        return Some(found);
+    };
+    // Even if another post is still outstanding, the relevant thread may now be recorded.
+    let settled = tokio::time::timeout(RECORD_WAIT, active.write())
         .await
-        .is_ok_and(|p| p.iter().any(|p| p.room == room))
+        .is_ok();
+    let found = known().await?;
+    (found || settled).then_some(found)
 }
 
 /// Posts one message and records its thread (SLACK req. 40, 45): a recording failure keeps the
-/// confirmed post. Holds [`POSTING`] throughout, so a reply cannot be judged before its thread is
-/// recorded.
+/// confirmed post. Hold the channel's shared guard through the record, not just the request.
 async fn post_and_record(
     api: &Api,
     store: &Store,
@@ -398,7 +430,7 @@ async fn post_and_record(
     thread: Option<&str>,
     text: &str,
 ) -> Result<String, ApiError> {
-    let _posting = POSTING.read().await;
+    let _posting = channel_posts(channel).read_owned().await;
     let ts = api.post_message(channel, thread, text).await?;
     if let Err(e) = remember(store, channel, thread.unwrap_or(&ts), &ts).await {
         log::warn("Slack thread not recorded; post kept", &[("error", &e)]);
@@ -694,15 +726,17 @@ impl Relay for SlackRelay {
         text::answer_parts(answer, &self.checks, LIMIT)
     }
 
+    fn unaddressed<'a>(&self, text: &'a str) -> &'a str {
+        text.trim_start()
+            .strip_prefix(self.mention.as_str())
+            .unwrap_or(text)
+    }
+
     fn normalise(&self, row: &QueueRow) -> Result<Inbound, String> {
         let mut m: Value = serde_json::from_str(&row.raw).map_err(|e| e.to_string())?;
         let text = take_string(&mut m, "text").unwrap_or_default();
         let original = original_text(&m);
-        let control_start = original.then(|| {
-            text.trim_start()
-                .strip_prefix(self.mention.as_str())
-                .map_or(0, |rest| text.len() - rest.len())
-        });
+        let control_start = original.then(|| text.len() - self.unaddressed(&text).len());
         let attachments: Vec<String> = m
             .get("files")
             .and_then(Value::as_array)
@@ -1359,12 +1393,10 @@ impl<T: Runtime> Socket<T> {
             let Some(room) = thread.as_deref() else {
                 return true;
             };
-            if !recorded(&self.store, room).await {
-                // A reply can arrive before the post's response records the thread.
-                let _ = tokio::time::timeout(RECORD_WAIT, POSTING.write()).await;
-                if !recorded(&self.store, room).await {
-                    return true;
-                }
+            match recorded(&self.store, channel, room).await {
+                Some(true) => {}
+                Some(false) => return true,
+                None => return false,
             }
         }
         match self
@@ -1846,6 +1878,55 @@ mod tests {
         writer.join().unwrap().unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_post_leaves_its_first_reply_for_redelivery() {
+        let (socket, writer, _dir) = socket(Base::parse("http://127.0.0.1:9").unwrap());
+        let reply = |channel: &str| {
+            json!({"type": "events_api", "envelope_id": "reply",
+                "payload": {"event": {"type": "message", "channel": channel, "user": "U0OWNER",
+                    "ts": "2.000001", "thread_ts": "1.000001", "text": "reply"}}})
+        };
+        let posting = channel_posts("CSLOW").read_owned().await;
+        let first = reply("CSLOW");
+        let start = tokio::time::Instant::now();
+        assert!(socket.admit_envelope(&first, Instant::now()).await.is_err());
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        assert!(matches!(
+            socket
+                .admit_envelope(&reply("COTHER"), Instant::now())
+                .await,
+            Ok(Admission::Ack(None))
+        ));
+        assert_eq!(socket.store.read(|r| r.queue_keys(NAME)).await.unwrap(), []);
+        assert!(matches!(
+            socket
+                .admit_envelope(&reply("DOTHER"), Instant::now())
+                .await,
+            Ok(Admission::Ack(None))
+        ));
+        remember(&socket.store, "CSLOW", "1.000001", "1.000001")
+            .await
+            .unwrap();
+        drop(posting);
+        for _ in 0..2 {
+            assert!(matches!(
+                socket.admit_envelope(&first, Instant::now()).await,
+                Ok(Admission::Ack(None))
+            ));
+        }
+        let queue = socket.store.read(|r| r.queue_keys(NAME)).await.unwrap();
+        assert_eq!(queue.len(), 2);
+        for room in ["CSLOW:1.000001", "DOTHER:1.000001"] {
+            assert!(
+                queue
+                    .iter()
+                    .any(|q| q.room == room && q.message == "2.000001")
+            );
+        }
+        drop(socket);
+        writer.join().unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn a_halt_finishes_the_read_envelope_before_stopping() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1865,7 +1946,7 @@ mod tests {
             };
             // An untagged reply waits for a post's thread record, just as it does while the
             // Web API response to a post is still in flight.
-            let posting = POSTING.read().await;
+            let posting = channel_posts("C1").read_owned().await;
             tokio::time::pause();
             for (id, event) in [
                 (

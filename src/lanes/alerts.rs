@@ -392,7 +392,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use serde_json::json;
-    use tokio::sync::watch;
+    use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 
     use super::super::record::{self, OpenInput, State};
     use super::super::{BoxFut, Env, ThreadStatus, Threads, attach};
@@ -410,7 +410,8 @@ mod tests {
 
     /// A thread client that records each post and answers with `answer`.
     struct Fake {
-        answer: Posted,
+        answer: AsyncMutex<Posted>,
+        posting: Notify,
         posts: Mutex<Vec<(String, String)>>,
     }
 
@@ -426,7 +427,8 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((thread.to_string(), text.to_string()));
-            Box::pin(std::future::ready(self.answer.clone()))
+            self.posting.notify_one();
+            Box::pin(async { self.answer.lock().await.clone() })
         }
 
         fn status<'a>(&'a self, _: &'a str, _: ThreadStatus) -> BoxFut<'a, Result<(), String>> {
@@ -489,7 +491,8 @@ mod tests {
             Lanes::<crate::host::headless::Headless>::build(&valid, &config, "run".into());
         rec.state = State::Running;
         let fake = Arc::new(Fake {
-            answer,
+            answer: AsyncMutex::new(answer),
+            posting: Notify::new(),
             posts: Mutex::new(Vec::new()),
         });
         let emitted = Arc::new(Mutex::new(Vec::new()));
@@ -639,6 +642,43 @@ mod tests {
         assert_eq!(event.text, "a-1: Its start is on hold.");
         let detail = crate::jobs::event::field(event.fields.as_deref(), "detail");
         assert_eq!(detail.as_deref(), Some("pinned x"));
+    }
+
+    #[tokio::test]
+    async fn a_headless_model_warning_does_not_hold_the_turn_while_discord_is_blocked() {
+        use crate::host::testing::{Fake as OmpPeer, spec};
+
+        let (rig, _keep) = lane("alert-pin", EN, Some(THREAD), None, Posted::Confirmed).await;
+        let omp = OmpPeer::start();
+        let (session, _) = omp.bind(spec("child", None)).await.unwrap();
+        rig.lanes
+            .keep("a-1", |rec| rec.handle = Some("child".into()))
+            .await;
+        rig.lanes.live_map().insert("a-1".into(), session);
+
+        let blocked = rig.fake.answer.lock().await;
+        let facts = json!({"session": omp.session_id(), "model": "fake/other"});
+        tokio::select! {
+            result = rig.lanes.model_check("child", &facts, None) => assert_eq!(result, Ok(false)),
+            () = rig.fake.posting.notified() => panic!("the verdict waited for Discord"),
+        }
+        let finding = rig.lanes.model_finding("a-1").unwrap();
+        assert!(finding.contains("fake/other"));
+        rig.fake.posting.notified().await;
+        assert_eq!(
+            rig.lanes.model_check("child", &facts, None).await,
+            Ok(false)
+        );
+        drop(blocked);
+        // Drain the queued post before inspecting its event.
+        drop(rig.fake.answer.lock().await);
+        let posts = rig.posts();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].0, THREAD);
+        assert!(posts[0].1.contains("it keeps working"));
+        let event = rig.event();
+        assert!(!event.urgent);
+        assert_eq!(event.destinations, NOWHERE);
     }
 
     #[tokio::test]

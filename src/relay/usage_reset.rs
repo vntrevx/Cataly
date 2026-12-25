@@ -20,18 +20,35 @@ pub(super) enum Command {
 impl Command {
     pub(super) fn message(text: &str, bot_name: Option<&str>) -> Option<Self> {
         let text = text.trim();
-        let (head, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+        let head = text.split_whitespace().next()?;
         let name = match head.split_once('@') {
             Some((name, to)) if bot_name.is_some_and(|bot| to.eq_ignore_ascii_case(bot)) => name,
             Some(_) => return None,
             None => head,
         };
         // Telegram's bot command names allow underscores but not hyphens.
-        (name == "/usage-reset" || (bot_name.is_some() && name == "/usage_reset"))
-            .then(|| Self::arguments(args))
+        let addressed = name == "/usage-reset" || (bot_name.is_some() && name == "/usage_reset");
+        if !addressed {
+            return None;
+        }
+        let args = text.strip_prefix(head)?;
+        let command = Self::arguments(args);
+        // Keep malformed account/count arguments local. A report can be as short
+        // as one word and can mention numbers in the description.
+        if command == Self::Help
+            && !args.split_whitespace().take(2).any(|word| {
+                word.contains(['/', '@']) || word.starts_with('-') || word.parse::<u64>().is_ok()
+            })
+        {
+            return None;
+        }
+        Some(command)
     }
 
     pub(super) fn arguments(text: &str) -> Self {
+        if text.contains(['\r', '\n']) {
+            return Self::Help;
+        }
         let mut args = text.split_whitespace();
         match (args.next(), args.next(), args.next()) {
             (None, None, None) => Self::List,
@@ -142,6 +159,28 @@ fn account_counts(row: &Value) -> Option<(String, u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usage_reset_reports_are_not_malformed_spend_commands() {
+        for text in [
+            "/usage-reset shows wrong count; investigate screenshot",
+            "/usage-reset shows account 2 twice",
+            "/usage-reset 안돼",
+            "/usage_reset@MyBot 2번 계정이 이상해",
+            "/usage_reset@MyBot 잔여 수량이 이상합니다. 확인해 주세요.",
+        ] {
+            assert_eq!(Command::message(text, Some("mybot")), None);
+        }
+        for text in [
+            "/usage-reset codex/2 1 extra",
+            "/usage-reset\ncodex/2 1",
+            "/usage-reset codex/2\n1",
+            "/usage-reset active 1 please",
+            "/usage-reset PRO@example.invalid one please",
+        ] {
+            assert_eq!(Command::message(text, None), Some(Command::Help), "{text}");
+        }
+    }
 
     #[test]
     fn usage_reset_needs_one_account_and_an_explicit_single_use() {

@@ -159,7 +159,8 @@ fn check_text<'a>(text: &'a str, word: &Word, complete: bool) -> Result<&'a str,
 }
 
 /// Whether a sentence of `said` begins at byte `at`: the start of the message, a line break, or
-/// the end of a sentence comes before it (spaces and tabs aside).
+/// the end of a sentence comes before it (spaces and tabs aside). A closing quote
+/// can follow the stop; a straight quote without a gap could instead open the text.
 fn begins_sentence(said: &str, at: usize) -> bool {
     let before = said.get(..at).unwrap_or_default();
     let kept = before.trim_end();
@@ -167,7 +168,13 @@ fn begins_sentence(said: &str, at: usize) -> bool {
         || before
             .get(kept.len()..)
             .is_some_and(|gap| gap.contains('\n'))
-        || kept.ends_with(STOPS)
+        || kept
+            .trim_end_matches(['”', '’', '」', '』', '»'])
+            .ends_with(STOPS)
+        || (kept.len() < before.len()
+            && kept
+                .strip_suffix(['"', '\''])
+                .is_some_and(|s| s.ends_with(STOPS)))
 }
 
 /// Whether a sentence of `said` ends at byte `end`: the text ends with a stop, or the message,
@@ -490,6 +497,12 @@ mod tests {
         );
         accepted("Call yourself Mimi。簡潔に話して。", "簡潔に話して。");
         accepted("Call yourself Mimi！ 簡潔に話して", "簡潔に話して");
+        accepted(
+            "Call yourself “Mimi.” Be warm and concise.",
+            "Be warm and concise.",
+        );
+        accepted("Call yourself \"Mimi.\" Be brief.", "Be brief.");
+        accepted("名前は「ミミ。」簡潔に話して。", "簡潔に話して。");
 
         let refused = |said: &str, text: &str| {
             let why = check_text(text, &word(said), true).unwrap_err();
@@ -506,6 +519,10 @@ mod tests {
         refused("Be dry, never chatty.", "never chatty.");
         refused("Be dry and brief. Never chatty.", "Be dry and");
         refused("You are Mimi\nspeak plainly, kindly", "plainly, kindly");
+        refused("Call yourself “Mimi” and be brief.", "and be brief.");
+        refused("Call yourself “Mimi.” Never be rude.", "be rude.");
+        refused("Call yourself “Mimi.” Be warm and concise.", "Be warm");
+        refused("Call yourself Mimi.\"Be rude.\"", "Be rude.");
     }
 
     #[test]
