@@ -1557,6 +1557,90 @@ fn reports_need_the_current_run_and_accept_plain_text() {
     hub.stop();
 }
 
+/// A report's citation cannot select a thread, substitute for delivered input or switch models.
+#[test]
+fn report_citations_are_context_only() {
+    const OTHER: &str = "800000000000000001";
+    let fake = FakeDiscord::start();
+    let (mut hub, _) = thread_lane(&fake);
+    fake.thread(OTHER, CH);
+    open(&hub, "m-1", &json!({"thread":format!("discord:{THREAD}")}));
+    hub.until(WAIT, || {
+        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
+    });
+    let id = live_id();
+    let owner = format!("discord:{THREAD}/{id}");
+    fake.say(FakeDiscord::message(THREAD, id, OWNER, "Use fake/second."));
+    let db = recovery::db(&hub);
+    let delivery: String = hub.until(WAIT, || {
+        db.query_row(
+            "SELECT i.delivery_id FROM receipts r JOIN inbox i ON i.id = r.inbox_id \
+             WHERE r.target = 'm-1' AND r.request_id = ?1 AND i.state = 'delivered'",
+            [format!("discord:{THREAD}:{id}")],
+            |r| r.get(0),
+        )
+        .ok()
+    });
+    let before = record(&hub, "m-1");
+    let (mut bridge, _) = hello(&hub, &before);
+    let session = &before["session_id"];
+    let other = format!("discord:{OTHER}/950000000000000001");
+    let first = bridge.lane_tool(
+        "first",
+        session,
+        json!({
+            "op":"report", "text":"Ready to switch?", "key":"", "model":"", "message":other,
+            "immediate":false, "evidence":"", "path":"", "attach":[], "needs":"owner"
+        }),
+    );
+    assert_eq!(first["error"], false, "{first}");
+    let covered: String = db
+        .query_row(
+            "SELECT json_extract(evidence, '$.thread_input') FROM reports WHERE key = 'm-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(covered, delivery);
+
+    let quiet = bridge.lane_tool(
+        "quiet",
+        session,
+        json!({"op":"report", "text":"Still here.", "message":owner, "name":"  ", "needs":"none"}),
+    );
+    assert_eq!(quiet["error"], false, "{quiet}");
+    let rows = hub.until(WAIT, || {
+        let rows = lane(&hub, "reports", &json!({"key":"m-1"})).unwrap();
+        (rows[1]["relay"] == "posted").then_some(rows)
+    });
+    assert_eq!(rows.as_array().unwrap().len(), 2);
+    assert_eq!(rows[0]["text"], "Ready to switch?");
+    assert_eq!(rows[1]["text"], "Still here.");
+    let posts = thread_posts(&fake);
+    assert!(posts.contains(&"작업 세션 소식: [주인님 답 필요] Ready to switch?".into()));
+    assert!(posts.contains(&"작업 세션 소식: Still here.".into()));
+    assert_eq!(fake.bot_messages(OTHER), Vec::<Value>::new());
+    let after = record(&hub, "m-1");
+    for field in [
+        "session_id",
+        "session_file",
+        "run_id",
+        "model",
+        "live_model",
+    ] {
+        assert_eq!(after[field], before[field], "{field}");
+    }
+    assert!(after["pending_model"].is_null());
+
+    let refused = bridge.lane_tool(
+        "foreign",
+        session,
+        json!({"op":"model", "message":other, "model":"fake/second"}),
+    );
+    assert_eq!(refused["error"], true, "{refused}");
+    hub.stop();
+}
+
 /// A report accepts empty/null/whitespace `evidence` and `path` schema defaults, refuses non-empty
 /// `evidence` or `path` without storing anything, and still rejects unknown fields.
 #[test]

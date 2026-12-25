@@ -124,7 +124,8 @@ const AFTER_WORK_MODEL: &str = ", look_only?, workflow?, \
     Use an owner check only when a person must judge the result. \
     work.status (key? for one work session, all? to include closed sessions; includes live state, last report and delivery doubt; \
     live_model and live_thinking are current, model and thinking are saved, pending_model and pending_immediate \
-    describe a requested switch; recovering means automatic resume is in progress; \
+    describe a requested switch; model_on_failure and failure_check describe a condition waiting for a failure; \
+    recovering means automatic resume is in progress; \
     with key, its row lists workflows when that lane can activate them), \
     work.history (key: session history), work.reports (key: last 50 reports), \
     work.models (key, model?: search): read-only OMP choices and state for this work session \
@@ -132,6 +133,9 @@ const AFTER_WORK_MODEL: &str = ", look_only?, workflow?, \
     work.model (key, model: exact provider/id[:effort], unique hint[:effort] or :effort on the live model, \
     message: the owner's original switch request, immediate?: true only for explicit interruption to switch now): \
     keep the job; default after the current turn. Queued is not applied. Never substitute or use recovery selectors. \
+    work.model.on_failure (key, model, message, name? exact linked PR check name): arm once for this run on a failed \
+    submitted command check or a failed linked PR check. No immediate switch. work.model.cancel (key, message): \
+    cancel the armed condition. Never promise a future switch without a confirmed arm. \
     work.interrupt (key, message: only the owner's explicit request to interrupt just the current turn, \
     not to switch models or pause the session), \
     work.stop (key, message: the owner's request, reason?): pause and keep the session, work.submit (key, evidence?), \

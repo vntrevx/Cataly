@@ -425,7 +425,7 @@ impl<R: Runtime> Lanes<R> {
         rec.prev = Some(rec.state);
         rec.state = State::Held;
         rec.pending_reopen = None;
-        rec.model_request = None;
+        rec.clear_model_choices();
         let rev = self
             .save(&rec, Some(rev), Some(format!("stop requested: {reason}")))
             .await?;
@@ -700,7 +700,7 @@ impl<R: Runtime> Lanes<R> {
             }
         }
         rec.state = State::Closed;
-        rec.model_request = None;
+        rec.clear_model_choices();
         rec.outcome = Some(intent.outcome.clone());
         rec.closed_ms = Some(now_ms());
         rec.receipt = intent.receipt.clone();

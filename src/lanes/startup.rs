@@ -34,7 +34,7 @@ fn record_binding(
     ownership: &Ownership,
 ) -> Option<String> {
     if rec.session_id.as_ref() != Some(&started.session_id) {
-        rec.model_request = None;
+        rec.clear_model_choices();
     }
     rec.session_id = Some(started.session_id);
     rec.session_file = Some(started.file);

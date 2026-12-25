@@ -51,6 +51,9 @@ pub(crate) struct Outcome {
     pub(crate) detail: String,
     #[serde(default)]
     pub(crate) owner: bool,
+    /// Only a fresh, observed mismatch can trigger a model change, never a saved result.
+    #[serde(skip)]
+    pub(super) command_failed: bool,
 }
 
 fn retired_kind(value: &Value) -> Option<&str> {
@@ -146,6 +149,14 @@ fn excerpt(text: &str) -> String {
 /// Git and proof commands use the C locale and do not prompt for Git credentials.
 pub(crate) const CLEAN_ENV: [(&str, &str); 2] = [("LC_ALL", "C"), ("GIT_TERMINAL_PROMPT", "0")];
 
+#[derive(PartialEq, Eq)]
+enum Verdict {
+    Passed,
+    Failed,
+    Unverified,
+    Owner,
+}
+
 async fn command_check(
     place: &Place,
     cwd: &Path,
@@ -154,10 +165,10 @@ async fn command_check(
     expected_exit: u8,
     pattern: Option<&str>,
     timeout: u64,
-) -> (bool, String) {
+) -> (Verdict, String) {
     let pattern = match pattern.map(regex::Regex::new).transpose() {
         Ok(re) => re,
-        Err(e) => return (false, format!("bad pattern: {e}")),
+        Err(e) => return (Verdict::Unverified, format!("bad pattern: {e}")),
     };
     let spec = Spec {
         argv,
@@ -178,39 +189,47 @@ async fn command_check(
     };
     let done = match ran {
         Ok(done) => done,
-        Err(error) => return (false, error),
+        Err(error) => return (Verdict::Unverified, error),
     };
 
     let stdout = String::from_utf8_lossy(&done.stdout);
     let complete = !done.pipes_held && u64::try_from(done.stdout.len()) == Ok(done.stdout_bytes);
-    let (pass, status, prefer_stderr) = if done.timed_out {
-        (false, format!("no answer within {timeout} s"), true)
+    let (verdict, status, prefer_stderr) = if done.timed_out {
+        (
+            Verdict::Unverified,
+            format!("no answer within {timeout} s"),
+            true,
+        )
     } else if done.cancelled {
-        (false, "command cancelled".into(), false)
+        (Verdict::Unverified, "command cancelled".into(), false)
     } else {
         match done.exit {
             Exit::Code(actual) if actual != i32::from(expected_exit) => (
-                false,
+                Verdict::Failed,
                 format!("exit {actual}, expected {expected_exit}"),
                 true,
             ),
             Exit::Code(_) if pattern.is_some() && !complete => (
-                false,
+                Verdict::Unverified,
                 "stdout incomplete; cannot verify pattern".into(),
                 false,
             ),
             Exit::Code(_) if pattern.is_some_and(|p| !p.is_match(&stdout)) => {
-                (false, "output does not match".into(), false)
+                (Verdict::Failed, "output does not match".into(), false)
             }
-            Exit::Code(actual) => (true, format!("exit {actual}"), false),
-            Exit::Signal(signal) => (false, format!("ended by signal {signal}"), true),
-            Exit::Unknown => (false, "exit status unknown".into(), false),
+            Exit::Code(actual) => (Verdict::Passed, format!("exit {actual}"), false),
+            Exit::Signal(signal) => (
+                Verdict::Unverified,
+                format!("ended by signal {signal}"),
+                true,
+            ),
+            Exit::Unknown => (Verdict::Unverified, "exit status unknown".into(), false),
         }
     };
     // An incomplete stream may end in the middle of a secret that the masker cannot recognize.
     let detail = if !complete {
         status
-    } else if !pass
+    } else if verdict != Verdict::Passed
         && !done.truncated
         && !done.stderr.is_empty()
         && (prefer_stderr || stdout.is_empty())
@@ -221,7 +240,7 @@ async fn command_check(
     } else {
         status
     };
-    (pass, detail)
+    (verdict, detail)
 }
 
 /// How a stored 0.2.10 `file` check is still proved after the update, so a work session open at
@@ -268,7 +287,7 @@ pub(super) async fn run_all(
     workspace: Option<&WorkspaceIdentity>,
 ) -> Vec<Outcome> {
     let futures = signals.iter().map(|signal| async move {
-        let (label, pass, detail, owner) = match signal {
+        let (label, verdict, detail) = match signal {
             Signal::Command {
                 argv,
                 expected_exit,
@@ -280,7 +299,7 @@ pub(super) async fn run_all(
                     Place::Local => format!("command {program}"),
                     Place::Worker(_) => format!("command {program} ({})", place.name()),
                 };
-                let (pass, detail) = command_check(
+                let (verdict, detail) = command_check(
                     place,
                     cwd,
                     workspace,
@@ -290,9 +309,9 @@ pub(super) async fn run_all(
                     *timeout,
                 )
                 .await;
-                (label, pass, detail, false)
+                (label, verdict, detail)
             }
-            Signal::Owner { text } => ("owner confirmation".into(), false, text.clone(), true),
+            Signal::Owner { text } => ("owner confirmation".into(), Verdict::Owner, text.clone()),
             Signal::Unavailable(value) => match stored_file(value) {
                 Some(StoredFile::Exists(path)) => {
                     let target = match place {
@@ -300,15 +319,15 @@ pub(super) async fn run_all(
                         Place::Worker(_) => path.clone(),
                     };
                     let argv = ["test".to_string(), "-e".into(), target];
-                    let (pass, detail) =
+                    let (verdict, detail) =
                         command_check(place, cwd, workspace, &argv, 0, None, DEFAULT_TIMEOUT)
                             .await;
-                    (format!("file {path}"), pass, detail, false)
+                    (format!("file {path}"), verdict, detail)
                 }
-                Some(StoredFile::Owner(text)) => ("owner confirmation".into(), false, text, true),
+                Some(StoredFile::Owner(text)) => ("owner confirmation".into(), Verdict::Owner, text),
                 None => (
                     "stored check".into(),
-                    false,
+                    Verdict::Unverified,
                     retired_kind(value).map_or_else(
                         || "stored proof is unavailable; use a command or owner check".into(),
                         |kind| {
@@ -317,15 +336,15 @@ pub(super) async fn run_all(
                             )
                         },
                     ),
-                    false,
                 ),
             },
         };
         Outcome {
             signal: excerpt(&label),
-            pass,
+            pass: verdict == Verdict::Passed,
             detail: excerpt(&detail),
-            owner,
+            owner: verdict == Verdict::Owner,
+            command_failed: verdict == Verdict::Failed && matches!(signal, Signal::Command { .. }),
         }
     });
     futures_util::future::join_all(futures).await
@@ -426,14 +445,29 @@ mod tests {
         .unwrap();
         let out = run_all(&signals, &Place::Local, &dir, None).await;
         assert_eq!(
-            out.iter().map(|o| (o.pass, o.owner)).collect::<Vec<_>>(),
-            [(true, false), (false, false), (false, false), (false, true)],
+            out.iter()
+                .map(|o| (o.pass, o.owner, o.command_failed))
+                .collect::<Vec<_>>(),
+            [
+                (true, false, false),
+                (false, false, true),
+                (false, false, true),
+                (false, true, false),
+            ],
             "{out:?}"
         );
         assert!(out[0].detail.contains("ready"));
         assert!(out[1].detail.contains("exit 7, expected 0"));
         assert!(out[2].detail.contains("output does not match"));
         assert_eq!(out[3].detail, "Review the screenshot");
+
+        let saved = serde_json::to_value(&out[1]).unwrap();
+        assert!(saved.get("command_failed").is_none());
+        assert!(
+            !serde_json::from_value::<Outcome>(saved)
+                .unwrap()
+                .command_failed
+        );
     }
 
     #[tokio::test]
@@ -471,6 +505,7 @@ mod tests {
         let out = run_all(&signals, &Place::Local, &dir, None).await;
         assert!(!out[0].pass);
         assert_eq!(out[0].detail, "ended by signal 15: error");
+        assert!(!out[0].command_failed);
     }
 
     #[tokio::test]
@@ -487,13 +522,13 @@ mod tests {
         let out = run_all(&signals, &Place::Local, &dir, None).await;
         assert_eq!(
             out.iter()
-                .map(|o| (o.pass, o.detail.as_str()))
+                .map(|o| (o.pass, o.command_failed, o.detail.as_str()))
                 .collect::<Vec<_>>(),
             [
-                (false, "exit 7, expected 0"),
-                (false, "stdout incomplete; cannot verify pattern"),
-                (false, "exit 7, expected 0: progress"),
-                (false, "exit 7, expected 0"),
+                (false, true, "exit 7, expected 0"),
+                (false, false, "stdout incomplete; cannot verify pattern"),
+                (false, true, "exit 7, expected 0: progress"),
+                (false, true, "exit 7, expected 0"),
             ]
         );
     }
@@ -518,5 +553,6 @@ mod tests {
         }
         assert!(!out[2].pass && out[2].detail.contains("within 3 s: waiting"));
         assert!(!out[3].pass && !out[3].detail.contains("ghp_"));
+        assert!(!out[2].command_failed && !out[3].command_failed);
     }
 }

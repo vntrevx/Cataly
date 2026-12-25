@@ -112,15 +112,18 @@ fn lane_tool(name: &str) -> Value {
         "legacy_name": LANE_BRIDGE_LEGACY,
         "label": "Cataly work session",
         "timeout_ms": 10_000,
-        "op_timeout_ms": { "model": super::tool::TIMEOUT_MS, "models": super::tool::TIMEOUT_MS },
-        "description": "This work session only. op report: text, needs? (owner or cataly), attach? (up to 10 files \
+        "op_timeout_ms": { "model": super::tool::TIMEOUT_MS, "models": super::tool::TIMEOUT_MS,
+            "model.on_failure": super::tool::TIMEOUT_MS, "model.cancel": super::tool::TIMEOUT_MS },
+        "description": "This work session only. op report: only text, needs? (none unless a reply is needed), attach? (up to 10 files \
     from your working directory shown in your Discord thread with the post, images inline). \
     op submit: run the agreed proof, with optional shareable evidence. op worktree: path (a worktree you created). \
     op models (model?: search): read-only OMP choices and state \
     {key, models: [provider/id], total, live_model, live_thinking, pending_model}. \
     op model (model: exact provider/id[:effort], unique hint[:effort] or :effort on the live model, \
     message: discord:<thread>/<message> of the owner's direct request here, immediate?: true only for explicit \
-    interruption to switch now): keep this job; default after this turn. No key. Queued is not applied.",
+    interruption to switch now): keep this job; default after this turn. No key. Queued is not applied. \
+    For a future build or check failure use op model.on_failure (model, message; name? only for an exact linked PR check). \
+    It waits once for a submitted command check or linked PR check to fail. model.cancel (message) cancels that condition.",
         "parameters": crate::params::parameters(crate::params::Tool::Lane),
     })
 }

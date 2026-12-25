@@ -221,6 +221,7 @@ fn failure(signal: &str, detail: &str) -> Outcome {
         signal: signal.into(),
         pass: false,
         owner: false,
+        command_failed: false,
         detail: evidence::cut(&evidence::thread_text(detail), 300),
     }
 }
@@ -394,11 +395,13 @@ impl<R: Runtime> Lanes<R> {
         }
         let phase = rec.submission()?.phase;
         if matches!(phase, Phase::Queued | Phase::Checking) {
-            let results = if phase == Phase::Queued {
+            let (results, ticket) = if phase == Phase::Queued {
                 let pending = rec.submission()?;
                 let id = pending.id.clone();
                 pending.phase = Phase::Checking;
                 self.save(&rec, Some(rev), None).await?;
+                // A change armed or replaced while the checks run belongs to a later failure.
+                let ticket = rec.failure_ticket(None).map(str::to_owned);
                 drop(turn);
                 let results = self.proof_results(&rec).await;
                 turn = self.turn(key).await?;
@@ -407,13 +410,14 @@ impl<R: Runtime> Lanes<R> {
                 {
                     return Ok(());
                 }
-                results
+                (results, ticket)
             } else {
                 // A command may already have run; never repeat its effects on restart.
-                vec![failure(
+                let interrupted = failure(
                     "proof interrupted",
                     "The hub stopped before recording the result. Inspect the work before submitting again.",
-                )]
+                );
+                (vec![interrupted], None)
             };
             // Checks can run across a config reload. Capture the stricter policy before
             // recording the result, including results that will never need a card.
@@ -439,6 +443,11 @@ impl<R: Runtime> Lanes<R> {
                 });
             }
             let body = s.body();
+            if let Some(ticket) = ticket
+                && s.results.iter().any(|o| o.command_failed)
+            {
+                self.activate_failure(&mut rec, &ticket).await;
+            }
             rev = self
                 .tell_submission(&rec, rev, "proof recorded", Some(body))
                 .await?;

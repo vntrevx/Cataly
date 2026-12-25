@@ -80,6 +80,7 @@ impl<R: Runtime> Lanes<R> {
         let uploads = attach::of_report(rec, &r.attach)?;
         let needs = r.needs.map(evidence::Needs::as_str);
         let text = r.text.trim();
+        // Only input OMP actually took can be covered, regardless of any report citation.
         let thread_input = self.owner_input(rec, 0, now_ms()).await?.map(|(_, id)| id);
         let cataly = self.cataly_thread(rec).await;
         let relay = if cataly {

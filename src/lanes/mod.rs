@@ -941,7 +941,7 @@ impl<R: Runtime> Lanes<R> {
                 }
                 text(session.interrupt(None).await?)
             }
-            "model" | "models" => {
+            "model" | "models" | "model.on_failure" | "model.cancel" => {
                 self.model_control(
                     key()?,
                     input,
@@ -1028,7 +1028,7 @@ impl<R: Runtime> Lanes<R> {
             && rec.intent.is_none();
         let run = current.then(|| rec.run_id.clone());
         match op {
-            "model" | "models" => {
+            "model" | "models" | "model.on_failure" | "model.cancel" => {
                 if !current || p::KEY.text(input).is_some_and(|other| other != key) {
                     return Err(crate::store::lanes::MOVED_ON.into());
                 }
@@ -1082,7 +1082,7 @@ impl<R: Runtime> Lanes<R> {
                 Ok(json!(receipt))
             }
             other => Err(format!(
-                "unknown op '{other}'; ops: report, submit, worktree, models, model"
+                "unknown op '{other}'; ops: report, submit, worktree, models, model, model.on_failure, model.cancel"
             )),
         }
     }
@@ -1134,8 +1134,7 @@ impl<R: Runtime> Lanes<R> {
                 .into_string()
                 .map_err(|_| "session transcript path is not UTF-8")?
         };
-        let cancelled =
-            rec.session_id.as_deref() != Some(session) && rec.model_request.take().is_some();
+        let cancelled = rec.session_id.as_deref() != Some(session) && rec.clear_model_choices();
         rec.session_id = Some(session.into());
         rec.session_file = Some(file);
         self.save(&rec, Some(rev), None).await?;
@@ -2287,16 +2286,25 @@ impl<R: Runtime> Lanes<R> {
         )
     }
 
-    /// Checks the record and live binding while the caller holds the lane's turn.
+    /// Checks the stored run and optional revision while the caller holds the lane's turn.
+    async fn control_record(
+        &self,
+        key: &str,
+        revision: Option<&str>,
+    ) -> Result<(Record, Revision), String> {
+        let (rec, rev) = self.load(key).await?;
+        if revision.is_some_and(|r| r != revision_text(rev)) || !rec.open() {
+            return Err(crate::store::lanes::MOVED_ON.into());
+        }
+        Ok((rec, rev))
+    }
+
     async fn control_session(
         &self,
         key: &str,
         revision: Option<&str>,
     ) -> Result<(Record, Revision, Arc<R::Session>), String> {
-        let (rec, rev) = self.load(key).await?;
-        if revision.is_some_and(|r| r != revision_text(rev)) || !rec.open() {
-            return Err(crate::store::lanes::MOVED_ON.into());
-        }
+        let (rec, rev) = self.control_record(key, revision).await?;
         let session = self.session(key).ok_or("the work session is not live")?;
         if session.snapshot().session_id != rec.session_id {
             return Err(crate::store::lanes::MOVED_ON.into());

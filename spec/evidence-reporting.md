@@ -76,6 +76,8 @@ lane lifecycle area consumes the completion checker, the step records and the pu
 3. Authority: the daemon accepts a report only when the calling connection belongs to the current run of an open
    lane and to the OMP session recorded for that run. A report from an earlier run, a closed lane, or a session the
    lane no longer owns is refused with "the lane moved on". The lane never names its own key; the daemon knows it.
+   A message reference included in a report is context only: it neither chooses a destination nor
+   authorizes or consumes a model change. `needs: none` is the same as not asking for a reply.
 4. The daemon assigns a per-lane increasing report number, the acceptance time from its own clock, and the run
    identity, writes the record durably, and only then answers. The answer carries the report ID (lane key plus
    number), the time, and one line on the attached items: "nothing attached", "all attached items were seen

@@ -6,6 +6,7 @@
 #                            later pages use <PATH>.page-N.json, or [] when absent
 #                            a missing first-page fixture answers HTTP 404
 #   <response file>.hang  -> never answers; the caller's deadline ends the call
+#   <response file>.gate  -> FIFO; wait for the test's writer to close before answering
 #   gh repo create O/N --private -> writes repos_O_N.json as a private repository
 #   gh auth status        -> logged in
 #   gh run download ID -n NAME --dir D        -> copies gh-data/artifacts/NAME/* into D
@@ -140,6 +141,9 @@ esac
 if [ -f "$file" ]; then
     if [ -f "$file.hang" ]; then
         exec sleep 3600
+    fi
+    if [ -p "$file.gate" ]; then
+        cat "$file.gate" >/dev/null || exit 1
     fi
     cat "$file"
 else

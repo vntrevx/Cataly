@@ -347,7 +347,7 @@ params! {
     /// Why.
     REASON: "reason", Type::Text, "why; timer.cancel: why a timer that answers an owner message goes while nothing was posted there since it was set", [Lead], false;
     /// A name or Discord category ID.
-    NAME: "name", Type::Text, "a job, timer, integration or worker name; persona.set: Cataly's name; category.set or category.clear: exact category name or decimal ID", [Lead], false;
+    NAME: "name", Type::Text, "a job, timer, integration or worker name; persona.set: Cataly's name; category.set or category.clear: exact category name or decimal ID; work.model.on_failure: exact linked PR check name only if specified", [Lead, Lane], false;
     /// A one-shot timer or follow-up deadline.
     AT: "at", Type::Text, "timer.set or promise.set: an instant with its offset (2026-12-06T09:00:00+09:00) or a delay (20m, 1h30m)", [Lead], false;
     /// The period of a follow-up.
@@ -431,7 +431,7 @@ params! {
     /// Changes to a guidance file.
     EDITS: "edits", Type::Each(&Type::Object(EDIT_FIELDS)), "guidance.propose: 1 to 16 numbered changes to show the owner, in order", [Lead], false;
     /// Who the work session needs a reply from.
-    NEEDS: "needs", Type::Choice(&["owner", "cataly", "lead"]), "who needs to respond: owner or cataly (lead is deprecated)", [Lane], false;
+    NEEDS: "needs", Type::Choice(&["none", "owner", "cataly", "lead"]), "report only: none for information, owner or cataly only when a reply is needed (lead is deprecated)", [Lane], false;
     /// A voice request ID.
     VOICE: "voice", Type::Text, "voice.reply: the ID in [voice request <id>]", [Lead], false;
     /// A worker's address.
@@ -490,7 +490,20 @@ pub(crate) fn parameters(tool: Tool) -> Value {
     let mut properties = Map::new();
     let mut required = Vec::new();
     for p in PARAMS.iter().copied().filter(|p| p.offered(tool)) {
-        properties.insert(p.name().to_string(), schema(&p.ty(), p.about()));
+        let about = match (tool, p.name()) {
+            (Tool::Lane, "message") => {
+                "Only for model, model.on_failure and model.cancel: the owner's request in this thread as discord:<thread>/<message>. Omit for reports."
+            }
+            (Tool::Lane, "name") => {
+                "Only for model.on_failure: exact linked PR check name if specified, otherwise omit."
+            }
+            (Tool::Lane, "key") => "Omit: this tool always acts on this work session.",
+            (Tool::Lane, "model") => {
+                "models: optional search; model and model.on_failure: selector or :effort. Omit for reports."
+            }
+            _ => p.about(),
+        };
+        properties.insert(p.name().to_string(), schema(&p.ty(), about));
         if p.required() {
             required.push(p.name());
         }

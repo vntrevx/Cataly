@@ -81,6 +81,9 @@ pub(crate) struct Watch {
     /// The stretch the session has sat settled idle with its goal active.
     #[serde(default)]
     pub(crate) goal_idle: Option<GoalIdle>,
+    /// A future check, unlike a queued switch, must not stop this run from taking input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) on_failure: Option<Box<super::model::OnFailure>>,
 }
 
 /// A stretch a session sat settled idle with its goal active: one alert per stretch.

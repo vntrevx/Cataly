@@ -322,6 +322,12 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
             if !to_lead {
                 continue;
             }
+            if e.kind == EventKind::PrCheckFailed.name()
+                && let Some(ticket) = field(e.fields.as_deref(), "failure_ticket")
+                && let Some(key) = field(e.fields.as_deref(), "lane")
+            {
+                hub.lanes.pr_check_failed(&key, &ticket).await?;
+            }
             // A store read or inbox write that failed may pass: retry under the same identity
             // before advancing the cursor. A persistent file lookup failure must not hide the
             // report text or pretend its attachments were delivered.

@@ -300,6 +300,12 @@ pub(super) fn mark_model(entry: &mut Value, rec: &Record, snap: Option<&Snapshot
         "live_thinking".into(),
         json!(snap.and_then(|s| s.thinking.as_ref())),
     );
+    if let Some(armed) = &rec.watch.on_failure {
+        object.insert("model_on_failure".into(), json!(armed.change.selector));
+        if let Some(check) = &armed.check {
+            object.insert("failure_check".into(), json!(check));
+        }
+    }
     object.insert("pending_model".into(), json!(pending.map(|q| &q.selector)));
     object.insert(
         "pending_immediate".into(),

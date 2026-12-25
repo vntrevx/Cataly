@@ -824,6 +824,15 @@ fn work_model_line(row: &Value) -> String {
     if row["thinking"].is_string() {
         let _ = write!(line, ":{}", lead::text(row, "thinking"));
     }
+    if row["model_on_failure"].is_string() {
+        let model = lead::text(row, "model_on_failure");
+        if row["failure_check"].is_string() {
+            let name = lead::text(row, "failure_check");
+            let _ = write!(line, " | if linked PR check {name} fails: {model}");
+        } else {
+            let _ = write!(line, " | on next check failure: {model}");
+        }
+    }
     if row["pending_model"].is_string() {
         let when = if row["pending_immediate"] == Value::Bool(true) {
             "immediate switch requested"
@@ -1214,6 +1223,21 @@ fn write_event(output: &mut impl std::io::Write, e: &EventRecord) -> std::io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_conditional_switch_is_not_a_pending_or_live_model() {
+        let row = json!({
+            "model": "p/start", "live_model": "p/start", "model_on_failure": "p/after",
+            "failure_check": "Linux build"
+        });
+        let line = work_model_line(&row);
+        assert!(line.contains("live model p/start"), "{line}");
+        assert!(
+            line.contains("if linked PR check Linux build fails: p/after"),
+            "{line}"
+        );
+        assert!(!line.contains("pending model"), "{line}");
+    }
 
     #[test]
     fn pending_work_model_is_not_shown_as_the_current_selection() {

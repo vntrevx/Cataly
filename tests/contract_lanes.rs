@@ -833,7 +833,13 @@ fn thread_switch_model(tag: String) -> FakeModel {
             0 => "second",
             1 => "not-a-fake-id",
             2 => return Some((tool, json!({"op":"models", "model":"secondary"}))),
-            3 => "secondary",
+            3 => {
+                return Some((
+                    tool,
+                    json!({"op":"report", "text":"Found fake/secondary.", "message":tag, "needs":"none"}),
+                ));
+            }
+            4 => "secondary",
             _ => return None,
         };
         Some((tool, json!({"op":"model", "model":model, "message":tag})))
@@ -886,7 +892,7 @@ fn stock_lane_switches_its_own_model_on_a_direct_owner_thread_request() {
     let before = work_status(&l, KEY);
     let request = "이 작업은 유지하고 다음 턴부터 fake/secondary로 바꿔 줘.";
     fake.say(FakeDiscord::message(THREAD, ID, OWNER, request));
-    // Both misses must return to the same turn, leaving the citation usable for the retry.
+    // Neither miss nor a progress report with the same citation spends the owner's request.
     let replies = l.hub.until(WAIT, || {
         let mut replies = Vec::new();
         for body in l.model.bodies() {
@@ -898,14 +904,16 @@ fn stock_lane_switches_its_own_model_on_a_direct_owner_thread_request() {
                 replies.push(content(tail));
             }
         }
-        (replies.len() >= 4).then_some(replies)
+        (replies.len() >= 5).then_some(replies)
     });
     for choice in ["Ambiguous model", "fake/secondary", "fake/second-test"] {
         assert!(replies[0].contains(choice), "{replies:?}");
     }
     assert!(replies[1].contains("model not found"), "{replies:?}");
     assert_model_choices(&replies[2], KEY, &before, &["fake/secondary"]);
-    assert!(replies[3].contains("queued"), "{replies:?}");
+    let reports = l.lane("reports", &json!({"key":KEY})).unwrap();
+    assert_eq!(reports[0]["text"], "Found fake/secondary.", "{replies:?}");
+    assert!(replies[4].contains("queued"), "{replies:?}");
     let after = l.hub.until(WAIT, || {
         let row = work_status(&l, KEY);
         (row["model"] == "fake/secondary" && row["agent"] == "idle").then_some(row)

@@ -29,7 +29,7 @@ const FIELDS: &str = "state merged headRefOid updatedAt totalCommentsCount comme
     reviewThreads(first:100){totalCount pageInfo{hasNextPage} nodes{comments{totalCount}}} \
     commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){totalCount \
     pageInfo{hasNextPage} nodes{__typename ... on CheckRun{databaseId status conclusion} \
-    ... on StatusContext{context state}}}}}}}";
+    ... on StatusContext{id context state}}}}}}}";
 /// Where an answer says whether a list has more than the page asked for.
 const MORE_REVIEWS: &str = "/reviews/pageInfo/hasNextPage";
 const MORE_THREADS: &str = "/reviewThreads/pageInfo/hasNextPage";
