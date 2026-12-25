@@ -366,13 +366,29 @@ impl<R: Runtime> Lanes<R> {
         Ok(rev)
     }
 
-    pub(super) async fn advance_submission(&self, key: &str) -> Result<(), String> {
-        let mut turn = self.turn(key).await?;
-        let (mut rec, mut rev) = self.load(key).await?;
-        if rec.state != State::Claimed || rec.intent.is_some() {
-            return Ok(());
+    /// After a worker call, only the same submission of the same run can use its result.
+    async fn submission_turn(
+        &self,
+        key: &str,
+        expected: Option<&Submission>,
+    ) -> Result<Option<(super::OwnedMutexGuard<()>, Record, super::Revision)>, String> {
+        let turn = self.turn(key).await?;
+        let (rec, rev) = self.load(key).await?;
+        if rec.state != State::Claimed
+            || rec.intent.is_some()
+            || expected.is_some_and(|s| !rec.current_submission(s))
+        {
+            return Ok(None);
         }
-        if rec.submissions.last().is_none_or(|s| s.run != rec.run_id) {
+        Ok(Some((turn, rec, rev)))
+    }
+
+    pub(super) async fn advance_submission(&self, key: &str) -> Result<(), String> {
+        let Some((mut turn, mut rec, mut rev)) = self.submission_turn(key, None).await? else {
+            return Ok(());
+        };
+        let upgrading = rec.submissions.last().is_none_or(|s| s.run != rec.run_id);
+        if upgrading {
             // Finish a submission that was pending when the hub was upgraded.
             let note = rec.claim.take().map_or_else(String::new, |c| c.evidence);
             let quiet = self.proof_is_quiet(&rec).await;
@@ -388,63 +404,48 @@ impl<R: Runtime> Lanes<R> {
                     "The hub stopped before recording the result. Inspect the work before submitting again.",
                 );
                 (vec![interrupted], None)
-            } else if rec.checks.is_empty() {
-                // No command to journal, interrupt or retry. Keep the turn through settlement.
+            } else if rec.checks.is_empty() && rec.empty_workspace.is_none() {
                 (Vec::new(), None)
             } else {
-                let pending = rec.submission()?;
-                let id = pending.id.clone();
-                pending.phase = Phase::Checking;
-                self.save(&rec, Some(rev), None).await?;
-                // A change armed or replaced while the checks run belongs to a later failure.
-                let ticket = rec.failure_ticket(None).map(str::to_owned);
+                // Identity alone is safe to retry. Leave it queued, persisting a legacy
+                // submission's new ID before releasing the turn.
+                let ticket = if rec.checks.is_empty() {
+                    None
+                } else {
+                    rec.submission()?.phase = Phase::Checking;
+                    // A change armed or replaced while the checks run belongs to a later failure.
+                    rec.failure_ticket(None).map(str::to_owned)
+                };
+                if upgrading || !rec.checks.is_empty() {
+                    self.save(&rec, Some(rev), None).await?;
+                }
                 drop(turn);
                 let results = self.proof_results(&rec).await;
-                turn = self.turn(key).await?;
-                (rec, rev) = self.load(key).await?;
-                if rec.state != State::Claimed || rec.intent.is_some() || rec.submission()?.id != id
-                {
+                let Some(current) = self.submission_turn(key, rec.submissions.last()).await? else {
                     return Ok(());
-                }
+                };
+                (turn, rec, rev) = current;
                 (results, ticket)
             };
-            // Checks can run across a config reload. Capture the stricter policy before
-            // recording the result, including results that will never need a card.
-            let quiet = rec.submission()?.quiet || self.proof_is_quiet(&rec).await;
-            let s = rec.submission()?;
-            s.quiet = quiet;
-            s.phase = if results.iter().any(|o| !o.pass && !o.owner) {
-                Phase::Return
-            } else if results.iter().any(|o| o.owner && !o.pass) {
-                Phase::Owner
-            } else {
-                Phase::Ready
-            };
-            s.results = results;
-            // Settle a result with no Discord post as terminal. Even an older hub will
-            // skip it on restart and retire it on the next submission.
-            if s.quiet && s.phase != Phase::Owner {
-                s.receipt = Some(ProofReceipt {
-                    channel: String::new(),
-                    message: String::new(),
-                    render: ProofRender::Result,
-                    quiet: true,
-                });
-            }
-            let body = s.body();
-            if let Some(ticket) = ticket
-                && s.results.iter().any(|o| o.command_failed)
-            {
-                self.activate_failure(&mut rec, &ticket).await;
-            }
             rev = self
-                .tell_submission(&rec, rev, "submission recorded", Some(body))
+                .record_proof(&mut rec, rev, results, ticket.as_deref())
                 .await?;
-            self.status_word(&rec).await;
-            self.approvals.notify_one();
         }
         if rec.submission()?.phase == Phase::Ready && self.ready_to_close(&rec).await {
-            let Err(why) = self.verify_empty_workspace(&rec).await else {
+            // The directory may have changed while the session was busy or awaiting its owner.
+            let mut identity = Ok(());
+            if rec.empty_workspace.is_some() {
+                drop(turn);
+                identity = self.verify_empty_workspace(&rec).await;
+                let Some(current) = self.submission_turn(key, rec.submissions.last()).await? else {
+                    return Ok(());
+                };
+                (turn, rec, rev) = current;
+                if identity.is_ok() && !self.ready_to_close(&rec).await {
+                    return Ok(());
+                }
+            }
+            let Err(why) = identity else {
                 let receipt = lines(&rec.submission()?.results);
                 let note = if receipt.is_empty() {
                     "work submitted"
@@ -471,6 +472,50 @@ impl<R: Runtime> Lanes<R> {
         }
         drop(turn);
         Ok(())
+    }
+
+    async fn record_proof(
+        &self,
+        rec: &mut Record,
+        rev: super::Revision,
+        results: Vec<Outcome>,
+        ticket: Option<&str>,
+    ) -> Result<super::Revision, String> {
+        // Checks can run across a config reload. Capture the stricter policy before
+        // recording the result, including results that will never need a card.
+        let quiet = rec.submission()?.quiet || self.proof_is_quiet(rec).await;
+        let s = rec.submission()?;
+        s.quiet = quiet;
+        s.phase = if results.iter().any(|o| !o.pass && !o.owner) {
+            Phase::Return
+        } else if results.iter().any(|o| o.owner && !o.pass) {
+            Phase::Owner
+        } else {
+            Phase::Ready
+        };
+        s.results = results;
+        // Settle a result with no Discord post as terminal. Even an older hub will
+        // skip it on restart and retire it on the next submission.
+        if s.quiet && s.phase != Phase::Owner {
+            s.receipt = Some(ProofReceipt {
+                channel: String::new(),
+                message: String::new(),
+                render: ProofRender::Result,
+                quiet: true,
+            });
+        }
+        let body = s.body();
+        if let Some(ticket) = ticket
+            && s.results.iter().any(|o| o.command_failed)
+        {
+            self.activate_failure(rec, ticket).await;
+        }
+        let rev = self
+            .tell_submission(rec, rev, "submission recorded", Some(body))
+            .await?;
+        self.status_word(rec).await;
+        self.approvals.notify_one();
+        Ok(rev)
     }
 
     async fn return_submission(

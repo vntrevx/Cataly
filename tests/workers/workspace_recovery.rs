@@ -201,8 +201,14 @@ fn empty_workspace_without_checks_still_requires_its_original_directory() {
     let key = "replaced-before-proof";
     let mut input = open_input(key);
     input["checks"] = json!([]);
+    let data = worker.root.join("bin/omp-data");
+    fs::write(data.join("hold"), "Work session instructions").unwrap();
     lane(&hub, "open", &input).unwrap();
     let before = running(&hub, key);
+    let held = data.join(format!("held-{}", before["session_id"].as_str().unwrap()));
+    hub.until(WAIT, || {
+        (held.exists() && record(&hub, key)["agent"] == "working").then_some(())
+    });
     let work = workspace_dir(&before, &worker_lanes(&worker, &hub_id), key);
     let original = work.with_file_name("original-work");
     fs::write(work.join("draft"), "original data").unwrap();
@@ -213,6 +219,31 @@ fn empty_workspace_without_checks_still_requires_its_original_directory() {
     let why = lane(&hub, "close", &json!({"key":key})).unwrap_err();
     assert!(why.contains("fail empty workspace"), "{why}");
     lane(&hub, "submit", &json!({"key":key})).unwrap();
+
+    // A busy lane cannot reach the pre-close check. Its first committed proof and the
+    // lead's only notice must already report the replacement, not a provisional success.
+    let saved = hub.until(WAIT, || {
+        let saved = stored_lane(&hub, key);
+        (saved["submissions"][0]["phase"] != "Queued").then_some(saved)
+    });
+    let submission = &saved["submissions"][0];
+    assert!(
+        matches!(submission["phase"].as_str(), Some("Return" | "Returned")),
+        "{submission}"
+    );
+    let (count, proof): (i64, String) = rusqlite::Connection::open(hub.state().join("cataly.db"))
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*), MIN(json_extract(fields, '$.proof')) FROM events \
+             WHERE kind = 'work.submitted' AND subject = ?1",
+            [key],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(count, 1, "{proof}");
+    assert!(proof.contains("fail empty workspace"), "{proof}");
+    assert!(held.exists());
+    fs::write(data.join("release"), "").unwrap();
     hub.until(WAIT, || {
         (record(&hub, key)["state"] == "rejected").then_some(())
     });
