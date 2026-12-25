@@ -139,6 +139,29 @@ fn hosted_language_server_starts_on_explicit_hover_not_write_or_edit() {
 }
 
 #[test]
+fn hosted_hover_survives_an_unwritable_analyzer_location() {
+    if !enabled() {
+        return;
+    }
+    let mut host = Hosted::new("headless", "tools: {commands: false}\n");
+    support::create_private_dir(&host.hub.state());
+    let blocked = host.hub.state().join("omp-lsp");
+    std::fs::write(&blocked, "not a directory").unwrap();
+    let started = optional::lsp_fixture(&host);
+    let file = "sample.catalyprobe";
+    std::fs::write(host.hub.root.join("work").join(file), "sample\n").unwrap();
+    host.start();
+    assert!(!started.exists());
+    let args = json!({"action": "hover", "file": file, "line": 1, "symbol": "sample"});
+    let from = host.lead(&format!("Run this.\nCALL lsp {args}"));
+    let hover = host.result(from, "lsp", None);
+    host.settled();
+    assert!(hover.contains("offline-hover-witness"), "{hover}");
+    assert_eq!(std::fs::read(blocked).unwrap(), b"not a directory");
+    assert!(host.hub.stop().success());
+}
+
+#[test]
 fn hosted_rust_hover_uses_lean_defaults_unless_the_project_overrides_them() {
     if !enabled() {
         return;

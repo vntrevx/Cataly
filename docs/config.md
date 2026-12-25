@@ -355,6 +355,8 @@ or the combined size of all sessions. Analyzer children inherit the limit; OMP, 
 and unrelated shell commands do not. A custom server command replaces this launcher.
 An allocation failure can end analysis; the next LSP request can start a new server without
 restarting the session. SSH workers use their own paths and memory limits.
+If Cataly cannot safely load its optional analyzer defaults, OMP keeps your language
+servers available on demand. The plugin's tuning and memory limit require a usable profile.
 
 When `memory_backend` is unset or set to `"omp"`, chat and work sessions keep OMP's existing
 settings, including an explicit `off` or a project-selected backend. To opt in to Mnemopi or

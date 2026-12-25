@@ -273,8 +273,9 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
   Debug and LSP remain offered when owner-enabled; offered tools retain owner approvals.
   Hosted language servers are private and start on demand: neither session startup nor
   automatic diagnostics or formatting on file changes should allocate a workspace index.
-  The machine starting OMP supplies a private, low-priority LSP profile. OMP owns idle
-  shutdown and recovery. Linux limits the default Rust analyzer's data allocations at exec,
+  The machine starting OMP supplies a private, low-priority LSP profile. An unsafe or unavailable
+  profile is not loaded and does not disable OMP's LSP tools. OMP owns idle shutdown and
+  recovery. Linux limits the default Rust analyzer's data allocations at exec,
   never the hub, OMP or the lane's other commands.
   Owner-installed MCP and extensions are trusted, and their live non-stock tools are reported at startup.
 - Child environment starts empty: `PATH`, `HOME`, `TMPDIR`, `LANG`, listed provider credentials,

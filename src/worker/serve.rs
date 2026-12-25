@@ -1827,6 +1827,50 @@ mod tests {
     use tokio::io::AsyncReadExt as _;
     use tokio::net::UnixStream;
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn hosted_analyzer_uses_the_worker_root_and_captured_path_only_for_sessions() {
+        let root = crate::sys::fs::tests::scratch("worker-analyzer");
+        let worker = Worker {
+            hub: "123456".into(),
+            root: root.to_path_buf(),
+            socket: root.join("bridge.sock"),
+            omp: "/worker/omp".into(),
+            path: Some(root.display().to_string()),
+            attempts: Attempts::new(&root),
+            children: Mutex::new(HashMap::new()),
+        };
+        let workspace = WorkspaceSupport::capture(&root);
+        let mut params = SpawnParams {
+            argv: vec!["omp".into()],
+            ..SpawnParams::default()
+        };
+        let probe = ChildCommand::for_omp(&worker, &workspace, &params)
+            .await
+            .unwrap();
+        assert_eq!(probe.argv, ["/worker/omp"]);
+        params.env.insert("CATALY_LAUNCH".into(), "token".into());
+        let plugin = root.join("omp-lsp/plugin");
+        let flag = format!("--plugin-dir={}", plugin.display());
+        let launcher = plugin.join("rust-analyzer");
+        for installed in [false, true] {
+            if installed {
+                std::os::unix::fs::symlink("/bin/sh", root.join("rust-analyzer")).unwrap();
+            }
+            let hosted = ChildCommand::for_omp(&worker, &workspace, &params)
+                .await
+                .unwrap();
+            assert_eq!(hosted.argv, ["/worker/omp", &flag]);
+            let config: Value =
+                serde_json::from_slice(&std::fs::read(plugin.join("lsp.json")).unwrap()).unwrap();
+            assert_eq!(
+                config["servers"]["rust-analyzer"]["command"],
+                json!(installed.then_some(&launcher))
+            );
+            assert_eq!(launcher.is_file(), installed);
+        }
+    }
+
     #[tokio::test]
     async fn bridge_accept_recovers_after_temporary_errors() {
         let root = crate::sys::fs::tests::scratch("worker-bridge");
