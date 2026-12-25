@@ -1565,7 +1565,9 @@ To wait for a failure instead of the end of this turn, say “Switch the parser 
 if its checks fail.” This arms one change for the current run, without holding back messages.
 It waits for a failed command in a submitted proof (wrong exit code or output), or a failure
 reported by a PR already being followed for this session. Specify an exact PR check name to
-listen only to that check. Chat text, missed checks and cancelled jobs are not proof of failure.
+listen only to that check. PR results `failure`, `error` and `startup_failure` trigger the
+switch. A timeout (`timed_out`), cancellation or request for action only sends a notification;
+the choice stays armed for the next matching failure. Chat text and missed checks do not count.
 The first match uses the ordinary switch after the active turn. `cataly status work KEY` shows
 the condition separately from a pending switch. Ask to cancel it before it fires, or choose
 another model. The condition survives a hub restart, not a new run or conversation.
