@@ -54,6 +54,110 @@ fn worker_opens_and_resumes_without_hub_omp() {
     hub.stop();
 }
 
+/// Hold the worker link just before the scan. A send arriving then must wait for at most
+/// that one FIND for the earlier steers, even though neither had a receipt at the beat.
+#[test]
+fn worker_confirms_queued_steers_in_one_find_before_the_next_send() {
+    let (mut hub, repo) = lane_hub("");
+    let w = WorkerBox::new(&hub, "box", 22);
+    enrol(&hub, &w, "dev@box", &[]);
+    let data = w.root.join("bin/omp-data");
+    std::fs::write(data.join("hold"), "Work session instructions").unwrap();
+    std::fs::write(data.join("no-boundary"), "").unwrap();
+    let gate = hub.root.join("bin/ssh-data/find");
+    let listener = std::os::unix::net::UnixListener::bind(&gate).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    start(&mut hub);
+    lane(
+        &hub,
+        "open",
+        &json!({
+            "key":"busy", "title":"Busy worker", "brief":"Review the latch.",
+            "checks":[{"kind":"command","argv":["true"]}], "cwd":repo, "worker":"box",
+        }),
+    )
+    .unwrap();
+    let rec = record(&hub, "busy");
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    let count = |state: &str| -> i64 {
+        db.query_row(
+            "SELECT count(*) FROM deliveries WHERE target='busy' AND kind='steer' AND state=?1",
+            [state],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    hub.until(WAIT, || {
+        let pending: bool = db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM deliveries WHERE target='busy' AND state='sent')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        (!pending
+            && record(&hub, "busy")["agent"] == "working"
+            && remote_text(&rec).contains("Review the latch."))
+        .then_some(())
+    });
+    let messages = [
+        "Check the hinge.",
+        "Inspect the spring.",
+        "Measure the bolt.",
+    ];
+    for text in &messages[..2] {
+        lane(&hub, "send", &json!({"key":"busy", "text":text})).unwrap();
+    }
+    let held = hub.until(WAIT, || match listener.accept() {
+        Ok((stream, _)) => Some(stream),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
+        Err(e) => panic!("{e}"),
+    });
+    assert_eq!(count("sent"), 2);
+    let mut send = UnixStream::connect(hub.socket()).unwrap();
+    send.set_read_timeout(Some(WAIT)).unwrap();
+    let request = json!({"v":1, "id":1, "method":"lane", "params":{
+        "op":"send", "key":"busy", "text":messages[2],
+    }});
+    writeln!(send, "{request}").unwrap();
+
+    // Let OMP append both entries while the one request is still in transit.
+    std::fs::remove_file(data.join("no-boundary")).unwrap();
+    hub.until(WAIT, || {
+        remote_text(&rec).contains(messages[1]).then_some(())
+    });
+    std::fs::write(data.join("no-boundary"), "").unwrap();
+    drop(held);
+    let reply = BufReader::new(send).lines().next().unwrap().unwrap();
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert!(reply.get("ok").is_some(), "{reply}");
+    hub.until(WAIT, || {
+        (count("delivered") == 2 && count("sent") == 1).then_some(())
+    });
+    std::fs::remove_file(data.join("no-boundary")).unwrap();
+    hub.until(WAIT, || (count("delivered") == 3).then_some(()));
+
+    let finds = std::fs::read_to_string(gate.with_extension("log")).unwrap();
+    let first: Value = serde_json::from_str(finds.lines().next().unwrap()).unwrap();
+    let transcript = remote_text(&rec);
+    let prompts = std::fs::read_to_string(data.join("prompts")).unwrap();
+    for text in messages {
+        assert_eq!(transcript.matches(text).count(), 1);
+        assert_eq!(prompts.matches(text).count(), 1);
+        let line = prompts.lines().find(|line| line.contains(text)).unwrap();
+        let cmd: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(cmd["type"], "steer");
+        let message = cmd["message"].as_str().unwrap();
+        let marker = message.split_whitespace().next().unwrap();
+        if text != messages[2] {
+            let markers = first["markers"].as_array().unwrap();
+            assert!(markers.iter().any(|m| m == marker), "{finds}");
+            assert_eq!(finds.matches(marker).count(), 1, "{finds}");
+        }
+    }
+    std::fs::write(data.join("release"), "").unwrap();
+    hub.stop();
+}
 #[test]
 fn offline_worker_is_not_a_local_refusal_without_hub_omp() {
     let (mut hub, repo) = lane_hub("");

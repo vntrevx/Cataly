@@ -2,7 +2,7 @@
 //! after 5 minutes with no remote lane and no pending operation; the channel-0 client; and the table
 //! of every configured worker with its state, as `status` and the panel show it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -1184,14 +1184,63 @@ impl Link {
         .map(|_| ())
     }
 
-    /// A delivery marker in a session file on the worker: its whole-file budget plus the round trip.
-    pub(crate) async fn find(&self, path: &str, marker: &str) -> Result<Value, String> {
+    /// A session-file search on the worker: its whole-file budget plus the round trip.
+    async fn find_in_session(&self, params: Value) -> Result<Value, String> {
         self.call(
             method::FIND,
-            json!({ "path": path, "marker": marker }),
+            params,
             crate::omp::transcript::MARKER_BUDGET + Duration::from_secs(10),
         )
         .await
+    }
+
+    /// A delivery marker, including a proof of absence when possible.
+    pub(crate) async fn find(&self, path: &str, marker: &str) -> Result<Value, String> {
+        self.find_in_session(json!({ "path": path, "marker": marker }))
+            .await
+    }
+
+    /// Only positive receipts count. Older workers understand only the scalar proof search;
+    /// never fall back to it on a failed or ambiguous batch reply.
+    pub(crate) async fn find_markers(
+        &self,
+        path: &str,
+        markers: &[String],
+    ) -> Result<HashSet<String>, String> {
+        if !markers.iter().all(|m| super::delivery_marker(m)) {
+            return Err("invalid delivery marker".into());
+        }
+        let mut found = HashSet::new();
+        if !self.hello.find_markers {
+            for marker in markers {
+                let reply = self.find(path, marker).await?;
+                if reply.get("found").and_then(Value::as_str) == Some("yes") {
+                    found.insert(marker.clone());
+                }
+            }
+            return Ok(found);
+        }
+        for batch in markers.chunks(super::FIND_MAX) {
+            let mut reply = self
+                .find_in_session(json!({ "path": path, "markers": batch }))
+                .await?;
+            let Some(Value::Array(values)) = reply.get_mut("present").map(Value::take) else {
+                return Err("invalid worker marker answer".into());
+            };
+            if values.is_empty() {
+                continue;
+            }
+            if values.len() > batch.len() {
+                return Err("invalid worker marker answer".into());
+            }
+            let mut present: HashSet<String> = serde_json::from_value(Value::Array(values))
+                .map_err(|_| "invalid worker marker answer")?;
+            found.extend(batch.iter().filter_map(|marker| present.take(marker)));
+            if !present.is_empty() {
+                return Err("unexpected worker marker".into());
+            }
+        }
+        Ok(found)
     }
 
     /// The resume check of a session file on the worker.
@@ -3355,6 +3404,41 @@ pub(crate) mod tests {
         );
         next.mux.close();
         assert_eq!(serving.await.unwrap(), crate::cli::exit::OK);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_finds_only_requested_user_markers_with_or_without_batch_support() {
+        let markers = ["[cataly:0123456789abcdef]", "[cataly:aaaaaaaaaaaaaaaa]"].map(String::from);
+        for find_markers in [true, false] {
+            let root = crate::sys::fs::tests::scratch("worker-markers");
+            let (link, serving) = served_with(
+                &root,
+                Hello {
+                    find_markers,
+                    ..Hello::default()
+                },
+            );
+            let user = json!({
+                "type": "message",
+                "message": {"role": "user", "content": format!("{} [cataly:bbbbbbbbbbbbbbbb] private text", markers[0])}
+            });
+            let echo = json!({
+                "type": "message",
+                "message": {"role": "assistant", "content": markers[1]}
+            });
+            std::fs::write(root.join("s.jsonl"), format!("{user}\n{echo}\n{{")).unwrap();
+            let before = link.client.next.load(Ordering::Relaxed);
+            assert_eq!(
+                link.find_markers("s.jsonl", &markers).await.unwrap(),
+                HashSet::from([markers[0].clone()])
+            );
+            let calls = link.client.next.load(Ordering::Relaxed) - before;
+            assert_eq!(calls, if find_markers { 1 } else { 2 });
+            assert!(link.find_markers("../s.jsonl", &markers).await.is_err());
+            link.mux.close();
+            assert_eq!(serving.await.unwrap(), crate::cli::exit::OK);
+        }
     }
 
     #[tokio::test(start_paused = true)]

@@ -55,10 +55,21 @@ pub(crate) const MARKER: &str = "cataly-worker-v1";
 const WORKSPACE_EXEC_ERROR: &str = "worker workspace launch: ";
 /// Longest channel-0 line: up to 8 MiB as base64, plus the managed package licence when uploading.
 pub(crate) const LINE_MAX: usize = 12 * 1024 * 1024;
+/// A quoted delivery marker and comma take 28 bytes. Leave room for the path and envelope
+/// in either direction; the client also checks the exact encoded request size.
+const FIND_MAX: usize = LINE_MAX / 32;
 /// Largest file `read` returns and `write` accepts.
 pub(crate) const FILE_MAX: u64 = 8 * 1024 * 1024;
 /// Remote lanes one worker runs at once, at most.
 pub(crate) const LANES_MAX: u32 = 8;
+
+/// Both random deliveries and early wakes use 16 hex digits. A batch is never a text query.
+fn delivery_marker(marker: &str) -> bool {
+    marker
+        .strip_prefix("[cataly:")
+        .and_then(|s| s.strip_suffix(']'))
+        .is_some_and(|id| id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
 
 /// Worker protocol methods (design 2.2).
 pub(crate) mod method {
@@ -75,8 +86,8 @@ pub(crate) mod method {
     pub(crate) const WORKSPACE: &str = "workspace";
     pub(crate) const SUPERKIT_PREPARE: &str = "superkit_prepare";
     pub(crate) const FORGET: &str = "forget";
-    /// A delivery marker in a session file, searched by the same parser on the worker: the hub
-    /// confirms every delivery this way, and moving an 8 MiB tail each time would not be light.
+    /// A delivery marker (or a batch of positive-only probes) searched on the worker, without
+    /// moving the session file to the hub.
     pub(crate) const FIND: &str = "find";
     /// The resume check of a saved session file, by the same parser on the worker.
     pub(crate) const VERIFY: &str = "verify";
@@ -249,6 +260,8 @@ pub(crate) struct Hello {
     pub(crate) empty_workspace: bool,
     /// The worker can prepare and verify the hub's managed Superkit package.
     pub(crate) managed_superkit: bool,
+    /// `find` accepts `markers` and reports only those present in user entries.
+    pub(crate) find_markers: bool,
     /// `omp --version`'s first line, or why it failed.
     pub(crate) omp: Probed,
     /// `git --version`'s first line, or why it failed.

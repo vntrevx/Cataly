@@ -9,6 +9,8 @@
 #   - a `command="…"` option runs instead of the asked command, with SSH_ORIGINAL_COMMAND set; a line
 #     without it runs the asked command, which for the marker fails with "not found" (exit 127);
 #   - `ssh-data/down` makes every connection fail as an unreachable host does.
+#   - with a `ssh-data/find` socket, pause the first multi-marker FIND until the test closes
+#     its connection. Log that and subsequent FIND requests, not the session traffic.
 # Each connection appends its destination to ssh-data/log.
 dir=$(cd "$(dirname "$0")" && pwd)/ssh-data
 key='' port=22 known=''
@@ -59,6 +61,39 @@ while IFS= read -r kv; do
     [ -n "$kv" ] && set -- "$@" "$kv"
 done < "$env_file"
 if [ -n "$forced" ]; then
+    if [ -S "$dir/find" ]; then
+        # Relay mux frames unchanged. Channel 0 is a stream of JSON lines, not one line per frame.
+        python3 -c '
+import json, socket, struct, sys
+gate = sys.argv[1]
+source, sink = sys.stdin.buffer, sys.stdout.buffer
+pending = bytearray()
+log = None
+while header := source.read(9):
+    size, channel, kind = struct.unpack(">IIB", header)
+    payload = source.read(size)
+    if channel == 0 and kind == 2:
+        pending.extend(payload)
+        while b"\n" in pending:
+            line, _, pending = pending.partition(b"\n")
+            call = json.loads(line)
+            if call.get("method") != "find":
+                continue
+            params = call["params"]
+            if log is None:
+                if len(params.get("markers", [])) < 2:
+                    continue
+                log = open(gate + ".log", "w", buffering=1)
+                with socket.socket(socket.AF_UNIX) as held:
+                    held.connect(gate)
+                    held.recv(1)
+            print(json.dumps(params), file=log)
+    sink.write(header)
+    sink.write(payload)
+    sink.flush()
+' "$dir/find" | env -i "$@" SSH_ORIGINAL_COMMAND="$asked" /bin/sh -c "$forced"
+        exit $?
+    fi
     exec env -i "$@" SSH_ORIGINAL_COMMAND="$asked" /bin/sh -c "$forced"
 fi
 exec env -i "$@" /bin/sh -c "$asked"

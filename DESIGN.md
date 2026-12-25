@@ -826,7 +826,9 @@ path, including remote workers and shared MCP/LSP brokers. This credential isola
   answer to a steer or follow-up only says it was queued; the entry in the session file confirms it, and
   OMP writes that entry only when it takes the message in. Writes are serialized, not receipt waits:
   a running session can take further input while its prior batches await confirmation. Each batch
-  keeps its own ID and is confirmed independently. A written batch is not in doubt while OMP
+  keeps its own ID and is confirmed independently. Live receipts share one transcript search
+  per check, on the worker itself when it supports batched lookups. A missing marker in this
+  search is not proof of non-delivery. A written batch is not in doubt while OMP
   still holds it (its readback counts the queue, which keeps the session busy) or the session is busy (in
   a turn or a dialog), however long that takes; doubt needs a real signal: the 30 s for its entry run once
   the session is idle, from the end of the turn the batch went into (PATCH-01 rule 10), and a process that

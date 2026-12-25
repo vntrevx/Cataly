@@ -910,7 +910,7 @@ async fn handle(
             create_session_dir(&worker, &path)?;
             Ok(json!({}))
         }
-        FileJob::Transcript(name, params) => transcript(&worker, &name, &params),
+        FileJob::Transcript(name, params) => transcript(&worker, &name, params),
         FileJob::Workspace(params) => {
             if params.get("identity_only") == Some(&Value::Bool(true)) {
                 let root_id = workspace::root_id(&worker.root)
@@ -1022,6 +1022,7 @@ async fn hello(worker: &Worker, workspace: &WorkspaceSupport) -> Hello {
         root: worker.root.display().to_string(),
         empty_workspace: current && workspace.available(),
         managed_superkit: current,
+        find_markers: current,
         omp,
         git,
         bridge_link: crate::omp::extension::check().err(),
@@ -1765,11 +1766,24 @@ fn forget(hub: &str) -> Result<Value, String> {
 }
 
 /// `find` and `verify`: the hub's own session-file parsers, run on the worker where the file is.
-fn transcript(worker: &Worker, name: &str, params: &Value) -> Result<Value, String> {
-    use crate::omp::transcript::{Folder, Found, exact, find_marker};
+fn transcript(worker: &Worker, name: &str, mut params: Value) -> Result<Value, String> {
+    use crate::omp::transcript::{Folder, Found, exact, find_marker, present_markers};
+    let batch = params.get_mut("markers").map(Value::take);
     let text = |key: &str| params.get(key).and_then(Value::as_str).unwrap_or_default();
     let path = worker.confine(text("path"))?;
     if name == method::FIND {
+        if let Some(values) = batch {
+            if !matches!(&values, Value::Array(v) if v.len() <= super::FIND_MAX) {
+                return Err("invalid delivery marker batch".into());
+            }
+            let markers: Vec<String> =
+                serde_json::from_value(values).map_err(|_| "invalid delivery marker batch")?;
+            if !markers.iter().all(|m| super::delivery_marker(m)) {
+                return Err("invalid delivery marker".into());
+            }
+            let present = present_markers(&path, &markers).map_err(|e| e.to_string())?;
+            return Ok(json!({ "present": present }));
+        }
         let (found, reason) = match find_marker(&path, text("marker")).map_err(|e| e.to_string())? {
             Found::Yes => ("yes", None),
             Found::Absent => ("absent", None),

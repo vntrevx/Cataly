@@ -100,14 +100,14 @@ one audited server, and `known_hosts`, keys and forced commands are standard, do
 
 | Method | Does | Bound |
 | --- | --- | --- |
-| `hello` | Protocols (worker, bridge), version, OS, arch, root path, `omp` and `git` versions, bridge-link check, `empty_workspace` capability | 10 s |
+| `hello` | Protocols (worker, bridge), version, OS, arch, root path, `omp` and `git` versions, bridge-link check, `empty_workspace` and `find_markers` capabilities | 10 s |
 | `status` | Load, free memory and disk, through the same `sys::host` readers | 5 s |
 | `exec` | One bounded subprocess (argv, cwd, env names, timeout, cap), as `sys::command` | per call |
 | `spawn` / `signal` | Start the worker's own OMP (argv[0] must be `omp`, replaced by the configured path) on a new channel for the hub's `attempt` token (required; `session` optional, for the lease check), recorded before the process exists; TERM or KILL only its own children | start budget |
 | `attempts` | The state of up to 64 attempt tokens: `running` (with PID), `reaped` (with exit and lease) or `unknown` (with reason) | 10 s |
 | `read` / `stat` / `write` | Bounded file access, confined to the worker root | 8 MiB, 10 s |
 | `workspace` | Create or verify a lane's empty workspace under the worker root using `{key, token, create}`, returning `{cwd}` with its canonical path | 10 s |
-| `find` / `verify` | The hub's delivery-marker search and resume check of a session file, run where the file is | 10 s |
+| `find` / `verify` | Search for delivery markers or check a session file for resume. With `find_markers`, a single `find` can return the subset of `markers` present in the live file. Only a full single-marker search can prove absence during recovery. | 10 s |
 | `forget` | Remove this hub's line from `authorized_keys` | 5 s |
 
 - **Workspace ownership.** The hub saves a token for the lane before sending `workspace` with

@@ -25,6 +25,7 @@
 //! quiet notes. If uncertain instead, they stay in doubt without waking the lead about themselves.
 //! Other entries in doubt share one notice ([`Mailbox::notify_in_doubt`]).
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
@@ -946,11 +947,13 @@ impl Mailbox {
     /// Confirm transcript evidence for a tool called by this conversation before
     /// the regular inbox recheck. Never send pending work during authorization.
     pub(crate) async fn confirm_received(&self, current: &Snapshot) -> Result<(), StoreError> {
-        for delivery in self.sent().await? {
+        let sent = self.sent().await?;
+        let live = live_receipts(&sent, Some(current)).await;
+        for delivery in sent {
             if delivery.handle == current.handle
                 && current.session_id.as_ref() == Some(&delivery.session_id)
                 && matches!(
-                    self.check(&delivery, Some(current)).await,
+                    self.check(&delivery, Some(current), live.as_ref()).await,
                     Check::Delivered(_)
                 )
             {
@@ -987,9 +990,12 @@ impl Mailbox {
         // The check and the next batch must refer to one view, even across transcript I/O.
         let current = session.map(Control::snapshot);
         let working = current.as_deref().filter(|s| s.status == Status::Working);
+        let live = live_receipts(&sent, current.as_deref()).await;
         let mut blocked = false;
         for delivery in sent {
-            let mut check = self.check(&delivery, current.as_deref()).await;
+            let mut check = self
+                .check(&delivery, current.as_deref(), live.as_ref())
+                .await;
             // A transcript entry (even in another session) always beats a prompt result.
             if matches!(check, Check::Wait | Check::InDoubt(_))
                 && let Some(reason) = current.as_deref().and_then(|s| refused_wake(&delivery, s))
@@ -1168,15 +1174,29 @@ impl Mailbox {
     /// entry carrying the batch, the process that took it gone, and the same session (ID and file)
     /// bound again in a new process, which a resume admits only after the old one let go of it.
     /// Anything less (a partial, unreadable or unsearched file) keeps the batch in doubt.
-    async fn check(&self, d: &DeliveryRow, snapshot: Option<&Snapshot>) -> Check {
+    async fn check(
+        &self,
+        d: &DeliveryRow,
+        snapshot: Option<&Snapshot>,
+        live: Option<&HashSet<String>>,
+    ) -> Check {
         let now = now_ms();
         let age = now - d.sent_ms;
         // While the process that took the batch runs, absence proves nothing: skip the full
         // search until that process is gone.
         let holds = |s: &Snapshot| s.handle == d.handle && s.stop.is_none();
         let mut found = None;
-        if snapshot.is_some_and(holds) {
-            if transcript::present(d.session_file.clone().into(), marker(&d.id)).await == Ok(true) {
+        if let Some(s) = snapshot.filter(|s| holds(s)) {
+            let present = match live {
+                Some(found) if s.session_file.as_ref() == Some(&d.session_file) => {
+                    !found.is_empty() && found.contains(&marker(&d.id))
+                }
+                _ => {
+                    transcript::present(d.session_file.clone().into(), marker(&d.id)).await
+                        == Ok(true)
+                }
+            };
+            if present {
                 return Check::Delivered(age);
             }
         } else {
@@ -1538,6 +1558,27 @@ impl Mailbox {
             }
         }
     }
+}
+
+/// One positive-only search for the live transcript. An unavailable search proves nothing:
+/// keep waiting under the same rules as a missing marker, never retry each ID separately.
+/// Other files and ended processes still need their own delivery or recovery evidence.
+async fn live_receipts(
+    sent: &[DeliveryRow],
+    current: Option<&Snapshot>,
+) -> Option<HashSet<String>> {
+    let current = current.filter(|s| sent.len() > 1 && s.stop.is_none())?;
+    let file = current.session_file.as_ref()?;
+    let pending = sent
+        .iter()
+        .filter(|d| d.handle == current.handle && d.session_file == *file);
+    pending.clone().nth(1)?;
+    let markers = pending.map(|d| marker(&d.id)).collect();
+    Some(
+        transcript::present_many(file.into(), markers)
+            .await
+            .unwrap_or_default(),
+    )
 }
 
 /// A negative result speaks only for the original wake on this live lead binding.
