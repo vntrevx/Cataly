@@ -432,6 +432,25 @@ credentials = ["ANTHROPIC_API_KEY"]
 extra_flags = ["--no-skills"]
 ```
 
+### Saved usage resets
+
+`/usage-reset` asks OMP for the saved and usable counts by account. No model turn or
+redemption is needed. On Discord, use the command picker in a watched room for a private
+reply. A text reply is visible to that conversation and contains provider IDs, local account
+numbers and counts, not emails, account names or credentials.
+
+Only the configured owner can use this command. To spend **one** saved reset, give the
+listed account and the explicit count `1`. For example, `/usage-reset openai-codex/2 1`
+uses one reset for that account. In the Discord picker set `account` and `count` instead.
+Omitting the count, using `active`, or selecting an unavailable account does not spend one.
+Use an original, recent message, not an edit, forward or quoted example.
+
+Telegram also accepts `/usage_reset@your_bot`. In Slack address the bot in an admitted
+conversation, or configure `/usage-reset` as a slash command on the app with the `commands`
+scope. A reset is not a credit purchase or permission to turn on paid overage. If the
+outcome is uncertain, check `/usage-reset` without arguments. Do not repeat the order:
+another message is a new request.
+
 ### Managed Superkit
 
 The gateway checks the [official Superkit releases](https://github.com/dbc-hbin/omp-superkit/releases)
@@ -1541,6 +1560,15 @@ one. New follow-ups wait for the switch; messages already accepted by OMP may fi
 `cataly status work KEY` distinguishes the pending selection from the current model. Cataly
 saves the new pin only after OMP confirms it and reports the result. A pending choice survives
 a hub restart on the same conversation, not a stop and reopen or a different conversation.
+
+To wait for a failure instead of the end of this turn, say “Switch the parser to provider/id
+if its checks fail.” This arms one change for the current run, without holding back messages.
+It waits for a failed command in a submitted proof (wrong exit code or output), or a failure
+reported by a PR already being followed for this session. Specify an exact PR check name to
+listen only to that check. Chat text, missed checks and cancelled jobs are not proof of failure.
+The first match uses the ordinary switch after the active turn. `cataly status work KEY` shows
+the condition separately from a pending switch. Ask to cancel it before it fires, or choose
+another model. The condition survives a hub restart, not a new run or conversation.
 
 **📡 Watched channels** opens a private channel picker (text and forum channels, up to 25) with
 the watched channels already chosen. On submit the hub first asks Discord, once per newly picked
