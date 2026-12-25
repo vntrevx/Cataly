@@ -678,7 +678,9 @@ inviting the bot.
 - `work.subagents` reads a roster by key alone. `work.open` can take a request or use a verified
   `origin` or `thread_from`, including a direct Discord work-thread hand-off. Neither supplies
   an override. Omitted or empty `checks` require no proof. Git state protects worktree removal,
-  not completion; declared checks and delivery of accepted messages still apply.
+  not completion; declared checks and delivery of accepted messages still apply. Work threads
+  stay open to input during checks. An ordinary close cannot commit between accepting a new
+  request and checking whether it was delivered.
 - Work session tools cannot open, close, post to the owner or lift their own limits (OPC-57).
 - OMP owns goal availability and approval. Chat has no standing goal. For a work session the
   hub requests a goal from the brief and declared checks. A refusal warns but does not stop work.

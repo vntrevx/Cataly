@@ -1,5 +1,6 @@
 //! Compare the real dispatcher against the citation and lifecycle tables, in both orders.
 use super::*;
+use crate::store::relay::{OwnerWords, RelayDone, RelayWrite};
 use rusqlite::{Connection, params};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,10 +135,99 @@ fn citation(db: &Connection, id: i64, source: Source, same: bool, input: &mut Va
     }
 }
 
+fn thread_route(run_id: &str, seq: i64, text: &str) -> RelayWrite {
+    RelayWrite::Handed {
+        relay: "discord".into(),
+        room: "room".into(),
+        message: seq.to_string(),
+        seq,
+        target: "registration".into(),
+        request_id: format!("discord:room:{seq}"),
+        digest: "d".into(),
+        words: Some(OwnerWords::Thread {
+            text: text.into(),
+            run_id: run_id.into(),
+        }),
+    }
+}
+
+fn thread_input(seq: i64, text: &str) -> Message {
+    Message {
+        sender: "owner".into(),
+        text: text.into(),
+        urgent: true,
+        owner: true,
+        identity: None,
+        request_id: Some(format!("discord:room:{seq}")),
+    }
+}
+
+#[tokio::test]
+async fn thread_handoff_and_ordinary_close_have_one_winner() {
+    use crate::host::testing::{Fake, spec};
+    use futures_util::FutureExt;
+
+    for close_first in [false, true] {
+        let (store, _writer, dir) = crate::store::tests::open_temp("thread-close");
+        let (mut lanes, mut rec) = tests::registration_lane(store.clone(), &dir).await;
+        let env = &mut Arc::get_mut(&mut lanes).unwrap().env;
+        env.threads = Arc::new(crate::relay::discord::threads::DiscordThreads::new(
+            env.config.clone(),
+            Arc::new(|_| Err("Discord is not configured".into())),
+        ));
+        let fake = Fake::start();
+        let (session, _) = fake.bind(spec("handle", None)).await.unwrap();
+        let key = rec.key.clone();
+        let (_, rev) = lanes.load(&key).await.unwrap();
+        rec.thread = Some("discord:room".into());
+        rec.checks.clear();
+        rec.session_id = Some(fake.session_id());
+        let rev = lanes.save(&rec, Some(rev), None).await.unwrap();
+        lanes.live_map().insert(key.clone(), session);
+
+        // Discord has already selected this run, but the mailbox has not admitted the input.
+        let text = "check one more thing";
+        let route = thread_route(&rec.run_id, 1, text);
+        assert_eq!(store.relay(route).await.unwrap(), RelayDone::Done);
+        let _turn = lanes.turn(&key).await.unwrap();
+        let gate = lanes.inboxes.gate(&key);
+        let mut handoff = std::pin::pin!(lanes.hand_off(&key, thread_input(1, text)));
+        if !close_first {
+            // Proof holds the lane turn but must not block ordinary thread input.
+            handoff.await.unwrap();
+            assert!(lanes.close_guard(&rec, &gate).await.is_none());
+            assert!(
+                lanes
+                    .receipt(&key, "discord:room:1")
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            continue;
+        }
+
+        // Stop immediately after the last readiness check and start a real hand-off.
+        let writer = lanes.close_guard(&rec, &gate).await.unwrap();
+        assert!(handoff.as_mut().now_or_never().is_none());
+        let (input, close) = tokio::join!(
+            handoff,
+            lanes.commit_close(rec, rev, "done", Vec::new(), Some(writer))
+        );
+        assert_eq!(close.unwrap(), "closed completed");
+        assert!(input.unwrap_err().contains("closed or closing"));
+        assert!(
+            lanes
+                .receipt(&key, "discord:room:1")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(fake.seen("prompt").len(), 0);
+    }
+}
+
 #[tokio::test]
 async fn thread_owner_failed_fresh_launch_retires_pending_and_in_flight_requests() {
-    use crate::store::relay::{OwnerWords, RelayDone, RelayWrite};
-
     for thread in ["discord:other", "discord:room"] {
         let (store, _writer, dir) = crate::store::tests::open_temp("thread-rollback");
         let (lanes, mut rec) = tests::registration_lane(store.clone(), &dir).await;
@@ -148,27 +238,8 @@ async fn thread_owner_failed_fresh_launch_retires_pending_and_in_flight_requests
         rec.session_id = None;
         let rev = lanes.save(&rec, Some(rev), None).await.unwrap();
         let original = rec.run_id.clone();
-        let route = |seq: i64| RelayWrite::Handed {
-            relay: "discord".into(),
-            room: "room".into(),
-            message: seq.to_string(),
-            seq,
-            target: "registration".into(),
-            request_id: format!("discord:room:{seq}"),
-            digest: "d".into(),
-            words: Some(OwnerWords::Thread {
-                text: "stop".into(),
-                run_id: original.clone(),
-            }),
-        };
-        let message = |seq: i64| Message {
-            sender: "owner".into(),
-            text: "stop".into(),
-            urgent: true,
-            owner: true,
-            identity: None,
-            request_id: Some(format!("discord:room:{seq}")),
-        };
+        let route = |seq| thread_route(&original, seq, "stop");
+        let message = |seq| thread_input(seq, "stop");
         // The first message is in the mailbox. The second is durably routed but
         // has not reached it. A third has only selected its destination.
         for seq in [1, 2] {

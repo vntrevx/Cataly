@@ -2574,46 +2574,72 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// Hands an owner message from a lane's thread to that lane (DISC-IN req. 42).
+    /// Read the destination under the same writer that guards an ordinary close's last
+    /// inbox check and intent. A route chosen earlier is not permission to write now.
     pub(crate) async fn hand_off(
         &self,
         key: &str,
         message: Message,
     ) -> Result<crate::host::inbox::Receipt, String> {
+        let gate = self.inboxes.gate(key);
+        let mut writer = gate.writer.lock().await;
         let (mut rec, _) = self.load(key).await?;
         let turn = if rec.desk_draft.is_some() {
+            drop(writer);
             let turn = self.turn(key).await?;
+            writer = gate.writer.lock().await;
+            let run = rec.run_id;
             let rev;
             (rec, rev) = self.load(key).await?;
+            if rec.run_id != run {
+                return Err(crate::store::lanes::MOVED_ON.into());
+            }
             self.desk_input(&mut rec, rev).await?;
             Some(turn)
         } else {
             None
         };
-        if rec.intent.is_some() || rec.state == State::Closing {
-            return Err("the work session is closing".into());
+        if !rec.open() || rec.intent.is_some() || rec.state == State::Closing {
+            return Err("the work session is closed or closing".into());
         }
         let session = self.session(key);
-        if session
-            .as_ref()
-            .is_some_and(|s| s.snapshot().session_id != rec.session_id)
-        {
-            return Err("the work session's identity cannot be verified".into());
+        let mut paused = None;
+        if let Some(s) = session.as_deref() {
+            let snap = s.snapshot();
+            if snap.session_id != rec.session_id {
+                return Err("the work session's identity cannot be verified".into());
+            }
+            if snap
+                .goal
+                .as_ref()
+                .is_some_and(|g| g.status == crate::host::dialogs::GoalStatus::Paused)
+            {
+                paused = Some(s);
+            }
         }
-        if let Some(s) = &session
+        let mailbox = self.mailbox(key);
+        let (receipt, _, notes) = if let Some(s) = paused
             && life::is_answer(
                 &message.sender,
                 message.urgent,
                 message.owner,
                 message.identity.as_deref(),
-            )
-        {
+            ) {
+            // Resuming can need the turn. Store the answer first so a close already
+            // holding that turn sees it, then flush through the usual model gate.
+            let (receipt, row) = mailbox.admit(&message).await?;
+            drop(writer);
             self.resume_for_answer(key, s, true, turn.is_some()).await;
-        }
-        let mailbox = self.mailbox(key);
-        let (receipt, _, notes) = self
-            .inboxes
-            .deliver(&mailbox, &message, session.as_deref())
-            .await?;
+            let notes = self
+                .inboxes
+                .flush(&mailbox, Some(s))
+                .await
+                .unwrap_or_default();
+            (receipt, row, notes)
+        } else {
+            gate.deliver(writer, &mailbox, &message, session.as_deref())
+                .await?
+        };
         drop(turn);
         self.noted(key, notes, false).await;
         // A message the lane's goal keeps out is told at once (LANE req. 47), as for the lead's.
@@ -2792,11 +2818,10 @@ impl Drop for Threading<'_> {
     }
 }
 
-/// One flush or delivery of a lane's inbox at a time, as the lead's inbox has one: two at once
-/// read the same pending rows, or the same batch to resend, and both write them to the lane
-/// (PATCH-01 rules 4 and 11). A lock is held only around the store and session calls of one flush
-/// or delivery, never while its notes are acted on ([`Lanes::noted`]), so the lock order is always
-/// the lane's turn, then its inbox.
+/// One flush or delivery of a lane's inbox at a time: two at once could write the same batch
+/// (PATCH-01 rules 4 and 11). An ordinary close also holds the writer from its last readiness
+/// check through its durable intent. Never take the lane turn or act on notes ([`Lanes::noted`])
+/// under the writer: the lock order is the lane's turn, then its inbox.
 #[derive(Default)]
 struct Inboxes(Mutex<HashMap<String, Arc<InboxGate>>>);
 
@@ -2812,6 +2837,22 @@ impl InboxGate {
         if notes.iter().any(|note| matches!(note, Note::Sent { .. })) {
             self.sent.notify_one();
         }
+    }
+
+    async fn deliver<S: Control>(
+        &self,
+        waiting: tokio::sync::MutexGuard<'_, bool>,
+        mailbox: &Mailbox,
+        message: &Message,
+        session: Option<&S>,
+    ) -> Result<(Receipt, Option<i64>, Vec<Note>), String> {
+        if *waiting {
+            let (receipt, row) = mailbox.admit(message).await?;
+            return Ok((receipt, row, Vec::new()));
+        }
+        let result = mailbox.deliver(message, session).await?;
+        self.wake_after_send(&result.2);
+        Ok(result)
     }
 }
 
@@ -2843,13 +2884,7 @@ impl Inboxes {
     ) -> Result<(Receipt, Option<i64>, Vec<Note>), String> {
         let gate = self.gate(&mailbox.target);
         let waiting = gate.writer.lock().await;
-        if *waiting {
-            let (receipt, row) = mailbox.admit(message).await?;
-            return Ok((receipt, row, Vec::new()));
-        }
-        let result = mailbox.deliver(message, session).await?;
-        gate.wake_after_send(&result.2);
-        Ok(result)
+        gate.deliver(waiting, mailbox, message, session).await
     }
 }
 

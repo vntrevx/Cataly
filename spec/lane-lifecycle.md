@@ -302,9 +302,11 @@ qualifies. This grants no authority to the work session.
     postpone closure.
 57. A lead close respects declared checks unless the owner explicitly overrides them. Before
     running new checks, verify the session is ready to close. Check again before committing.
-58. Close commit: confirm the session is idle with no open dialog and matches the record, then record the close intent
-    (note, check results, identity including process start time) in the lane record. From then on no claim,
-    objection or message changes the decision. Then ask OMP to shut the session down, wait up to 30 s for the process
+58. Ordinary close: confirm the session is idle with no open dialog and matches the record, then record the close
+    intent (note, check results, identity including process start time). The final readiness check and recording
+    the intent are indivisible with respect to thread input. An undelivered message accepted first postpones
+    close. If close commits first, even an earlier routing decision cannot admit a message to the closing run.
+    An explicit owner override does not wait for delivery. Then ask OMP to shut the session down, wait up to 30 s for the process
     to exit, then terminate it. The close is final only when the process with that identity is gone (or the boot ID
     changed); an unreadable process table holds it.
 59. After the process is gone: run the thread-finished hook (42), ask the supervision area to record cost (failure

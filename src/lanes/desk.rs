@@ -201,7 +201,7 @@ impl<R: Runtime> Lanes<R> {
             return false;
         }
         if let Err(error) = self
-            .commit_close(rec, rev, "category unassigned", Vec::new())
+            .commit_close(rec, rev, "category unassigned", Vec::new(), None)
             .await
         {
             crate::log::warn("category session close held", &[("error", &error)]);

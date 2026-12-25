@@ -702,7 +702,20 @@ impl<R: Runtime> Lanes<R> {
     /// the real reason once, and again only when it changes (LANE req. 47).
     async fn held_back(&self, rec: &Record, session: &R::Session) {
         let goal = || session.snapshot().goal.as_ref().map(|g| g.status);
-        if matches!(goal(), Some(GoalStatus::Paused)) {
+        // Count answers before attempting resume. A hand-off arriving after that attempt
+        // must not be reported as blocked by a pause it has not yet had a chance to lift.
+        let status = goal();
+        let waiting = match status {
+            Some(GoalStatus::Paused | GoalStatus::Blocked) => {
+                self.mailbox(&rec.key).list().await.map_or(0, |rows| {
+                    rows.iter()
+                        .filter(|(_, row)| super::life::answers(row))
+                        .count()
+                })
+            }
+            _ => 0,
+        };
+        if waiting > 0 && status == Some(GoalStatus::Paused) {
             self.flush_inbox(&rec.key, session, false).await;
         }
         let why = match goal() {
@@ -714,14 +727,6 @@ impl<R: Runtime> Lanes<R> {
             Some(GoalStatus::Paused) => Some("the goal is paused"),
             Some(GoalStatus::Blocked) => Some("the goal is blocked by its budget"),
             _ => None,
-        };
-        let waiting = match why {
-            Some(_) => self.mailbox(&rec.key).list().await.map_or(0, |rows| {
-                rows.iter()
-                    .filter(|(_, row)| super::life::answers(row))
-                    .count()
-            }),
-            None => 0,
         };
         let why = why.filter(|_| waiting > 0);
         if rec.watch.held_back.as_deref() == why {

@@ -9,7 +9,8 @@
   switching models. Goal and archive availability follow your OMP settings.
 - Ordinary headless work can keep using its confirmed model through a brief bridge outage.
   Long completion checks no longer hide an unexpected exit or consume a failed stop request.
-  A busy session waits before starting fresh checks.
+  A busy session waits before starting fresh checks. An ordinary close can no longer
+  strand a new Discord thread message accepted just as the checks finish.
 - A standalone Discord control no longer answers an unrelated question. You can address
   Cataly with a screenshot in a reserved review room and start work from a Telegram topic.
   Long requests retain the owner's persona instructions. Guidance proposals accept polite

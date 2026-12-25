@@ -19,6 +19,8 @@ use crate::sys::now_ms;
 const CONFIRM_BEAT: Duration = Duration::from_secs(5);
 /// The alert when a held lane starts a turn by itself.
 const HELD_ACTIVE: &str = "a held work session started a turn; it stays held until you continue it";
+const CLOSE_BUSY: &str =
+    "not closed: messages are undelivered or the work session is busy; try again";
 
 /// Goal states that count as stopped for a hold (LANE req. 44).
 const STOPPED: [GoalStatus; 4] = [
@@ -507,7 +509,7 @@ impl<R: Runtime> Lanes<R> {
                 "closed on the owner's word; completion checks waived"
             };
             return self
-                .commit_close(rec, rev, &note, vec![receipt.into()])
+                .commit_close(rec, rev, &note, vec![receipt.into()], None)
                 .await;
         }
         // A submission's proof stands once recorded: its checks are not run again, since one that
@@ -540,16 +542,14 @@ impl<R: Runtime> Lanes<R> {
                 // Only run commands when idle, then check again for input during proof.
                 fresh = if let Err(failure) = self.workspace_proof(&rec).await {
                     vec![failure]
-                } else if !rec.checks.is_empty()
-                    && let Err(busy) = self.require_ready_to_close(&rec).await
-                {
+                } else if !rec.checks.is_empty() && !self.ready_to_close(&rec).await {
                     let owners: Vec<_> = rec
                         .checks
                         .iter()
                         .filter_map(super::checks::owner_requirement)
                         .collect();
                     if owners.is_empty() {
-                        return Err(busy);
+                        return Err(CLOSE_BUSY.into());
                     }
                     owners
                 } else {
@@ -571,29 +571,33 @@ impl<R: Runtime> Lanes<R> {
                 owner_items(results)
             ));
         }
-        self.require_ready_to_close(&rec).await?;
+        let gate = self.inboxes.gate(key);
+        let writer = self.close_guard(&rec, &gate).await.ok_or(CLOSE_BUSY)?;
         let receipt = super::proof::lines(results);
-        self.commit_close(rec, rev, note, receipt).await
+        self.commit_close(rec, rev, note, receipt, Some(writer))
+            .await
     }
 
-    async fn require_ready_to_close(&self, rec: &Record) -> Result<(), String> {
-        if self.ready_to_close(rec).await {
-            Ok(())
-        } else {
-            Err(
-                "not closed: messages are undelivered or the work session is busy; try again"
-                    .into(),
-            )
-        }
+    /// A thread hand-off need not take the lane turn. Hold its inbox writer from the last
+    /// readiness check through the close intent, never across proof or process shutdown.
+    pub(super) async fn close_guard<'a>(
+        &self,
+        rec: &Record,
+        gate: &'a super::InboxGate,
+    ) -> Option<tokio::sync::MutexGuard<'a, bool>> {
+        let writer = gate.writer.lock().await;
+        self.ready_to_close(rec).await.then_some(writer)
     }
 
     /// Records the close intent before stopping the session or touching its worktrees.
+    /// Only an explicit owner close and retirement of an unused desk bypass `close_guard`.
     pub(super) async fn commit_close(
         &self,
         mut rec: Record,
         rev: Revision,
         note: &str,
         lines: Vec<String>,
+        writer: Option<tokio::sync::MutexGuard<'_, bool>>,
     ) -> Result<String, String> {
         if let Some(s) = self.session(&rec.key)
             && s.snapshot().session_id != rec.session_id
@@ -614,6 +618,7 @@ impl<R: Runtime> Lanes<R> {
         let rev = self
             .save(&rec, Some(rev), Some(format!("close intent: {note}")))
             .await?;
+        drop(writer);
         self.finish_close(rec, rev).await
     }
 
