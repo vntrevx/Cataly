@@ -1733,14 +1733,14 @@ mod tests {
         let base = Base::parse("http://127.0.0.1:1").unwrap();
         let rest = Rest::new(base, "token", None).unwrap();
         let checks = Checks {
-            placeholders: Vec::new(),
+            placeholders: vec!["TODO".into()],
             banned: vec!['\u{2014}'],
         };
         let dest = ChannelRef::parse("42").unwrap();
         let posted = rest.post(&dest, "x \u{2014} y", "s", &checks).await;
         assert!(matches!(&posted.outcome, Sent::Rejected(w) if w.contains("U+2014")));
-        let posted = rest.post(&dest, "hi {name}", "s", &checks).await;
-        assert!(matches!(&posted.outcome, Sent::Rejected(w) if w.contains("{name}")));
+        let posted = rest.post(&dest, "hi {todo}", "s", &checks).await;
+        assert!(matches!(&posted.outcome, Sent::Rejected(w) if w.contains("TODO")));
         let posted = rest
             .post(&ChannelRef::Name("x".into()), "ok", "s", &checks)
             .await;

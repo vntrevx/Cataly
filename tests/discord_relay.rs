@@ -214,7 +214,8 @@ const REPLACED: [&str; 3] = ["PUT ⏳", "PUT ✅", "DELETE ⏳"];
 fn owner_message_is_answered_in_linked_parts() {
     let fake = FakeDiscord::start();
     let mut hub = relay_hub(&fake, &[], "");
-    let long = "word ".repeat(600);
+    let literal = r#"`format!("{name}")` {"template":"{foo_bar}"}"#;
+    let long = format!("{literal} {}", "word ".repeat(600));
     hub.fixture("omp", "answer.json", Some(&json!(long).to_string()));
     hub.fixture("omp", "hold", Some("hello lead"));
     hub.start();
@@ -263,6 +264,7 @@ fn owner_message_is_answered_in_linked_parts() {
     // Split at Discord's full limit, as every earlier version stored its parts: a repeated
     // answer is matched against those stored parts.
     let first = creates[0].body["content"].as_str().unwrap();
+    assert!(first.starts_with(literal), "{first}");
     assert!(first.encode_utf16().count() > 1958, "{}", first.len());
     // Only after the answer is posted: add ✅, then remove ⏳.
     fake.wait(WAIT, |f| (reactions(f, source) == REPLACED).then_some(()));

@@ -23,6 +23,8 @@ enabled = true
 provider = "codex"
 voice_channel = "100000000000000003"
 text_channel = "100000000000000004"
+[outgoing]
+placeholder_words = ["TODO"]
 "#,
         )
         .unwrap(),
@@ -90,16 +92,13 @@ async fn codex_result_allows_correction_after_validation_and_definite_rejection(
         rest: &rest,
     };
 
-    let invalid = result.post(REQUEST, "", "Hello {name}").await.unwrap_err();
-    assert!(
-        invalid.contains("unfilled template field {name}"),
-        "{invalid}"
-    );
+    let invalid = result.post(REQUEST, "", "TODO").await.unwrap_err();
+    assert!(invalid.contains("placeholder word 'TODO'"), "{invalid}");
     assert_eq!(posts(&seen), Vec::<Value>::new());
     let rejected = result.post(REQUEST, "", "Work finished").await.unwrap_err();
     assert!(rejected.contains("403"), "{rejected}");
     result
-        .post(REQUEST, "Summary", "Corrected work result")
+        .post(REQUEST, "Summary", "Corrected work result {name}")
         .await
         .unwrap();
     let repeated = result.post(REQUEST, "", "Duplicate").await.unwrap_err();
@@ -109,7 +108,7 @@ async fn codex_result_allows_correction_after_validation_and_definite_rejection(
     assert_eq!(requests.len(), 2, "only the rejected and corrected posts");
     assert_eq!(
         requests[1]["content"],
-        "[Voice work result] Summary\nCorrected work result"
+        "[Voice work result] Summary\nCorrected work result {name}"
     );
     assert_eq!(requests[0]["nonce"], requests[1]["nonce"]);
     assert_eq!(requests[1]["enforce_nonce"], true);
