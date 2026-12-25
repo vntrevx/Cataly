@@ -41,6 +41,7 @@ struct State {
     /// The next `chat.postMessage` calls answered 429 asking for more than the client waits.
     limited: u32,
     post_error: Option<String>,
+    post_receipt_channel: Option<String>,
     history_hold: Option<watch::Receiver<bool>>,
     /// Channel -> (Slack error, remaining failures); None keeps failing until changed.
     read_errors: HashMap<String, (String, Option<usize>)>,
@@ -154,6 +155,11 @@ impl FakeSlack {
         self.state.lock().unwrap().post_error = Some(error.into());
     }
 
+    /// Deliver normally but return a different conversation in the success receipt.
+    pub fn report_next_post_in(&self, channel: &str) {
+        self.state.lock().unwrap().post_receipt_channel = Some(channel.into());
+    }
+
     /// Holds `conversations.history` responses, including retries, until explicitly released.
     /// The socket and other Web API methods remain live; send `true` to release history.
     pub fn hold_history(&self) -> watch::Sender<bool> {
@@ -259,10 +265,18 @@ impl FakeSlack {
 
     /// Pushes one event in an envelope.
     pub fn push(&self, event: Value) -> String {
-        let payload = serde_json::Map::from_iter([
+        self.push_from(Some(TEAM), event)
+    }
+
+    /// Socket Mode can deliver callbacks for other installations of the same app.
+    pub fn push_from(&self, team: Option<&str>, event: Value) -> String {
+        let mut payload = serde_json::Map::from_iter([
             ("type".into(), Value::String("event_callback".into())),
             ("event".into(), event),
         ]);
+        if let Some(team) = team {
+            payload.insert("team_id".into(), Value::String(team.into()));
+        }
         self.envelope(json!({"type": "events_api", "payload": payload}))
     }
 
@@ -438,7 +452,10 @@ async fn answer(
             if let Some(error) = state.lock().unwrap().post_error.take() {
                 return Ok(reply(200, &json!({"ok": false, "error": error})));
             }
-            let channel = body["channel"].as_str().unwrap_or("").to_string();
+            let channel = match body["channel"].as_str().unwrap_or("") {
+                OWNER => "D0OWNER",
+                id => id,
+            };
             let ts = {
                 let mut s = state.lock().unwrap();
                 s.next_ts += 100;
@@ -450,14 +467,10 @@ async fn answer(
             if let Some(t) = body["thread_ts"].as_str() {
                 m["thread_ts"] = json!(t);
             }
-            state
-                .lock()
-                .unwrap()
-                .history
-                .entry(channel.clone())
-                .or_default()
-                .push(m);
-            ok(json!({"channel": channel, "ts": ts}))
+            let mut s = state.lock().unwrap();
+            s.history.entry(channel.into()).or_default().push(m);
+            let reported = s.post_receipt_channel.take();
+            ok(json!({"channel": reported.as_deref().unwrap_or(channel), "ts": ts}))
         }
         "chat.update" | "reactions.add" | "reactions.remove" => ok(json!({})),
         "conversations.info" => ok(

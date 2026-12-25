@@ -744,10 +744,21 @@ impl Rest {
                 Kind::Idempotent,
             )
             .await?;
-        channel
-            .get("id")
-            .and_then(Value::as_str)
-            .and_then(Snowflake::parse)
+        // A channel ID alone does not prove who can read the message.
+        if channel_kind(&channel) != Some(ChannelType::Private)
+            || channel
+                .get("guild_id")
+                .is_some_and(|guild| !guild.is_null())
+            || !matches!(
+                channel.get("recipients").and_then(Value::as_array).map(Vec::as_slice),
+                Some([recipient]) if types::id_of(recipient.get("id")) == Some(user)
+            )
+        {
+            return Err(RestError::refused(
+                "Discord did not confirm the DM recipient",
+            ));
+        }
+        types::id_of(channel.get("id"))
             .ok_or_else(|| RestError::refused("Discord named no direct-message channel"))
     }
 
@@ -1047,6 +1058,21 @@ impl Rest {
         body: Value,
     ) -> Result<Created, RestError> {
         self.create_with(channel, body, &[]).await
+    }
+
+    /// One literal private reply, with no previews or uncertain retries.
+    pub(crate) async fn send_private(
+        &self,
+        dm: Snowflake,
+        text: &str,
+        seed: &str,
+    ) -> Result<(), RestError> {
+        let body = json!({
+            "content": text,
+            "nonce": nonce(seed, 0),
+            "flags": MessageFlags::SUPPRESS_EMBEDS.bits(),
+        });
+        self.create_as(dm, body, &[], Kind::Single).await.map(drop)
     }
 
     /// [`Rest::create`] with files attached (`multipart/form-data`); an embed shows one with

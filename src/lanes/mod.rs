@@ -896,33 +896,6 @@ impl<R: Runtime> Lanes<R> {
         Ok(Admission { exe, _slot: slot })
     }
 
-    /// DESIGN 9.2 for the terminal runtime. A headless lane is fenced when `get_state.usageLimit`
-    /// reports extra usage; OMP 19.1.1 gives extensions no view of that state, so the bridge cannot
-    /// report it from a tern session. A tern lane therefore starts only while a fresh account-limits
-    /// read shows no paid extra usage for its model's provider; an unreadable answer refuses too.
-    async fn tern_spend(&self, rec: &Record) -> Result<(), String> {
-        if rec.runtime != crate::config::session::RuntimeKind::Tern {
-            return Ok(());
-        }
-        let provider = rec.model.split_once('/').map_or("", |(p, _)| p);
-        let omp = &self.env.omp;
-        let read = omp.usage.read(omp.path().as_deref(), false).await;
-        let snapshot = read.snapshot.filter(|_| !read.stale).ok_or_else(|| {
-            format!(
-                "a tern lane starts only after the account limits rule out paid extra usage, and \
-                 they could not be read ({}); use the headless runtime",
-                read.error.as_deref().unwrap_or("stale answer")
-            )
-        })?;
-        if snapshot.usage.extra_usage(provider) {
-            return Err(format!(
-                "the {provider} account reports paid extra usage, and a tern session cannot be \
-                 fenced before a request bills it; use the headless runtime"
-            ));
-        }
-        Ok(())
-    }
-
     /// Runs one operation for the owner or the lead; the answer is JSON for the CLI and the tools.
     pub(crate) async fn call(
         self: &Arc<Self>,
@@ -1829,7 +1802,6 @@ impl<R: Runtime> Lanes<R> {
         }
         let mut rec = Self::build(valid, config, crate::host::random_hex(8));
         rec.empty_kickoff_pending = empty && has_kickoff;
-        self.tern_spend(&rec).await?;
         if !empty && let Some(word) = &valid.owner_word {
             // Refuse known bad inputs before spending the override on a thread or checkout.
             // The path is checked again at Git time, after any thread creation.

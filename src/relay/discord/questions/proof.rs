@@ -364,6 +364,7 @@ impl<T: Runtime> Intake<T> {
                 body: view.body.clone(),
                 stamp: view.stamp.clone(),
                 state: State::Open,
+                reply_ready: true,
                 items: None,
                 draft: Vec::new(),
                 extra: Vec::new(),

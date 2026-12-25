@@ -71,10 +71,13 @@ question does not require remote approvals. If the question cannot be shown, use
 inspection and answer commands below.
 If a model error ends the run after OMP's retries, `owner_alerts` routes an urgent alert and
 a warning replaces the hourglass on the thread messages that run received.
-`cataly status work <key>` shows original pending dialog IDs and short titles. Read one complete prompt
+`cataly status work <key>` shows current dialog IDs and short titles. Read one complete prompt
 with `cataly status work <key> --dialog <id>` (JSON, read in bounded pages), then answer with
 `cataly work answer <key> <dialog-id> '<JSON answer>'` when a question card is unavailable.
 If the prompt changes during a paged read, the read is refused rather than mixing versions.
+For a headless confirmation or selection, use the ID shown for that opening. A replacement
+has a new ID even if its text is identical. On Discord, use the button or reply directly
+to the question card. Sending “yes” or “1” elsewhere does not choose an option.
 
 Ask Cataly which subagents are running in a work session, or run `cataly work subagents <key>`
 to see the IDs, agent names and states OMP reports for a live headless session. Use `--json`
@@ -142,6 +145,12 @@ The hub also masks, wherever they appear as written, the secrets it holds: these
 voice key once read, and the environment variables it started with whose name ends like a secret's
 (`…_KEY`, `…TOKEN`, `…SECRET`, `…PASSWORD`, …). Values under 8 characters or with a blank are
 left out. A token replaced in its file stays masked until the hub restarts.
+
+To see an unmasked value, ask Cataly in your own words. For example: “Send that value to
+my DM.” Cataly sends it once to the configured owner's one-to-one DM on the same Discord,
+Telegram or Slack account. A request in a group never sends the value to the group. Ordinary
+replies and logs stay masked. If the DM is unavailable, there is no public fallback. If the
+outcome is uncertain, check the DM before requesting another copy.
 
 ## Checking, writing and applying the file
 
@@ -407,8 +416,8 @@ and look-only work pin both to `0`, even on workers and Tern. The overlays are w
 once per hub run, so a change of `eval` takes effect when the hub restarts (`cataly config reload`
 alone does not change it).
 
-When eval is enabled, a cell runs with your user's rights, outside the shell rules, so the shell
-veto's spend guard (rule 0) does not see what it runs. It can drive the browser you are logged in
+OMP handles shell approvals. When eval is enabled, a cell runs with your user's rights.
+It can drive the browser you are logged in
 to and, when you turned on OMP's computer use (`computer.enabled`), your desktop. With `on` and
 OMP's default approvals nothing asks first; with `ask`, read the code on each approval before you
 press it.
@@ -426,7 +435,7 @@ usable by hosted code. See [the safety limits](../DESIGN.md#92-accidental-spend-
 | `memory_backend` | string | `"omp"` | `omp`, `mnemopi`, `off` | Memory for normal hosted sessions; `omp` leaves the choice to the running OMP profile and project settings. |
 | `credentials` | list of strings | `[]` | environment variable names: upper-case letters, digits, `_`, not starting with a digit, not starting with `CATALY_` | Variables passed from the hub's environment to OMP (provider keys). Nothing else is passed. A name the hosted policy pins (`PI_PY`, `PI_JS`) gets the overlay's value instead. |
 | `extra_flags` | list of strings | `[]` | `--name` or `--name=value` only | Extra OMP command-line flags. Refused: flags the hub sets itself (`--mode`, `--session-dir`, `--resume`/`-r`, `--continue`/`-c`, `--restore`, `--fork`, `--print`/`-p`, `--goal`, `--plan`, `--approval-mode`, `--auto-approve`, `--yolo`, `--cwd`, `--config`, `--model`, `--thinking`, `--append-system-prompt`, `--system-prompt`, `--tools`, `--no-session`), `--extension`, and anything starting with `approval` or containing `approve`. |
-| `spend_phrases` | list of strings | `[]` | any; matched case-insensitively, blanks dropped | Extra phrases that mark an OMP dialog as an offer to spend money, beside the built-in ones. Such dialogs are never accepted for you. |
+| `spend_phrases` | list of strings | `[]` | any; matched case-insensitively, blanks dropped | Cancel a headless OMP dialog only if it matches a phrase you list. No built-in spending phrases. Repeated matches do not stop the session. |
 | `runtime` | string | `"headless"` | `headless`, `tern` | Where new sessions on this machine run. Work sessions on remote workers always run headless, independent of this setting. A stored session keeps the runtime selected when it started. |
 | `tern` | string | `"tern"` | non-blank; absolute path or name on `PATH` | The Tern executable, used for sessions on this machine when `runtime = "tern"`. |
 | `tern_session` | string | none (the session shown) | any non-blank name | The Tern session new blocks open in. |
@@ -447,6 +456,11 @@ extra_flags = ["--no-skills"]
 ```
 
 ### Saved usage resets
+
+You can ask Cataly to check balances or use a saved reset in plain language. Name the
+account and amount once. Cataly does not add a second confirmation or answer OMP's own
+questions for you. If a provider already bills for extra usage, continuing work can cost
+money. Cataly does not turn on paid overage or change your provider settings at startup.
 
 `/usage-reset` asks OMP for the saved and usable counts by account. No model turn or
 redemption is needed. On Discord, use the command picker in a watched room for a private
@@ -1317,8 +1331,8 @@ alerts. The keys are still accepted and ignored; `cataly config check` warns onc
 they can be deleted.
 
 `[work.shell]` (`deny` and `allow`) is retired. It is accepted and ignored, even with old invalid
-patterns; `cataly config check` warns once. The built-in spending rule still applies to every
-session. Work session records keep the retired fields for one version so rollback can read them.
+patterns; `cataly config check` warns once. OMP handles command permissions.
+Work session records keep the retired fields for one version so rollback can read them.
 
 ```toml
 [work]

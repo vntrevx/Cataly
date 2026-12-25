@@ -15,13 +15,13 @@ use crate::store::lead::LeadWrite;
 
 /// Candidate kinds for the lead (WS req. 3, A24, OJ req. 7, 52). A held room is told to the lead once
 /// (DESIGN 9.3, COORD-13), besides the reply the relay posts in the room; intake stops are the
-/// owner's to fix and stay with him.
-const TO_LEAD: [EventKind; 25] = [
+/// owner's to fix and stay with him. Configured dialog cancellations likewise go only to the
+/// owner: even an older urgent notice must not prompt the lead to try again.
+const TO_LEAD: [EventKind; 24] = [
     EventKind::LaneAlert,
     EventKind::ModelFallback,
     EventKind::ModelRestored,
     EventKind::ModelUnexpected,
-    EventKind::SpendOffer,
     EventKind::Digest,
     EventKind::HubResumed,
     EventKind::StreamLine,
@@ -622,6 +622,32 @@ mod tests {
         assert!(!text.contains("its thread is yours"), "{text}");
         let report = record(EventKind::WorkMessage, None);
         assert!(!text_of(&report, std::path::Path::new("cataly"), None).contains("not posted"));
+    }
+
+    #[tokio::test]
+    async fn spend_offer_notifies_the_owner_without_feeding_the_lead_inbox() {
+        let config = crate::config::parse(
+            "[discord]\nowner = \"100000000000000001\"\nchannels = [\"100000000000000010\"]\n",
+        )
+        .unwrap();
+        let emit = crate::host::lead::spend_offer(crate::host::Role::Lead, "lead");
+        let notice = crate::jobs::event::hub_post(emit, &config, 5);
+        assert_eq!(notice.destinations, [crate::config::HOME_DESTINATION]);
+        assert!(!notice.urgent);
+        assert_eq!(notice.kind, "session.spend_offer");
+        let mut old = event("hub", EventKind::SpendOffer.name(), &[]);
+        old.urgent = true;
+        let (store, _writer, _dir) = open_temp("route-spend-offer");
+        let stored = store.append_events(vec![old, notice]).await.unwrap();
+        let page = store
+            .read(|r| {
+                let kinds = serde_json::to_string(&TO_LEAD.map(EventKind::name)).unwrap();
+                r.route_batch(0, &kinds)
+            })
+            .await
+            .unwrap();
+        assert_eq!(page.events, Vec::<crate::store::EventRecord>::new());
+        assert_eq!(page.through, stored.last().map(|e| e.id));
     }
 
     #[tokio::test]

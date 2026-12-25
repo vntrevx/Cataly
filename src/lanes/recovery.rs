@@ -36,16 +36,13 @@ impl<R: Runtime> Lanes<R> {
         config: &crate::config::Config,
         rec: &Record,
     ) -> Result<super::Admission<'_>, Refusal> {
-        let admission = self
-            .admission(
-                config,
-                Some(&rec.key),
-                rec.worker.as_deref(),
-                rec.pending_reopen.as_ref().is_some_and(|p| p.owner),
-            )
-            .await?;
-        self.tern_spend(rec).await.map_err(Refusal::Denied)?;
-        Ok(admission)
+        self.admission(
+            config,
+            Some(&rec.key),
+            rec.worker.as_deref(),
+            rec.pending_reopen.as_ref().is_some_and(|p| p.owner),
+        )
+        .await
     }
 
     /// `None` is the legacy no-journal case: the caller must still prove a free lease.

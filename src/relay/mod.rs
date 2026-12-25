@@ -38,6 +38,8 @@ pub(crate) struct Inbound {
     pub(crate) text: String,
     /// Byte offset after any bot address. Quoted or code examples have no control text.
     control_start: Option<usize>,
+    /// Original prose around inline identifiers. Citable, never a standalone command.
+    citation_only: Option<String>,
     /// Lines the owner did not write (reply context): passed as data, never as the request
     /// (OPC-08, OPC-11).
     pub(crate) data: Vec<String>,
@@ -55,10 +57,21 @@ pub(crate) struct Inbound {
 }
 
 impl Inbound {
-    /// The same words for direct commands and for citations, without copying the message.
+    /// Direct commands must be entirely in the owner's own text.
     fn control_text(&self) -> Option<&str> {
         self.text.get(self.control_start?..)
     }
+}
+
+fn inline_identifier(text: &str) -> bool {
+    text.contains(char::is_alphanumeric)
+        && text
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+fn citation_prose(text: &str) -> bool {
+    !text.trim_start().starts_with(['/', '>', '`']) && text.contains(char::is_alphabetic)
 }
 
 /// How posting one part ended (MSG-05; DISC-OUT req. 5-6, 16, 26).

@@ -242,14 +242,18 @@ impl Bridge {
         id
     }
 
-    /// The answer to request `id`; answers to other requests read meanwhile are dropped.
     fn reply(&mut self, id: u64) -> Value {
+        self.reply_frame(id)["ok"].take()
+    }
+
+    /// The answer to request `id`; answers to other requests read meanwhile are dropped.
+    fn reply_frame(&mut self, id: u64) -> Value {
         loop {
             let mut reply = String::new();
             self.reader.read_line(&mut reply).unwrap();
             let v: Value = serde_json::from_str(&reply).unwrap();
             if v["id"] == id {
-                return v["ok"].clone();
+                return v;
             }
         }
     }
@@ -271,7 +275,7 @@ fn hello(hub: &TestHub, rec: &Value) -> (Bridge, Value) {
 
 const SUB_NO_TOOL: &str = "a subagent has no Cataly tool";
 
-/// A lead subagent inherits the reset guard, not the lead's authority.
+/// A lead subagent cannot exercise the lead's authority.
 #[test]
 fn lead_subagent_cannot_run_the_lead_tool() {
     let (mut hub, work) = lane_hub("");
@@ -298,7 +302,7 @@ fn lead_subagent_cannot_run_the_lead_tool() {
     hub.stop();
 }
 
-/// A lane's subagent inherits the reset guard but cannot run the lane tool.
+/// A lane's subagent cannot report on the lane's behalf.
 #[test]
 fn lane_subagent_cannot_run_the_lane_tool() {
     let (mut hub, _) = lane_hub("");
@@ -313,11 +317,6 @@ fn lane_subagent_cannot_run_the_lane_tool() {
     );
     assert_eq!(welcome["role"], "lane", "{welcome}");
     assert_eq!(welcome["tools"], json!([]));
-    let veto = sub.call(
-        "bridge.shell",
-        json!({"tool":"bash", "session":"lane-sub", "command":"omp config set claudeResets.autoRedeem5h yes"}),
-    );
-    assert_eq!(veto["allow"], false, "{veto}");
     let v = sub.lane_tool(
         "sub-report",
         &json!("lane-sub"),
@@ -1121,7 +1120,7 @@ fn a_long_dialog_answer_is_not_refused_for_its_size() {
 }
 
 #[test]
-fn local_status_exposes_the_original_dialog_and_owner_cli_can_answer() {
+fn local_status_exposes_the_current_dialog_and_owner_cli_can_answer() {
     let (mut hub, _) = lane_hub("");
     let omp = hub.root.join("bin/omp");
     let fixture = std::fs::read_to_string(&omp).unwrap();
@@ -1137,7 +1136,7 @@ fn local_status_exposes_the_original_dialog_and_owner_cli_can_answer() {
     .unwrap();
     let status = hub.until(WAIT, || {
         let status = hub.json(&["status", "work", "local-dialog", "--json"]);
-        (status[0]["dialogs"][0]["id"] == "Eval-Local1").then_some(status)
+        status[0]["dialogs"][0]["id"].is_string().then_some(status)
     });
     let id = status[0]["dialogs"][0]["id"].as_str().unwrap();
     let dialog = hub.json(&["status", "work", "local-dialog", "--dialog", id, "--json"]);
@@ -1150,7 +1149,7 @@ fn local_status_exposes_the_original_dialog_and_owner_cli_can_answer() {
     assert!(shown.status.success(), "{shown:?}");
     let shown = String::from_utf8(shown.stdout).unwrap();
     assert!(
-        shown.contains("Eval-Local1") && shown.contains("console.log(1)"),
+        shown.contains(id) && shown.contains("console.log(1)"),
         "{shown}"
     );
     let answered = hub.cli(&[
@@ -1197,21 +1196,21 @@ fn status_lists_large_dialogs_and_reads_one_in_bounded_pages() {
     let status = hub.until(WAIT, || {
         let status = hub.json(&["status", "work", "--json"]);
         let rows = status.as_array().unwrap();
-        (rows.len() == 2 && rows.iter().all(|row| row["dialogs"][0]["id"] == "eval-1"))
+        (rows.len() == 2 && rows.iter().all(|row| row["dialogs"][0]["id"].is_string()))
             .then_some(status)
     });
     for row in status.as_array().unwrap() {
         assert_eq!(row["approvals"], 1);
     }
-    let dialog = hub.json(&[
-        "status",
-        "work",
-        "large-one",
-        "--dialog",
-        "eval-1",
-        "--json",
-    ]);
-    assert_eq!(dialog["id"], "eval-1");
+    let first = status
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["key"] == "large-one")
+        .unwrap();
+    let id = first["dialogs"][0]["id"].as_str().unwrap();
+    let dialog = hub.json(&["status", "work", "large-one", "--dialog", id, "--json"]);
+    assert_eq!(dialog["id"], id);
     assert_eq!(
         dialog["title"],
         format!("Allow tool: eval\nLanguage: javascript\nCode:\n{code}")
@@ -2371,26 +2370,51 @@ fn model_barrier_tells_a_headless_lane_once(hub: &TestHub, b: &mut Bridge, key: 
     assert_eq!(check(), Value::Null, "a passing turn clears the finding");
 }
 
-/// The lane bridge still enforces the reset guard and reports model mismatches.
+/// A protocol 1 hook left installed across an update still asks before yielding to OMP.
 #[test]
-fn shell_keeps_rule_zero_without_lane_grants() {
+fn legacy_shell_policy_is_only_for_an_active_bridge() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    open(&hub, "legacy", &json!({}));
+    let rec = record(&hub, "legacy");
+    let session = &rec["session_id"];
+    let bash = json!({ "session": session, "tool": "bash", "command": "pwd" });
+    let direct = json!({ "v": 1, "id": 1, "method": "bridge.shell", "params": bash });
+    assert_eq!(
+        hub.request(&direct.to_string())["err"]["code"],
+        "unknown_method"
+    );
+
+    let (mut b, welcome) = hello(&hub, &rec);
+    assert_eq!(welcome["role"], "lane");
+    assert_eq!(welcome["shell"], false);
+    let no_veto = json!({ "allow": true, "reason": "" });
+    assert_eq!(b.call("bridge.shell", bash.clone()), no_veto);
+    let task = json!({ "session": session, "tool": "task", "saved": false });
+    assert_eq!(b.call("bridge.shell", task), no_veto);
+
+    let id = b.send(
+        "bridge.shell",
+        json!({ "session": session, "tool": "other" }),
+    );
+    assert_eq!(b.reply_frame(id)["err"]["code"], "bad_request");
+    let id = b.send("bridge.shell.run", bash.clone());
+    assert_eq!(b.reply_frame(id)["err"]["code"], "unknown_method");
+
+    let switched = b.call("bridge.switch", json!({ "session": "unrelated" }));
+    assert_eq!(switched["role"], "none");
+    let id = b.send("bridge.shell", bash);
+    assert_eq!(b.reply_frame(id)["err"]["code"], "bad_request");
+    hub.stop();
+}
+
+#[test]
+fn the_lane_bridge_reports_model_mismatches_without_lane_grants() {
     let (mut hub, _) = lane_hub("");
     start(&mut hub);
     open(&hub, "s-1", &json!({}));
     let rec = record(&hub, "s-1");
-    let (mut b, answer) = hello(&hub, &rec);
-    assert_eq!(answer["shell"], true);
-    let veto = b.call(
-        "bridge.shell",
-        json!({ "tool": "bash", "command": "omp usage reset", "session": rec["session_id"] }),
-    );
-    assert_eq!(veto["allow"], false, "{veto}");
-    assert!(
-        veto["reason"]
-            .as_str()
-            .unwrap()
-            .contains("built-in shell rule 0")
-    );
+    let (mut b, _) = hello(&hub, &rec);
     assert!(
         lane(
             &hub,
@@ -5226,9 +5250,8 @@ fn nonstock_capabilities_reach_status_and_stay_scoped_to_live_connections() {
     });
 }
 
-/// Only the fake bridge sees this command string; the reset guard must refuse it.
 #[test]
-fn the_leads_shell_veto_points_to_the_owner_bound_reset_operation() {
+fn the_lead_can_list_work_sessions_with_lane_status() {
     let (mut hub, work) = lane_hub("");
     let text = std::fs::read_to_string(hub.config_path()).unwrap();
     hub.write_config(&format!(
@@ -5238,23 +5261,14 @@ fn the_leads_shell_veto_points_to_the_owner_bound_reset_operation() {
     start(&mut hub);
     let (mut b, meta) = lead_bridge(&hub);
     assert_eq!(meta["hello"]["role"], "lead");
-    assert_eq!(meta["hello"]["shell"], true);
-    let s = meta["session"].clone();
-    let (listed, error) = lead_tool(&mut b, &s, "list", json!({ "op": "lane.status" }));
+    let (listed, error) = lead_tool(
+        &mut b,
+        &meta["session"],
+        "list",
+        json!({ "op": "lane.status" }),
+    );
     assert!(!error, "{listed}");
     assert_eq!(serde_json::from_str::<Value>(&listed).unwrap(), json!([]));
-    let refused = b.call(
-        "bridge.shell",
-        json!({ "tool": "bash", "command": "omp usage reset", "session": s }),
-    );
-    assert_eq!(refused["allow"], false);
-    let why = refused["reason"].as_str().unwrap();
-    assert!(
-        why.contains("omp.reset")
-            && why.contains("message")
-            && why.contains("without asking again"),
-        "{refused}"
-    );
     drop(b);
     hub.stop();
 }
@@ -5339,13 +5353,14 @@ fn a_shared_work_thread_waits_for_one_recipient_without_approving() {
         )
         .unwrap();
     assert_eq!(claimed, 0);
-    assert_eq!(record(&hub, "shared-b")["dialogs"][0]["id"], "eval-1");
+    let pending = record(&hub, "shared-b");
+    let id = pending["dialogs"][0]["id"].as_str().unwrap();
 
     // Only an explicit dialog answer settles the approval. No room release or new message.
     lane(
         &hub,
         "answer",
-        &json!({ "key": "shared-b", "dialog": "eval-1", "answer": { "value": "Deny" } }),
+        &json!({ "key": "shared-b", "dialog": id, "answer": { "value": "Deny" } }),
     )
     .unwrap();
     hub.until(WAIT, || {

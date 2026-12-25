@@ -115,7 +115,9 @@ fn a_reused_work_dialog_id_does_not_inherit_the_previous_press() {
     let old = first["id"].as_str().unwrap();
     let release = fake.press_held(OWNER, &thread, old, &button(&first, 0));
     assert_eq!(callback(&fake, 0).body["type"], 6);
-    let local = hub.cli(&["work", "answer", "w-1", "same", r#"{"confirmed":false}"#]);
+    let status = hub.json(&["status", "work", "w-1", "--json"]);
+    let id = status[0]["dialogs"][0]["id"].as_str().unwrap();
+    let local = hub.cli(&["work", "answer", "w-1", id, r#"{"confirmed":false}"#]);
     assert!(local.status.success(), "{local:?}");
     let local_answer = json!({"type":"extension_ui_response", "id":"same", "confirmed":false});
     assert_eq!(wait_responses(&hub, 1), std::slice::from_ref(&local_answer));
@@ -164,9 +166,7 @@ fn work_text_and_select_answers_reach_the_session_not_its_inbox() {
         let card = posted(&fake, &thread, &title);
         let owner_message = now_id();
         let mut answer = FakeDiscord::message(&thread, owner_message, OWNER, text);
-        if method == "input" {
-            answer["message_reference"] = json!({"message_id":card["id"], "channel_id":thread});
-        }
+        answer["message_reference"] = json!({"message_id":card["id"], "channel_id":thread});
         fake.say(answer);
         // Idle does not imply the dialog has been answered. Observe the actual wire response.
         let response = hub.until(WAIT, || {

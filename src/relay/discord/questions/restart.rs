@@ -157,6 +157,7 @@ impl<T: Runtime> Intake<T> {
             body: format!("{}\n{action}\n{}", w.head, w.review),
             stamp,
             state: State::Open,
+            reply_ready: true,
             items: None,
             draft: Vec::new(),
             extra: Vec::new(),

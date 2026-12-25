@@ -20,7 +20,7 @@ logic to the daemon, leaving a thin forwarder. The last part of Requirements lis
 
 Related areas: the background-job tool is specified in watch-and-schedule (WS-02), report and evidence rules in
 evidence-reporting (EVR-01 to EVR-14), message hand-off to the lead in discord-inbound (DISC-IN-15), lane identity
-and shell rules in lane-lifecycle (LANE-05, LANE-14, LANE-30), owner questions and the stop reminder in
+in lane-lifecycle (LANE-05, LANE-14), owner questions and the stop reminder in
 discord-outbound (DISC-OUT-09, DISC-OUT-15 to DISC-OUT-19). This spec states only the extension's share.
 
 ## Capabilities
@@ -30,7 +30,7 @@ discord-outbound (DISC-OUT-09, DISC-OUT-15 to DISC-OUT-19). This spec states onl
 | EXT-01 | Loaded by every OMP process, inert unless the session belongs to Cataly | all sessions | KEEP | Global install is how OMP finds it; ordinary sessions must pay nothing. |
 | EXT-02 | Session role: set at launch, remembered in the session, restored on resume and branch moves | lead, lanes | SIMPLIFY | Session marker is only a hint; the daemon decides the role by session identity. |
 | EXT-03 | Role carried into a fresh session in the same process (new session command) | lead, lanes | KEEP | Otherwise one command silently drops a session out of Cataly. |
-| EXT-04 | Subagents inherit the parent's role, including workers in a separate realm that read the parent transcript | lanes | SIMPLIFY | Needed only for shell rules; the daemon resolves lineage from the parent session ID. |
+| EXT-04 | Subagents inherit the parent's role, including workers in a separate realm that read the parent transcript | lanes | SIMPLIFY | The daemon resolves lineage without granting the parent's tools. |
 | EXT-05 | A restricted second lead-type role with its own guidance and a role receipt in the transcript | lead helper | DROP | The daemon knows which session is the lead; every other session is not. |
 | EXT-06 | Per-terminal-block state file (session, goal, approvals, working/idle, jobs, model readback), left as an exit marker when the process ends | CLI, watchdog | SIMPLIFY | Facts go over the daemon connection as events; no file at all. |
 | EXT-07 | Guarding the state file against nested OMP runs that inherit the block variable (pid probe, ps start time) | state file | DROP | A single-use launch token and the daemon's own process table remove the problem. |
@@ -57,7 +57,7 @@ discord-outbound (DISC-OUT-09, DISC-OUT-15 to DISC-OUT-19). This spec states onl
 | EXT-28 | A lane taking over a separate messenger connection of its own | lanes | DROP | A second Discord client inside OMP; one daemon connection serves all. |
 | EXT-29 | Special case for a goal that a cold terminal start pauses before a messenger wake | lanes | DROP | Old wake path through a terminal resume; the daemon resumes sessions itself. |
 | EXT-30 | Mirroring OMP's interactive form to Discord and returning the answer (ASK) | lead, lanes | MERGE into DISC-OUT-15 | Extension share: forward the form, apply the answer. |
-| EXT-31 | Per-lane shell command rules checked on every shell call, fail closed, inherited by subagents | lanes | DROP | Per-lane rules go with LANE-30 in 0.2.9; the shell hook stays only for the hub's spend rule. |
+| EXT-31 | Per-lane shell command rules checked on every shell call, fail closed, inherited by subagents | lanes | DROP | OMP owns shell permissions. |
 | EXT-32 | Require a parent file before spawning a subagent | lanes | DROP | OMP owns delegation. |
 | EXT-33 | Installation discovery: home, configuration file and state directory found from the extension's real path | all | SIMPLIFY | The extension needs only the daemon's socket address. |
 | EXT-34 | Health file written every second with process identity, source hash and child jobs | health check | DROP | Connection liveness and a version handshake replace it (WS-05). |
@@ -127,8 +127,8 @@ logic can move to Rust, leaving the extension as a forwarder.
    connect timeout 1 s) and sends a hello: protocol version, OMP version, launch token if any, session ID, session
    file path, process ID, working directory, agent kind, and run mode (interactive or rpc).
 4. The daemon answers with a role (lead, lane, or none), the lane key if any, the guidance text (EXT-12), the
-   pinned model if any (EXT-14), and the tools to show. The `shell` flag remains for older bridges. The reset
-   check applies to both roles. "None" makes the extension inert for that session: it closes the connection
+   pinned model if any (EXT-14), and the tools to show. The `shell` flag is false for older bridges.
+   "None" makes the extension inert for that session: it closes the connection
    and behaves as in requirement 1.
 5. A launch token is valid for one hello identity only: the session ID and a random hello ID private to the
    extension instance, never inherited with the launch environment. Until the reply is acknowledged by a subsequent
@@ -166,8 +166,8 @@ logic can move to Rust, leaving the extension as a forwarder.
    the terminal snapshot.
 9. Subagents: in the same process, a subagent's events carry agent kind "sub"; the extension sends them on the
    parent's connection, tagged with the subagent ID. A subagent running as a separate worker opens its own
-   connection and its hello names the parent session ID from the session header; the daemon applies the parent's
-   role for shell rules only: its welcome lists no tool and carries the subagent guidance (rule 36), and the
+   connection and its hello names the parent session ID from the session header. Its welcome
+   lists no tool and carries the subagent guidance (rule 36), and the
    daemon answers every tool call on that connection with the error "a subagent has no Cataly tool" without
    running it. If the parent cannot be
    determined, the worker gains no Cataly authority.
@@ -268,14 +268,10 @@ logic can move to Rust, leaving the extension as a forwarder.
 
 ### Shell rules (EXT-31, EXT-32)
 
-32. Only bash calls that could spend a saved OMP reset or change reset settings go to the daemon
-    for rule 0. The guard applies to main agents and subagents.
-33. If that decision is unavailable, block the guarded call using OMP's block result.
-34. OMP controls delegation. Cataly does not require a parent file to launch a subagent.
-35. Ordinary bash and task calls need no hub decision, including when text names a Cataly tool.
-    A regular expression's end anchor is not a variable expansion. Literal documentation
-    written to a file by a quoted here-document is not a command. Commands following that
-    document, shell input and executable substitutions still need the usual checks.
+32.–35. OMP handles shell commands, tool approvals and delegation. The extension does not
+    interpret command text, send it to the hub for approval or require a parent file to launch a subagent.
+    For protocol-one bridges that still send `bridge.shell`, the daemon checks the role, session
+    and message shape, then returns `allow: true` without interpreting the command. OMP still decides.
 
 ### Prompt guidance and model barrier (EXT-12, EXT-14)
 
@@ -334,14 +330,14 @@ The extension's whole job, in order of necessity:
 4. Register two forwarding tools and apply the daemon's visibility rule.
 5. Compute tool-result fingerprints and background-job completion facts from the live branch.
 6. Execute daemon commands: deliver text, interrupt, set model, shut down; report message-end entry IDs.
-7. Hooks that only exist inside OMP: reset guard, system prompt append, provider-request
+7. Hooks that only exist inside OMP: system prompt append, provider-request
    model barrier, stop continuation, form interception.
 8. Append the session marker and take ownership of a resumed transcript before announcing it.
 
 It holds no lane records, no messenger credentials, no files of its own, no timers other than heartbeat and
 reconnect, and no child processes. Target size: at most 600 code lines of TypeScript, excluding blank lines and
 lines whose trimmed start is `//`, `/*`, `*` or `*/`. Every rule (who may report, what counts as evidence,
-which shell commands pass, which model is correct, what the lead owes) is decided in Rust.
+which model is correct, what the lead owes) is decided in Rust.
 
 The optional memory adapter is outside OMP's extension auto-discovery paths. The binary prepares
 it locally, and the bridge loads it only for a role accepted by the daemon. It uses the same
@@ -370,7 +366,7 @@ native bank and speaks only the typed memory commands.
 
 - In the session file: the Cataly session marker (one small entry per branch) and the transcript-ownership entry
   of rule 7. Nothing else is written by the extension.
-- Everything else (role per session, lane binding, shell rules, pinned model, deliveries, evidence) lives in the
+- Everything else (role per session, lane binding, pinned model, deliveries, evidence) lives in the
   daemon. The extension keeps no state across process restarts; on start it re-sends a snapshot.
 
 ## Problems in the old approach, and better ideas

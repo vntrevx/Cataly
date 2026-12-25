@@ -1,6 +1,6 @@
 //! Pure parsers over OMP rpc-ui frames (HOST-12 to HOST-14, HOST-18): goal and model readback,
 //! `get_state`, dialogs (`extension_ui_request`), output-ring entries, `extension_ui_response` answers,
-//! the status precedence, and the spend-offer test of DESIGN 9.2.
+//! the status precedence, and owner-configured dialog matching.
 
 use std::collections::VecDeque;
 use std::ops::Deref;
@@ -138,8 +138,6 @@ pub(crate) struct ReadState {
     pub(crate) thinking: Option<String>,
     pub(crate) upstream: Option<String>,
     pub(crate) configured_thinking: Option<String>,
-    /// `usageLimit` says the next request would bill extra usage (DESIGN 9.2).
-    pub(crate) extra_usage: bool,
     /// The todo progress and context use OMP reports; `None` when it reports neither.
     pub(crate) progress: Option<Progress>,
 }
@@ -251,8 +249,6 @@ pub(crate) fn read_state(data: Option<&Value>) -> Option<ReadState> {
     let settled = data.get("isSettled")?.as_bool()?;
     let streaming = data.get("isStreaming") == Some(&Value::Bool(true));
     let model = data.get("model");
-    let extra_usage = object(data.get("usageLimit"))
-        .is_some_and(|limit| limit.get("extraUsage") == Some(&Value::Bool(true)));
     Some(ReadState {
         session_id: session_id.to_owned(),
         session_file: session_file.to_owned(),
@@ -269,7 +265,6 @@ pub(crate) fn read_state(data: Option<&Value>) -> Option<ReadState> {
         thinking: string(data.get("thinkingLevel")).map(str::to_owned),
         upstream: upstream_of(model).map(str::to_owned),
         configured_thinking: string(data.get("configuredThinkingLevel")).map(str::to_owned),
-        extra_usage,
         progress: progress_of(data),
     })
 }
@@ -350,7 +345,7 @@ impl Dialog {
     }
 
     /// Owner-configured phrases deliberately apply to all dialog kinds (DESIGN 9.2).
-    fn matches_owner_phrase(&self, phrases: &[String]) -> bool {
+    pub(super) fn matches_owner_phrase(&self, phrases: &[String]) -> bool {
         !phrases.is_empty()
             && self
                 .title
@@ -369,99 +364,6 @@ impl Dialog {
                     phrases.iter().any(|p| !p.is_empty() && text.contains(p))
                 })
     }
-}
-
-/// A direct spend request. "Redeem" and "spend" imply consumption; "use" and "apply"
-/// need a specific resource. In particular, a reset by itself is not a usage reset.
-/// Bare "add credits" is an offer, but a destination needs billing context: the
-/// credits can be acknowledgements added to a document.
-fn spend_action(text: &str) -> bool {
-    static ACTION: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"(?ix)
-            (?:^|[.!?\n])\s*
-            (?:(?:would\s+you\s+like\s+to|(?:do\s+you\s+)?want\s+to|should\s+(?:i|we)|
-                this\s+will|confirm|yes,)\s+)?
-            (?:
-              add\s+credits
-              (?:\s*$|[.!?](?:\s|$)|\s*[(\[—]|\s+(?:now|and|with)\b
-                |\s+(?:to|for|at)\s+
-                  (?:(?:my|your|our|the|this|an?)\s+)?
-                  (?:continue|resume|unlock|enable|keep|pay|more|usage|[$€£¥₩]?\d+
-                    |(?:(?:team|billing|api)\s+)?(?:account|balance|plan|wallet|subscription))\b)
-            | (?:
-                redeem
-              | (?:redeem|spend)\s+(?:(?:a|an|one(?:\s+of)?|your|1)\s+)*(?:resets?|coupons?)
-              | (?:redeem|use|apply|spend)\s+(?:(?:a|an|one(?:\s+of)?|your|1)\s+)*
-                (?:(?:saved|usage|rate[\s-]limit|5h|5[\s-]hour|weekly)\s+)+(?:resets?|coupons?)
-              | (?:buy|purchase|activate|spend)\s+(?:(?:more|your|additional|\d+)\s+)?credits
-              | (?:add|use)\s+(?:more|your|additional|\d+)\s+credits
-              | (?:enable|turn\s+on|allow|continue\s+with)\s+(?:paid\s+)?(?:overage|extra\s+usage)
-              | use\s+paid\s+(?:overage|extra\s+usage)
-              | (?:(?:enable|turn\s+on)\s+)?pay[\s-]as[\s-]you[\s-]go
-              | top[\s-]up(?:\s+(?:your\s+)?(?:credits|balance|account))?
-              | upgrade\s+(?:your\s+)?plan
-              | (?:use|apply)\s+(?:(?:a|an|one(?:\s+of)?|your|1)\s+)*coupons?
-              | use\s+(?:credits|extra\s+usage|overage)(?:\s+(?:now|to\s+continue))?[\s.!?]*$
-            )
-            (?:\s*$|[.!?](?:\s|$)|\s*[(\[—]|\s+(?:now|for|to|and|with|at)\b)
-            )",
-        )
-        .ok()
-    });
-    ACTION.as_ref().is_none_or(|action| action.is_match(text))
-}
-
-/// Short labels only describe a spend when OMP is asking how to handle an exhausted limit.
-fn limit_prompt(text: &str) -> bool {
-    static LIMIT: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"(?ix) ^\s*
-            (?:
-                (?:your\s+)?(?:(?:usage|rate)[\s-]limit|quota)\s+
-                (?:(?:has\s+been|is)\s+)?(?:reached|exceeded|exhausted)
-              | you(?:['’]ve|\s+have)?\s+(?:hit|reached|exceeded|exhausted)\s+your\s+
-                (?:(?:usage|rate)[\s-]limit|quota)
-            )\s*(?:$|[.!?:\n—])",
-        )
-        .ok()
-    });
-    LIMIT.as_ref().is_none_or(|limit| limit.is_match(text))
-}
-
-fn limit_choice(text: &str) -> bool {
-    static CHOICE: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(
-            r"(?ix) (?:^|[.!?:\n—])\s*
-            (?:(?:would\s+you\s+like\s+to|(?:do\s+you\s+)?want\s+to)\s+)?
-            (?:(?:use|apply)\s+(?:(?:a|one|your|1)\s+)*)?
-            (?:(?:(?:saved|usage)\s+)?resets?|coupons?|credits|extra\s+usage|(?:paid\s+)?overage)
-            (?:\s+(?:now|to\s+continue))?[\s.!?]*$",
-        )
-        .ok()
-    });
-    CHOICE.as_ref().is_none_or(|choice| choice.is_match(text))
-}
-
-/// OMP presents offers as confirmations or selections. An ask, HTML form, text field or
-/// tool approval is not a billing decision, even when its content quotes an entire offer.
-pub(crate) fn spend_offer(dialog: &Dialog, owner_phrases: &[String]) -> bool {
-    if dialog.matches_owner_phrase(owner_phrases) {
-        return true;
-    }
-    let choices = match dialog.kind {
-        DialogKind::Confirm => dialog.message.as_slice(),
-        DialogKind::Select => dialog.options.as_deref().unwrap_or_default(),
-        _ => return false,
-    };
-    let mut actions = dialog.title.iter().chain(choices);
-    actions.clone().any(|text| spend_action(text))
-        || (dialog
-            .title
-            .iter()
-            .chain(&dialog.message)
-            .any(|text| limit_prompt(text))
-            && actions.any(|text| limit_choice(text)))
 }
 
 pub(crate) fn question_of(item: &Value) -> Option<Question> {
@@ -752,14 +654,23 @@ fn form_value(value: &Value) -> bool {
 /// (notably `timedOut`, which may submit recommended answers) are never forwarded, secrets are never
 /// answered, and approvals grant one call only: no session or global grants.
 pub(crate) fn answer_frame(dialog: &Dialog, answer: &Value) -> Option<ExtensionUiResponse> {
+    wire_answer(dialog, &dialog.id, answer)
+}
+
+/// Headless openings can have a public ID distinct from the request ID OMP expects.
+pub(super) fn wire_answer(
+    dialog: &Dialog,
+    wire_id: &str,
+    answer: &Value,
+) -> Option<ExtensionUiResponse> {
     let response = answer.as_object().filter(|response| response.len() == 1)?;
     if response.get("cancelled") == Some(&Value::Bool(true)) {
-        return (dialog.kind != DialogKind::Unsupported).then(|| cancel(&dialog.id));
+        return (dialog.kind != DialogKind::Unsupported).then(|| cancel(wire_id));
     }
     if dialog.secret {
         return None;
     }
-    let id = || dialog.id.clone();
+    let id = || wire_id.to_owned();
     match dialog.kind {
         DialogKind::Confirm => Some(ExtensionUiResponse::ConfirmUiResponse(ConfirmUiResponse {
             confirmed: response.get("confirmed")?.as_bool()?,
@@ -1233,9 +1144,6 @@ mod tests {
         assert!(state.foreground && !state.settled && !state.idle());
         assert_eq!(state.model.as_deref(), Some("fixture/initial"));
         assert_eq!(state.thinking.as_deref(), Some("low"));
-        let mut data = fixture_state(true);
-        data["usageLimit"] = json!({ "stage": "wrap_up", "extraUsage": true });
-        assert!(read_state(Some(&data)).unwrap().extra_usage);
         for key in ["sessionId", "sessionFile", "goal", "isSettled"] {
             let mut data = fixture_state(true);
             data.as_object_mut().unwrap().remove(key);
@@ -1402,122 +1310,16 @@ mod tests {
     }
 
     #[test]
-    fn spend_offers_are_recognised() {
+    fn cancellation_requires_an_owner_phrase() {
         let offer = dialog(&json!({
             "id": "s", "method": "select", "title": "Usage limit reached",
             "options": ["Redeem a saved reset", "Wait"],
         }));
-        assert!(spend_offer(&offer, &[]));
-        let plain = dialog(&fixture_approval());
-        assert!(!spend_offer(&plain, &[]));
-        assert!(spend_offer(&plain, &["fake write".to_string()]));
-        let attribution = dialog(&json!({"id":"d", "method":"confirm",
-            "title":"Add credits to the README for contributors?"}));
-        assert!(spend_offer(&attribution, &["add credits".to_string()]));
-    }
-
-    #[test]
-    fn billing_references_and_coverage_are_not_spend_offers() {
-        for mut request in [
-            json!({"method":"confirm", "title":"테스트 coverage 보고서를 생성할까요?"}),
-            json!({"method":"confirm", "title":"Use reset() to clear the form?"}),
-            json!({"method":"confirm", "title":"Use credits to list contributors?"}),
-            json!({"method":"confirm", "title":"Add credits to the README for contributors?"}),
-            json!({"method":"confirm", "message":"Should we add credits for the authors?"}),
-            json!({"method":"select", "title":"What should we edit?",
-                "options":["Add credits to the documentation", "Leave as is"]}),
-            json!({"method":"select", "title":"Usage limit reached",
-                "options":["Use reset to clear the form?", "Wait"]}),
-            json!({"method":"confirm", "title":"Review saved reset policy?",
-                "message":"Do not buy credits or enable paid overage."}),
-            json!({"method":"select", "title":"Which test?",
-                "options":["Coverage", "Overage reporting", "Buy credits button copy", "Skip"]}),
-            json!({"method":"select", "title":"Quota reporting",
-                "options":["Saved reset", "Extra usage", "Overage"]}),
-            json!({"method":"select", "title":"Allow tool: eval\nBuy credits?",
-                "options":["Approve Once", "Deny"]}),
-            json!({"method":"input", "title":"Buy credits?"}),
-            json!({"method":"editor", "title":"Redeem a saved reset?"}),
-            json!({"method":"ask", "questions":[{"id":"a", "question":"Which label?",
-                "options":[{"label":"Buy credits"}, {"label":"Enable extra usage"}]}]}),
-            json!({"method":"form", "html":"<form><label>Redeem a saved reset?</label></form>"}),
-        ] {
-            request["id"] = json!("d");
-            let prompt = dialog(&request);
-            assert!(!spend_offer(&prompt, &[]), "{request}");
-        }
-    }
-
-    #[test]
-    fn short_spend_choices_need_a_limit_prompt() {
-        for action in [
-            "Use reset?",
-            "Apply a reset",
-            "Reset now",
-            "Extra usage",
-            "Overage",
-        ] {
-            for mut request in [
-                json!({"id":"d", "method":"confirm", "message":action}),
-                json!({"id":"d", "method":"select", "options":["Wait", action]}),
-            ] {
-                request["title"] = json!("Quota reporting");
-                assert!(!spend_offer(&dialog(&request), &[]), "{request}");
-                request["title"] = json!("Quota exhausted");
-                assert!(spend_offer(&dialog(&request), &[]), "{request}");
-            }
-        }
-        for request in [
-            json!({"id":"d", "method":"confirm", "title":"Use a reset?",
-                "message":"You've reached your usage limit."}),
-            json!({"id":"d", "method":"confirm", "title":"Rate limit reached. Use reset?"}),
-            json!({"id":"d", "method":"select", "title":"Usage limit reached",
-                "options":["Use a reset to continue", "Wait"]}),
-        ] {
-            assert!(spend_offer(&dialog(&request), &[]), "{request}");
-        }
-    }
-
-    #[test]
-    fn spend_actions_in_a_confirmation_or_choice_are_cancelled() {
-        let reset = dialog(&json!({"id":"o", "method":"select",
-            "title":"Usage limit reached", "options":["Wait", "Reset now"]}));
-        assert!(spend_offer(&reset, &[]));
-        for action in [
-            "Redeem",
-            "Redeem a reset?",
-            "Use a saved reset?",
-            "Apply your weekly reset?",
-            "Use a coupon?",
-            "Use one of your coupons (2 left)?",
-            "Use credits to continue?",
-            "Would you like to redeem a usage reset?",
-            "Redeem one of your saved 5-hour resets?",
-            "Redeem a coupon (1 left)",
-            "Buy credits",
-            "Purchase 100 credits for $5?",
-            "Add credits to continue",
-            "Add credits",
-            "Add credits to your account?",
-            "Add credits for $5?",
-            "Add 100 credits for the team",
-            "Add credits to the README. Buy credits?",
-            "ACTIVATE CREDITS",
-            "Spend credits now?",
-            "Enable extra usage",
-            "Limit reached. Do you want to enable paid overage?",
-            "Turn on pay-as-you-go?",
-            "Top up your balance",
-            "Upgrade your plan",
-        ] {
-            for request in [
-                json!({"id":"o", "method":"confirm", "title":action, "message":"Proceed?"}),
-                json!({"id":"o", "method":"confirm", "title":"Continue?", "message":action}),
-                json!({"id":"o", "method":"select", "title":"Continue?", "options":["Wait", action]}),
-            ] {
-                assert!(spend_offer(&dialog(&request), &[]), "{request}");
-            }
-        }
+        assert!(!offer.matches_owner_phrase(&[]));
+        assert!(!offer.matches_owner_phrase(&[String::new(), "buy credits".into()]));
+        assert!(offer.matches_owner_phrase(&["redeem a saved reset".into()]));
+        let approval = dialog(&fixture_approval());
+        assert!(approval.matches_owner_phrase(&["fake write".into()]));
     }
 
     /// Snapshots share the output ring while it is unchanged, and its entries always (#306). It

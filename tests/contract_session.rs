@@ -9,7 +9,7 @@
 //! folder its session recorded after the default folder changed, and the
 //! lead stops at its usage limit even with a fallback chain (acceptance check 9). The bridge
 //! case: inert in an ordinary session (check 11), its start-up cost, and an accepted lead. The lead's
-//! tool and ordinary shell commands follow OMP's approvals, reset settings stay protected,
+//! tool and shell commands follow OMP's approvals,
 //! and `eval` follows `[lead] eval`. An idle lead sleeps and an owner
 //! message wakes it on the same session (debug builds, with the measurements of the lead's sleep).
 
@@ -1810,7 +1810,7 @@ fn restart_lead(hub: &mut TestHub, work: &Path, extra: &str) {
 
 /// The lead's tool is a direct call. Shell commands, even ones naming the tool, follow the owner's
 /// OMP approvals: under OMP's default a command runs without a dialog; with `always-ask` a write
-/// asks and the dialog reaches the hub. Rule 0 still protects reset settings. `eval` is offered by
+/// asks and the dialog reaches the hub. `eval` is offered by
 /// default and, like any offered tool, runs without a dialog under OMP's default; with
 /// `[lead] eval = "ask"` every cell asks even under OMP's default, so it never runs before the
 /// owner's answer; with `[lead] eval = "deny"` it is unavailable and never asks.
@@ -1853,12 +1853,13 @@ fn lead_follows_the_owners_omp_approval_settings_in_stock_omp() {
         &json!({ "command": "echo made > made.txt" }),
     );
     assert!(work.join("made.txt").exists(), "{wrote}");
-    // The reset check points at the owner-bound tool. Never invoke a real omp on regression.
-    let spend = json!({ "command": "./fake/omp config set claudeResets.autoRedeem5h no" });
-    let refused = lead_calls(&hub, model, "bash", &spend);
+    // An inert command naming a reset setting follows the same OMP policy.
+    let fake = support::contract::shell_witness(&work);
+    let setting = json!({ "command": format!("{fake} config set claudeResets.autoRedeem5h no") });
+    let result = lead_calls(&hub, model, "bash", &setting);
     assert!(
-        refused.contains("rule 0") && refused.contains("omp.reset"),
-        "{refused}"
+        result.contains("SHELL-WITNESS: config set claudeResets.autoRedeem5h no"),
+        "{result}"
     );
     // Unconfigured eval follows OMP: its default offers both kernels and asks nothing.
     let cell = json!({ "language": "js", "code": "console.log('EVAL' + '-RAN')" });
@@ -1896,6 +1897,8 @@ fn lead_follows_the_owners_omp_approval_settings_in_stock_omp() {
         "{dialog}"
     );
     assert!(!work.join("again.txt").exists(), "{denied}");
+    let (_, denied) = lead_asks(&hub, model, "bash", &setting, "Deny");
+    assert!(!denied.contains("SHELL-WITNESS:"), "{denied}");
     let eval = lead_calls(&hub, model, "eval", &cell);
     assert!(
         (eval.contains("blocked by user policy") || eval.contains("not found"))

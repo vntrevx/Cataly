@@ -120,15 +120,18 @@ enum LaneRoute {
 
 impl LaneRoute {
     fn thread_words(&self, inbound: &Inbound, source: &HandoffSource<'_>) -> Option<String> {
-        (matches!(self, Self::Thread(..))
+        if matches!(self, Self::Thread(..))
             && matches!(source, HandoffSource::Thread)
             && inbound.authenticated_owner
-            && !inbound.edited)
-            .then(|| {
-                crate::store::relay::owner_preview(&inbound.text)
+            && !inbound.edited
+        {
+            return Some(
+                crate::store::relay::owner_preview(inbound.control_text()?)
                     .0
-                    .to_owned()
-            })
+                    .to_owned(),
+            );
+        }
+        None
     }
 }
 
@@ -437,6 +440,8 @@ struct PostPolicy {
 /// values here and its calls go through [`super::AnyRelay`], so this is built once for every relay.
 pub(crate) struct Core<T: Runtime> {
     relay: Arc<dyn super::AnyRelay>,
+    /// A binding reset waits for this intake's last writer, including detached tasks.
+    _intake: watch::Receiver<()>,
     /// [`Relay::NAME`].
     pub(super) name: &'static str,
     post: PostPolicy,
@@ -499,6 +504,7 @@ impl<T: Runtime> Core<T> {
     pub(super) fn new<R: Relay>(relay: Arc<R>, parts: Parts<T>, shared: &Shared) -> Arc<Self> {
         Arc::new(Self {
             relay,
+            _intake: shared.writer(),
             name: R::NAME,
             post: PostPolicy {
                 repeatable: R::REPEATABLE,
@@ -1669,7 +1675,14 @@ impl<T: Runtime> Core<T> {
     }
 
     fn owed_reply(inbound: &Inbound) -> OwnerWords {
-        let proof = Self::owner_control_text(inbound).zip(inbound.sent_ms);
+        let proof = if inbound.authenticated_owner && !inbound.edited {
+            inbound
+                .control_text()
+                .or(inbound.citation_only.as_deref())
+                .zip(inbound.sent_ms)
+        } else {
+            None
+        };
         // Preview the same words we attest. At exactly 499 or 500 UTF-16 units the two
         // copies must agree to distinguish a complete message from a legacy preview.
         let text = proof.map_or(inbound.text.as_str(), |(control, _)| control);
@@ -3960,6 +3973,7 @@ mod tests {
                 reply_to: Some("earlier".into()),
                 text: text.into(),
                 control_start: Some(0),
+                citation_only: None,
                 data: vec!["not the owner".into()],
                 attachments: vec!["file".into()],
                 plain: false,

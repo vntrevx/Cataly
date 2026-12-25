@@ -148,6 +148,17 @@ pub(crate) struct OpenRequest {
     pub(crate) notes: String,
 }
 
+/// Original hand-off and resolved messenger identity, never the private content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PrivateReply {
+    pub(crate) request: OwnerAdmission,
+    pub(crate) relay: String,
+    pub(crate) room: String,
+    pub(crate) message: String,
+    pub(crate) account: String,
+    pub(crate) recipient: String,
+}
+
 /// Every lead-record mutation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LeadWrite {
@@ -187,6 +198,8 @@ pub(crate) enum LeadWrite {
     /// Spends one owner message on one owner-bound op (plan §7): `Done` the first time, refused
     /// after that or when the message is older than once-only identities are remembered.
     OwnerOnce(OwnerAdmission),
+    /// Claim a single private post only while its original hand-off and binding still exist.
+    PrivateOnce(PrivateReply),
     /// One attempt per listed OMP account, also fenced against message-only readers.
     ResetOnce {
         owner: OwnerAdmission,
@@ -352,6 +365,7 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LeadWrite, now: i64) -> rusqlite::
             outcome,
         } => boundary(tx, &format!("{TURN_ENDS}{file}"), entry, Some(*outcome))?,
         LeadWrite::OwnerOnce(owner) => spend_once(tx, owner, now)?,
+        LeadWrite::PrivateOnce(reply) => private_once(tx, reply, now)?,
         LeadWrite::ResetOnce { owner, target } => reset_once(tx, owner, target, now)?,
         LeadWrite::Superkit {
             source,
@@ -568,6 +582,44 @@ fn reset_once(
         admitted_ms: owner.admitted_ms,
     };
     spend_once(tx, &account, now)
+}
+
+fn private_once(
+    tx: &Transaction<'_>,
+    reply: &PrivateReply,
+    now: i64,
+) -> rusqlite::Result<LeadDone> {
+    let PrivateReply {
+        request,
+        relay,
+        room,
+        message,
+        account,
+        recipient,
+    } = reply;
+    // Reset removes the binding and its hand-offs together. Check after the
+    // messenger has resolved the destination, in the same transaction as the claim.
+    let bound: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM bindings b JOIN handoffs h USING (relay) \
+         WHERE h.relay = ?1 AND h.room = ?2 AND h.message = ?3 AND h.created_ms = ?4 \
+         AND h.state IN ('handed', 'delivered') AND b.created_ms <= h.created_ms \
+         AND b.account = ?5 AND b.owner = ?6)",
+        params![
+            relay,
+            room,
+            message,
+            request.admitted_ms,
+            account,
+            recipient
+        ],
+        |r| r.get(0),
+    )?;
+    if !bound {
+        return Ok(LeadDone::Refused(
+            "the private recipient or bot no longer matches the original request".into(),
+        ));
+    }
+    spend_once(tx, request, now)
 }
 
 /// [`LeadWrite::OwnerOnce`]: remembered with the once-only identities, for as long as they are.

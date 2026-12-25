@@ -11,6 +11,9 @@ use crate::config::Language;
 pub(super) struct Words {
     /// Under a question that takes a typed answer.
     pub(super) hint: &'static str,
+    /// Native confirmations and selections require an explicit card target.
+    pub(super) choice_hint: &'static str,
+    pub(super) not_shown: &'static str,
     /// Under a question with menus.
     pub(super) panel_hint: &'static str,
     /// Added to a card answered by a typed reply.
@@ -53,6 +56,8 @@ pub(super) const fn words(language: Language) -> Words {
     match language {
         Language::Korean => Words {
             hint: "이 메시지에 파일 없이 답장해 주세요. 선택지가 있으면 번호나 이름만 보내셔도 돼요.",
+            choice_hint: "이 메시지에 파일 없이 번호나 이름으로 답장하거나, 버튼이 있으면 눌러 주세요.",
+            not_shown: "아직 질문이 표시되지 않아 답을 받지 못했어요. 질문이 보이면 그 메시지에 답장해 주세요.",
             panel_hint: "메뉴에서 고르고 Fill in으로 글을 채운 뒤 Submit을 눌러 주세요. 질문 하나에 파일 없이 답장할 수도 있어요.",
             answered: "주인님이 채팅으로 답했습니다.",
             which: "열린 질문이 여러 개예요. 답할 질문의 메시지에 답장하거나 메뉴를 써 주세요",
@@ -81,6 +86,8 @@ pub(super) const fn words(language: Language) -> Words {
         },
         Language::English => Words {
             hint: "Reply here without files. If there are options, you can also send a number or label.",
+            choice_hint: "Reply to this message with a number or label and no files, or use a button if shown.",
+            not_shown: "That answer was not recorded. Reply to the question once it appears.",
             panel_hint: "Choose in the menus, use Fill in for text, then press Submit. You can also reply to one question without files.",
             answered: "Answered by Master's reply.",
             which: "several parts are open; reply to that part's message or use the menus",

@@ -522,11 +522,8 @@ pub(crate) enum SessionEvent {
         model: String,
         requested: String,
     },
-    /// A spend offer was cancelled (DESIGN 9.2).
-    SpendOffer {
-        title: String,
-        count: usize,
-    },
+    /// One dialog was cancelled by an owner-configured phrase (DESIGN 9.2).
+    SpendOffer,
     /// A turn ended at the provider's usage limit.
     QuotaBlocked {
         message: String,
@@ -693,12 +690,14 @@ impl DialogOpening {
         session: Option<&str>,
         dialogs: &'a [Dialog],
     ) -> Option<&'a Dialog> {
-        if view != self.view || session != Some(self.session_id.as_str()) {
-            return None;
-        }
-        dialogs
-            .iter()
-            .find(|d| d.opened == self.opened && d.id == self.id)
+        dialogs.iter().find(|d| self.matches(view, session, d))
+    }
+
+    fn matches(&self, view: u64, session: Option<&str>, dialog: &Dialog) -> bool {
+        dialog.opened == self.opened
+            && view == self.view
+            && session == Some(self.session_id.as_str())
+            && dialog.id == self.id
     }
 }
 

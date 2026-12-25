@@ -6,7 +6,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -26,6 +26,8 @@ use crate::sys::now_ms;
 
 /// A failed start that may pass is tried again after this long.
 pub(crate) const RETRY_START: Duration = Duration::from_secs(30);
+/// Leave time for the store and the reply within the CLI's 30-second call.
+const RESET_WAIT: Duration = Duration::from_secs(20);
 /// The handling round runs at least this often while work is open.
 const TICK: Duration = Duration::from_secs(3);
 const IDLE_TICK: Duration = Duration::from_secs(30);
@@ -111,6 +113,10 @@ pub(crate) struct Shared {
     health: Mutex<Health>,
     /// Restarts intake (after a reset or a release).
     pub(crate) kick: Notify,
+    /// Only reset and the admission of a new attempt contend for this gate.
+    start: tokio::sync::Mutex<()>,
+    /// One receiver per active attempt and per pipeline, including detached writers.
+    writers: OnceLock<watch::Sender<()>>,
     /// Frame or poll response read to OMP `agent_start` (DESIGN 2.3).
     pub(crate) wake_latency: Latency,
     /// Connection established to its catch-up read finished.
@@ -162,6 +168,39 @@ impl Shared {
 
     pub(crate) fn set(&self, f: impl FnOnce(&mut Health)) {
         f(&mut self.lock());
+    }
+
+    pub(super) fn writer(&self) -> watch::Receiver<()> {
+        self.writers
+            .get_or_init(|| watch::channel(()).0)
+            .subscribe()
+    }
+
+    /// Stop the old intake before clearing its binding. No new attempt can bind until the
+    /// reset commits. The store processes any already queued writes ahead of the reset.
+    pub(crate) async fn reset(&self, store: &Store, relay: &str) -> Result<(), String> {
+        let drain = async {
+            let gate = self.start.lock().await;
+            if let Some(writers) = self.writers.get()
+                && !writers.is_closed()
+            {
+                self.kick.notify_one();
+                writers.closed().await;
+            }
+            gate
+        };
+        let _gate = tokio::time::timeout(RESET_WAIT, drain).await.map_err(|_| {
+            format!("{relay} intake is still busy; nothing reset. Try again later.")
+        })?;
+        store
+            .relay(RelayWrite::Reset {
+                relay: relay.into(),
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        // A stopped intake, including one that failed while draining, needs a fresh wake.
+        self.kick.notify_one();
+        Ok(())
     }
 
     /// Waits for this relay's part try under way to end with its outcome stored. The hub's stop is
@@ -269,6 +308,12 @@ impl Source {
             Err(_) => Stop::Retry("relay source cancelled".into()),
         }
     }
+
+    /// The Gateway has no per-attempt halt channel. Wait for its cancellation before restarting.
+    pub(super) async fn cancel(mut self) {
+        self.0.abort();
+        self.join().await;
+    }
 }
 
 impl Drop for Source {
@@ -316,11 +361,15 @@ async fn supervise_loop<'a>(
 ) -> Result<(), String> {
     let mut reported: Option<String> = None;
     loop {
+        let gate = shared.start.lock().await;
         if *shutdown.borrow() {
             return Ok(());
         }
+        // This start already covers releases and resets that raced the last stop.
+        let _ = futures_util::FutureExt::now_or_never(shared.kick.notified());
         let config = Arc::clone(&config_rx.borrow_and_update());
         let wait = if let Some(reason) = off(&config) {
+            drop(gate);
             shared.set(|h| {
                 *h = Health {
                     state: "off".into(),
@@ -330,6 +379,8 @@ async fn supervise_loop<'a>(
             });
             None
         } else {
+            let _attempt = shared.writer();
+            drop(gate);
             shared.set(|h| h.state = "starting".into());
             let (reason, retry) = match attempt(config).await {
                 Stop::Shutdown => return Ok(()),
@@ -568,6 +619,7 @@ impl<T: Runtime> Round<T> {
                 biased;
                 _ = shutdown.changed() => break Stop::Shutdown,
                 end = task.join() => return end,
+                () = shared.kick.notified() => break Stop::Again,
                 () = self.wake.notified() => {}
                 () = shared.answer_wake.notified() => {}
                 _ = turn.next(&mut events, &self.core.lead, &self.wake) => {}
@@ -577,7 +629,6 @@ impl<T: Runtime> Round<T> {
                         break Stop::Again;
                     }
                 }
-                () = shared.kick.notified() => break Stop::Again,
             }
         };
         let _ = halt.send(true);
@@ -798,6 +849,99 @@ mod tests {
             source.join().await;
         });
         assert!(intake.await.unwrap_err().is_panic());
+    }
+
+    #[tokio::test]
+    async fn reset_drains_the_old_round_and_its_writers_before_rebinding() {
+        use super::{Config, RelayWrite, Shared, Stop, bind, supervise};
+        use crate::host::inbox::LEAD;
+        use crate::store::relay::OwnerWords;
+        use futures_util::FutureExt as _;
+        use std::sync::Arc;
+        use tokio::sync::{oneshot, watch};
+
+        let (store, _writer, _dir) = crate::store::tests::open_temp("relay-reset-drain");
+        let shared = Arc::new(Shared::default());
+        let (_reload, config) = watch::channel(Arc::new(Config::default()));
+        let (_stop, shutdown) = watch::channel(false);
+        assert!(bind(&store, "telegram", "bot", "old").await.is_ok());
+        let (done, pending) = oneshot::channel();
+        let mut first = Some(done);
+        let task = supervise(
+            "telegram",
+            Arc::clone(&shared),
+            config,
+            shutdown,
+            Arc::new(|_| {}),
+            |_| None,
+            |_| {
+                let (shared, store, old) = (&shared, &store, first.take());
+                async move {
+                    let Some(done) = old else {
+                        assert!(bind(store, "telegram", "bot", "new").await.is_ok());
+                        return Stop::Shutdown;
+                    };
+                    // The old round was processing a message when reset arrived.
+                    shared.kick.notified().await;
+                    store
+                        .relay(RelayWrite::Handed {
+                            relay: "telegram".into(),
+                            room: "room".into(),
+                            message: "1".into(),
+                            seq: 1,
+                            target: LEAD.into(),
+                            request_id: "telegram:room:1".into(),
+                            digest: "digest".into(),
+                            words: Some(OwnerWords::Lead {
+                                text: "old owner's request".into(),
+                                original_owner_sent_ms: Some(1),
+                                superkit_text: None,
+                            }),
+                        })
+                        .await
+                        .unwrap();
+                    done.send(shared.writer()).unwrap();
+                    Stop::Again
+                }
+            },
+        );
+        tokio::pin!(task);
+        assert!(task.as_mut().now_or_never().is_none());
+        let reset = shared.reset(&store, "telegram");
+        tokio::pin!(reset);
+        let writer = tokio::select! {
+            result = &mut task => panic!("restarted before draining: {result:?}"),
+            result = &mut reset => panic!("reset before draining: {result:?}"),
+            writer = pending => writer.unwrap(),
+        };
+        // A concurrent release wakes intake with the same config, not a new config revision.
+        shared.kick.notify_one();
+        assert!(task.as_mut().now_or_never().is_none());
+        assert!(reset.as_mut().now_or_never().is_none());
+        let proof = || store.read(|r| r.owner_word("telegram", "room", "1", LEAD));
+        assert!(proof().await.unwrap().is_some());
+        drop(writer);
+        reset.await.unwrap();
+        task.await.unwrap();
+        assert_eq!(proof().await.unwrap(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reset_times_out_without_unbinding_and_retries_without_a_running_intake() {
+        use super::{Shared, Stop, bind};
+
+        let (store, _writer, _dir) = crate::store::tests::open_temp("relay-reset-busy");
+        let shared = Shared::default();
+        assert!(bind(&store, "slack", "team", "old").await.is_ok());
+        let pending = shared.writer();
+        assert!(shared.reset(&store, "slack").await.is_err());
+        assert!(matches!(
+            bind(&store, "slack", "team", "new").await,
+            Err(Stop::Fatal(_))
+        ));
+        drop(pending);
+        shared.reset(&store, "slack").await.unwrap();
+        assert!(bind(&store, "slack", "team", "new").await.is_ok());
     }
 
     #[tokio::test(start_paused = true)]

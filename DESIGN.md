@@ -35,7 +35,7 @@ These are the public names used in 0.2.11. The frozen specs use the earlier term
 | Inbox | The per-target queue of deliveries (one for Cataly, one per work session key). | mailbox |
 | Receipt | The durable record that an outside effect happened (admission, post, thread, push). | receipt |
 | In doubt | An effect that may or may not have happened. Never repeated automatically except where 9.3 says. | in doubt, uncertain |
-| Fence | A session or room the hub refuses to send into until someone acts (model mismatch, failed hand-off, misdelivery, repeated spend offers). | held, hold (of a session or conversation) |
+| Fence | A session or room the hub refuses to send into until someone acts (failed hand-off, misdelivery). | held, hold (of a session or conversation) |
 | Stop / reopen | Stop a work session while keeping its conversation and files, or resume that session. | pause / resume, park / abandon |
 | Close | End a work session and keep any worktree whose removal could lose work. | close |
 | Submit | Send work for proof and, if required, owner confirmation. | completion claim |
@@ -143,7 +143,7 @@ command name for all six commands; `get_state` fields including `model`, `sessio
 | `--mode rpc-ui`, `--approval-mode always-ask`, `--config <overlay>`, `--model provider/id`, `--thinking`, `--session-dir`, `--resume=<path>`, `--append-system-prompt`, `--tools`, `--max-cost`, `--no-session`, `--no-extensions`, `--no-skills`, `--no-rules`, `--no-context-files`, `--no-tools`, `--offline`, `--profile`, `-e` | Launch (section 4), probe, tests | help (rpc-ui, approval-mode, no-* and offline also live) |
 | `omp usage --json` | Quota job, limits view | help (JSON schema unverified: parsed defensively, unknown shape = "unavailable") |
 | `omp session lease --json -- <ids>` → `{held, unknown}` | Crash recovery (HOST-28) | help, docs; rpc `get_session_lease` live |
-| `omp usage reset` | The owner-bound `omp.reset` op and `/usage-reset` command share a single execution path. The shell veto refuses recognizable submitted commands (9.2), not a sandbox | help |
+| `omp usage reset` | The owner-bound `omp.reset` op and `/usage-reset` command share a single execution path (9.2). | help |
 | rpc `ready`, `negotiate_protocol`, `rpc_chunk` reassembly, 1 MiB frame cap | Transport | live (chunk rules docs) |
 | rpc `get_state` (`model`, `thinkingLevel`, `sessionId`, `sessionFile`, `isStreaming`, `isCompacting`, `queuedMessageCount`, `isSettled`, `hasPendingAsyncWork`, `goal`, `usageLimit`) | Status, identity, readback | live (`sessionFile`, `usageLimit` docs) |
 | rpc `prompt` with `streamingBehavior`, `follow_up`, `steer`, `abort` | Delivery, interrupt | docs |
@@ -155,7 +155,7 @@ command name for all six commands; `get_state` fields including `model`, `sessio
 | rpc `get_session_lease` | Re-check before a resume | live |
 | rpc `set_event_filter` | Each session keeps the session events it acts on; OMP stops sending the rest, the streamed `message_update` and `tool_execution_update` among them | live |
 | Events `agent_start`, `agent_end` (`yielded`, `isTerminal`, `awaitingAsyncWork`), `message_end`, `retry_fallback_applied`, `model_changed`, `rpc_frame_error` | Status, oversight, model watch | docs |
-| `extension_ui_request` methods `select`, `confirm`, `input` (`secret` hint), `editor`, `ask`, `form`, `cancel`; `extension_ui_response` with `value`, `confirmed`, `cancelled`, `answers`, `data` | Dialogs, approvals, forms, spend guard | docs |
+| `extension_ui_request` methods `select`, `confirm`, `input` (`secret` hint), `editor`, `ask`, `form`, `cancel`; `extension_ui_response` with `value`, `confirmed`, `cancelled`, `answers`, `data` | Dialogs, approvals, forms | docs |
 | End of stdin = drain, dispose, exit 0 | Close (HOST-20) | live |
 | Settings `ask.timeout`, `goal.continuationModes`, `codexResets.autoRedeem5h`, `codexResets.autoRedeemWeekly`, `claudeResets.autoRedeem5h`, `claudeResets.autoRedeemWeekly`, `claudeResets.autoRedeemFable`, `retry.modelFallback` (default true), `retry.fallbackOn` (default `any`), `retry.fallbackChains`, `retry.fallbackRevertPolicy` (default `cooldown-expiry`: OMP restores the primary model itself), `tools.approvalMode`; `--config` overlays rank above project and global config | Overlay (4.2) | docs |
 | Env `PI_NOTIFICATIONS=off`, `PI_CODING_AGENT_DIR` (default profile only), `PI_CONFIG_DIR` | Child env, isolated tests | docs |
@@ -168,7 +168,7 @@ command name for all six commands; `get_state` fields including `model`, `sessio
 | Extension `ctx.sessionManager.ensureOnDisk()` | Save a new headless work session before the first model reply | `ReadonlySessionManager` in 19.1.1; stock lane contract |
 | Failing a provider request from `before_provider_request` | Model barrier (EXT-14) | **unverified**; design uses `ctx.abort()` from `before_agent_start` and `turn_start` instead |
 | Model registry "subscription versus metered billing" | Model readback detail (EXT-14 requirement 40) | **unverified**; field omitted until found |
-| Separate-realm worker's parent session ID in the extension | Shell rules for out-of-process subagents (EXT-04) | **unverified**; `ctx.agent.parentId` covers in-process subagents (docs) |
+| Separate-realm worker's parent session ID in the extension | Subagent identity (EXT-04) | **unverified**; `ctx.agent.parentId` covers in-process subagents (docs) |
 | Pinning one OAuth account per session (no automatic account rotation) | Only if the owner later counts rotation as "switching account" (12.2, row A14) | **unverified**; docs say stored accounts are "ranked and rotated automatically" |
 | Exact `omp usage --json` field names | Quota job | **unverified** |
 | Tern 0.9.33 CLI: `tern new tab [--cwd DIR] -- COMMAND`, `tern split`, `tern close`, `tern ls --json` | Tern runtime | help (Tern, third party) |
@@ -478,7 +478,6 @@ Every timed or watching behaviour is a row in one `jobs` table plus a built-in *
 | `github` (owner PRs + notifications) | OJ-05, OJ-06 | 3 min / 1 min | new item |
 | `quota` (+ limits view) | OJ-07, OJ-09, WS-23 | 5 min / 2 min | level crossing |
 | `model` (fallback watch) | OJ-10 to OJ-12 | on events + 60 s | state difference |
-| `spend` (spend-offer guard) | OJ-13 | on every dialog + 60 s sweep | action, reported every time; cannot be disabled or dry |
 | `backup` (git + secret scan) | OJ-15 | 30 min / 5 min | health (hit set), action |
 | `health` (self health, file age) | OJ-16, OJ-18, WS-34 | 2 min | health, 2 strikes |
 | `items` (new-items watch, e.g. mail) | OJ-19 | 30 min / 5 min | new item |
@@ -602,7 +601,7 @@ veto, model checks, bridge hellos and a worker's parent lookup read only the wor
   claimed: a bridge connection gets the role assigned by the hub at hello (`lead` or `lane` with key and run,
   none); a CLI connection is the owner, unless its peer PID descends from an OMP child the hub spawned, in which
   case it gets that session's role, which refuses every owner verb. This is the one gate on a session's `cataly`
-  commands: the shell veto does not judge them (section 9.1), so a work session may run read-only verbs.
+  commands, so a work session may run read-only verbs.
   It does not claim to stop deliberate escape by code running as the owner.
 - **Protocol.** Newline-delimited JSON, at most 1 MiB per line, 64 connections, 60 s idle close (HOST req. 73-74).
   Request `{v, id, method, params}`; reply `{v, id, ok}` or `{v, id, err: {code, message}}`. Streams
@@ -614,7 +613,7 @@ veto, model checks, bridge hellos and a worker's parent lookup read only the wor
   latest mode it replays the selected range from its old end, possibly repeating newer events
   already shown. The CLI prints this hint on stderr, leaving JSON event lines unchanged.
 - **Bridge link.** Same socket: `hello` (protocol version, OMP version, launch token, session ID and file, PID,
-  cwd, agent kind, run mode) → role answer with guidance text, tools to show, model pin, shell-rules flag.
+  cwd, agent kind, run mode) → role answer with guidance text, tools to show, model pin and `shell: false` for older bridges.
   Both this answer and `bridge.model` may explicitly allow `local_pin` reuse for an unchanged
   headless selection. Without that grant a pinned session still asks the hub. Then
   events with per-connection sequence numbers, heartbeats every 15 s (45 s = closed), bounded buffering on the
@@ -654,8 +653,8 @@ inviting the bot.
   bot's avatar and the application icon from the one image attached to the owner's own message: the hub
   reads the message from Discord and downloads the image only from Discord's CDN, every redirect checked,
   under one deadline), `guidance.apply` (edits to a reviewed guidance file; see below), `worker.add` (with optional `work` capacity), `omp.reset` (one reset per
-  account the owner requests), and `secret.show` (text unmasked, to the owner alone by Discord
-  direct message). `pr.follow`/`pr.unfollow` need no `message` (owner decision of 2026-12-07):
+  account the owner requests), and `secret.show` (one unmasked DM to the bound owner on the
+  original relay, never to a caller-specified destination). `pr.follow`/`pr.unfollow` need no `message` (owner decision of 2026-12-07):
   following a PR only reads it and reports to the owner, and unfollowing undoes it.
 - `guidance.review` returns the fixed review procedure (`assets/guidance-review.md`) and the digests of
   `[cataly] instructions` and `guidance_files`. A timer requests a review and counts only. On a
@@ -671,9 +670,10 @@ inviting the bot.
   Cataly's timers, so a missed Monday fires once at the next start.
 - Work session overrides with `message` use the same `word` and `once`: `work.open` past the session or
   worker cap, `work.close` despite open checks, and `work.reopen` of a live work session.
-  Only for `work.stop`, `work.close` and `work.reopen`, the lead can also cite the owner's own message
-  delivered directly to that work session in its thread. The original route and a confirmed inbox
-  receipt must agree on the key. A category assignment never grants this authority.
+  For `work.stop`, `work.close` and `work.reopen`, the lead can also cite the owner's own message
+  delivered directly to that work session in its thread. The lead can use that same source for
+  `secret.show` or `omp.reset`. The original route and a confirmed inbox receipt must agree on
+  the work key. A category assignment never grants this authority.
   Worktree preservation, session identity, spending and proven writer-exit boundaries still hold.
 - `work.subagents` reads a roster by key alone. `work.open` can take a request or use a verified
   `origin` or `thread_from`, including a direct Discord work-thread hand-off. Neither supplies
@@ -685,31 +685,14 @@ inviting the bot.
 - OMP owns goal availability and approval. Chat has no standing goal. For a work session the
   hub requests a goal from the brief and declared checks. A refusal warns but does not stop work.
 
-OMP handles ordinary bash calls and subagent launches without a Cataly round trip. Only bash
-input that could spend a saved OMP reset or change reset settings goes to `bridge.shell`.
-This is an accidental-command guard, not a sandbox. The hub checks recognizable spend commands
-(rule 0, `hub::shell_rule`: the command word past shell keywords, the
-words after a command that runs its arguments (`env`, `sudo`, `doas`, `xargs`, `timeout`, `nohup`,
-`nice`, `exec`, `command`, `time`, `stdbuf`, `setsid`, `eval`, `ssh` or a shell), the command lines
-given to `eval`, `ssh` and shells and in an `env -S` string, the commands `find -exec`, `-execdir`,
-`-ok` and `-okdir` run, and command substitutions; literal documentation fed to `cat` or `tee`
-by a quoted here-document is data, not an executed command), but cannot contain
-arbitrary scripts, decoded commands, inherited variables or later subprocesses. It does not judge
-`cataly` commands; the role checks above refuse a session's owner verbs. Debug adapters and
-language servers can execute without a bash call. Owner-installed MCP and extensions are trusted
-executable integrations, not isolated plugins. One consequence: the bridge judges the command in
-the `tool_call` event, and OMP runs the input the last `tool_call` handler returned, so another
-extension that replaces a bash call's `input` runs its own command past the veto, whatever the load
-order. No public OMP surface shows a handler the merged input before execution, and
-`tool_execution_start` does not wait for handlers, so Cataly cannot refuse it there. Cataly does not
-try to detect it. The hub's role checks remain necessary, but same-UID
-code and external brokers are outside this accidental-command threat model (section 8).
+OMP handles shell permissions and subagent launches. Cataly does not parse shell input.
+The hub still checks the caller's role on every Cataly operation. Same-UID code, installed
+extensions and external brokers are not isolated by those checks (section 8).
 
 ### 9.2 Accidental-spend guards (fallback allowed)
 
-Owner decision 7 excludes usage limits from model fallback. Cataly also guards against
-accidental reset redemption, credit purchases and enabling paid overage. These controls
-are not a provider billing cap:
+Owner decision 7 excludes usage limits from model fallback. The owner chooses how to
+handle a payment offer. The controls below are not a provider billing cap:
 
 - `NO_REDEEM` pins all five OMP auto-redeem keys to `no`: `codexResets.autoRedeem5h`,
   `codexResets.autoRedeemWeekly`, `claudeResets.autoRedeem5h`, `claudeResets.autoRedeemWeekly` and
@@ -726,13 +709,12 @@ are not a provider billing cap:
   nothing. Before starting OMP it records the target and the old message key together in `once_ids`.
   A companion marker distinguishes these writes from older spends with no known target. Those block
   every account, as does a rollback to a message-only reader. A failed attempt stays claimed.
-  The bridge refuses recognizable submitted reset commands from every session as a non-overridable
-  shell rule (OJ-13, OJ requirement 38), not as containment of other execution paths.
-- Cancel direct spend confirmations and choices, not ordinary questions or mentions of billing.
-  The owner's extra spend phrases still apply across dialog kinds. Repeating an offer ID or
-  presenting three offers in ten minutes fences the session.
-- `get_state.usageLimit` reporting `extraUsage` fences the session before its next request, because that
-  request could bill overage.
+- OMP presents billing decisions as ordinary choices. On Discord, a confirmation or selection
+  needs a button press or a reply to that card, not an unrelated message. Owner-configured
+  `spend_phrases` cancel matching headless dialogs without starting another turn.
+  Repeats do not fault the session. A provider reporting existing
+  paid usage is not a startup or runtime failure, including in Tern. Cataly does not enable
+  extra usage on the owner's behalf.
 - **Fallback is OMP's, not Cataly's.** Hosted sessions exclude usage-limit errors and pre-turn
   usage-based switching. A usage-only trigger leaves no fallback; a disabled fallback stays
   disabled. The session host checks the trigger in the actual working directory at launch.
@@ -873,7 +855,7 @@ path. The values come from the specs; the main ones:
 | Telegram long poll / Slack calls | 25 s wait + 10 s / 15 s |
 | `gh` / git local / git push | 60 s (GitHub reads in done checks 120 s) / 60 s / 300 s |
 | Job commands | per job (default 30 s, max 1 day) |
-| Bridge: connect / report tool / job tool / shell veto / stop gate | 1 s / 10 s / 60 s (longer for `answer`, `hub.restart.result`, `avatar.set`; a stopped turn ends the wait at once) / 2 s / 1 s |
+| Bridge: connect / report tool / job tool / stop gate | 1 s / 10 s / 60 s (longer for `answer`, `hub.restart.result`, `avatar.set`; a stopped turn ends the wait at once) / 1 s |
 | Session file reads | header 64 KiB (1 MiB for reopen); replies start at retained request/search offsets or the last 8 MiB (a request with no retained offset found complete in the last 16 KiB reads only those), searching the unread prefix within 2 s; delivery-marker search whole file within 10 s; over 64 MiB, only positive reply or marker evidence in the last 8 MiB is usable |
 | Release check / install downloads | 15 s, streaming metadata / connect 10 s, 120 s per asset, binary ≤ 128 MiB |
 
@@ -949,7 +931,7 @@ checked on crates.io on 2026-11-25.
 | futures-util (`sink`, no defaults) | MIT OR Apache-2.0 | The stream and sink traits of the WebSocket stream; adds no weight because tokio-tungstenite already depends on it |
 | toml | MIT OR Apache-2.0 | A full TOML parser for the owner-edited config |
 | jiff | Unlicense OR MIT | IANA time zones, DST gaps and repeats (WS req. 52), ISO instants |
-| regex | MIT OR Apache-2.0 | A linear-time engine for owner-supplied patterns: shell rules, stream filters, secret patterns, spend phrases |
+| regex | MIT OR Apache-2.0 | A linear-time engine for owner-supplied patterns, stream filters and secret masking |
 | unicode-width | MIT OR Apache-2.0 | Unicode tables for display width |
 | zip (`deflate-flate2`), flate2 (`rust_backend`), no defaults | MIT; MIT OR Apache-2.0 | Reads stored and deflated Superkit ZIPs while Cataly caps extracted bytes; no system unzip. The miniz backend adds two packages net but saves about 27 KB in the Linux x64 release. |
 | rustix (fs, process) | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | Safe `statvfs`, `getrusage` and `kill(SIGTERM)` to own children without `unsafe` |
@@ -1002,7 +984,7 @@ OMP version under test, `biome` for lint and format.
 
 | Level | What | Where |
 | --- | --- | --- |
-| Unit | Pure rules: status precedence, splitting, table rendering, cron, owner gate, transition memory, done checks, shell rules | next to each module; property tests where the spec states an invariant ("applying twice changes nothing", "parts joined equal the input") |
+| Unit | Pure rules: status precedence, splitting, table rendering, cron, owner gate, transition memory, done checks | next to each module; property tests where the spec states an invariant ("applying twice changes nothing", "parts joined equal the input") |
 | Store | Migrations forward from every released schema; crash injection between write and commit | `store` module |
 | Fake servers | Discord Gateway + REST (resume, op 7/9, close codes, 429 buckets, nonces), Telegram long poll (409, 429, offsets), Slack Socket Mode and Web API, OpenAI-compatible model with scripted replies, realtime model (WebSocket and WebRTC signalling), GitHub via a fake `gh` | `tests/support/`, loopback only (DISC-OUT-27) |
 | Contract suite | Stock OMP in an isolated agent directory (`PI_CODING_AGENT_DIR`) with the loopback model in `models.yml`: probe; ready and negotiation; prompt, follow-up, steer, abort; `prompt_result` and `session_settled`; dialogs of each method; goals; resume and identity checks; lease; bridge load, hello, inert behaviour in ordinary sessions; delivery confirmation from the session file; PATCH-01 rules through real session changes | `tests/contract`, 30 s per case, 10 min total (PATCH-12) |
@@ -1347,7 +1329,7 @@ numbers are kept from the first draft so references stay stable; decided rows mo
 | A3 | Quota hold scope and level (OJ Q3) | Dropped in 0.2.4 (owner decision): usage alerts only | — |
 | A6 | Lead resume after an unclean stop (HOST Q4) | Resume when the lease shows the transcript free and it exists; else fresh, saying why | Always fresh after a crash. |
 | A8 | Tern lifecycle (LANE Q2) | Full lifecycle except remote dialog answers | Restricting tern to open/observe/close shrinks the tern runtime. |
-| A9 | Per-lane shell rules (LANE Q3) | Removed; only the reset guard remains | OMP handles ordinary approvals. |
+| A9 | Per-lane shell rules (LANE Q3) | Removed | OMP handles approvals. |
 | A10 | Queued launches (LANE Q4), auto close after 5 min (LANE Q7) | Queued launches kept; no objection window after successful submission | Declared owner checks wait for confirmation. |
 | A11 | systemd scopes per lane (LANE Q5) | Not in the first release | Linux-only addition in the `sys` module. |
 | A12 | Worktrees without a list (LANE Q6) | No migration exists (IR-43), so unrecorded worktrees are always kept | — |
@@ -1369,5 +1351,5 @@ numbers are kept from the first draft so references stay stable; decided rows mo
 | A29 | Operating contract (OPC Q1-5) | Short neutral voice; the hub only wakes the lead after 60 s, never posts a holding line itself; lead may settle routine reversible choices; onboarding reads titles and metadata unless allowed more; profile distillation kept, simplified | Each changes guidance text or one rule. |
 | A30 | OMP patch questions (PATCH Q1-3) | Detect and report misdelivery in tern; file the four upstream reports; minimum 19.1.1, newer majors allowed with an "untested" warning | Refusing untested majors adds an upper bound to the probe. |
 | A31 | EXT Q2, Q4, Q5 | Form mirroring kept for tern; restricted second lead dropped; lane model pinned for its life, OMP-announced fallbacks excepted (6.1) | Config. |
-| A32 | Who may call the hub's owner verbs from a shell | CLI = owner unless the peer descends from a hub-spawned session, whose role refuses owner verbs; the shell veto does not judge `cataly` commands (8, 9.1) | A stricter scheme would need a second OS user for sessions. |
+| A32 | Who may call the hub's owner verbs from a shell | CLI = owner unless the peer descends from a hub-spawned session, whose role refuses owner verbs (8, 9.1) | A stricter scheme would need a second OS user for sessions. |
 | A33 | Provider standby for voice (rest of VOICE-12) | Not built; idle close plus wake on speech | A standby link adds one idle connection per call window. |

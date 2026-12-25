@@ -37,7 +37,7 @@ limits view and health report of the watch-schedule area (WS-xx), on dialogs and
 | OJ-10 | Detect a session running on another model than requested, or on none | owner, lead | SIMPLIFY | Use OMP's fallback events and serving model; covers lead and lanes. |
 | OJ-11 | Return the lead to its requested model after a fallback | owner | SIMPLIFY | Model change on an idle session; no probe prompt, no restart. |
 | OJ-12 | Model-family mismatch check on lanes | lead | MERGE into OJ-10 | Exact comparison replaces family guessing. |
-| OJ-13 | Decline paid-quota offers in any session automatically | safety | KEEP | Never-spend rule; event-driven, fail closed. |
+| OJ-13 | Owner-configured dialog exclusions | owner | KEEP | Only the owner's configured phrases cancel dialogs. |
 | OJ-14 | Notice a session stopped on another dialog or blocked | lead | MERGE into WS-15 | Already specified. |
 | OJ-15 | Back up a state directory to a private git repository with a secret scan | owner | SIMPLIFY | Keep; alert once per transition, bound every git call. |
 | OJ-16 | Self health check: process list, sockets, heartbeat file, two-strike rule | owner | SIMPLIFY | Daemon-internal checks; keep two-strike and direct post. |
@@ -65,7 +65,7 @@ limits view and health report of the watch-schedule area (WS-xx), on dialogs and
 ### A. Job contract (OJ-01, OJ-04)
 
 1. An owner job is a built-in job kind plus a configuration instance. The kinds are: GitHub watch, quota watch,
-   model watch, spend-offer guard, backup, health, new-items watch, digest, unanswered-message watch. Several
+   model watch, backup, health, new-items watch, digest, unanswered-message watch. Several
    instances of a kind may exist (for example two backups), each with a unique name.
 2. Every instance has: an enabled switch, a cadence (each kind states its default and minimum), a per-tick
    deadline, a dry-run flag, a list of delivery targets, and its kind's settings. Unknown keys, a cadence below the
@@ -75,11 +75,11 @@ limits view and health report of the watch-schedule area (WS-xx), on dialogs and
    and compares it with the stored set. Kinds use one of four change rules: state difference (an item appeared or
    one of its fields changed), new item (an identity not seen before), level crossing (a value moved into a higher
    or lower band) and health (a problem confirmed or cleared).
-4. Report once per transition (WS-01 rule 4). Exceptions: an action the daemon took (a declined spend offer, a model
+4. Report once per transition (WS-01 rule 4). Exceptions: an action the daemon took (a model
    switch, a backup refused) is reported every time it happens; a kind may require N consecutive bad ticks before
    a problem counts (health: N = 2 by default, 1 to 5).
 5. First run: a tick with no stored state records a baseline and reports nothing that already existed, except
-   problems found by health and the spend-offer guard, which report at once.
+   problems found by health, which report at once.
 6. The tick's state and events are committed together before the stream wakes its readers. A crash cannot
    publish an event without its new state. State for subjects that no longer exist is deleted.
 7. Targets: the lead (urgent or deferred, per event kind), one or more messenger destinations (Discord channel or
@@ -96,8 +96,7 @@ limits view and health report of the watch-schedule area (WS-xx), on dialogs and
     is kept apart and discarded when the job goes live; the first live tick takes its own baseline.
 11. "Run once": the owner (local command) or the lead may run one dry tick of any job now and see its events.
 12. Authority: only the owner changes job configuration (file or local command). The lead may list jobs, run them
-    once in dry-run and read their state. Sessions other than the lead can do none of this. The spend-offer guard
-    cannot be disabled or set to dry-run by anyone.
+    once in dry-run and read their state. Sessions other than the lead can do none of this.
 13. Event texts have default English wording. The owner may override the wording per event kind with a template
     that uses named fields; a template naming a field the kind does not provide makes the configuration invalid.
 14. The whole job set must add less than 5 MiB to the daemon's resident memory and spawn only `gh`, `git`,
@@ -150,20 +149,15 @@ limits view and health report of the watch-schedule area (WS-xx), on dialogs and
 32. The daemon never changes a session to any model other than its requested one and never restarts a session to
     recover. If OMP itself returns to the requested model first, only the recovery note is sent.
 
-### E. Spend-offer guard (OJ-13)
+### E. Owner choices (OJ-13)
 
 33. Hosted sessions disable OMP's automatic redemption for all five provider and window settings.
-34. A headless confirmation or choice offering a reset, credit purchase or paid usage is a spend
-    offer. Ordinary questions, approval descriptions and incidental references such as “coverage”
-    are not offers. The owner's explicit extra phrases apply to all dialog kinds.
-35. Cancel an offer rather than saving a preference. Reopening the same offer ID fences the
-    session. An ordinary question remains answerable and never contributes to this count.
-36. Every declined offer is reported (session, time, matched phrase), to the session's thread or the default
-    destination, and to the lead. Three offers from one session within 10 minutes hold its input and alert once.
-37. Sessions in the terminal runtime show dialogs to the person at the terminal; the daemon cannot answer them and
-    sends an urgent alert to the owner's destinations when OMP reports such a dialog.
-38. Only `omp.reset` and `/usage-reset` may spend a reset through the hub, on a specific
-    owner instruction. The shell rule blocks direct redemption, not literal documentation.
+34. Headless confirmations and selections remain answerable, including billing choices.
+35. Only an owner's configured `spend_phrases` match cancels a dialog. Repetition does not fault the session.
+36. A cancellation reports the configured policy, not the contents of the dialog.
+37. Terminal sessions show choices in the terminal.
+38. The hub's `omp.reset` and `/usage-reset` share one attempt per requested account and message.
+    OMP owns shell permissions.
 
 ### F. Backup (OJ-15)
 

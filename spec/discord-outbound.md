@@ -441,7 +441,10 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     one accepted press is being acknowledged, further answers by button are ignored.
 70. Free text requires a direct, file-free Discord reply to the question or part. A message
     with attachments goes to ordinary intake with its caption, even in reply to a question.
-    A plain message can supply an unambiguous offered choice or confirmation only if exactly
+    For an OMP confirmation or selection, use a button or reply directly to the displayed
+    question with an option number or label and no files. A reply to the placeholder is not
+    an answer. Even an exact match in ordinary conversation stays in the conversation.
+    For an ask or form, a plain message can supply an unambiguous offered choice only if exactly
     one eligible question is open in that channel and the message is newer than the question.
     A standalone local command or configured stop word is not an implicit text answer. An
     explicit reply to the question can still supply that text.

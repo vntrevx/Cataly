@@ -83,7 +83,7 @@ pub(crate) struct SessionSettings {
     pub(crate) credentials: Vec<String>,
     /// Owner-approved extra flags, each `--name` or `--name=value`.
     pub(crate) extra_flags: Vec<String>,
-    /// Owner phrases that mark a dialog as a spend offer, besides the built-in ones.
+    /// Owner-supplied phrases for cancelling matching dialogs. No built-in matches.
     pub(crate) spend_phrases: Vec<String>,
     /// The runtime of new sessions (HOST-30): `headless` (default) or `tern`.
     pub(crate) runtime: RuntimeKind,

@@ -1070,9 +1070,9 @@ impl<T: Runtime> Intake<T> {
         let mut events = self.lead.follow();
         let mut turn = LeadTurn::Unknown;
         let mut typed = None;
-        loop {
+        let end = loop {
             if let Err(stop) = self.round(turn).await {
-                return stop;
+                break stop;
             }
             self.typing(turn, &mut typed).await;
             let typing = self.typing_wait(turn, typed);
@@ -1099,16 +1099,17 @@ impl<T: Runtime> Intake<T> {
             // The stop first: a wake-up ready beside it starts no new round.
             tokio::select! {
                 biased;
-                _ = shutdown.changed() => return Stop::Shutdown,
+                _ = shutdown.changed() => break Stop::Shutdown,
                 end = connection.join() => return end,
+                () = self.shared.kick.notified() => break Stop::Again,
                 _ = config.changed() => {
                     let config = Arc::clone(&config.borrow_and_update());
                     let voice = self.tap.0.as_ref().is_some_and(|t| (t.wanted)(&config));
                     if voice != self.tap.1 || !self.rooms_only(&config.discord) {
-                        return Stop::Again;
+                        break Stop::Again;
                     }
                     if let Err(stop) = self.rewatch(&config.discord, config.applied_ms).await {
-                        return stop;
+                        break stop;
                     }
                 }
                 () = self.wake.notified() => {}
@@ -1128,9 +1129,10 @@ impl<T: Runtime> Intake<T> {
                     }
                 }
                 () = tokio::time::sleep(tick) => {}
-                () = self.shared.kick.notified() => return Stop::Again,
             }
-        }
+        };
+        connection.cancel().await;
+        end
     }
 
     /// A failed flag write must not strand a room or a listing retry after the last room drains.

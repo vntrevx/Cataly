@@ -13,6 +13,7 @@ use super::Hub;
 use crate::host::bridge::{Answer, Caller, Outcome};
 use crate::params as p;
 use crate::relay::{discord::Snowflake, slack, telegram};
+use crate::store::lead::{LeadDone, LeadWrite, PrivateReply};
 use crate::store::relay::{RelayDone, RelayWrite};
 use crate::sys::{now_ms, secrets};
 
@@ -52,7 +53,8 @@ const BEFORE_WORK_MODEL: &str = "Cataly operations. Set op and the named fields 
     instruction in the affected room. persona.set (message, name and/or text: verbatim whole \
     sentences or lines), avatar.set (message: one attached JPEG, PNG or GIF). guidance.apply \
     (message: standalone approval). worker.add (host, message, name?, host_key?, repo?, work?, \
-    tailscale?), omp.reset (message, reset?: omit to list, listed ID to spend), secret.show (text, message).\n\
+    tailscale?), omp.reset (message, reset?: omit to list, listed ID to spend), \
+    secret.show (text, message): requested original text to the owner's private DM on that relay only.\n\
     Work: work.open (key, title, ";
 const AFTER_WORK_MODEL: &str = ", request? or request_file?, origin?, note?, thread? or thread_from?, \
     kickoff?, cwd?, worktree?, worker?, workspace?, look_only? or workflow?, checks?, request_id?, \
@@ -270,7 +272,7 @@ pub(crate) async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String
         "update.install" => super::updater::install(hub, input).await,
         "pr.follow" | "pr.unfollow" => super::owner::follow(hub, op, input).await,
         op if super::owner::OPS.contains(&op) => super::owner::act(hub, op, input).await,
-        "secret.show" => show_as_is(hub, input).await,
+        "secret.show" => Box::pin(show_as_is(hub, input)).await,
         #[cfg(feature = "phone")]
         op if op.starts_with("phone.") => super::phone::op(hub, op, input).await,
         "" => Err("op is required".into()),
@@ -319,6 +321,9 @@ async fn call_result(hub: &Hub, input: &Value) -> Result<String, String> {
 /// What a call whose run ended without an answer gives: its task failed inside the hub, which went
 /// on (a hub that stopped forgets its calls, so those read back as unknown).
 pub(crate) fn lost(call: &str, op: &str) -> String {
+    if op == "secret.show" {
+        return format!("call {call} ({op}): the direct message is in doubt; do not send it again");
+    }
     if op == "omp.reset" {
         return format!(
             "call {call} ({op}) ended without an answer. The result is unknown. \
@@ -533,39 +538,94 @@ async fn answer(hub: &Hub, input: &Value, restart_result: bool) -> Result<String
         .await
 }
 
-/// The owner's "show it as is" (plan §7): replies are masked by default, so on the owner's word
-/// `text` goes unmasked to him alone, in a Discord direct message; never into a room others read.
-async fn show_as_is(hub: &Arc<Hub>, input: &Value) -> Result<String, String> {
-    let word = super::owner::word(&hub.store, input).await?;
-    if word.relay != "discord" {
-        return Err(
-            "text is shown unmasked only in a Discord direct message to the owner; ask the owner \
-             to say it on Discord"
-                .into(),
-        );
+const CHANGED: &str = "the private recipient or bot no longer matches the original request";
+
+async fn claim_private(
+    hub: &Hub,
+    config: &crate::config::Config,
+    word: super::owner::Word,
+    account: String,
+    recipient: String,
+) -> Result<(), String> {
+    let current = || {
+        let live = hub.config();
+        match word.relay.as_str() {
+            "discord" => live.discord == config.discord,
+            "telegram" => live.telegram == config.telegram,
+            "slack" => live.slack == config.slack,
+            _ => false,
+        }
+    };
+    if !current() {
+        return Err(CHANGED.into());
     }
-    let text = p::TEXT.need(input, 1900, false)?;
-    let owner = hub
-        .config()
-        .discord
-        .owner
-        .ok_or("no Discord owner is configured")?;
-    let rest = hub.discord_rest().ok_or("Discord is not configured")?;
-    let dm = rest
-        .dm(owner)
-        .await
-        .map_err(|e| format!("the owner's direct message is not reachable: {}", e.why))?;
-    let nonce = crate::relay::discord::nonce(&format!("as-is:{}", word.tag()), 0);
-    match rest
-        .create(dm, json!({ "content": text, "nonce": nonce }))
-        .await
-    {
-        Ok(_) => Ok(format!(
-            "sent unmasked to the owner alone, in a direct message, on his word {}",
-            word.tag()
+    let claim = LeadWrite::PrivateOnce(PrivateReply {
+        request: word.admission("secret.show"),
+        relay: word.relay.clone(),
+        room: word.room,
+        message: word.message,
+        account,
+        recipient,
+    });
+    match hub.store.lead(claim).await.map_err(|e| e.to_string())? {
+        LeadDone::Refused(why) => Err(why),
+        LeadDone::Done if current() => Ok(()),
+        _ => Err(CHANGED.into()),
+    }
+}
+
+/// A private reply never enters the room outbox, even on failure.
+async fn show_as_is(hub: &Hub, input: &Value) -> Result<String, String> {
+    const UNAVAILABLE: &str = "the owner's private messages are unavailable on this relay";
+    let word = super::owner::direct_word(&hub.store, input).await?;
+    if input.as_object().is_none_or(|args| args.len() != 3) {
+        return Err("secret.show takes only op, message and text; the destination is fixed".into());
+    }
+    let text = p::TEXT
+        .raw(input)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty() && s.chars().count() <= 1900)
+        .ok_or("text must contain 1 to 1900 characters")?;
+    let tag = word.tag();
+    let config = hub.config();
+    let sent = match word.relay.as_str() {
+        "discord" => {
+            let owner = config.discord.owner.ok_or(CHANGED)?;
+            let rest = hub.jobs.ctx().discord(&config).map_err(|_| UNAVAILABLE)?;
+            let bot = rest.bot_id().await.map_err(|_| UNAVAILABLE)?;
+            let dm = rest.dm(owner).await.map_err(|_| UNAVAILABLE)?;
+            claim_private(hub, &config, word, bot.to_string(), owner.to_string()).await?;
+            rest.send_private(dm, text, &format!("as-is:{tag}"))
+                .await
+                .map_err(|e| e.uncertain)
+        }
+        "telegram" => {
+            let owner = config.telegram.owner.ok_or(CHANGED)?;
+            let api = telegram::Api::from_config(&config, &hub.paths.config_file)
+                .map_err(|_| UNAVAILABLE)?;
+            let (bot, _) = telegram::bot_identity(&api)
+                .await
+                .map_err(|_| UNAVAILABLE)?;
+            claim_private(hub, &config, word, bot.to_string(), owner.to_string()).await?;
+            api.send_private(owner, text).await.map_err(|e| e.uncertain)
+        }
+        "slack" => {
+            let owner = config.slack.owner.as_deref().ok_or(CHANGED)?;
+            let api = slack::Api::from_config(&config, &hub.paths.config_file)
+                .map_err(|_| UNAVAILABLE)?;
+            let (team, bot) = api.identity().await.map_err(|_| UNAVAILABLE)?;
+            claim_private(hub, &config, word, format!("{team}/{bot}"), owner.into()).await?;
+            api.send_private(owner, text).await.map_err(|e| e.uncertain)
+        }
+        _ => return Err(UNAVAILABLE.into()),
+    };
+    // Error bodies can echo the submitted text.
+    match sent {
+        Ok(()) => Ok(format!(
+            "sent unmasked to the owner alone, in a direct message, on his word {tag}"
         )),
-        Err(e) if e.uncertain => Err("the direct message is in doubt; do not send it again".into()),
-        Err(e) => Err(format!("not sent: {}", e.why)),
+        Err(true) => Err("the direct message is in doubt; do not send it again".into()),
+        Err(false) => Err("the private message was refused; nothing was posted to the room".into()),
     }
 }
 

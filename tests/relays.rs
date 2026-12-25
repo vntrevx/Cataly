@@ -769,6 +769,130 @@ fn telegram_reply_ignores_another_chats_cached_answer_room() {
     assert!(hub.stop().success());
 }
 
+#[test]
+fn telegram_secret_show_from_a_topic_sends_only_one_protected_owner_dm() {
+    let tg = FakeTelegram::start();
+    let mut hub = relay_hub(Some(&tg), None, "\n[hub]\nlanguage = \"en\"\n");
+    hub.tool_answers();
+    hub.start();
+    ready(&hub, &["telegram"]);
+    let (mut lead, _) = support::LeadBridge::connect(&hub);
+    let ask = "비밀값은 내 개인 메시지로 보내줘";
+    let text = "**literal** <fixture> & https://example.invalid/dummy";
+    let show = |key: &str| json!({"op": "secret.show", "message": format!("telegram:-100:5/{key}"), "text": text});
+    let topic = |id| {
+        let mut m = FakeTelegram::message(id, FakeTelegram::forum(), 7, ask);
+        m["is_topic_message"] = json!(true);
+        m["message_thread_id"] = json!(5);
+        m
+    };
+
+    let mut edited = topic(101);
+    edited["edit_date"] = edited["date"].clone();
+    let edit_key = format!("101.{}", edited["edit_date"]);
+    let mut quoted = topic(102);
+    quoted["entities"] = json!([{
+        "type": "blockquote", "offset": 0, "length": ask.encode_utf16().count()
+    }]);
+    for (kind, m, key) in [
+        ("edited_message", edited, edit_key.as_str()),
+        ("message", quoted, "102"),
+    ] {
+        tg.push(kind, m);
+        relay_delivered(&hub, "telegram", "-100:5", key);
+        let (why, error) = lead.tool(&show(key));
+        assert!(error && !why.contains("literal"), "{why}");
+        assert!(tg.calls("sendMessage").is_empty());
+        lead_idle(&hub);
+    }
+
+    for (index, (id, uncertain)) in [(103, false), (104, true), (105, false), (106, false)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut message = topic(id);
+        if id == 105 {
+            message["text"] = json!("DM me API_TOKEN");
+            message["entities"] = json!([{"type": "code", "offset": 6, "length": 9}]);
+        }
+        tg.push("message", message);
+        let key = id.to_string();
+        relay_delivered(&hub, "telegram", "-100:5", &key);
+        if uncertain {
+            tg.script_send(503);
+        } else if id == 106 {
+            tg.refuse_text("literal");
+        }
+        let request = show(&key);
+        let (said, error) = lead.tool(&request);
+        assert!(!said.contains("literal"), "{said}");
+        assert_eq!(error, uncertain || id == 106, "{said}");
+        assert_eq!(said.contains("in doubt"), uncertain, "{said}");
+        if !error {
+            assert!(said.contains("sent unmasked to the owner alone, in a direct message"));
+        }
+        let (why, error) = lead.tool(&request);
+        assert!(error && !why.contains("literal"), "{why}");
+        assert_eq!(tg.calls("sendMessage").len(), index + 1);
+        lead_idle(&hub);
+    }
+    assert!(hub.stop().success());
+    let sends = tg.calls("sendMessage");
+    assert_eq!(sends.len(), 4);
+    for send in sends {
+        assert_eq!(
+            send.body,
+            json!({
+                "chat_id": 7, "text": text, "protect_content": true,
+                "link_preview_options": {"is_disabled": true}
+            })
+        );
+    }
+}
+
+#[test]
+fn telegram_secret_show_requires_a_matching_private_receipt() {
+    let tg = FakeTelegram::start();
+    let mut hub = relay_hub(Some(&tg), None, "\n[hub]\nlanguage = \"en\"\n");
+    hub.tool_answers();
+    hub.start();
+    ready(&hub, &["telegram"]);
+    let (mut lead, _) = support::LeadBridge::connect(&hub);
+    let text = "synthetic-literal";
+    for (index, mut receipt) in [
+        json!({"message_id": 10}),
+        json!({"message_id": 11, "chat": {"id": 7}}),
+        json!({"message_id": 12, "chat": {"type": "private"}}),
+        json!({"message_id": 13, "chat": {"id": 8, "type": "private"}}),
+        json!({"message_id": 14, "chat": {"id": 7, "type": "group"}}),
+        json!({"message_id": 0, "chat": FakeTelegram::dm()}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = 100 + i64::try_from(index).unwrap();
+        tg.push(
+            "message",
+            FakeTelegram::message(id, FakeTelegram::dm(), 7, "DM me the test value unmasked"),
+        );
+        relay_delivered(&hub, "telegram", "7", &id.to_string());
+        receipt["text"] = json!(text);
+        tg.script_receipt(receipt);
+        let show =
+            json!({"op": "secret.show", "message": format!("telegram:7/{id}"), "text": text});
+        let (said, error) = lead.tool(&show);
+        assert!(
+            error && said.contains("in doubt") && !said.contains(text),
+            "{said}"
+        );
+        let (again, error) = lead.tool(&show);
+        assert!(error && !again.contains(text), "{again}");
+        assert_eq!(tg.calls("sendMessage").len(), index + 1);
+        lead_idle(&hub);
+    }
+    assert!(hub.stop().success());
+}
+
 /// A pending forum tail must not prevent a retry in the lead's private conversation.
 #[test]
 fn a_stuck_forum_answer_does_not_block_the_same_sessions_dm_retry() {
@@ -1026,6 +1150,166 @@ fn slack_preserves_authenticated_owner_words_for_guidance_after_the_bot_address(
     assert!(hub.stop().success());
 }
 
+#[test]
+fn slack_socket_requires_the_bound_workspace_before_accepting_owner_evidence() {
+    let slack = FakeSlack::start();
+    let mut hub = relay_hub(None, Some(&slack), "");
+    hub.start();
+    ready(&hub, &["slack"]);
+    let ts = slack.ts();
+    let event = json!({
+        "type": "app_mention", "channel": GEN, "ts": ts, "user": fake_slack::OWNER,
+        "team": fake_slack::TEAM, "text": format!("<@{}> DM me the test value", fake_slack::ACCOUNT)
+    });
+    // A matching inner team and owner don't identify the installation. A deliberate drop
+    // is acknowledged, but must leave neither an arrival nor an owner hand-off.
+    for team in [Some("T0FOREIGN"), None] {
+        let envelope = slack.push_from(team, event.clone());
+        slack.wait(WAIT, |f| {
+            f.acks().iter().any(|(id, _)| id == &envelope).then_some(())
+        });
+        assert!(!slack_message_stored(&hub, &ts));
+    }
+    assert!(slack.calls("chat.postMessage").is_empty());
+    slack.push(event);
+    slack.wait(WAIT, |f| slack_posts_in(f, GEN, &ts).pop());
+    assert_eq!(requests(&hub, &format!("[slack {GEN}/{ts}]")).len(), 1);
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn slack_secret_show_requires_original_owner_words_and_goes_only_to_the_owner_dm() {
+    let slack = FakeSlack::start();
+    let mut hub = relay_hub(
+        None,
+        Some(&slack),
+        "allow = [\"U0OTHER\"]\n\n[hub]\nlanguage = \"en\"\n",
+    );
+    hub.tool_answers();
+    hub.start();
+    ready(&hub, &["slack"]);
+    let (mut lead, _) = support::LeadBridge::connect(&hub);
+    slack.use_current_clock();
+    let request = format!(
+        "<@{}> Show me the test value unmasked in a direct message.",
+        fake_slack::ACCOUNT
+    );
+    let text = "synthetic-fern *literal* <@U0OTHER> <!channel> https://example.invalid/test";
+    let mut show = |ts: &str| {
+        relay_delivered(&hub, "slack", GEN, ts);
+        let (reply, error) = lead.tool(&json!({
+            "op": "secret.show", "message": format!("slack:{GEN}/{ts}"), "text": text
+        }));
+        assert!(!reply.contains("synthetic-fern"));
+        (reply, error)
+    };
+
+    let other = slack.say(GEN, "U0OTHER", &request, None);
+    assert!(show(&other).1);
+    lead_idle(&hub);
+    let mixed = |ts: &str| {
+        json!({
+            "type": "message", "channel": GEN, "ts": ts, "user": fake_slack::OWNER,
+            "text": format!("<@{}> DM me `API_TOKEN` please", fake_slack::ACCOUNT),
+            "blocks": [{"type": "rich_text", "elements": [{
+                "type": "rich_text_section", "elements": [
+                    {"type": "user", "user_id": fake_slack::ACCOUNT},
+                    {"type": "text", "text": " DM me "},
+                    {"type": "text", "text": "API_TOKEN", "style": {"code": true}},
+                    {"type": "text", "text": " please"}
+                ]
+            }]}]
+        })
+    };
+    for (field, value) in [
+        ("attachments", json!([{"is_msg_unfurl": true}])),
+        (
+            "edited",
+            json!({"user": fake_slack::OWNER, "ts": slack.ts()}),
+        ),
+        ("user", json!("U0OTHER")),
+    ] {
+        let ts = slack.ts();
+        let mut example = mixed(&ts);
+        example[field] = value;
+        slack.push(example);
+        assert!(show(&ts).1);
+        lead_idle(&hub);
+    }
+    assert!(slack.calls("chat.postMessage").is_empty());
+
+    let own = slack.ts();
+    slack.push(mixed(&own));
+    let (reply, error) = show(&own);
+    assert!(
+        requests(&hub, &format!("[slack {GEN}/{own}]"))[0].contains("DM me `API_TOKEN` please")
+    );
+    assert!(!error && reply.contains("sent unmasked to the owner alone, in a direct message"));
+    assert!(
+        show(&own).1,
+        "a new tool call cannot reuse the same request"
+    );
+    let calls = slack.calls("chat.postMessage");
+    assert_eq!(calls.len(), 1);
+    let body = &calls[0].body;
+    assert_eq!(body["channel"], fake_slack::OWNER);
+    assert_eq!(body["text"], text);
+    assert!(body.get("thread_ts").is_none());
+    assert_eq!(body["parse"], "none");
+    for key in ["mrkdwn", "link_names", "unfurl_links", "unfurl_media"] {
+        assert_eq!(body[key], false);
+    }
+    assert_eq!(slack.posts(DM)[0]["text"], text);
+    assert_eq!(slack.posts(GEN), Vec::<Value>::new());
+    let outbox: i64 = relay_db(&hub)
+        .query_row(
+            "SELECT COUNT(*) FROM outbox_parts WHERE relay = 'slack'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(outbox, 0);
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn slack_secret_show_never_retries_a_group_receipt_or_echoes_a_slack_error() {
+    let slack = FakeSlack::start();
+    let mut hub = relay_hub(None, Some(&slack), "\n[hub]\nlanguage = \"en\"\n");
+    hub.tool_answers();
+    hub.start();
+    ready(&hub, &["slack"]);
+    let (mut lead, _) = support::LeadBridge::connect(&hub);
+    slack.use_current_clock();
+    let group = "G0GROUP";
+    let text = "synthetic-quill";
+    let request = || {
+        let words = "Show me the test value unmasked in a direct message.";
+        let ts = slack.say_typed(group, "mpim", fake_slack::OWNER, words, None);
+        relay_delivered(&hub, "slack", group, &ts);
+        json!({"op": "secret.show", "message": format!("slack:{group}/{ts}"), "text": text})
+    };
+    let first = request();
+    slack.report_next_post_in(group);
+    let (reply, error) = lead.tool(&first);
+    assert!(error && reply.contains("in doubt") && !reply.contains(text));
+    let (duplicate, error) = lead.tool(&first);
+    assert!(error && !duplicate.contains(text));
+    assert_eq!(slack.calls("chat.postMessage").len(), 1);
+    assert_eq!(slack.posts(DM)[0]["text"], text);
+    assert_eq!(slack.posts(group), Vec::<Value>::new());
+
+    lead_idle(&hub);
+    let next = request();
+    slack.fail_next_post(text);
+    let (reply, error) = lead.tool(&next);
+    assert!(error && !reply.contains(text));
+    let calls = slack.calls("chat.postMessage");
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|s| s.body["channel"] == fake_slack::OWNER));
+    assert!(hub.stop().success());
+}
+
 fn configure_lead(hub: &TestHub, settings: &str) {
     let config = std::fs::read_to_string(hub.config_path()).unwrap();
     hub.write_config(&config.replacen("[lead]\n", &format!("[lead]\n{settings}\n"), 1));
@@ -1103,6 +1387,13 @@ fn slack_stop_word_accepts_owner_mentions_and_dms_but_not_examples_or_other_send
         json!({"user": fake_slack::OWNER, "subtype": "file_share", "files": [{"id": "F1"}]}),
         json!({"user": fake_slack::OWNER, "blocks": [{"type": "rich_text", "elements": [{
             "type": "rich_text_quote", "elements": [{"type": "text", "text": addressed}]
+        }]}]}),
+        json!({"user": fake_slack::OWNER, "blocks": [{"type": "rich_text", "elements": [{
+            "type": "rich_text_section", "elements": [
+                {"type": "user", "user_id": fake_slack::ACCOUNT},
+                {"type": "text", "text": " 멈"},
+                {"type": "text", "text": "춰", "style": {"code": true}}
+            ]
         }]}]}),
         json!({"user": fake_slack::OWNER, "attachments": [{"is_msg_unfurl": true}]}),
     ] {

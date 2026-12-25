@@ -18,7 +18,6 @@ mod persona;
 #[cfg(feature = "phone")]
 mod phone;
 pub(crate) mod setup_completion;
-pub(crate) mod shell_rule;
 pub(crate) mod socket;
 #[cfg(test)]
 mod stream_cwd_tests;

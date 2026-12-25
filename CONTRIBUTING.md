@@ -250,8 +250,8 @@ sessions always deny it. Debug and LSP remain offered when enabled by the owner,
 approvals intact. Owner-installed MCP servers and extensions are trusted
 code, not sandboxed plugins; the startup report identifies their live non-stock tools.
 
-The shell veto is an accidental-command guard, not a sandbox. It examines submitted commands, not
-arbitrary scripts, subprocesses, debug adapters or language servers. `NO_REDEEM` disables only OMP's
+OMP owns shell permissions. Cataly does not parse commands or classify billing prompts.
+`NO_REDEEM` disables only OMP's
 automatic reset redemption; explicit CLI/API redemption, metered fallback, auxiliary model tools and
 already-enabled overage are separate paths. A hard no-spend guarantee needs credential isolation,
 an endpoint-restricted inference gateway with server-side budgets, and protection of owner state and

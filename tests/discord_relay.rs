@@ -3790,26 +3790,46 @@ fn questions_are_answered_by_the_owner_once() {
     assert!(hub.stop().success());
 }
 
-/// DISC-OUT req. 64, 70: a plain owner message that is no answer to the open confirmation or choice
-/// goes to normal intake, uncorrected. An explicit reply still answers the question without becoming
-/// another request.
+/// DISC-OUT req. 70: even exact matches stay in chat for native choices. Only the reply
+/// answers OMP, and its choice can differ from what the owner said in conversation.
 #[test]
 fn plain_non_answers_to_choice_questions_reach_the_lead() {
-    for dialog in [
-        json!({"method": "confirm", "title": "Continue?"}),
-        json!({"method": "select", "title": "Pick a color", "options": ["Red", "Blue"]}),
-        json!({"method": "form", "html": "<form><label>Color <select name=\"color\"><option value=\"Red\">Red</option><option value=\"Blue\">Blue</option></select></label></form>"}),
+    for (dialog, text, answer, expected) in [
+        (
+            json!({"method": "confirm", "title": "Continue?"}),
+            "yes",
+            "NO",
+            json!({"confirmed": false}),
+        ),
+        (
+            json!({"method": "confirm", "title": "Continue?"}),
+            "NO",
+            "yes",
+            json!({"confirmed": true}),
+        ),
+        (
+            json!({"method": "select", "title": "Pick a color", "options": ["Red", "Blue"]}),
+            "1",
+            "2",
+            json!({"value":"Blue"}),
+        ),
+        (
+            json!({"method": "form", "html": "<form><label>Color <select name=\"color\"><option value=\"Red\">Red</option><option value=\"Blue\">Blue</option></select></label></form>"}),
+            "tell me the current status",
+            "1",
+            json!({"data":{"color":"Red"}}),
+        ),
     ] {
         let fake = FakeDiscord::start();
         let (mut hub, qid) = open_question(&fake, dialog);
         let plain = qid.parse::<u64>().unwrap() + 1;
-        let text = "tell me the current status";
         let plain_id = plain.to_string();
         fake.say(FakeDiscord::message(CH, plain, OWNER, text));
         waiting_request(&hub, &fake, plain);
 
         let reply = plain + 100;
-        fake.say(reply_to(reply, &qid, "1"));
+        fake.say(reply_to(reply, &qid, answer));
+        expect_question_answer(&hub, expected);
         let forwarded = hub.until(WAIT, || {
             let forwarded = requests(&hub);
             (forwarded.iter().any(|r| r.contains(&plain_id))
@@ -3916,9 +3936,9 @@ fn waiting_request(hub: &TestHub, fake: &FakeDiscord, id: u64) {
         );
         inbox.contains(&id).then_some(())
     });
-    assert_eq!(
-        hub.json(&["chat", "status", "--json"])["session"]["dialogs"][0]["id"],
-        "d1",
+    let status = hub.json(&["chat", "status", "--json"]);
+    assert!(
+        status["session"]["dialogs"][0]["id"].is_string(),
         "request {id} answered the question"
     );
 }
@@ -4064,21 +4084,6 @@ fn plain_owner_messages_still_answer_questions() {
             json!({"answers":[{"id":"q1", "selectedOptions":["Blue"]}]}),
         ),
         (
-            json!({"method": "confirm", "title": "Continue?"}),
-            "yes",
-            json!({"confirmed": true}),
-        ),
-        (
-            json!({"method": "confirm", "title": "Continue?"}),
-            "NO",
-            json!({"confirmed": false}),
-        ),
-        (
-            json!({"method": "select", "title": "Pick a color", "options": ["Red", "Blue"]}),
-            "2",
-            json!({"value":"Blue"}),
-        ),
-        (
             json!({"method": "form", "html": "<form><label>Color <select name=\"color\"><option value=\"Red\">Red</option><option value=\"Blue\">Blue</option></select></label></form>"}),
             "Red",
             json!({"data":{"color":"Red"}}),
@@ -4125,12 +4130,16 @@ fn a_local_approval_is_announced_once_in_the_request_room() {
     let content = notice.body["content"].as_str().unwrap();
     assert!(content.contains("Approve this fake write?"), "{content}");
     assert!(content.contains("remote approvals are off"), "{content}");
+    let status = hub.json(&["chat", "status", "--json"]);
+    let id = status["session"]["dialogs"][0]["id"].as_str().unwrap();
     assert!(
-        content.contains(r#"`cataly chat answer approval-1 '{"value":"Approve Once"}'`"#),
+        content.contains(&format!(
+            r#"`cataly chat answer {id} '{{"value":"Approve Once"}}'`"#
+        )),
         "{content}"
     );
     assert_eq!(reference(&notice).as_deref(), Some("800000000000000081"));
-    let local = hub.cli(&["chat", "answer", "approval-1", r#"{"value":"Deny"}"#]);
+    let local = hub.cli(&["chat", "answer", id, r#"{"value":"Deny"}"#]);
     assert!(local.status.success(), "{local:?}");
     fake.wait(WAIT, |f| {
         f.creates().into_iter().find(|c| {
@@ -4940,17 +4949,7 @@ fn the_owners_word_shows_a_secret_as_is_to_him_alone() {
         OTHER,
         "show it as is",
     ));
-    fake.say(FakeDiscord::message(
-        CH,
-        800_000_000_000_000_442,
-        OWNER,
-        "그대로 보여줘",
-    ));
-    hub.until(WAIT, || {
-        requests(&hub)
-            .into_iter()
-            .find(|r| r.contains("800000000000000442"))
-    });
+    ask_tool_lead(&hub, &fake, 800_000_000_000_000_442, "그대로 보여줘");
     let secret = concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789");
     let show = |message: Option<String>| {
         let mut input = json!({ "op": "secret.show", "text": secret });
@@ -4965,17 +4964,116 @@ fn the_owners_word_shows_a_secret_as_is_to_him_alone() {
         assert!(error, "{said}");
         assert_eq!(fake.bot_messages(&dm), Vec::<Value>::new());
     }
-    let (said, error) = lead.tool(&show(Some(format!("discord:{CH}/800000000000000442"))));
-    assert!(!error, "{said}");
+    let request = show(Some(format!("discord:{CH}/800000000000000442")));
+    let mut redirected = request.clone();
+    redirected["room"] = json!(CH);
+    let (_, error) = lead.tool(&redirected);
+    assert!(error);
+    let (said, error) = lead.tool(&request);
+    assert!(!error && !said.contains(secret), "{said}");
+    let (again, error) = lead.tool(&request);
+    assert!(error && !again.contains(secret), "{again}");
     let sent = fake.bot_messages(&dm);
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert_eq!(sent[0]["content"], secret);
+    assert_eq!(sent[0]["flags"], 4);
     assert!(
         fake.bot_messages(CH)
             .iter()
             .all(|m| !m["content"].as_str().unwrap_or_default().contains(secret))
     );
     assert!(hub.stop().success());
+}
+
+fn secret_request(hub: &TestHub, fake: &FakeDiscord, id: u64) -> Value {
+    let source = ask_tool_lead(hub, fake, id, "show it to me privately");
+    json!({
+        "op": "secret.show", "message": format!("discord:{CH}/{source}"),
+        "text": "private fixture value"
+    })
+}
+
+#[test]
+fn discord_secret_show_requires_a_confirmed_one_to_one_destination() {
+    let fake = FakeDiscord::start();
+    let mut hub = tool_hub(&fake, &[]);
+    hub.start();
+    ready(&hub);
+    let mut lead = ToolBridge::connect(&hub);
+    let wrong = support::discord::dm_channel(OTHER);
+    for (id, mut channel) in (now_id()..).zip([
+        json!({"id": CH, "type": 3, "recipients": [{"id": OWNER}]}),
+        json!({"id": wrong, "type": 1, "recipients": [{"id": OTHER}]}),
+        json!({"id": CH, "type": 1, "recipients": [{"id": OWNER}, {"id": OTHER}]}),
+        json!({"id": CH, "type": 1}),
+        json!({"id": CH, "type": 1, "guild_id": GUILD, "recipients": [{"id": OWNER}]}),
+    ]) {
+        let request = secret_request(&hub, &fake, id);
+        channel["message"] = json!("untrusted fixture body");
+        fake.next_dm(channel);
+        let (said, error) = lead.tool(&request);
+        assert!(error, "{said}");
+        assert!(said.contains("private messages are unavailable"), "{said}");
+        assert!(!said.contains("untrusted fixture body"), "{said}");
+        assert!(fake.creates().is_empty());
+    }
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn discord_secret_show_never_retries_a_refused_or_uncertain_send() {
+    let fake = FakeDiscord::start();
+    let mut hub = tool_hub(&fake, &[]);
+    hub.start();
+    ready(&hub);
+    let mut lead = ToolBridge::connect(&hub);
+    let dm = support::discord::dm_channel(OWNER);
+    fake.script_in(&dm, &[403, 500]);
+    for (id, reason) in (now_id()..).zip(["was refused", "in doubt"]) {
+        let request = secret_request(&hub, &fake, id);
+        let (said, error) = lead.tool(&request);
+        assert!(error && said.contains(reason), "{said}");
+        let (again, error) = lead.tool(&request);
+        assert!(error && !again.contains("private fixture value"), "{again}");
+    }
+    assert!(hub.stop().success());
+    let attempts = fake.creates();
+    assert_eq!(attempts.len(), 2);
+    for attempt in attempts {
+        assert_eq!(attempt.path, format!("/channels/{dm}/messages"));
+        assert_eq!(attempt.body["content"], "private fixture value");
+        assert_eq!(attempt.body["enforce_nonce"], true);
+        assert!(
+            attempt.body["nonce"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+    }
+    assert_eq!(fake.bot_messages(&dm).len(), 1);
+}
+
+#[test]
+fn discord_secret_show_refuses_an_owner_revoked_while_opening_the_dm() {
+    let fake = FakeDiscord::start();
+    let mut hub = tool_hub(&fake, &[]);
+    hub.start();
+    ready(&hub);
+    let mut lead = ToolBridge::connect(&hub);
+    let request = secret_request(&hub, &fake, now_id());
+    let path = "/users/@me/channels";
+    let release = fake.hold("POST", path);
+    let pending = std::thread::spawn(move || lead.tool(&request));
+    let open = fake.wait(WAIT, |f| f.calls("POST", path).pop());
+    assert_eq!(open.body, json!({"recipient_id": OWNER}));
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&config.replace(OWNER, OTHER));
+    let reload = hub.cli(&["config", "reload"]);
+    assert!(reload.status.success(), "{reload:?}");
+    drop(release);
+    let (said, error) = pending.join().unwrap();
+    assert!(error && !said.contains("private fixture value"), "{said}");
+    assert!(hub.stop().success());
+    assert!(fake.creates().is_empty());
 }
 
 /// Without buttons over the Gateway, a simple OMP ask form is text-only and a reply still answers it.
@@ -5123,7 +5221,9 @@ fn a_reused_lead_approval_id_does_not_inherit_the_previous_press() {
     let old = first["id"].as_str().unwrap();
     let release = fake.press_held(OWNER, CH, old, &button(&first, 0));
     assert_eq!(callback(&fake, 0).body["type"], 6);
-    let local = hub.cli(&["chat", "answer", "approval-1", r#"{"value":"Deny"}"#]);
+    let status = hub.json(&["chat", "status", "--json"]);
+    let id = status["session"]["dialogs"][0]["id"].as_str().unwrap();
+    let local = hub.cli(&["chat", "answer", id, r#"{"value":"Deny"}"#]);
     assert!(local.status.success(), "{local:?}");
     settled(&hub);
     fake.say(FakeDiscord::message(
@@ -5138,6 +5238,9 @@ fn a_reused_lead_approval_id_does_not_inherit_the_previous_press() {
             .find(|m| m["id"] != old && m["components"].as_array().is_some_and(|c| !c.is_empty()))
     });
     let current = second["id"].as_str().unwrap();
+    let stale = hub.cli(&["chat", "answer", id, r#"{"value":"Approve Once"}"#]);
+    assert!(!stale.status.success(), "{stale:?}");
+    assert!(String::from_utf8_lossy(&stale.stderr).contains("no such pending dialog"));
     release.send(()).unwrap();
     fake.wait(WAIT, |f| {
         f.bot_messages(CH)
@@ -5284,8 +5387,9 @@ fn a_lanes_eval_approval_is_the_owners_card_in_its_thread() {
     };
     // The lead may not approve it; the refusal says whose it is.
     let mut lead = ToolBridge::connect(&hub);
+    let status = hub.json(&["status", "work", "w-1", "--json"]);
     let (said, error) = lead.tool(&json!({
-        "op": "lane.answer", "key": "w-1", "dialog": "eval-1", "answer": { "value": "Approve" },
+        "op": "lane.answer", "key": "w-1", "dialog": status[0]["dialogs"][0]["id"], "answer": { "value": "Approve" },
     }));
     assert!(error && said.contains("owner's own"), "{said}");
     assert!(

@@ -168,11 +168,8 @@ There is no finite truthful list of *all owner-configured* MCP/extension tools w
 
 ## What protects authority and money
 
-**The reset guard is not a security sandbox.** Only bash input that could spend a saved OMP reset or
-change reset settings goes to the hub for inspection. OMP handles ordinary commands and delegation.
-The guard cannot inspect arbitrary scripts, decoded `base64 … | sh`, inherited variables, aliases or later subprocesses.
-Writing a script/config and then running it defeats any assertion that filtering the outer line contains execution.
-Debug/LSP probes above demonstrate the second path without even a bash call. Do not grow a shell parser into a sandbox.
+**OMP owns command permissions and delegation.** Cataly no longer parses shell input or vetoes
+spending commands. The earlier probes above illustrate why inspecting a command line is not a sandbox.
 
 Hub operation authorization remains necessary: socket peer ancestry assigns lead/lane authority and dispatch checks it.
 It is not isolation from hostile same-UID code: unplaced, tokenless callers are treated as Owner; external brokers,

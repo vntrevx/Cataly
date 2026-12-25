@@ -851,7 +851,6 @@ async fn release_failed(hub: &Hub, raw: &Value) -> Result<Value, Failure> {
 
 /// The relay reset of intake state bound to another account or owner, and `slack.upload`.
 async fn relay_method(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failure> {
-    use crate::store::relay::RelayWrite;
     let p = params(raw)?;
     let (relay, shared) = match name {
         method::DISCORD_RESET => ("discord", &hub.discord),
@@ -865,17 +864,13 @@ async fn relay_method(hub: &Hub, name: &str, raw: Value) -> Result<Value, Failur
             });
         }
     };
-    let store_failure = |e: crate::store::StoreError| Failure {
-        code: code::INTERNAL,
-        message: e.to_string(),
-    };
-    hub.store
-        .relay(RelayWrite::Reset {
-            relay: relay.into(),
-        })
+    shared
+        .reset(&hub.store, relay)
         .await
-        .map_err(store_failure)?;
-    shared.kick.notify_one();
+        .map_err(|message| Failure {
+            code: code::INTERNAL,
+            message,
+        })?;
     Ok(Value::Object(serde_json::Map::new()))
 }
 

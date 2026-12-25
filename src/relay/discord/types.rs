@@ -18,7 +18,7 @@ use crate::relay::{Inbound, superkit::Command, usage_reset};
 /// Interaction tokens longer than this are refused.
 const TOKEN_MAX: usize = 512;
 
-fn id_of(v: Option<&Value>) -> Option<Snowflake> {
+pub(super) fn id_of(v: Option<&Value>) -> Option<Snowflake> {
     v.and_then(Value::as_str).and_then(Snowflake::parse)
 }
 
@@ -294,6 +294,7 @@ pub(crate) fn normalise(
         reply_to,
         text,
         control_start: (!forwarded).then_some(0),
+        citation_only: None,
         data,
         attachments: files.into_iter().map(|(line, _)| line).collect(),
         plain,

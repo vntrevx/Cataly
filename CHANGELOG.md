@@ -15,15 +15,23 @@
 - Discord model warnings no longer delay an allowed turn. Model IDs ending in an effort
   name stay intact. A category session returns to its confirmed selection after a temporary
   non-limit fallback.
-- Reply directly to a Discord question for free text, including examples of settings
-  commands. Screenshots reporting a reset-command problem stay with the request.
+- Use the button or reply directly to a Discord question for confirmations and choices.
+  An unrelated “yes” or “1” no longer answers the card. A delayed answer cannot select
+  a replacement headless prompt. Reply directly for free text, including examples of
+  settings commands. Screenshots reporting a reset-command problem stay with the request.
   Slack keeps fast replies while the bot's first thread post is being confirmed.
 - You can address Cataly with a screenshot in a reserved review room and start work from
   a Telegram topic. Slack recognizes an addressed stop word and keeps the owner's
   persona instructions alongside emoji or at the message preview boundary.
-- Form resets, contributor credits, coverage discussions and quoted shell documentation
-  no longer look like spending decisions. Context and disk limits are not provider quota
-  exhaustion. Real spend offers still cancel. Usage limits stop hosted model fallback.
+- OMP handles shell permissions and presents billing choices to you. Cataly no longer
+  cancels them by default, stops a session for repeated offers, or refuses a session
+  because the provider reports paid extra usage. Your own `spend_phrases` still apply
+  to headless OMP dialogs and notify you without starting another model turn.
+  Automatic reset redemption remains off. Context and disk limits are not provider quota
+  exhaustion. Usage limits stop hosted model fallback.
+- Ask for an unmasked value on Discord, Telegram or Slack. Cataly sends it only to the
+  configured owner's private inbox on the same messenger, never back to a group.
+  You can ask from a Discord work thread without repeating the request to chat.
 - Ask for guidance edits in English or Korean; changing a file still requires separate
   numbered approval. Persona instructions can follow a quoted sentence. A refused local
   worktree path no longer consumes permission to open work above the session cap.
@@ -86,6 +94,9 @@
 - Choose Core for chat, work sessions and jobs without Discord voice, carrier calls or the
   live Discord panel. Reinstalling with the scripts or Windows Setup keeps the installed
   edition unless you select another. npm and Bun install Full.
+- Neither macOS build has an Apple Developer ID signature or Apple notarization.
+  macOS may ask for approval or renewed privacy permissions. Cataly's signed
+  checksums are separate from Apple signing and Windows Authenticode.
 - If an update already installed the requested files but the hub still runs an older version,
   `cataly update` finishes the restart without downloading the same release again.
 - Follow-ups now require a confirmed answer and `promise.set` with a deadline, interval or

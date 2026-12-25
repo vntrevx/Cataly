@@ -347,7 +347,7 @@ event_kinds! {
         SpendOffer,
         "session.spend_offer",
         &["role", "dialog", "count"],
-        "{role} session: spend offer cancelled ({count} in 10 minutes): {dialog}",
+        "{role} session: dialog cancelled by your spend_phrases setting",
     ),
     (
         ModelFallback,

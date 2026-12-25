@@ -323,7 +323,7 @@ impl Api {
     }
 
     /// `auth.test`: the workspace and the account (SLACK req. 36).
-    async fn identity(&self) -> Result<(String, String), ApiError> {
+    pub(crate) async fn identity(&self) -> Result<(String, String), ApiError> {
         let mut v = self.get("auth.test", ()).await?;
         let valid = |s: &str| {
             !s.is_empty()
@@ -339,6 +339,54 @@ impl Api {
             _ => Err(ApiError::refused(
                 "the identity check named no valid workspace and account",
             )),
+        }
+    }
+
+    /// Slack opens the one-to-one DM for a member ID. Never take a conversation or thread
+    /// from the request, even when the request itself came from a DM.
+    pub(crate) async fn send_private(&self, owner: &str, text: &str) -> Result<(), ApiError> {
+        // Slack requires separate flags for parsing and the two kinds of previews.
+        #[allow(clippy::struct_excessive_bools)]
+        #[derive(serde::Serialize)]
+        struct Direct<'a> {
+            channel: &'a str,
+            text: &'a str,
+            mrkdwn: bool,
+            parse: &'static str,
+            link_names: bool,
+            unfurl_links: bool,
+            unfurl_media: bool,
+        }
+        if !crate::config::relays::slack_member(owner) {
+            return Err(ApiError::refused("not a Slack member ID"));
+        }
+        let body = Direct {
+            channel: owner,
+            text,
+            mrkdwn: false,
+            parse: "none",
+            link_names: false,
+            unfurl_links: false,
+            unfurl_media: false,
+        };
+        let receipt = self
+            .post("chat.postMessage", body, Kind::Single)
+            .await
+            .map_err(|error| ApiError {
+                // Even Slack's error field may echo the submitted text.
+                why: "Slack did not confirm the direct message".into(),
+                ..error
+            })?;
+        if field(&receipt, "channel").is_some_and(|c| c.starts_with('D') && slack_channel(c))
+            && field(&receipt, "ts").is_some_and(valid_ts)
+        {
+            Ok(())
+        } else {
+            Err(ApiError::unreadable(
+                "the answer named no direct conversation and timestamp",
+                None,
+                Kind::Single,
+            ))
         }
     }
 
@@ -665,45 +713,69 @@ impl SlackRelay {
 }
 
 /// Shares can have ordinary-looking fallback text. Only direct rich-text sections
-/// supply the owner's own words, never a quote, code example or shared attachment.
-fn original_text(m: &Value) -> bool {
-    fn direct_block(block: &Value, words: &mut bool) -> bool {
-        let Some(elements) = block.get("elements").and_then(Value::as_array) else {
-            return false;
+/// supply the owner's own words, never a quote, preformatted block or shared attachment.
+fn direct_text(m: &Value, mut visit: impl FnMut(&str, bool) -> bool) -> Option<()> {
+    if let Some(attachments) = m.get("attachments")
+        && !attachments.as_array()?.is_empty()
+    {
+        return None;
+    }
+    let Some(blocks) = m.get("blocks") else {
+        return Some(());
+    };
+    let blocks = blocks.as_array()?;
+    // Mentions, emoji and inline code can accompany words, not supply them via fallback text.
+    let mut words = blocks.is_empty();
+    for block in blocks {
+        let sections = match field(block, "type")? {
+            "rich_text" => block.get("elements")?.as_array()?.as_slice(),
+            "rich_text_section" => std::slice::from_ref(block),
+            _ => return None,
         };
-        match field(block, "type") {
-            Some("rich_text") => elements.iter().all(|part| {
-                field(part, "type") == Some("rich_text_section") && direct_block(part, words)
-            }),
-            Some("rich_text_section") => elements.iter().all(|item| {
-                if item.pointer("/style/code") == Some(&Value::Bool(true)) {
-                    return false;
-                }
-                match field(item, "type") {
-                    Some("text") => {
-                        let Some(text) = field(item, "text") else {
-                            return false;
-                        };
-                        *words |= !text.trim().is_empty();
-                        true
+        for section in sections {
+            if field(section, "type")? != "rich_text_section" {
+                return None;
+            }
+            for item in section.get("elements")?.as_array()? {
+                let code = item.pointer("/style/code") == Some(&Value::Bool(true));
+                match field(item, "type")? {
+                    "text" => {
+                        let part = field(item, "text")?;
+                        if !visit(part, code) {
+                            return None;
+                        }
+                        words |= !code && !part.trim().is_empty();
                     }
-                    Some("user") => true,
-                    Some("emoji") => field(item, "name").is_some_and(|n| !n.trim().is_empty()),
-                    _ => false,
+                    "user" if !code => {}
+                    "emoji" if !code && !field(item, "name")?.trim().is_empty() => {}
+                    _ => return None,
                 }
-            }),
-            _ => false,
+            }
         }
     }
-    m.get("attachments")
-        .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
-        && m.get("blocks").is_none_or(|v| {
-            // Mentions and emoji can accompany words, not supply them via fallback text.
-            v.as_array().is_some_and(|blocks| {
-                let mut words = false;
-                blocks.is_empty() || (blocks.iter().all(|b| direct_block(b, &mut words)) && words)
-            })
-        })
+    words.then_some(())
+}
+
+fn original_text(m: &Value) -> bool {
+    direct_text(m, |_, code| !code).is_some()
+}
+
+/// Keep only the surrounding prose as citation evidence, never as a standalone control.
+/// The lead still sees the original message, including the identifier.
+fn citation_only(m: &Value) -> Option<String> {
+    let mut prose = String::new();
+    let mut identifier = false;
+    direct_text(m, |part, code| {
+        if code {
+            identifier = true;
+            prose.push(' ');
+            super::inline_identifier(part)
+        } else {
+            prose.push_str(part);
+            true
+        }
+    })?;
+    (identifier && super::citation_prose(&prose)).then_some(prose)
 }
 
 /// A caption can contain the owner's words without being a standalone command.
@@ -737,6 +809,15 @@ impl Relay for SlackRelay {
         let text = take_string(&mut m, "text").unwrap_or_default();
         let original = original_text(&m);
         let control_start = original.then(|| text.len() - self.unaddressed(&text).len());
+        let authenticated_owner =
+            field(&m, "user") == Some(self.owner.as_str()) && m.get("bot_id").is_none();
+        // Live `message_changed` events are dropped; history returns the edited message.
+        let edited = m.get("edited").is_some_and(|edit| !edit.is_null());
+        let citation_only = if authenticated_owner && !edited && !original {
+            citation_only(&m)
+        } else {
+            None
+        };
         let attachments: Vec<String> = m
             .get("files")
             .and_then(Value::as_array)
@@ -758,12 +839,11 @@ impl Relay for SlackRelay {
             seq: row.seq,
             sent_ms: field(&m, "ts").and_then(ts_seq).map(|us| us / 1000),
             control_start,
+            citation_only,
             reply_to: None,
             plain: original && standalone(&m),
-            authenticated_owner: field(&m, "user") == Some(self.owner.as_str())
-                && m.get("bot_id").is_none(),
-            // Live `message_changed` events are dropped; history returns the edited message.
-            edited: m.get("edited").is_some_and(|edit| !edit.is_null()),
+            authenticated_owner,
+            edited,
             stable: format!("{}|{text}|{attachments:?}", row.message),
             text,
             data: Vec::new(),
@@ -1228,7 +1308,11 @@ impl<T: Runtime> Socket<T> {
     async fn admit_envelope(&self, envelope: &Value, read_at: Instant) -> Result<Admission, ()> {
         match field(envelope, "type") {
             Some("events_api") => {
-                if let Some(event) = envelope.get("payload").and_then(|p| p.get("event"))
+                // The app socket can serve several installations. Only Web API history
+                // already comes from the workspace bound by auth.test.
+                if let Some(payload) = envelope.get("payload")
+                    && field(payload, "team_id") == Some(self.team.as_str())
+                    && let Some(event) = payload.get("event")
                     && !self.event(event, read_at).await
                 {
                     return Err(());
@@ -1721,6 +1805,7 @@ mod tests {
         ] {
             assert!(!plain_message(&message));
             assert!(!original_text(&message));
+            assert!(citation_only(&message).is_none());
         }
         let caption = json!({
             "subtype": "file_share", "files": [{"id":"F1"}],
@@ -1730,6 +1815,34 @@ mod tests {
         });
         assert!(original_text(&caption));
         assert!(!plain_message(&caption));
+    }
+
+    #[test]
+    fn slack_inline_identifiers_leave_only_surrounding_prose_for_citation() {
+        let message = |before, code, after| {
+            json!({"blocks": [{"type": "rich_text", "elements": [{
+                "type": "rich_text_section", "elements": [
+                    {"type": "user", "user_id": "U0SELF"},
+                    {"type": "text", "text": before},
+                    {"type": "text", "text": code, "style": {"code": true}},
+                    {"type": "text", "text": after}
+                ]
+            }]}]})
+        };
+        let mixed = message(" DM me ", "API_TOKEN", " please");
+        assert!(!original_text(&mixed));
+        assert!(!plain_message(&mixed));
+        let proof = citation_only(&mixed).unwrap();
+        assert!(
+            proof.contains("DM me") && proof.contains("please") && !proof.contains("API_TOKEN")
+        );
+        for example in [
+            message(" ", "API_TOKEN", " "),
+            message(" /superkit ", "on", ""),
+            message(" Example: ", "/superkit on", ""),
+        ] {
+            assert!(citation_only(&example).is_none());
+        }
     }
 
     fn slash_envelope(command: &str, trigger: &str, text: &str) -> Value {
@@ -1883,8 +1996,8 @@ mod tests {
         let (socket, writer, _dir) = socket(Base::parse("http://127.0.0.1:9").unwrap());
         let reply = |channel: &str| {
             json!({"type": "events_api", "envelope_id": "reply",
-                "payload": {"event": {"type": "message", "channel": channel, "user": "U0OWNER",
-                    "ts": "2.000001", "thread_ts": "1.000001", "text": "reply"}}})
+                "payload": {"team_id": "T0TEAM", "event": {"type": "message", "channel": channel,
+                    "user": "U0OWNER", "ts": "2.000001", "thread_ts": "1.000001", "text": "reply"}}})
         };
         let posting = channel_posts("CSLOW").read_owned().await;
         let first = reply("CSLOW");
@@ -1961,7 +2074,7 @@ mod tests {
                 ),
             ] {
                 let envelope = json!({"type": "events_api", "envelope_id": id,
-                    "payload": {"event": event}});
+                    "payload": {"team_id": "T0TEAM", "event": event}});
                 ws.send(Frame::text(envelope.to_string())).await.unwrap();
             }
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -2277,6 +2390,21 @@ mod tests {
         assert!(Base::service_socket("wss://evil.example/link", "slack.com", false).is_none());
         assert!(Base::service_socket("ws://127.0.0.1:9/link", "slack.com", true).is_some());
         assert!(Base::service_socket("ws://127.0.0.1:9/link", "slack.com", false).is_none());
+    }
+
+    #[tokio::test]
+    async fn slack_private_posts_reject_conversations_before_connecting() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = Api {
+            base: Base::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap(),
+            tokens: tokens("app=xapp-test\napi=xoxb-test").unwrap(),
+        };
+        for target in ["C0PUBLIC", "G0GROUP", "D0OTHER", "U1,U2", "W1:1.0"] {
+            tokio::select! {
+                result = api.send_private(target, "synthetic") => assert!(result.is_err()),
+                _ = listener.accept() => panic!("connected for {target}"),
+            }
+        }
     }
 
     #[test]

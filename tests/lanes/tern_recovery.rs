@@ -108,6 +108,7 @@ fn open_terminal_lane(owner_paused: bool) -> (TestHub, PathBuf, std::thread::Joi
     let (mut hub, work) = lane_hub("");
     let tern = hub.install_fake("tern");
     hub.fixture("omp", "tui", Some(""));
+    // An already configured extra balance must not block open, recovery or explicit reopen.
     hub.fixture(
         "omp",
         "usage.json",
@@ -116,6 +117,9 @@ fn open_terminal_lane(owner_paused: bool) -> (TestHub, PathBuf, std::thread::Joi
                 "generatedAt":1, "reports":[{"provider":"fake","limits":[{
                     "id":"fake:5h","label":"5h","scope":{"provider":"fake","windowId":"5h"},
                     "amount":{"used":1,"limit":100,"unit":"percent"}
+                },{
+                    "id":"fake:extra","label":"Extra","scope":{"provider":"fake","windowId":"extra"},
+                    "amount":{"used":1,"limit":10,"unit":"usd"}
                 }]}],"accountsWithoutUsage":[],"disabledCredentials":[],"capacity":{}
             })
             .to_string(),

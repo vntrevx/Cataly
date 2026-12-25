@@ -120,6 +120,73 @@ fn thread_owner_controls_only_the_receiving_work_session() {
 }
 
 #[test]
+fn thread_owner_can_request_a_private_reply_and_a_reset_listing_without_repeating_it() {
+    let fake = FakeDiscord::start();
+    let room = "800000000000000198";
+    let (mut hub, _, id) = lane_thread_to_lead(
+        &fake,
+        room,
+        "lane_threads = \"cataly\"\n",
+        &format!(
+            "[lead.categories.{DESK_CATEGORY}]\nwork_threads = \"work\"\nanswer_work = \"w-3\"\n"
+        ),
+        Some(DESK_CATEGORY),
+    );
+    let (mut lead, _) = LeadBridge::connect(&hub);
+    let dm = support::discord::dm_channel(OWNER);
+    let log = hub.root.join("bin/omp-data/resets");
+    let show =
+        |message: &str| json!({"op":"secret.show","text":"private fixture","message":message});
+    let list = |message: &str| json!({"op":"omp.reset","message":message});
+    let ask = "Send me the value in a DM and check my reset balance";
+    fake.say(FakeDiscord::message(CH, id, OWNER, ask));
+    delivered(&hub, CH, id);
+    let mut attachment = FakeDiscord::message(room, id + 1, OWNER, "");
+    attachment["attachments"] =
+        json!([{"filename":"ask.txt","url":"https://cdn.example/a","size":1}]);
+    fake.say(attachment);
+    delivered(&hub, room, id + 1);
+    for other in [
+        format!("discord:{CH}/{id}"),
+        format!("discord:{room}/{}", id + 1),
+    ] {
+        for input in [show(&other), list(&other)] {
+            let (why, error) = lead.tool(&input);
+            assert!(
+                error && (why.contains("not an owner message") || why.contains("holds no words")),
+                "{why}"
+            );
+        }
+    }
+    assert!(fake.bot_messages(&dm).is_empty() && !log.exists());
+    fake.say(FakeDiscord::message(room, id + 2, OWNER, ask));
+    delivered(&hub, room, id + 2);
+    let direct = format!("discord:{room}/{}", id + 2);
+    let (inventory, error) = lead.tool(&list(&direct));
+    assert!(
+        !error && inventory.contains("openai-codex/2"),
+        "{inventory}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(log).unwrap(),
+        "usage reset --json\n"
+    );
+    let (reply, error) = lead.tool(&show(&direct));
+    assert!(!error && !reply.contains("private fixture"), "{reply}");
+    let (why, error) = lead.tool(&show(&direct));
+    assert!(error && why.contains("already used"), "{why}");
+    let sent = fake.bot_messages(&dm);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["content"], "private fixture");
+    assert!(
+        fake.bot_messages(room)
+            .iter()
+            .all(|m| !m.to_string().contains("private fixture"))
+    );
+    assert!(hub.stop().success());
+}
+
+#[test]
 fn thread_owner_reopens_live_once_and_can_waive_close_checks() {
     let fake = FakeDiscord::start();
     let room = "800000000000000197";

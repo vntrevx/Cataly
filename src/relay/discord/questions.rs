@@ -138,6 +138,8 @@ struct Card {
     body: String,
     stamp: String,
     state: State,
+    /// A native choice needs a displayed question, not a reply to its placeholder.
+    reply_ready: bool,
     /// The fields of a `Fields` or `Asks` card and the owner's answers so far.
     items: Option<Vec<panel::Item>>,
     draft: Vec<panel::Val>,
@@ -1088,6 +1090,9 @@ impl<T: Runtime> Intake<T> {
             Kind::Fields { .. } | Kind::Asks { .. } => {
                 let _ = write!(body, "\n{}", words.panel_hint);
             }
+            Kind::Confirm | Kind::Select => {
+                let _ = write!(body, "\n{}", words.choice_hint);
+            }
             _ => {
                 let _ = write!(body, "\n{}", words.hint);
             }
@@ -1170,8 +1175,15 @@ impl<T: Runtime> Intake<T> {
             "content": card.body,
             "components": components.unwrap_or(Value::Array(Vec::new())),
         });
+        let pending_reply = !card.reply_ready;
         self.cards.lock().open.insert(dialog.clone(), card);
         let Err(e) = self.rest.edit(channel, message, edit).await else {
+            if pending_reply
+                && let Some(current) = self.cards.lock().open.get_mut(&dialog)
+                && current.message == message
+            {
+                current.reply_ready = true;
+            }
             return true;
         };
         log::warn("question not shown", &[("error", &e)]);
@@ -1326,6 +1338,7 @@ impl<T: Runtime> Intake<T> {
             dialog: pending.key.clone(),
             channel,
             message,
+            reply_ready: !matches!(kind, Kind::Confirm | Kind::Select),
             kind,
             choices,
             body,
@@ -1689,7 +1702,7 @@ impl<T: Runtime> Intake<T> {
     }
 
     /// A file-free reply can answer a question or one of its parts. A plain message can only
-    /// choose an offered option on the sole open question (DISC-OUT req. 70-73). A file belongs
+    /// choose an option on a sole open ask or form (DISC-OUT req. 70-73). A file belongs
     /// with its caption in the request envelope, even when sent as a reply to the card.
     pub(super) async fn answer_by_text(&self, row: &QueueRow, inbound: &Inbound) -> bool {
         if !inbound.attachments.is_empty() || !inbound.authenticated_owner {
@@ -1719,6 +1732,7 @@ impl<T: Runtime> Intake<T> {
                 // Even an exact option label cannot claim a local command.
                 (None, [one])
                     if inbound.plain
+                        && !matches!(one.kind, Kind::Confirm | Kind::Select)
                         && row.seq > one.message.seq()
                         && crate::relay::review::command(inbound).is_none()
                         && !self.pipeline.stop_word(inbound) =>
@@ -1735,6 +1749,10 @@ impl<T: Runtime> Intake<T> {
             return false;
         }
         let words = typed::words(self.language);
+        if !card.reply_ready {
+            self.correct(&card, row, words.not_shown).await;
+            return true;
+        }
         if card.items.is_some() {
             return self
                 .answer_part(row, inbound, &card, part, reply, &words)
@@ -2008,6 +2026,7 @@ mod tests {
             body,
             stamp: "s".into(),
             state: State::Open,
+            reply_ready: true,
             draft: items.as_deref().map_or_default(panel::draft),
             items,
             extra: Vec::new(),

@@ -183,6 +183,53 @@ impl Api {
         async move { result(&response.await?, kind) }
     }
 
+    /// One literal, protected DM. Never route through the room or formatting fallback.
+    pub(crate) async fn send_private(&self, owner: i64, text: &str) -> Result<(), ApiError> {
+        #[derive(Serialize)]
+        struct Preview {
+            is_disabled: bool,
+        }
+        #[derive(Serialize)]
+        struct Private<'a> {
+            chat_id: i64,
+            text: &'a str,
+            protect_content: bool,
+            link_preview_options: Preview,
+        }
+        #[derive(Deserialize)]
+        struct Receipt<'a> {
+            message_id: i64,
+            #[serde(borrow)]
+            chat: Chat<'a>,
+        }
+        if !(1..=SAFE_MAX).contains(&owner) {
+            return Err(ApiError::refused("invalid Telegram owner ID"));
+        }
+        let body = serde_json::to_vec(&Private {
+            chat_id: owner,
+            text,
+            protect_content: true,
+            link_preview_options: Preview { is_disabled: true },
+        });
+        let response = self
+            .request("sendMessage", body, Kind::Single, Policy::CHAT)
+            .await
+            .map_err(|e| ApiError {
+                // Telegram's description can echo the submitted text.
+                why: "Telegram private send failed".into(),
+                ..e
+            })?;
+        let Receipt { message_id, chat } = result(&response, Kind::Single)?;
+        if message_id <= 0 || chat.id != owner || chat.r#type != "private" {
+            return Err(ApiError::unreadable(
+                "Telegram did not confirm the owner's private message",
+                Some(response.status),
+                Kind::Single,
+            ));
+        }
+        Ok(())
+    }
+
     /// Sends one part as Telegram HTML (TELE req. 30), as plain text when nothing would show
     /// formatted or Telegram refuses the markup, which creates nothing (TELE req. 33); the created
     /// message ID, which must be positive.
@@ -240,7 +287,11 @@ impl Api {
             }
             outcome => outcome?,
         };
-        let MessageId { message_id } = result(&response, Kind::Once)?;
+        Self::sent_id(&response)
+    }
+
+    fn sent_id(response: &http::Response) -> Result<i64, ApiError> {
+        let MessageId { message_id } = result(response, Kind::Once)?;
         (message_id > 0)
             .then_some(message_id)
             .ok_or_else(|| ApiError::unreadable("the answer named no message ID", None, Kind::Once))
@@ -576,24 +627,74 @@ impl Incoming<'_> {
     }
 }
 
-// Telegram strips the markup. A quote or code example is never an owner
-// instruction, including on older payloads without entity offsets.
-fn example(raw: &RawValue) -> bool {
+#[derive(Debug, PartialEq, Eq)]
+enum Authored {
+    Direct,
+    Citation(String),
+}
+
+// Telegram strips the markup. Only unformatted prose beside inline identifiers
+// can be cited, and a message containing code is never a direct command.
+fn authored(text: &str, raw: Option<&RawValue>) -> Option<Authored> {
     #[derive(Deserialize)]
     struct Entity<'a> {
         #[serde(borrow)]
         r#type: Cow<'a, str>,
+        offset: usize,
+        length: usize,
     }
-    serde_json::from_str::<Vec<Entity<'_>>>(raw.get())
-        .ok()
-        .is_none_or(|entities| {
-            entities.iter().any(|e| {
-                matches!(
-                    e.r#type.as_ref(),
-                    "blockquote" | "expandable_blockquote" | "code" | "pre"
-                )
-            })
-        })
+    let Some(raw) = raw else {
+        return Some(Authored::Direct);
+    };
+    let entities: Vec<Entity<'_>> = serde_json::from_str(raw.get()).ok()?;
+    // Nested styles may share boundaries. Map UTF-16 offsets once; a boundary
+    // inside a surrogate pair must fail the same slice check as an out-of-range one.
+    let mut offsets = Vec::new();
+    if !entities.is_empty() && !text.is_ascii() {
+        for (byte, c) in text.char_indices() {
+            offsets.push(byte);
+            if c.len_utf16() == 2 {
+                offsets.push(usize::MAX);
+            }
+        }
+        offsets.push(text.len());
+    }
+    let byte = |n: usize| {
+        if offsets.is_empty() {
+            Some(n)
+        } else {
+            offsets.get(n).copied()
+        }
+    };
+    let mut prose = String::new();
+    let (mut copied, mut furthest) = (0, 0);
+    for entity in entities {
+        let start = byte(entity.offset)?;
+        let end = byte(entity.offset.checked_add(entity.length)?)?;
+        let span = text.get(start..end)?;
+        if span.is_empty() || start < copied {
+            return None;
+        }
+        match entity.r#type.as_ref() {
+            "blockquote" | "expandable_blockquote" | "pre" => return None,
+            "code" => {
+                // Unlike ordinary styles, code cannot contain or overlap other entities.
+                if start < furthest || !super::inline_identifier(span) {
+                    return None;
+                }
+                prose.push_str(text.get(copied..start)?);
+                prose.push(' ');
+                copied = end;
+            }
+            _ => {}
+        }
+        furthest = furthest.max(end);
+    }
+    if copied == 0 {
+        return Some(Authored::Direct);
+    }
+    prose.push_str(text.get(copied..)?);
+    super::citation_prose(&prose).then_some(Authored::Citation(prose))
 }
 
 /// The queued owner message as the shared event (TELE req. 26-27; MSG-01).
@@ -644,6 +745,15 @@ fn normalise(row: &QueueRow, owner: i64) -> Result<Inbound, String> {
     if edit {
         data.push(format!("this edits the owner's earlier message {id}"));
     }
+    let (control_start, citation_only) = if m.forward_origin || edit {
+        (None, None)
+    } else {
+        match authored(&text, entities) {
+            Some(Authored::Direct) => (Some(0), None),
+            Some(Authored::Citation(prose)) => (None, Some(prose)),
+            None => (None, None),
+        }
+    };
     let plain = reply_to.is_none() && !m.forward_origin && attachments.is_empty();
     let stable = format!("{}|{}|{:?}", row.message, text, attachments);
     Ok(Inbound {
@@ -654,7 +764,8 @@ fn normalise(row: &QueueRow, owner: i64) -> Result<Inbound, String> {
         sent_ms: m.date.and_then(|s| s.checked_mul(1000)),
         reply_to,
         text,
-        control_start: (!m.forward_origin && !entities.is_some_and(example)).then_some(0),
+        control_start,
+        citation_only,
         data,
         attachments,
         plain,
@@ -773,41 +884,50 @@ async fn start<T: Runtime>(
         .await
 }
 
-/// The start-up checks (TELE req. 16): a bot with a positive ID and no webhook.
-async fn identity(api: &Api) -> Result<(i64, Option<String>), Stop> {
+fn identity_failure(what: &str, e: &ApiError) -> Stop {
+    match e.status {
+        Some(401 | 404) => Stop::Fatal(format!("{what}: the bot token was refused")),
+        Some(s) if (400..500).contains(&s) && s != 429 => Stop::Fatal(format!("{what}: {e}")),
+        _ => Stop::Retry(format!("{what}: {e}")),
+    }
+}
+
+/// Identify the actual sender before polling or delivering a private message.
+pub(crate) async fn bot_identity(api: &Api) -> Result<(i64, Option<String>), Stop> {
     #[derive(Deserialize)]
     struct Identity {
         id: i64,
         is_bot: bool,
         username: Option<String>,
     }
+    let me: Identity = api
+        .project(GetMe::new(), Kind::Read)
+        .await
+        .map_err(|e| identity_failure("reading the bot", &e))?;
+    if !me.is_bot || me.id <= 0 {
+        return Err(Stop::Fatal("the token does not belong to a bot".into()));
+    }
+    Ok((me.id, me.username))
+}
+
+/// The start-up checks (TELE req. 16): a bot with a positive ID and no webhook.
+async fn identity(api: &Api) -> Result<(i64, Option<String>), Stop> {
     #[derive(Deserialize)]
     struct Webhook {
         url: String,
     }
-    let stop = |what: &str, e: &ApiError| match e.status {
-        Some(401 | 404) => Stop::Fatal(format!("{what}: the bot token was refused")),
-        Some(s) if (400..500).contains(&s) && s != 429 => Stop::Fatal(format!("{what}: {e}")),
-        _ => Stop::Retry(format!("{what}: {e}")),
-    };
-    let me: Identity = api
-        .project(GetMe::new(), Kind::Read)
-        .await
-        .map_err(|e| stop("reading the bot", &e))?;
-    if !me.is_bot || me.id <= 0 {
-        return Err(Stop::Fatal("the token does not belong to a bot".into()));
-    }
+    let me = bot_identity(api).await?;
     let hook: Webhook = api
         .project(GetWebhookInfo::new(), Kind::Read)
         .await
-        .map_err(|e| stop("reading the webhook", &e))?;
+        .map_err(|e| identity_failure("reading the webhook", &e))?;
     if !hook.url.is_empty() {
         return Err(Stop::Fatal(
             "a webhook is set for this bot; another program takes its updates (Cataly never changes it)"
                 .into(),
         ));
     }
-    Ok((me.id, me.username))
+    Ok(me)
 }
 
 /// The saved poll state; an unreadable one is left out once, another bot's refused (TELE req. 17).
@@ -1387,6 +1507,45 @@ mod tests {
         assert_eq!(opaque.text, "");
         assert!(!opaque.plain);
         assert_eq!(opaque.data, ["a forwarded message: stop\n\"now\""]);
+    }
+
+    #[test]
+    fn inline_identifiers_leave_only_the_surrounding_prose_as_evidence() {
+        let evidence = |text: &str, entities: Value| {
+            let raw = RawValue::from_string(entities.to_string()).unwrap();
+            authored(text, Some(&raw))
+        };
+        let code = |offset, length| json!({"type": "code", "offset": offset, "length": length});
+        let text = "\u{1d11e} DM me KEY and TOKEN";
+        let key = code(9, 3);
+        let token = code(17, 5);
+        let Some(Authored::Citation(prose)) = evidence(text, json!([key, token])) else {
+            panic!("valid UTF-16 offsets must preserve the owner's request");
+        };
+        assert_eq!(
+            prose.split_whitespace().collect::<Vec<_>>(),
+            ["\u{1d11e}", "DM", "me", "and"]
+        );
+        for entities in [
+            json!([{"type": "code"}]),
+            json!([code(1, 1)]),
+            json!([code(0, 1)]),
+            json!([code(9, 0)]),
+            json!([code(17, 6)]),
+            json!([key, code(10, 2)]),
+            json!([key, {"type": "pre", "offset": 17, "length": 5}]),
+            json!([{"type": "blockquote", "offset": 3, "length": 5}, token]),
+        ] {
+            assert_eq!(evidence(text, entities), None);
+        }
+        for (text, entities) in [
+            ("KEY TOKEN", json!([code(0, 3), code(4, 5)])),
+            ("DM me TOKEN", json!([code(0, 5)])),
+            ("/superkit on", json!([code(10, 2)])),
+            ("/superkit on", json!([code(0, 9)])),
+        ] {
+            assert_eq!(evidence(text, entities), None);
+        }
     }
 
     #[test]

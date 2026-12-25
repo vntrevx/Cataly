@@ -33,8 +33,8 @@ struct State {
     next_message: i64,
     /// Statuses and bodies for the next polls.
     scripted: VecDeque<(u16, Value)>,
-    /// Statuses for the next sends; the message is created all the same (an uncertain outcome).
-    send_scripted: VecDeque<u16>,
+    /// Receipts or error statuses after the next sends create their messages.
+    send_scripted: VecDeque<Result<Value, u16>>,
     /// Text fragments whose sends get a definite, permanent refusal.
     refused_text: Vec<String>,
     /// HTML sends still to refuse as unparsable.
@@ -146,7 +146,20 @@ impl FakeTelegram {
 
     /// The next send creates its message but answers `status`, as a reply lost on the way.
     pub fn script_send(&self, status: u16) {
-        self.state.lock().unwrap().send_scripted.push_back(status);
+        self.state
+            .lock()
+            .unwrap()
+            .send_scripted
+            .push_back(Err(status));
+    }
+
+    /// The next send returns this message in an otherwise successful response.
+    pub fn script_receipt(&self, message: Value) {
+        self.state
+            .lock()
+            .unwrap()
+            .send_scripted
+            .push_back(Ok(message));
     }
 
     pub fn refuse_text(&self, fragment: &str) {
@@ -288,9 +301,15 @@ async fn answer(
                     .as_str()
                     .is_some_and(|text| s.refused_text.iter().any(|f| text.contains(f)))
                 {
+                    // A server may echo private content in an error description.
+                    let description = if body["protect_content"] == true {
+                        body["text"].as_str().unwrap()
+                    } else {
+                        "Bad Request: message can't be sent"
+                    };
                     return Ok(reply(
                         400,
-                        &json!({"ok": false, "error_code": 400, "description": "Bad Request: message can't be sent"}),
+                        &json!({"ok": false, "error_code": 400, "description": description}),
                     ));
                 }
                 let refuse = body["parse_mode"] == "HTML" && s.markup_refusals > 0;
@@ -310,10 +329,21 @@ async fn answer(
                 (s.next_message, s.send_scripted.pop_front())
             };
             match scripted {
-                Some(status) => reply(status, &json!({"ok": false, "description": "scripted"})),
-                None => ok(
-                    json!({"message_id": id, "chat": {"id": body["chat_id"]}, "text": body["text"]}),
-                ),
+                Some(Err(status)) => {
+                    reply(status, &json!({"ok": false, "description": "scripted"}))
+                }
+                Some(Ok(message)) => ok(message),
+                None => {
+                    let kind = if body["chat_id"].as_i64().is_some_and(|id| id > 0) {
+                        "private"
+                    } else {
+                        "supergroup"
+                    };
+                    ok(json!({
+                        "message_id": id, "chat": {"id": body["chat_id"], "type": kind},
+                        "text": body["text"]
+                    }))
+                }
             }
         }
         "getUpdates" => poll(&state, &body).await,

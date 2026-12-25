@@ -72,6 +72,20 @@ pub(crate) type Factory<R> = Box<dyn Fn(&Config, &Path, RuntimeKind) -> R + Send
 /// Records a hub event.
 pub(crate) type Events = Arc<dyn Fn(Emit) + Send + Sync>;
 
+/// A configured cancellation is a receipt for the owner, not a request for another turn.
+/// Keep the template fields without taking the dialog or the matched phrase.
+pub(crate) fn spend_offer(role: Role, subject: &str) -> Emit {
+    let role = match role {
+        Role::Lead => "lead",
+        Role::Lane => "work",
+    };
+    Emit::new(EventKind::SpendOffer, Severity::Warning, false, subject)
+        .with("role", role)
+        .with("dialog", "matched a configured spend phrase")
+        .with("count", 1)
+        .for_owner()
+}
+
 /// What the lead needs from the hub.
 pub(crate) struct Env<R: Runtime> {
     pub(crate) config: watch::Receiver<Arc<Config>>,
@@ -1909,12 +1923,7 @@ impl<R: Runtime> Lead<R> {
                 event @ (SessionEvent::Fallback { .. }
                 | SessionEvent::FallbackRecovered { .. }
                 | SessionEvent::ModelUnexpected { .. }) => self.model_event(event),
-                SessionEvent::SpendOffer { title, count } => self.emit(
-                    Emit::new(EventKind::SpendOffer, Severity::Warning, true, "lead")
-                        .with("role", "lead")
-                        .with("dialog", title)
-                        .with("count", count),
-                ),
+                SessionEvent::SpendOffer => self.emit(spend_offer(Role::Lead, "lead")),
                 SessionEvent::QuotaBlocked { message } => {
                     quota = true;
                     self.quota_blocked(&handle, &message).await;

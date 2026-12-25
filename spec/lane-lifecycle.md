@@ -50,7 +50,7 @@ supervision ceilings; time and cost limits are set in OMP.
 | LANE-27 | Reconcile records with reality after a crash or restart; drift report | daemon, lead | SIMPLIFY | One pass at daemon start plus an on-demand report. |
 | LANE-28 | Same-host control of any OMP session (read, follow, send, interrupt, model, close, open) | operator | MERGE into LANE-13 | Useful verbs become lane controls; control of unregistered sessions goes. |
 | LANE-29 | Wake an unregistered saved session, with its own on/off policy file | operator | DROP | Bypasses the lane record; reopen covers registered lanes. |
-| LANE-30 | Per-lane shell command rules with one-time exceptions | owner, lanes | DROP | Removed in 0.2.9; rule 0 remains in the hub. Retired record fields stay written for rollback. |
+| LANE-30 | Per-lane shell command rules with one-time exceptions | owner, lanes | DROP | OMP owns command permissions. |
 | LANE-31 | Observe a lane and answer its pending dialog | lead | KEEP | Small, bound to the current session; needed when a lane asks a question. |
 | LANE-32 | Support for non-OMP agents (screen goal markers, argv/env session discovery) | launch, close | DROP | OMP is the engine; this doubles every path. |
 | LANE-33 | Execution journal replayed to prove which run wrote a report | reports | MERGE into LANE-07 | Two fields on the lane record carry the same facts. |
@@ -399,15 +399,14 @@ qualifies. This grants no authority to the work session.
 ### Per-lane shell command rules (LANE-30)
 
 72.–75. Per-lane deny, allow and grant were removed in 0.2.9. Settings stay accepted and ignored; old record
-    fields are ignored on read and no longer written. The hub's rule 0 still vetoes spending commands, without taking the
-    lane's lifecycle turn. A concurrent lifecycle operation no longer causes a spurious shell "busy" refusal.
+    fields are ignored on read and no longer written. Shell calls need no lane turn or hub decision.
 
 ## Third-party interfaces used
 
 - OMP: rpc-ui protocol over a child's stdio (ready, session ID and file, model readback, prompt, steer, interrupt,
   model switch, dialogs, events, shutdown); the goal feature (set, pause, resume, read back); CLI flags for model,
   thinking level and resuming a session file; session file header format; extension API for the tern path, the
-  report and claim tools, the shell tool-call hook and worktree registration.
+  report and claim tools and worktree registration.
 - Tern: create a block, run the initial command line, list and close blocks.
 - git: worktree list, add and remove; status; rev-list against remotes.
 - Linux procfs and cgroup files (process cgroup, mount info, memory limit, usage and stat files, available memory,

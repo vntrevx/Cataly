@@ -939,9 +939,9 @@ async fn gather(
         .read_within(ctx.omp.path().as_deref(), Some(max_age_ms))
         .await;
     let stale_usage_ms = read
-        .snapshot
+        .error
         .as_ref()
-        .filter(|_| read.stale)
+        .and(read.snapshot.as_ref())
         .map(|s| s.fetched_ms);
     let limits = read
         .snapshot

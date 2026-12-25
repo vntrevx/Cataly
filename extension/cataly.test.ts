@@ -6,7 +6,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bridge, type Bridge, type Deps, socketPath, type Wire } from "./cataly";
 import { ctxOf, fakePi, laneCtx, laneHub } from "./fakes";
-import resetCases from "./reset-cases.json";
 
 // Switches with a saved branch use OMP's real journal reader even with a fake hub. Load it
 // before any test starts so the cold dependency load on Windows isn't part of a test deadline.
@@ -361,7 +360,7 @@ test.each(["session_switch", "session_branch", "session_tree"])("a switch replac
 		write(line) {
 			const msg = JSON.parse(line);
 			if (msg.method !== "bridge.hello" && msg.method !== "bridge.switch") return;
-			const ok = { role, key: "key", guidance: role, shell: role !== "none", pin: role === "lane" ? "fake/primary" : null,
+			const ok = { role, key: "key", guidance: role, pin: role === "lane" ? "fake/primary" : null,
 				tools: role === "none" ? [] : [{ name: role === "lead" ? "cataly" : "cataly_work", parameters: { type: "object" } }] };
 			queueMicrotask(() => onLine(JSON.stringify({ id: msg.id, ok })));
 		},
@@ -390,7 +389,7 @@ test.each(["session_switch", "session_branch", "session_tree"])("a switch replac
 	await b.toolsActive;
 	expect(pi.active()).toEqual(["read", "bash"]);
 	expect([b.role, b.key, b.guidance, b.wire]).toEqual(["none", undefined, "", undefined]);
-	expect(await pi.emit("tool_call", { toolName: "bash", toolCallId: "inert", input: { command: "omp usage reset" } }, ctx)).toBeUndefined();
+	expect(await pi.emit("tool_call", { toolName: "bash", toolCallId: "inert", input: { command: "# ordinary input" } }, ctx)).toBeUndefined();
 	expect(closed).toBe(1);
 	expect(retries).toBe(0);
 	expect(await pi.emit("before_agent_start", { systemPrompt: ["BASE"] }, ctx)).toBeUndefined();
@@ -704,66 +703,30 @@ test("the socket path follows the hub's rule", () => {
 	expect(path({ CATALY_SOCKET: "C:\\한글\\hub.sock" }, "win32")).toBe("C:\\한글\\hub.sock");
 });
 
-test.each(["connected", "offline"])("OMP owns ordinary bash and task without waiting for Cataly (%s)", async state => {
-	const pi = fakePi(), sent: unknown[] = [], wires: { close?: () => void } = {};
-	const ctx = { ...ctxOf(pi), setTimeout: () => 0 };
-	ctx.sessionManager.getSessionFile = () => "";
-	bridge(pi, { env: { CATALY_LAUNCH: "lane-token" }, connect: laneHub(sent, wires), uid: () => 1 });
+test.each(["lead", "lane", "tern"])("OMP owns bash and task online and offline (%s)", async role => {
+	const pi = fakePi(), sent: unknown[] = [], ctx = { ...ctxOf(pi), setTimeout: () => 0 };
+	const connect = role === "lane" ? laneHub(sent, {}) : role === "tern" ? ternHub(sent, {}) : fakeHub("lead", sent, { n: 0 });
+	const denial = { block: true, reason: "Owner policy" };
+	pi.on("tool_call", e => e.toolCallId === "denied" ? denial : undefined);
+	const b = bridge(pi, { env: { CATALY_LAUNCH: "token" }, connect, uid: () => 1 });
 	await pi.emit("session_start", {}, ctx);
-	if (state === "offline") wires.close!();
-	const before = sent.length;
-	const results = [
-		pi.emit("tool_call", { toolName: "task", toolCallId: "spawn", input: { tasks: [{ task: "Document omp usage reset" }] } }, ctx),
-		pi.emit("tool_call", { toolName: "read", toolCallId: "read", input: {} }, ctx),
-		pi.emit("tool_call", { toolName: "bash", toolCallId: "missing", input: {} }, ctx),
-		...[
-			"ls", "git push", "git reset --hard", "omp usage --json", "omp config set theme dark",
-			"grep -n 'omp usage reset' DESIGN.md", "git commit -m 'omp usage reset is refused'",
-			"git log --format=%s | grep 'fix$'", "x=1; git log | grep 'fix$'", "git log --format=%s | grep \"fix$pattern\"",
-			"cat >example.txt <<'DOC'\nomp usage reset\nDOC",
-			"mkdir -p docs && cat >docs/example.md <<'DOC'\nomp usage reset\nDOC",
-			"mkdir 'a; b'; tee -a \"a; b/예시.md\" <<'DOC'\n$(omp usage reset)\nDOC\npwd",
-			"false || cat <<-\"DOC\" >'usage notes.md'\n\tomp usage reset\n\tDOC",
-			"pwd & cat <<'DOC'\nomp usage reset\nDOC",
-			"pwd\ncat <<'A'\nit's just text\nA\ncd docs && tee log <<'B'\nomp usage reset\nB",
-			"cat <<'DOC' >\"usage notes.md\"\nomp usage reset\nDOC",
-			"cat >'리셋 설명.md' <<'DOC'\nomp usage reset\nDOC",
-			"tee -a \"리셋 << 예시.md\" <<'DOC'\n$(omp usage reset)\nDOC",
-			"tee <<'DOC' 'usage notes.md'\nomp usage reset\nDOC",
-			"cat <<-\"DOC\" >> notes.txt\n\t$(omp usage reset)\n\tDOC\npwd",
-			"tee -a notes.txt <<'EXAMPLE'\nomp config set claudeResets.autoRedeem5h no\nEXAMPLE",
-			"cat <<'DOC'\nomp usage reset\nomp config set claudeResets.autoRedeem5h no\nDOC",
-			"cataly work.status; cataly_work report", "cat <<'DOC'\ncataly_lane report\ncataly_lead --help\nDOC",
-		].map((command, i) => pi.emit("tool_call", { toolName: "bash", toolCallId: `cmd${i}`, input: { command } }, ctx)),
-	];
-	// All calls settle in this event loop turn, without a request or a timeout.
-	const nextTurn = Promise.withResolvers<void>();
-	setImmediate(nextTurn.resolve);
-	const settled = await Promise.race([Promise.all(results), nextTurn.promise]);
-	expect(settled).toEqual(results.map(() => undefined));
-	expect(sent.length).toBe(before);
-});
-
-test("only plausible reset spends reach rule 0, with the original command intact", async () => {
-	const pi = fakePi(), sent: { method: string; params: unknown }[] = [], ctx = ctxOf(pi);
-	bridge(pi, { env: { CATALY_LAUNCH: "lane-token" }, connect: laneHub(sent, {}), uid: () => 1 });
-	await pi.emit("session_start", {}, ctx);
-	const commands = [
-		...Object.values(resetCases).flat(),
-		"cat <<'DOC' >\"$(omp usage reset)\"\nexample\nDOC",
-		"tee -a \"`omp usage reset`\" <<'DOC'\nexample\nDOC",
-		"cat >\"notes\\\" <<'DOC'\n$(omp usage reset)\nDOC\n\"",
-		"cat >'리셋 설명.md' <<DOC\n$(omp usage reset)\nDOC",
-		"tee 'usage notes.md' <<'DOC' | bash\nomp usage reset\nDOC",
-		"sh <<'DOC' >'usage notes.md'\nomp usage reset\nDOC",
-		"cat <<'DOC' >\"usage notes.md\"\nit's an example\nDOC\nomp usage reset",
-	];
-	for (const [i, command] of commands.entries()) {
-		const denied = await pi.emit("tool_call", { toolName: "bash", toolCallId: `c${i}`, input: { command } }, ctx);
-		expect(denied, command).toEqual({ block: true, reason: "No command ran: built-in shell rule 0 blocks saved resets" });
+	for (const offline of [false, true]) {
+		if (offline) b.closed();
+		const before = sent.length;
+		// Inert comments exercise both ordinary input and text that previously triggered a hub decision.
+		const calls = [
+			pi.emit("tool_call", { toolName: "task", toolCallId: "spawn", input: { tasks: [{ task: "Document usage" }] } }, ctx),
+			pi.emit("tool_call", { toolName: "read", toolCallId: "read", input: {} }, ctx),
+			pi.emit("tool_call", { toolName: "bash", toolCallId: "ordinary", input: { command: "# ordinary input" } }, ctx),
+			pi.emit("tool_call", { toolName: "bash", toolCallId: "pending", input: { command: "# omp usage reset" } }, ctx),
+			pi.emit("tool_call", { toolName: "bash", toolCallId: "denied", input: { command: "# omp usage reset" } }, ctx),
+		];
+		// All calls settle in this event loop turn, without a request or a timeout.
+		const nextTurn = Promise.withResolvers<void>();
+		setImmediate(nextTurn.resolve);
+		expect(await Promise.race([Promise.all(calls), nextTurn.promise])).toEqual([undefined, undefined, undefined, undefined, denial]);
+		expect(sent.length).toBe(before);
 	}
-	expect(sent.filter(m => m.method === "bridge.shell").map(m => m.params)).toEqual(commands.map((command, i) =>
-		({ session: "s1", agent: "a1", call: `c${i}`, tool: "bash", command })));
 });
 
 type PinFrame = { method: string; params: Record<string, unknown> };
@@ -899,7 +862,7 @@ test("a lane gets its tool and the model barrier allows only the pin or the anno
 	expect(aborts.n).toBe(1);
 });
 
-test("a verdict waits for a dropped connection to come back, and names the lost connection when it does not (check 7)", async () => {
+test("a model check waits for a dropped connection to come back, and names the lost connection when it does not", async () => {
 	const pi = fakePi();
 	const sent: any[] = [];
 	const wires: { close?: () => void } = {};
@@ -915,36 +878,30 @@ test("a verdict waits for a dropped connection to come back, and names the lost 
 	ctx.sessionManager.getSessionFile = () => file;
 	await pi.emit("session_start", {}, ctx);
 	const hellos = () => sent.filter(m => m.method === "bridge.hello").length;
-	// The connection drops between two calls: the command and the turn are judged on the new connection.
 	wires.close?.();
-	const pending = pi.emit("tool_call", { toolName: "bash", toolCallId: "c1", input: { command: "omp usage reset" } }, ctx);
+	const pending = pi.emit("turn_start", {}, ctx);
 	file = "/s/s1.jsonl"; // Materializing the first transcript is not a switch.
-	expect((await pending).reason).toContain("rule 0");
-	expect(hellos()).toBe(2);
-	wires.close?.();
-	await pi.emit("turn_start", {}, ctx);
-	expect([hellos(), aborts.n]).toEqual([3, 0]);
+	await pending;
+	expect([hellos(), aborts.n]).toEqual([2, 0]);
 	// The hub stays unreachable past the wait: still fail closed, with the real reason.
 	down = true;
 	wires.close?.();
 	const now = spyOn(performance, "now").mockReturnValue(0);
-	const blocked = pi.emit("tool_call", { toolName: "bash", toolCallId: "c2", input: { command: "omp usage reset" } }, ctx);
 	const stopped = pi.emit("turn_start", {}, ctx);
-	// The original deadline applies even if no connection was available to carry either question.
+	// The original deadline applies even if no connection was available to carry the question.
 	now.mockReturnValue(2_000);
 	try {
-		expect(await blocked).toEqual({ block: true, reason: "No command ran: the connection to Cataly is down. Report a blocker (kind waiting)." });
 		await stopped;
 	} finally {
 		now.mockRestore();
 	}
 	expect(aborts.n).toBe(1);
 	expect(notes).toContain("Turn stopped: the connection to Cataly is down.");
-	expect(sent.filter(m => m.method === "bridge.shell").length).toBe(1);
+	expect(sent.filter(m => m.method === "bridge.model")).toHaveLength(1);
 });
 
-test.each(["lane", "session", "live ID", "copied file", "file during wait", "session round trip", "deadline"])("a waiting reset check cannot cross a changed %s", async change => {
-	const pi = fakePi(), sent: any[] = [], wires: { close?: () => void } = {};
+test.each(["lane", "session", "live ID", "copied file", "file during wait", "session round trip", "deadline"])("a waiting model check cannot cross a changed %s", async change => {
+	const pi = fakePi(), sent: PinFrame[] = [], wires: { close?: () => void } = {}, aborts = { n: 0 };
 	const hub = laneHub(sent, wires);
 	let lane = "original", session = "s1", file = "/s/s1.jsonl";
 	const connect: Deps["connect"] = (path, onLine, onClose) => hub(path, line => {
@@ -953,7 +910,7 @@ test.each(["lane", "session", "live ID", "copied file", "file during wait", "ses
 		onLine(JSON.stringify(reply));
 	}, onClose);
 	const b = bridge(pi, { env: { CATALY_LAUNCH: "tok" }, connect, uid: () => 1 });
-	const ctx = { ...ctxOf(pi), setTimeout: () => 0 };
+	const ctx = { ...laneCtx(pi, { provider: "fake", id: "primary" }, aborts), setTimeout: () => 0 };
 	ctx.sessionManager.getSessionId = () => session;
 	ctx.sessionManager.getSessionFile = () => file;
 	await pi.emit("session_start", {}, ctx);
@@ -961,7 +918,7 @@ test.each(["lane", "session", "live ID", "copied file", "file during wait", "ses
 	const now = spyOn(performance, "now").mockReturnValue(0);
 	try {
 		if (change === "copied file") file = "/s/copy.jsonl";
-		const blocked = pi.emit("tool_call", { toolName: "bash", toolCallId: "old", input: { command: "omp usage reset" } }, ctx);
+		const pending = pi.emit("turn_start", {}, ctx);
 		if (change === "lane") lane = "other";
 		if (change === "deadline") now.mockReturnValue(2_000);
 		if (change === "live ID") session = "other";
@@ -974,14 +931,15 @@ test.each(["lane", "session", "live ID", "copied file", "file during wait", "ses
 				await pi.emit("session_switch", { reason: "resume" }, ctx);
 			}
 		} else await b.connect();
-		expect((await blocked).block).toBe(true);
-		expect(sent.some(frame => frame.method === "bridge.shell")).toBe(false);
+		await pending;
+		expect(aborts.n).toBe(1);
+		expect(sent.some(frame => frame.method === "bridge.model")).toBe(false);
 	} finally {
 		now.mockRestore();
 	}
 });
 
-test.each(["bridge.shell", "bridge.model", "bridge.tool"])("a disconnect after sending %s fails closed without replay", async method => {
+test.each(["bridge.model", "bridge.tool"])("a disconnect after sending %s fails closed without replay", async method => {
 	const pi = fakePi(), sent: any[] = [], aborts = { n: 0 };
 	const hub = laneHub(sent, {});
 	let calls = 0;
@@ -995,11 +953,7 @@ test.each(["bridge.shell", "bridge.model", "bridge.tool"])("a disconnect after s
 	const b = bridge(pi, { env: { CATALY_LAUNCH: "tok" }, connect, uid: () => 1 });
 	const ctx = { ...laneCtx(pi, { provider: "fake", id: "primary" }, aborts), setTimeout: () => 0 };
 	await pi.emit("session_start", {}, ctx);
-	if (method === "bridge.shell") {
-		const denied = await pi.emit("tool_call", { toolName: "bash", toolCallId: "lost", input: { command: "omp usage reset" } }, ctx);
-		expect(denied.block).toBe(true);
-		expect(denied.reason).toContain("No command ran");
-	} else if (method === "bridge.model") {
+	if (method === "bridge.model") {
 		await pi.emit("turn_start", {}, ctx);
 		expect(aborts.n).toBe(1);
 	} else {

@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
+use super::Hub;
 use super::socket::{Line, read_line};
-use super::{Hub, shell_rule};
 use crate::host::Role;
 use crate::host::bridge::{Answer, Begun, Caller, Outcome};
 use crate::jobs::event::{Emit, EventKind, Severity};
@@ -62,22 +62,6 @@ const LEAD_BASE: &str = LEAD_GUIDANCE
     .0;
 /// Obligations listed in one stop notice (DISC-OUT req. 35).
 const STOP_LIST: usize = 5;
-/// Rule 0 vetoes the shell, not an explicit owner request through the lead tool (DESIGN 9.2).
-const RULE_ZERO: &str = "No command ran: built-in shell rule 0 blocks `omp usage reset` and \
-reset settings even for the owner. Only the lead can call the Cataly tool directly: op omp.reset \
-with message alone lists accounts. For an explicitly requested spend, use that same message and \
-the listed reset target without asking again. Otherwise do not spend; tell the owner only what \
-you verified.";
-
-/// All roles share the reset guard. Older extensions also send ordinary commands and tasks.
-fn reset_guard(params: &Value) -> Value {
-    let blocked = params.get("tool").and_then(Value::as_str) != Some("task")
-        && params
-            .get("command")
-            .and_then(Value::as_str)
-            .is_some_and(shell_rule::rule_zero);
-    json!({ "allow": !blocked, "reason": if blocked { RULE_ZERO } else { "" } })
-}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -573,6 +557,28 @@ pub(super) async fn serve(
                 let reply = form.unwrap_or_else(|| json!({ "mirrored": false }));
                 let _ = tx.send(Response::ok(request.id, reply)).await;
             }
+            // Protocol 1 peers can still have a veto hook installed, notably in subagents.
+            // `allow` only withdraws Cataly's veto; OMP still decides whether to run the tool.
+            "bridge.shell" => {
+                let params = &request.params;
+                let supported = match params["tool"].as_str() {
+                    Some("bash") => params["command"].is_string(),
+                    Some("task") => params["saved"].is_boolean(),
+                    _ => false,
+                };
+                let reply = if supported && params["session"].as_str() == Some(session.as_str()) {
+                    Response::ok(request.id, json!({ "allow": true, "reason": "" }))
+                } else {
+                    Response::err(
+                        request.id,
+                        code::BAD_REQUEST,
+                        "invalid shell policy request",
+                    )
+                };
+                if tx.send(reply).await.is_err() {
+                    break;
+                }
+            }
             "bridge.switch" => {
                 let current = request
                     .params
@@ -669,13 +675,6 @@ pub(super) async fn serve(
                     json!({ "role": "none" })
                 };
                 let _ = tx.send(Response::ok(request.id, answer)).await;
-            }
-            "bridge.shell" => {
-                let tx = tx.clone();
-                crate::sys::spawn_detached(async move {
-                    let reply = reset_guard(&request.params);
-                    let _ = tx.send(Response::ok(request.id, reply)).await;
-                });
             }
             "bridge.model" | "bridge.tool" | "bridge.stop" => {
                 answer_later(hub, &tx, (role, &hello), (&handle, &session), request);
@@ -812,7 +811,8 @@ async fn pump(mut writer: Writer, mut rx: mpsc::Receiver<Response>) {
     }
 }
 
-/// Every role gets the reset guard, lanes get a model pin, and subagents get no tool.
+/// Lanes get a model pin, and subagents get no Cataly tool.
+/// Explicitly clear the shell flag retained across reconnects by protocol 1 peers.
 fn welcome(
     key: &str,
     hello: &Hello,
@@ -851,10 +851,10 @@ fn welcome(
             "key": key,
             "lane": pin.key,
             "guidance": guidance.as_ref(),
+            "shell": false,
             "tools": if sub { json!([]) } else { json!([lane_tool(name)]) },
             "pin": pin.selector,
             "local_pin": !sub && pin.local,
-            "shell": true,
             "sub": sub,
             "status": format!("work session {}", pin.key),
         }),
@@ -862,16 +862,15 @@ fn welcome(
             "role": "lead",
             "key": key,
             "guidance": guidance.as_ref(),
+            "shell": false,
             "tools": if sub { json!([]) } else { json!([super::tool::definition(name, has_work_model)]) },
-            // The hub judges the lead's shell calls by the built-in rule 0 (DESIGN 9.2).
-            "shell": true,
             "sub": sub,
             "status": "",
         }),
     }
 }
 
-/// The answer to a subagent's tool call: its parent's role covers shell rules only.
+/// The parent's role does not confer tool authority on a subagent.
 const SUB_NO_TOOL: &str = "a subagent has no Cataly tool";
 
 /// Answers a request off the read loop, so a slow lane action never stalls the connection.
@@ -1106,37 +1105,6 @@ pub(crate) fn owed_line(o: &OwedOpen) -> String {
 mod tests {
     use super::*;
     use crate::store::lead::REMINDERS_MAX;
-
-    #[test]
-    fn reset_guard_allows_legacy_tool_names_and_tasks_but_not_spending() {
-        for command in [
-            "cataly work.status",
-            "cataly_lead requests",
-            "cataly_lane report",
-            "cataly_work report",
-        ] {
-            assert_eq!(
-                reset_guard(&json!({"tool": "bash", "command": command})),
-                json!({"allow": true, "reason": ""})
-            );
-        }
-        assert_eq!(
-            reset_guard(&json!({"tool": "task", "command": "omp usage reset"}))["allow"],
-            true
-        );
-        for command in [
-            "omp usage reset",
-            "omp config set claudeResets.autoRedeem5h yes",
-        ] {
-            let reply = reset_guard(&json!({"tool": "bash", "command": command}));
-            assert_eq!(reply["allow"], false);
-            assert!(
-                reply["reason"]
-                    .as_str()
-                    .is_some_and(|s| s.contains("built-in shell rule 0"))
-            );
-        }
-    }
 
     /// An owed Telegram request keeps the lead from stopping, carries its own tag and takes its
     /// reminder on the Telegram record (OPC req. 8-9 are relay-neutral).

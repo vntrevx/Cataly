@@ -84,7 +84,7 @@ supervision timers, delivery locks) are referenced, not repeated.
 | OPC-60 | Worker brief content: source references, relevant facts only, allowed repo and branch, acceptance, things to preserve, unfinished external effects with receipts, resume point, real deadline only | lead | KEEP | [both] Daemon brief has typed fields; model fills them. |
 | OPC-61 | Follow-ups keep the original scope; paths in a brief grant nothing; conflicts go back to the lead | lanes | KEEP | [prompt] Removed in 0.2.11. |
 | OPC-62 | Check an uncertain external effect by its receipt before repeating it | all | KEEP | [prompt] |
-| OPC-63 | No usage-reset coupon, credit, top-up or paid overage without the owner's explicit permission for that use and amount | all | KEEP | [both] `/usage-reset` requires a listed target and count `1` to spend. The lead interprets consent for `omp.reset`. Both share one attempt per account per owner message, one at a time. The shell refuses `omp usage reset` from every session. |
+| OPC-63 | The owner chooses the action and amount; Cataly adds no second confirmation | all | KEEP | [both] `/usage-reset` requires a listed target and count `1` to spend. The lead interprets the owner's request for `omp.reset`. Both share one attempt per account per owner message, one at a time. OMP handles its own shell permissions. |
 | OPC-64 | Quota exhausted: stop model work, keep progress, report, wait; no switching account, provider or model, no retry | all | KEEP | [code] Daemon detects it and suppresses all nudges and reminders. |
 | OPC-65 | The spending paragraph repeated in every prompt and reminder | all | SIMPLIFY | Once in the shared skill, enforced by OPC-63/64. |
 | OPC-66 | Onboarding: one consent question before reading anything; a no is recorded and stays final until the owner brings onboarding up himself | lead | KEEP | [code] Consent state stored by daemon. |
@@ -312,6 +312,8 @@ successful final delivery settles the owed reply. Owner-requested reminders rema
     or worker environments.
 66. Public issues, pull requests and messages never contain secrets, internal host names or personal data; the daemon
     masks credential-shaped strings on outbound posts.
+    A requested unmasked value goes once to the configured owner's private DM on the same
+    messenger. An unavailable or uncertain DM never falls back to the source room.
 67. The bot gets the default name and bundled avatar only if it has none. A human account's profile is never changed.
 68. For Slack the lead explains user-token versus bot-token reach and cost before setup.
 

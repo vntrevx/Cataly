@@ -9,7 +9,7 @@ use super::proof::{Standing, owner_items};
 use super::record::{Intent, Record, State, Watch};
 use crate::host::dialogs::GoalStatus;
 use crate::host::inbox::LEAD;
-use crate::host::{Control, Runtime, SessionEvent, Snapshot, Status};
+use crate::host::{Control, Role, Runtime, SessionEvent, Snapshot, Status};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::store::host::InboxRow;
 use crate::store::lanes::Revision;
@@ -916,7 +916,14 @@ impl<R: Runtime> Lanes<R> {
         let mut spoken = Spoken::new(now_ms());
         loop {
             let got = tokio::select! {
-                got = events.recv() => Some(got),
+                got = events.recv() => match got {
+                    // Just enqueue the owner's notice; don't rearm the lane's inbox beat.
+                    Ok((_, SessionEvent::SpendOffer)) => {
+                        self.emit(crate::host::lead::spend_offer(Role::Lane, &key));
+                        continue;
+                    }
+                    other => Some(other),
+                },
                 () = inbox.sent.notified() => None,
                 () = inbox.paused_answer.notified() => {
                     if retry_after.is_none_or(|due| tokio::time::Instant::now() >= due)

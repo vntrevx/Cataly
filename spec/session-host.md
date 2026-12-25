@@ -187,8 +187,10 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
     approve option), confirm, input (secret when OMP marks it so), editor, a multi-question form if OMP sends one,
     or unsupported (any other method, URL-open included). Cancel frames remove the named dialog. Notify, status,
     widget, title and editor-text frames are not dialogs.
-43. A dialog id seen again replaces the earlier one in place.
-44. An answer must name the bound session id and the dialog id exactly; otherwise it is refused.
+43. An OMP dialog id seen again replaces the earlier one in place. Headless confirm and select
+    dialogs expose a fresh id per opening, including when OMP reuses the same id.
+44. An answer must name the bound session id and the current public dialog id exactly; otherwise it
+    is refused. Only the response to OMP uses its original id.
 45. Allowed answers: cancel (any supported kind); confirm yes or no; a select value that is one of the offered
     options; for approvals only Deny or a single-call approval (never a session-wide or permanent grant); input
     or editor text; for ask, one answer per question in order, each choosing offered options without repeats,

@@ -51,7 +51,7 @@ export function ctxOf(pi: ReturnType<typeof fakePi>, kind = "main") {
 	};
 }
 
-/** A lane hub refusing saved resets and models other than the pin or announced fallback. */
+/** A lane hub accepting only the pinned model or an announced fallback. */
 export function laneHub(sent: any[], wires: { close?: () => void }): Deps["connect"] {
 	return async (_path, onLine, onClose): Promise<Wire> => {
 		wires.close = onClose;
@@ -69,9 +69,7 @@ export function laneHub(sent: any[], wires: { close?: () => void }): Deps["conne
 						guidance: p.agent === "sub" ? "SUB" : "LANE",
 						tools: p.agent === "sub" ? [] : [{ name: "cataly_work", legacy_name: "cataly_lane", parameters: { type: "object" }, timeout_ms: 10_000 }],
 						pin: "fake/primary",
-						shell: true,
 					});
-				if (msg.method === "bridge.shell") reply({ allow: false, reason: "No command ran: built-in shell rule 0 blocks saved resets" });
 				if (msg.method === "bridge.model") reply({ allow: p.model === "fake/primary" || p.model === p.fallback });
 			},
 			close() {},

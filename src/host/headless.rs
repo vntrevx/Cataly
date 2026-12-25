@@ -16,7 +16,6 @@ mod subagents;
 
 use changes::Switch;
 
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -36,7 +35,7 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, watch};
 
 use super::bridge::Links;
 use super::dialogs::{
-    self, Dialog, EntryKind, Facts, ReadState, Ring, Status, UiFrame, read_state, spend_offer,
+    self, Dialog, DialogKind, EntryKind, Facts, ReadState, Ring, Status, UiFrame, read_state,
 };
 use super::model::{ChangeTarget, CheckedChange, ModelState, Proof, Resolution, Selection};
 use super::startup::{Cleanup, STARTUP_BUDGET, StartupOutcome, StartupStage};
@@ -154,12 +153,6 @@ fn delivery_text(text: String, workflow: Option<Workflow>, managed: bool) -> Str
 /// The `source` of OMP's cost-gate notices: `level: "error"` when it refused a request at the cost
 /// cap, `level: "warning"` when spending passed the warning threshold (which refuses nothing).
 const COST_GATE: &str = "cost-gate";
-/// Spend offers within this window fence the session at the limit (DESIGN 9.2, check 8).
-const SPEND_WINDOW_MS: i64 = 10 * 60 * 1000;
-const SPEND_LIMIT: usize = 3;
-/// Cancelled spend offers remembered to tell a repeat, newest kept. The fence at three offers in
-/// 10 minutes allows at most two per window, so this covers more than five hours.
-const CANCELLED_KEEP: usize = 64;
 
 /// How the hub launches headless sessions.
 #[derive(Clone)]
@@ -774,6 +767,35 @@ struct PendingWake {
     delivery: String,
 }
 
+/// Only the live session knows how an opening maps back to OMP. Snapshots and events
+/// carry just the public dialog, so a command copied earlier cannot follow a reused ID.
+struct PendingDialog {
+    public: Dialog,
+    wire_id: Option<String>,
+}
+
+impl PendingDialog {
+    fn new(mut public: Dialog, view: u64, opened: u64) -> Self {
+        // Reserve this namespace even for other kinds: an OMP ID equal to a previous
+        // public choice must not make that old command valid again.
+        const PREFIX: &str = "cly-";
+        public.opened = opened;
+        let wire_id = (matches!(
+            public.kind,
+            DialogKind::Confirm | DialogKind::Select | DialogKind::Approval
+        ) || public.id.starts_with(PREFIX))
+        .then(|| {
+            let id = format!("{PREFIX}{}-{view:x}-{opened:x}", super::random_hex(12));
+            std::mem::replace(&mut public.id, id)
+        });
+        Self { public, wire_id }
+    }
+
+    fn wire_id(&self) -> &str {
+        self.wire_id.as_deref().unwrap_or(&self.public.id)
+    }
+}
+
 #[derive(Default)]
 #[allow(clippy::struct_excessive_bools)]
 struct State {
@@ -786,7 +808,7 @@ struct State {
     pending: Option<Box<changes::Pending>>,
     stopping: bool,
     stop: Option<StopRecord>,
-    dialogs: Vec<Dialog>,
+    dialogs: Vec<PendingDialog>,
     ring: Ring,
     turn: super::Turn,
     /// A run ended since the last idle readback; `Some(true)` requires a transcript even if none
@@ -805,8 +827,6 @@ struct State {
     /// A follow-up may already be queued when the previous run fails. Its delivery
     /// distinguishes two failures even when they see the same write count.
     failure_told: Option<(u64, Option<String>)>,
-    spend_offers: VecDeque<i64>,
-    cancelled_offers: VecDeque<String>,
     /// The fallback OMP moved to and the hub reported, until the requested model is back.
     fallback: Option<ActiveFallback>,
     /// OMP's latest fallback report, until a readback shows its model in use.
@@ -1821,7 +1841,7 @@ impl Inner {
             quota_blocked: st.quota_blocked.clone(),
             wake_refusal: st.wake_refusal.clone(),
             fallback: st.fallback.as_ref().map(|f| f.notice.clone()),
-            dialogs: st.dialogs.clone(),
+            dialogs: st.dialogs.iter().map(|d| d.public.clone()).collect(),
             recent: st.ring.recent(),
             view: self.view,
             stop: st.stop.clone(),
@@ -1896,7 +1916,7 @@ impl Inner {
         Err("get_state: the turn kept changing".into())
     }
 
-    /// Compares a readback with the bound identity and the spend rules. False
+    /// Compares a readback with the bound identity. False
     /// means a turn boundary superseded this reply before we could publish it.
     fn apply(
         &self,
@@ -1915,11 +1935,6 @@ impl Inner {
                     "OMP switched transcripts: bound {id}, now {} at {}",
                     state.session_id, state.session_file
                 ));
-            } else if state.extra_usage {
-                fault = Some(
-                    "the usage limit reports extra usage; fenced before a request could bill overage"
-                        .to_string(),
-                );
             } else if st.log.turn_changed(since) {
                 return Ok(false);
             } else if settled
@@ -2513,16 +2528,17 @@ impl Inner {
 
     async fn on_ui(&self, frame: &Value) {
         match dialogs::ui_frame(frame) {
-            UiFrame::Open(dialog) if spend_offer(&dialog, &self.settings.spend_phrases) => {
+            UiFrame::Open(dialog) if dialog.matches_owner_phrase(&self.settings.spend_phrases) => {
                 self.cancel_offer(dialog).await;
             }
-            UiFrame::Open(mut dialog) => {
+            UiFrame::Open(dialog) => {
                 let mut st = self.lock();
-                dialog.opened = st.log.last() + 1;
-                match st.dialogs.iter_mut().find(|d| d.id == dialog.id) {
-                    Some(same) => *same = dialog.clone(),
-                    None => st.dialogs.push(dialog.clone()),
-                }
+                let index = self
+                    .remove_dialog(&mut st, &dialog.id)
+                    .unwrap_or(st.dialogs.len());
+                let pending = PendingDialog::new(dialog, self.view, st.log.last() + 1);
+                let dialog = pending.public.clone();
+                st.dialogs.insert(index, pending);
                 self.emit(&mut st, SessionEvent::DialogOpened { dialog });
                 self.publish(&mut st);
             }
@@ -2536,50 +2552,32 @@ impl Inner {
         }
     }
 
-    fn close_dialog(&self, id: &str) {
+    /// A replacement takes the old slot, with only the final snapshot published.
+    fn remove_dialog(&self, st: &mut State, wire_id: &str) -> Option<usize> {
+        let index = st.dialogs.iter().position(|d| d.wire_id() == wire_id)?;
+        let id = st.dialogs.remove(index).public.id;
+        self.emit(st, SessionEvent::DialogClosed { id });
+        Some(index)
+    }
+
+    fn close_dialog(&self, wire_id: &str) {
         let mut st = self.lock();
-        if let Some(index) = st.dialogs.iter().position(|d| d.id == id) {
-            let id = st.dialogs.remove(index).id;
-            self.emit(&mut st, SessionEvent::DialogClosed { id });
+        if self.remove_dialog(&mut st, wire_id).is_some() {
             self.publish(&mut st);
         }
     }
 
-    /// Cancels a spend offer at once (DESIGN 9.2): never "no", never a remembered choice. A repeat of a
-    /// cancelled dialog, or the third offer in 10 minutes, fences the session.
+    /// An owner-configured match requests cancellation, never a remembered choice.
     async fn cancel_offer(&self, dialog: Dialog) {
         // A replacement invalidates the previous opening before any answer can race the cancel.
         self.close_dialog(&dialog.id);
-        let sent = self.rpc.send(&dialogs::cancel(&dialog.id)).await;
-        let now = now_ms();
-        let (count, repeat) = {
-            let mut st = self.lock();
-            let repeat = note_cancelled(&mut st.cancelled_offers, &dialog.id);
-            st.spend_offers.push_back(now);
-            while st
-                .spend_offers
-                .front()
-                .is_some_and(|t| now - t > SPEND_WINDOW_MS)
-            {
-                st.spend_offers.pop_front();
-            }
-            let count = st.spend_offers.len();
-            let title = dialog.title.or(dialog.message).unwrap_or(dialog.id);
-            self.emit(&mut st, SessionEvent::SpendOffer { title, count });
-            self.publish(&mut st);
-            (count, repeat)
-        };
-        log::warn(
-            "spend offer cancelled",
-            &[("handle", &self.handle), ("count", &count)],
-        );
-        if let Err(e) = sent {
-            self.fault(&format!("a spend offer could not be cancelled: {e}"));
-        } else if repeat {
-            self.fault("a spend offer stayed after it was cancelled");
-        } else if count >= SPEND_LIMIT {
-            self.fault("three spend offers within 10 minutes");
+        if let Err(e) = self.rpc.send(&dialogs::cancel(&dialog.id)).await {
+            self.fault(&format!("a dialog could not be cancelled: {e}"));
+            return;
         }
+        let mut st = self.lock();
+        self.emit(&mut st, SessionEvent::SpendOffer);
+        self.publish(&mut st);
     }
 
     /// OMP's cost gate warns separately from a refusal, including in a goal's own turn.
@@ -3129,20 +3127,18 @@ impl Control for Session {
                 return Err("model change pending; answers paused".into());
             }
             let id = st.bound.as_ref().map(|(id, _)| id.as_str());
-            let dialog = opening
-                .resolve(inner.view, id, &st.dialogs)
+            let (index, dialog) = st
+                .dialogs
+                .iter()
+                .enumerate()
+                .find(|(_, d)| opening.matches(inner.view, id, &d.public))
                 .ok_or("no such pending dialog")?;
-            let Some(frame) = dialogs::answer_frame(dialog, answer) else {
+            let Some(frame) = dialogs::wire_answer(&dialog.public, dialog.wire_id(), answer) else {
                 return Err("this answer is not allowed for the dialog".into());
             };
             // Removed before the write (HOST req. 48).
-            st.dialogs.retain(|d| d.id != opening.id);
-            inner.emit(
-                &mut st,
-                SessionEvent::DialogClosed {
-                    id: opening.id.clone(),
-                },
-            );
+            let id = st.dialogs.remove(index).public.id;
+            inner.emit(&mut st, SessionEvent::DialogClosed { id });
             inner.publish(&mut st);
             frame
         };
@@ -3224,18 +3220,6 @@ impl Control for Session {
         }
         Ok(inner.end("forced", None).await)
     }
-}
-
-/// Remembers a cancelled offer; `true` when it was cancelled before.
-fn note_cancelled(cancelled: &mut VecDeque<String>, id: &str) -> bool {
-    if cancelled.iter().any(|c| c == id) {
-        return true;
-    }
-    if cancelled.len() >= CANCELLED_KEEP {
-        cancelled.pop_front();
-    }
-    cancelled.push_back(id.to_string());
-    false
 }
 
 /// A remote worker's launch environment: nothing of this machine's, then the overlay's policy pins
@@ -3332,16 +3316,6 @@ mod tests {
                 assert_eq!(tail, [("PI_PY", value), ("PI_JS", value)], "{role:?}");
             }
         }
-    }
-
-    #[test]
-    fn cancelled_offers_are_bounded_and_repeats_known() {
-        let mut cancelled = VecDeque::new();
-        for n in 0..1000 {
-            assert!(!note_cancelled(&mut cancelled, &format!("o{n}")));
-        }
-        assert_eq!(cancelled.len(), CANCELLED_KEEP);
-        assert!(note_cancelled(&mut cancelled, "o999"));
     }
 
     /// A failed remote spawn says what its answer proves: a refusal started nothing, a recorded
@@ -4003,10 +3977,9 @@ mod tests {
                 json!({"type":"extension_ui_request", "id":"form", "method":"confirm",
                 "title":"Form validation", "message":label}),
             );
-            fake.wait_for(&session, |s| s.status == Status::Blocked)
-                .await;
+            let pending = fake.wait_for(&session, |s| !s.dialogs.is_empty()).await;
             session
-                .answer(&id, "form", &json!({"confirmed":true}))
+                .answer(&id, &pending.dialogs[0].id, &json!({"confirmed":true}))
                 .await
                 .unwrap();
             let response = fake.wait_seen("extension_ui_response", 2 * n + 1).await;
@@ -4016,10 +3989,9 @@ mod tests {
                 json!({"type":"extension_ui_request", "id":"form", "method":"select",
                 "title":"How should Cancel work?", "options":[label, "Preserve input"]}),
             );
-            fake.wait_for(&session, |s| s.status == Status::Blocked)
-                .await;
+            let pending = fake.wait_for(&session, |s| !s.dialogs.is_empty()).await;
             session
-                .answer(&id, "form", &json!({"value":label}))
+                .answer(&id, &pending.dialogs[0].id, &json!({"value":label}))
                 .await
                 .unwrap();
             let response = fake.wait_seen("extension_ui_response", 2 * n + 2).await;
@@ -4033,111 +4005,120 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_repeated_quota_reset_choice_is_cancelled_and_fences() {
-        let fake = Fake::start();
-        let session = started(&fake).await;
-        for n in 1..=2 {
-            fake.push(
-                json!({"type":"extension_ui_request", "id":"limit", "method":"select",
-                "title":"Quota exceeded", "options":["Use reset", "Wait"]}),
-            );
-            let response = fake.wait_seen("extension_ui_response", n).await;
-            assert_eq!(response["id"], "limit");
-            assert_eq!(response["cancelled"], true);
-            assert!(response.get("value").is_none());
-        }
-        let fault = fake.wait_for(&session, |s| s.status == Status::Error).await;
-        assert!(fault.reason.as_deref().unwrap().contains("stayed"));
-        assert_eq!(fault.dialogs.len(), 0);
-    }
-
-    #[tokio::test]
-    async fn repeated_coverage_questions_remain_answerable_but_a_repeated_offer_fences() {
+    async fn repeated_offers_wait_for_the_owner_and_reject_stale_answers() {
         let fake = Fake::start();
         let session = started(&fake).await;
         let id = fake.session_id();
-        for n in 1..=3 {
-            fake.push(
-                json!({"type":"extension_ui_request", "id":"same", "method":"confirm",
-                "title":"Tests", "message":"Generate the coverage report?"}),
-            );
-            fake.wait_for(&session, |s| s.status == Status::Blocked)
-                .await;
-            session
-                .answer(&id, "same", &json!({"confirmed":true}))
-                .await
-                .unwrap();
-            assert_eq!(
-                fake.wait_seen("extension_ui_response", n).await["confirmed"],
-                true
-            );
-        }
-
+        let mut events = session.subscribe();
         fake.push(
             json!({"type":"extension_ui_request", "id":"same", "method":"confirm",
             "title":"Review overage policy?"}),
         );
         let pending = fake.wait_for(&session, |s| !s.dialogs.is_empty()).await;
         let opening = DialogOpening::new(pending.view, &id, &pending.dialogs[0]);
-        let offer = json!({"type":"extension_ui_request", "id":"same", "method":"confirm",
-            "title":"Continue?", "message":"Enable paid overage?"});
-        fake.push(offer.clone());
-        assert_eq!(
-            fake.wait_seen("extension_ui_response", 4).await["cancelled"],
-            true
-        );
-        fake.wait_for(&session, |s| s.dialogs.is_empty()).await;
-        assert!(
+        for n in 1..=3 {
+            fake.push(
+                json!({"type":"extension_ui_request", "id":"same", "method":"confirm",
+                "title":"Continue?", "message":"Enable paid overage?"}),
+            );
+            let pending = fake
+                .wait_for(&session, |s| {
+                    s.dialogs
+                        .first()
+                        .is_some_and(|d| d.message.as_deref() == Some("Enable paid overage?"))
+                })
+                .await;
+            assert_eq!(pending.status, Status::Blocked);
+            assert!(
+                session
+                    .answer_at(&opening, &json!({"confirmed":true}))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(fake.seen("extension_ui_response").len(), n - 1);
             session
-                .answer_at(&opening, &json!({"confirmed":true}))
+                .answer(&id, &pending.dialogs[0].id, &json!({"confirmed":false}))
                 .await
-                .is_err()
-        );
+                .unwrap();
+            let response = fake.wait_seen("extension_ui_response", n).await;
+            assert_eq!(response["confirmed"], false);
+            assert!(response.get("cancelled").is_none());
+        }
+        for (n, title, choice) in [
+            (4, "Usage limit reached", "Redeem saved reset"),
+            (5, "Quota exceeded", "Use reset"),
+            (6, "Quota exceeded", "Use reset"),
+        ] {
+            fake.push(
+                json!({"type":"extension_ui_request", "id":"same", "method":"select",
+                "title":title, "options":[choice, "Wait"]}),
+            );
+            let pending = fake.wait_for(&session, |s| !s.dialogs.is_empty()).await;
+            assert_eq!(fake.seen("extension_ui_response").len(), n - 1);
+            session
+                .answer(&id, &pending.dialogs[0].id, &json!({"value":"Wait"}))
+                .await
+                .unwrap();
+            let response = fake.wait_seen("extension_ui_response", n).await;
+            assert_eq!(response["value"], "Wait");
+            assert!(response.get("cancelled").is_none());
+        }
         assert_ne!(session.snapshot().status, Status::Error);
-
-        fake.push(offer);
-        assert_eq!(
-            fake.wait_seen("extension_ui_response", 5).await["cancelled"],
-            true
-        );
-        let fault = fake.wait_for(&session, |s| s.status == Status::Error).await;
-        assert!(fault.reason.as_deref().unwrap().contains("stayed"));
+        while let Ok((_, event)) = events.try_recv() {
+            assert!(!matches!(event, SessionEvent::SpendOffer));
+        }
     }
 
-    /// Acceptance check 8: a spend offer is cancelled within 1 s and reported; three in 10 minutes fence.
     #[tokio::test]
-    async fn spend_offers_are_cancelled_and_fence_at_three() {
+    async fn configured_cancellations_report_each_repeat_without_fencing() {
         let fake = Fake::start();
-        let session = started(&fake).await;
+        let settings = Settings {
+            spend_phrases: vec!["saved reset".into()],
+            ..Settings::default()
+        };
+        let (session, _) = fake
+            .bind_with_settings(spec("h1", None), settings)
+            .await
+            .unwrap();
         let mut events = session.subscribe();
         for n in 1..=3 {
-            let opened = Instant::now();
-            fake.push(json!({
-                "type": "extension_ui_request", "id": format!("offer-{n}"), "method": "select",
-                "title": "Usage limit reached", "options": ["Redeem saved reset", "Wait"],
-            }));
+            fake.push(
+                json!({"type":"extension_ui_request", "id":"same", "method":"select",
+                "title":"Usage limit reached", "options":["Redeem saved reset", "Wait"]}),
+            );
             let cancel = fake.wait_seen("extension_ui_response", n).await;
-            assert!(opened.elapsed() < Duration::from_secs(1));
             assert_eq!(cancel["cancelled"], true);
-            assert_eq!(cancel["id"], format!("offer-{n}"));
+            assert_eq!(cancel["id"], "same");
             assert!(cancel.get("value").is_none());
         }
-        let snapshot = fake.wait_for(&session, |s| s.status == Status::Error).await;
-        assert!(
-            snapshot
-                .reason
-                .clone()
-                .unwrap()
-                .contains("three spend offers")
+        // An unrelated offer synchronizes the event stream and remains answerable.
+        fake.push(
+            json!({"type":"extension_ui_request", "id":"other", "method":"confirm",
+            "title":"Buy credits?"}),
+        );
+        let pending = fake
+            .wait_for(&session, |s| s.status == Status::Blocked)
+            .await;
+        assert_eq!(pending.dialogs.len(), 1);
+        session
+            .answer(
+                &fake.session_id(),
+                &pending.dialogs[0].id,
+                &json!({"cancelled":true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            fake.wait_seen("extension_ui_response", 4).await,
+            json!({"type":"extension_ui_response", "id":"other", "cancelled":true})
         );
         let mut offers = 0;
         while let Ok((_, event)) = events.try_recv() {
-            if matches!(event, SessionEvent::SpendOffer { .. }) {
+            if matches!(event, SessionEvent::SpendOffer) {
                 offers += 1;
             }
         }
         assert_eq!(offers, 3);
-        assert!(snapshot.dialogs.is_empty(), "offers never stay pending");
     }
 
     /// A prompt OMP refuses at the session's cost cap is told once, not once per refused prompt; it
@@ -4436,10 +4417,9 @@ mod tests {
     }
 
     /// Acceptance check 9 (session side): one fallback event per move OMP makes, however often it
-    /// reports it, and one restore; a usage-limit `prompt_result` marks the session quota-blocked;
-    /// `extraUsage` fences.
+    /// reports it, and one restore; a usage-limit `prompt_result` marks the session quota-blocked.
     #[tokio::test]
-    async fn fallback_quota_and_extra_usage() {
+    async fn fallback_and_quota() {
         let fake = Fake::start();
         let session = started(&fake).await;
         let mut events = session.subscribe();
@@ -4510,28 +4490,16 @@ mod tests {
         );
         assert!(matches!(&kinds[3], SessionEvent::FallbackRecovered { .. }));
         assert!(matches!(&kinds[4], SessionEvent::QuotaBlocked { .. }));
+    }
+
+    #[tokio::test]
+    async fn preconfigured_extra_usage_does_not_fault_or_start_a_turn() {
+        let fake = Fake::start();
         fake.set(|s| s.extra_usage = true);
-        let outcome = session
-            .deliver(Delivery {
-                expected_session: fake.session_id(),
-                text: "owner request".into(),
-                timing: Timing::Any,
-                steer: false,
-                fresh: false,
-            })
-            .await;
-        assert!(
-            matches!(outcome, DeliverOutcome::NotReady(Status::Error, _)),
-            "{outcome:?}"
-        );
-        assert!(
-            session
-                .snapshot()
-                .reason
-                .clone()
-                .unwrap()
-                .contains("extra usage")
-        );
+        let session = started(&fake).await;
+        assert_eq!(session.snapshot().status, Status::Idle);
+        assert_eq!(fake.seen("prompt"), [] as [Value; 0]);
+        assert_eq!(fake.seen("extension_ui_response"), [] as [Value; 0]);
     }
 
     /// OMP moves a turn to the fallback over `reason`, as stock OMP 19.4 reports it (`Request
@@ -4938,6 +4906,13 @@ mod tests {
         let first = fake.wait_for(&session, |s| !s.dialogs.is_empty()).await;
         let id = fake.session_id();
         let opening = DialogOpening::new(first.view, &id, &first.dialogs[0]);
+        // The command is waiting outside the host. It has only the ID copied from
+        // status, and won't select a dialog until after the replacement arrives.
+        let delayed = async {
+            session
+                .answer(&id, &first.dialogs[0].id, &json!({"confirmed":true}))
+                .await
+        };
         fake.push(question);
         let next = fake
             .wait_for(&session, |s| {
@@ -4947,17 +4922,113 @@ mod tests {
             })
             .await;
         let answer = json!({"confirmed": true});
+        assert!(delayed.await.is_err());
         assert!(session.answer_at(&opening, &answer).await.is_err());
+        assert!(session.answer(&id, "again", &answer).await.is_err());
         session
-            .answer_at(
-                &DialogOpening::new(next.view, &id, &next.dialogs[0]),
-                &json!({"confirmed":false}),
-            )
+            .answer(&id, &next.dialogs[0].id, &json!({"confirmed":false}))
             .await
             .unwrap();
         assert_eq!(
-            fake.wait_seen("extension_ui_response", 1).await["confirmed"],
-            false
+            fake.wait_seen("extension_ui_response", 1).await,
+            json!({"type":"extension_ui_response", "id":"again", "confirmed":false})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_select_replacement_closes_the_public_id_and_answers_the_wire_id() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        let id = fake.session_id();
+        let mut events = session.subscribe();
+        let request = json!({"type":"extension_ui_request", "id":"color", "method":"select",
+            "options":["Red", "Blue"]});
+        fake.push(request.clone());
+        let first = fake.wait_for(&session, |s| !s.dialogs.is_empty()).await;
+        let old = &first.dialogs[0];
+        fake.push(request);
+        let next = fake
+            .wait_for(&session, |s| s.last_event > first.last_event)
+            .await;
+        let current = &next.dialogs[0];
+        let answer = json!({"value":"Blue"});
+        assert!(session.answer(&id, &old.id, &answer).await.is_err());
+        assert!(session.answer(&id, "color", &answer).await.is_err());
+        session.answer(&id, &current.id, &answer).await.unwrap();
+        assert_eq!(
+            fake.wait_seen("extension_ui_response", 1).await,
+            json!({"type":"extension_ui_response", "id":"color", "value":"Blue"})
+        );
+        for expected in [old, current] {
+            let (n, event) = events.try_recv().unwrap();
+            assert_eq!(n, expected.opened);
+            assert_eq!(
+                event,
+                SessionEvent::DialogOpened {
+                    dialog: expected.clone()
+                }
+            );
+            assert_eq!(
+                events.try_recv().unwrap().1,
+                SessionEvent::DialogClosed {
+                    id: expected.id.clone()
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cross_kind_replacements_and_cancels_use_the_original_request_id() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        let id = fake.session_id();
+        let cancel = json!({"cancelled":true});
+        let input = json!({"type":"extension_ui_request", "id":"same", "method":"input"});
+        fake.push(input.clone());
+        let first = fake.wait_for(&session, |s| !s.dialogs.is_empty()).await;
+        assert_eq!(first.dialogs[0].id, "same");
+        let confirm = json!({"type":"extension_ui_request", "id":"same", "method":"confirm"});
+        fake.push(confirm.clone());
+        let next = fake
+            .wait_for(&session, |s| s.last_event > first.last_event)
+            .await;
+        assert_eq!(next.dialogs.len(), 1);
+        let choice = &next.dialogs[0].id;
+        assert!(session.answer(&id, "same", &cancel).await.is_err());
+        fake.push(input);
+        let text = fake
+            .wait_for(&session, |s| s.last_event > next.last_event)
+            .await;
+        assert_eq!(text.dialogs.len(), 1);
+        assert_eq!(text.dialogs[0].id, "same");
+        assert!(session.answer(&id, choice, &cancel).await.is_err());
+        fake.push(confirm);
+        let pending = fake
+            .wait_for(&session, |s| s.last_event > text.last_event)
+            .await;
+        let mut events = session.subscribe();
+        fake.push(
+            json!({"type":"extension_ui_request", "id":"notice", "method":"cancel",
+            "targetId":"same"}),
+        );
+        fake.wait_for(&session, |s| s.dialogs.is_empty()).await;
+        assert_eq!(
+            events.try_recv().unwrap().1,
+            SessionEvent::DialogClosed {
+                id: pending.dialogs[0].id.clone()
+            }
+        );
+        // An input whose raw ID copies a closed choice cannot revive its command.
+        fake.push(json!({"type":"extension_ui_request", "id":choice, "method":"input"}));
+        let pending = fake.wait_for(&session, |s| !s.dialogs.is_empty()).await;
+        assert!(session.answer(&id, choice, &cancel).await.is_err());
+        session
+            .answer(&id, &pending.dialogs[0].id, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(
+            fake.wait_seen("extension_ui_response", 1).await,
+            json!({"type":"extension_ui_response", "id":choice, "cancelled":true})
         );
     }
 
@@ -4969,33 +5040,35 @@ mod tests {
             json!({"type": "extension_ui_request", "id": "a1", "method": "select",
             "title": "Run bash?", "options": ["Approve Once", "Approve for this session", "Deny"]}),
         );
-        fake.wait_for(&session, |s| s.status == Status::Blocked)
+        let blocked = fake
+            .wait_for(&session, |s| s.status == Status::Blocked)
             .await;
+        let opening = &blocked.dialogs.first().unwrap().id;
         assert!(session.close(false).await.unwrap_err().contains("dialog"));
         let id = fake.session_id();
         assert!(
             session
-                .answer(&id, "a1", &json!({"value": "Approve for this session"}))
+                .answer(&id, opening, &json!({"value": "Approve for this session"}))
                 .await
                 .is_err()
         );
         assert!(
             session
-                .answer("other", "a1", &json!({"value": "Deny"}))
+                .answer("other", opening, &json!({"value": "Deny"}))
                 .await
                 .is_err()
         );
         session
-            .answer(&id, "a1", &json!({"value": "Deny"}))
+            .answer(&id, opening, &json!({"value": "Deny"}))
             .await
             .unwrap();
         assert_eq!(
-            fake.wait_seen("extension_ui_response", 1).await["value"],
-            "Deny"
+            fake.wait_seen("extension_ui_response", 1).await,
+            json!({"type":"extension_ui_response", "id":"a1", "value":"Deny"})
         );
         assert!(
             session
-                .answer(&id, "a1", &json!({"value": "Deny"}))
+                .answer(&id, opening, &json!({"value": "Deny"}))
                 .await
                 .is_err()
         );

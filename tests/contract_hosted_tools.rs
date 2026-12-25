@@ -124,14 +124,15 @@ fn headless_profile(commands: bool) {
             "wrong named child: {identity:?}"
         );
     }
-    // A runner cannot hide a reset from rule 0. Never resolve an installed omp, even on regression.
+    // The child's own OMP shell policy applies, even to a reset-shaped command.
+    let fake = support::contract::shell_witness(&host.hub.root.join("work"));
     let from = host.child(
         "active-witness",
         "ShellWitness",
-        "CALL bash {\"command\":\"env ./fake/omp usage reset\"}",
+        &format!("CALL bash {{\"command\":\"{fake} usage reset\"}}"),
     );
-    let result = host.result(from, "bash", Some("active-witness"));
-    assert!(result.contains("built-in shell rule 0"), "{result}");
+    let result = host.result(from, "bash", None);
+    assert!(result.contains("SHELL-WITNESS: usage reset"), "{result}");
     let before = host.model.bodies().len();
     host.open("look-witness", true);
     request(&host, before, Witness::Lane("look-witness"))
