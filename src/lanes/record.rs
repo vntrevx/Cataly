@@ -1,5 +1,5 @@
 //! The lane record (LANE req. 28-35) and the pure rules of opening a lane (LANE req. 1-14): key,
-//! model, origin and brief validation, and the assembled brief with its instruction block.
+//! model, origin and brief validation, and the kickoff with the session's facts.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -240,6 +240,10 @@ impl Record {
     }
 }
 
+fn no_checks() -> Value {
+    Value::Array(Vec::new())
+}
+
 /// The inputs of an open (LANE req. 2).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -250,6 +254,7 @@ pub(crate) struct OpenInput {
     pub(crate) brief: Option<String>,
     #[serde(rename = "request_file")]
     pub(crate) brief_file: Option<String>,
+    #[serde(default = "no_checks")]
     pub(crate) checks: Value,
     pub(crate) thread: Option<String>,
     pub(crate) cwd: Option<String>,
@@ -603,47 +608,30 @@ pub(super) fn open_digest(
     crate::config::sha256_hex(doc.to_string().as_bytes())
 }
 
-/// The work session's kickoff: the owner's request, then the fixed instruction block (LANE req. 12-13,
-/// OPC-60, OPC-93) and the steps already recorded (EVR req. 33).
+/// The request and facts specific to this work session. Role guidance lives in the overlay.
 pub(crate) fn kickoff(rec: &Record, steps: &[(String, String)]) -> String {
     let mut text = format!(
-        "[work session {}] {}\n\n{}\n\n",
+        "[work session {}] {}\n\n{}\n\nWork session instructions\nThread: {}\nDirectory: {}\n",
         rec.key,
         rec.title,
-        rec.brief.trim()
+        rec.brief.trim(),
+        rec.thread.as_deref().unwrap_or("none"),
+        rec.cwd,
     );
-    let checks: Vec<String> = rec.checks.iter().map(Signal::description).collect();
-    let _ = write!(
-        text,
-        "Work session instructions\n\
-         - You are in work session {key}. Thread: {thread}. Done when every check passes: {checks}.\n\
-         - Cataly owns the thread's title and finished state; never rename, archive or mark it.\n\
-         - Keep to the recorded directory {cwd}, its repository, branch and acceptance. Report \
-         missing or conflicting facts with needs: cataly; never invent them.\n\
-         - Use the work tool offered here (cataly_work, or cataly_lane in an older session) to \
-         report text with optional attachments. Set needs to owner or cataly when you need a \
-         reply. When the work is complete, submit it. A failed proof comes back to this session \
-         with the item that needs fixing.\n\
-         - Use models for read-only lookup. Only on the owner's direct switch request in this \
-         thread, call model with his message and exact provider/id[:effort], unique hint[:effort] \
-         or :effort on the live model. Set immediate only for explicit interruption to switch now. \
-         Queued is not confirmed. Never substitute.\n\
-         - Never redeem coupons or resets, spend or buy credits, enable overage, or switch account, \
-         provider or model to bypass a limit. At exhaustion stop, save progress and report.\n\
-         - Merging, deploying, publishing, spending and destroying data need an explicit owner grant.\n",
-        key = rec.key,
-        thread = rec.thread.as_deref().unwrap_or("none"),
-        checks = checks.join("; "),
-        cwd = rec.cwd,
-    );
+    if let Some(worker) = &rec.worker {
+        let _ = writeln!(text, "Worker: {worker}");
+    }
     if rec.look_only {
-        text.push_str("- Look only: read and write up findings; change nothing.\n");
+        text.push_str("Look only: read and write up findings; change nothing.\n");
+    }
+    if !rec.checks.is_empty() {
+        text.push_str("Requested checks:\n");
+        for check in &rec.checks {
+            let _ = writeln!(text, "- {}", check.description());
+        }
     }
     if !steps.is_empty() {
-        text.push_str(
-            "\nSteps already recorded (do not do them again; confirm an effect whose record may be \
-             missing on the remote system before retrying it):\n",
-        );
+        text.push_str("\nSteps already recorded:\n");
         for (name, result) in steps {
             let _ = writeln!(text, "- {name}: {result}");
         }
@@ -654,7 +642,7 @@ pub(crate) fn kickoff(rec: &Record, steps: &[(String, String)]) -> String {
 /// The goal objective set through OMP's goal feature (LANE req. 15g).
 pub(crate) fn objective(rec: &Record) -> String {
     format!(
-        "Lane {}: {}. Submit the work for proof when it is complete.",
+        "Lane {}: {}. Submit the work when it is complete.",
         rec.key, rec.title
     )
 }
@@ -678,6 +666,24 @@ mod tests {
             model: Some("p/m".into()),
             ..OpenInput::default()
         }
+    }
+
+    #[test]
+    fn omitted_and_empty_checks_share_an_open_receipt_but_null_is_invalid() {
+        let mut request = json!({
+            "key": "web-1", "title": "Fix it", "request": "Do the thing",
+            "cwd": std::env::temp_dir(), "model": "p/m"
+        });
+        let digest = |request: &Value| {
+            let input = OpenInput::deserialize(request).unwrap();
+            validate(&input, &LaneSettings::default())
+                .map(|v| open_digest(&input, &v, None, None, None))
+        };
+        let original = digest(&request).unwrap();
+        request["checks"] = json!([]);
+        assert_eq!(digest(&request).unwrap(), original);
+        request["checks"] = Value::Null;
+        assert!(digest(&request).is_err());
     }
 
     #[test]

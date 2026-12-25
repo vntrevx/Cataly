@@ -2342,12 +2342,8 @@ impl<R: Runtime> Lanes<R> {
                 }
                 Some(_) => None,
             };
-            let empty = rec
-                .checks
-                .is_empty()
-                .then_some("empty completion condition");
-            if issue.is_some() || empty.is_some() {
-                out.push(json!({ "key": rec.key, "issue": issue, "checks": empty }));
+            if let Some(issue) = issue {
+                out.push(json!({ "key": rec.key, "issue": issue }));
             }
         }
         Ok(Value::Array(out))

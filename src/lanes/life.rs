@@ -477,24 +477,22 @@ impl<R: Runtime> Lanes<R> {
         if let Some(word) = owner {
             crate::hub::owner::once(&self.env.store, &word, &format!("lane.close:{key}")).await?;
             let note = format!("{note}; owner {}: {}", word.tag(), word.text);
+            let receipt = if rec.checks.is_empty() {
+                "closed on the owner's word"
+            } else {
+                "closed on the owner's word; completion checks waived"
+            };
             return self
-                .commit_close(
-                    rec,
-                    rev,
-                    &note,
-                    vec![
-                        "closed on the owner's word; unsent work and completion checks waived"
-                            .into(),
-                    ],
-                )
+                .commit_close(rec, rev, &note, vec![receipt.into()])
                 .await;
         }
         // A submission's proof stands once recorded: its checks are not run again, since one that
         // passed may not pass after the work went on (a merged pull request, a deploy).
+        let fresh;
         let results = match rec.standing() {
             Standing::Owner(results) => {
                 return Err(format!(
-                    "not closed: the checks passed and the owner's confirmation is pending ({}); \
+                    "not closed: the owner's confirmation is pending ({}); \
                      he confirms on the proof card in the work session's thread, or close on his \
                      message",
                     owner_items(results)
@@ -508,23 +506,27 @@ impl<R: Runtime> Lanes<R> {
                 );
             }
             Standing::Ready(results) => {
-                let mut results = results.to_vec();
-                results.extend(self.unsent_items(&rec).await);
+                self.verify_empty_workspace(&rec).await.map_err(|why| {
+                    format!("not closed: empty workspace identity not verified: {why}")
+                })?;
                 results
             }
-            Standing::Open => self.proof_results(&rec).await,
+            Standing::Open => {
+                fresh = self.proof_results(&rec).await;
+                &fresh
+            }
         };
         if results.iter().any(|item| !item.pass && !item.owner) {
             return Err(format!(
                 "not closed: {}",
-                super::proof::lines(&results).join("; ")
+                super::proof::lines(results).join("; ")
             ));
         }
         if results.iter().any(|item| !item.pass) {
             return Err(format!(
                 "not closed: the owner confirms this work ({}); submit it for his confirmation, \
                  or close on his message",
-                owner_items(&results)
+                owner_items(results)
             ));
         }
         if !self.ready_to_close(&rec).await {
@@ -533,8 +535,8 @@ impl<R: Runtime> Lanes<R> {
                     .into(),
             );
         }
-        self.commit_close(rec, rev, note, super::proof::lines(&results))
-            .await
+        let receipt = super::proof::lines(results);
+        self.commit_close(rec, rev, note, receipt).await
     }
 
     /// Records the close intent before stopping the session or touching its worktrees.

@@ -50,7 +50,7 @@ limits view and health report of the watch-schedule area (WS-xx), on dialogs and
 | OJ-23 | Read group DMs and search mentions with the owner's personal account | owner | DROP | Self-bot use breaks Discord's terms; account risk. |
 | OJ-24 | Post as the owner with his personal account | lead | DROP | Same risk; the product speaks only as its bot. |
 | OJ-25 | Bot send helper with per-channel lock and spacing | lead | MERGE into discord outbound | The daemon is the only sender and serialises. |
-| OJ-26 | Pre-send text checks (unfilled slots, placeholder words, banned characters) | lead | SIMPLIFY | Keep as configurable checks on outgoing text. |
+| OJ-26 | Pre-send text checks (placeholder words, banned characters) | lead | SIMPLIFY | Apply only the owner's configured filters. |
 | OJ-27 | Verified reply helper | lead | MERGE into discord outbound | Replies are already native. |
 | OJ-28 | Open a work thread and add the owner as a member | lead | MERGE into discord outbound | Add owner membership to thread creation. |
 | OJ-29 | Inbound poller, per-room session router and its on-disk queue | lead, lanes | MERGE into discord inbound | Gateway intake replaces polling and the queue. |
@@ -240,9 +240,8 @@ messages; `[discord] others`, `others_alert` and `others_drop` are accepted, war
 
 ### K. Messenger helpers kept (OJ-26, OJ-28, OJ-30)
 
-55. Outgoing text checks, applied to every text the daemon posts for the lead or a job: refuse text containing an
-    unfilled template field (a name in braces), a placeholder word from a configured list, or a configured banned
-    character (the owner's list includes the em dash). A refused post returns the reason and sends nothing.
+55. Refuse outgoing text for the lead or a job only when a configured placeholder word or banned
+    character matches. A name in braces is ordinary text. A refusal names the match and sends nothing.
 56. When the daemon creates a work thread it may add the owner as a thread member, so the thread shows in his
     sidebar (on by default).
 57. While the lead works on an owner request from a Discord room, the daemon sends the typing signal there every

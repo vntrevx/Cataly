@@ -18,6 +18,10 @@ struct WriteFields<'a> {
     proof: Option<Vec<Option<&'a Signal>>>,
 }
 
+// 0.2.32 requires a nonempty list. Its reader treats this private proof as unavailable,
+// backed by the same inert command as every other proof it does not understand.
+const NO_CHECKS: &str = "no_checks";
+
 fn blocked_check() -> Value {
     // The old reader accepts this shape, but the runner refuses to start a command with no argv.
     json!({"kind": "command", "argv": []})
@@ -27,6 +31,9 @@ pub(in crate::lanes) fn serialize<S: Serializer>(
     signals: &[Signal],
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
+    if signals.is_empty() {
+        return json!({"checks": [blocked_check()], "proof": [NO_CHECKS]}).serialize(serializer);
+    }
     let (checks, proof): (Vec<_>, Vec<_>) = signals
         .iter()
         .map(|signal| match signal {
@@ -65,9 +72,6 @@ pub(in crate::lanes) fn deserialize<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<Signal>, D::Error> {
     let ReadFields { checks, proof } = ReadFields::deserialize(deserializer)?;
-    if checks.is_empty() {
-        return Err(D::Error::custom("stored checks list is empty"));
-    }
     let Some(proof) = proof else {
         return Ok(checks.into_iter().map(legacy).collect());
     };
@@ -75,6 +79,11 @@ pub(in crate::lanes) fn deserialize<'de, D: Deserializer<'de>>(
         return Err(D::Error::custom(
             "stored proof does not line up with checks",
         ));
+    }
+    if matches!(proof.as_slice(), [Some(Value::String(marker))] if marker == NO_CHECKS)
+        && checks == [blocked_check()]
+    {
+        return Ok(Vec::new());
     }
     checks
         .into_iter()
@@ -116,6 +125,49 @@ mod tests {
             #[serde(default, skip_serializing_if = "Option::is_none")]
             pattern: Option<String>,
         },
+    }
+
+    #[test]
+    fn no_checks_round_trip_and_fail_closed_on_rollback() {
+        let empty: RecordChecks = serde_json::from_value(json!({"checks": []})).unwrap();
+        let saved = serde_json::to_value(empty).unwrap();
+        let current: RecordChecks = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(current.checks, Vec::<Signal>::new());
+
+        // 0.2.32 requires aligned fields and falls back to the blocked check for unknown proof.
+        let old: ReadFields = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(old.checks, [blocked_check()]);
+        let proof = old.proof.unwrap();
+        assert_eq!(proof.len(), old.checks.len());
+        assert!(Signal::from_input(proof[0].as_ref().unwrap()).is_err());
+        let old: RollbackRecord = serde_json::from_value(saved).unwrap();
+        let rewritten: RecordChecks =
+            serde_json::from_value(serde_json::to_value(old).unwrap()).unwrap();
+        assert!(matches!(
+            rewritten.checks.as_slice(),
+            [Signal::Unavailable(_)]
+        ));
+    }
+
+    #[test]
+    fn only_the_complete_empty_proof_envelope_means_no_checks() {
+        for proof in [
+            json!([null]),
+            json!(["unknown"]),
+            json!([{"kind":"no_checks"}]),
+        ] {
+            let read: RecordChecks = serde_json::from_value(json!({
+                "checks": [blocked_check()], "proof": proof
+            }))
+            .unwrap();
+            assert!(matches!(read.checks.as_slice(), [Signal::Unavailable(_)]));
+        }
+        for bad in [
+            json!({"checks": [], "proof": [NO_CHECKS]}),
+            json!({"checks": [{"kind":"command", "argv":["true"]}], "proof": [NO_CHECKS]}),
+        ] {
+            assert!(serde_json::from_value::<RecordChecks>(bad).is_err());
+        }
     }
 
     #[tokio::test]

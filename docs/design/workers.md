@@ -168,7 +168,7 @@ Tailscale is optional and only carries packets. Verified against Tailscale's pub
 | Memory | One resident process per remote lane for its whole life, plus replay buffers | Nothing beyond `serve` while connected |
 | Complexity | Detach, pid files, orphan cleanup when a lane closes while the hub is away, sequence numbers, replay, buffer overflow that falls back to the transcript anyway, keepers from an older worker binary still running after an update | Reuses `recover_one` (lease wait, admission, `--resume`, identity check), written and tested for decision 9 |
 | In-doubt deliveries | Two mechanisms (sequence acks, transcript); a dead keeper still needs the second | One: the transcript search of section 9.3, unchanged; a write in flight at the drop is found or stays in doubt |
-| While the hub is unreachable | The lane keeps running but every shell call is refused, because the bridge's veto fails closed after 2 s; dialogs and reports wait | Nothing runs and nothing burns tokens |
+| While the hub is unreachable | The lane keeps running under OMP; only bash calls requiring the hub's reset guard fail closed. Dialogs and reports wait | Nothing runs and nothing burns tokens |
 | User experience | A short blip is invisible | A drop longer than ~45 s cuts the running turn; the lane resumes on reconnect with one note |
 
 **Choose B.** A pays for a process per lane and a second recovery mechanism, and still cannot work

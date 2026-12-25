@@ -1859,10 +1859,9 @@ fn quiet_proof_reaches_the_lead_once_after_a_crash_before_the_stream_wake() {
     hub.stop();
 }
 
-/// The command passes but leaves tracked changes after the first check for unsent work.
-/// With no result card, Cataly needs both the pass and the subsequent return.
+/// The requested check changes the index. Cataly gets its pass once, not a second Git verdict.
 #[test]
-fn quiet_proof_reports_a_return_before_close_to_cataly() {
+fn quiet_proof_reports_a_passing_check_that_stages_changes_once() {
     let (mut hub, work) =
         lane_hub("[cataly]\nmodel = 'fake/chat'\nautostart = false\nwork_threads = 'cataly'\n");
     git(&work, &["init", "-q"]);
@@ -1875,8 +1874,10 @@ fn quiet_proof_reports_a_return_before_close_to_cataly() {
     );
     lane(&hub, "submit", &json!({ "key": "changed" })).unwrap();
     hub.until(WAIT, || {
-        (record(&hub, "changed")["state"] == "rejected").then_some(())
+        (record(&hub, "changed")["state"] == "closed").then_some(())
     });
+    assert_eq!(record(&hub, "changed")["outcome"], "completed");
+    assert_eq!(git(&work, &["show", ":change"]), b"new work");
     let db = recovery::db(&hub);
     let mut query = db
         .prepare("SELECT json_extract(fields, '$.proof') FROM events WHERE kind = 'work.submitted' ORDER BY id")
@@ -1886,14 +1887,14 @@ fn quiet_proof_reports_a_return_before_close_to_cataly() {
         .unwrap()
         .map(Result::unwrap)
         .collect();
-    assert_eq!(proofs.len(), 2, "{proofs:?}");
+    assert_eq!(proofs.len(), 1, "{proofs:?}");
     assert!(proofs[0].contains("pass command git"), "{proofs:?}");
-    assert!(proofs[1].contains("fail unsent work"), "{proofs:?}");
+    assert!(!proofs[0].contains("fail"), "{proofs:?}");
     hub.stop();
 }
 
 #[test]
-fn look_only_submission_keeps_dirty_files_that_block_a_writer() {
+fn closing_a_writer_and_submitting_a_review_leave_existing_edits_alone() {
     let (mut hub, work) = lane_hub("");
     let repo = pushed_repo(&work);
     let file = repo.join("a.txt");
@@ -1901,8 +1902,9 @@ fn look_only_submission_keeps_dirty_files_that_block_a_writer() {
     start(&mut hub);
 
     open(&hub, "writer", &json!({"cwd": repo}));
-    let why = lane(&hub, "close", &json!({"key": "writer"})).unwrap_err();
-    assert!(why.contains("unsent work"), "{why}");
+    lane(&hub, "close", &json!({"key": "writer"})).unwrap();
+    assert_eq!(record(&hub, "writer")["outcome"], "completed");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "unfinished draft");
 
     open(&hub, "review", &json!({"cwd": repo, "look_only": true}));
     lane(&hub, "submit", &json!({"key": "review"})).unwrap();
@@ -1956,29 +1958,78 @@ fn look_only_close_requires_declared_checks_not_a_push() {
     assert_eq!(record(&hub, "review")["outcome"], "completed");
     assert_eq!(std::fs::read_to_string(file).unwrap(), "local change");
     open(&hub, "writer", &json!({"cwd": repo}));
-    let why = lane(&hub, "close", &json!({"key": "writer"})).unwrap_err();
-    assert!(why.contains("commits on no remote"), "{why}");
+    lane(&hub, "close", &json!({"key": "writer"})).unwrap();
+    assert_eq!(record(&hub, "writer")["outcome"], "completed");
+    assert_eq!(git(&repo, &["show", "HEAD:a.txt"]), b"local change");
+    assert_eq!(git(&repo, &["show", "origin/main:a.txt"]), b"original");
     hub.stop();
 }
 
-/// Failed proof and unsent work go back to the session; passing proof closes automatically.
+/// A plain request needs no citation or checks. Completion does not authorize deleting local work.
+#[test]
+fn submission_without_checks_keeps_dirty_and_unpushed_worktrees() {
+    let (_fake, mut hub, work) = discord_lane_hub();
+    let repo = pushed_repo(&work);
+    let (mut bridge, meta) = lead_bridge(&hub);
+    for key in ["dirty", "unpushed"] {
+        let tree = work.join(key);
+        let mut input = json!({
+            "op": "work.open", "key": key, "title": "Local draft",
+            "request": "Leave a draft for review.", "cwd": repo,
+            "worktree": {"path": tree, "branch": key, "base": "HEAD"}
+        });
+        if key == "unpushed" {
+            input["checks"] = json!([]);
+        }
+        let (text, error) = lead_tool(&mut bridge, &meta["session"], key, input);
+        assert!(!error && text.contains("started"), "{text}");
+        let rec = record(&hub, key);
+        assert!(first_prompt(&hub, &rec["session_file"]).contains("Leave a draft for review."));
+        assert!(stored_record(&hub, key)["origin"].is_null());
+        assert_eq!(lane(&hub, "drift", &json!({})).unwrap(), json!([]));
+        std::fs::write(tree.join("a.txt"), "local draft").unwrap();
+        if key == "unpushed" {
+            git(&tree, &["commit", "-qam", "local draft"]);
+        }
+        let (mut lane_bridge, _) = hello(&hub, &rec);
+        let submitted = lane_bridge.lane_tool("finish", &rec["session_id"], json!({"op":"submit"}));
+        assert_eq!(submitted["error"], false, "{submitted}");
+        let closed = hub.until(WAIT, || {
+            let r = record(&hub, key);
+            (r["state"] == "closed").then_some(r)
+        });
+        assert_eq!(closed["outcome"], "completed", "{closed}");
+        assert_eq!(closed["worktrees"], json!([tree]));
+        assert!(closed["receipt"].to_string().contains("kept"), "{closed}");
+        assert_eq!(
+            std::fs::read_to_string(tree.join("a.txt")).unwrap(),
+            "local draft"
+        );
+        if key == "unpushed" {
+            assert_eq!(git(&tree, &["show", "HEAD:a.txt"]), b"local draft");
+            assert_eq!(git(&tree, &["show", "origin/main:a.txt"]), b"original");
+        }
+    }
+    hub.stop();
+}
+
+/// Failed command checks go back to the session; passing proof closes automatically.
 /// A crash after the close intent resumes the close from its step.
 #[test]
 fn submission_returns_failures_and_close_survives_a_crash() {
     let (mut hub, work) = lane_hub("");
-    let repo = work.join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    git(&repo, &["init", "-q"]);
-    std::fs::write(repo.join("a.txt"), "1").unwrap();
-    git(&repo, &["add", "a.txt"]);
-    git(&repo, &["commit", "-qm", "one"]);
+    let repo = pushed_repo(&work);
     start(&mut hub);
     open(
         &hub,
         "c-fail",
         &json!({ "checks": [{ "kind": "command", "argv": ["false"] }] }),
     );
-    open(&hub, "c-git", &json!({ "cwd": repo }));
+    open(
+        &hub,
+        "c-git",
+        &json!({ "cwd": repo, "checks": [{"kind":"command", "argv":["git", "diff", "--quiet"]}] }),
+    );
     std::fs::write(repo.join("a.txt"), "2").unwrap();
     for key in ["c-fail", "c-git"] {
         let out = lane(
@@ -1995,7 +2046,10 @@ fn submission_returns_failures_and_close_survives_a_crash() {
             (r["state"] == "rejected").then_some(r)
         })
     };
-    for (key, expected) in [("c-fail", "fail command"), ("c-git", "unsent work")] {
+    for (key, expected) in [
+        ("c-fail", "fail command false"),
+        ("c-git", "fail command git"),
+    ] {
         let failed = rejected(key);
         let file = failed["session_file"].as_str().unwrap();
         hub.until(WAIT, || {
@@ -2005,6 +2059,16 @@ fn submission_returns_failures_and_close_survives_a_crash() {
             .then_some(())
         });
     }
+    // The requested check covers only unstaged changes. The index can stay dirty on resubmission.
+    git(&repo, &["add", "a.txt"]);
+    lane(&hub, "submit", &json!({"key": "c-git"})).unwrap();
+    let retried = hub.until(WAIT, || {
+        let r = record(&hub, "c-git");
+        (r["state"] == "closed").then_some(r)
+    });
+    assert_eq!(retried["outcome"], "completed", "{retried}");
+    assert!(retried["receipt"].to_string().contains("pass command git"));
+    assert_eq!(git(&repo, &["show", ":a.txt"]), b"2");
     // Successful proof needs no vote. The submitted evidence is masked before it leaves the hub.
     open(&hub, "c-ok", &json!({}));
     let evidence = "report 1, log /home/someone/proj/test.log";
@@ -3404,7 +3468,7 @@ fn owner_says(fake: &FakeDiscord, hub: &TestHub, base: u64, text: &str) -> Cited
 }
 
 #[test]
-fn owner_word_closes_unsent_work_and_failed_checks_without_reasking() {
+fn owner_word_waives_failed_checks_without_discarding_local_work() {
     let (fake, mut hub, work) = discord_lane_hub();
     let repo = pushed_repo(&work);
     open(
@@ -3419,7 +3483,7 @@ fn owner_word_closes_unsent_work_and_failed_checks_without_reasking() {
     let session = &meta["session"];
     let call = json!({"op": "lane.close", "key": "owner-close"});
     let (why, error) = lead_tool(&mut bridge, session, "close-guard", call.clone());
-    assert!(error && why.contains("unsent work"), "{why}");
+    assert!(error && why.contains("fail command false"), "{why}");
     let words = owner_says(
         &fake,
         &hub,
@@ -6580,7 +6644,7 @@ fn close_published_symlink_worktree(legacy: bool, missing_link: bool) {
     std::os::unix::fs::symlink(&work, &link).unwrap();
     let given = link.join("lane-tree");
     start(&mut hub);
-    // Close runs signals after the unsent-work check but before the preservation boundary.
+    // The requested check runs before the preservation boundary.
     let argv = if missing_link {
         json!(["rm", link])
     } else {

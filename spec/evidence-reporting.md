@@ -243,30 +243,14 @@ lane lifecycle area consumes the completion checker, the step records and the pu
 
 ### Completion signals (EVR-32, EVR-39)
 
-54. A completion condition is a non-empty list of signals given in structured form at launch. Kinds: pull request
-    merged (repository and number); issue closed (repository and number); command succeeds (argument list, optional
-    output pattern); file check (path, optional SHA-256, optional JSON field path and expected value); web check (URL,
-    expected status default 200, optional body pattern); pull request passes policy (repository and number). Changed
-    in 0.2.11: the policy kind is no longer accepted (req. 58).
-55. Launch refuses a condition with no signals or with an invalid signal, naming each one.
-56. A check runs all signals in parallel and returns per signal pass or fail and a detail of at most 120 characters.
-    The condition holds only if every signal passes. A signal that cannot be evaluated fails with the reason.
-57. Pass rules. Merged: GitHub says merged and gives a merge commit. Closed: GitHub state closed. Command: run without
-    a shell in the lane's directory, 120 s limit, exit 0 and the pattern (if any) matches standard output. File: path
-    relative to the lane directory or home-relative, exists, hash equal and JSON field equal when given. Web: one GET,
-    30 s limit, status equal and pattern (if any) matches the body. Every GitHub call is bounded at 120 s.
-58. Policy pass: every commit's author and committer email equals the repository's configured identity (case
-    insensitive), except that a merge commit's committer may be GitHub's no-reply address; and if any fix-type commit
-    changes source files, the pull request adds or changes a test file or its description gives an explicit no-test
-    reason. All commit and file pages are read; their totals must match the pull request's commit and changed-file
-    counts, or the check fails as incomplete. Pull requests with more than 250 commits are refused because GitHub
-    lists at most 250 commits. The head, description and both counts are read before and after; any change fails
-    with "moved while being checked". Both snapshots and every page share one 120 s read deadline: each call gets
-    only the remaining time, and expiry fails with a deadline reason. More than 3000 files in a commit or the
-    pull request fails.
-    A repository without a configured identity fails.
-    Removed in 0.2.11: `pr_policy` is neither run nor accepted at launch. An older lane or queued launch that holds it
-    still loads; its check reports that it cannot be evaluated and never passes.
+54. `work.open` accepts an optional list of `checks`. Omitted and empty lists both mean no proof is required.
+55. Reject malformed checks at open. Do not add an implicit Git check.
+56. On submission, record the outcome of each declared check. A failed check returns work to the session.
+    Interrupted proof does not count as a pass.
+57. A command runs in the session directory with the requested argument list and timeout. Its exit code
+    must equal the expected value (default zero), and any output pattern must match standard output.
+58. Only the owner can confirm an owner check. Worktree preservation and message delivery are independent
+    of the check list.
 
 ### Message from the lead to a lane (EVR-33, EVR-34)
 

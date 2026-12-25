@@ -1,5 +1,5 @@
-//! Git for lanes (LANE req. 15b, 60-61): worktree creation and non-forced removal and the
-//! unsent-work check. Every call runs without a shell, with the repository-redirecting variables
+//! Git for lanes (LANE req. 15b, 61): worktree creation and non-forced removal.
+//! Every call runs without a shell, with the repository-redirecting variables
 //! absent (the runner passes only its allow-list) and the C locale, here or on the lane's worker
 //! ([`Place`]).
 
@@ -126,55 +126,6 @@ pub(crate) async fn add_worktree(
         Ok(())
     } else {
         Err(format!("git worktree add {path} failed"))
-    }
-}
-
-/// Unsent work in one checkout: tracked changes or commits on no remote. Untracked files do not
-/// count; git state that cannot be read counts (LANE req. 60). `None` when it is not a checkout.
-pub(crate) async fn unsent(place: &Place, dir: &Path) -> Option<String> {
-    match git(place, dir, &["rev-parse", "--is-inside-work-tree"], LOCAL).await {
-        Ok((true, out)) if out.trim() == "true" => {}
-        Ok(_) => return None,
-        Err(e) => return Some(format!("{}: git state unreadable ({e})", dir.display())),
-    }
-    match git(
-        place,
-        dir,
-        &["status", "--porcelain", "--untracked-files=no"],
-        LOCAL,
-    )
-    .await
-    {
-        Ok((true, out)) if out.trim().is_empty() => {}
-        Ok((true, _)) => return Some(format!("{}: uncommitted tracked changes", dir.display())),
-        _ => return Some(format!("{}: git status unreadable", dir.display())),
-    }
-    // A local-only repository has nothing to send. Dirty tracked files above remain protected.
-    match git(place, dir, &["remote"], LOCAL).await {
-        Ok((true, out)) if out.trim().is_empty() => return None,
-        Ok((true, _)) => {}
-        _ => return Some(format!("{}: remotes unreadable", dir.display())),
-    }
-    match git(
-        place,
-        dir,
-        &["rev-list", "--count", "HEAD", "--not", "--remotes"],
-        LOCAL,
-    )
-    .await
-    {
-        Ok((true, out)) if out.trim() == "0" => None,
-        Ok((true, out)) => Some(format!(
-            "{}: {} commits on no remote",
-            dir.display(),
-            out.trim()
-        )),
-        // A repository without commits has nothing to send.
-        Ok((false, _)) => match git(place, dir, &["rev-parse", "HEAD"], LOCAL).await {
-            Ok((false, _)) => None,
-            _ => Some(format!("{}: commits unreadable", dir.display())),
-        },
-        Err(e) => Some(format!("{}: commits unreadable ({e})", dir.display())),
     }
 }
 

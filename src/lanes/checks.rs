@@ -111,14 +111,11 @@ impl Signal {
     }
 }
 
-/// Parses an open's non-empty proof list and reports every invalid item.
+/// Parses the requested proof items and reports every invalid item.
 pub(crate) fn parse(value: &Value) -> Result<Vec<Signal>, String> {
     let list = value
         .as_array()
         .ok_or("checks must be a list of proof items")?;
-    if list.is_empty() {
-        return Err("checks must not be empty".into());
-    }
     let mut out = Vec::new();
     let mut errors = Vec::new();
     for (i, item) in list.iter().enumerate() {
@@ -418,7 +415,8 @@ mod tests {
             let error = parse(&json!([valid[0], bad])).unwrap_err();
             assert!(error.contains("signal 2"), "{bad}: {error}");
         }
-        assert!(parse(&json!([])).is_err());
+        assert_eq!(parse(&json!([])).unwrap(), Vec::<Signal>::new());
+        assert!(parse(&Value::Null).is_err());
         assert!(parse(&json!("merged")).is_err());
     }
 

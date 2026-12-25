@@ -190,6 +190,48 @@ fn empty_workspace_retries_after_the_first_lane_record_save_fails() {
     assert!(hub.stop().success());
 }
 
+/// Even without command checks, a different directory at the same path cannot pass proof.
+#[test]
+fn empty_workspace_without_checks_still_requires_its_original_directory() {
+    let mut hub = workspace_hub(None);
+    let worker = WorkerBox::new(&hub, "box", 22);
+    let hub_id = enrol(&hub, &worker, "dev@box", &[]);
+    start(&mut hub);
+
+    let key = "replaced-before-proof";
+    let mut input = open_input(key);
+    input["checks"] = json!([]);
+    lane(&hub, "open", &input).unwrap();
+    let before = running(&hub, key);
+    let work = workspace_dir(&before, &worker_lanes(&worker, &hub_id), key);
+    let original = work.with_file_name("original-work");
+    fs::write(work.join("draft"), "original data").unwrap();
+    fs::rename(&work, &original).unwrap();
+    fs::create_dir(&work).unwrap();
+    fs::write(work.join("draft"), "unrelated data").unwrap();
+
+    let why = lane(&hub, "close", &json!({"key":key})).unwrap_err();
+    assert!(why.contains("fail empty workspace"), "{why}");
+    lane(&hub, "submit", &json!({"key":key})).unwrap();
+    hub.until(WAIT, || {
+        (record(&hub, key)["state"] == "rejected").then_some(())
+    });
+    hub.until(WAIT, || {
+        remote_text(&before)
+            .contains("fail empty workspace")
+            .then_some(())
+    });
+    assert_eq!(
+        fs::read_to_string(original.join("draft")).unwrap(),
+        "original data"
+    );
+    assert_eq!(
+        fs::read_to_string(work.join("draft")).unwrap(),
+        "unrelated data"
+    );
+    assert!(hub.stop().success());
+}
+
 #[test]
 fn empty_workspace_reopen_cannot_start_omp_in_a_replacement_directory() {
     let mut hub = workspace_hub(None);

@@ -488,6 +488,9 @@ impl<R: Runtime> Lanes<R> {
 
     /// Reads proof in the work session's actual place and directory.
     pub(super) async fn read_checks(&self, rec: &Record) -> Vec<Outcome> {
+        if rec.checks.is_empty() {
+            return Vec::new();
+        }
         let place = rec.place();
         let workspace =
             rec.empty_workspace

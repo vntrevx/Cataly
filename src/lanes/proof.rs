@@ -1,13 +1,11 @@
 //! A submission is durable before proof runs. Only its current run can settle it, and the
 //! Discord receipt belongs to the submission, not the next run of the same lane.
 
-use std::path::Path;
-
 use serde::{Deserialize, Serialize};
 
 use super::checks::Outcome;
 use super::record::{Record, State};
-use super::{Category, Lanes, evidence, git};
+use super::{Category, Lanes, evidence};
 use crate::config::{Config, Language};
 use crate::host::{Control, Runtime};
 use crate::jobs::event::{Emit, EventKind, Severity};
@@ -158,6 +156,16 @@ impl Submission {
     /// In Cataly's thread only pending owner items need their detail. The note and outputs
     /// reach Cataly in `work.submitted`, never in the card or its attachment.
     fn body_in(&self, language: Language, quiet: bool) -> String {
+        if self.results.is_empty() {
+            if !quiet && !self.note.is_empty() {
+                return self.note.clone();
+            }
+            return match language {
+                Language::English => "No checks requested.",
+                Language::Korean => "요청된 확인 항목이 없습니다.",
+            }
+            .into();
+        }
         let items = marked(&self.results, language, quiet).join("\n");
         if quiet || self.note.is_empty() {
             items
@@ -272,43 +280,21 @@ impl<R: Runtime> Lanes<R> {
         rec.state = State::Claimed;
         rec.claim = None;
         rec.objection.clear();
-        self.save(&rec, Some(rev), Some("submitted for proof".into()))
-            .await?;
-        self.nudge.notify_one();
-        Ok("submitted for proof".into())
-    }
-
-    pub(super) async fn unsent_items(&self, rec: &Record) -> Vec<Outcome> {
-        // An empty workspace keeps its files on the worker; only its identity must still hold.
-        if rec.empty_workspace.is_some() {
-            return match self.verify_empty_workspace(rec).await {
-                Ok(()) => Vec::new(),
-                Err(why) => vec![failure("empty workspace", &why)],
-            };
-        }
-        // A review has no changes to send. The checkout may hold someone else's work.
-        if rec.look_only {
-            return Vec::new();
-        }
-        let place = rec.place();
-        let mut issues = Vec::new();
-        for dir in if rec.worktrees.is_empty() {
-            std::slice::from_ref(&rec.cwd)
+        let accepted = if rec.checks.is_empty() {
+            "submitted"
         } else {
-            &rec.worktrees
-        } {
-            if let Some(detail) = git::unsent(&place, Path::new(dir)).await {
-                issues.push(failure("unsent work", &detail));
-            }
-        }
-        issues
+            "submitted for proof"
+        };
+        self.save(&rec, Some(rev), Some(accepted.into())).await?;
+        self.nudge.notify_one();
+        Ok(accepted.into())
     }
 
     pub(super) async fn proof_results(&self, rec: &Record) -> Vec<Outcome> {
-        let unsent = self.unsent_items(rec).await;
-        let mut results = self.read_checks(rec).await;
-        results.extend(unsent);
-        results
+        if let Err(why) = self.verify_empty_workspace(rec).await {
+            return vec![failure("empty workspace", &why)];
+        }
+        self.read_checks(rec).await
     }
 
     pub(super) async fn ready_to_close(&self, rec: &Record) -> bool {
@@ -395,7 +381,17 @@ impl<R: Runtime> Lanes<R> {
         }
         let phase = rec.submission()?.phase;
         if matches!(phase, Phase::Queued | Phase::Checking) {
-            let (results, ticket) = if phase == Phase::Queued {
+            let (results, ticket) = if phase == Phase::Checking {
+                // A command may already have run; never repeat its effects on restart.
+                let interrupted = failure(
+                    "proof interrupted",
+                    "The hub stopped before recording the result. Inspect the work before submitting again.",
+                );
+                (vec![interrupted], None)
+            } else if rec.checks.is_empty() {
+                // No command to journal, interrupt or retry. Keep the turn through settlement.
+                (Vec::new(), None)
+            } else {
                 let pending = rec.submission()?;
                 let id = pending.id.clone();
                 pending.phase = Phase::Checking;
@@ -411,13 +407,6 @@ impl<R: Runtime> Lanes<R> {
                     return Ok(());
                 }
                 (results, ticket)
-            } else {
-                // A command may already have run; never repeat its effects on restart.
-                let interrupted = failure(
-                    "proof interrupted",
-                    "The hub stopped before recording the result. Inspect the work before submitting again.",
-                );
-                (vec![interrupted], None)
             };
             // Checks can run across a config reload. Capture the stricter policy before
             // recording the result, including results that will never need a card.
@@ -449,28 +438,32 @@ impl<R: Runtime> Lanes<R> {
                 self.activate_failure(&mut rec, &ticket).await;
             }
             rev = self
-                .tell_submission(&rec, rev, "proof recorded", Some(body))
+                .tell_submission(&rec, rev, "submission recorded", Some(body))
                 .await?;
             self.status_word(&rec).await;
             self.approvals.notify_one();
         }
         if rec.submission()?.phase == Phase::Ready && self.ready_to_close(&rec).await {
-            let unsent = self.unsent_items(&rec).await;
-            if unsent.is_empty() {
+            let Err(why) = self.verify_empty_workspace(&rec).await else {
                 let receipt = lines(&rec.submission()?.results);
-                self.commit_close(rec, rev, "proof passed", receipt).await?;
+                let note = if receipt.is_empty() {
+                    "work submitted"
+                } else {
+                    "proof passed"
+                };
+                self.commit_close(rec, rev, note, receipt).await?;
                 self.approvals.notify_one();
                 return Ok(());
-            }
+            };
             let quiet = rec.submission()?.quiet || self.proof_is_quiet(&rec).await;
             let pending = rec.submission()?;
-            pending.results.extend(unsent);
+            pending.results.push(failure("empty workspace", &why));
             pending.phase = Phase::Return;
             pending.quiet = quiet;
-            // Cataly heard a pass, but a quiet card cannot explain this return.
+            // Cataly heard the submission, but a quiet card cannot explain this return.
             let correction = quiet.then(|| pending.body());
             rev = self
-                .tell_submission(&rec, rev, "work changed before close", correction)
+                .tell_submission(&rec, rev, "workspace identity not verified", correction)
                 .await?;
         }
         if rec.submission()?.phase == Phase::Return {
@@ -756,6 +749,21 @@ mod tests {
     use super::*;
     use crate::lanes::record::{OpenInput, validate};
     use crate::relay::discord::Snowflake;
+
+    #[test]
+    fn unchecked_submission_shares_the_note_without_claiming_a_pass() {
+        let mut submission = Submission::new("run".into(), "Draft in /home/alice/test.log", false);
+        submission.phase = Phase::Ready;
+        assert_eq!(submission.body(), "Draft in [path removed]");
+        assert!(
+            !submission
+                .body_in(Language::English, true)
+                .contains("Draft")
+        );
+        submission.note.clear();
+        assert!(!submission.body().contains("pass"));
+        assert_eq!(lines(&submission.results), Vec::<String>::new());
+    }
 
     #[test]
     fn proof_requires_a_known_category_before_showing_details() {
