@@ -530,21 +530,31 @@ impl<R: Runtime> Lanes<R> {
                 );
             }
             Standing::Ready(results) => {
-                if rec.empty_workspace.is_some() {
-                    self.require_ready_to_close(&rec).await?;
-                    self.verify_empty_workspace(&rec).await.map_err(|why| {
-                        format!("not closed: empty workspace identity not verified: {why}")
-                    })?;
-                }
+                self.verify_empty_workspace(&rec).await.map_err(|why| {
+                    format!("not closed: empty workspace identity not verified: {why}")
+                })?;
                 results
             }
             Standing::Open => {
-                // Commands can have effects. Skip them when we already have to wait;
-                // the session can also take new input during proof, so check again below.
-                if !rec.checks.is_empty() || rec.empty_workspace.is_some() {
-                    self.require_ready_to_close(&rec).await?;
-                }
-                fresh = self.proof_results(&rec).await;
+                // Identity and owner requirements can rule out a close even while busy.
+                // Only run commands when idle, then check again for input during proof.
+                fresh = if let Err(failure) = self.workspace_proof(&rec).await {
+                    vec![failure]
+                } else if !rec.checks.is_empty()
+                    && let Err(busy) = self.require_ready_to_close(&rec).await
+                {
+                    let owners: Vec<_> = rec
+                        .checks
+                        .iter()
+                        .filter_map(super::checks::owner_requirement)
+                        .collect();
+                    if owners.is_empty() {
+                        return Err(busy);
+                    }
+                    owners
+                } else {
+                    self.read_checks(&rec).await
+                };
                 &fresh
             }
         };
@@ -1147,8 +1157,16 @@ mod tests {
         std::fs::write(dir.join("release"), "").unwrap();
         assert!(first.await.unwrap_err().contains("undelivered"));
         assert!(close().await.unwrap_err().contains("undelivered"));
+
+        let (mut pending, rev) = lanes.load(&rec.key).await.unwrap();
+        assert_eq!(pending.state, State::Running);
+        pending.checks.push(crate::lanes::checks::Signal::Owner {
+            text: "Review the result".into(),
+        });
+        lanes.save(&pending, Some(rev), None).await.unwrap();
+        let why = close().await.unwrap_err();
+        assert!(why.contains("the owner confirms this work (Review the result)"));
         assert_eq!(std::fs::read_to_string(proof).unwrap(), "checked\n");
-        assert_eq!(lanes.load(&rec.key).await.unwrap().0.state, State::Running);
     }
 
     #[tokio::test(start_paused = true)]

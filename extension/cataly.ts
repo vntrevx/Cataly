@@ -26,15 +26,6 @@ const UNSURE = "the call may still be running or may be done: check what it woul
 
 type Json = Record<string, unknown>;
 
-/** The published setting handles are optional on older stock hosts. Capture their session
- * scope from an OMP lifecycle hook, not from a later socket callback with no session scope. */
-async function keywordSettings(ctx: Ctx): Promise<((id: string) => boolean) | undefined> {
-	const [registry, settings] = await Promise.all([import("@oh-my-pi/pi-coding-agent/config/registry"),
-		import("@oh-my-pi/pi-coding-agent/config/settings")]).catch(() => []);
-	const scope = safe(() => settings?.findScopedSettings(ctx.cwd));
-	if (scope) return id => safe(() => registry?.lookup(`magicKeywords.${id}`)?.get(scope)) === true;
-}
-
 /** One stream connection. A rejected frame closes the wire and returns false. */
 export interface Wire { write(line: string): void | false; flush?(): Promise<void>; close(): void }
 
@@ -128,14 +119,14 @@ export function socketPath(deps: Deps, platform = process.platform): string {
 
 /** Runs `fn`; a throw from OMP's side never escapes into the session. */
 function safe<T>(fn: () => T): T | undefined { try { return fn(); } catch { return undefined; } }
+const warn = (ctx: Ctx, text: string) => safe(() => ctx?.ui?.notify?.(text, "warning"));
 
 /** Whether OMP still runs or still owes the delivery of background work this session owns
  * (`ctx.getAsyncJobSnapshot`, EXT req. 30), or `undefined` on an OMP without that call: the hub
  * then keeps its own record of the turn. */
 function asyncPending(ctx: Ctx): boolean | undefined {
 	const snapshot = safe(() => ctx.getAsyncJobSnapshot?.()), delivery = snapshot?.delivery;
-	return snapshot ? snapshot.running.length > 0 || Boolean(delivery?.delivering)
-		|| (delivery?.queued ?? 0) > 0 || (delivery?.pendingJobIds?.length ?? 0) > 0 : undefined;
+	return snapshot ? Boolean(snapshot.running.length || delivery?.delivering || (delivery?.queued ?? 0) > 0 || delivery?.pendingJobIds?.length) : undefined;
 }
 
 const marked = (ctx: Ctx) => safe(() => ctx.sessionManager.getBranch().some(e => e.type === "custom" && e.customType === MARKER)) ?? false;
@@ -147,11 +138,10 @@ const modelId = (model: Model | undefined) => model ? `${model.provider}/${model
 
 /** Match OMP's single-upstream routing on the live Model (including custom aggregator URLs). */
 function upstreamOf(model: Model | undefined): string | undefined {
-	const compat = model?.compat;
-	if (!compat) return;
-	const url = model.baseUrl?.toLowerCase();
-	const routing = "vercelGatewayRouting" in compat && (model.provider === "vercel-ai-gateway" || url?.includes("ai-gateway.vercel.sh")) ? compat.vercelGatewayRouting
-		: "openRouterRouting" in compat && (model.provider === "openrouter" || url?.includes("openrouter.ai")) ? compat.openRouterRouting : undefined;
+	if (!model?.compat) return;
+	const { compat, provider } = model, url = model.baseUrl?.toLowerCase();
+	const routing = "vercelGatewayRouting" in compat && (provider === "vercel-ai-gateway" || url?.includes("ai-gateway.vercel.sh")) ? compat.vercelGatewayRouting
+		: "openRouterRouting" in compat && (provider === "openrouter" || url?.includes("openrouter.ai")) ? compat.openRouterRouting : undefined;
 	return routing?.only?.length === 1 ? routing.only[0] : undefined;
 }
 
@@ -164,9 +154,8 @@ const owners = new Map<string, string>();
  * shell input intact for rule 0. Stop at the first terminator: later commands still run. */
 function possibleReset(command: string): boolean {
 	if (!/reset|[rset]['"\\]|\$/i.test(command)) return false;
-	for (;;) {
-		const head = /^[ \t\n]*(?:cat|tee)(?=[ \t<>])[ \t>./\w-]*<<(-?)[ \t]*(['"])([\w-]+)\2(?=[ \t>\n])[ \t>./\w-]*\n/.exec(command);
-		if (!head) break;
+	const sink = /^[ \t\n]*(?:cat|tee)(?=[ \t<>])[ \t>./\w-]*<<(-?)[ \t]*(['"])([\w-]+)\2(?=[ \t>\n])[ \t>./\w-]*\n/;
+	for (let head; (head = sink.exec(command));) {
 		const end = new RegExp(`\\n${head[1] ? "\\t*" : ""}${head[3]}(?:\\n|$)`).exec(command);
 		if (!end) break;
 		command = command.slice(end.index + end[0].length);
@@ -180,27 +169,23 @@ function possibleReset(command: string): boolean {
 
 /** The bridge state of one OMP process. */
 export class Bridge {
-	wired = false; role = "none"; key: string | undefined; toolsActive: Promise<unknown> = Promise.resolve();
-	guidance = ""; session = ""; ctx!: Ctx;
+	wired = false; role = "none"; guidance = ""; parent = ""; session = ""; ctx!: Ctx;
+	private sessionFile = ""; private lane: unknown; private revision = 0; private switchTo?: Json;
+	token?: string; key?: string; private helloId?: string; // Never inherited with the launch token.
 	// The connection, its numbering, its offline buffer and its reconnect state (EXT req. 13-15).
-	wire: Wire | undefined; private live: Wire | undefined; connecting = false; shutting = false; lastRx = 0; attempt = 0;
-	pending = new Map<number, (v: Json | undefined, refused?: boolean) => void>();
-	next = 1; seq = 0; queue: string[] = []; queued = 0; dropped = 0;
-	warned = false; lastAnswer = false; fallbackTo = "";
-	jobs = new Set<string>(); pin: string | undefined;
-	// Terminal sessions (DESIGN 4.3): change mark, commands applying, order, delivery outcomes, open forms.
-	tern = false; changing = 0; applying = 0; chain = Promise.resolve(); private activeTurn?: string;
-	delivered = new Map<string, { key: string; out: Json }>();
-	forms = new Map<string, (answer: unknown) => void>();
-	token: string | undefined; parent = "";
-	private sessionFile = ""; private lane: unknown; private revision = 0; private reportedCapabilities: string | undefined;
-	private helloId: string | undefined; // Private to this bridge, never inherited with the launch token.
+	wire?: Wire; private live?: Wire; connecting = false; shutting = false; lastRx = 0; attempt = 0;
+	next = 1; pending = new Map<number, (v: Json | undefined, refused?: boolean) => void>();
+	seq = 0; queue: string[] = []; queued = 0; dropped = 0;
+	// Host capabilities and turn state.
+	toolsActive: Promise<unknown> = Promise.resolve(); private reportedCapabilities?: string;
 	private registered = new Set<string>(); private activeBridgeTools = new Set<string>();
-	private switchTo: Json | undefined; private thinkingStart: string | undefined;
-	private thinkingJournal: { launch?: boolean; saved_auto?: boolean; changed_auto?: boolean } = {};
-	private localPin?: { facts: Json; file: string };
-	private keywordEnabled?: (id: string) => boolean;
-	memory?: Promise<WorkerMemory | undefined>;
+	private keywordEnabled?: (id: string) => boolean; memory?: Promise<WorkerMemory | undefined>;
+	jobs = new Set<string>(); lastAnswer = false; private activeTurn?: string;
+	pin?: string; fallbackTo = ""; private localPin?: { facts: Json; file: string };
+	private thinkingStart?: string; private thinkingJournal: { launch?: boolean; saved_auto?: boolean; changed_auto?: boolean } = {};
+	// Terminal sessions (DESIGN 4.3): change mark, commands applying, order, delivery outcomes, open forms.
+	tern = false; changing = 0; applying = 0; chain = Promise.resolve();
+	delivered = new Map<string, { key: string; out: Json }>(); forms = new Map<string, (answer: unknown) => void>();
 
 	constructor(readonly pi: ExtensionAPI, readonly deps: Deps) { this.token = deps.env.CATALY_LAUNCH || undefined; }
 
@@ -210,7 +195,7 @@ export class Bridge {
 	async consider(ctx: Ctx, transition?: Json): Promise<void> {
 		const sub = ctx?.agent?.kind === "sub";
 		if (sub && (this.wired || this.parent)) return;
-		const id = String(ctx.sessionManager?.getSessionId?.() ?? ""), file = String(ctx.sessionManager?.getSessionFile?.() ?? "");
+		const id = String(ctx.sessionManager?.getSessionId?.() ?? ""), file = this.file(ctx);
 		const switched = id !== this.session || file !== this.sessionFile;
 		if (switched) { this.revision++; this.activeTurn = undefined; }
 		if (this.wired && this.role !== "none") {
@@ -235,12 +220,17 @@ export class Bridge {
 			this.pi.on("tool_call", this.toolCall);
 		} else if (!this.token && !marked(ctx)) return;
 		[this.ctx, this.session, this.sessionFile] = [ctx, id, file];
-		if (!sub && ctx.mode === "rpc" && this.deps.env.CATALY_MANAGED_SUPERKIT === "on") this.keywordEnabled = await keywordSettings(ctx);
+		// Capture the optional setting handles in OMP's session scope, not in a later socket callback.
+		if (!sub && ctx.mode === "rpc" && this.deps.env.CATALY_MANAGED_SUPERKIT === "on") {
+			const [registry, settings] = await Promise.all([import("@oh-my-pi/pi-coding-agent/config/registry"), import("@oh-my-pi/pi-coding-agent/config/settings")]).catch(() => []);
+			const scope = safe(() => settings?.findScopedSettings(ctx.cwd));
+			this.keywordEnabled = scope ? id => safe(() => registry?.lookup(`magicKeywords.${id}`)?.get(scope)) === true : undefined;
+		}
 		await this.anchorThinking(ctx, transition?.reason);
 		await this.connect();
 	}
 
-	file(): string { return String(this.ctx?.sessionManager?.getSessionFile?.() ?? ""); }
+	file(ctx = this.ctx): string { return String(ctx?.sessionManager?.getSessionFile?.() ?? ""); }
 
 	/** Stock restores the branch's mode. The hub supplies any launch override from its start specification. */
 	private async anchorThinking(ctx: Ctx, reason: unknown): Promise<void> {
@@ -255,7 +245,7 @@ export class Bridge {
 	}
 
 	private observeThinking(ctx: Ctx): void {
-		if (ctx.sessionManager.getSessionId() !== this.session || this.file() !== (ctx.sessionManager.getSessionFile() ?? "")) return;
+		if (ctx.sessionManager.getSessionId() !== this.session || this.file() !== this.file(ctx)) return;
 		const entry = lastThinking(ctx);
 		if (!entry || entry.id === this.thinkingStart) return;
 		const changed_auto = (entry.configured ?? entry.thinkingLevel) === "auto";
@@ -273,10 +263,9 @@ export class Bridge {
 	/** Idle, model, thinking and goal as OMP reports them now (HOST req. 94-95), and whether the
 	 * session's background work is still pending: OMP's `isIdle` is true while a turn only awaits
 	 * such work, which it resumes on its own, so the hub needs the fact to tell the two apart. */
-	facts(ctx: Ctx): Json {
+	facts(ctx: Ctx, model = this.liveModelFacts(ctx)): Json {
 		const goal = safe(() => ctx.sessionModes?.getState().goal);
-		return { idle: Boolean(safe(() => ctx?.isIdle?.())), async_pending: asyncPending(ctx),
-			...this.liveModelFacts(ctx), goal: goal && { status: goal.status, objective: goal.objective } };
+		return { idle: Boolean(safe(() => ctx?.isIdle?.())), async_pending: asyncPending(ctx), ...model, goal: goal && { status: goal.status, objective: goal.objective } };
 	}
 
 	async connect(): Promise<void> {
@@ -289,12 +278,11 @@ export class Bridge {
 		if (!wire || lost || this.shutting) { wire?.close(); return this.retry(); }
 		this.wire = wire; this.lastRx = Date.now();
 		const [cwd, agent, mode] = [this.ctx.cwd ?? "", this.ctx.agent?.kind ?? "main", this.ctx.mode ?? ""].map(String);
-		const change = this.switchTo, revision = this.revision;
-		const facts = { ...this.facts(this.ctx), fallback: this.fallbackTo };
+		const { switchTo: change, revision } = this, facts = { ...this.liveModelFacts(this.ctx), fallback: this.fallbackTo };
 		const hello = { ext: PROTOCOL, version: VERSION, token: this.token, key: this.key, session: this.session, file: this.file(), parent: this.parent,
 			continuation: continuing(change?.reason) ? change?.reason : undefined, hello_id: this.helloId ??= crypto.randomUUID(),
 			model_resolution_version: MODEL_RESOLUTION, model_change_proof: true, model_catalog: true, renamed_tools: true, memory_version: 1,
-			pid: process.pid, cwd, agent, mode, marker: marked(this.ctx), managed_superkit: this.deps.env.CATALY_MANAGED_SUPERKIT === "on", ...facts };
+			pid: process.pid, cwd, agent, mode, marker: marked(this.ctx), managed_superkit: this.deps.env.CATALY_MANAGED_SUPERKIT === "on", ...this.facts(this.ctx, facts) };
 		let answer = await this.request("bridge.hello", hello, TOOL_MS);
 		if (!answer || this.wire !== wire || revision !== this.revision) return this.retry();
 		this.token = undefined;
@@ -311,9 +299,9 @@ export class Bridge {
 		if (!this.wired) this.wire_up();
 		// OMP normally delays creating the file until the first reply. The hub needs the user entry even without a reply.
 		if (freshLane) try { await this.ctx.sessionManager.ensureOnDisk(); }
-		catch { safe(() => this.ctx.ui.notify("Cataly could not save the new work session before its first reply.", "warning")); }
+		catch { warn(this.ctx, "Cataly could not save the new work session before its first reply."); }
 		if (!this.wire) return this.retry();
-		this.connecting = this.warned = false; this.attempt = 0;
+		this.connecting = false; this.attempt = 0;
 		this.capabilities(); if (this.live === wire && revision === this.revision) this.status(answer.status as string | undefined);
 	}
 
@@ -354,18 +342,15 @@ export class Bridge {
 			const line = this.queue[0], count = this.dropped;
 			if (!write(line ?? this.eventLine("dropped", { count }))) return;
 			if (!line) this.dropped -= count;
-			else this.queued -= Buffer.byteLength(this.queue.shift()!);
+			else this.dequeue();
 		}
 		this.live = wire;
 	}
 
 	retry(): void {
 		this.wire?.close(); this.connecting = false; if (this.shutting || (this.wired && this.role === "none")) return;
-		if (!this.warned) {
-			this.warned = true; safe(() => this.ctx?.ui?.notify?.("Cataly hub not reachable; retrying.", "warning"));
-			this.status("Cataly offline");
-		}
 		const wait = (BACKOFF_S[this.attempt++] ?? BACKOFF_S.at(-1)!) * 1000;
+		if (this.attempt === 1) { warn(this.ctx, "Cataly hub not reachable; retrying."); this.status("Cataly offline"); }
 		this.timer(() => { if (!this.wired || this.role !== "none") void this.connect(); }, wait, false);
 	}
 
@@ -407,10 +392,10 @@ export class Bridge {
 		const wire = this.live, line = this.eventLine(kind, fields);
 		if (wire && wire.write(line) !== false && this.live === wire) return;
 		this.queue.push(line); this.queued += Buffer.byteLength(line);
-		while (this.queue.length > BUFFER_EVENTS || this.queued > BUFFER_BYTES) {
-			this.queued -= Buffer.byteLength(this.queue.shift()!); this.dropped++;
-		}
+		while (this.queue.length > BUFFER_EVENTS || this.queued > BUFFER_BYTES) this.dequeue(true);
 	}
+
+	private dequeue(dropped = false): void { this.queued -= Buffer.byteLength(this.queue.shift()!); if (dropped) this.dropped++; }
 
 	/** A request answered by the hub, or `undefined` on timeout or disconnect. An early hello's explicit error
 	 * is an empty role answer (inert), not an unreachable hub; other requests still fail closed on errors. */
@@ -445,9 +430,8 @@ export class Bridge {
 	}
 
 	timer(fn: () => void, ms: number, repeat: boolean): void {
-		const guarded = () => void safe(fn);
-		if (repeat) this.ctx?.setInterval?.(guarded, ms) ?? setInterval(guarded, ms);
-		else this.ctx?.setTimeout?.(guarded, ms) ?? setTimeout(guarded, ms);
+		const schedule = repeat ? "setInterval" : "setTimeout", guarded = () => void safe(fn);
+		this.ctx?.[schedule]?.(guarded, ms) ?? globalThis[schedule](guarded, ms);
 	}
 
 	status(text: string | undefined): void { safe(() => this.ctx?.ui?.setStatus?.("cataly", text || undefined)); }
@@ -464,33 +448,31 @@ export class Bridge {
 	}
 
 	private managedWorkflows(ctx: Ctx, packagePath: unknown): string[] | undefined {
-		if (typeof packagePath !== "string" || this.role !== "lane" || this.parent || ctx.mode !== "rpc" ||
-			this.deps.env.CATALY_MANAGED_SUPERKIT !== "on") return undefined;
+		if (typeof packagePath !== "string" || this.role !== "lane" || this.parent || ctx.mode !== "rpc" || this.deps.env.CATALY_MANAGED_SUPERKIT !== "on") return;
 		// `skills` is the effective readable registry, not the optionally visible /skill aliases.
 		// Older SDK contexts exposed only aliases; absence on those hosts cannot prove a skill.
-		const registry = (ctx as Ctx & { skills?: readonly { name: string; filePath: string }[] }).skills;
-		const commands = registry ? undefined : this.pi.getCommands();
+		const { skills } = ctx as Ctx & { skills?: readonly { name: string; filePath: string }[] }, commands = skills ? undefined : this.pi.getCommands();
 		const admitted = (name: string) => {
-			const file = registry ? registry.find(skill => skill.name === name)?.filePath :
-				commands?.find(cmd => cmd.source === "skill" && cmd.name === `skill:${name}`)?.path;
+			const file = skills?.find(skill => skill.name === name)?.filePath ?? commands?.find(cmd => cmd.source === "skill" && cmd.name === `skill:${name}`)?.path;
 			return Boolean(file && safe(() => realpathSync(file) === realpathSync(join(packagePath, "skills", name, "SKILL.md"))));
 		};
 		const workflows = ["super", "super-plan", "super-run", "super-research", "super-graph"].filter(admitted);
 		if (!this.keywordEnabled?.("enabled")) return workflows;
-		const active = new Set(this.pi.getActiveTools());
+		const active = this.pi.getActiveTools(), task = active.includes("task"), evaluate = active.includes("eval");
 		if (admitted("superstack") && !this.pi.getFlag("super-workflows-disabled")) workflows.push("superstack");
-		if (this.keywordEnabled("orchestrate") && active.has("task")) workflows.push("orchestrate");
-		if (this.keywordEnabled("workflow") && active.has("task") && active.has("eval")) workflows.push("workflowz");
-		if (this.keywordEnabled("jevify") && active.has("eval")) workflows.push("jevify");
+		if (task && this.keywordEnabled("orchestrate")) workflows.push("orchestrate");
+		if (task && evaluate && this.keywordEnabled("workflow")) workflows.push("workflowz");
+		if (evaluate && this.keywordEnabled("jevify")) workflows.push("jevify");
 		return workflows;
 	}
 
 	/** Reapply role visibility on every welcome or switch (EXT req. 17); register each tool only once. */
 	set_tools(answer: Json): void {
-		const pi = this.pi, tools = this.role !== "none" && Array.isArray(answer.tools) ? (answer.tools as Json[]).filter(def => def.name) : [];
-		const names = this.activeBridgeTools = new Set(tools.map(def => String(def.name)));
-		for (const def of tools) {
-			const name = String(def.name); if (this.registered.has(name)) continue;
+		const pi = this.pi, names = this.activeBridgeTools = new Set<string>();
+		for (const def of this.role !== "none" && Array.isArray(answer.tools) ? answer.tools as Json[] : []) {
+			if (!def.name) continue;
+			const name = String(def.name); names.add(name);
+			if (this.registered.has(name)) continue;
 			this.registered.add(name);
 			// The hub sets each tool's answer deadline (a lane report reads evidence files), and longer ones per op (an answer
 			// waits for its post).
@@ -524,12 +506,12 @@ export class Bridge {
 		pi.on("tool_execution_end", (e, ctx) => this.toolEvent("tool_execution_end", e, ctx, e.result, Boolean(e.isError)));
 		pi.on("tool_execution_update", (e, ctx) => this.toolEvent("tool_job_end", e, ctx, e.partialResult));
 		// The main agent's events the hub follows, each with the fields it reads; payloads differ across OMP versions.
-		const dialog = (e: Json) => ({ call: e.toolCallId ?? e.reviewId, tool: e.toolName, choice: e.choice });
 		const on = pi.on as unknown as (event: string, handler: (e: Json, ctx: Ctx) => unknown) => void;
 		const forward = (kind: string, fields?: (e: Json) => Json) => on(kind, (e, ctx) => this.main(ctx) && this.event(kind, fields?.(e)));
 		for (const kind of ["agent_start", "turn_end", "session_compact", ...(this.tern ? ["session_clear"] : [])]) forward(kind);
 		forward("agent_end", e => ({ will_continue: e.willContinue ?? e.yielded, awaiting: e.awaitingAsyncWork }));
 		forward("goal_updated", e => ({ status: (e.goal as Json)?.status ?? e.status, objective: (e.goal as Json)?.objective ?? e.objective }));
+		const dialog = (e: Json) => ({ call: e.toolCallId ?? e.reviewId, tool: e.toolName, choice: e.choice });
 		for (const kind of ["tool_approval_requested", "tool_approval_resolved", "plan_review_requested", "plan_review_resolved"]) forward(kind, dialog);
 	}
 
@@ -547,10 +529,7 @@ export class Bridge {
 	 * applied, else marked changing until its after-event or 10 s, when the current session is reported. */
 	private guard = (_e: unknown, ctx: Ctx): Json | undefined => {
 		if (!this.main(ctx)) return;
-		if (this.applying > 0) {
-			safe(() => ctx?.ui?.notify?.("Cataly is applying a remote command; switch again in a moment.", "warning"));
-			return { cancel: true };
-		}
+		if (this.applying > 0) { warn(ctx, "Cataly is applying a remote command; switch again in a moment."); return { cancel: true }; }
 		this.observeThinking(ctx); // Retain the latest change before a fork can drop its journal entry.
 		const mark = (this.changing = Date.now());
 		this.timer(() => this.changing === mark && this.transition("session_current", undefined, ctx), CHANGE_MS, false);
@@ -615,8 +594,7 @@ export class Bridge {
 	/** Deliver (EXT req. 25, 29): a custom message carrying the delivery ID (wake), or a steer of
 	 * the running turn; a repeated ID returns the first outcome without calling OMP again. */
 	async deliver(c: Json, idle: boolean): Promise<Json> {
-		const id = String(c.id ?? ""), text = String(c.text ?? "");
-		const key = `${c.mode}\n${text}`, seen = this.delivered.get(id);
+		const id = String(c.id ?? ""), text = String(c.text ?? ""), key = `${c.mode}\n${text}`, seen = this.delivered.get(id);
 		if (seen) return seen.key === key ? seen.out : { refused: "this delivery ID came with other text" };
 		const out = c.mode === "steer" && idle ? { refused: "no running turn to steer" } : { sent: true };
 		if (c.mode !== "steer") await this.pi.sendMessage({ customType: DELIVERY, content: text, display: true, details: { delivery: id } }, { triggerTurn: true, deliverAs: "followUp" });
@@ -632,16 +610,14 @@ export class Bridge {
 		if (!this.main(ctx) || typeof ask !== "function") return;
 		const call = String(e.toolCallId ?? "");
 		if (!(await this.request("bridge.form", { session: this.session, call, input: e.input }, TOOL_MS))?.mirrored) return;
-		const local = new AbortController(), forms = Promise.withResolvers<unknown>();
-		this.forms.set(call, forms.resolve);
-		const remote = forms.promise.then(answer => ({ by: "Discord", answer }));
-		const here = Promise.resolve(safe(() => ask.call(ctx.ui, (e.input as Json)?.questions as ExtensionAskDialogQuestion[], { signal: local.signal })))
-			.catch(() => undefined).then(answer => ({ by: "the terminal", answer }));
-		const won = await Promise.race([here, remote]);
+		const local = new AbortController(), { promise, resolve } = Promise.withResolvers<unknown>();
+		this.forms.set(call, resolve);
+		const here = Promise.resolve(safe(() => ask.call(ctx.ui, (e.input as Json)?.questions as ExtensionAskDialogQuestion[], { signal: local.signal })));
+		const { by, answer } = await Promise.race([here.catch(() => undefined).then(answer => ({ by: "the terminal", answer })),
+			promise.then(answer => ({ by: "Discord", answer }))]);
 		this.forms.delete(call); local.abort();
-		this.event("form_closed", { call, by: won.by });
-		return { block: true, reason: won.answer === undefined ? "The user dismissed the question."
-			: `The user answered (at ${won.by}): ${JSON.stringify(won.answer)}` };
+		this.event("form_closed", { call, by });
+		return { block: true, reason: answer === undefined ? "The user dismissed the question." : `The user answered (at ${by}): ${JSON.stringify(answer)}` };
 	}
 
 	/** OMP approves tools. Only forms and possible reset spends need the hub; Rust alone decides on a spend. */
@@ -655,10 +631,7 @@ export class Bridge {
 
 	/** The hub, not the OMP mode or the selector spelling, decides which readbacks can be reused. */
 	private rememberPin(answer: Json, facts?: Json): void {
-		this.localPin = undefined;
-		if (answer.local_pin !== true || this.tern || !facts?.model) return;
-		const { model, upstream, thinking, thinking_journal, fallback } = facts;
-		this.localPin = { facts: { model, upstream, thinking, thinking_journal, fallback }, file: this.sessionFile };
+		this.localPin = answer.local_pin === true && !this.tern && facts?.model ? { facts, file: this.sessionFile } : undefined;
 	}
 
 	/** EXT req. 38-39: an unchanged ordinary headless pin needs no connection. Any change
@@ -666,8 +639,7 @@ export class Bridge {
 	async barrier(ctx: Ctx): Promise<void> {
 		if (!this.pin || ctx?.agent?.kind === "sub") return;
 		if (this.localPin && !this.switchTo && !this.changing && !this.shutting) {
-			const { facts } = this.localPin, live = this.liveModelFacts(ctx);
-			const file = ctx.sessionManager.getSessionFile() ?? "";
+			const { facts } = this.localPin, live = this.liveModelFacts(ctx), file = this.file(ctx);
 			if (ctx.sessionManager.getSessionId() === this.session && (this.localPin.file ||= file) === file &&
 				facts.model === live.model && facts.upstream === live.upstream && facts.thinking === live.thinking &&
 				facts.thinking_journal === live.thinking_journal && facts.fallback === this.fallbackTo) return;
@@ -676,7 +648,7 @@ export class Bridge {
 		let sent: Json | undefined;
 		const { answer, offline } = await this.verdict("bridge.model", () => sent = { ...this.liveModelFacts(ctx), fallback: this.fallbackTo });
 		if (answer?.allow) return this.rememberPin(answer, sent);
-		if (offline) safe(() => ctx?.ui?.notify?.(`Turn stopped: ${offline}.`, "warning"));
+		if (offline) warn(ctx, `Turn stopped: ${offline}.`);
 		safe(() => ctx?.abort?.());
 	}
 
@@ -684,8 +656,7 @@ export class Bridge {
 	 * agent, a subagent bridge's (it has a parent) to that subagent. */
 	guide(e: BeforeAgentStartEvent, ctx: Ctx): BeforeAgentStartEventResult | undefined {
 		const prompt: unknown = e.systemPrompt, own = this.parent ? this.role !== "none" && ctx?.agent?.kind === "sub" : this.main(ctx);
-		if (!own || !this.guidance || !Array.isArray(prompt) || prompt.includes(this.guidance)) return;
-		return prompt.every(b => typeof b === "string") ? { systemPrompt: [...prompt, this.guidance] } : undefined;
+		if (own && this.guidance && Array.isArray(prompt) && !prompt.includes(this.guidance) && prompt.every(b => typeof b === "string")) return { systemPrompt: [...prompt, this.guidance] };
 	}
 
 	/** Messages, with the delivery ID of a delivered custom message as its receipt (EXT req. 27). */
@@ -696,19 +667,17 @@ export class Bridge {
 		const stop = m.stopReason as string | undefined, delivery = (m.details as Json | undefined)?.delivery;
 		const parts = Array.isArray(content) ? content as Json[] : [], nonblank = /[^\p{White_Space}]/u;
 		// A tool call or the first nonblank answer can occur beyond the visible prefix.
-		const final_answer = role !== "assistant" ? undefined : stop === "stop" && (typeof content === "string"
-			? nonblank.test(content)
+		const final_answer = role !== "assistant" ? undefined : stop === "stop" && (typeof content === "string" ? nonblank.test(content)
 			: !parts.some(b => b?.type === "toolCall" || b?.type === "tool_use" || b?.type === "toolUse")
 				&& parts.some(b => b?.type === "text" && b.phase !== "commentary" && typeof b.text === "string" && nonblank.test(b.text)));
 		// Keep one unit beyond the cut, charging one newline between blocks. Only answers omit leading empty blocks.
-		let room = TEXT_CUT + 1, first: string | undefined, blocks: string[] | undefined;
+		let prefix = typeof content === "string" ? content : undefined;
 		for (const b of parts) {
-			if (b?.type !== "text" || typeof b.text !== "string" || (final_answer && (b.phase === "commentary" || (!b.text && !first)))) continue;
-			if (first === undefined) first = b.text;
-			else (blocks ??= [first]).push(b.text.length > room ? b.text.slice(0, room) : b.text);
-			if ((room -= b.text.length + 1) < 0) break;
+			if (b?.type !== "text" || typeof b.text !== "string" || (final_answer && (b.phase === "commentary" || (!b.text && !prefix)))) continue;
+			prefix = prefix === undefined ? b.text : `${prefix}\n${b.text.slice(0, TEXT_CUT - prefix.length)}`;
+			if (prefix.length > TEXT_CUT) break;
 		}
-		const prefix = typeof content === "string" ? content : blocks?.join("\n") ?? first ?? "";
+		prefix ??= "";
 		// Each UTF-16 unit costs at most three UTF-8 bytes. Only longer previews need a scalar-safe cut.
 		// The encoder's scratch bytes are never read; only its count of whole input units is used.
 		const read = prefix.length * 3 <= TEXT_CUT ? prefix.length

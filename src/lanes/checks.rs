@@ -151,7 +151,6 @@ enum Verdict {
     Passed,
     Failed,
     Unverified,
-    Owner,
 }
 
 async fn command_check(
@@ -265,6 +264,28 @@ fn stored_file(value: &Value) -> Option<StoredFile> {
     )
 }
 
+fn owner(text: &str) -> Outcome {
+    Outcome {
+        signal: "owner confirmation".into(),
+        pass: false,
+        detail: excerpt(text),
+        owner: true,
+        command_failed: false,
+    }
+}
+
+/// A busy session cannot run commands, but its owner requirements are already known.
+pub(super) fn owner_requirement(signal: &Signal) -> Option<Outcome> {
+    match signal {
+        Signal::Owner { text } => Some(owner(text)),
+        Signal::Unavailable(value) => match stored_file(value) {
+            Some(StoredFile::Owner(text)) => Some(owner(&text)),
+            _ => None,
+        },
+        Signal::Command { .. } => None,
+    }
+}
+
 /// A local path as 0.2.10's `file` check read it: `~/` from the hub's home, else from `cwd`.
 fn resolve(path: &str, cwd: &Path) -> std::path::PathBuf {
     match path.strip_prefix("~/") {
@@ -308,7 +329,7 @@ pub(super) async fn run_all(
                 .await;
                 (label, verdict, detail)
             }
-            Signal::Owner { text } => ("owner confirmation".into(), Verdict::Owner, text.clone()),
+            Signal::Owner { text } => return owner(text),
             Signal::Unavailable(value) => match stored_file(value) {
                 Some(StoredFile::Exists(path)) => {
                     let target = match place {
@@ -321,7 +342,7 @@ pub(super) async fn run_all(
                             .await;
                     (format!("file {path}"), verdict, detail)
                 }
-                Some(StoredFile::Owner(text)) => ("owner confirmation".into(), Verdict::Owner, text),
+                Some(StoredFile::Owner(text)) => return owner(&text),
                 None => (
                     "stored check".into(),
                     Verdict::Unverified,
@@ -340,7 +361,7 @@ pub(super) async fn run_all(
             signal: excerpt(&label),
             pass: verdict == Verdict::Passed,
             detail: excerpt(&detail),
-            owner: verdict == Verdict::Owner,
+            owner: false,
             command_failed: verdict == Verdict::Failed && matches!(signal, Signal::Command { .. }),
         }
     });

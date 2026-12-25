@@ -290,11 +290,10 @@ impl<R: Runtime> Lanes<R> {
         Ok(accepted.into())
     }
 
-    pub(super) async fn proof_results(&self, rec: &Record) -> Vec<Outcome> {
-        if let Err(why) = self.verify_empty_workspace(rec).await {
-            return vec![failure("empty workspace", &why)];
-        }
-        self.read_checks(rec).await
+    pub(super) async fn workspace_proof(&self, rec: &Record) -> Result<(), Outcome> {
+        self.verify_empty_workspace(rec)
+            .await
+            .map_err(|why| failure("empty workspace", &why))
     }
 
     pub(super) async fn ready_to_close(&self, rec: &Record) -> bool {
@@ -420,7 +419,10 @@ impl<R: Runtime> Lanes<R> {
                     self.save(&rec, Some(rev), None).await?;
                 }
                 drop(turn);
-                let results = self.proof_results(&rec).await;
+                let results = match self.workspace_proof(&rec).await {
+                    Ok(()) => self.read_checks(&rec).await,
+                    Err(failure) => vec![failure],
+                };
                 let Some(current) = self.submission_turn(key, rec.submissions.last()).await? else {
                     return Ok(());
                 };
