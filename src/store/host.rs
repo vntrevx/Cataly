@@ -1500,7 +1500,10 @@ mod tests {
         let reads = Reads(db);
         assert_eq!(reads.inbox_row(4)?.unwrap().state, "failed");
         assert_eq!(reads.inbox_row(5)?.unwrap().state, "pending");
-        assert_eq!(reads.inbox_open(LEAD)?.len() as i64, INBOX_CAP + 2);
+        assert_eq!(
+            reads.inbox_open(LEAD)?.len(),
+            usize::try_from(INBOX_CAP + 2).unwrap()
+        );
         Ok(())
     }
 

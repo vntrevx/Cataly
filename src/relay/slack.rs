@@ -1650,14 +1650,18 @@ mod tests {
         }
     }
 
+    fn slash_envelope(command: &str, trigger: &str, text: &str) -> Value {
+        json!({
+            "type": "slash_commands", "accepts_response_payload": true, "envelope_id": "original",
+            "payload": {"team_id": "T0TEAM", "channel_id": "C1", "user_id": "U0OWNER",
+                "command": command, "trigger_id": trigger, "text": text}
+        })
+    }
+
     #[tokio::test]
     async fn only_first_owner_slash_delivery_can_defer_a_usage_spend() {
         let (socket, writer, _dir) = socket(Base::parse("http://127.0.0.1:9").unwrap());
-        let envelope = json!({
-            "type": "slash_commands", "accepts_response_payload": true, "envelope_id": "original",
-            "payload": {"team_id": "T0TEAM", "channel_id": "C1", "user_id": "U0OWNER",
-                "command": "/usage-reset", "trigger_id": "stable.1.hash", "text": "openai-codex/2 1"}
-        });
+        let envelope = slash_envelope("/usage-reset", "stable.1.hash", "openai-codex/2 1");
         let admitted = socket.slash_command(&envelope, 123).await.unwrap().unwrap();
         assert!(
             matches!(admitted, Admission::Reset { command, channel, trigger, received_ms: 123 }
@@ -1711,11 +1715,7 @@ mod tests {
                 .unwrap(),
             crate::store::lead::LeadDone::Done
         );
-        let mut envelope = json!({
-            "type": "slash_commands", "accepts_response_payload": true, "envelope_id": "original",
-            "payload": {"team_id": "T0TEAM", "channel_id": "C1", "user_id": "U0OWNER",
-                "command": "/superkit", "trigger_id": "superseded.1.hash", "text": "off"}
-        });
+        let mut envelope = slash_envelope("/superkit", "superseded.1.hash", "off");
         let Admission::Ack(Some(original)) = socket
             .slash_command(&envelope, newer - 1)
             .await
