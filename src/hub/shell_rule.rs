@@ -374,63 +374,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rule_zero_ignores_order_and_follows_indirection() {
-        for cmd in [
-            "omp usage reset",
-            "omp usage --json reset",
-            "omp usage -p anthropic reset",
-            "omp config set claudeResets.autoRedeem5h yes",
-            "x; /usr/bin/omp usage reset",
-            "o=omp; $o usage reset",
-            "o=om; ${o}p usage reset",
-            "$TOOL usage reset",
-            "env FOO=1 omp usage reset",
-            "sudo omp usage reset",
-            "echo x | xargs omp usage reset",
-            "sh -c 'omp usage reset'",
-            "env bash -c 'omp usage reset'",
-            "eval 'omp usage reset'",
-            "ssh box 'omp usage reset'",
-            "ssh box omp usage reset",
-            "echo \"$(omp usage reset)\"",
-            "if true; then omp usage reset; fi",
-            "while ! omp usage reset; do :; done",
-            "o\\mp usage reset",
-            "x=1 /opt/bin/omp usage reset",
-            // A leading redirection, with or without a descriptor number, runs what follows.
-            "2>/dev/null omp usage reset",
-            "2>&1 omp usage reset",
-            ">&2 omp usage reset",
-            "x; 2> err omp usage reset",
-            // A substitution in double quotes runs, also inside a quoted command line.
-            "echo \"`omp usage reset`\"",
-            "echo \"a $(omp usage reset) b\"",
-            "sh -c \"echo \\`omp usage reset\\`\"",
-            "sh -c 'echo \"$(omp usage reset)\"'",
-            // A quote character before a substitution in the same word hides nothing.
-            "echo \"Don't run $(omp usage reset)\"",
-            "git commit -m \"it's done: $(omp usage reset)\"",
-            "echo \"it's `omp usage reset`\"",
-            "echo \"$(true) don't $(omp usage reset)\"",
-            "eval \"echo '$(omp usage reset)'\"",
-            "echo \"'$(omp usage reset)'\"",
-            "echo \"${x:-it's} $(omp usage reset)\"",
-            // A value set aside for later runs where the variable is used.
-            "x='$(omp usage reset)'; eval \"$x\"",
-            "x='echo $(omp usage reset)'; sh -c \"$x\"",
-            "x='a $(omp usage reset)'; eval $x",
-            "export x='$(omp usage reset)'; eval \"$x\"",
-            // A here-document, `$'…'` or a quote left open is read as written, its quotes perhaps
-            // literal.
-            "cat <<EOF\nit's\n$(omp usage reset)\nEOF",
-            "sh <<EOF\necho it's $(omp usage reset)\nEOF",
-            "cat <<X\n\"'\"'$(omp usage reset)'\"'\"\nX",
-            "echo $'\\'' $(omp usage reset)",
-            // A substitution inside an unquoted `${…}` runs.
-            "echo ${x:-$(omp usage reset)}",
-        ] {
-            assert!(rule_zero(cmd), "{cmd}");
+    fn rule_zero_refuses_shared_reset_cases() {
+        // The extension must forward every refusal here, even when the arguments are assembled.
+        let cases: HashMap<&str, Vec<String>> =
+            serde_json::from_str(include_str!("../../extension/reset-cases.json"))
+                .expect("shared reset cases");
+        for (group, commands) in cases {
+            for cmd in commands {
+                assert!(rule_zero(&cmd), "{group}: {cmd}");
+            }
         }
+    }
+
+    #[test]
+    fn rule_zero_allows_unrelated_commands_and_literal_examples() {
         // The `cataly` CLI is the roles' business (DESIGN 8), and words that only name a command
         // are text: rule 0 refused all of these before 0.2.9.
         for cmd in [
@@ -459,55 +416,9 @@ mod tests {
             "cargo test 2>&1 | tail -5",
             "echo ${x:-$(date)} \"it's $(date)\"",
             "cat <<EOF\nit's\n$(date)\nEOF",
-        ] {
-            assert!(!rule_zero(cmd), "{cmd}");
-        }
-    }
-
-    #[test]
-    fn every_runner_in_front_of_a_spend_is_refused() {
-        for prefix in [
-            "env",
-            "sudo",
-            "xargs",
-            "timeout 5",
-            "nohup",
-            "nice -n 5",
-            "exec",
-            "command",
-            "time",
-            "stdbuf -oL",
-            "setsid",
-            "ssh box",
-        ] {
-            let cmd = format!("{prefix} omp usage reset");
-            assert!(rule_zero(&cmd), "{cmd}");
-        }
-        for cmd in ["find . -name x", "watch -n1 ls", "timeout 5 cargo test"] {
-            assert!(!rule_zero(cmd), "{cmd}");
-        }
-    }
-
-    #[test]
-    fn rule_zero_reads_env_split_strings_and_find_actions() {
-        for cmd in [
-            "doas omp usage reset",
-            "env -S 'omp usage reset'",
-            "env -S'omp usage reset'",
-            "env -iS 'omp usage reset'",
-            "env --split-string='omp usage reset'",
-            "env -u HOME -S 'omp usage' reset",
-            "sudo env -S 'omp usage reset'",
-            "find . -exec omp usage reset \\;",
-            "find . -execdir omp usage reset {} +",
-            "find . -ok omp usage reset ';'",
-            "find . -name x -okdir sudo omp usage reset \\;",
-            "find . -exec sh -c 'omp usage reset' \\;",
-            "nice find . -exec omp usage reset \\;",
-        ] {
-            assert!(rule_zero(cmd), "{cmd}");
-        }
-        for cmd in [
+            "find . -name x",
+            "watch -n1 ls",
+            "timeout 5 cargo test",
             "doas ls",
             "env -S 'cargo test' --quiet",
             "env -u HOME ls",

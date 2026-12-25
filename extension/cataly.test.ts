@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bridge, type Bridge, type Deps, socketPath, type Wire } from "./cataly";
 import { ctxOf, fakePi, laneCtx, laneHub } from "./fakes";
+import resetCases from "./reset-cases.json";
 
 // Switches with a saved branch use OMP's real journal reader even with a fake hub. Load it
 // before any test starts so the cold dependency load on Windows isn't part of a test deadline.
@@ -388,7 +389,8 @@ test.each(["session_switch", "session_branch", "session_tree"])("a switch replac
 	await pi.emit(event, { reason: "resume" }, ctx);
 	await b.toolsActive;
 	expect(pi.active()).toEqual(["read", "bash"]);
-	expect([b.role, b.key, b.guidance, b.shell, b.wire]).toEqual(["none", undefined, "", false, undefined]);
+	expect([b.role, b.key, b.guidance, b.wire]).toEqual(["none", undefined, "", undefined]);
+	expect(await pi.emit("tool_call", { toolName: "bash", toolCallId: "inert", input: { command: "omp usage reset" } }, ctx)).toBeUndefined();
 	expect(closed).toBe(1);
 	expect(retries).toBe(0);
 	expect(await pi.emit("before_agent_start", { systemPrompt: ["BASE"] }, ctx)).toBeUndefined();
@@ -733,16 +735,10 @@ test("only plausible reset spends reach rule 0, with the original command intact
 	const pi = fakePi(), sent: { method: string; params: unknown }[] = [], ctx = ctxOf(pi);
 	bridge(pi, { env: { CATALY_LAUNCH: "lane-token" }, connect: laneHub(sent, {}), uid: () => 1 });
 	await pi.emit("session_start", {}, ctx);
-	const commands = [
-		"omp usage reset", "omp reset --json usage", "omp config set claudeResets.autoRedeem5h yes",
-		"ssh box 'omp set XRESETS config'", "env -S'omp usage reset'", "find . -exec omp usage reset \\;",
-		"o=om; ${o}p usage reset", '"$TOOL" usage reset', "o\\mp u'sage' re\\set",
-		"sudo env bash -c 'omp usage --json reset'", "echo \"$(omp usage reset)\"",
-		"grep x file && /usr/bin/omp usage reset", "cat <<EOF\nit's\n$(omp usage reset)\nEOF",
-	];
+	const commands = Object.values(resetCases).flat();
 	for (const [i, command] of commands.entries()) {
 		const denied = await pi.emit("tool_call", { toolName: "bash", toolCallId: `c${i}`, input: { command } }, ctx);
-		expect(denied).toEqual({ block: true, reason: "No command ran: built-in shell rule 0 blocks saved resets" });
+		expect(denied, command).toEqual({ block: true, reason: "No command ran: built-in shell rule 0 blocks saved resets" });
 	}
 	expect(sent.filter(m => m.method === "bridge.shell").map(m => m.params)).toEqual(commands.map((command, i) =>
 		({ session: "s1", agent: "a1", call: `c${i}`, tool: "bash", command })));

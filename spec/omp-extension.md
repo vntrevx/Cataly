@@ -127,8 +127,9 @@ logic can move to Rust, leaving the extension as a forwarder.
    connect timeout 1 s) and sends a hello: protocol version, OMP version, launch token if any, session ID, session
    file path, process ID, working directory, agent kind, and run mode (interactive or rpc).
 4. The daemon answers with a role (lead, lane, or none), the lane key if any, the guidance text (EXT-12), the
-   pinned model if any (EXT-14), whether shell rules apply (EXT-31), and the tools to show. "None" makes the
-   extension inert for that session: it closes the connection and behaves as in requirement 1.
+   pinned model if any (EXT-14), and the tools to show. The `shell` flag remains for older bridges. The reset
+   check applies to both roles. "None" makes the extension inert for that session: it closes the connection
+   and behaves as in requirement 1.
 5. A launch token is valid for one hello identity only: the session ID and a random hello ID private to the
    extension instance, never inherited with the launch environment. Until the reply is acknowledged by a subsequent
    bridge request, that identity may retry the hello within the token's original lifetime. A nested OMP run that

@@ -157,22 +157,6 @@ function upstreamOf(model: Model | undefined): string | undefined {
 
 const lastThinking = (ctx: Ctx) => safe(() => ctx.sessionManager.getEntries().findLast(entry => entry.type === "thinking_level_change"));
 
-/** Cheap shortlist only. Leave quoting, runners, variable resolution and the decision to Rust's rule 0. */
-function resetCandidate(command: string): boolean {
-	// A literal reset, or a possible quote/escape inside it. Don't copy ordinary commands.
-	if (!/reset|[rset]['"\\]/i.test(command)) return false;
-	const text = command.replace(/\\\r?\n|['"\\]/g, "");
-	const exe = /(?:\bomp|-\w*Somp|\$(?:\w+|\{\w+\}\w*))\s/.exec(text);
-	if (!exe) return false;
-	const args = text.slice(exe.index + exe[0].length);
-	if (!(/\busage\b/.test(args) && /\breset\b/.test(args) ||
-		/resets/i.test(args) && /\bconfig\b/.test(args) && /\bset\b/.test(args))) return false;
-	// Searching, printing or writing examples is not execution. Chains and substitutions still need a verdict.
-	if (/^\s*(?:[ef]?grep|rg|git|echo|printf|cat|tee)\s/.test(text) && !/[;&|(`]/.test(text))
-		return text.includes("\n") && !/^[^\n]*<<-?[ \t]*(\w+)\b[^\n]*\n[\s\S]*\n\t*\1\s*$/.test(text);
-	return true;
-}
-
 /** Agent registry IDs of this realm's accepted sessions and subagents, with the session the hub knows. */
 const owners = new Map<string, string>();
 
@@ -184,7 +168,7 @@ export class Bridge {
 	wire: Wire | undefined; private live: Wire | undefined; connecting = false; shutting = false; lastRx = 0; attempt = 0;
 	pending = new Map<number, (v: Json | undefined, refused?: boolean) => void>();
 	next = 1; seq = 0; queue: string[] = []; queued = 0; dropped = 0;
-	warned = false; lastAnswer = false; shell = false; fallbackTo = "";
+	warned = false; lastAnswer = false; fallbackTo = "";
 	jobs = new Set<string>(); pin: string | undefined;
 	// Terminal sessions (DESIGN 4.3): change mark, commands applying, order, delivery outcomes, open forms.
 	tern = false; changing = 0; applying = 0; chain = Promise.resolve(); private activeTurn?: string;
@@ -229,7 +213,7 @@ export class Bridge {
 			const header = this.token ? safe(() => ctx.sessionManager.getHeader()?.parentSession) : undefined;
 			[this.parent, this.token] = [owners.get(String(ctx.agent.parentId)) ?? header ?? "", undefined];
 			if (!this.parent) return;
-			this.pi.on("tool_call", (e, c) => this.checkReset(e, c));
+			this.pi.on("tool_call", this.toolCall);
 		} else if (!this.token && !marked(ctx)) return;
 		[this.ctx, this.session, this.sessionFile] = [ctx, id, file];
 		if (!sub && ctx.mode === "rpc" && this.deps.env.CATALY_MANAGED_SUPERKIT === "on") this.keywordEnabled = await keywordSettings(ctx);
@@ -317,7 +301,6 @@ export class Bridge {
 		if (typeof answer.key === "string") this.key = answer.key;
 		if (typeof answer.guidance === "string") this.guidance = answer.guidance;
 		if ("pin" in answer || this.role !== "lane") this.pin = typeof answer.pin === "string" ? answer.pin : undefined;
-		if (answer.shell !== undefined) this.shell = Boolean(answer.shell);
 		if (typeof answer.tern === "boolean") this.tern = answer.tern;
 		if (Array.isArray(answer.tools) || this.role !== previousRole) this.set_tools(answer);
 		// The authenticated hub supplies a machine-local path only for enrolled sessions.
@@ -334,7 +317,7 @@ export class Bridge {
 			else if (wire === this.wire) this.live = wire;
 			return;
 		}
-		[this.switchTo, this.key, this.guidance, this.pin, this.shell, this.tern] = [undefined, undefined, "", undefined, false, false];
+		[this.switchTo, this.key, this.guidance, this.pin, this.tern] = [undefined, undefined, "", undefined, false];
 		this.queue.length = this.queued = this.dropped = 0;
 		owners.delete(agent); this.closed(); wire?.close(); this.status(undefined);
 	}
@@ -503,9 +486,8 @@ export class Bridge {
 		this.wired = true; const pi = this.pi;
 		this.timer(() => this.capabilities(true), HEARTBEAT_MS, true);
 		pi.on("before_agent_start", async (e, ctx) => (await this.barrier(ctx), this.guide(e, ctx)));
-		// Lane and terminal hooks, added only once the hub said they apply (EXT req. 1, 32, 34, 38, 42).
-		if ((this.shell || this.tern) && !this.parent)
-			pi.on("tool_call", (e, ctx) => (this.tern && e.toolName === "ask" ? this.form(e, ctx) : this.shell ? this.checkReset(e, ctx) : undefined));
+		// A subagent already installed this hook before its first hello.
+		if (!this.parent) pi.on("tool_call", this.toolCall);
 		if (this.tern) [pi.on("session_before_switch", this.guard), pi.on("session_before_branch", this.guard), pi.on("session_before_tree", this.guard)];
 		pi.on("retry_fallback_applied", e => void (this.fallbackTo = e.to));
 		pi.on("session_stop", (_e, ctx) => this.stop(ctx));
@@ -638,18 +620,20 @@ export class Bridge {
 			: `The user answered (at ${won.by}): ${JSON.stringify(won.answer)}` };
 	}
 
-	/** OMP owns shell and spawn approvals. Only a possible saved-reset spend needs a hub answer. */
-	private checkReset(e: ToolCallEvent, ctx: Ctx): Promise<ToolCallEventResult | undefined> | undefined {
-		if (e.toolName !== "bash") return;
-		const command = (e.input as Json | undefined)?.command;
-		if (typeof command !== "string" || !resetCandidate(command)) return;
-		return this.verdict("bridge.shell", () => ({ agent: ctx?.agent?.id, call: e.toolCallId, tool: "bash", command }))
-			.then(({ answer, offline }) => {
-				if (answer?.allow) return;
-				const silent = `No command ran: ${offline ?? "Cataly did not answer within 2 s"}. Report a blocker (kind waiting).`;
-				return { block: true, reason: String(answer?.reason || silent) };
-			});
-	}
+	/** OMP approves tools. Only forms and possible reset spends need the hub; Rust alone decides on a spend. */
+	private toolCall = (e: ToolCallEvent, ctx: Ctx) => {
+		if (this.tern && e.toolName === "ask") return this.form(e, ctx);
+		const command = e.toolName === "bash" && (this.parent || this.role !== "none") && (e.input as Json)?.command;
+		if (typeof command !== "string" || !/reset|[rset]['"\\]|\$/i.test(command)) return;
+		if (/^\s*(?:[ef]?grep|rg|git|echo|printf|cat|tee)\s/.test(command) && !/[;&|(`\n]/.test(command)) return;
+		if (/^\s*(?:cat|tee)\s+<<-?[ \t]*(['"])(\w+)\1[^\n;&|(`]*\n[\s\S]*\n\t*\2\s*$/.test(command)) return;
+		const text = command.replace(/\\\r?\n|['"\\]/g, "");
+		// Assigned fragments may assemble a word that is never present literally. Forward the original, not a reconstruction.
+		const joined = text.includes("=") && /\w\$|\$\{\w+\}[\w$]/.test(text);
+		if (!joined && !(/omp|\$/.test(text) && /reset/i.test(text) && (/\busage\b/.test(text) || /\bconfig\b/.test(text) && /\bset\b/.test(text)))) return;
+		return this.verdict("bridge.shell", () => ({ agent: ctx?.agent?.id, call: e.toolCallId, tool: "bash", command })).then(({ answer, offline }) =>
+			answer?.allow ? undefined : { block: true, reason: String(answer?.reason || `No command ran: ${offline ?? "Cataly did not answer within 2 s"}. Report a blocker (kind waiting).`) });
+	};
 
 	/** Model barrier (EXT req. 38-39): the hub judges what OMP runs; a hold or no answer aborts. */
 	async barrier(ctx: Ctx): Promise<void> {
