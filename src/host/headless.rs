@@ -1092,7 +1092,7 @@ fn is_usage_limit(code: Option<&str>, message: Option<&str>) -> bool {
                 (?:\s+(?:has\s+been|have\s+been|is|are))?[\s_-]+(?:reached|exceeded|exhausted)\b
               | (?:you(?:['’]ve|\s+have)?\s+)?(?:hit|reached|exceeded|exhausted)\s+
                 (?:your|the)\s+(?:(?:current|plan|weekly|monthly)\s+)?
-                (?:usage[\s-]limit|quota|allowance|credits)\b
+                (?:(?:chatgpt\s+)?usage[\s-]limit|quota|allowance|credits)\b
               | insufficient[\s_]+(?:quota|credits)\b
               | (?:your\s+)?credit\s+balance\s+is\s+too\s+low\b
               | usage[\s_-]limit\s*(?:$|[.!?:"])
@@ -1106,6 +1106,7 @@ fn is_usage_limit(code: Option<&str>, message: Option<&str>) -> bool {
             "usage_limit"
                 | "usage_limit_reached"
                 | "usage_limit_exceeded"
+                | "usage_not_included"
                 | "quota_exceeded"
                 | "quota_exhausted"
                 | "insufficient_quota"
@@ -4793,6 +4794,7 @@ mod tests {
             "Quota exhausted",
             "You've exceeded your current quota, please check your plan.",
             "You have hit your usage limit for this plan",
+            "You have hit your ChatGPT usage limit",
             "Your allowance has been exhausted",
             "Insufficient credits",
             r#"429 {"error":{"code":"usage_limit_reached"}}"#,
@@ -4829,31 +4831,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn provider_quota_code_without_quota_words_still_blocks_until_completion() {
+    async fn provider_quota_blocks_once_until_completion_with_or_without_a_code() {
         let fake = Fake::start();
         let session = started(&fake).await;
-        let mut events = session.subscribe();
-        for _ in 0..2 {
-            session.inner.on_frame(json!({"type":"prompt_result", "status":"error", "agentInvoked":true,
-                "sessionSettled":true, "error":{"code":"insufficient_quota", "message":"Not available", "retryable":false}})).await;
-        }
-        assert_eq!(
-            session.snapshot().quota_blocked.as_deref(),
-            Some("Not available")
-        );
-        session
-            .inner
-            .on_frame(json!({"type":"prompt_result", "status":"completed",
-            "agentInvoked":true, "sessionSettled":true}))
-            .await;
-        assert!(session.snapshot().quota_blocked.is_none());
-        let mut blocked = 0;
-        while let Ok((_, event)) = events.try_recv() {
-            if matches!(event, SessionEvent::QuotaBlocked { .. }) {
-                blocked += 1;
+        for error in [
+            json!({"code":"insufficient_quota", "message":"Not available", "retryable":false}),
+            json!({"code":"usage_not_included", "message":"Not included", "retryable":false}),
+            // Stock Codex can send only the formatted provider message.
+            json!({"message":"You have hit your ChatGPT usage limit (plus plan). Try again in 15 min.", "retryable":false}),
+        ] {
+            let mut events = session.subscribe();
+            for _ in 0..2 {
+                session
+                    .inner
+                    .on_frame(
+                        json!({"type":"prompt_result", "status":"error", "agentInvoked":true,
+                    "sessionSettled":true, "error":error}),
+                    )
+                    .await;
             }
+            assert_eq!(
+                session.snapshot().quota_blocked.as_deref(),
+                error["message"].as_str()
+            );
+            session
+                .inner
+                .on_frame(json!({"type":"prompt_result", "status":"completed",
+                "agentInvoked":true, "sessionSettled":true}))
+                .await;
+            assert!(session.snapshot().quota_blocked.is_none());
+            let mut blocked = 0;
+            while let Ok((_, event)) = events.try_recv() {
+                if matches!(event, SessionEvent::QuotaBlocked { .. }) {
+                    blocked += 1;
+                }
+            }
+            assert_eq!(blocked, 1);
         }
-        assert_eq!(blocked, 1);
     }
 
     #[tokio::test]
