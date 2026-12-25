@@ -3081,8 +3081,9 @@ mod tests {
     /// OMP accepts the prompt, then rejects it before invoking an agent or creating a transcript.
     async fn reject_wake(mailbox: &Mailbox, fake: &Fake, session: &Session) {
         fake.set(|s| s.answer_prompts = false);
+        let next = fake.seen("prompt").len() + 1;
         let (notes, prompt) = tokio::join!(mailbox.flush(Some(session), false), async {
-            let prompt = fake.wait_seen("prompt", 1).await;
+            let prompt = fake.wait_seen("prompt", next).await;
             fake.push(serde_json::json!({
                 "type": "response", "command": "prompt", "id": prompt["id"],
                 "success": true, "data": {}
@@ -3144,6 +3145,30 @@ mod tests {
         let notes = mailbox.flush(Some(&*session), false).await.unwrap();
         assert!(matches!(notes.as_slice(), [Note::Confirmed { .. }]));
         assert!(mailbox.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refused_doubt_alarm_keeps_its_original_cooldown() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-refused-alarm").await;
+        fake.set(|s| s.write_entries = false);
+        transcript(&fake, "");
+        mailbox.admit(&owner("first lost", None)).await.unwrap();
+        written_then_in_doubt(&mailbox, &fake, &session, false).await;
+        assert_eq!(mailbox.notify_in_doubt(false).await.unwrap(), Told::Alarmed);
+        reject_wake(&mailbox, &fake, &session).await;
+        age(&mailbox, ALARM_EVERY_MS / 2).await;
+        mailbox.flush(Some(&*session), false).await.unwrap();
+        assert!(!mailbox.waking_pending().await);
+
+        // Quota lets the next owner message through alone. Updating the deferred notice
+        // must neither raise another alarm nor move the start of its cooldown.
+        mailbox.admit(&owner("second lost", None)).await.unwrap();
+        written_then_in_doubt(&mailbox, &fake, &session, true).await;
+        assert_eq!(mailbox.notify_in_doubt(false).await.unwrap(), Told::Noted);
+        assert_eq!(mailbox.notify_in_doubt(false).await.unwrap(), Told::Covered);
+        assert!(!mailbox.waking_pending().await);
+        age(&mailbox, ALARM_EVERY_MS / 2).await;
+        assert_eq!(mailbox.notify_in_doubt(false).await.unwrap(), Told::Alarmed);
     }
 
     #[tokio::test]
