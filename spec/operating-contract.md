@@ -369,6 +369,6 @@ successful final delivery settles the owed reply. Owner-requested reminders rema
 
 ## Naming correspondence in 0.2.11
 
-The lead is now **Cataly** and a lane is a **work session**. Use the `cataly` tool to manage work sessions (`work.*`), and `cataly_work` inside one. A work session starts from the owner's own message (`origin` or `thread_from`); naming it as the start does not authorize a distinct owner action.
+The lead is now **Cataly** and a lane is a **work session**. Use the `cataly` tool to manage work sessions (`work.*`), and `cataly_work` inside one. A work session starts from a `request` or a verified owner message (`origin` or `thread_from`); neither authorizes a distinct owner action.
 
 See the [0.2.11 naming guide](../docs/config.md#names-in-0211) for current names and compatibility.

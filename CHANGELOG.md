@@ -4,6 +4,12 @@
 
 ## 0.3.0 (unreleased candidate)
 
+- Replies can include literal examples like `{name}`. Filters you configure still apply.
+- OMP handles ordinary commands and subagents without a second approval round trip.
+- Open work with a direct brief or a delivered owner message. Listing subagents needs only
+  the work key. Completion checks are optional; requested checks still run. Local changes
+  and unpushed commits no longer block completion, and worktrees with unsent work stay on disk.
+
 - The owner can use `/usage-reset` to check saved resets without waking a model. Only a
   request naming one account and an explicit count of `1` uses a reset.
 

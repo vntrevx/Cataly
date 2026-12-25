@@ -74,7 +74,8 @@ If the prompt changes during a paged read, the read is refused rather than mixin
 
 Ask Cataly which subagents are running in a work session, or run `cataly work subagents <key>`
 to see the IDs, agent names and states OMP reports for a live headless session. Use `--json`
-for structured output. This owner-only request does not start or cancel any agents.
+for structured output. Cataly's `work.subagents` read takes only `key`. It does not need a
+message citation and cannot start or cancel agents.
 
 Separate relay status, job/worker list, and stats commands became `cataly status` areas. Ask
 Cataly to manage jobs, follow pull requests, restart voice, or manage a work session. The `cataly chat`
@@ -1149,12 +1150,11 @@ Defaults for work sessions that Cataly opens and the rules they run under.
 | `owner_alerts` | boolean | `true` | | Post work session alerts directly to you in the work session's thread, its original room, or your home room. With `false` and `[cataly]` configured, alerts go only to Cataly, even when stopped or set not to start (`autostart = false`). An urgent alert can wake a sleeping Cataly. If Cataly does not start, the alert stays queued and you get no direct notice. Without `[cataly]`, urgent alerts still reach you. Alerts use your `[hub] language`. |
 | `eval` | string | `"on"` | `on`, `ask`, `deny` | The work sessions' OMP `eval` tool (browser and computer use). `on`: offered, and it asks only when your OMP approval settings ask. `ask`: offered, and every cell waits for your approval on a card in the work session's thread; Cataly cannot approve it. `deny`: hidden and refused. Look-only work sessions always deny. Applies after a hub restart. See [`[sessions]`](#sessions). |
 
-Cataly opens a session with the `cataly` tool's `work.open` op. The session starts from your own
-message: `origin` (or `thread_from`) names it, and the hub hands on its text as Cataly received it,
-with at most one line of Cataly's (`note`). Cataly writes no request of its own; `request` and
-`request_file` are accepted with a warning for one version. On the command line you give your
-request yourself as `request` text or an absolute `request_file` path, not both. The work session
-reports through `cataly_work`.
+Cataly can open a work session with a `request` or use `origin` or `thread_from` to pass on
+your verified message. This includes a message handed directly to a Discord work thread:
+you don't need to repeat it in the main room. The request describes the work; it doesn't
+authorize a separate owner action. On the command line, supply `request` text or an absolute
+`request_file` path, not both. The work session reports through `cataly_work`.
 
 A work session gets 60 seconds per start attempt. After 15 seconds Cataly reports that the
 session is still starting. A timeout alone does not put the work on hold. Once OMP's exit is
@@ -1168,7 +1168,7 @@ still be writing to it, Cataly keeps the conversation, messages and worktrees an
 reason for the hold. An explicit `work.reopen` answers `resumed`, `recovering` (the final result
 follows in the work session's thread), or `held`.
 
-On your own message, Cataly can close despite unsent work or failed checks, open past the
+On your own message, Cataly can close despite failed checks, open past the
 session or worker cap, or restart a live work session now.
 These overrides cite your admitted message, not forwarded text, and do not ask you again.
 
@@ -1202,7 +1202,9 @@ own message. Omitting them posts no files. These references are not snapshots: f
 exist and pass the normal answer checks in a currently allowed directory. Remote worker PCs cannot
 attach files.
 
-On `submit`, Cataly runs the work session's proof in its working directory. For a command, set `argv` and
+`work.open` accepts optional `checks`. Omit them or use `[]` to submit without proof.
+Cataly does not require a clean checkout or a push to finish. If you want a Git check,
+include it as a command. On `submit`, commands run in the work session's directory. Set `argv` and
 optionally `expected_exit` (default 0), `pattern` (a regular expression on stdout), and `timeout`
 in seconds (default 30). An item such as `{"kind":"owner","text":"Check the exported image"}`
 waits for your decision. The thread card shows the results and masked excerpts. When Cataly takes
@@ -1214,9 +1216,8 @@ does not publish details withheld at submission. Successful proof
 closes the work session without an objection period. Failed proof returns to the same session; on an owner
 check, only you can finish or send the work back. **Continue** returns the submission without
 confirming it or specifying a change. The work session is told to wait for your instructions
-before doing more work or submitting again. A look-only session can finish even if the
-folder has uncommitted changes or unpushed commits. Its declared checks still apply.
-Closing still protects unsent work and undelivered messages.
+before doing more work or submitting again. Closing still waits for message delivery.
+Worktree preservation and checks before deleting an empty workspace apply even without proof.
 
 No longer used: `[work] objection`, `post_kinds` and `post_raw`. `cataly config check` warns
 once for each; the hub ignores their values. A 0.2.10 file with `post_kinds = []` or
@@ -1306,8 +1307,8 @@ queue_expiry = "24h"
 
 ## `[outgoing]`
 
-Checks on text the hub sends. Text with an unfilled `{field}`, a placeholder word or a banned
-character is refused and the reason names what matched.
+Only words and characters you list here block outgoing text. The refusal names the match.
+A literal `{field}` in a reply is ordinary text.
 
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|

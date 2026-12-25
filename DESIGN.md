@@ -24,7 +24,7 @@ These are the public names used in 0.2.11. The frozen specs use the earlier term
 | Bridge | The TypeScript extension file `cataly.ts` that OMP loads. A forwarder, never a decider. | Cataly OMP extension |
 | Session | One OMP agent conversation the hub runs or has registered. | OMP session |
 | Cataly | The assistant the owner talks to, backed by one standing OMP chat session. | lead session |
-| Work session | A separate session for one piece of work, with a request, directory, model and done checks. | lane |
+| Work session | A separate session for one piece of work, with a request, directory, model and optional done checks. | lane |
 | Run | One start of a work session (first open or a reopen). Has a random run ID. | run identity |
 | Runtime | How a session's OMP process is hosted: `headless` (default) or `tern` (visible Tern block). | runtime, tern path |
 | Relay | The adapter for one chat platform: Discord, Telegram or Slack. | messenger, platform |
@@ -50,7 +50,7 @@ These are the public names used in 0.2.11. The frozen specs use the earlier term
 | Form / approval / dialog | OMP's `ask` form / a tool-approval prompt / any `extension_ui_request` awaiting an answer. | owner question (OMP), permission request |
 | Grant | A recorded owner authorisation naming act and target. | grant |
 | Owed reply | An admitted request that has not yet received a successfully delivered linked final answer. Progress answers leave it owed. | obligation |
-| Work request | The task, evidence and constraints handed to a work session through `request` or `request_file`. It is not an owner authorization. | brief |
+| Work request | Task context supplied directly or from a verified owner message. It is not an owner authorization. | brief |
 | Board / board post | The read-only status view / its copy kept current in a chat. | status view / status message |
 | Restart notice | A status line about resumed sessions and pending replies. | recap, recovery summary |
 | Digest | The "while you were away" summary built when the owner returns. | away digest |
@@ -163,7 +163,7 @@ command name for all six commands; `get_state` fields including `model`, `sessio
 | Session file: header `type: session` with id, cwd, `parentSession`; entries `message` (roles `user`, `assistant`, `toolResult`; assistant `usage`), `model_usage`, `custom_message` with `details`, `compaction`, `session_exit` | Delivery confirmation, spend, answers, reopen checks | docs |
 | Extension: `pi.on`, `registerTool` (with `defaultInactive`, late registration in `session_start`), `getActiveTools`/`setActiveTools`, `appendEntry`, `sendMessage` (`deliverAs` steer/followUp/nextTurn/aside, `triggerTurn`, `details`), `sendUserMessage`, `setModel`, `getThinkingLevel` | Bridge | docs |
 | Extension context: `ctx.agent` (`kind`, `id`, `parentId`), `ctx.sessionManager.getSessionId/getSessionFile/getBranch`, `ctx.isIdle`, `ctx.hasPendingMessages`, `ctx.abort`, `ctx.shutdown`, `ctx.getAsyncJobSnapshot`, `ctx.models.current/resolve`, `ctx.ui.notify/setStatus`, `ctx.setInterval/setTimeout`, `ctx.sessionModes` (TUI only: goal enter/pause/resume, refused `busy` while a turn runs; installed 19.1.1) | Bridge | docs |
-| Extension events: `session_start`, `session_before_switch`/`session_switch`, `session_clear`, `session_before_branch`/`session_branch`, `session_before_tree`/`session_tree`, `session_compact`, `session_shutdown`, `before_agent_start`, `before_provider_request`, `agent_start`/`agent_end`, `turn_start`/`turn_end`, `message_end`, `tool_call` (block result), `tool_execution_start/update/end`, `tool_approval_requested/resolved`, `plan_review_requested/resolved`, `goal_updated`, `session_stop` (continue with `additionalContext`), `before_subagent_spawn` (block), `retry_fallback_applied` | Bridge | docs |
+| Extension events: `session_start`, `session_before_switch`/`session_switch`, `session_clear`, `session_before_branch`/`session_branch`, `session_before_tree`/`session_tree`, `session_compact`, `session_shutdown`, `before_agent_start`, `before_provider_request`, `agent_start`/`agent_end`, `turn_start`/`turn_end`, `message_end`, `tool_call` (block result), `tool_execution_start/update/end`, `tool_approval_requested/resolved`, `plan_review_requested/resolved`, `goal_updated`, `session_stop` (continue with `additionalContext`), `retry_fallback_applied` | Bridge | docs |
 | Global extension folder `<agent dir>/extensions/` (default `~/.omp/agent/extensions`) | Install (11.2) | docs |
 | Extension `ctx.sessionManager.ensureOnDisk()` | Save a new headless work session before the first model reply | `ReadonlySessionManager` in 19.1.1; stock lane contract |
 | Failing a provider request from `before_provider_request` | Model barrier (EXT-14) | **unverified**; design uses `ctx.abort()` from `before_agent_start` and `turn_start` instead |
@@ -328,8 +328,8 @@ time with immediate "busy" refusal; delivery receipts keyed by request ID (HOST-
 - A work session may run on a worker (`docs/design/workers.md`): the headless runtime spawns the worker's own OMP over
   the worker's SSH stream (`worker::Place`), with no hub credentials. Its session file stays on the worker and
   is recorded as `worker:<name>:<path>`; delivery and resume checks run there with the same parsers.
-- Git (worktree, unsent work, fingerprint) and `command`/`file` checks run on the worker; GitHub and web checks
-  on the hub. The worker uses its own bare clone per origin and a worktree per work session at a pushed commit.
+- Git worktree operations, preservation checks and declared proof commands run on the worker.
+  The worker uses its own bare clone per origin and a worktree per work session at a pushed commit.
 - Bridge connections are channels of the worker stream, accepted only for that worker's work sessions.
 - A drop ends the remote OMP; the work session is lost and comes back through the hub-restart path (decision 9) once
   the worker answers. A delivery the drop left unconfirmed is then found in the session file or ends in doubt
@@ -672,17 +672,23 @@ inviting the bot.
   write these files. The weekly run is one of
   Cataly's timers, so a missed Monday fires once at the next start.
 - Work session overrides with `message` use the same `word` and `once`: `work.open` past the session or
-  worker cap, `work.close` despite unsent work or open checks, and `work.reopen` of a live work session.
+  worker cap, `work.close` despite open checks, and `work.reopen` of a live work session.
   Only for `work.stop`, `work.close` and `work.reopen`, the lead can also cite the owner's own message
   delivered directly to that work session in its thread. The original route and a confirmed inbox
   receipt must agree on the key. A category assignment never grants this authority.
   Worktree preservation, session identity, spending and proven writer-exit boundaries still hold.
+- `work.subagents` reads a roster by key alone. `work.open` can take a request or use a verified
+  `origin` or `thread_from`, including a direct Discord work-thread hand-off. Neither supplies
+  an override. Omitted or empty `checks` require no proof. Git state protects worktree removal,
+  not completion; declared checks and delivery of accepted messages still apply.
 - Work session tools cannot open, close, post to the owner or lift their own limits (OPC-57).
 - Cataly's goal tool may not create goals (Cataly idles without one, OPC-36); work session goals are set by the
   hub from the request and done checks. If OMP refuses the goal, Cataly warns the owner and the session runs.
 
-The shell veto is an accidental-command guard, not a sandbox. It inspects submitted shell lines for
-recognizable spend commands (rule 0, `hub::shell_rule`: the command word past shell keywords, the
+OMP handles ordinary bash calls and subagent launches without a Cataly round trip. Only bash
+input that could spend a saved OMP reset or change reset settings goes to `bridge.shell`.
+This is an accidental-command guard, not a sandbox. The hub checks recognizable spend commands
+(rule 0, `hub::shell_rule`: the command word past shell keywords, the
 words after a command that runs its arguments (`env`, `sudo`, `doas`, `xargs`, `timeout`, `nohup`,
 `nice`, `exec`, `command`, `time`, `stdbuf`, `setsid`, `eval`, `ssh` or a shell), the command lines
 given to `eval`, `ssh` and shells and in an `env -S` string, the commands `find -exec`, `-execdir`,
@@ -1051,7 +1057,7 @@ instead of a second home-room recovery notice.
 
 The bridge also supplies
 fingerprints and background-job completion facts from the live branch; hooks that exist only inside OMP
-(shell veto, subagent-spawn veto, system-prompt append, model barrier, stop gate, tern form interception);
+(reset guard, system-prompt append, model barrier, stop gate, tern form interception);
 session marker and resumed-transcript ownership; tern control commands. It holds no records, no credentials,
 no files and no child processes.
 
@@ -1334,8 +1340,8 @@ numbers are kept from the first draft so references stay stable; decided rows mo
 | A3 | Quota hold scope and level (OJ Q3) | Dropped in 0.2.4 (owner decision): usage alerts only | — |
 | A6 | Lead resume after an unclean stop (HOST Q4) | Resume when the lease shows the transcript free and it exists; else fresh, saying why | Always fresh after a crash. |
 | A8 | Tern lifecycle (LANE Q2) | Full lifecycle except remote dialog answers | Restricting tern to open/observe/close shrinks the tern runtime. |
-| A9 | Per-lane shell rules (LANE Q3) | Kept, fail closed | Relying on OMP approvals alone removes the shell veto round trip. |
-| A10 | Queued launches (LANE Q4), auto close after 5 min (LANE Q7) | Kept; 5-minute window kept | Config. |
+| A9 | Per-lane shell rules (LANE Q3) | Removed; only the reset guard remains | OMP handles ordinary approvals. |
+| A10 | Queued launches (LANE Q4), auto close after 5 min (LANE Q7) | Queued launches kept; no objection window after successful submission | Declared owner checks wait for confirmation. |
 | A11 | systemd scopes per lane (LANE Q5) | Not in the first release | Linux-only addition in the `sys` module. |
 | A12 | Worktrees without a list (LANE Q6) | No migration exists (IR-43), so unrecorded worktrees are always kept | — |
 | A13 | Hosted tools and approval mode (HOST-05) | Owner decision 19 (`docs/decisions.md`): approvals follow the owner's OMP settings, with no forced `--approval-mode` or `bash.patterns`. One hosted-tool policy table renders `eval` from `[cataly] eval` and `[work] eval`: `on` (default) turns both kernels on and leaves eval's approval to the owner's OMP settings, `ask` also sets `tools.approval.eval: prompt`, so every cell waits for the owner (a lane's on an owner-only card in its thread; the lead may deny but never approve it), and `deny` hides and denies it (both kernels disabled), removing unavailable helper guidance; look-only lanes always deny, and `archive.enabled: false` holds each way. Each launch reads the stock variables bound to those pins (`PI_PY`, `PI_JS`) from the overlay file it names and sets them last in every launch environment, headless, Tern and worker, because they outrank `--config` and `.env` files refill an unset one. Debug and LSP remain offered when owner-enabled, without overriding approvals. Owner-installed MCP and extensions are trusted and their live non-stock tools reported at startup. Cataly's tools remain `loadMode: essential`, `policy: allow`; shell misuse points to direct calls. The shell veto is an accidental-command guard, not a sandbox; `NO_REDEEM` stops only OMP's automatic redemption. Hard no-spend needs credential isolation, which is not built (9.2). Dialogs go to the lead (LANE-31) and, when enabled, owner-only approval cards. Print reviewers keep `always-ask`. Latest-stock-OMP contracts gate PRs and releases alongside the minimum. | Forcing approvals duplicates the owner's OMP configuration; hostile-code containment requires a separate credential and OS boundary, not more tool bans. |
