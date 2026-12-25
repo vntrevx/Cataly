@@ -242,16 +242,18 @@ fn empty_workspace_without_checks_still_requires_its_original_directory() {
         .unwrap();
     assert_eq!(count, 1, "{proof}");
     assert!(proof.contains("fail empty workspace"), "{proof}");
-    assert!(held.exists());
-    fs::write(data.join("release"), "").unwrap();
     hub.until(WAIT, || {
         (record(&hub, key)["state"] == "rejected").then_some(())
     });
+    // The fake acknowledges a steer before queuing it. Keep the turn open until it
+    // takes the proof at a tool boundary and writes the transcript entry.
     hub.until(WAIT, || {
         remote_text(&before)
             .contains("fail empty workspace")
             .then_some(())
     });
+    assert!(held.exists());
+    fs::write(data.join("release"), "").unwrap();
     assert_eq!(
         fs::read_to_string(original.join("draft")).unwrap(),
         "original data"
