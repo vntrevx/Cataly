@@ -480,7 +480,7 @@ params! {
     SKIP_FOR: "skip_for", Type::Texts, "phone.setup: the owner's own lines for what never makes a call", [Lead], false, "phone";
     INBOUND: "inbound", Type::Flag, "phone.setup: 한국AI통신 only: keep the number's line and answer the owner's calls to Cataly", [Lead], false, "phone";
     /// A saved reset.
-    RESET: "reset", Type::Text, "omp.reset: <provider>/<credential id> as listed; requires count: 1 and at", [Lead], false;
+    RESET: "reset", Type::Text, "omp.reset: <provider>/<credential id> as listed, optionally :<reset id> for immediate use only; requires count: 1 and at", [Lead], false;
     /// A scheduled reset may continue just one existing task.
     RESUME: "resume", Type::Text, "scheduled omp.reset only: if asked to continue after confirmed use, chat or work:<key> for the existing local work session", [Lead], false;
     /// Enable or disable phone calls.

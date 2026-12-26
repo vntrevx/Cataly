@@ -4041,6 +4041,77 @@ fn owner_bound_ops_run_on_the_owners_word_only() {
     hub.stop();
 }
 
+/// An account can hold resets that clear different limits. The lead sees each with its own target,
+/// is told to choose without losing the message's one spend, and cannot spend a second kind.
+#[test]
+fn an_account_with_two_kinds_of_resets_spends_only_the_named_one() {
+    let (fake, mut hub, _work) = discord_lane_hub();
+    let (mut b, meta) = lead_bridge(&hub);
+    let s = &meta["session"];
+    let said = owner_says(&fake, &hub, 800_000_000_000_000_501, "reset it");
+    std::fs::write(data(&hub).join("version"), "19.8.10").unwrap();
+    let credit = |id: &str, clears: &[&str], usable: bool| {
+        json!({"id": id, "title": id, "status": if usable { "available" } else { "unavailable" },
+            "remainingCount": 1, "usable": usable, "clears": clears,
+            "expiresAt": "2999-01-01T00:00:00Z"})
+    };
+    let list = json!({"accounts": [{
+        "provider": "anthropic", "credentialId": 5, "accountId": "a",
+        "availableCount": 2, "redeemableCount": 1, "nextCreditId": "full-reset-2612",
+        "soonestExpiry": "2999-01-01T00:00:00Z",
+        "credits": [
+            credit("full-reset-2612", &["anthropic:5h", "anthropic:7d"], true),
+            credit("launch-2610-fable", &["anthropic:7d:fable"], false)]}]});
+    std::fs::write(data(&hub).join("reset-accounts.json"), list.to_string()).unwrap();
+    let mut call = |id: &str, reset: Option<&str>| {
+        let mut input = json!({"op": "omp.reset", "message": said.own});
+        if let Some(reset) = reset {
+            input["reset"] = json!(reset);
+            input["count"] = json!(1);
+            input["at"] = json!("now");
+        }
+        lead_tool(&mut b, s, id, input)
+    };
+    let full = "anthropic/5:full-reset-2612";
+    let fable = "anthropic/5:launch-2610-fable";
+    let (listed, err) = call("list", None);
+    assert!(!err, "{listed}");
+    let row: Value = listed
+        .lines()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap();
+    assert_eq!(row["kinds"][0]["reset"], full);
+    assert_eq!(row["kinds"][0]["usable"], true);
+    assert_eq!(row["kinds"][1]["reset"], fable);
+    assert_eq!(row["kinds"][1]["usable"], false);
+    assert_eq!(row["kinds"][1]["clears"], json!(["anthropic:7d:fable"]));
+    assert_eq!(row["kinds"][1]["expires"], "2999-01-01T00:00:00Z");
+    let (why, err) = call("account", Some("anthropic/5"));
+    assert!(err && why.contains(full) && why.contains(fable), "{why}");
+    let (why, err) = call("unusable", Some(fable));
+    assert!(err && why.contains(full), "{why}");
+    let (spent, err) = call("named", Some(full));
+    assert!(!err && spent.contains(full), "{spent}");
+    for (id, reset) in [("again", full), ("other", fable), ("bare", "anthropic/5")] {
+        let (why, err) = call(id, Some(reset));
+        assert!(err && why.contains("once per owner message"), "{why}");
+    }
+    // An OMP that takes no reset ID gets no choice it could not carry out.
+    std::fs::write(data(&hub).join("version"), "19.8.9").unwrap();
+    let (listed, err) = call("old", None);
+    assert!(!err && listed.contains("anthropic/5"), "{listed}");
+    assert!(!listed.contains(full), "{listed}");
+    let all = "usage reset --json";
+    let checked = "usage reset --json --provider anthropic";
+    let named = format!("usage reset {full}");
+    assert_eq!(
+        std::fs::read_to_string(data(&hub).join("resets")).unwrap(),
+        [all, checked, checked, checked, &named, all, ""].join("\n")
+    );
+    drop(b);
+    hub.stop();
+}
+
 #[test]
 fn resets_do_not_overlap_or_retry_after_a_lost_result() {
     let (fake, mut hub, _work) = discord_lane_hub();

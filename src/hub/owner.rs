@@ -11,6 +11,7 @@
 //! only one hub-ending op waits at a time. A restart runs once per owner message, a reset once
 //! per named account in that message.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,7 @@ use crate::params as p;
 use crate::proto::{Incoming, method};
 use crate::relay::usage_reset::Scheduled;
 use crate::store::Store;
-use crate::store::lead::{LeadDone, LeadWrite, SuperkitSource};
+use crate::store::lead::{LeadDone, LeadWrite, OwnerAdmission, SuperkitSource};
 use crate::sys::command::{self, KILL_GRACE, Output, Spec};
 
 /// How long an op that ends the hub waits for the lead's reply to be posted.
@@ -45,9 +46,10 @@ pub(super) const CHILD_ENV: [&str; 7] = [
 ];
 /// `worker add` connects and checks over SSH; `omp usage reset` asks the provider.
 pub(crate) const CHILD_WAIT: Duration = Duration::from_mins(3);
-/// Allow both termination waits and pipe drainage before the bridge gives up on a reset.
+/// A reset asks OMP for its version and listing, then spends. Allow each child's termination waits
+/// and pipe drainage before the bridge gives up.
 pub(super) const RESET_BRIDGE_WAIT_MS: u64 =
-    (CHILD_WAIT.as_secs() + 2 * KILL_GRACE.as_secs() + 10) * 1000;
+    (2 * (CHILD_WAIT.as_secs() + 2 * KILL_GRACE.as_secs()) + 30) * 1000;
 /// Output of such a child kept for the result.
 const CHILD_OUTPUT: u64 = 8 * 1024;
 
@@ -886,25 +888,59 @@ async fn worker_add(input: &Value) -> Result<String, String> {
     child(&argv).await
 }
 
+/// What one `omp.reset` spends: a saved reset of this account, `id` when the lead names which.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResetTarget {
+    provider: &'static str,
+    credential: u64,
+    id: Option<String>,
+}
+
+impl ResetTarget {
+    /// The part a message can spend on once, whichever reset it names.
+    pub(crate) fn account(&self) -> String {
+        format!("{}/{}", self.provider, self.credential)
+    }
+}
+
 /// OMP accepts provider aliases and compares decimal IDs as JavaScript numbers. A moving
-/// selector like `active` cannot identify an account across retries.
-pub(crate) fn reset_target(raw: &str) -> Result<String, String> {
-    const INVALID: &str = "reset: use the listed <provider>/<numeric credential id>, not active";
-    let (provider, id) = raw.split_once('/').ok_or(INVALID)?;
+/// selector like `active` cannot identify an account across retries. What follows the first
+/// colon names one saved reset.
+pub(crate) fn reset_target(raw: &str) -> Result<ResetTarget, String> {
+    const INVALID: &str = "reset: use the listed <provider>/<numeric credential id> or \
+        <provider>/<numeric credential id>:<reset id>, not active";
+    let (provider, rest) = raw.split_once('/').ok_or(INVALID)?;
     let provider = match provider.trim().to_ascii_lowercase().as_str() {
         "codex" | "openai-codex" => "openai-codex",
         "claude" | "anthropic" => "anthropic",
         _ => return Err(INVALID.into()),
     };
-    let id = id.trim();
-    if !id.bytes().all(|b| b.is_ascii_digit()) {
+    let (credential, id) = match rest.split_once(':') {
+        Some((credential, id)) => (credential.trim(), Some(id.trim())),
+        None => (rest.trim(), None),
+    };
+    if !credential.bytes().all(|b| b.is_ascii_digit()) {
         return Err(INVALID.into());
     }
-    let id = id.parse::<u64>().map_err(|_| INVALID)?;
-    if id > (1 << 53) - 1 {
+    let credential = credential.parse::<u64>().map_err(|_| INVALID)?;
+    if credential > (1 << 53) - 1 || id.is_some_and(|id| !crate::omp::usage::reset_id_accepted(id))
+    {
         return Err(INVALID.into());
     }
-    Ok(format!("{provider}/{id}"))
+    Ok(ResetTarget {
+        provider,
+        credential,
+        id: id.map(str::to_owned),
+    })
+}
+
+/// Scheduled orders bind the whole account and its limits, not a particular credit.
+pub(crate) fn scheduled_account(raw: &str) -> Result<String, String> {
+    let target = reset_target(raw)?;
+    if target.id.is_some() {
+        return Err("a reset ID is for immediate use only; schedules require an account".into());
+    }
+    Ok(target.account())
 }
 
 /// A misspelled time, a recurrence, or a partial schedule must never become an immediate spend.
@@ -942,7 +978,7 @@ fn reset_action(op: &str, input: &Value) -> Result<Option<Scheduled>, String> {
                 );
             }
             Ok(Some(Scheduled::Set {
-                target: reset_target(target)?,
+                target: scheduled_account(target)?,
                 at: at.into(),
                 resume,
             }))
@@ -973,7 +1009,9 @@ async fn reset(hub: &Hub, op: &str, input: &Value) -> Result<String, String> {
     let omp = crate::omp::resolve(&config.omp.path)
         .ok_or_else(|| format!("OMP ('{}') is not found", config.omp.path))?;
     let (result, action) = if p::RESET.raw(input).is_none() {
-        let rows = crate::omp::usage::saved_resets(&omp, &config.ops.accounts, CHILD_WAIT).await?;
+        let named = names_resets(&omp).await.unwrap_or(false);
+        let rows =
+            crate::omp::usage::saved_resets(&omp, &config.ops.accounts, named, CHILD_WAIT).await?;
         (rows, "saved resets listed")
     } else {
         let target = reset_target(p::RESET.some(input)?)?;
@@ -982,9 +1020,11 @@ async fn reset(hub: &Hub, op: &str, input: &Value) -> Result<String, String> {
             &hub.lead.reset_in_progress,
             &omp,
             word.admission("omp.reset"),
-            target,
+            &target,
+            ResetVia::Tool,
         )
-        .await?;
+        .await
+        .map_err(ResetFailure::detail)?;
         (result, "reset command completed")
     };
     // The listing can contain account names, organizations and email addresses.
@@ -992,30 +1032,141 @@ async fn reset(hub: &Hub, op: &str, input: &Value) -> Result<String, String> {
     Ok(result)
 }
 
+/// Whether this OMP can spend a named saved reset, and so asks for a name where kinds differ.
+pub(crate) async fn names_resets(omp: &Path) -> Result<bool, String> {
+    Ok(crate::omp::probe::version(omp).await? >= crate::omp::NAMED_RESETS)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResetVia {
+    Tool,
+    Relay,
+}
+
+#[derive(Debug)]
+pub(crate) enum ResetIssue {
+    Busy,
+    Lookup,
+    Unavailable,
+    Upgrade,
+    Selection,
+}
+
+#[derive(Debug)]
+pub(crate) enum ResetFailure {
+    Preflight(ResetIssue, String),
+    Unconfirmed(String),
+}
+
+impl ResetFailure {
+    fn detail(self) -> String {
+        match self {
+            Self::Preflight(_, why) | Self::Unconfirmed(why) => why,
+        }
+    }
+}
+
 /// Claim one canonical [`reset_target`] before starting OMP. The result may contain raw
 /// child output; direct relay commands must not forward it.
 pub(crate) async fn spend_reset(
     store: &Store,
     gate: &tokio::sync::Mutex<()>,
-    omp: &std::path::Path,
-    owner: crate::store::lead::OwnerAdmission,
-    target: String,
-) -> Result<String, String> {
+    omp: &Path,
+    owner: OwnerAdmission,
+    target: &ResetTarget,
+    via: ResetVia,
+) -> Result<String, ResetFailure> {
+    use ResetFailure::{Preflight, Unconfirmed};
     let _guard = gate.try_lock().map_err(|_| {
-        "another reset is still running; this call did not start. Wait for the first result \
+        Preflight(
+            ResetIssue::Busy,
+            "another reset is still running; this call did not start. Wait for the first result \
          before proceeding with any other requested account"
+                .into(),
+        )
+    })?;
+    let account = target.account();
+    let used = |why: &str| {
+        format!(
+            "{why}; each account runs once per owner message. No new attempt was made. \
+             This does not establish the previous outcome; check the original result and list balances."
+        )
+    };
+    let (word, claimed) = (owner.clone(), account.clone());
+    let earlier = store
+        .read(move |r| r.reset_refusal(&word, &claimed, crate::sys::now_ms()))
+        .await
+        .map_err(|e| Preflight(ResetIssue::Lookup, e.to_string()))?;
+    if let Some(why) = earlier {
+        return Err(Unconfirmed(used(why)));
+    }
+    may_spend(omp, target, via).await.map_err(|(issue, why)| {
+        Preflight(issue, format!(
+            "{why}\nNothing was spent, and this message can still spend one saved reset of {account}."
+        ))
     })?;
     let claim = LeadWrite::ResetOnce {
         owner,
-        target: target.clone(),
+        target: account.clone(),
     };
-    if let LeadDone::Refused(why) = store.lead(claim).await.map_err(|e| e.to_string())? {
-        return Err(format!(
-            "{why}; each account runs once per owner message. No new attempt was made. \
-             This does not establish the previous outcome; check the original result and list balances."
+    if let LeadDone::Refused(why) = store
+        .lead(claim)
+        .await
+        .map_err(|e| Unconfirmed(e.to_string()))?
+    {
+        return Err(Unconfirmed(used(&why)));
+    }
+    let spent = match &target.id {
+        Some(id) => format!("{account}:{id}"),
+        None => account,
+    };
+    use_reserved_reset(omp, spent).await.map_err(Unconfirmed)
+}
+
+async fn may_spend(
+    omp: &Path,
+    target: &ResetTarget,
+    via: ResetVia,
+) -> Result<(), (ResetIssue, String)> {
+    let named = names_resets(omp)
+        .await
+        .map_err(|e| (ResetIssue::Lookup, e))?;
+    let id = target.id.as_deref();
+    if !named {
+        if id.is_some() {
+            let needed = crate::omp::NAMED_RESETS;
+            return Err((
+                ResetIssue::Upgrade,
+                format!("naming one saved reset needs OMP {needed} or newer"),
+            ));
+        }
+        if via == ResetVia::Tool {
+            return Ok(());
+        }
+    }
+    // Keep the relay's inventory check even for older OMPs. Read it under the spend lock.
+    let provider = (via == ResetVia::Tool).then_some(target.provider);
+    let rows = crate::omp::usage::reset_accounts(omp, provider, CHILD_WAIT)
+        .await
+        .map_err(|e| (ResetIssue::Lookup, e))?;
+    if via == ResetVia::Relay
+        && !rows.iter().any(|row| {
+            row["provider"] == target.provider
+                && row["credentialId"] == target.credential
+                && row["availableCount"].as_u64().is_some_and(|n| n > 0)
+                && row["redeemableCount"].as_u64().is_some_and(|n| n > 0)
+        })
+    {
+        return Err((
+            ResetIssue::Unavailable,
+            format!("no usable reset for {}", target.account()),
         ));
     }
-    use_reserved_reset(omp, target).await
+    if named {
+        crate::omp::usage::check_reset(&rows, target.provider, target.credential, id)
+            .map_err(|e| (ResetIssue::Selection, e))?;
+    }
+    Ok(())
 }
 
 /// Both paths hold the same reset lock and have already committed their one-use claim.
@@ -1162,6 +1313,7 @@ mod tests {
             json!({"at":null,"count":1}),
             json!({"at":"20m"}),
             json!({"at":"20m","count":2}),
+            json!({"reset":"codex/2:full","at":"20m","count":1}),
             json!({"at":"20m","count":1,"resume":""}),
             json!({"at":"20m","count":1,"cron":"*/5 * * * *"}),
             json!({"resume":"chat"}),
@@ -1420,7 +1572,7 @@ mod tests {
         let claim = |w: &Word, raw| {
             store.lead(LeadWrite::ResetOnce {
                 owner: w.admission("omp.reset"),
-                target: reset_target(raw).unwrap(),
+                target: reset_target(raw).unwrap().account(),
             })
         };
         // Before the upgrade, the message was spent but its account is unknown.
@@ -1457,7 +1609,7 @@ mod tests {
     fn reset_reply_wait_covers_the_child_and_termination() {
         let tool = crate::hub::tool::definition(crate::omp::tools::LEAD_BRIDGE.name, false);
         let wait = tool["op_timeout_ms"]["omp.reset"].as_u64().unwrap();
-        assert!(Duration::from_millis(wait) > CHILD_WAIT + 2 * KILL_GRACE);
+        assert!(Duration::from_millis(wait) > 2 * (CHILD_WAIT + 2 * KILL_GRACE));
     }
 
     #[test]
@@ -1470,9 +1622,385 @@ mod tests {
             "codex/+1",
             "codex/1/2",
             "codex/9007199254740992",
+            "claude/5:",
+            "claude/active:full-2612",
+            "claude/5:a b",
+            "claude/5:a;b",
+            "claude/5:a:b",
+            "claude/5:$(a)",
         ] {
             assert!(reset_target(invalid).is_err(), "{invalid}");
         }
+        let named = reset_target(" Claude / 05 : Full_reset-26.12 ").unwrap();
+        assert_eq!(named.account(), "anthropic/5");
+        assert_eq!(named.id.as_deref(), Some("Full_reset-26.12"));
+        assert_eq!(reset_target("codex/1").unwrap().id, None);
+    }
+
+    /// A fake OMP answering from files beside it: its version, its listing, and with `lost` a
+    /// spend that fails without saying whether it applied. It logs every spend.
+    #[cfg(unix)]
+    struct ResetOmp {
+        dir: crate::sys::fs::tests::Scratch,
+        omp: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl ResetOmp {
+        fn new(version: &str) -> Self {
+            let dir = crate::sys::fs::tests::scratch("reset-omp");
+            let omp = dir.join("omp");
+            let script = r#"#!/bin/sh
+dir=$(dirname "$0")
+if [ "$1" = --version ]; then cat "$dir/version"; exit; fi
+[ "$1 $2" = "usage reset" ] || exit 2
+if [ "$3" = --json ]; then cat "$dir/listing"; exit; fi
+echo "$3" >> "$dir/spends"
+[ ! -f "$dir/lost" ]
+"#;
+            std::fs::write(&omp, script).unwrap();
+            crate::sys::fs::tests::make_executable(&omp);
+            std::fs::write(dir.join("version"), format!("omp/{version}\n")).unwrap();
+            Self { dir, omp }
+        }
+
+        fn lists(&self, listing: &Value) {
+            std::fs::write(self.dir.join("listing"), listing.to_string()).unwrap();
+        }
+
+        fn spends(&self) -> Vec<String> {
+            let log = std::fs::read_to_string(self.dir.join("spends")).unwrap_or_default();
+            log.lines().map(str::to_owned).collect()
+        }
+
+        async fn spend(&self, store: &Store, word: &Word, raw: &str) -> Result<String, String> {
+            let target = reset_target(raw).unwrap();
+            spend_reset(
+                store,
+                &tokio::sync::Mutex::new(()),
+                &self.omp,
+                word.admission("omp.reset"),
+                &target,
+                ResetVia::Tool,
+            )
+            .await
+            .map_err(ResetFailure::detail)
+        }
+    }
+
+    /// One account with `kinds` resets clearing different limits, shaped as OMP lists them: only
+    /// the first of Claude's is ever usable, because Claude offers one at a time.
+    #[cfg(unix)]
+    fn reset_listing(provider: &str, kinds: usize, usable: bool) -> Value {
+        let claude = provider == "anthropic";
+        let credits: Vec<Value> = [
+            ("full-2612", json!(["anthropic:5h", "anthropic:7d"])),
+            ("fable-2610", json!(["anthropic:7d:fable"])),
+        ]
+        .into_iter()
+        .take(kinds)
+        .enumerate()
+        .map(|(at, (id, clears))| {
+            let now = usable && (at == 0 || !claude);
+            json!({"id": id, "clears": clears, "usable": now, "remainingCount": 1,
+                "status": if now { "available" } else { "unavailable" }})
+        })
+        .collect();
+        let mut row = json!({"provider": provider, "credentialId": 5, "availableCount": kinds,
+            "redeemableCount": u8::from(usable), "credits": credits});
+        if claude && usable {
+            row["nextCreditId"] = json!("full-2612");
+        }
+        json!({"accounts": [row]})
+    }
+
+    /// What an owner message already did before the attempt under test.
+    #[cfg(unix)]
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Before {
+        Nothing,
+        ToldToChoose,
+        Spent,
+        SpentOtherKind,
+        Lost,
+        /// What earlier versions recorded: the message alone, then each account.
+        OldMessage,
+        OldAccount,
+    }
+
+    #[cfg(unix)]
+    impl Before {
+        const ALL: [Self; 7] = [
+            Self::Nothing,
+            Self::ToldToChoose,
+            Self::Spent,
+            Self::SpentOtherKind,
+            Self::Lost,
+            Self::OldMessage,
+            Self::OldAccount,
+        ];
+
+        async fn happens(self, omp: &ResetOmp, store: &Store, w: &Word, provider: &str) {
+            omp.lists(&reset_listing(provider, 2, true));
+            let account = format!("{provider}/5");
+            let full = format!("{account}:full-2612");
+            let fable = format!("{account}:fable-2610");
+            match self {
+                Self::Nothing => {}
+                Self::ToldToChoose => {
+                    let why = omp.spend(store, w, &account).await.unwrap_err();
+                    assert!(why.contains(&full) && why.contains(&fable), "{why}");
+                }
+                Self::SpentOtherKind if provider != "anthropic" => {
+                    omp.spend(store, w, &fable).await.unwrap();
+                }
+                Self::Spent | Self::SpentOtherKind => {
+                    omp.spend(store, w, &full).await.unwrap();
+                }
+                Self::Lost => {
+                    std::fs::write(omp.dir.join("lost"), "").unwrap();
+                    omp.spend(store, w, &full).await.unwrap_err();
+                    std::fs::remove_file(omp.dir.join("lost")).unwrap();
+                }
+                Self::OldMessage => once(store, w, "omp.reset").await.unwrap(),
+                Self::OldAccount => {
+                    let claim = LeadWrite::ResetOnce {
+                        owner: w.admission("omp.reset"),
+                        target: account,
+                    };
+                    assert_eq!(store.lead(claim).await.unwrap(), LeadDone::Done);
+                }
+            }
+        }
+    }
+
+    /// Every input form × number of kinds × usable now × what the message did before, for both
+    /// providers, against the rules written out plainly: at most one spend per account and
+    /// message, and only a refusal from the listing leaves the message its spend.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resets_follow_the_rule_table_for_every_combination() {
+        let omp = ResetOmp::new("19.8.10");
+        let (store, _writer, _dir) = open_temp("reset-table");
+        let mut cases = Vec::new();
+        for provider in ["anthropic", "openai-codex"] {
+            for kinds in 0..=2 {
+                for usable in [false, true] {
+                    for id in [None, Some("full-2612"), Some("fable-2610"), Some("gone")] {
+                        cases.extend(
+                            Before::ALL.map(|before| (provider, kinds, usable, id, before)),
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(cases.len(), 2 * 3 * 2 * 4 * 7);
+        let orders = cases.iter().chain(cases.iter().rev());
+        for (at, &(provider, kinds, usable, id, before)) in orders.enumerate() {
+            let case = format!("{provider} {kinds} {usable} {id:?} {before:?}");
+            let message = (at + 1).to_string();
+            hand(&store, &message, crate::host::inbox::LEAD, "reset it").await;
+            let w = word(&store, &cite(&format!("discord:7/{message}")))
+                .await
+                .unwrap();
+            let start = omp.spends().len();
+            before.happens(&omp, &store, &w, provider).await;
+
+            let open = matches!(before, Before::Nothing | Before::ToldToChoose);
+            let allowed = match id {
+                None => usable && kinds < 2,
+                Some("full-2612") => usable && kinds > 0,
+                Some("fable-2610") => usable && kinds > 1 && provider != "anthropic",
+                Some(_) => false,
+            };
+            let target = id.map_or(format!("{provider}/5"), |id| format!("{provider}/5:{id}"));
+            omp.lists(&reset_listing(provider, kinds, usable));
+            let mut expected = omp.spends();
+            let done = omp.spend(&store, &w, &target).await;
+            if open && allowed {
+                expected.push(target);
+            }
+            assert_eq!(done.is_ok(), open && allowed, "{case}: {done:?}");
+            assert_eq!(omp.spends(), expected, "{case}");
+
+            // The message has a spend left exactly when nothing was attempted.
+            omp.lists(&reset_listing(provider, 2, true));
+            let full = format!("{provider}/5:full-2612");
+            let left = omp.spend(&store, &w, &full).await;
+            assert_eq!(left.is_ok(), open && !allowed, "{case}: {left:?}");
+            let recorded = matches!(before, Before::OldMessage | Before::OldAccount);
+            let spent = omp.spends().len() - start;
+            assert_eq!(spent, usize::from(!recorded), "{case}");
+        }
+    }
+
+    /// OMP may list a reset whose ID the spend does not accept. Neither the listing nor the
+    /// request to choose offers it, and naming it anyway spends nothing.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_reset_id_the_spend_refuses_is_never_offered() {
+        let omp = ResetOmp::new("19.8.10");
+        let (store, _writer, _dir) = open_temp("reset-id");
+        let word_of = async |message: &str| {
+            hand(&store, message, crate::host::inbox::LEAD, "reset it").await;
+            word(&store, &cite(&format!("discord:7/{message}")))
+                .await
+                .unwrap()
+        };
+        let row = |text: &str| -> Value {
+            let rows = text
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok());
+            rows.collect()
+        };
+        let longest = "a".repeat(128);
+        let mut spends = Vec::new();
+        let mut message = 0;
+        for provider in ["openai-codex", "anthropic"] {
+            let account = format!("{provider}/5");
+            let listing = |ids: &[&Value], next: &Value| {
+                let limits = ["7d", "7d:fable"];
+                let credits: Vec<Value> = ids
+                    .iter()
+                    .zip(limits)
+                    .map(|(id, limit)| {
+                        json!({"id": id, "clears": [limit], "usable": true,
+                            "status": "available", "remainingCount": 1})
+                    })
+                    .collect();
+                json!({"accounts": [{"provider": provider, "credentialId": 5,
+                    "availableCount": ids.len(), "redeemableCount": 1, "nextCreditId": next,
+                    "credits": credits}]})
+            };
+            for bad in [
+                json!("a".repeat(129)),
+                json!(""),
+                json!("a b"),
+                json!("a:b"),
+                json!("$(a)"),
+                json!("é"),
+                json!("fable-2610 "),
+                json!(7),
+                Value::Null,
+            ] {
+                let case = format!("{provider} {bad}");
+                message += 1;
+                let w = word_of(&message.to_string()).await;
+                // The account has a reset to choose, then only ones that cannot be named.
+                for (good, next) in [(json!(longest), json!(longest)), (bad.clone(), bad.clone())] {
+                    let named = good == json!(longest);
+                    omp.lists(&listing(&[&good, &bad], &next));
+                    let aliases = std::collections::BTreeMap::new();
+                    let listed =
+                        crate::omp::usage::saved_resets(&omp.omp, &aliases, true, CHILD_WAIT)
+                            .await
+                            .unwrap();
+                    let why = omp.spend(&store, &w, &account).await.unwrap_err();
+                    assert_eq!(why.contains("pass the reset value"), named, "{case}: {why}");
+                    let full = named.then(|| format!("{account}:{longest}"));
+                    for kinds in [&row(&listed)[0]["kinds"], &row(&why)] {
+                        assert_eq!(kinds.as_array().unwrap().len(), 2, "{case}: {kinds}");
+                        assert_eq!(kinds[0]["reset"], json!(full), "{case}");
+                        assert_eq!(kinds[0]["usable"], named, "{case}");
+                        assert_eq!(kinds[1]["reset"], Value::Null, "{case}");
+                        assert_eq!(kinds[1]["usable"], false, "{case}");
+                    }
+                    let raw = format!("{account}:{}", bad.as_str().unwrap_or_default());
+                    let refused = match reset_target(&raw) {
+                        Ok(target) => {
+                            let owner = w.admission("omp.reset");
+                            spend_reset(
+                                &store,
+                                &tokio::sync::Mutex::new(()),
+                                &omp.omp,
+                                owner,
+                                &target,
+                                ResetVia::Tool,
+                            )
+                            .await
+                            .is_err()
+                        }
+                        Err(_) => true,
+                    };
+                    assert!(refused, "{case}");
+                    assert_eq!(omp.spends(), spends, "{case}");
+                }
+                // Alone it is no choice: the account spends it, and the message still can.
+                omp.lists(&listing(&[&bad], &bad));
+                omp.spend(&store, &w, &account).await.unwrap();
+                spends.push(account.clone());
+                assert_eq!(omp.spends(), spends, "{case}");
+            }
+            message += 1;
+            let w = word_of(&message.to_string()).await;
+            let offered = format!("{account}:{longest}");
+            omp.lists(&listing(&[&json!(longest), &json!("a b")], &json!(longest)));
+            omp.spend(&store, &w, &offered).await.unwrap();
+            spends.push(offered);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn two_kinds_at_once_or_an_unreadable_listing_never_spend_twice() {
+        let omp = ResetOmp::new("19.8.10");
+        let (store, _writer, _dir) = open_temp("reset-race");
+        hand(&store, "1", crate::host::inbox::LEAD, "reset it").await;
+        let w = word(&store, &cite("discord:7/1")).await.unwrap();
+        std::fs::write(omp.dir.join("listing"), "not json").unwrap();
+        assert!(omp.spend(&store, &w, "codex/5").await.is_err());
+        omp.lists(&json!({"accounts": []}));
+        assert!(omp.spend(&store, &w, "codex/5").await.is_err());
+        assert_eq!(omp.spends(), Vec::<String>::new());
+        omp.lists(&reset_listing("openai-codex", 2, true));
+        let (a, b) = tokio::join!(
+            omp.spend(&store, &w, "codex/5:full-2612"),
+            omp.spend(&store, &w, "codex/5:fable-2610")
+        );
+        assert!(a.is_ok() != b.is_ok(), "{a:?} {b:?}");
+        assert_eq!(omp.spends().len(), 1);
+    }
+
+    /// Before 19.8.10 OMP takes no reset ID and spends the next one of an account by itself.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_older_omp_spends_by_account_only() {
+        let omp = ResetOmp::new("19.8.9");
+        let (store, _writer, _dir) = open_temp("reset-old");
+        hand(&store, "1", crate::host::inbox::LEAD, "reset it").await;
+        let w = word(&store, &cite("discord:7/1")).await.unwrap();
+        omp.lists(&reset_listing("anthropic", 2, true));
+        let why = omp.spend(&store, &w, "claude/5:full-2612").await;
+        assert!(why.unwrap_err().contains("19.8.10"));
+        assert_eq!(omp.spends(), Vec::<String>::new());
+        omp.spend(&store, &w, "claude/5").await.unwrap();
+        assert_eq!(omp.spends(), ["anthropic/5"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_single_remaining_reset_still_says_which_limit_it_clears() {
+        let omp = ResetOmp::new("19.8.10");
+        for (title, limit) in [("Full", "anthropic:5h"), ("Fable", "anthropic:7d:fable")] {
+            let mut listing = reset_listing("anthropic", 1, true);
+            let credit = &mut listing["accounts"][0]["credits"][0];
+            credit["title"] = json!(title);
+            credit["clears"] = json!([limit]);
+            omp.lists(&listing);
+            let aliases = std::collections::BTreeMap::new();
+            let listed = crate::omp::usage::saved_resets(&omp.omp, &aliases, true, CHILD_WAIT)
+                .await
+                .unwrap();
+            let row: Value = listed
+                .lines()
+                .find_map(|line| serde_json::from_str(line).ok())
+                .unwrap();
+            assert_eq!(row["title"], title);
+            assert_eq!(row["clears"], json!([limit]));
+            assert_eq!(row["reset"], "anthropic/5");
+            assert!(row.get("kinds").is_none());
+        }
+        assert_eq!(omp.spends(), Vec::<String>::new());
     }
 
     #[tokio::test]

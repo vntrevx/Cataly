@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- With OMP 19.8.10 or newer, choose which saved reset to use now when an account has
+  resets that clear different limits. A refused choice no longer uses up the request.
+  Scheduled resets still require an account with an unambiguous kind.
 - Windows Setup now adds Cataly to Start, Control Panel and Installed apps. Run the
   new Setup to add these entries to an existing installation. Uninstall keeps your
   settings and conversations unless you explicitly confirm their permanent removal.

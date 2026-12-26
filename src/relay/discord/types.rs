@@ -647,7 +647,7 @@ mod tests {
         assert!(matches!(parse(json!([])), usage_reset::Command::List));
         assert!(matches!(
             parse(json!([count, account])),
-            usage_reset::Command::Use(id) if id == "openai-codex/2"
+            usage_reset::Command::Use(id) if id.account() == "openai-codex/2"
         ));
         for options in [
             Value::Null,

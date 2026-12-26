@@ -478,7 +478,10 @@ doesn't do that. If you are already at quota, use a text command without a model
 `/usage-reset` asks OMP for the saved and usable counts by account. No model turn or
 redemption is needed. On Discord, use the command picker in a watched room for a private
 reply. A text reply is visible to that conversation and contains provider IDs, local account
-numbers and counts, not emails, account names or credentials.
+numbers and counts, not emails, account names or credentials. With OMP 19.8.10 or newer,
+check which limits a saved reset clears and when it expires. If different kinds are saved,
+use the listed `provider/number:reset-id` for immediate use. A scheduled order takes
+only an account and requires that its saved resets clear the same limits.
 
 Only the configured owner can use this command. To spend **one** saved reset, give the
 listed account and the explicit count `1`. For example, `/usage-reset openai-codex/2 1`

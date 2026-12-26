@@ -706,7 +706,11 @@ handle a payment offer. The controls below are not a provider billing cap:
   A lost response is not proof that nothing was spent: read the original result and check balances
   without repeating the spend. The hub admits one attempt per
   canonical provider and numeric credential ID per message, one account at a time. Listing spends
-  nothing. Before starting OMP it records the target and the old message key together in `once_ids`.
+  nothing. With OMP 19.8.10 or newer, both immediate paths check the inventory before
+  claiming an attempt. If resets clear different limits, choose a listed
+  `<provider>/<id>:<reset-id>`. A refused choice leaves the attempt available.
+  A different reset ID is not a new account. Before the spend the hub records the target
+  and the old message key together in `once_ids`.
   A companion marker distinguishes these writes from older spends with no known target. Those block
   every account, as does a rollback to a message-only reader. A failed attempt stays claimed.
 - The lead supplies `count: 1` and an explicit `at` (`now` or a later time) to use a reset.

@@ -1860,7 +1860,7 @@ mod tests {
         let admitted = socket.slash_command(&envelope, 123).await.unwrap().unwrap();
         assert!(
             matches!(admitted, Admission::Reset { command: UsageReset::Use(target), channel, trigger, received_ms: 123 }
-            if target == "openai-codex/2" && channel == "C1" && trigger == "stable.1.hash")
+            if target.account() == "openai-codex/2" && channel == "C1" && trigger == "stable.1.hash")
         );
         for (path, replacement) in [
             ("/payload/team_id", "T0OTHER"),

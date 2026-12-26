@@ -657,7 +657,7 @@ fn reset_once(
     target: &str,
     now: i64,
 ) -> rusqlite::Result<LeadDone> {
-    let scoped = format!("by-target:{}", owner.identity);
+    let scoped = reset_scope(owner);
     if !owner_remembered(tx, &scoped)? {
         let first = spend_once(tx, owner, now)?;
         if first != LeadDone::Done {
@@ -665,11 +665,20 @@ fn reset_once(
         }
         remember_owner(tx, &scoped, now)?;
     }
-    let account = OwnerAdmission {
+    spend_once(tx, &reset_account(owner, target), now)
+}
+
+/// Marks a message whose resets are recorded per account.
+fn reset_scope(owner: &OwnerAdmission) -> String {
+    format!("by-target:{}", owner.identity)
+}
+
+/// One account's attempt on a message, whichever of its resets the attempt names.
+fn reset_account(owner: &OwnerAdmission, target: &str) -> OwnerAdmission {
+    OwnerAdmission {
         identity: format!("{target}:{}", owner.identity),
         admitted_ms: owner.admitted_ms,
-    };
-    spend_once(tx, &account, now)
+    }
 }
 
 fn private_once(
@@ -740,6 +749,20 @@ impl Reads {
                 },
             )
             .optional()
+    }
+
+    /// Why [`LeadWrite::ResetOnce`] would refuse now, claiming nothing.
+    pub(crate) fn reset_refusal(
+        &self,
+        owner: &OwnerAdmission,
+        target: &str,
+        now: i64,
+    ) -> rusqlite::Result<Option<&'static str>> {
+        if self.identity_known(OWNER_ONCE, &reset_scope(owner))? {
+            self.owner_admission_refusal(&reset_account(owner, target), now)
+        } else {
+            self.owner_admission_refusal(owner, now)
+        }
     }
 
     pub(crate) fn owner_admission_refusal(
