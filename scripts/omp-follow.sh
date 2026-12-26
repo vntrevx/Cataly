@@ -48,7 +48,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-targets="linux-x64 linux-arm64 darwin-arm64 darwin-x64 windows-x64"
+targets="linux-x64 linux-arm64 darwin-arm64 windows-x64"
 constant='^pub(crate) const TESTED: Version = Version(\([0-9]*\), \([0-9]*\), \([0-9]*\));$'
 tested=$(sed -n "s/$constant/\1.\2.\3/p" "$root/src/omp/mod.rs")
 [ -n "$tested" ] || fail "src/omp/mod.rs holds no TESTED constant"
@@ -225,7 +225,7 @@ decide() {
 	elif [ -z "$other" ]; then
 		action=bump
 		{
-			echo "Cataly's contract suite passed against stock OMP $tag on all five targets in the $kind ci run on main (commit $sha): $url"
+			echo "Cataly's contract suite passed against stock OMP $tag on all four targets in the $kind ci run on main (commit $sha): $url"
 			echo
 			for t in $targets; do
 				echo "- $t: $(job "contract against latest OMP ($t)" html_url)"

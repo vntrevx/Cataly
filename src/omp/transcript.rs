@@ -179,38 +179,7 @@ enum Leaf {
     Own,
 }
 
-/// [`BranchStep`] of an entry parsed whole: the reading every other one must agree with.
-fn branch_step(entry: &Value) -> BranchStep {
-    if entry.get("type").and_then(Value::as_str) == Some("custom_message")
-        && entry.get("customType").and_then(Value::as_str) == Some("session-transfer")
-        && entry
-            .get("details")
-            .is_some_and(|d| d.get("kind").and_then(Value::as_str) == Some("departed"))
-    {
-        return BranchStep::Departed;
-    }
-    let Some(id) = entry.get("id").and_then(Value::as_str).map(str::to_owned) else {
-        return BranchStep::Skip;
-    };
-    if entry.get("type").and_then(Value::as_str) == Some("session") {
-        return BranchStep::Skip;
-    }
-    let Some(parsed) = branch_entry(entry) else {
-        return BranchStep::Skip;
-    };
-    let leaf = match entry.get("activeLeafId") {
-        Some(Value::Null) => Leaf::None,
-        Some(Value::String(active)) => Leaf::Named(active.clone()),
-        _ => Leaf::Own,
-    };
-    BranchStep::Entry {
-        id,
-        entry: parsed,
-        leaf,
-    }
-}
-
-/// The fields [`branch_step`] reads, taken from a line without building the entry: every message
+/// The fields [`BranchLine::step`] reads, taken from a line without building the entry: every message
 /// and tool result of a session passes here each time it is resumed, and none of their text is
 /// used. A field absent and a field null differ only where [`Given`] keeps the difference.
 #[derive(serde::Deserialize)]
@@ -310,7 +279,42 @@ impl BranchLine {
         Some(fields)
     }
 
-    /// [`branch_step`] of an entry with these fields.
+    /// Fall back to JSON's last-key-wins behavior. Ignore wrong field types, but keep explicit
+    /// null distinct from absent for parent and leaf. Non-object lines are malformed.
+    fn whole(line: &[u8]) -> Option<Self> {
+        fn text(value: &mut Value, key: &str) -> Option<String> {
+            match value.get_mut(key)?.take() {
+                Value::String(s) => Some(s),
+                _ => None,
+            }
+        }
+        fn given(value: &mut Value, key: &str) -> Given {
+            match value.get_mut(key).map(Value::take) {
+                Some(Value::String(s)) => Given::Text(s),
+                Some(Value::Null) => Given::Null,
+                _ => Given::Absent,
+            }
+        }
+        let mut entry: Value = serde_json::from_slice(line).ok()?;
+        entry.as_object()?;
+        Some(Self {
+            kind: text(&mut entry, "type"),
+            custom: text(&mut entry, "customType"),
+            details: entry.get_mut("details").map(|d| BranchDetails {
+                kind: text(d, "kind"),
+            }),
+            id: text(&mut entry, "id"),
+            parent: given(&mut entry, "parentId"),
+            model: text(&mut entry, "model"),
+            role: text(&mut entry, "role"),
+            message: entry.get_mut("message").map(|m| BranchMessage {
+                role: text(m, "role"),
+                provider: text(m, "provider"),
+                model: text(m, "model"),
+            }),
+            leaf: given(&mut entry, "activeLeafId"),
+        })
+    }
     fn step(self) -> BranchStep {
         let kind = self.kind.as_deref();
         if kind == Some("custom_message")
@@ -359,50 +363,6 @@ impl BranchLine {
         };
         BranchStep::Entry { id, entry, leaf }
     }
-}
-
-fn branch_entry(entry: &Value) -> Option<BranchEntry> {
-    let parent = match entry.get("parentId") {
-        Some(Value::Null) => None,
-        Some(Value::String(parent)) => Some(parent.clone()),
-        _ => return None,
-    };
-    if entry.get("type").and_then(Value::as_str) == Some("model_change")
-        && let Some(model) = entry
-            .get("model")
-            .and_then(Value::as_str)
-            .filter(|m| !m.is_empty())
-    {
-        let role = entry
-            .get("role")
-            .and_then(Value::as_str)
-            .unwrap_or("default");
-        return Some(BranchEntry {
-            parent,
-            model: Some((role.to_owned(), model.to_owned())),
-            assistant_model: None,
-        });
-    }
-    if entry.get("type").and_then(Value::as_str) == Some("message")
-        && let Some(message) = entry.get("message").filter(|m| m.is_object())
-        && message.get("role").and_then(Value::as_str) == Some("assistant")
-        && let (Some(provider), Some(model)) = (
-            message.get("provider").and_then(Value::as_str),
-            message.get("model").and_then(Value::as_str),
-        )
-        && model != "<synthetic>"
-    {
-        return Some(BranchEntry {
-            parent,
-            model: None,
-            assistant_model: Some(format!("{provider}/{model}")),
-        });
-    }
-    Some(BranchEntry {
-        parent,
-        model: None,
-        assistant_model: None,
-    })
 }
 
 /// `provider/id`, neither part empty, no whitespace or control characters.
@@ -967,16 +927,10 @@ fn read_branch(handle: File, cwd: PathBuf) -> Result<Transcript> {
             return Err(TranscriptError::TooLarge);
         }
         trim_newline(&mut line);
-        let step = if let Some(fields) = BranchLine::of(&line) {
-            fields.step()
-        } else {
-            let entry: Value =
-                serde_json::from_slice(&line).map_err(|_| TranscriptError::Malformed)?;
-            if !entry.is_object() {
-                return Err(TranscriptError::Malformed);
-            }
-            branch_step(&entry)
-        };
+        let step = BranchLine::of(&line)
+            .or_else(|| BranchLine::whole(&line))
+            .ok_or(TranscriptError::Malformed)?
+            .step();
         let (id, parsed, active) = match step {
             BranchStep::Departed => {
                 return Err(TranscriptError::Verification(VerificationCheck::Departed));
@@ -1034,7 +988,7 @@ pub(crate) enum Found {
 /// does not count. Absence needs every line of the file read and parsed within [`MARKER_BUDGET`].
 /// On an oversized file only the bounded tail is checked, which can prove presence, not absence.
 pub(crate) fn find_marker(path: &Path, marker: &str) -> Result<Found> {
-    marker_search(path, marker, true)
+    marker_search(path, marker, true, &mut |text| text.contains(marker))
 }
 
 /// Whether a user entry of `path` carries `marker`: [`find_marker`]'s `Yes`, searched over the same
@@ -1042,7 +996,35 @@ pub(crate) fn find_marker(path: &Path, marker: &str) -> Result<Found> {
 /// that do not contain the marker are not parsed (and a search that `find_marker` would end on its
 /// time budget can finish). For a caller to which every other outcome means the same.
 fn has_marker(path: &Path, marker: &str) -> Result<bool> {
-    Ok(marker_search(path, marker, false)? == Found::Yes)
+    Ok(marker_search(path, marker, false, &mut |text| text.contains(marker))? == Found::Yes)
+}
+
+/// The requested `[cataly:ID]` markers proved present in one search. A missing file, a partial
+/// read or an exhausted budget proves nothing about the markers left out.
+pub(crate) fn present_markers(path: &Path, markers: &[String]) -> Result<HashSet<String>> {
+    const PREFIX: &str = "[cataly:";
+    let mut pending: HashSet<_> = markers.iter().map(String::as_str).collect();
+    let mut found = HashSet::new();
+    if pending.is_empty() {
+        return Ok(found);
+    }
+    marker_search(path, PREFIX, false, &mut |text| {
+        // Only the last opening before each `]` can start a marker. Even a run of unclosed
+        // prefixes is scanned once, independently of the number of deliveries in flight.
+        let candidates = text
+            .split_inclusive(']')
+            .filter_map(|part| part.get(part.rfind(PREFIX)?..));
+        for candidate in candidates {
+            if let Some(marker) = pending.take(candidate) {
+                found.insert(marker.to_owned());
+                if pending.is_empty() {
+                    return true;
+                }
+            }
+        }
+        false
+    })?;
+    Ok(found)
 }
 
 /// A small suffix can prove a delivery or identify the last message without reading the whole
@@ -1068,8 +1050,14 @@ fn probe_tail<T>(
     probe(suffix)
 }
 
-/// [`find_marker`]; with `proof` false, only `Yes` means anything.
-fn marker_search(path: &Path, marker: &str, proof: bool) -> Result<Found> {
+/// Parse lines carrying `needle` until `matched` has seen everything it needs in user text.
+/// With `proof` false, only positive matches mean anything.
+fn marker_search(
+    path: &Path,
+    needle: &str,
+    proof: bool,
+    matched: &mut dyn FnMut(&str) -> bool,
+) -> Result<Found> {
     let started = Instant::now();
     let mut file = match read_only(path) {
         Ok(f) => f,
@@ -1081,28 +1069,29 @@ fn marker_search(path: &Path, marker: &str, proof: bool) -> Result<Found> {
         return Err(TranscriptError::Io("not a regular file".into()));
     }
     let mut scan = MarkerScan {
-        text: marker,
+        text: needle,
+        matched,
         started,
         doubt: None,
-        proof,
+        proof: false,
     };
-    // Only a positive match or a spent budget is conclusive here. Leave the first doubt to
-    // the ordinary tail-then-head search, even when the suffix held a malformed entry.
-    if let Some(found) = probe_tail(&mut file, info.len(), |mut suffix| {
-        MarkerScan {
-            proof: false,
-            doubt: None,
-            ..scan
+    // A presence search keeps the probe's hits and need not scan those lines again. An absence
+    // proof must still check every line in file order within each window, including the suffix.
+    let mut end = info.len();
+    if let Some(found) = probe_tail(&mut file, end, |mut suffix| {
+        if !proof {
+            end -= suffix.len() as u64;
         }
-        .lines(&mut suffix)
+        scan.lines(&mut suffix)
     })? {
         return Ok(found);
     }
+    scan.proof = proof;
     let start = info.len().saturating_sub(SEARCH_TAIL);
     // On a miss, batch the long forward scan in blocks as large as the probe.
     let mut tail = if info.len() > PROBE_BYTES as u64 {
         file.seek(SeekFrom::Start(start))?;
-        BufReader::with_capacity(PROBE_BYTES, file.take(info.len() - start))
+        BufReader::with_capacity(PROBE_BYTES, file.take(end - start))
     } else {
         // No probe ran: the freshly opened file is still at the start.
         BufReader::new(file.take(info.len()))
@@ -1133,6 +1122,7 @@ fn marker_search(path: &Path, marker: &str, proof: bool) -> Result<Found> {
 /// still prove the marker there.
 struct MarkerScan<'a> {
     text: &'a str,
+    matched: &'a mut dyn FnMut(&str) -> bool,
     started: Instant,
     doubt: Option<String>,
     /// Absence is to be proved: every line without the marker is checked to be JSON.
@@ -1172,7 +1162,9 @@ impl MarkerScan<'_> {
             }
             if contains(&line, self.text) {
                 match serde_json::from_slice::<Value>(&line) {
-                    Ok(entry) if user_text_has(&entry, self.text) => return Ok(Some(Found::Yes)),
+                    Ok(entry) if user_text_has(&entry, self.matched) => {
+                        return Ok(Some(Found::Yes));
+                    }
                     Ok(_) => {}
                     Err(_) if complete => {
                         self.doubt("an entry carrying the marker is not valid JSON");
@@ -1191,7 +1183,9 @@ impl MarkerScan<'_> {
     }
 
     fn doubt(&mut self, why: &str) {
-        self.doubt.get_or_insert_with(|| why.to_string());
+        if self.proof {
+            self.doubt.get_or_insert_with(|| why.to_string());
+        }
     }
 }
 
@@ -1210,8 +1204,8 @@ fn contains(haystack: &[u8], needle: &str) -> bool {
 }
 
 /// A user message, or the custom message the terminal runtime's bridge delivers (EXT req. 25), whose
-/// text carries `marker`.
-fn user_text_has(entry: &Value, marker: &str) -> bool {
+/// text satisfies `matched`.
+fn user_text_has(entry: &Value, matched: &mut dyn FnMut(&str) -> bool) -> bool {
     let content = match entry.get("type").and_then(Value::as_str) {
         Some("custom_message") => entry.get("content"),
         Some("message") => {
@@ -1226,12 +1220,12 @@ fn user_text_has(entry: &Value, marker: &str) -> bool {
         _ => return false,
     };
     match content {
-        Some(Value::String(text)) => text.contains(marker),
+        Some(Value::String(text)) => matched(text),
         Some(Value::Array(parts)) => parts.iter().any(|p| {
             p.get("type").and_then(Value::as_str) == Some("text")
                 && p.get("text")
                     .and_then(Value::as_str)
-                    .is_some_and(|t| t.contains(marker))
+                    .is_some_and(&mut *matched)
         }),
         _ => false,
     }
@@ -2380,6 +2374,22 @@ pub(crate) async fn present(path: PathBuf, marker: String) -> Result<bool> {
         return Ok(search(path, marker).await? == Found::Yes);
     }
     crate::sys::blocking(move || has_marker(&path, &marker))
+        .await
+        .map_err(|e| TranscriptError::Io(format!("search task: {e}")))?
+}
+
+/// [`present_markers`] on the blocking pool or on the worker that owns the file.
+pub(crate) async fn present_many(path: PathBuf, markers: Vec<String>) -> Result<HashSet<String>> {
+    if let Some((worker, file)) = crate::worker::split_remote(&path) {
+        let link = crate::worker::link::connect(worker)
+            .await
+            .map_err(TranscriptError::Io)?;
+        return link
+            .find_markers(file, &markers)
+            .await
+            .map_err(TranscriptError::Io);
+    }
+    crate::sys::blocking(move || present_markers(&path, &markers))
         .await
         .map_err(|e| TranscriptError::Io(format!("search task: {e}")))?
 }
@@ -3758,6 +3768,58 @@ mod tests {
         assert_eq!(find_marker(&path, "[cataly:ccc]").unwrap(), Found::Yes);
     }
 
+    #[test]
+    fn marker_batch_matches_only_exact_user_and_custom_text() {
+        let dir = crate::sys::fs::tests::scratch("marker-batch");
+        let path = dir.join("s.jsonl");
+        fs::write(
+            &path,
+            r#"{"type":"message","message":{"role":"user","content":"[cataly:ab][cataly:abc] [cataly:other]"}}
+{"type":"message","message":{"role":"custom","content":[{"type":"text","text":"[cataly:d]"},{"type":"text","text":"[cataly:e]"}]}}
+{"type":"custom_message","content":"[cataly:unfinished [cataly:f]"}
+{"type":"message","message":{"role":"assistant","content":"[cataly:g]"}}
+{"type":"message","message":{"role":"toolResult","content":"[cataly:h]"}}
+{"type":"message","message":{"role":"user","content":[{"type":"image","text":"[cataly:i]"}]}}
+{"type":"other","content":"[cataly:j]"}
+"#,
+        )
+        .unwrap();
+        let markers = ["a", "ab", "abc", "d", "e", "f", "g", "h", "i", "j"]
+            .map(|id| format!("[cataly:{id}]"));
+        assert_eq!(
+            present_markers(&path, &markers).unwrap(),
+            HashSet::from(["ab", "abc", "d", "e", "f"].map(|id| format!("[cataly:{id}]")))
+        );
+    }
+
+    #[tokio::test]
+    async fn marker_batch_keeps_only_confirmed_hits_in_the_named_file() {
+        let dir = crate::sys::fs::tests::scratch("marker-batch-route");
+        let path = dir.join("s.jsonl");
+        let markers = || vec!["[cataly:one]".into(), "[cataly:two]".into()];
+        fs::write(
+            dir.join("other.jsonl"),
+            r#"{"type":"message","message":{"role":"user","content":"[cataly:two]"}}"#,
+        )
+        .unwrap();
+        assert!(
+            present_many(path.clone(), markers())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        fs::write(
+            &path,
+            r#"{"type":"message","message":{"role":"user","content":"[cataly:one]"}}
+{"type":"message","message":{"role":"user","content":"[cataly:two]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            present_many(path, markers()).await.unwrap(),
+            HashSet::from(["[cataly:one]".to_string()])
+        );
+    }
+
     /// A delivery marker older than the newest 8 MiB is found; absence is proved only by reading
     /// the whole file, so a long transcript is not mistaken for one without the entry.
     #[test]
@@ -3786,6 +3848,11 @@ mod tests {
         // The search without a proof of absence reads the head part too.
         assert!(has_marker(&path, "[cataly:old]").unwrap());
         assert!(!has_marker(&path, "[cataly:none]").unwrap());
+        let markers = ["[cataly:old]".to_string(), "[cataly:new]".to_string()];
+        assert_eq!(
+            present_markers(&path, &markers).unwrap(),
+            HashSet::from(markers)
+        );
         // The entry the tail starts inside is read whole by the head part.
         let edge = user(&format!("[cataly:edge] {}", "y".repeat(64)));
         let assistant = |text: &str| {

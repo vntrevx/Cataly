@@ -51,22 +51,22 @@ impl<R: Runtime> Lead<R> {
     /// The kept session while the lead is asleep.
     pub(crate) fn asleep(&self) -> Option<Asleep> {
         let asleep = self.sleep().clone();
-        asleep.filter(|_| self.phase().0 == Phase::Asleep)
+        asleep.filter(|_| self.phase().kind == Phase::Asleep)
     }
 
     fn fall_asleep(&self, asleep: Asleep) {
-        *self.phase() = (Phase::Asleep, None);
+        self.set_phase(Phase::Asleep, None);
         *self.sleep() = Some(asleep);
     }
 
     /// The lead sleeps and a message that starts a turn waits for it.
     pub(super) async fn wants_wake(&self) -> bool {
-        self.phase().0 == Phase::Asleep && self.mailbox.waking_pending().await
+        self.phase().kind == Phase::Asleep && self.mailbox.waking_pending().await
     }
 
     /// At hub start: a lead the previous run put to sleep stays asleep until it is needed.
     pub(super) async fn keep_asleep(&self) {
-        if self.env.config.borrow().lead.is_none() || self.phase().0 != Phase::NotStarted {
+        if self.env.config.borrow().lead.is_none() || self.phase().kind != Phase::NotStarted {
             return;
         }
         let pin = self
@@ -79,16 +79,16 @@ impl<R: Runtime> Lead<R> {
         let selected = match self.resolve(pin).await {
             Ok(selected) => selected,
             Err(error) => {
-                self.set_phase(Phase::Held, Some(error));
+                self.set_hold(error.into());
                 return;
             }
         };
-        if let Some(reason) = selected.hold {
-            self.set_phase(Phase::Held, Some(reason));
+        if let Some(hold) = selected.hold {
+            self.set_hold(hold);
             return;
         }
         if selected.intent != "resume" {
-            self.set_phase(Phase::Held, Some("fresh start did not bind; choose `chat start --fresh` or `chat start` to resume old".into()));
+            self.set_hold(super::Hold::new(super::Cause::Fresh, "fresh start did not bind; choose `chat start --fresh` or `chat start` to resume old".into()));
             return;
         }
         let last = selected.row;
@@ -111,7 +111,7 @@ impl<R: Runtime> Lead<R> {
     /// How long until the idle timer is due, while a live lead may sleep.
     pub(super) fn sleep_wait(&self) -> Option<Duration> {
         let (after, _) = self.sleep_policy()?;
-        (self.phase().0 == Phase::Live).then(|| after.saturating_sub(self.quiet_for()))
+        (self.phase().kind == Phase::Live).then(|| after.saturating_sub(self.quiet_for()))
     }
 
     /// Puts the lead to sleep once it has been idle for `idle_sleep`.
@@ -119,7 +119,7 @@ impl<R: Runtime> Lead<R> {
         let Some((after, with_work)) = self.sleep_policy() else {
             return;
         };
-        if self.phase().0 != Phase::Live
+        if self.phase().kind != Phase::Live
             || self.quiet_for() < after
             || !self.idle_now(with_work).await
         {
@@ -141,7 +141,7 @@ impl<R: Runtime> Lead<R> {
 
     /// Whether the lead is idle now; a busy lead restarts the idle count. A failed read is busy.
     async fn idle_now(&self, with_work: bool) -> bool {
-        let session_idle = self.phase().0 == Phase::Live
+        let session_idle = self.phase().kind == Phase::Live
             && self.current().filter(|s| s.alive()).is_some_and(|s| {
                 let snapshot = s.snapshot();
                 // Background work the hub's own interrupt left running keeps it awake: OMP

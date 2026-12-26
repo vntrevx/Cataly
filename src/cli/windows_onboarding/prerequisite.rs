@@ -1,29 +1,30 @@
 //! OMP preparation before activation. Only the later setup wizard can change `[omp] path`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::{
-    Failure, OMP_DIGEST, OMP_SIZE, OmpSetup, frame, local_program, owner_only, select_omp,
+    Failure, OMP_DIGEST, OMP_SIZE, OmpSetup, frame, local_program, owned_omp, owner_only,
+    select_omp,
 };
 use crate::cli::windows_download;
 use crate::sys::{install::Layout, paths::Paths, release};
 use crate::{config, omp};
 
-pub(super) fn locations() -> Result<(PathBuf, PathBuf), Failure> {
-    Ok((
-        local_program(r"omp\omp.exe")?,
-        local_program(r"CatalyTools\omp-19.6.0\omp.exe")?,
-    ))
-}
-
 pub(super) async fn download(exe: &Path) -> Result<(), String> {
+    let tools = exe
+        .parent()
+        .and_then(Path::parent)
+        .ok_or("Missing Cataly tools folder.")?;
+    crate::sys::fs::ensure_private_dir(tools).map_err(|err| err.to_string())?;
     windows_download::install(
         "https://github.com/can1357/oh-my-pi/releases/download/v19.6.0/omp-windows-x64.exe",
         OMP_DIGEST,
         OMP_SIZE,
         exe,
     )
-    .await
+    .await?;
+    // install publishes only a complete download with the pinned size and SHA-256.
+    owned_omp::record(exe, OMP_DIGEST)
 }
 
 // Include the repair directories created by interactive setup. A different spelling of the

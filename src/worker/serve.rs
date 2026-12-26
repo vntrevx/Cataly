@@ -910,7 +910,7 @@ async fn handle(
             create_session_dir(&worker, &path)?;
             Ok(json!({}))
         }
-        FileJob::Transcript(name, params) => transcript(&worker, &name, &params),
+        FileJob::Transcript(name, params) => transcript(&worker, &name, params),
         FileJob::Workspace(params) => {
             if params.get("identity_only") == Some(&Value::Bool(true)) {
                 let root_id = workspace::root_id(&worker.root)
@@ -1022,6 +1022,7 @@ async fn hello(worker: &Worker, workspace: &WorkspaceSupport) -> Hello {
         root: worker.root.display().to_string(),
         empty_workspace: current && workspace.available(),
         managed_superkit: current,
+        find_markers: current,
         omp,
         git,
         bridge_link: crate::omp::extension::check().err(),
@@ -1182,6 +1183,14 @@ impl ChildCommand {
         p: &SpawnParams,
     ) -> Result<Self, String> {
         let mut command = Self::new(worker, &p.argv, &p.env);
+        // Never send a hub-local executable, path or RAM budget across SSH.
+        if p.env.contains_key("CATALY_LAUNCH") {
+            crate::omp::launch::analyzer::attach(
+                &mut command.argv,
+                &worker.root,
+                worker.path.as_deref(),
+            );
+        }
         if let Some(identity) = &p.workspace {
             command =
                 Self::in_workspace(command, worker, workspace, p.cwd.as_deref(), identity).await?;
@@ -1757,11 +1766,24 @@ fn forget(hub: &str) -> Result<Value, String> {
 }
 
 /// `find` and `verify`: the hub's own session-file parsers, run on the worker where the file is.
-fn transcript(worker: &Worker, name: &str, params: &Value) -> Result<Value, String> {
-    use crate::omp::transcript::{Folder, Found, exact, find_marker};
+fn transcript(worker: &Worker, name: &str, mut params: Value) -> Result<Value, String> {
+    use crate::omp::transcript::{Folder, Found, exact, find_marker, present_markers};
+    let batch = params.get_mut("markers").map(Value::take);
     let text = |key: &str| params.get(key).and_then(Value::as_str).unwrap_or_default();
     let path = worker.confine(text("path"))?;
     if name == method::FIND {
+        if let Some(values) = batch {
+            if !matches!(&values, Value::Array(v) if v.len() <= super::FIND_MAX) {
+                return Err("invalid delivery marker batch".into());
+            }
+            let markers: Vec<String> =
+                serde_json::from_value(values).map_err(|_| "invalid delivery marker batch")?;
+            if !markers.iter().all(|m| super::delivery_marker(m)) {
+                return Err("invalid delivery marker".into());
+            }
+            let present = present_markers(&path, &markers).map_err(|e| e.to_string())?;
+            return Ok(json!({ "present": present }));
+        }
         let (found, reason) = match find_marker(&path, text("marker")).map_err(|e| e.to_string())? {
             Found::Yes => ("yes", None),
             Found::Absent => ("absent", None),
@@ -1818,6 +1840,50 @@ mod tests {
     use rustix::io::Errno;
     use tokio::io::AsyncReadExt as _;
     use tokio::net::UnixStream;
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn hosted_analyzer_uses_the_worker_root_and_captured_path_only_for_sessions() {
+        let root = crate::sys::fs::tests::scratch("worker-analyzer");
+        let worker = Worker {
+            hub: "123456".into(),
+            root: root.to_path_buf(),
+            socket: root.join("bridge.sock"),
+            omp: "/worker/omp".into(),
+            path: Some(root.display().to_string()),
+            attempts: Attempts::new(&root),
+            children: Mutex::new(HashMap::new()),
+        };
+        let workspace = WorkspaceSupport::capture(&root);
+        let mut params = SpawnParams {
+            argv: vec!["omp".into()],
+            ..SpawnParams::default()
+        };
+        let probe = ChildCommand::for_omp(&worker, &workspace, &params)
+            .await
+            .unwrap();
+        assert_eq!(probe.argv, ["/worker/omp"]);
+        params.env.insert("CATALY_LAUNCH".into(), "token".into());
+        let plugin = root.join("omp-lsp/plugin");
+        let flag = format!("--plugin-dir={}", plugin.display());
+        let launcher = plugin.join("rust-analyzer");
+        for installed in [false, true] {
+            if installed {
+                std::os::unix::fs::symlink("/bin/sh", root.join("rust-analyzer")).unwrap();
+            }
+            let hosted = ChildCommand::for_omp(&worker, &workspace, &params)
+                .await
+                .unwrap();
+            assert_eq!(hosted.argv, ["/worker/omp", &flag]);
+            let config: Value =
+                serde_json::from_slice(&std::fs::read(plugin.join("lsp.json")).unwrap()).unwrap();
+            assert_eq!(
+                config["servers"]["rust-analyzer"]["command"],
+                json!(installed.then_some(&launcher))
+            );
+            assert_eq!(launcher.is_file(), installed);
+        }
+    }
 
     #[tokio::test]
     async fn bridge_accept_recovers_after_temporary_errors() {

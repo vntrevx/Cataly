@@ -48,11 +48,8 @@ impl Snapshot {
             .map_or_else(|| "none".to_string(), sha256_hex)
     }
 
-    pub(crate) fn check_size(&self, path: &Path, bytes: &[u8]) -> Result<(), String> {
-        check_size(path, bytes, self.limit)
-    }
-
     /// The same file as it is now, read under the same bound.
+    #[cfg(feature = "phone")]
     pub(crate) fn reread(&self, path: &Path) -> Result<Self, String> {
         snapshot_bounded(path, self.limit)
     }
@@ -262,6 +259,21 @@ pub(crate) fn set_omp_path(text: &str, path: &str) -> Result<String, String> {
     };
     let settings = omp.get_ref().as_table().ok_or("[omp] must be a table")?;
     source::set_table_setting(text, settings, omp.span(), "path", &rendered, "path")
+}
+
+/// Keep the existing work table's spelling, including the legacy `[lanes]` name.
+pub(crate) fn set_work_model(text: &str, model: &str) -> Result<String, String> {
+    let document = source::document(text)?;
+    let root = document.get_ref();
+    let section = super::WORK_SECTION
+        .select(|key| root.contains_key(key))
+        .ok_or("[work] and [lanes] cannot be declared together")?;
+    let rendered = toml_string(model);
+    let Some(work) = root.get(section) else {
+        return Ok(append_setting(text, section, "model", &rendered));
+    };
+    let settings = work.get_ref().as_table().ok_or("[work] must be a table")?;
+    source::set_table_setting(text, settings, work.span(), "model", &rendered, "cwd")
 }
 
 /// Update Discord's watch list and, when needed, pin a previously implicit home.
@@ -599,6 +611,7 @@ pub(crate) fn set_voice_setting(text: &str, key: &str, rendered: &str) -> Result
 }
 
 /// Sets a `[phone]` key without changing the spelling of its table or keys.
+#[cfg(feature = "phone")]
 pub(crate) fn set_phone_setting(text: &str, key: &str, rendered: &str) -> Result<String, String> {
     let document = source::document(text)?;
     let Some(phone) = document.get_ref().get("phone") else {
@@ -728,6 +741,39 @@ mod tests {
                 set_omp_path(text, path).unwrap(),
                 text.replace("= 'omp'", &format!("= {}", toml_string(path)))
             );
+        }
+    }
+
+    #[test]
+    fn adding_work_model_preserves_empty_and_nested_tables() {
+        for (before, insertion) in [
+            ("work = {} # keep\n", "model = \"fake/a\""),
+            (
+                "lanes = { oversight = { enabled = false } } # keep\n",
+                "model = \"fake/a\", ",
+            ),
+            (
+                "'work' = { oversight.enabled = false } # keep\n",
+                "model = \"fake/a\", ",
+            ),
+            (
+                "  'lanes' . oversight.enabled = false # keep\r\n",
+                "'lanes' . model = \"fake/a\"\r\n  ",
+            ),
+            ("[work] # keep\n", "model = \"fake/a\"\n"),
+            (
+                "[lanes] # keep\n[lanes.oversight]\nenabled = false\n",
+                "model = \"fake/a\"\n",
+            ),
+            (
+                "[ 'work' . oversight ] # keep\r\nenabled = false\r\n",
+                "\r\n['work']\r\nmodel = \"fake/a\"\r\n",
+            ),
+        ] {
+            let edited = set_work_model(before, "fake/a").unwrap();
+            let config = config::parse(&edited).unwrap();
+            assert_eq!(config.lanes.model.as_deref(), Some("fake/a"), "{edited}");
+            assert_eq!(edited.replacen(insertion, "", 1), before, "{edited}");
         }
     }
 
@@ -942,6 +988,7 @@ mod tests {
         assert_eq!(read_private(&path, FILE_MAX).unwrap().unwrap(), b"[hub]\n");
     }
 
+    #[cfg(feature = "phone")]
     fn ordered<T: Copy>(items: &[T], reverse: bool) -> Vec<T> {
         if reverse {
             items.iter().copied().rev().collect()
@@ -950,6 +997,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "phone")]
     fn check_phone_table_form(
         (before, marker, comment, canonical_header): (&str, &str, Option<&str>, bool),
         edits: &[(&str, &str)],
@@ -990,6 +1038,7 @@ mod tests {
         assert_eq!(apply(&out), out, "retry duplicated or shifted settings");
     }
 
+    #[cfg(feature = "phone")]
     #[test]
     fn phone_settings_preserve_all_toml_table_spellings_and_comments() {
         let cases = [

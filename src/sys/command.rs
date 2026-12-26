@@ -306,8 +306,19 @@ fn spawn_child(cmd: Command, program: &str) -> Result<Spawned, CommandError> {
 
 /// Run a native `ChatGPT` login. The CLI opens the browser and receives its own callback.
 #[cfg(windows)]
-pub(crate) async fn browser_login(mut cmd: Command) -> Result<(), String> {
+pub(crate) async fn browser_login(cmd: Command) -> Result<(), String> {
+    browser_login_with_code(cmd, "ChatGPT", std::future::pending()).await
+}
+
+/// Race the CLI's own browser callback against one optional private line of input.
+#[cfg(windows)]
+pub(crate) async fn browser_login_with_code(
+    mut cmd: Command,
+    name: &str,
+    code: impl Future<Output = Result<String, String>>,
+) -> Result<(), String> {
     use process_wrap::tokio::{CommandWrap, CreationFlags, JobObject};
+    use tokio::io::AsyncWriteExt as _;
 
     // A browser that the CLI launched can outlive sign-in. Wait for the CLI alone and
     // terminate its job only on cancellation, timeout or a failed wait, not on job close.
@@ -331,20 +342,41 @@ pub(crate) async fn browser_login(mut cmd: Command) -> Result<(), String> {
         .wrap(CreationFlags(CREATE_NO_WINDOW))
         .wrap(JobObject)
         .spawn()
-        .map_err(|_| "Could not start ChatGPT sign-in.")?;
+        .map_err(|_| format!("Could not start {name} sign-in."))?;
     let mut login = Login {
         child,
         finished: false,
     };
-    // Keep the optional manual callback prompt pending instead of sending EOF on wait.
-    let _input = login.child.stdin().take();
-    let status = timeout(Duration::from_mins(5), login.child.inner_mut().wait())
-        .await
-        .map_err(|_| "ChatGPT sign-in timed out. Try signing in again.")?
-        .map_err(|_| "Could not check whether ChatGPT sign-in finished.")?;
+    // Keep stdin open even after a manual answer: EOF cancels a pending OMP login.
+    let mut input = login.child.stdin().take().ok_or("No sign-in input pipe.")?;
+    let status = timeout(Duration::from_mins(5), async {
+        let exit = login.child.inner_mut().wait();
+        tokio::pin!(exit);
+        let result = tokio::select! {
+            biased;
+            status = &mut exit => status,
+            answer = code => {
+                let mut answer = answer?;
+                answer.push('\n');
+                // A callback can win even during this write. In that case the CLI has
+                // already closed its input and its exit status is still authoritative.
+                if let Err(error) = input.write_all(answer.as_bytes()).await
+                    && error.kind() != std::io::ErrorKind::BrokenPipe
+                {
+                    return Err(format!("Could not send the {name} sign-in code."));
+                }
+                exit.await
+            }
+        };
+        result.map_err(|_| format!("Could not check whether {name} sign-in finished."))
+    })
+    .await
+    .map_err(|_| format!("{name} sign-in timed out. Try signing in again."))??;
     login.finished = true;
     if !status.success() {
-        return Err("ChatGPT sign-in was cancelled or failed. Try signing in again.".into());
+        return Err(format!(
+            "{name} sign-in was cancelled or failed. Try signing in again."
+        ));
     }
     Ok(())
 }

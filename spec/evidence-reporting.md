@@ -76,6 +76,8 @@ lane lifecycle area consumes the completion checker, the step records and the pu
 3. Authority: the daemon accepts a report only when the calling connection belongs to the current run of an open
    lane and to the OMP session recorded for that run. A report from an earlier run, a closed lane, or a session the
    lane no longer owns is refused with "the lane moved on". The lane never names its own key; the daemon knows it.
+   A message reference included in a report is context only: it neither chooses a destination nor
+   authorizes or consumes a model change. `needs: none` is the same as not asking for a reply.
 4. The daemon assigns a per-lane increasing report number, the acceptance time from its own clock, and the run
    identity, writes the record durably, and only then answers. The answer carries the report ID (lane key plus
    number), the time, and one line on the attached items: "nothing attached", "all attached items were seen
@@ -241,45 +243,26 @@ lane lifecycle area consumes the completion checker, the step records and the pu
 
 ### Completion signals (EVR-32, EVR-39)
 
-54. A completion condition is a non-empty list of signals given in structured form at launch. Kinds: pull request
-    merged (repository and number); issue closed (repository and number); command succeeds (argument list, optional
-    output pattern); file check (path, optional SHA-256, optional JSON field path and expected value); web check (URL,
-    expected status default 200, optional body pattern); pull request passes policy (repository and number). Changed
-    in 0.2.11: the policy kind is no longer accepted (req. 58).
-55. Launch refuses a condition with no signals or with an invalid signal, naming each one.
-56. A check runs all signals in parallel and returns per signal pass or fail and a detail of at most 120 characters.
-    The condition holds only if every signal passes. A signal that cannot be evaluated fails with the reason.
-57. Pass rules. Merged: GitHub says merged and gives a merge commit. Closed: GitHub state closed. Command: run without
-    a shell in the lane's directory, 120 s limit, exit 0 and the pattern (if any) matches standard output. File: path
-    relative to the lane directory or home-relative, exists, hash equal and JSON field equal when given. Web: one GET,
-    30 s limit, status equal and pattern (if any) matches the body. Every GitHub call is bounded at 120 s.
-58. Policy pass: every commit's author and committer email equals the repository's configured identity (case
-    insensitive), except that a merge commit's committer may be GitHub's no-reply address; and if any fix-type commit
-    changes source files, the pull request adds or changes a test file or its description gives an explicit no-test
-    reason. All commit and file pages are read; their totals must match the pull request's commit and changed-file
-    counts, or the check fails as incomplete. Pull requests with more than 250 commits are refused because GitHub
-    lists at most 250 commits. The head, description and both counts are read before and after; any change fails
-    with "moved while being checked". Both snapshots and every page share one 120 s read deadline: each call gets
-    only the remaining time, and expiry fails with a deadline reason. More than 3000 files in a commit or the
-    pull request fails.
-    A repository without a configured identity fails.
-    Removed in 0.2.11: `pr_policy` is neither run nor accepted at launch. An older lane or queued launch that holds it
-    still loads; its check reports that it cannot be evaluated and never passes.
+54. `work.open` accepts an optional list of `checks`. Omitted and empty lists both mean no proof is required.
+55. Reject malformed checks at open. Do not add an implicit Git check.
+56. On submission, record the outcome of each declared check. A failed check returns work to the session.
+    Interrupted proof does not count as a pass.
+57. A command runs in the session directory with the requested argument list and timeout. Its exit code
+    must equal the expected value (default zero), and any output pattern must match standard output.
+58. Only the owner can confirm an owner check. Worktree preservation and message delivery are independent
+    of the check list.
 
 ### Message from the lead to a lane (EVR-33, EVR-34)
 
 59. The lead sends text to a lane by key. Refused, with nothing sent, when the lane is closed, a close is in
-    progress, the lane is suspended or held, it has no confirmed session, its run changed since the lead last read
-    it, or an earlier delivery to it is in doubt (the refusal names that delivery).
+    progress, the lane is suspended or held, it has no confirmed session, or its run changed since the lead last read it.
 60. Deliveries, holds and closes for one lane are serialised in the daemon. A delivery either finishes before a hold
     takes effect or sees the hold and is refused. A caller waits at most 30 s for its turn, then is refused with the
     name of the operation in progress.
-61. Before sending, the daemon records the delivery as in doubt. It then submits the text through OMP rpc (headless)
-    or the extension connection (tern). Outcomes: confirmed when OMP accepts the prompt; failed when OMP refuses it or
-    the session cannot take input (not ready, approval prompt open), recorded and reported with the session state;
-    unconfirmed when the connection drops or no answer arrives within 10 s, which leaves it in doubt.
-62. An in-doubt delivery blocks further deliveries to that lane until the lead inspects the session and releases it
-    with a note. Release only lifts the block; it never resends and never decides what happened.
+61. Mailbox messages wait while the session cannot take input. A written batch is confirmed
+    by its own transcript entry, not merely by an OMP queue acknowledgement (PATCH-01 rules 8-11).
+62. The next eligible instruction can go into a running turn while another receipt is pending.
+    Uncertain deliveries keep their evidence without blocking new instructions or being replayed.
 63. Notices from the lifecycle area (claim recorded, objection) use the same path without waiting; a refused or
     unconfirmed notice is reported to the lead once.
 

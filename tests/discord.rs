@@ -77,17 +77,16 @@ fn posts_parse_no_mentions_carry_an_enforced_nonce_and_pass_the_text_checks() {
         &hub,
         &discord,
         &[
-            ("good", "all fine @everyone"),
-            ("unfilled", "left {unfilled}"),
+            ("good", "all fine @everyone {name} {foo_bar}"),
             ("dash", "a \u{2014} b"),
         ],
     ));
     hub.start();
     let creates = discord.wait_creates(1, Duration::from_secs(15));
-    // The refused posts never reach Discord; give them time to be decided.
+    // Wait for the banned character to be refused as well.
     let rows = hub.until(Duration::from_secs(15), || {
         let rows = deliveries(&hub);
-        (rows.len() == 3
+        (rows.len() == 2
             && rows
                 .iter()
                 .all(|(s, _)| s != "waiting" && s != "attempting"))
@@ -108,22 +107,21 @@ fn posts_parse_no_mentions_carry_an_enforced_nonce_and_pass_the_text_checks() {
     assert_eq!(post.body["enforce_nonce"], true);
     let nonce = post.body["nonce"].as_str().unwrap();
     assert!(!nonce.is_empty() && nonce.len() <= 25, "{nonce}");
-    assert!(post.body["content"].as_str().unwrap().contains("all fine"));
+    assert!(
+        post.body["content"]
+            .as_str()
+            .unwrap()
+            .contains("all fine @everyone {name} {foo_bar}")
+    );
     assert!(
         discord
             .seen()
             .iter()
-            .all(|s| !s.body.to_string().contains("{unfilled}")
-                && !s.body.to_string().contains('\u{2014}')),
+            .all(|s| !s.body.to_string().contains('\u{2014}')),
         "refused text was never sent"
     );
     let sent = rows.iter().filter(|(s, _)| s == "sent").count();
     assert_eq!(sent, 1, "{rows:?}");
-    assert!(
-        rows.iter()
-            .any(|(s, d)| s == "failed" && d.contains("unfilled template field {unfilled}")),
-        "{rows:?}"
-    );
     assert!(
         rows.iter()
             .any(|(s, d)| s == "failed" && d.contains("banned character U+2014")),

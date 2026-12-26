@@ -38,6 +38,7 @@ pub(crate) struct Sample {
 }
 
 /// For display only, add the native CPU figure to the pressure readings.
+#[cfg(any(feature = "ops", test))]
 pub(crate) async fn sample(disk_path: &Path) -> Sample {
     let cpu = host::cpu().await;
     Sample {

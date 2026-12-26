@@ -1,16 +1,16 @@
-//! Work-session actions share the ops panel's application and owner gate.
+//! Work-session actions on owner proof cards and the optional live ops panel.
 
 use serde_json::json;
 
 use super::{Intake, Language, Press, Runtime, log};
-use crate::jobs::ops::render::work;
+use crate::jobs::ops::work::Action;
 use crate::sys::secrets;
 
 impl<T: Runtime> Intake<T> {
-    pub(super) async fn work_press(&self, press: &Press, lang: Language) {
+    pub(super) async fn work_press(&self, press: &Press, action: Action<'_>, lang: Language) {
         if let Err(error) = self
             .rest
-            .callback(press, json!({"type": 5, "data": {"flags": 64}}))
+            .callback(press, crate::relay::discord::private_response(None))
             .await
         {
             log::info("work action not acknowledged", &[("error", &error)]);
@@ -20,14 +20,14 @@ impl<T: Runtime> Intake<T> {
             self.application,
             &self.jobs.ctx().config.borrow().discord.owners(),
         );
-        let data = if !authorized {
-            json!({"content": crate::jobs::ops::refusal(lang)})
-        } else if let Some(target) = press.custom_id.strip_prefix(work::STOP) {
-            if let Some((run, key)) = target.split_once(':') {
-                let result = self.lanes.stop(key, Some(run), "owner pressed Stop").await;
-                self.jobs.wake_ops_panel();
-                self.lanes.approvals.notify_one();
-                let text = match result {
+        let data = if authorized {
+            match action {
+                Action::Stop { run, key } => {
+                    let result = self.lanes.stop(key, Some(run), "owner pressed Stop").await;
+                    #[cfg(feature = "ops")]
+                    self.jobs.wake_ops_panel();
+                    self.lanes.approvals.notify_one();
+                    let text = match result {
                     Ok(outcome) if outcome == "already stopped" => match lang {
                         Language::Korean => "이미 끝난 작업 세션입니다.".into(),
                         Language::English => "This work session has already ended.".into(),
@@ -38,28 +38,28 @@ impl<T: Runtime> Intake<T> {
                     },
                     Err(why) => secrets::mask(&why).into_owned(),
                 };
-                json!({"content": text})
-            } else {
-                json!({"content": match lang {
+                    json!({"content": text})
+                }
+                #[cfg(feature = "ops")]
+                Action::Page(offset) => {
+                    let counts = self.lanes.ops_counts().await;
+                    match counts.work_error {
+                        Some(why) => json!({"content": secrets::mask(&why)}),
+                        None => crate::jobs::ops::render::work::page(&counts.work, offset, lang),
+                    }
+                }
+                Action::InvalidStop => json!({"content": match lang {
                     Language::Korean => "이 중지 버튼은 유효하지 않습니다.",
                     Language::English => "This stop button is invalid.",
-                }})
-            }
-        } else if let Some(offset) = press
-            .custom_id
-            .strip_prefix(work::LIST)
-            .and_then(|s| s.parse().ok())
-        {
-            let counts = self.lanes.ops_counts().await;
-            match counts.work_error {
-                Some(why) => json!({"content": secrets::mask(&why)}),
-                None => work::page(&counts.work, offset, lang),
+                }}),
+                #[cfg(feature = "ops")]
+                Action::InvalidPage => json!({"content": match lang {
+                    Language::Korean => "이 작업 세션 페이지는 유효하지 않습니다.",
+                    Language::English => "This work-session page is invalid.",
+                }}),
             }
         } else {
-            json!({"content": match lang {
-                Language::Korean => "이 작업 세션 페이지는 유효하지 않습니다.",
-                Language::English => "This work-session page is invalid.",
-            }})
+            json!({"content": crate::jobs::ops::refusal(lang)})
         };
         if let Err(error) = self
             .rest

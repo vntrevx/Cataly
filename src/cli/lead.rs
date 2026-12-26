@@ -109,7 +109,9 @@ fn view_lines(v: &Value) -> Vec<String> {
         .map_or_else(String::new, |r| {
             // A hold says why in plain words, as its notice does; the raw reason is in `--json`.
             let r = if held {
-                crate::host::lead::notice::Cause::of(r)
+                v.get("hold_cause")
+                    .and_then(|v| crate::host::lead::notice::Cause::deserialize(v).ok())
+                    .unwrap_or_else(|| crate::host::lead::notice::Cause::legacy(r))
                     .text(crate::config::Language::English)
                     .0
             } else {
@@ -319,6 +321,23 @@ fn relay_lines(relay: &str, v: &Value) -> Vec<String> {
         text(c, "owed_open")
     ));
     lines.extend(wait_lines(v));
+    for conflict in v["thread_conflicts"].as_array().into_iter().flatten() {
+        let keys = conflict["claimants"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(clean_line)
+            .collect::<Vec<_>>();
+        lines.push(format!(
+            "waiting  {relay}:{}/{}: {}: {}. {}",
+            text(conflict, "room"),
+            text(conflict, "message"),
+            text(conflict, "reason"),
+            keys.join(", "),
+            text(conflict, "next")
+        ));
+    }
     for held in v
         .get("held")
         .and_then(Value::as_array)

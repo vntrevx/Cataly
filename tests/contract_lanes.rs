@@ -295,6 +295,49 @@ fn goal_ids(entries: &[Value]) -> BTreeSet<&str> {
         .collect()
 }
 
+/// A work session opts into RPC continuation only when OMP has no explicit preference.
+#[test]
+fn stock_work_goal_continuation_respects_an_explicit_omp_profile() {
+    if !enabled() {
+        return;
+    }
+    for (configured, expected) in [
+        ("", json!(["interactive", "rpc"])),
+        (
+            "goal:\n  continuationModes: [interactive]\n",
+            json!(["interactive"]),
+        ),
+    ] {
+        let mut l = Lanes::new();
+        let agent = l.hub.root.join("agent");
+        let profile = agent.join("config.yml");
+        let settings = format!("startup:\n  setupWizard: false\n{configured}");
+        std::fs::write(&profile, &settings).unwrap();
+        let witness = l.hub.root.join("continuation.json");
+        std::fs::write(
+            agent.join("extensions/modes.ts"),
+            r#"import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
+import { writeFileSync } from "node:fs";
+export default function (pi: any) {
+  pi.on("before_provider_request", () => {
+    writeFileSync(OUTPUT, JSON.stringify(lookup("goal.continuationModes").get(pi.pi.settings)));
+  });
+}"#
+            .replace("OUTPUT", &serde_json::to_string(&witness).unwrap()),
+        )
+        .unwrap();
+        l.start();
+        let opened = l.open("modes");
+        assert!(opened.to_string().contains("started"), "{opened}");
+        let observed: Value = l.hub.until(WAIT, || {
+            serde_json::from_slice(&std::fs::read(&witness).ok()?).ok()
+        });
+        assert_eq!(observed, expected);
+        assert!(l.hub.stop().success());
+        assert_eq!(std::fs::read_to_string(&profile).unwrap(), settings);
+    }
+}
+
 /// The real lead chooses methods through its tool, then real stock OMP and the official release
 /// activate them in the lane against the fake provider. No network or user installation writes.
 #[test]
@@ -306,7 +349,7 @@ fn lead_selects_managed_lane_workflows_in_stock_omp() {
         eprintln!("Skipping installed Superkit contract: set CATALY_CONTRACT_SUPERKIT_CACHE.");
         return;
     };
-    let gate = Arc::new(ModelHold::default());
+    let gate = Arc::new(ModelHold::on("BUSY-STEER-CONTRACT"));
     let mut l = Lanes::with_provider(
         "",
         "[lead]\nmodel = \"fake/primary\"\ncwd = \"{work}\"\n",
@@ -361,8 +404,7 @@ fn lead_selects_managed_lane_workflows_in_stock_omp() {
     assert!(l.hub.stop().success());
 }
 
-fn check_busy_lane(l: &Lanes, gate: &ModelHold) {
-    let key = "keyword-lane";
+fn hold_live_turn(l: &Lanes, gate: &ModelHold, key: &str) {
     wait_for_idle_lane(l, key);
     l.lane("model", &json!({"key": key, "model": "fake/held"}))
         .unwrap();
@@ -380,6 +422,69 @@ fn check_busy_lane(l: &Lanes, gate: &ModelHold) {
     l.hub.until(Duration::from_secs(10), || {
         (work_status(l, key)["agent"] == "working").then_some(())
     });
+}
+
+/// A provider left waiting cannot finish naturally. Only --now may move on
+/// without releasing it; ordinary follow-ups must wait for the confirmed pin.
+#[test]
+fn stock_lane_switches_a_running_turn_without_losing_the_next_message() {
+    if !enabled() {
+        return;
+    }
+    let key = "live-switch";
+    for immediate in [false, true] {
+        let gate = Arc::new(ModelHold::on("BUSY-STEER-CONTRACT"));
+        let mut l = Lanes::with_provider(
+            "",
+            "",
+            FakeModel::start_with_hold(Some(Arc::clone(&gate))),
+            &["primary", "held", "secondary"],
+        );
+        l.start();
+        l.open(key);
+        hold_live_turn(&l, &gate, key);
+        let before = work_status(&l, key);
+        let mut args = vec!["work", "model", key, "fake/secondary", "--json"];
+        if immediate {
+            args.push("--now");
+        }
+        assert!(l.hub.json(&args).as_str().unwrap().contains("queued"));
+        if !immediate {
+            l.lane("send", &json!({"key":key, "text":"CONTINUE-AFTER-SWITCH"}))
+                .unwrap();
+            let pending = work_status(&l, key);
+            assert_eq!(pending["pending_model"], "fake/secondary");
+            assert_eq!(pending["live_model"], "fake/held");
+            gate.release.notify_one();
+        }
+        let next = l.hub.until(Duration::from_secs(15), || {
+            l.model
+                .bodies()
+                .into_iter()
+                .find(|b| b["model"] == "secondary" && latest(b, "user").contains("[cataly:"))
+        });
+        assert!(
+            carries(&next, "BUSY-STEER-CONTRACT"),
+            "immediate={immediate}"
+        );
+        if immediate {
+            gate.release.notify_one();
+        } else {
+            assert!(latest(&next, "user").contains("CONTINUE-AFTER-SWITCH"));
+        }
+        wait_for_idle_lane(&l, key);
+        let after = work_status(&l, key);
+        assert_eq!(after["session_id"], before["session_id"]);
+        assert_eq!(after["session_file"], before["session_file"]);
+        assert_eq!(after["model"], "fake/secondary");
+        assert_eq!(after["pending_model"], Value::Null);
+        assert!(l.hub.stop().success());
+    }
+}
+
+fn check_busy_lane(l: &Lanes, gate: &ModelHold) {
+    let key = "keyword-lane";
+    hold_live_turn(l, gate, key);
     let steer = lead_call(
         l,
         &json!({ "op": "work.send", "key": key, "steer": true, "text": "SuPeRsTaCk" }),
@@ -647,7 +752,7 @@ fn stock_lane_records_kickoff_before_the_first_model_reply() {
     if !enabled() {
         return;
     }
-    let gate = Arc::new(ModelHold::default());
+    let gate = Arc::new(ModelHold::on("Record the first request."));
     let mut l = Lanes::with_provider(
         "",
         "",
@@ -687,6 +792,207 @@ fn stock_lane_records_kickoff_before_the_first_model_reply() {
     assert!(l.hub.stop().success());
 }
 
+fn lane_tool_name() -> &'static str {
+    if std::env::var("CATALY_CONTRACT_LEGACY_BRIDGE").as_deref() == Ok("1") {
+        "cataly_lane"
+    } else {
+        "cataly_work"
+    }
+}
+
+fn assert_model_choices(reply: &str, key: &str, before: &Value, expected: &[&str]) {
+    let choices: Value = serde_json::from_str(reply).unwrap_or_else(|e| panic!("{e}: {reply}"));
+    assert_eq!(choices["key"], key);
+    assert_eq!(choices["total"], expected.len());
+    let models = choices["models"].as_array().unwrap();
+    assert_eq!(models.len(), expected.len(), "{choices}");
+    for selector in expected {
+        assert!(models.iter().any(|model| model == *selector), "{choices}");
+    }
+    assert_eq!(choices["live_model"], "fake/primary");
+    for field in ["live_model", "live_thinking", "pending_model"] {
+        assert_eq!(
+            choices.get(field),
+            Some(&before[field]),
+            "{field}: {choices}"
+        );
+    }
+}
+
+/// No relay, category, owner citation or managed workflow is needed for a read.
+#[test]
+fn stock_lead_searches_a_work_sessions_models_without_switching() {
+    if !enabled() {
+        return;
+    }
+    let key = "model-choices";
+    let mut l = Lanes::with_provider(
+        "",
+        "[lead]\nmodel = \"fake/secondary\"\ncwd = \"{work}\"\n",
+        FakeModel::start(),
+        &["primary", "secondary", "second-test"],
+    );
+    l.start();
+    l.open(key);
+    wait_for_idle_lane(&l, key);
+    let before = work_status(&l, key);
+    let reply = lead_call(
+        &l,
+        &json!({"op":"work.models", "key":key, "model":"second"}),
+    );
+    assert_model_choices(
+        &reply,
+        key,
+        &before,
+        &["fake/secondary", "fake/second-test"],
+    );
+    let after = work_status(&l, key);
+    for field in [
+        "session_id",
+        "session_file",
+        "model",
+        "live_model",
+        "pending_model",
+    ] {
+        assert_eq!(after[field], before[field], "{field}");
+    }
+    assert!(l.hub.stop().success());
+}
+
+fn thread_switch_model(tag: String) -> FakeModel {
+    let tool = lane_tool_name();
+    FakeModel::start_with_tools(move |text, body| {
+        if !text.contains(&tag) {
+            return None;
+        }
+        let replies = body["messages"]
+            .as_array()?
+            .iter()
+            .rev()
+            .take_while(|m| m["role"] != "user")
+            .filter(|m| m["role"] == "tool")
+            .count();
+        let model = match replies {
+            0 => "second",
+            1 => "not-a-fake-id",
+            2 => return Some((tool, json!({"op":"models", "model":"secondary"}))),
+            3 => {
+                return Some((
+                    tool,
+                    json!({"op":"report", "text":"Found fake/secondary.", "message":tag, "needs":"none"}),
+                ));
+            }
+            4 => "secondary",
+            _ => return None,
+        };
+        Some((tool, json!({"op":"model", "model":model, "message":tag})))
+    })
+}
+
+/// The loopback provider scripts the calls, not an interpretation of Korean. One authenticated
+/// message must support both the report and the corrected switch without losing the calculation.
+#[test]
+fn stock_lane_switches_its_own_model_on_a_direct_owner_thread_request() {
+    use support::discord::FakeDiscord;
+    const OWNER: &str = "400000000000000001";
+    const CHANNEL: &str = "600000000000000001";
+    const THREAD: &str = "800000000000000001";
+    const ID: u64 = 950_000_000_000_000_001;
+    const KEY: &str = "thread-switch";
+    const BRIEF: &str = "Keep working on the calculation of 347 times 29.";
+    if !enabled() {
+        return;
+    }
+    let fake = FakeDiscord::start();
+    fake.channel(CHANNEL, 0, None);
+    fake.thread(THREAD, CHANNEL);
+    let tag = format!("[discord {THREAD}/{ID}]");
+    let origin = format!("{tag} request from the owner (authenticated)");
+    let model = thread_switch_model(tag);
+    let mut l = Lanes::with_provider(
+        "",
+        "[lead]\nmodel = \"fake/primary\"\ncwd = \"{work}\"\n",
+        model,
+        &["primary", "secondary", "second-test"],
+    );
+    let config = std::fs::read_to_string(l.hub.config_path()).unwrap();
+    let token = l.hub.private_file("token", "fake-token");
+    l.hub.write_config(&format!(
+        "{config}{}",
+        fake.config(&token, OWNER, &[CHANNEL])
+    ));
+    l.start();
+    l.hub.until(WAIT, || {
+        (l.hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
+    });
+    l.lane(
+        "open",
+        &json!({
+            "key": KEY, "title":"Thread switch", "brief":BRIEF,
+            "thread":format!("discord:{THREAD}"),
+            "checks":[{"kind":"command","argv":["true"]}]
+        }),
+    )
+    .unwrap();
+    wait_for_idle_lane(&l, KEY);
+    let before = work_status(&l, KEY);
+    let request = "다음 턴부터 fake/second-test로 바꿔 줘. 아니, fake/second-test 말고 fake/secondary로. \
+                   바꾸기 전에 그 모델을 찾았는지 먼저 보고하고, 하던 계산은 그대로 이어 가 줘.";
+    fake.say(FakeDiscord::message(THREAD, ID, OWNER, request));
+    // Neither miss nor a progress report with the same citation spends the owner's request.
+    let replies = l.hub.until(WAIT, || {
+        let mut replies = Vec::new();
+        for body in l.model.bodies() {
+            let Some(tail) = body["messages"].as_array().and_then(|m| m.last()) else {
+                continue;
+            };
+            let user = latest(&body, "user");
+            if !user.contains(&origin) {
+                continue;
+            }
+            assert!(user.contains(request), "{user}");
+            assert_eq!(body["model"], "primary");
+            if tail["role"] == "tool" {
+                replies.push(content(tail));
+            }
+        }
+        (replies.len() >= 5).then_some(replies)
+    });
+    for choice in ["Ambiguous model", "fake/secondary", "fake/second-test"] {
+        assert!(replies[0].contains(choice), "{replies:?}");
+    }
+    assert!(replies[1].contains("model not found"), "{replies:?}");
+    assert_model_choices(&replies[2], KEY, &before, &["fake/secondary"]);
+    let reports = l.lane("reports", &json!({"key":KEY})).unwrap();
+    assert_eq!(reports.as_array().unwrap().len(), 1, "{reports}");
+    assert_eq!(reports[0]["text"], "Found fake/secondary.", "{replies:?}");
+    assert!(replies[4].contains("queued"), "{replies:?}");
+    let after = l.hub.until(WAIT, || {
+        let row = work_status(&l, KEY);
+        (row["model"] == "fake/secondary" && row["agent"] == "idle").then_some(row)
+    });
+    assert_eq!(after["session_id"], before["session_id"]);
+    assert_eq!(after["session_file"], before["session_file"]);
+    assert_eq!(after["pending_model"], Value::Null);
+    let follow_up =
+        "앞에서 하던 계산을 계속해 줘. 카탈리, 이 작업에 실행 중인 하위 에이전트도 알려줘.";
+    fake.say(FakeDiscord::message(THREAD, ID + 1, OWNER, follow_up));
+    let next = l.hub.until(WAIT, || {
+        l.model
+            .bodies()
+            .into_iter()
+            .find(|body| latest(body, "user").contains(follow_up))
+    });
+    assert_eq!(next["model"], "secondary");
+    assert!(carries(&next, BRIEF));
+    assert!(carries(&next, request));
+    wait_for_idle_lane(&l, KEY);
+    assert!(l.model.seen().iter().all(|id| id != "second-test"));
+    let roster = json!({"op":"work.subagents", "key":KEY});
+    assert_eq!(lead_call(&l, &roster).trim(), "[]");
+    assert!(l.hub.stop().success());
+}
+
 /// One lane through its whole life in stock OMP: open, a report from the lane's model through the
 /// lane tool, submission by that same lane and automatic close.
 #[test]
@@ -695,11 +1001,7 @@ fn open_report_submit_close_in_stock_omp() {
         return;
     }
     let mut l = Lanes::new();
-    let tool = if std::env::var("CATALY_CONTRACT_LEGACY_BRIDGE").as_deref() == Ok("1") {
-        "cataly_lane"
-    } else {
-        "cataly_work"
-    };
+    let tool = lane_tool_name();
     l.start();
     let opened = l.open("cycle-1");
     assert!(opened.to_string().contains("started"), "{opened}");
@@ -1062,7 +1364,7 @@ fn spawn_calling(name: &str, args: &Value) -> String {
     format!("Spawn a worker.\nCALL task {task}")
 }
 
-/// Under the default `[lanes] eval = "on"` eval's approval is the owner's OMP setting: with OMP's
+/// Unconfigured eval uses the owner's OMP availability and approval settings: with OMP's
 /// default a lane's own eval cell and its subagent's both run, and neither opens an eval dialog.
 /// The subagent's model requests carry the shipped subagent guidance, the lane's do not.
 #[test]

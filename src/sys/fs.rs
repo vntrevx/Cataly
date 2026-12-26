@@ -343,6 +343,12 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
     publish(path, bytes, Publication::Replace, drop)
 }
 
+/// Replace an owner-only executable, setting its mode before the name becomes visible.
+#[cfg(target_os = "linux")]
+pub(crate) fn write_executable(path: &Path, bytes: &[u8]) -> Result<(), FsError> {
+    publish(path, bytes, Publication::Executable, drop)
+}
+
 /// Publish a fresh log. Readers and late writes from the prior attempt stay on its old file.
 pub(crate) fn start_private_log(path: &Path, head: &[u8]) -> Result<(), FsError> {
     publish(path, head, Publication::Log, drop)
@@ -367,6 +373,8 @@ pub(crate) fn create_atomic_tracked(
 enum Publication {
     Create,
     Replace,
+    #[cfg(target_os = "linux")]
+    Executable,
     Log,
 }
 
@@ -398,6 +406,11 @@ fn publish(
     let result = (|| {
         let mut file = file;
         file.write_all(bytes).map_err(|e| FsError::io(&tmp, e))?;
+        #[cfg(target_os = "linux")]
+        if matches!(mode, Publication::Executable) {
+            file.set_permissions(fs::Permissions::from_mode(0o700))
+                .map_err(|e| FsError::io(&tmp, e))?;
+        }
         file.sync_all().map_err(|e| FsError::io(&tmp, e))?;
         written(file);
         #[cfg(windows)]

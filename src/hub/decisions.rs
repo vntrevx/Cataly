@@ -1064,7 +1064,8 @@ impl Decisions {
         self.save(d).await?;
         let body = json!({ "content": content, "nonce": attempt });
         match rest.create(channel, body).await {
-            Ok(v) => {
+            Ok(created) => {
+                let v = created.body;
                 let same_bot = v
                     .pointer("/author/id")
                     .and_then(Value::as_str)
@@ -1074,22 +1075,18 @@ impl Decisions {
                     .get("content")
                     .and_then(Value::as_str)
                     .is_some_and(|content| d.shown_by(content, &attempt));
-                let exact = types::ids(&v).and_then(|(id, room)| {
-                    (room == channel
-                        && same_bot
-                        && same_attempt
-                        && v.get("type").and_then(Value::as_u64) == Some(0)
-                        && v.get("webhook_id").is_none_or(Value::is_null))
-                    .then_some(id)
-                });
-                let Some(id) = exact else {
+                if !same_bot
+                    || !same_attempt
+                    || v.get("type").and_then(Value::as_u64) != Some(0)
+                    || v.get("webhook_id").is_some_and(|id| !id.is_null())
+                {
                     return Err(
                         "Discord did not confirm this post; it may have been posted, and is \
                          looked for before another post"
                             .into(),
                     );
-                };
-                d.posted = Some(id.to_string());
+                }
+                d.posted = Some(created.id.to_string());
                 d.doubt = false;
                 d.stale = false;
                 self.save(d).await
@@ -1348,7 +1345,7 @@ mod tests {
 
     #[test]
     fn the_panel_counts_open_decisions_only_with_the_board_on() {
-        use crate::jobs::ops::render::{People, people_value};
+        use crate::jobs::ops::status::{People, people_value};
         let mut p = People::default();
         let off = people_value(&p, Some(1), Language::English);
         assert!(off.ends_with("Unanswered messages 1"), "{off}");

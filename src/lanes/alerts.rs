@@ -15,6 +15,20 @@ use crate::jobs::event::{Emit, EventKind, Severity, TEXT_MAX, one_line};
 use crate::log;
 use crate::sys::now_ms;
 
+const MODEL_CHECK_WORDS: (&str, &str) = (
+    "OMP가 지정한 모델과 다른 모델로 시작했거나 모델을 확인하지 못했습니다. 작업은 계속합니다.",
+    "OMP runs it on another model than the one set, or the model could not be checked; it keeps working.",
+);
+const MODEL_CONFIRMED: &str = "model change confirmed";
+const MODEL_CONFIRMED_WORDS: (&str, &str) = (
+    "작업 세션에서 다음 모델을 사용 중인 것을 확인했습니다.",
+    "The work session is now using this model:",
+);
+const MODEL_UNCONFIRMED: &str = "model change unconfirmed";
+const MODEL_UNCONFIRMED_WORDS: (&str, &str) = (
+    "모델 변경이 완료됐는지 확인하지 못했습니다. 작업 세션 상태를 확인하세요. 요청한 모델:",
+    "I couldn't confirm the model change. Check the work session status. Requested model:",
+);
 const COST_WARNING: &str = "cost warning";
 const COST_WARNING_WORDS: (&str, &str) = (
     "OMP 비용 경고 기준에 도달했습니다. 작업은 계속합니다.",
@@ -100,10 +114,7 @@ fn said(key: &str, what: &str) -> Said {
             "지정한 모델과 다른 모델이 잡혀 이번 턴을 멈췄습니다.",
             "This turn is on hold: OMP is on another model than the one set.",
         ),
-        "model check" => (
-            "OMP가 지정한 모델과 다른 모델로 시작했거나 모델을 확인하지 못했습니다. 작업은 계속합니다.",
-            "OMP runs it on another model than the one set, or the model could not be checked; it keeps working.",
-        ),
+        "model check" => MODEL_CHECK_WORDS,
         "goal not set" => (
             "OMP가 목표를 받지 않아 목표 없이 진행합니다.",
             "OMP did not take its goal; it goes on without one.",
@@ -116,6 +127,8 @@ fn said(key: &str, what: &str) -> Said {
             "보류 중에 턴을 시작했습니다. 계속하라고 하실 때까지 보류 상태입니다.",
             "It started a turn while on hold; it stays on hold until you continue it.",
         ),
+        MODEL_CONFIRMED => MODEL_CONFIRMED_WORDS,
+        MODEL_UNCONFIRMED => MODEL_UNCONFIRMED_WORDS,
         COST_WARNING => COST_WARNING_WORDS,
         TURN_FAILED => TURN_FAILED_WORDS,
         // Short first line; the ways to go on follow on lines of their own, so a post that cuts
@@ -185,6 +198,17 @@ impl<R: Runtime> Lanes<R> {
     /// A notice for the owner or the lead, as `[work] owner_alerts` directs.
     pub(super) async fn alert(&self, key: &str, what: &str, detail: &str, urgent: bool) {
         self.raise(key, Alert::new(what, detail, urgent)).await;
+    }
+
+    /// A failed change may already be live but not saved. Don't quote provider errors or
+    /// claim the old model is still running; identify the request instead.
+    pub(super) async fn model_result(&self, key: &str, selector: &str, result: Result<&str, &str>) {
+        let (what, model) = match result {
+            Ok(verified) => (MODEL_CONFIRMED, verified),
+            Err(_) => (MODEL_UNCONFIRMED, selector),
+        };
+        let detail = super::evidence::thread_text(model);
+        self.alert(key, what, &detail, result.is_err()).await;
     }
 
     pub(super) async fn cost_warning(&self, key: &str, detail: &str) {
@@ -306,11 +330,19 @@ impl<R: Runtime> Lanes<R> {
                 alert.detail
             );
         }
-        if alert.what == COST_WARNING || alert.what == TURN_FAILED {
+        if matches!(
+            alert.what,
+            COST_WARNING | TURN_FAILED | MODEL_CONFIRMED | MODEL_UNCONFIRMED
+        ) {
             words.push('\n');
             words.push_str(alert.detail);
         }
-        let emit = Emit::new(EventKind::LaneAlert, Severity::Warning, alert.urgent, key)
+        let severity = if alert.what == MODEL_CONFIRMED {
+            Severity::Info
+        } else {
+            Severity::Warning
+        };
+        let emit = Emit::new(EventKind::LaneAlert, severity, alert.urgent, key)
             .with("lane", key)
             .with("what", alert.what)
             .with("detail", alert.detail)
@@ -360,7 +392,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use serde_json::json;
-    use tokio::sync::watch;
+    use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 
     use super::super::record::{self, OpenInput, State};
     use super::super::{BoxFut, Env, ThreadStatus, Threads, attach};
@@ -378,7 +410,8 @@ mod tests {
 
     /// A thread client that records each post and answers with `answer`.
     struct Fake {
-        answer: Posted,
+        answer: AsyncMutex<Posted>,
+        posting: Notify,
         posts: Mutex<Vec<(String, String)>>,
     }
 
@@ -394,7 +427,8 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((thread.to_string(), text.to_string()));
-            Box::pin(std::future::ready(self.answer.clone()))
+            self.posting.notify_one();
+            Box::pin(async { self.answer.lock().await.clone() })
         }
 
         fn status<'a>(&'a self, _: &'a str, _: ThreadStatus) -> BoxFut<'a, Result<(), String>> {
@@ -457,7 +491,8 @@ mod tests {
             Lanes::<crate::host::headless::Headless>::build(&valid, &config, "run".into());
         rec.state = State::Running;
         let fake = Arc::new(Fake {
-            answer,
+            answer: AsyncMutex::new(answer),
+            posting: Notify::new(),
             posts: Mutex::new(Vec::new()),
         });
         let emitted = Arc::new(Mutex::new(Vec::new()));
@@ -547,18 +582,19 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            let episode = recovery.read().await.unwrap().unwrap();
-            let (first, answer) = tokio::sync::oneshot::channel();
-            let mut reply = Reply::new(first);
-            reply.begun = true;
-            reply.recovering("a-1", &episode, delay).unwrap();
-            assert!(answer.await.unwrap().starts_with("recovering:"));
+            let answer = Reply::Deferred(delay)
+                .finish(&rig.lanes, "a-1", Ok("recovering".into()))
+                .await;
+            assert!(answer.starts_with("recovering:"));
+            assert_eq!(rig.posts(), Vec::<(String, String)>::new());
 
+            let mut reply = Reply::Continuing;
             let reason = "resume refused";
-            let why = if startup {
+            let result = if startup {
                 let ownership =
                     Ownership::ResumeExisting(("session-id".into(), "session-file".into()));
-                rig.lanes
+                Ok(rig
+                    .lanes
                     .start_failed(
                         rec,
                         rev,
@@ -566,11 +602,11 @@ mod tests {
                         StartError::Refused(reason.into()),
                         &mut reply,
                     )
-                    .await
+                    .await)
             } else {
-                reason.to_string()
+                Err(reason.to_string())
             };
-            reply.finish(&rig.lanes, "a-1", Err(why)).await;
+            reply.finish(&rig.lanes, "a-1", result).await;
             let posts = rig.posts();
             assert_eq!(posts.len(), 1, "{posts:?}");
             assert_eq!(posts[0].0, THREAD);
@@ -606,6 +642,119 @@ mod tests {
         assert_eq!(event.text, "a-1: Its start is on hold.");
         let detail = crate::jobs::event::field(event.fields.as_deref(), "detail");
         assert_eq!(detail.as_deref(), Some("pinned x"));
+    }
+
+    #[tokio::test]
+    async fn spend_offer_from_a_work_session_goes_home_once_without_the_dialog() {
+        use crate::host::headless::Settings;
+        use crate::host::testing::{Fake as OmpPeer, spec};
+        use crate::host::{Control, Role};
+
+        let (rig, _keep) = lane("alert-cancel", EN, Some(THREAD), None, Posted::Confirmed).await;
+        let omp = OmpPeer::start();
+        let mut start = spec("child", None);
+        start.role = Role::Lane;
+        let mut settings = Settings::default();
+        settings.spend_phrases.push("private phrase".into());
+        let (session, _) = omp.bind_with_settings(start, settings).await.unwrap();
+        let events = session.subscribe();
+        omp.push(json!({
+            "type": "extension_ui_request", "method": "confirm", "id": "private-id",
+            "title": "Private phrase: private-token"
+        }));
+        let reply = omp.wait_seen("extension_ui_response", 1).await;
+        assert_eq!(reply["cancelled"], true);
+        // Drain the watch through the peer's exit without registering a live lane to recover.
+        omp.exit();
+        Arc::clone(&rig.lanes)
+            .watch("a-1".into(), session, events, rig.lanes.inboxes.gate("a-1"))
+            .await;
+        assert_eq!(rig.posts(), NO_POSTS);
+        let notice = rig.event();
+        assert_eq!(notice.destinations, [HOME_DESTINATION]);
+        assert_eq!(notice.kind, "session.spend_offer");
+        assert_eq!(notice.subject, "a-1");
+        assert!(!notice.urgent);
+        assert!(!notice.text.to_lowercase().contains("private"));
+        assert!(notice.body.is_none() && notice.body_path.is_none());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(notice.fields.as_deref().unwrap()).unwrap(),
+            json!({"role": "work", "dialog": "matched a configured spend phrase", "count": "1"})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_headless_model_warning_does_not_hold_the_turn_while_discord_is_blocked() {
+        use crate::host::testing::{Fake as OmpPeer, spec};
+
+        let (rig, _keep) = lane("alert-pin", EN, Some(THREAD), None, Posted::Confirmed).await;
+        let omp = OmpPeer::start();
+        let (session, _) = omp.bind(spec("child", None)).await.unwrap();
+        rig.lanes
+            .keep("a-1", |rec| rec.handle = Some("child".into()))
+            .await;
+        rig.lanes.live_map().insert("a-1".into(), session);
+
+        let blocked = rig.fake.answer.lock().await;
+        let facts = json!({"session": omp.session_id(), "model": "fake/other"});
+        tokio::select! {
+            result = rig.lanes.model_check("child", &facts, None) => assert_eq!(result, Ok(false)),
+            () = rig.fake.posting.notified() => panic!("the verdict waited for Discord"),
+        }
+        let finding = rig.lanes.model_finding("a-1").unwrap();
+        assert!(finding.contains("fake/other"));
+        rig.fake.posting.notified().await;
+        assert_eq!(
+            rig.lanes.model_check("child", &facts, None).await,
+            Ok(false)
+        );
+        drop(blocked);
+        // Drain the queued post before inspecting its event.
+        drop(rig.fake.answer.lock().await);
+        let posts = rig.posts();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(posts[0].0, THREAD);
+        assert!(posts[0].1.contains("it keeps working"));
+        let event = rig.event();
+        assert!(!event.urgent);
+        assert_eq!(event.destinations, NOWHERE);
+    }
+
+    #[tokio::test]
+    async fn a_partial_model_change_does_not_disclose_the_error_or_claim_success() {
+        let (rig, _keep) = lane("alert-model", EN, Some(THREAD), None, Posted::Confirmed).await;
+        rig.lanes
+            .model_result(
+                "a-1",
+                "fake/next:high",
+                Err("live model changed but saving failed: private diagnostic"),
+            )
+            .await;
+        let posted = &rig.posts()[0].1;
+        assert!(posted.contains("couldn't confirm"));
+        assert!(posted.contains("fake/next:high"));
+        assert!(!posted.contains("private diagnostic"));
+        assert!(!rig.event().fields.unwrap().contains("private diagnostic"));
+    }
+
+    #[tokio::test]
+    async fn a_verified_model_notice_names_the_readback_even_when_the_thread_fails() {
+        let (rig, _keep) = lane(
+            "alert-model-home",
+            "[hub]\nlanguage = \"ko\"\n",
+            Some(THREAD),
+            None,
+            Posted::Rejected("missing access".into()),
+        )
+        .await;
+        rig.lanes
+            .model_result("a-1", "fake/request", Ok("fake/actual:high"))
+            .await;
+        let event = rig.event();
+        assert_eq!(event.destinations, [HOME_DESTINATION]);
+        assert!(event.text.contains("사용 중"));
+        assert!(event.text.contains("fake/actual:high"));
+        assert!(!event.text.contains("fake/request"));
     }
 
     #[tokio::test]

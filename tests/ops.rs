@@ -2,6 +2,7 @@
 //! created with its banner and pinned; its buttons answer the owner only; events routed to the
 //! room are never posted as plain lines.
 
+#![cfg(feature = "ops")]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

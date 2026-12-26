@@ -1,17 +1,13 @@
-use serde::Deserialize;
+use omp_rpc::{Command, GetSubagentsCommand};
 
 use super::Inner;
 use crate::proto::WorkSubagent;
 
-#[derive(Deserialize)]
-struct Roster {
-    subagents: Vec<WorkSubagent>,
-}
-
 impl Inner {
     pub(super) async fn read_subagents(&self) -> Result<Vec<WorkSubagent>, String> {
         let reply = self
-            .call("get_subagents", &[])
+            .rpc
+            .call(GetSubagentsCommand {}, super::RESPONSE_TIMEOUT)
             .await
             .map_err(|error| format!("get_subagents: {error}"))?;
         if !reply.success {
@@ -19,9 +15,15 @@ impl Inner {
                 .error
                 .unwrap_or_else(|| "OMP refused get_subagents".into()));
         }
-        let data = reply.data.ok_or("OMP returned no subagent roster")?;
-        let roster: Roster = serde_json::from_value(data)
+        let roster = GetSubagentsCommand::decode(reply.data)
             .map_err(|error| format!("OMP returned an invalid subagent roster: {error}"))?;
-        Ok(roster.subagents)
+        Ok(roster
+            .into_iter()
+            .map(|row| WorkSubagent {
+                id: row.id,
+                agent: row.agent,
+                status: row.status.as_str().into(),
+            })
+            .collect())
     }
 }

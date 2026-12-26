@@ -34,6 +34,11 @@ pub(crate) struct Hosted {
 
 impl Hosted {
     pub(crate) fn new(runtime: &str, settings: &str) -> Self {
+        // The hidden-surface contracts need an explicit denial, not the owner's OMP policy.
+        Self::with_eval(runtime, settings, Some("deny"))
+    }
+
+    pub(crate) fn with_eval(runtime: &str, settings: &str, eval: Option<&str>) -> Self {
         let mut hub = TestHub::new("");
         let agent = hub.root.join("agent");
         let work = hub.root.join("work");
@@ -56,13 +61,12 @@ impl Hosted {
         #[cfg(windows)]
         let tern = "";
         hub.env.push(("PI_CODING_AGENT_DIR".into(), agent));
-        // The hosted-tool contracts prove the hidden surface, so eval is `deny` here; its default
-        // `on` and the `ask` setting are proved by `contract_session` and `contract_lanes`.
+        let eval = eval.map_or_else(String::new, |value| format!("eval = \"{value}\"\n"));
         hub.write_config(&format!(
             "[omp]\npath = {}\n[sessions]\nruntime = \"{runtime}\"\n{tern}\
              extra_flags = [\"--no-skills\", \"--no-rules\", \"--no-context-files\"]\n\
-             [lead]\nmodel = \"fake/primary\"\ncwd = {}\neval = \"deny\"\n\
-             [lanes]\nmodel = \"fake/primary\"\ncwd = {}\nobjection = \"2s\"\neval = \"deny\"\n\
+             [lead]\nmodel = \"fake/primary\"\ncwd = {}\n{eval}\
+             [lanes]\nmodel = \"fake/primary\"\ncwd = {}\nobjection = \"2s\"\n{eval}\
              [lanes.shell]\ndeny = [\"echo cataly-denied.*\"]\n",
             toml_path(&installed_omp()),
             toml_path(&work),

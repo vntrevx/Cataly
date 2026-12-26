@@ -8,11 +8,15 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
+use omp_rpc::{
+    Command, GetSessionLeaseCommand, GetStateCommand, GoalCommand, GoalOp, RpcResponse,
+    SetAskDialogCommand, SetHostToolsCommand,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::time::timeout;
 
-use super::rpc::{self, RESPONSE_TIMEOUT, Rpc, RpcError};
+use super::rpc::{RESPONSE_TIMEOUT, Rpc};
 use super::{MINIMUM, TESTED, Version, child_env, usage};
 use crate::sys::command::{self, KILL_GRACE, Output, Spec, Step};
 use crate::sys::now_ms;
@@ -327,24 +331,32 @@ fn ended_well(exit: command::Exit, step: Step) -> Result<(), String> {
     }
 }
 
+async fn call<C: Command>(rpc: &Rpc, command: C) -> Result<RpcResponse, String> {
+    rpc.call(command, RESPONSE_TIMEOUT)
+        .await
+        .map_err(|e| format!("{}: {e}", C::NAME))
+}
+
 async fn steps(rpc: &Rpc, report: &mut Report) -> Result<(), String> {
     let ready = rpc.ready();
-    report.offered.clone_from(&ready.supported);
-    report.max_frame_bytes = ready.max_frame_bytes;
-    report.max_reassembled_frame_bytes = ready.max_reassembled_frame_bytes;
+    report.offered = ready
+        .supported_protocol_versions
+        .iter()
+        .flatten()
+        .filter_map(|&v| u64::try_from(v).ok())
+        .collect();
+    report.max_frame_bytes = ready.max_frame_bytes.and_then(|n| n.try_into().ok());
+    report.max_reassembled_frame_bytes = ready
+        .max_reassembled_frame_bytes
+        .and_then(|n| n.try_into().ok());
     report.protocol = Some(rpc.protocol());
     if rpc.protocol() == 2 {
         report.features.push("v2_chunks".into());
     }
-    if ready.bash_exclude_from_context {
+    if ready.supports_bash_exclude_from_context == Some(true) {
         report.features.push("bash_exclude_from_context".into());
     }
-    let call = |kind: &'static str, fields: Vec<(&'static str, Value)>| async move {
-        rpc.call(rpc::command(kind, &fields), RESPONSE_TIMEOUT)
-            .await
-            .map_err(|e: RpcError| format!("{kind}: {e}"))
-    };
-    let state = call("get_state", vec![]).await?;
+    let state = call(rpc, GetStateCommand {}).await?;
     let data = state.data.unwrap_or(Value::Null);
     if !state.success
         || data
@@ -357,37 +369,41 @@ async fn steps(rpc: &Rpc, report: &mut Report) -> Result<(), String> {
     if data.get("sessionFile").is_some_and(|f| !f.is_null()) {
         return Err("OMP opened a transcript in a probe with no session".into());
     }
-    if call("goal", vec![("op", json!("get"))]).await?.success {
+    if call(
+        rpc,
+        GoalCommand {
+            op: GoalOp::Get,
+            objective: None,
+            token_budget: None,
+        },
+    )
+    .await?
+    .success
+    {
         report.features.push("goals".into());
     }
-    if call("set_ask_dialog", vec![("enabled", json!(true))])
+    if call(rpc, SetAskDialogCommand { enabled: true })
         .await?
         .success
     {
         report.features.push("ask_dialog".into());
     }
     let lease = call(
-        "get_session_lease",
-        vec![("sessionIds", json!([PROBE_SESSION]))],
+        rpc,
+        GetSessionLeaseCommand {
+            session_ids: vec![PROBE_SESSION.into()],
+        },
     )
     .await?;
-    if lease.success
-        && lease
-            .data
-            .as_ref()
-            .is_some_and(|d| d.get("held").is_some_and(Value::is_array))
-    {
+    if lease.success && GetSessionLeaseCommand::decode(lease.data).is_ok() {
         report.features.push("lease_rpc".into());
     }
-    let tools = call("set_host_tools", vec![("tools", json!([]))]).await?;
-    if tools.success {
-        let registered = tools
-            .data
-            .as_ref()
-            .and_then(|d| d.get("toolNames"))
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
-        if registered > 0 {
+    let tools = call(rpc, SetHostToolsCommand { tools: Vec::new() }).await?;
+    // A bare acknowledgement does not advertise host tools or block ordinary sessions.
+    if tools.success
+        && let Ok(registered) = SetHostToolsCommand::decode(tools.data)
+    {
+        if !registered.is_empty() {
             return Err("OMP registered host tools for an empty list".into());
         }
         report.features.push("host_tools".into());

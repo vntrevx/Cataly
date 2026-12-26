@@ -5,6 +5,8 @@ use super::super::{
     now_ms, str_field, types,
 };
 use super::{Key, Stage};
+use crate::relay::discord::channel_kind;
+use twilight_model::channel::ChannelType;
 
 impl<T: Runtime> Intake<T> {
     /// A new thread can briefly return 403 or 404. Don't make that a negative cache
@@ -39,8 +41,8 @@ impl<T: Runtime> Intake<T> {
         }
         let parent = match tokio::time::timeout(LOOKUP_TIMEOUT, self.rest.channel(room)).await {
             Ok(Ok(info)) if str_field(&info, "id").and_then(Snowflake::parse) == Some(room) => {
-                match info.get("type").and_then(serde_json::Value::as_u64) {
-                    Some(10..=12) => Some(
+                match channel_kind(&info) {
+                    Some(kind) if kind.is_thread() => Some(
                         str_field(&info, "parent_id")
                             .and_then(Snowflake::parse)
                             .ok_or("thread has no parent; retrying")?,
@@ -82,7 +84,12 @@ impl<T: Runtime> Intake<T> {
         let Some(p) = scope.listed.get(&parent) else {
             return Err("watched parent unavailable; retrying");
         };
-        Ok(matches!(p.kind, 0 | 5 | 15 | 16) && p.added_after.is_none_or(|at| message.seq() > at))
+        Ok((p.forum()
+            || matches!(
+                p.kind,
+                ChannelType::GuildText | ChannelType::GuildAnnouncement
+            ))
+            && p.added_after.is_none_or(|at| message.seq() > at))
     }
 
     async fn admitted(&self, (room, message): Key) -> Result<bool, String> {
@@ -194,7 +201,7 @@ impl<T: Runtime> Intake<T> {
         if !self.authorized(key, parent)? {
             return Ok(());
         }
-        self.scope().threads.insert(room, parent);
+        self.scope().follow_thread(room, parent);
         if !self.take(&raw, room, Some(parent), None).await {
             return Err("thread message not queued; retrying".into());
         }

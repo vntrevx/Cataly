@@ -66,7 +66,7 @@ struct Harness {
     server: gemini::Server,
     owner: mpsc::Sender<Vec<i16>>,
     play: mpsc::Receiver<Vec<i16>>,
-    presence: watch::Sender<bool>,
+    presence: watch::Sender<Option<u64>>,
     control: mpsc::Sender<Control>,
     _stop: watch::Sender<bool>,
     task: JoinHandle<Result<(), String>>,
@@ -78,7 +78,7 @@ async fn harness(script: Script, host: Arc<FakeHost>) -> Harness {
     let server = gemini::start(script).await;
     let (owner, owner_rx) = mpsc::channel(1024);
     let (play_tx, play) = mpsc::channel(4096);
-    let (presence, presence_rx) = watch::channel(false);
+    let (presence, presence_rx) = watch::channel(None);
     let (control, control_rx) = mpsc::channel(8);
     let (stop, stop_rx) = watch::channel(false);
     let task = tokio::spawn(cataly_voice::run_with_audio(
@@ -239,7 +239,7 @@ async fn exchange_with_tools_search_and_summary() {
     };
     let host = FakeHost::new();
     let mut h = harness(script, Arc::clone(&host)).await;
-    h.presence.send(true).unwrap();
+    h.presence.send(Some(1)).unwrap();
     assert!(
         h.until(Duration::from_secs(10), |h| h.played > 0).await,
         "the greeting is spoken"
@@ -309,7 +309,7 @@ async fn exchange_with_tools_search_and_summary() {
 
     // The owner leaves: Gemini's session ends with its connection, and the summary follows.
     h.speak(300, false).await;
-    h.presence.send(false).unwrap();
+    h.presence.send(None).unwrap();
     assert!(
         h.until(Duration::from_secs(10), |h| h
             .posted("Voice session summary")
@@ -369,7 +369,7 @@ async fn go_away_resumes_the_session_on_a_new_connection() {
     };
     let host = FakeHost::new();
     let mut h = harness(script, Arc::clone(&host)).await;
-    h.presence.send(true).unwrap();
+    h.presence.send(Some(1)).unwrap();
     assert!(
         h.until(Duration::from_secs(10), |h| h.log().setups.len() == 2)
             .await,
@@ -444,7 +444,7 @@ async fn a_late_tool_result_reaches_no_later_session() {
     let gate = Arc::new(tokio::sync::Notify::new());
     *realtime::lock(&host.pass_gate) = Some(Arc::clone(&gate));
     let mut h = harness(script, Arc::clone(&host)).await;
-    h.presence.send(true).unwrap();
+    h.presence.send(Some(1)).unwrap();
     assert!(h.until(Duration::from_secs(10), |h| h.played > 0).await);
     h.speak(600, true).await;
     assert!(
@@ -456,14 +456,14 @@ async fn a_late_tool_result_reaches_no_later_session() {
     );
     // The owner leaves and comes back: the first session ends, its summary goes out, and a new
     // session greets the owner while the old pass still waits.
-    h.presence.send(false).unwrap();
+    h.presence.send(None).unwrap();
     assert!(
         h.until(Duration::from_secs(10), |h| h
             .posted("Voice session summary")
             .is_some())
             .await
     );
-    h.presence.send(true).unwrap();
+    h.presence.send(Some(2)).unwrap();
     // Rejoining greets at once unless the summary was still finishing; then speech wakes it.
     if !h
         .until(Duration::from_secs(2), |h| h.log().setups.len() == 2)
@@ -506,7 +506,7 @@ async fn a_refused_setup_holds_voice_with_the_provider_reason() {
     };
     let host = FakeHost::new();
     let mut h = harness(script, Arc::clone(&host)).await;
-    h.presence.send(true).unwrap();
+    h.presence.send(Some(1)).unwrap();
     assert!(
         h.until(Duration::from_secs(10), |h| !realtime::lock(&h.host.seen)
             .holds
@@ -537,7 +537,7 @@ async fn a_call_cancelled_while_it_runs_gets_no_result() {
     let gate = Arc::new(tokio::sync::Notify::new());
     *realtime::lock(&host.pass_gate) = Some(Arc::clone(&gate));
     let mut h = harness(script, Arc::clone(&host)).await;
-    h.presence.send(true).unwrap();
+    h.presence.send(Some(1)).unwrap();
     assert!(h.until(Duration::from_secs(10), |h| h.played > 0).await);
     h.speak(1000, false).await;
     let greeted = h.played;
@@ -583,7 +583,7 @@ async fn a_lead_reply_counts_as_spoken_only_when_covered_and_played() {
         ..Script::default()
     };
     let mut h = harness(script, Arc::clone(&host)).await;
-    h.presence.send(true).unwrap();
+    h.presence.send(Some(1)).unwrap();
     assert!(
         h.until(Duration::from_secs(15), |h| !realtime::lock(&h.host.seen)
             .spoken
@@ -613,7 +613,7 @@ async fn a_lead_reply_counts_as_spoken_only_when_covered_and_played() {
         ..Script::default()
     };
     let mut h = harness(script, Arc::clone(&host)).await;
-    h.presence.send(true).unwrap();
+    h.presence.send(Some(1)).unwrap();
     assert!(
         h.until(Duration::from_secs(10), |h| h
             .messages("clientContent")

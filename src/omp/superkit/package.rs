@@ -12,6 +12,7 @@ use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use omp_rpc::{AvailableCommandsUpdateEvent, SlashCommandSource};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -457,28 +458,36 @@ async fn probe(
 }
 
 fn prove_inventory(stdout: &[u8]) -> Result<(), String> {
-    let events: Vec<serde_json::Value> = stdout
+    let mut advertised = false;
+    for frame in stdout
         .split(|&b| b == b'\n')
-        .filter_map(|line| serde_json::from_slice(line).ok())
-        .collect();
-    if let Some(error) = events.iter().find(|v| v["type"] == "extension_error") {
-        return Err(format!(
-            "stock OMP reported a Superkit extension error: {}",
-            error["error"]
-        ));
-    }
-    let advertised = events.iter().any(|value| {
-        value["type"] == "available_commands_update"
-            && value["commands"].as_array().is_some_and(|commands| {
-                [("super", "extension"), ("skill:super", "skill")]
+        .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+    {
+        // Even an extension error without the SDK's path and event fields invalidates the proof.
+        let kind = crate::omp::rpc::frame_type(&frame);
+        if kind == "extension_error" {
+            return Err(format!(
+                "stock OMP reported a Superkit extension error: {}",
+                frame.get("error").unwrap_or(&serde_json::Value::Null)
+            ));
+        }
+        if !advertised
+            && kind == "available_commands_update"
+            && let Ok(update) = AvailableCommandsUpdateEvent::deserialize(frame)
+        {
+            advertised = [
+                ("super", SlashCommandSource::Extension),
+                ("skill:super", SlashCommandSource::Skill),
+            ]
+            .iter()
+            .all(|(name, source)| {
+                update
+                    .commands
                     .iter()
-                    .all(|(name, source)| {
-                        commands
-                            .iter()
-                            .any(|c| c["name"] == *name && c["source"] == *source)
-                    })
-            })
-    });
+                    .any(|c| c.name == *name && c.source == *source)
+            });
+        }
+    }
     if !advertised {
         return Err("stock OMP did not advertise Superkit's command and packaged skill".into());
     }
@@ -803,27 +812,24 @@ SOFTWARE.
 
     #[tokio::test]
     async fn a_failed_probe_can_use_a_replacement_when_in_flight_verification_finishes() {
-        use super::super::{Activation, replacement, set};
-        use crate::config::Language;
+        use super::super::{Activation, replacement};
         use crate::omp::tools::Role;
-        use crate::store::lead::SuperkitSource;
+        use crate::store::lead::{LeadWrite, SuperkitSource};
         use futures_util::FutureExt as _;
 
         let (store, writer, state) = crate::store::tests::open_temp("superkit-activation");
-        set(
-            &store,
-            true,
-            SuperkitSource {
-                relay: "discord".into(),
-                room: "room".into(),
-                message: "request".into(),
-            },
-            crate::sys::now_ms(),
-            false,
-            Language::English,
-        )
-        .await
-        .unwrap();
+        store
+            .lead(LeadWrite::Superkit {
+                source: SuperkitSource {
+                    relay: "discord".into(),
+                    room: "room".into(),
+                    message: "request".into(),
+                },
+                enabled: true,
+                sent_ms: crate::sys::now_ms(),
+            })
+            .await
+            .unwrap();
 
         let root = state.join("superkit");
         let previous = Revision {

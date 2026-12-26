@@ -113,7 +113,7 @@ pub(crate) fn slack_id(text: &str) -> bool {
         && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
 }
 
-fn slack_member(text: &str) -> bool {
+pub(crate) fn slack_member(text: &str) -> bool {
     text.starts_with(['U', 'W']) && slack_id(text)
 }
 

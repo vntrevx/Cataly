@@ -83,6 +83,7 @@ impl Default for OpsSettings {
 /// The longest name `[ops.accounts]` takes, in characters.
 const ACCOUNT_NAME_MAX: usize = 32;
 
+#[cfg(any(feature = "ops", test))]
 impl OpsSettings {
     pub(crate) fn alerts(&self, kind: AlertKind) -> bool {
         !self.off.contains(&kind)

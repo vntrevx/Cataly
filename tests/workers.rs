@@ -48,6 +48,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use support::discord::{FakeDiscord, Gw};
+#[cfg(feature = "ops")]
 use support::panel_models::{ModelPanel, component, target_binding};
 use support::{BIN, TestHub, path_without_omp};
 
@@ -2268,6 +2269,7 @@ fn mixed_runtime_unknown_worker_and_worker_cap_are_enforced() {
 }
 
 #[test]
+#[cfg(feature = "ops")]
 fn model_picker_uses_omp_settings_from_the_chosen_host() {
     let fake = FakeDiscord::start();
     let (mut hub, repo) = lane_hub("");
@@ -2432,19 +2434,22 @@ fn worker_resume_preserves_work(kind: &str) {
         "#!/bin/sh\nfor arg do\n case \"$arg\" in --resume=*) cat >/dev/null; exit 1;; esac\ndone\nexec \"$(dirname \"$0\")/omp-real\" \"$@\"\n").unwrap();
     std::fs::set_permissions(bin.join("omp"), std::fs::Permissions::from_mode(0o700)).unwrap();
     rustix_kill(w.serve_pid(&hub_id).unwrap());
-    // The failed resume holds the work session with the timeout as its reason.
-    let after = hub.until(Duration::from_secs(400), || {
+    // Once the worker confirms exit, retain the original run and retry rather than parking it.
+    let waiting = hub.until(Duration::from_secs(125), || {
         let r = record(&hub, "preserve");
         r["lost"]
             .as_str()
             .is_some_and(|lost| lost.contains("Timeout"))
             .then_some(r)
     });
-    assert_eq!(after["state"], "held", "{after}");
-    assert!(
-        after["lost"].as_str().unwrap().contains("Timeout"),
-        "{after}"
-    );
+    assert_eq!(waiting["state"], before["state"], "{waiting}");
+    assert_eq!(waiting["live"], false);
+    assert_eq!(waiting["worktrees"], json!([tree]));
+    std::fs::rename(bin.join("omp-real"), bin.join("omp")).unwrap();
+    let after = hub.until(Duration::from_secs(125), || {
+        let r = record(&hub, "preserve");
+        (r["live"] == true && r["lost"].is_null()).then_some(r)
+    });
     assert_eq!(after["worktrees"], json!([tree]));
     for field in [
         "session_id",
@@ -2456,7 +2461,6 @@ fn worker_resume_preserves_work(kind: &str) {
     ] {
         assert_eq!(after[field], before[field], "{field}: {after}");
     }
-    assert_eq!(after["live"], false);
     for (file, text) in files {
         assert_eq!(std::fs::read_to_string(tree.join(file)).unwrap(), *text);
     }

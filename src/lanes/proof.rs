@@ -1,13 +1,11 @@
 //! A submission is durable before proof runs. Only its current run can settle it, and the
 //! Discord receipt belongs to the submission, not the next run of the same lane.
 
-use std::path::Path;
-
 use serde::{Deserialize, Serialize};
 
 use super::checks::Outcome;
 use super::record::{Record, State};
-use super::{Category, Lanes, evidence, git};
+use super::{Category, Lanes, evidence};
 use crate::config::{Config, Language};
 use crate::host::{Control, Runtime};
 use crate::jobs::event::{Emit, EventKind, Severity};
@@ -158,6 +156,16 @@ impl Submission {
     /// In Cataly's thread only pending owner items need their detail. The note and outputs
     /// reach Cataly in `work.submitted`, never in the card or its attachment.
     fn body_in(&self, language: Language, quiet: bool) -> String {
+        if self.results.is_empty() {
+            if !quiet && !self.note.is_empty() {
+                return self.note.clone();
+            }
+            return match language {
+                Language::English => "No checks requested.",
+                Language::Korean => "요청된 확인 항목이 없습니다.",
+            }
+            .into();
+        }
         let items = marked(&self.results, language, quiet).join("\n");
         if quiet || self.note.is_empty() {
             items
@@ -221,6 +229,7 @@ fn failure(signal: &str, detail: &str) -> Outcome {
         signal: signal.into(),
         pass: false,
         owner: false,
+        command_failed: false,
         detail: evidence::cut(&evidence::thread_text(detail), 300),
     }
 }
@@ -271,52 +280,28 @@ impl<R: Runtime> Lanes<R> {
         rec.state = State::Claimed;
         rec.claim = None;
         rec.objection.clear();
-        self.save(&rec, Some(rev), Some("submitted for proof".into()))
-            .await?;
-        self.nudge.notify_one();
-        Ok("submitted for proof".into())
-    }
-
-    pub(super) async fn unsent_items(&self, rec: &Record) -> Vec<Outcome> {
-        // An empty workspace keeps its files on the worker; only its identity must still hold.
-        if rec.empty_workspace.is_some() {
-            return match self.verify_empty_workspace(rec).await {
-                Ok(()) => Vec::new(),
-                Err(why) => vec![failure("empty workspace", &why)],
-            };
-        }
-        // A review has no changes to send. The checkout may hold someone else's work.
-        if rec.look_only {
-            return Vec::new();
-        }
-        let place = rec.place();
-        let mut issues = Vec::new();
-        for dir in if rec.worktrees.is_empty() {
-            std::slice::from_ref(&rec.cwd)
+        let accepted = if rec.checks.is_empty() {
+            "submitted"
         } else {
-            &rec.worktrees
-        } {
-            if let Some(detail) = git::unsent(&place, Path::new(dir)).await {
-                issues.push(failure("unsent work", &detail));
-            }
-        }
-        issues
+            "submitted for proof"
+        };
+        self.save(&rec, Some(rev), Some(accepted.into())).await?;
+        self.nudge.notify_one();
+        Ok(accepted.into())
     }
 
-    pub(super) async fn proof_results(&self, rec: &Record) -> Vec<Outcome> {
-        let unsent = self.unsent_items(rec).await;
-        let mut results = self.read_checks(rec).await;
-        results.extend(unsent);
-        results
+    pub(super) async fn workspace_proof(&self, rec: &Record) -> Result<(), Outcome> {
+        self.verify_empty_workspace(rec)
+            .await
+            .map_err(|why| failure("empty workspace", &why))
     }
 
     pub(super) async fn ready_to_close(&self, rec: &Record) -> bool {
         rec.lost.is_none()
             && self.undelivered(&rec.key).await == 0
-            && self.session(&rec.key).is_some_and(|s| {
-                let snap = s.snapshot();
-                snap.settled_idle() && snap.dialogs.is_empty()
-            })
+            && self
+                .session(&rec.key)
+                .is_some_and(|s| s.snapshot().idle_for_close())
     }
 
     pub(super) fn start_proof(self: &std::sync::Arc<Self>, rec: &Record) {
@@ -379,13 +364,29 @@ impl<R: Runtime> Lanes<R> {
         Ok(rev)
     }
 
-    pub(super) async fn advance_submission(&self, key: &str) -> Result<(), String> {
-        let mut turn = self.turn(key).await?;
-        let (mut rec, mut rev) = self.load(key).await?;
-        if rec.state != State::Claimed || rec.intent.is_some() {
-            return Ok(());
+    /// After a worker call, only the same submission of the same run can use its result.
+    async fn submission_turn(
+        &self,
+        key: &str,
+        expected: Option<&Submission>,
+    ) -> Result<Option<(super::OwnedMutexGuard<()>, Record, super::Revision)>, String> {
+        let turn = self.turn(key).await?;
+        let (rec, rev) = self.load(key).await?;
+        if rec.state != State::Claimed
+            || rec.intent.is_some()
+            || expected.is_some_and(|s| !rec.current_submission(s))
+        {
+            return Ok(None);
         }
-        if rec.submissions.last().is_none_or(|s| s.run != rec.run_id) {
+        Ok(Some((turn, rec, rev)))
+    }
+
+    pub(super) async fn advance_submission(&self, key: &str) -> Result<(), String> {
+        let Some((mut turn, mut rec, mut rev)) = self.submission_turn(key, None).await? else {
+            return Ok(());
+        };
+        let upgrading = rec.submissions.last().is_none_or(|s| s.run != rec.run_id);
+        if upgrading {
             // Finish a submission that was pending when the hub was upgraded.
             let note = rec.claim.take().map_or_else(String::new, |c| c.evidence);
             let quiet = self.proof_is_quiet(&rec).await;
@@ -394,74 +395,82 @@ impl<R: Runtime> Lanes<R> {
         }
         let phase = rec.submission()?.phase;
         if matches!(phase, Phase::Queued | Phase::Checking) {
-            let results = if phase == Phase::Queued {
-                let pending = rec.submission()?;
-                let id = pending.id.clone();
-                pending.phase = Phase::Checking;
-                self.save(&rec, Some(rev), None).await?;
-                drop(turn);
-                let results = self.proof_results(&rec).await;
-                turn = self.turn(key).await?;
-                (rec, rev) = self.load(key).await?;
-                if rec.state != State::Claimed || rec.intent.is_some() || rec.submission()?.id != id
-                {
-                    return Ok(());
-                }
-                results
-            } else {
+            let (results, ticket) = if phase == Phase::Checking {
                 // A command may already have run; never repeat its effects on restart.
-                vec![failure(
+                let interrupted = failure(
                     "proof interrupted",
                     "The hub stopped before recording the result. Inspect the work before submitting again.",
-                )]
-            };
-            // Checks can run across a config reload. Capture the stricter policy before
-            // recording the result, including results that will never need a card.
-            let quiet = rec.submission()?.quiet || self.proof_is_quiet(&rec).await;
-            let s = rec.submission()?;
-            s.quiet = quiet;
-            s.phase = if results.iter().any(|o| !o.pass && !o.owner) {
-                Phase::Return
-            } else if results.iter().any(|o| o.owner && !o.pass) {
-                Phase::Owner
+                );
+                (vec![interrupted], None)
+            } else if rec.checks.is_empty() && rec.empty_workspace.is_none() {
+                (Vec::new(), None)
             } else {
-                Phase::Ready
+                // Identity alone is safe to retry. Leave it queued, persisting a legacy
+                // submission's new ID before releasing the turn.
+                let ticket = if rec.checks.is_empty() {
+                    None
+                } else {
+                    rec.submission()?.phase = Phase::Checking;
+                    // A change armed or replaced while the checks run belongs to a later failure.
+                    rec.failure_ticket(None).map(str::to_owned)
+                };
+                if upgrading || !rec.checks.is_empty() {
+                    self.save(&rec, Some(rev), None).await?;
+                }
+                drop(turn);
+                let results = match self.workspace_proof(&rec).await {
+                    Ok(()) => self.read_checks(&rec).await,
+                    Err(failure) => vec![failure],
+                };
+                let Some(current) = self.submission_turn(key, rec.submissions.last()).await? else {
+                    return Ok(());
+                };
+                (turn, rec, rev) = current;
+                (results, ticket)
             };
-            s.results = results;
-            // Settle a result with no Discord post as terminal. Even an older hub will
-            // skip it on restart and retire it on the next submission.
-            if s.quiet && s.phase != Phase::Owner {
-                s.receipt = Some(ProofReceipt {
-                    channel: String::new(),
-                    message: String::new(),
-                    render: ProofRender::Result,
-                    quiet: true,
-                });
-            }
-            let body = s.body();
             rev = self
-                .tell_submission(&rec, rev, "proof recorded", Some(body))
+                .record_proof(&mut rec, rev, results, ticket.as_deref())
                 .await?;
-            self.status_word(&rec).await;
-            self.approvals.notify_one();
         }
-        if rec.submission()?.phase == Phase::Ready && self.ready_to_close(&rec).await {
-            let unsent = self.unsent_items(&rec).await;
-            if unsent.is_empty() {
+        if rec.submission()?.phase == Phase::Ready {
+            // The directory may have changed while the session was busy or awaiting its owner.
+            let mut identity = Ok(());
+            if rec.empty_workspace.is_some() {
+                if !self.ready_to_close(&rec).await {
+                    return Ok(());
+                }
+                drop(turn);
+                identity = self.verify_empty_workspace(&rec).await;
+                let Some(current) = self.submission_turn(key, rec.submissions.last()).await? else {
+                    return Ok(());
+                };
+                (turn, rec, rev) = current;
+            }
+            let Err(why) = identity else {
+                let gate = self.inboxes.gate(key);
+                let Some(writer) = self.close_guard(&rec, &gate).await else {
+                    return Ok(());
+                };
                 let receipt = lines(&rec.submission()?.results);
-                self.commit_close(rec, rev, "proof passed", receipt).await?;
+                let note = if receipt.is_empty() {
+                    "work submitted"
+                } else {
+                    "proof passed"
+                };
+                self.commit_close(rec, rev, note, receipt, Some(writer))
+                    .await?;
                 self.approvals.notify_one();
                 return Ok(());
-            }
+            };
             let quiet = rec.submission()?.quiet || self.proof_is_quiet(&rec).await;
             let pending = rec.submission()?;
-            pending.results.extend(unsent);
+            pending.results.push(failure("empty workspace", &why));
             pending.phase = Phase::Return;
             pending.quiet = quiet;
-            // Cataly heard a pass, but a quiet card cannot explain this return.
+            // Cataly heard the submission, but a quiet card cannot explain this return.
             let correction = quiet.then(|| pending.body());
             rev = self
-                .tell_submission(&rec, rev, "work changed before close", correction)
+                .tell_submission(&rec, rev, "workspace identity not verified", correction)
                 .await?;
         }
         if rec.submission()?.phase == Phase::Return {
@@ -469,6 +478,50 @@ impl<R: Runtime> Lanes<R> {
         }
         drop(turn);
         Ok(())
+    }
+
+    async fn record_proof(
+        &self,
+        rec: &mut Record,
+        rev: super::Revision,
+        results: Vec<Outcome>,
+        ticket: Option<&str>,
+    ) -> Result<super::Revision, String> {
+        // Checks can run across a config reload. Capture the stricter policy before
+        // recording the result, including results that will never need a card.
+        let quiet = rec.submission()?.quiet || self.proof_is_quiet(rec).await;
+        let s = rec.submission()?;
+        s.quiet = quiet;
+        s.phase = if results.iter().any(|o| !o.pass && !o.owner) {
+            Phase::Return
+        } else if results.iter().any(|o| o.owner && !o.pass) {
+            Phase::Owner
+        } else {
+            Phase::Ready
+        };
+        s.results = results;
+        // Settle a result with no Discord post as terminal. Even an older hub will
+        // skip it on restart and retire it on the next submission.
+        if s.quiet && s.phase != Phase::Owner {
+            s.receipt = Some(ProofReceipt {
+                channel: String::new(),
+                message: String::new(),
+                render: ProofRender::Result,
+                quiet: true,
+            });
+        }
+        let body = s.body();
+        if let Some(ticket) = ticket
+            && s.results.iter().any(|o| o.command_failed)
+        {
+            self.activate_failure(rec, ticket).await;
+        }
+        let rev = self
+            .tell_submission(rec, rev, "submission recorded", Some(body))
+            .await?;
+        self.status_word(rec).await;
+        self.approvals.notify_one();
+        Ok(rev)
     }
 
     async fn return_submission(
@@ -747,6 +800,93 @@ mod tests {
     use super::*;
     use crate::lanes::record::{OpenInput, validate};
     use crate::relay::discord::Snowflake;
+
+    #[tokio::test]
+    async fn a_budget_blocked_lane_closes_only_after_omp_settles() {
+        use crate::host::Status;
+        use crate::host::testing::{Fake, spec};
+        use crate::lanes::checks::Signal;
+
+        for submitted in [false, true] {
+            let (store, _writer, dir) = crate::store::tests::open_temp("lane-budget-close");
+            let (lanes, mut rec) = super::super::tests::registration_lane(store, &dir).await;
+            let fake = Fake::start();
+            let (session, _) = fake.bind(spec("handle", None)).await.unwrap();
+            rec.session_id = Some(fake.session_id());
+            rec.checks.clear();
+            if submitted {
+                rec.checks.push(Signal::Owner {
+                    text: "Review the result".into(),
+                });
+            }
+            let (_, rev) = lanes.load(&rec.key).await.unwrap();
+            lanes.save(&rec, Some(rev), None).await.unwrap();
+            lanes.live_map().insert(rec.key.clone(), session.clone());
+
+            fake.set(|s| {
+                s.goal = Some(omp_rpc::GoalStatus::BudgetLimited.as_str());
+                s.streaming = true;
+            });
+            session.refresh().await.unwrap();
+            assert_eq!(session.snapshot().status, Status::Blocked);
+            let close = || lanes.close(&rec.key, "done", None);
+            let refusal = close().await.unwrap_err();
+            let reason = if submitted {
+                "the owner confirms"
+            } else {
+                "busy"
+            };
+            assert!(refusal.contains(reason), "{refusal}");
+
+            fake.set(|s| {
+                s.streaming = false;
+                s.awaiting = true;
+            });
+            session.refresh().await.unwrap();
+            if submitted {
+                lanes.submit(&rec.key, None, None).await.unwrap();
+                Box::pin(lanes.advance_submission(&rec.key)).await.unwrap();
+                let (mut pending, _) = lanes.load(&rec.key).await.unwrap();
+                let id = &pending.submission().unwrap().id;
+                lanes.answer_proof(&rec.key, id, true).await.unwrap();
+                Box::pin(lanes.advance_submission(&rec.key)).await.unwrap();
+                let (waiting, _) = lanes.load(&rec.key).await.unwrap();
+                assert!(matches!(waiting.standing(), Standing::Ready(_)));
+            } else {
+                assert!(close().await.unwrap_err().contains("busy"));
+            }
+
+            fake.set(|s| s.awaiting = false);
+            session.refresh().await.unwrap();
+            let settled = session.snapshot();
+            assert_eq!(settled.status, Status::Blocked);
+            assert!(!settled.takes_input());
+            if submitted {
+                Box::pin(lanes.advance_submission(&rec.key)).await.unwrap();
+            } else {
+                close().await.unwrap();
+            }
+            let (closed, _) = lanes.load(&rec.key).await.unwrap();
+            assert_eq!(closed.state, State::Closed);
+            assert_eq!(closed.outcome.as_deref(), Some("completed"));
+            assert_eq!(fake.seen("goal"), [] as [serde_json::Value; 0]);
+        }
+    }
+
+    #[test]
+    fn unchecked_submission_shares_the_note_without_claiming_a_pass() {
+        let mut submission = Submission::new("run".into(), "Draft in /home/alice/test.log", false);
+        submission.phase = Phase::Ready;
+        assert_eq!(submission.body(), "Draft in [path removed]");
+        assert!(
+            !submission
+                .body_in(Language::English, true)
+                .contains("Draft")
+        );
+        submission.note.clear();
+        assert!(!submission.body().contains("pass"));
+        assert_eq!(lines(&submission.results), Vec::<String>::new());
+    }
 
     #[test]
     fn proof_requires_a_known_category_before_showing_details() {

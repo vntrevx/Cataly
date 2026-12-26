@@ -33,7 +33,7 @@ pub(super) enum Notice {
         pending: std::sync::Weak<()>,
     },
     /// The lead is held, with the reason the hub gave.
-    Held(String),
+    Held(Hold),
     /// The lead bound a session: a later hold is a new one.
     Bound,
     /// The lead bound with a model its bridge could not check: told once per reason, not again
@@ -72,26 +72,60 @@ impl Notices {
     }
 }
 
-/// A hold as the owner hears it: what identifies it across hub restarts, and its reason. A hold
-/// of the recovery episode (a rejected start, the retries spent, the owner's stop) is that
-/// episode's, whose reason is the first cause, not the "recovery is held" a restart finds; any
-/// other hold is its reason.
-pub(crate) fn hold(episode: Option<&Episode>, reason: &str) -> (String, String) {
-    match episode {
-        Some(e) if e.state != "active" && e.state != "bound" => (
-            format!("episode:{}:{}:{}", e.session_id, e.started_ms, e.state),
-            e.detail.clone().unwrap_or_else(|| reason.to_string()),
-        ),
-        _ => (format!("reason:{reason}"), reason.to_string()),
+/// A failure category is chosen where the decision is made, never by the renderer.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Hold {
+    pub(crate) cause: Cause,
+    pub(crate) reason: String,
+}
+
+impl Hold {
+    pub(crate) fn new(cause: Cause, reason: String) -> Self {
+        Self { cause, reason }
     }
+
+    /// Old databases persisted only the diagnostic. New writes keep the category with it.
+    pub(crate) fn stored(reason: String) -> Self {
+        serde_json::from_str(&reason).unwrap_or_else(|_| Self::new(Cause::legacy(&reason), reason))
+    }
+}
+
+impl From<String> for Hold {
+    fn from(reason: String) -> Self {
+        Self::new(Cause::Other, reason)
+    }
+}
+
+impl From<Hold> for String {
+    fn from(hold: Hold) -> Self {
+        hold.reason
+    }
+}
+
+/// A later start reports the same refusal, not the message that a previous recovery was held.
+fn hold(episode: Option<&Episode>, mut failure: Hold) -> (String, Hold) {
+    let key = match episode {
+        Some(e) if matches!(e.state.as_str(), "held" | "cancelled") => {
+            if let Some(reason) = &e.detail {
+                failure.reason.clone_from(reason);
+            }
+            if let Some(cause) = e.cause {
+                failure.cause = cause;
+            }
+            format!("episode:{}:{}:{}", e.session_id, e.started_ms, e.state)
+        }
+        _ => format!("reason:{}", failure.reason),
+    };
+    (key, failure)
 }
 
 /// What a hold is about, as the owner hears it: every hold reason the hub gives is one of these,
 /// told as a plain sentence in his language. The raw reason stays in the log, the hold event's
 /// `reason` and `cataly chat status --json`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Cause {
-    /// The 300 s recovery or its five retries were spent.
+    /// A timeout that could not be safely retried, or a hold from an older release.
     Exhausted,
     /// A start ended before it was ready (an early exit, a protocol or identity mismatch).
     Rejected,
@@ -99,8 +133,6 @@ pub(crate) enum Cause {
     Stopped,
     /// Whether an earlier lead process ended is not known.
     Ownership,
-    /// More than the restart limit within 10 minutes.
-    Restarts,
     /// One session ID with more than one transcript.
     Ambiguous,
     /// The bound session could not be recorded.
@@ -131,12 +163,11 @@ pub(crate) enum Cause {
 
 impl Cause {
     #[cfg(test)]
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 17] = [
         Self::Exhausted,
         Self::Rejected,
         Self::Stopped,
         Self::Ownership,
-        Self::Restarts,
         Self::Ambiguous,
         Self::Binding,
         Self::Transcript,
@@ -152,8 +183,36 @@ impl Cause {
         Self::Other,
     ];
 
-    /// The cause of a raw hold reason; checked in order, the first match wins.
-    pub(crate) fn of(reason: &str) -> Self {
+    pub(super) fn startup(error: &crate::host::StartError) -> Self {
+        use crate::host::StartError;
+        use crate::host::startup::{Cleanup, StartupOutcome};
+        match error {
+            StartError::Startup {
+                cleanup: Cleanup::Unknown,
+                ..
+            } => Self::Ownership,
+            StartError::Startup {
+                outcome: StartupOutcome::Timeout,
+                ..
+            } => Self::Exhausted,
+            StartError::Startup {
+                outcome: StartupOutcome::Cancelled,
+                ..
+            } => Self::Stopped,
+            StartError::Startup {
+                outcome: StartupOutcome::LeaseUnavailable,
+                ..
+            } => Self::LeaseUnknown,
+            StartError::Startup {
+                outcome: StartupOutcome::Rejected,
+                ..
+            }
+            | StartError::Refused(_) => Self::Rejected,
+        }
+    }
+
+    /// Compatibility for pre-category databases and status responses only.
+    pub(crate) fn legacy(reason: &str) -> Self {
         let has = |part: &str| reason.contains(part);
         if has("owner stopped recovery") || has("startup retry cancelled") {
             Self::Stopped
@@ -164,8 +223,6 @@ impl Cause {
             || (has("startup ") && has(" Timeout: "))
         {
             Self::Exhausted
-        } else if has("restarts within 10 minutes") {
-            Self::Restarts
         } else if has("ambiguous lead binding history") || has("proven transcripts") {
             Self::Ambiguous
         } else if has("binding could not be committed") || has("binding conflicts") {
@@ -219,7 +276,7 @@ impl Cause {
     const fn korean(self) -> (&'static str, &'static str) {
         match self {
             Self::Exhausted => (
-                "Cataly를 다시 시작하려 했지만 정해진 시간(5분) 안에 되지 않았어요.",
+                "Cataly가 대화를 시작하는 동안 시간이 초과됐어요.",
                 "`cataly chat start`로 다시 시도하세요.",
             ),
             Self::Rejected => (
@@ -233,10 +290,6 @@ impl Cause {
             Self::Ownership => (
                 "이전 Cataly 프로세스가 끝났는지 확인할 수 없어서 새로 시작하지 않았어요.",
                 "남아 있는 OMP가 없는지 확인한 뒤 `cataly chat start`를 실행하세요.",
-            ),
-            Self::Restarts => (
-                "Cataly가 10분 안에 너무 여러 번 종료되었어요.",
-                "`cataly chat status`로 원인을 확인한 뒤 `cataly chat start`를 실행하세요.",
             ),
             Self::Ambiguous => (
                 "Cataly 대화 기록이 둘 이상이라 어느 쪽으로 이어갈지 정하지 않았어요.",
@@ -296,7 +349,7 @@ impl Cause {
     const fn english(self) -> (&'static str, &'static str) {
         match self {
             Self::Exhausted => (
-                "Cataly tried to restart, but did not come up within the set time (5 minutes).",
+                "Cataly timed out while starting the conversation.",
                 "Run `cataly chat start` to try again.",
             ),
             Self::Rejected => (
@@ -310,10 +363,6 @@ impl Cause {
             Self::Ownership => (
                 "The earlier Cataly process could not be confirmed stopped, so nothing was started.",
                 "Make sure no earlier OMP is still running, then run `cataly chat start`.",
-            ),
-            Self::Restarts => (
-                "Cataly exited too many times within 10 minutes.",
-                "Check the cause with `cataly chat status`, then run `cataly chat start`.",
             ),
             Self::Ambiguous => (
                 "Cataly's conversation is recorded in more than one transcript, so no transcript was selected.",
@@ -373,8 +422,8 @@ impl Cause {
 
 /// The hold text: what happened in plain words, what is kept, what to do, and that an update
 /// does not lift the hold.
-pub(crate) fn held_text(language: Language, reason: &str, anchor: Option<&AnchorView>) -> String {
-    let (what, todo) = Cause::of(reason).text(language);
+pub(crate) fn held_text(language: Language, cause: Cause, anchor: Option<&AnchorView>) -> String {
+    let (what, todo) = cause.text(language);
     if anchor.is_none() {
         return match language {
             Language::Korean => format!(
@@ -427,14 +476,14 @@ pub(crate) fn slow_text(language: Language, session: Option<&str>, attempt: u32)
     match (language, session) {
         (Language::Korean, Some(id)) => format!(
             "Cataly가 기존 대화를 열기 시작한 지 15초가 지났습니다(세션 {id}, {attempt}번째 시도). 아직 실패가 아닙니다. 대화와 작업은 보존되며 대기 중인 메시지는 준비되면 그 대화로 전달됩니다.\n\
-             OMP 시작 제한은 시도당 60초입니다. 시간 초과 후 안전하게 종료된 경우에만 재시도하며, 첫 시도부터 전체 복구 시간은 최대 5분입니다. `cataly chat status`로 진행 상황을 확인하세요. 보류되면 다시 알려드립니다."
+             OMP 시작 제한은 시도당 60초입니다. 종료가 확인되면 같은 대화로 자동 재시도합니다. `cataly chat status`로 진행 상황을 확인하세요."
         ),
         (Language::Korean, None) => "Cataly가 새 대화를 시작한 지 15초가 지났습니다. 아직 실패가 아닙니다. 대기 중인 메시지는 보존되며 준비되면 전달되고, 이전 대화 기록도 그대로 남아 있습니다.\n\
              OMP 시작 제한은 60초입니다. `cataly chat status`로 진행 상황을 확인하세요. 보류되면 다시 알려드립니다."
             .into(),
         (Language::English, Some(id)) => format!(
             "Cataly has been starting its existing conversation for 15 s (session {id}, attempt {attempt}). This is not a failure yet: the conversation, its work and your queued messages are kept, and the messages go to it once it is ready.\n\
-             OMP has 60 s to start per attempt. Cataly retries only after a timeout and a confirmed exit. Recovery takes up to 5 minutes total, including the first attempt. `cataly chat status` shows progress; you hear once more only if it ends held."
+             OMP has 60 s per attempt. After a confirmed exit, Cataly automatically retries the same conversation. `cataly chat status` shows progress."
         ),
         (Language::English, None) => "Cataly has been starting a new conversation for 15 s. This is not a failure yet: your queued messages are kept and go to it once it is ready, and the earlier conversation stays recorded.\n\
              OMP has 60 s to start. `cataly chat status` shows progress; you hear once more only if it ends held."
@@ -515,14 +564,14 @@ async fn one(env: &Env, notice: Notice) -> Result<(), String> {
                     .for_owner(),
             );
         }
-        Notice::Held(reason) => {
-            let (key, reason) = hold(episode.as_ref(), &reason);
+        Notice::Held(failure) => {
+            let (key, Hold { cause, reason }) = hold(episode.as_ref(), failure);
             if said == Some(key.as_str()) {
                 return Ok(());
             }
             remember(env, HELD, Some(key)).await?;
             let anchor = selected.and_then(super::anchor_view);
-            let text = held_text(language, &reason, anchor.as_ref());
+            let text = held_text(language, cause, anchor.as_ref());
             (env.events)(
                 Emit::new(EventKind::LeadHeld, Severity::Warning, true, LEAD)
                     .with("notice", text)
@@ -611,6 +660,7 @@ mod tests {
             next_ms: None,
             state: state.into(),
             detail: Some("startup Ready Rejected: wrong protocol".into()),
+            cause: Some(Cause::Rejected),
         }
     }
 
@@ -618,18 +668,22 @@ mod tests {
     /// that made it, with that first cause as its reason; any other hold is its own reason.
     #[test]
     fn a_hold_is_known_again_after_a_restart() {
-        let first = hold(
-            Some(&episode("held")),
-            "startup Ready Rejected: wrong protocol",
+        let original = Hold::new(
+            Cause::Rejected,
+            "startup Ready Rejected: wrong protocol".into(),
         );
+        let first = hold(Some(&episode("held")), original.clone());
         let again = hold(
             Some(&episode("held")),
-            "recovery is held; explicit owner retry required",
+            Hold::new(Cause::Other, "recovery is held".into()),
         );
         assert_eq!(first, again);
-        assert_eq!(first.1, "startup Ready Rejected: wrong protocol");
-        let other = hold(Some(&episode("bound")), "lease held");
-        assert_eq!(other, ("reason:lease held".into(), "lease held".into()));
+        assert_eq!(first.1, original);
+        let other = Hold::new(Cause::InUse, "lease held".into());
+        assert_eq!(
+            hold(Some(&episode("bound")), other.clone()),
+            ("reason:lease held".into(), other)
+        );
     }
 
     #[test]
@@ -643,7 +697,7 @@ mod tests {
         };
         for language in [Language::English, Language::Korean] {
             for bound in [Some(&anchor), None] {
-                let text = held_text(language, "startup Ready Rejected: bad", bound);
+                let text = held_text(language, Cause::Rejected, bound);
                 assert!(!text.contains("Rejected: bad"), "no raw reason: {text}");
                 assert_eq!(text.contains("s1"), bound.is_some(), "{text}");
                 assert_eq!(text.contains("/x/s1.jsonl"), bound.is_some(), "{text}");
@@ -652,9 +706,9 @@ mod tests {
                 assert!(text.lines().count() == 5, "{text}");
             }
         }
-        let en = held_text(Language::English, "r", None);
+        let en = held_text(Language::English, Cause::Other, None);
         assert!(en.contains("does not lift this hold"), "{en}");
-        let ko = held_text(Language::Korean, "r", None);
+        let ko = held_text(Language::Korean, Cause::Other, None);
         assert!(
             ko.contains("보존") && ko.contains("풀리지 않습니다"),
             "{ko}"
@@ -670,127 +724,37 @@ mod tests {
         assert!(slow.contains("15초") && slow.contains("보존"), "{slow}");
     }
 
-    /// The hold-reason producers' code, without their tests.
-    const PRODUCERS: [&str; 12] = [
-        include_str!("../lead.rs"),
-        include_str!("sleep.rs"),
-        include_str!("rollover.rs"),
-        include_str!("startup.rs"),
-        include_str!("../../store/host/anchor.rs"),
-        include_str!("../../store/host/episode.rs"),
-        include_str!("../../store/migrations/0011_lead_anchor.sql"),
-        include_str!("../../store/migrations/0013_lead_anchor_history.sql"),
-        include_str!("../../omp/mod.rs"),
-        include_str!("../../omp/probe.rs"),
-        include_str!("../../omp/extension.rs"),
-        include_str!("../../omp/transcript.rs"),
-    ];
-
-    /// `cause|reason`, one per line, exactly as the producer's code writes it.
-    const WRITTEN: &str = "\
-Exhausted|300 s recovery episode has no startup and cleanup budget remaining
-Exhausted|300 s recovery episode exhausted; conversation retained
-Exhausted|{error}; 300 s recovery episode or five-retry ceiling exhausted; conversation retained, held
-Stopped|owner stopped recovery
-Stopped|startup retry cancelled
-Ownership|lead exit ownership is unknown; conversation retained, automatic recovery held
-Ownership|an earlier unbound lead attempt has unknown process ownership; held until its exit is reconciled
-Ownership|lead process ownership is not proven terminated: {evidence:?}; conversation retained
-Ownership|lead rollover: previous process ownership is unknown; conversation retained
-Restarts|more than {RESTART_LIMIT} restarts within 10 minutes, held until `cataly chat start`
-Ambiguous|ambiguous lead binding history
-Ambiguous|'ambiguous lead binding history: lead session '
-Ambiguous|required lead session {id} has {files} proven transcripts; held, never substituted
-Binding|binding could not be committed: {error}; input held; cleanup {stopped:?}
-Binding|lead binding conflicts with previously proven identity
-Transcript|the transcript of lead session {id} did not verify for an exact resume: {detail}; conversation retained
-Transcript|the transcript for lead {id} is missing or is not a regular file: {file}; retained, never replaced
-TranscriptSize|session file exceeds 64 MiB
-Fresh|a fresh lead attempt did not bind; the old conversation is retained and held. Choose `cataly chat start --fresh` to retry fresh or `cataly chat start` to resume old
-Fresh|fresh start did not bind; choose `chat start --fresh` or `chat start` to resume old
-InUse|lead session {id} is held by a running OMP; conversation retained
-LeaseUnknown|lead session {id} has an unknown lease; conversation retained
-LeaseTimeout|lead session {id} lease check timed out; conversation retained
-Target|lead anchor changed during recovery; held
-Target|session_id={id} conflicts with --fresh; remove the pin before requesting a different conversation
-Target|required lead identity differs from {id}; held
-NoAnchor|required lead session {id} has no proven binding
-NoAnchor|the earlier lead has no proven identity; conversation retained, held for the owner
-NoAnchor|no proven lead anchor; held, never automatically replaced
-NoAnchor|no proven lead binding in migrated history
-Runtime|lead session {id} was started on the runtime '{}', which this Cataly does not run;
-Admission|the session cap of {} is reached
-Admission|OMP has not been probed yet
-Admission|OMP probe failed: {e}
-Admission|is below the minimum {}; no session can start
-Admission|the OMP executable was not found
-Admission|the bridge link {} is missing; {hint}
-Admission|{} is not the bridge link; {hint}
-Admission|the bridge link {} is broken ({e}); {hint}
-Admission|the bridge at {} is not this version's; {hint}
-Admission|the hub is stopping
-Admission|no [lead] section in the config
-Admission|no working directory: set [lead] cwd
-Admission|lead cwd: {}: {e}
-Other|recovery accounting failed: {error}; held
-Other|recovery episode was not recorded
-Other|a lead is already running";
-
-    /// Every hold reason the hub gives, as its producer's code words it, has a plain cause told in
-    /// Korean and English that never quotes the raw reason, also inside the "recovery is held (…)"
-    /// a later start reports. Each reason must still be in its producer's code: a reworded or
-    /// removed reason fails here instead of quietly falling to `Other`.
     #[test]
-    fn every_hold_reason_has_a_plain_korean_and_english_text() {
-        use crate::host::StartError;
-        use crate::host::startup::{Cleanup, StartupOutcome, StartupStage};
-        let code = PRODUCERS.map(|file| file.split("#[cfg(test)]").next().unwrap_or(file));
-        let later = "\"recovery is {}{cause}; explicit owner retry required\"";
-        assert!(code.iter().any(|c| c.contains(later)), "{later}");
-        let mut reasons: Vec<(&str, String)> = [
-            ("Exhausted", StartupOutcome::Timeout, Cleanup::LocalReaped),
-            ("Ownership", StartupOutcome::Timeout, Cleanup::Unknown),
-            ("Rejected", StartupOutcome::Rejected, Cleanup::LocalReaped),
-        ]
-        .map(|(cause, outcome, cleanup)| {
-            let stage = StartupStage::Ready;
-            let detail = "d".into();
-            let error = StartError::Startup {
-                stage,
-                outcome,
-                cleanup,
-                detail,
-            };
-            (cause, error.to_string())
-        })
-        .into();
-        reasons.push(("Rejected", StartError::Refused("r".into()).to_string()));
-        assert_ne!(Cause::of("OMP release notes unavailable"), Cause::InUse);
-        for line in WRITTEN.lines() {
-            let (cause, reason) = line.split_once('|').unwrap();
-            assert!(
-                code.iter().any(|c| c.contains(reason)),
-                "no producer writes {reason:?} any more"
-            );
-            reasons.push((cause, reason.to_string()));
-        }
-        let mut seen = std::collections::BTreeSet::new();
-        for (cause, reason) in &reasons {
-            let held = format!("recovery is held ({reason}); explicit owner retry required");
-            for reason in [reason.as_str(), held.as_str()] {
-                assert_eq!(format!("{:?}", Cause::of(reason)), *cause, "{reason}");
-                for language in [Language::Korean, Language::English] {
-                    let text = held_text(language, reason, None);
-                    assert!(!text.contains(reason), "raw reason in {text}");
-                }
-            }
-            seen.insert(cause.to_string());
-        }
+    fn a_diagnostic_cannot_change_the_recovery_decision() {
+        use crate::host::{
+            StartError,
+            startup::{Cleanup, StartupOutcome, StartupStage},
+        };
+        let reason = "session cap; startup Ready Timeout: (cleanup: Unknown)";
+        let rejected = StartError::Startup {
+            stage: StartupStage::Ready,
+            outcome: StartupOutcome::Rejected,
+            cleanup: Cleanup::LocalReaped,
+            detail: reason.into(),
+        };
+        let cause = Cause::startup(&rejected);
+        assert_eq!(cause, Cause::Rejected);
+        let original = Hold::new(cause, reason.into());
+        let saved = serde_json::to_string(&original).unwrap();
+        assert_eq!(Hold::stored(saved), original);
+        assert_eq!(
+            Hold::stored("startup Ready Rejected: wrong protocol".into()).cause,
+            Cause::Rejected
+        );
+        assert_eq!(
+            Hold::stored("300 s recovery episode exhausted".into()).cause,
+            Cause::Exhausted
+        );
+    }
+
+    #[test]
+    fn every_hold_has_a_localized_reason_and_action() {
         for cause in Cause::ALL {
-            assert!(
-                seen.contains(&format!("{cause:?}")),
-                "{cause:?} has no reason"
-            );
             let (ko_what, ko_todo) = cause.text(Language::Korean);
             let (en_what, en_todo) = cause.text(Language::English);
             for text in [ko_what, ko_todo] {

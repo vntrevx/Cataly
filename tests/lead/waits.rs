@@ -36,6 +36,9 @@ fn an_unconfirmed_steer_waits_for_the_running_turn_without_a_timeout() {
     });
     let sent = hub.json(&["chat", "send", "private-steer", "--json"]);
     assert_eq!(sent["state"], "sent", "{sent}");
+    let later = hub.json(&["chat", "send", "private-correction", "--json"]);
+    assert_eq!(later["state"], "sent", "{later}");
+    assert_eq!(lead_view(&hub)["sent"], 2);
     for v in [lead_view(&hub), hub.json(&["status", "--json"])] {
         let turn = wait(&v, "turn", "model_or_tools");
         assert_eq!(turn["since_ms"], before["session"]["turn_started_ms"]);
@@ -51,10 +54,9 @@ fn an_unconfirmed_steer_waits_for_the_running_turn_without_a_timeout() {
     );
     hub.fixture("omp", "release", Some(""));
     let after = settled(&hub, |_| true);
-    assert_eq!(
-        user_entries(&after["session"]["session_file"], "private-steer"),
-        1
-    );
+    for marker in ["private-steer", "private-correction"] {
+        assert_eq!(user_entries(&after["session"]["session_file"], marker), 1);
+    }
     assert!(
         !after["waits"]
             .as_array()

@@ -96,23 +96,24 @@ impl Pending {
     }
 
     fn options(&self, st: &State) -> Recovery {
-        let current = st
-            .latest
-            .as_ref()
-            .filter(|_| {
-                st.fresh
-                    && !self.intent.fallback
-                    && st.fallback.is_none()
-                    && st.fallback_report.is_none()
-            })
-            .and_then(|s| Pin::observed(s.model_state()));
         Recovery {
             id: self.id.clone(),
             previous: self.intent.previous.as_ref().map(Pin::selector),
             target: self.intent.target.selector(),
-            current: current.as_ref().map(Pin::selector),
+            current: self.current(st),
             persist: self.intent.persist,
         }
+    }
+
+    fn current(&self, st: &State) -> Option<String> {
+        if !st.fresh
+            || self.intent.fallback
+            || st.fallback.is_some()
+            || st.fallback_report.is_some()
+        {
+            return None;
+        }
+        Some(Pin::observed(st.latest.as_ref()?.model_state())?.selector())
     }
 }
 
@@ -167,11 +168,10 @@ impl State {
         let (id, action) = Recovery::parse(input)
             .filter(|(id, _)| *id == pending.id)
             .ok_or("model change pending; owner recovery required")?;
-        let options = pending.options(self);
         let selector = match action {
-            "previous" => options.previous,
-            "current" => options.current,
-            _ => Some(options.target),
+            "previous" => pending.intent.previous.as_ref().map(Pin::selector),
+            "current" => pending.current(self),
+            _ => Some(pending.intent.target.selector()),
         }
         .ok_or("this model setting cannot be verified")?;
         Ok(Switch::Recover {
@@ -191,8 +191,9 @@ impl Inner {
         &self,
         spec: &StartSpec,
         first: &ReadState,
+        file: &str,
         proof: &Proof,
-    ) -> Result<Option<Pending>, String> {
+    ) -> Result<Option<Box<Pending>>, String> {
         let Some(store) = &self.settings.model_store else {
             return Ok(None);
         };
@@ -207,9 +208,7 @@ impl Inner {
         };
         let intent: Intent =
             serde_json::from_str(&data).map_err(|e| format!("unreadable model change: {e}"))?;
-        if self.recorded(&first.session_file) != intent.file
-            || spec.expected_id.as_ref() != Some(&first.session_id)
-        {
+        if file != intent.file || spec.expected_id.as_ref() != Some(&first.session_id) {
             return Err("pending model change belongs to another transcript".into());
         }
         // The start spec comes from the saved pin, not from this intent. Both startup
@@ -232,12 +231,12 @@ impl Inner {
                 .map_err(|e| e.to_string())?;
             return Ok(None);
         }
-        Ok(Some(Pending {
+        Ok(Some(Box::new(Pending {
             id,
             intent,
             lease: Weak::new(),
             confirmed: None,
-        }))
+        })))
     }
 
     pub(super) async fn journal(
@@ -252,6 +251,7 @@ impl Inner {
         };
         let (intent, replace) = {
             let st = self.lock();
+            let target = Pin::resolved(r);
             match (switch, &st.pending) {
                 (
                     Switch::Recover {
@@ -261,25 +261,28 @@ impl Inner {
                     },
                     Some(p),
                 ) if *id == p.id && p.lease.upgrade().is_none() => {
-                    let mut intent = p.intent.clone();
-                    if self.role == Role::Lead && intent.persist && !panel {
+                    if self.role == Role::Lead && p.intent.persist && !panel {
                         return Err("this recovery requires the configuration writer".into());
                     }
                     let selected = match action.as_str() {
-                        "current" if p.options(&st).current.as_ref() == Some(selector) => {
-                            Pin::observed(current.model_state())
+                        "current" => {
+                            p.current(&st).as_ref() == Some(selector)
+                                && Pin::observed(current.model_state()).as_ref() == Some(&target)
                         }
-                        "previous" => intent.previous.clone(),
-                        "target" => Some(intent.target.clone()),
-                        "replace" => Some(Pin::resolved(r)),
-                        _ => None,
+                        "previous" => p.intent.previous.as_ref() == Some(&target),
+                        "target" => p.intent.target == target,
+                        "replace" => true,
+                        _ => false,
                     };
-                    if selected.as_ref() != Some(&Pin::resolved(r)) {
+                    if !selected {
                         return Err(
                             "the selected model or route changed; inspect the session again".into(),
                         );
                     }
-                    intent.target = Pin::resolved(r);
+                    let intent = Intent {
+                        target,
+                        ..p.intent.clone()
+                    };
                     (intent, Some(id.clone()))
                 }
                 (Switch::Explicit | Switch::Fallback, None) => {
@@ -289,10 +292,10 @@ impl Inner {
                     let live = current.model_state();
                     (
                         Intent {
-                            file: self.recorded(&current.session_file),
-                            previous: Pin::observed(live).filter(|_| !fallback),
+                            file: self.recorded(&current.session_file).into_owned(),
+                            previous: if fallback { None } else { Pin::observed(live) },
                             effective: live.effective.map(str::to_owned),
-                            target: Pin::resolved(r),
+                            target,
                             persist: !matches!(switch, Switch::Fallback)
                                 && (panel || self.role == Role::Lane),
                             fallback,
@@ -312,12 +315,12 @@ impl Inner {
         };
         let old = {
             let mut st = self.lock();
-            let old = st.pending.replace(Pending {
+            let old = st.pending.replace(Box::new(Pending {
                 id: change.id.clone(),
                 intent,
                 lease: Arc::downgrade(&change.lease),
                 confirmed: None,
-            });
+            }));
             self.publish(&mut st);
             old
         };

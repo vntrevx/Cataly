@@ -7,11 +7,15 @@
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
+use twilight_model::channel::message::component::{
+    ButtonStyle, Component, SelectMenu, SelectMenuOption, SelectMenuType, TextInput, TextInputStyle,
+};
+use twilight_model::http::interaction::InteractionResponseType;
 
 use super::super::form::{Field, FieldKind, Limits};
 use super::super::types::Press;
 use super::typed::{self, Words};
-use super::{Card, Kind, neutral};
+use super::{Card, Kind, button, neutral, row};
 use crate::host::Runtime;
 use crate::host::dialogs::Question;
 use crate::relay::discord::intake::Intake;
@@ -154,7 +158,7 @@ pub(super) fn label(i: &Item) -> &str {
     }
 }
 
-fn select(stamp: &str, n: usize, item: &Item, mark: &str) -> Value {
+fn select(stamp: &str, n: usize, item: &Item, mark: &str) -> Option<Component> {
     let Item::Choice {
         label,
         options,
@@ -164,9 +168,9 @@ fn select(stamp: &str, n: usize, item: &Item, mark: &str) -> Value {
         ..
     } = item
     else {
-        return Value::Null;
+        return None;
     };
-    let opts: Vec<Value> = options
+    let opts = options
         .iter()
         .enumerate()
         .map(|(i, o)| {
@@ -176,17 +180,32 @@ fn select(stamp: &str, n: usize, item: &Item, mark: &str) -> Value {
             } else {
                 cut(&shown, 100)
             };
-            json!({ "label": shown, "value": i.to_string(), "default": default.contains(&i) })
+            SelectMenuOption {
+                label: shown,
+                value: i.to_string(),
+                default: default.contains(&i),
+                description: None,
+                emoji: None,
+            }
         })
         .collect();
-    json!({ "type": 1, "components": [{
-        "type": 3, "custom_id": format!("cy:{stamp}:s:{n}"), "placeholder": cut(&secrets::mask(label), 150),
-        "min_values": i32::from(!*multi), "max_values": if *multi { options.len() } else { 1 },
-        "options": opts }] })
-}
-
-fn button(custom_id: &str, label: &str, style: u8) -> Value {
-    json!({ "type": 2, "style": style, "label": cut(label, 80), "custom_id": custom_id })
+    Some(row(vec![Component::SelectMenu(SelectMenu {
+        kind: SelectMenuType::Text,
+        custom_id: format!("cy:{stamp}:s:{n}"),
+        placeholder: Some(cut(&secrets::mask(label), 150)),
+        min_values: Some(u8::from(!*multi)),
+        max_values: Some(if *multi {
+            u8::try_from(options.len()).ok()?
+        } else {
+            1
+        }),
+        options: Some(opts),
+        disabled: false,
+        default_values: None,
+        channel_types: None,
+        required: None,
+        id: None,
+    })]))
 }
 
 fn list(ids: &[usize]) -> String {
@@ -213,13 +232,17 @@ pub(super) fn layout(stamp: &str, items: &[Item], mark: &str) -> Option<Vec<Valu
         .map(|(n, _)| n)
         .collect();
     let groups: Vec<&[usize]> = texts.chunks(INPUTS_MAX).collect();
-    let submit = button(&format!("cy:{stamp}:go"), "Submit", 3);
+    let submit = button(
+        format!("cy:{stamp}:go"),
+        "Submit".into(),
+        ButtonStyle::Success,
+    );
     if choices.len() < ROWS_MAX && groups.len() < ROWS_MAX {
-        let mut rows: Vec<Value> = choices
+        let mut rows = choices
             .iter()
-            .filter_map(|n| Some(select(stamp, *n, items.get(*n)?, mark)))
-            .collect();
-        let mut buttons: Vec<Value> = groups
+            .map(|n| select(stamp, *n, items.get(*n)?, mark))
+            .collect::<Option<Vec<_>>>()?;
+        let mut buttons: Vec<_> = groups
             .iter()
             .enumerate()
             .map(|(g, ids)| {
@@ -228,36 +251,40 @@ pub(super) fn layout(stamp: &str, items: &[Item], mark: &str) -> Option<Vec<Valu
                 } else {
                     format!("Fill in, part {}", g + 1)
                 };
-                button(&format!("cy:{stamp}:m:{}", list(ids)), &name, 1)
+                button(
+                    format!("cy:{stamp}:m:{}", list(ids)),
+                    name,
+                    ButtonStyle::Primary,
+                )
             })
             .collect();
         buttons.push(submit);
-        rows.push(json!({ "type": 1, "components": buttons }));
-        return Some(vec![Value::Array(rows)]);
+        rows.push(row(buttons));
+        return Some(vec![json!(rows)]);
     }
     let last = items.len().checked_sub(1)?;
-    let messages = items
-        .iter()
-        .enumerate()
-        .map(|(n, item)| {
-            let mut rows = match item {
-                Item::Choice { .. } => vec![select(stamp, n, item, mark)],
-                Item::Text { .. } => {
-                    vec![json!({ "type": 1, "components": [button(&format!("cy:{stamp}:m:{n}"), "Answer", 1)] })]
-                }
-            };
-            if n == last {
-                rows.push(json!({ "type": 1, "components": [submit.clone()] }));
-            }
-            Value::Array(rows)
-        })
-        .collect();
+    let mut messages = Vec::with_capacity(items.len());
+    for (n, item) in items.iter().enumerate() {
+        let control = match item {
+            Item::Choice { .. } => select(stamp, n, item, mark)?,
+            Item::Text { .. } => row(vec![button(
+                format!("cy:{stamp}:m:{n}"),
+                "Answer".into(),
+                ButtonStyle::Primary,
+            )]),
+        };
+        if n == last {
+            messages.push(json!([control, row(vec![submit])]));
+            break;
+        }
+        messages.push(json!([control]));
+    }
     Some(messages)
 }
 
 /// The modal for the text items in `ids`, filled with the answers so far.
 fn modal(stamp: &str, items: &[Item], ids: &[usize], draft: &[Val], words: &Words) -> Value {
-    let rows: Vec<Value> = ids
+    let rows = ids
         .iter()
         .filter_map(|n| {
             let Some(Item::Text {
@@ -269,29 +296,36 @@ fn modal(stamp: &str, items: &[Item], ids: &[usize], draft: &[Val], words: &Word
             else {
                 return None;
             };
-            let mut input = Map::new();
-            input.insert("type".into(), json!(4));
-            input.insert("custom_id".into(), json!(format!("i{n}")));
-            input.insert("label".into(), json!(cut(&secrets::mask(label), LABEL_MAX)));
-            input.insert("style".into(), json!(if limits.long { 2 } else { 1 }));
-            input.insert("required".into(), json!(*required));
-            input.insert(
-                "max_length".into(),
-                json!(limits.max_len.unwrap_or(TEXT_MAX)),
-            );
-            if let Some(min) = limits.min_len {
-                input.insert("min_length".into(), json!(min));
-            }
-            if limits.number {
-                input.insert("placeholder".into(), json!(cut(&words.range(limits), 100)));
-            }
-            if let Some(Val::Text(t)) = draft.get(*n) {
-                input.insert("value".into(), json!(t));
-            }
-            Some(json!({ "type": 1, "components": [input] }))
+            #[expect(deprecated, reason = "Discord action-row inputs carry their own label")]
+            let input = TextInput {
+                id: None,
+                custom_id: format!("i{n}"),
+                label: Some(cut(&secrets::mask(label), LABEL_MAX)),
+                style: if limits.long {
+                    TextInputStyle::Paragraph
+                } else {
+                    TextInputStyle::Short
+                },
+                required: Some(*required),
+                max_length: u16::try_from(limits.max_len.unwrap_or(TEXT_MAX)).ok(),
+                min_length: limits.min_len.and_then(|min| u16::try_from(min).ok()),
+                placeholder: limits.number.then(|| cut(&words.range(limits), 100)),
+                value: match draft.get(*n) {
+                    Some(Val::Text(t)) => Some(t.clone()),
+                    _ => None,
+                },
+            };
+            Some(row(vec![Component::TextInput(input)]))
         })
-        .collect();
-    json!({ "type": 9, "data": { "custom_id": format!("cy:{stamp}:f:{}", list(ids)), "title": "Answer for Cataly", "components": rows } })
+        .collect::<Vec<_>>();
+    json!({
+        "type": InteractionResponseType::Modal,
+        "data": {
+            "custom_id": format!("cy:{stamp}:f:{}", list(ids)),
+            "title": "Answer for Cataly",
+            "components": rows,
+        },
+    })
 }
 
 /// Checks each item and the required ones (DISC-OUT req. 72); every problem is named.
@@ -646,7 +680,7 @@ mod tests {
                 unreachable!()
             };
             *recommended = recommendation;
-            let menu = select("s", 0, &items[0], " (recommended)");
+            let menu = json!(select("s", 0, &items[0], " (recommended)"));
             let menu = &menu["components"][0];
             let mark = if recommendation.is_some() {
                 " (recommended)"

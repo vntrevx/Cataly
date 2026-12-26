@@ -37,7 +37,7 @@ limits view and health report of the watch-schedule area (WS-xx), on dialogs and
 | OJ-10 | Detect a session running on another model than requested, or on none | owner, lead | SIMPLIFY | Use OMP's fallback events and serving model; covers lead and lanes. |
 | OJ-11 | Return the lead to its requested model after a fallback | owner | SIMPLIFY | Model change on an idle session; no probe prompt, no restart. |
 | OJ-12 | Model-family mismatch check on lanes | lead | MERGE into OJ-10 | Exact comparison replaces family guessing. |
-| OJ-13 | Decline paid-quota offers in any session automatically | safety | KEEP | Never-spend rule; event-driven, fail closed. |
+| OJ-13 | Owner-configured dialog exclusions | owner | KEEP | Only the owner's configured phrases cancel dialogs. |
 | OJ-14 | Notice a session stopped on another dialog or blocked | lead | MERGE into WS-15 | Already specified. |
 | OJ-15 | Back up a state directory to a private git repository with a secret scan | owner | SIMPLIFY | Keep; alert once per transition, bound every git call. |
 | OJ-16 | Self health check: process list, sockets, heartbeat file, two-strike rule | owner | SIMPLIFY | Daemon-internal checks; keep two-strike and direct post. |
@@ -50,7 +50,7 @@ limits view and health report of the watch-schedule area (WS-xx), on dialogs and
 | OJ-23 | Read group DMs and search mentions with the owner's personal account | owner | DROP | Self-bot use breaks Discord's terms; account risk. |
 | OJ-24 | Post as the owner with his personal account | lead | DROP | Same risk; the product speaks only as its bot. |
 | OJ-25 | Bot send helper with per-channel lock and spacing | lead | MERGE into discord outbound | The daemon is the only sender and serialises. |
-| OJ-26 | Pre-send text checks (unfilled slots, placeholder words, banned characters) | lead | SIMPLIFY | Keep as configurable checks on outgoing text. |
+| OJ-26 | Pre-send text checks (placeholder words, banned characters) | lead | SIMPLIFY | Apply only the owner's configured filters. |
 | OJ-27 | Verified reply helper | lead | MERGE into discord outbound | Replies are already native. |
 | OJ-28 | Open a work thread and add the owner as a member | lead | MERGE into discord outbound | Add owner membership to thread creation. |
 | OJ-29 | Inbound poller, per-room session router and its on-disk queue | lead, lanes | MERGE into discord inbound | Gateway intake replaces polling and the queue. |
@@ -65,7 +65,7 @@ limits view and health report of the watch-schedule area (WS-xx), on dialogs and
 ### A. Job contract (OJ-01, OJ-04)
 
 1. An owner job is a built-in job kind plus a configuration instance. The kinds are: GitHub watch, quota watch,
-   model watch, spend-offer guard, backup, health, new-items watch, digest, unanswered-message watch. Several
+   model watch, backup, health, new-items watch, digest, unanswered-message watch. Several
    instances of a kind may exist (for example two backups), each with a unique name.
 2. Every instance has: an enabled switch, a cadence (each kind states its default and minimum), a per-tick
    deadline, a dry-run flag, a list of delivery targets, and its kind's settings. Unknown keys, a cadence below the
@@ -75,13 +75,13 @@ limits view and health report of the watch-schedule area (WS-xx), on dialogs and
    and compares it with the stored set. Kinds use one of four change rules: state difference (an item appeared or
    one of its fields changed), new item (an identity not seen before), level crossing (a value moved into a higher
    or lower band) and health (a problem confirmed or cleared).
-4. Report once per transition (WS-01 rule 4). Exceptions: an action the daemon took (a declined spend offer, a model
+4. Report once per transition (WS-01 rule 4). Exceptions: an action the daemon took (a model
    switch, a backup refused) is reported every time it happens; a kind may require N consecutive bad ticks before
    a problem counts (health: N = 2 by default, 1 to 5).
 5. First run: a tick with no stored state records a baseline and reports nothing that already existed, except
-   problems found by health and the spend-offer guard, which report at once.
-6. State is saved atomically after the tick's events have entered the stream. A crash may repeat an event; it never
-   loses one. State for subjects that no longer exist (a closed session, a removed repository) is deleted.
+   problems found by health, which report at once.
+6. The tick's state and events are committed together before the stream wakes its readers. A crash cannot
+   publish an event without its new state. State for subjects that no longer exist is deleted.
 7. Targets: the lead (urgent or deferred, per event kind), one or more messenger destinations (Discord channel or
    thread, Telegram chat, Slack channel), and the subject's own thread when the subject is a session that has one.
    Every event also goes to the daemon's event log, whatever the targets. Messenger posts never mention anyone.
@@ -96,8 +96,7 @@ limits view and health report of the watch-schedule area (WS-xx), on dialogs and
     is kept apart and discarded when the job goes live; the first live tick takes its own baseline.
 11. "Run once": the owner (local command) or the lead may run one dry tick of any job now and see its events.
 12. Authority: only the owner changes job configuration (file or local command). The lead may list jobs, run them
-    once in dry-run and read their state. Sessions other than the lead can do none of this. The spend-offer guard
-    cannot be disabled or set to dry-run by anyone.
+    once in dry-run and read their state. Sessions other than the lead can do none of this.
 13. Event texts have default English wording. The owner may override the wording per event kind with a template
     that uses named fields; a template naming a field the kind does not provide makes the configuration invalid.
 14. The whole job set must add less than 5 MiB to the daemon's resident memory and spawn only `gh`, `git`,
@@ -150,23 +149,16 @@ limits view and health report of the watch-schedule area (WS-xx), on dialogs and
 32. The daemon never changes a session to any model other than its requested one and never restarts a session to
     recover. If OMP itself returns to the requested model first, only the recovery note is sent.
 
-### E. Spend-offer guard (OJ-13)
+### E. Owner choices (OJ-13)
 
-33. Every session the daemon starts gets OMP's `codexResets.autoRedeem` set to `no` in its overlay configuration,
-    so OMP does not offer or perform saved-reset spending on its own.
-34. Every dialog from a headless session (HOST-14) is classified as soon as its frame arrives, and again on a 60 s
-    sweep of pending dialogs. A dialog is a spend offer when its title, message or any option matches a spend
-    phrase: built-in phrases (saved reset, rate-limit reset, redeem, extra usage, overage, buy or purchase
-    credits, top up, upgrade plan) plus owner-added ones. Built-in phrases cannot be removed.
-35. A spend offer is answered with cancel within 1 s, never with "no" or a remembered choice, so no preference is
-    stored. The daemon then expects the dialog's removal within 5 s; if it stays, it cancels once more, holds the
-    session's input, and sends an urgent alert to the lead and the owner's destinations.
-36. Every declined offer is reported (session, time, matched phrase), to the session's thread or the default
-    destination, and to the lead. Three offers from one session within 10 minutes hold its input and alert once.
-37. Sessions in the terminal runtime show dialogs to the person at the terminal; the daemon cannot answer them and
-    sends an urgent alert to the owner's destinations when OMP reports such a dialog.
-38. The daemon never runs OMP's reset-spending usage subcommand. The lane command guard (LANE) blocks it in every
-    session as a non-overridable rule.
+33. Hosted sessions disable OMP's automatic redemption for all five provider and window settings.
+34. Headless confirmations and selections remain answerable, including billing choices.
+35. Only an owner's configured `spend_phrases` match cancels a dialog. Repetition does not fault the session.
+36. A cancellation reports the configured policy, not the contents of the dialog.
+37. Terminal sessions show choices in the terminal.
+38. The hub's `omp.reset` and `/usage-reset` share one attempt per requested account and message.
+    An owner can schedule one use, list orders or cancel a pending order. The hub never retries
+    an uncertain use or spends on a replacement login. OMP owns shell permissions.
 
 ### F. Backup (OJ-15)
 
@@ -240,9 +232,8 @@ messages; `[discord] others`, `others_alert` and `others_drop` are accepted, war
 
 ### K. Messenger helpers kept (OJ-26, OJ-28, OJ-30)
 
-55. Outgoing text checks, applied to every text the daemon posts for the lead or a job: refuse text containing an
-    unfilled template field (a name in braces), a placeholder word from a configured list, or a configured banned
-    character (the owner's list includes the em dash). A refused post returns the reason and sends nothing.
+55. Refuse outgoing text for the lead or a job only when a configured placeholder word or banned
+    character matches. A name in braces is ordinary text. A refusal names the match and sends nothing.
 56. When the daemon creates a work thread it may add the owner as a thread member, so the thread shows in his
     sidebar (on by default).
 57. While the lead works on an owner request from a Discord room, the daemon sends the typing signal there every
@@ -301,9 +292,8 @@ messages; `[discord] others`, `others_alert` and `others_drop` are accepted, war
 
 ## Questions for the owner
 
-1. OMP can fall back to another model or provider on errors, including exhausted quota. Should the daemon turn
-   OMP's model fallback off for every session (this spec's safe reading of the never-spend rule), allow it only
-   for outages, or leave it as configured today?
+1. Resolved (decision 7): hosted sessions stop at usage limits and leave fallback for other
+   failures to OMP within the owner's settings.
 2. Reading your group DMs, searching your mentions and posting as you all need your personal Discord token, which
    Discord's terms forbid. Drop them (this spec), or keep them as an opt-in you accept the risk for?
 3. Should the quota hold also pause scheduled jobs that start sessions, and should its default level stay at 85 %?

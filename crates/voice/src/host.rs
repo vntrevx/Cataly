@@ -132,20 +132,24 @@ pub enum GatewayEvent {
         /// A resumed feed (or a current cached snapshot), not a fresh identify.
         resumed: bool,
     },
-    /// The guild snapshot: the configured channel's type, and who sits in which voice channel.
+    /// Only the configured channel and participants cross the call queue.
     Guild {
         /// Discord's type of the configured voice channel, if it exists.
         channel_type: Option<u64>,
-        /// User, channel and voice session ID of everyone in a voice channel.
-        voice_states: Vec<(u64, Option<u64>, String)>,
+        /// Whether the owner is in that channel; an incomplete snapshot cannot prove departure.
+        owner_in: Option<bool>,
+        /// The bot's ID if present, checked against READY.
+        bot_in: Option<u64>,
     },
-    /// A voice-state update: user, channel (none when they left), voice session ID.
-    VoiceState {
-        /// Whose state changed.
+    /// Whether the owner is in the configured voice channel.
+    Owner(bool),
+    /// The bot's voice-state update.
+    Bot {
+        /// The bot ID, checked against READY.
         user: u64,
-        /// Their channel, none when they left.
+        /// Its channel, none when it left.
         channel: Option<u64>,
-        /// Their voice session ID.
+        /// Its voice session ID.
         session_id: String,
     },
     /// A voice-server update: token and endpoint (`None` while Discord moves the call).

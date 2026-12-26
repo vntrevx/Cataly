@@ -9,6 +9,8 @@ use super::Reads;
 /// The kind of Cataly's timers (`hub::timers`). Relay retention reads their `message` field: a
 /// hand-off a timer names is kept while the timer lasts.
 pub(crate) const TIMER: &str = "timer";
+/// Owner-authorized, one-shot OMP usage resets (`hub::resets`).
+pub(crate) const USAGE_RESET: &str = "usage_reset";
 /// The kind of the follow-ups Cataly promised the owner (`relay::promise`).
 pub(crate) const PROMISE: &str = "promise";
 /// The kind of the decisions board's open decisions (`hub::decisions`), one per key.
@@ -65,6 +67,30 @@ pub(crate) enum CoordDone {
     Done,
 }
 
+pub(super) fn version(tx: &Transaction<'_>, kind: &str, id: &str) -> rusqlite::Result<Option<i64>> {
+    tx.query_row(
+        "SELECT version FROM coord WHERE kind = ?1 AND id = ?2",
+        params![kind, id],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+pub(super) fn replace(
+    tx: &Transaction<'_>,
+    kind: &str,
+    id: &str,
+    old: &str,
+    doc: &str,
+    now: i64,
+) -> rusqlite::Result<usize> {
+    tx.execute(
+        "UPDATE coord SET version = version + 1, at_ms = ?4, doc = ?5 \
+         WHERE kind = ?1 AND id = ?2 AND doc = ?3",
+        params![kind, id, old, now, doc],
+    )
+}
+
 pub(crate) fn write(tx: &Transaction<'_>, w: &CoordWrite, now: i64) -> rusqlite::Result<CoordDone> {
     match w {
         CoordWrite::Put {
@@ -73,13 +99,7 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &CoordWrite, now: i64) -> rusqlite:
             doc,
             expect,
         } => {
-            let stored: Option<i64> = tx
-                .query_row(
-                    "SELECT version FROM coord WHERE kind = ?1 AND id = ?2",
-                    params![kind, id],
-                    |r| r.get(0),
-                )
-                .optional()?;
+            let stored = version(tx, kind, id)?;
             if let Some(want) = expect
                 && stored.unwrap_or(0) != *want
             {
@@ -102,11 +122,7 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &CoordWrite, now: i64) -> rusqlite:
         }
         CoordWrite::Swap { kind, id, old, doc } => {
             let changed = match doc {
-                Some(doc) => tx.execute(
-                    "UPDATE coord SET version = version + 1, at_ms = ?4, doc = ?5 \
-                     WHERE kind = ?1 AND id = ?2 AND doc = ?3",
-                    params![kind, id, old, now, doc],
-                )?,
+                Some(doc) => replace(tx, kind, id, old, doc, now)?,
                 None => tx.execute(
                     "DELETE FROM coord WHERE kind = ?1 AND id = ?2 AND doc = ?3",
                     params![kind, id, old],

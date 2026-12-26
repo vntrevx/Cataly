@@ -1,53 +1,23 @@
-//! Supervision (DESIGN 2.2): every long-lived task runs under a supervisor that logs why it ended and
-//! restarts it with backoff (1 s doubling to 60 s). Only unexpected exits and failures of core
-//! tasks count toward a hub restart. An optional service's returned error stays local.
+//! One task, one restart loop. A broken task must not take other sessions down.
 
-use std::collections::VecDeque;
 use std::fmt::Display;
-use std::pin::Pin;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use futures_util::TryFutureExt as _;
+use futures_util::{FutureExt as _, TryFutureExt as _, future::BoxFuture};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::log;
 use crate::sys::backoff::Backoff;
 
-/// Exit status asked for when a task keeps failing.
-pub(crate) const EXIT_RESTARTS: u8 = 70;
-
-/// Restart timing.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Policy {
-    pub(crate) first_backoff: Duration,
-    pub(crate) max_backoff: Duration,
-    pub(crate) window: Duration,
-    pub(crate) max_restarts: usize,
-}
-
-impl Policy {
-    pub(crate) const HUB: Self = Self {
-        first_backoff: Duration::from_secs(1),
-        max_backoff: Duration::from_secs(60),
-        window: Duration::from_secs(600),
-        max_restarts: 5,
-    };
-}
-
 struct Inner {
-    policy: Policy,
     shutdown: watch::Receiver<bool>,
     exit: watch::Sender<Option<u8>>,
     panics: AtomicU64,
     restarts: AtomicU64,
-}
-
-enum FailureScope {
-    Hub,
-    Task,
 }
 
 /// Starts and restarts the hub's long-lived tasks.
@@ -56,13 +26,9 @@ pub(crate) struct Supervisor(Arc<Inner>);
 
 impl Supervisor {
     /// Returns the supervisor and the receiver on which it asks the hub to exit.
-    pub(crate) fn new(
-        policy: Policy,
-        shutdown: watch::Receiver<bool>,
-    ) -> (Self, watch::Receiver<Option<u8>>) {
+    pub(crate) fn new(shutdown: watch::Receiver<bool>) -> (Self, watch::Receiver<Option<u8>>) {
         let (exit, exit_rx) = watch::channel(None);
         let inner = Inner {
-            policy,
             shutdown,
             exit,
             panics: AtomicU64::new(0),
@@ -81,7 +47,7 @@ impl Supervisor {
         self.0.restarts.load(Ordering::Relaxed)
     }
 
-    /// Asks the hub to exit with `code`, as a supervised task giving up does.
+    /// An explicit hub exit request, independent of task recovery.
     pub(crate) fn request_exit(&self, code: u8) {
         let _ = self.0.exit.send(Some(code));
     }
@@ -93,89 +59,44 @@ impl Supervisor {
         Fut: Future<Output = Result<(), E>> + Send + 'static,
         E: Display + Send + 'static,
     {
-        // An async block capturing a future and awaiting it reserves space for
-        // both the capture and the suspended future in every long-lived task.
-        let factory: Factory = Box::new(move || Box::pin(factory().map_err(|e| e.to_string())));
-        self.start(name, FailureScope::Hub, factory);
-    }
-
-    /// A restartable service whose own errors cannot be repaired by restarting the hub.
-    pub(crate) fn spawn_optional<F, Fut>(&self, name: &'static str, factory: F)
-    where
-        F: Fn() -> Fut + Send + 'static,
-        Fut: Future<Output = Result<(), String>> + Send + 'static,
-    {
-        self.start(
-            name,
-            FailureScope::Task,
-            Box::new(move || Box::pin(factory())),
-        );
-    }
-
-    fn start(&self, name: &'static str, scope: FailureScope, factory: Factory) {
-        crate::sys::spawn_detached(supervise(Arc::clone(&self.0), name, scope, factory));
+        let run: Factory = Box::new(move || Box::pin(factory().map_err(|e| e.to_string())));
+        crate::sys::spawn_detached(supervise(Arc::clone(&self.0), name, run));
     }
 }
 
-/// A [`Supervisor::spawn`] factory with its future and error types erased.
-type Factory = Box<dyn Fn() -> Pin<Box<dyn Future<Output = Result<(), String>> + Send>> + Send>;
+type Factory = Box<dyn FnMut() -> BoxFuture<'static, Result<(), String>> + Send>;
 
-async fn supervise(inner: Arc<Inner>, name: &'static str, scope: FailureScope, factory: Factory) {
+async fn supervise(inner: Arc<Inner>, name: &'static str, mut run: Factory) {
     let mut shutdown = inner.shutdown.clone();
-    let mut started = Instant::now();
-    let mut ended = tokio::spawn(factory()).await;
-    if *shutdown.borrow() {
-        return;
-    }
-    // Healthy tasks never need restart history or a backoff timer.
-    Box::pin(async move {
-        let policy = &inner.policy;
-        let mut recent: VecDeque<Instant> = VecDeque::new();
-        let mut backoff = Backoff::new(policy.first_backoff, policy.max_backoff);
-        loop {
-            let local = matches!((&scope, &ended), (FailureScope::Task, Ok(Err(_))));
-            match ended {
-                Ok(Ok(())) => log::warn("task ended", &[("task", &name)]),
-                Ok(Err(e)) => log::warn("task failed", &[("task", &name), ("error", &e)]),
-                Err(join) if join.is_panic() => {
-                    inner.panics.fetch_add(1, Ordering::Relaxed);
-                    log::error("task panicked", &[("task", &name)]);
-                }
-                Err(_) => log::warn("task cancelled", &[("task", &name)]),
-            }
-            let now = Instant::now();
-            while recent
-                .front()
-                .is_some_and(|t| now.duration_since(*t) >= policy.window)
-            {
-                recent.pop_front();
-            }
-            if !local {
-                recent.push_back(now);
-            }
-            if recent.len() > policy.max_restarts {
-                log::error(
-                    "task keeps failing; the hub exits so it is restarted",
-                    &[("task", &name)],
-                );
-                let _ = inner.exit.send(Some(EXIT_RESTARTS));
-                return;
-            }
-            backoff.reset_after(started.elapsed(), policy.max_backoff);
-            let wait = backoff.next_delay();
-            inner.restarts.fetch_add(1, Ordering::Relaxed);
-            tokio::select! {
-                () = tokio::time::sleep(wait) => {}
-                _ = shutdown.changed() => return,
-            }
-            started = Instant::now();
-            ended = tokio::spawn(factory()).await;
-            if *shutdown.borrow() {
-                return;
+    let mut backoff = Backoff::new(Duration::from_secs(1), Duration::from_mins(1));
+    while !*shutdown.borrow() {
+        let started = Instant::now();
+        // Catch construction as well as polling. Each attempt creates a new task future.
+        let result = AssertUnwindSafe(async {
+            let job = run();
+            job.await
+        })
+        .catch_unwind()
+        .await;
+        if *shutdown.borrow() {
+            break;
+        }
+        match result {
+            Ok(Ok(())) => log::warn("task ended", &[("task", &name)]),
+            Ok(Err(e)) => log::warn("task failed", &[("task", &name), ("error", &e)]),
+            Err(_) => {
+                inner.panics.fetch_add(1, Ordering::Relaxed);
+                log::error("task panicked", &[("task", &name)]);
             }
         }
-    })
-    .await;
+        backoff.reset_after(started.elapsed(), Duration::from_mins(1));
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            () = tokio::time::sleep(backoff.next_delay()) => {}
+        }
+        inner.restarts.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 #[cfg(test)]
@@ -183,57 +104,23 @@ mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
 
-    fn quick() -> Policy {
-        Policy {
-            first_backoff: Duration::from_millis(5),
-            max_backoff: Duration::from_millis(40),
-            window: Duration::from_secs(60),
-            max_restarts: 5,
-        }
-    }
-
-    #[tokio::test]
-    async fn restarts_with_backoff_then_asks_to_exit() {
-        let (_stop, stop_rx) = watch::channel(false);
-        let (sup, mut exit) = Supervisor::new(quick(), stop_rx);
-        let runs = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&runs);
-        let started = Instant::now();
-        sup.spawn("flaky", move || {
-            let counter = Arc::clone(&counter);
-            async move {
-                counter.fetch_add(1, Ordering::SeqCst);
-                Err::<(), _>("boom")
-            }
-        });
-        tokio::time::timeout(Duration::from_secs(5), exit.wait_for(Option::is_some))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(*exit.borrow(), Some(EXIT_RESTARTS));
-        assert_eq!(
-            runs.load(Ordering::SeqCst),
-            6,
-            "five restarts, the sixth failure ends the hub"
-        );
-        assert_eq!(sup.restarts(), 5);
-        // 5 + 10 + 20 + 40 + 40 ms of backoff.
-        assert!(started.elapsed() >= Duration::from_millis(115));
-    }
-
     #[tokio::test(start_paused = true)]
-    async fn optional_errors_back_off_until_recovered_but_panics_still_escalate() {
+    async fn repeated_failures_back_off_and_recover_without_stopping_the_hub() {
         let (_stop, stop_rx) = watch::channel(false);
-        let (sup, mut exit) = Supervisor::new(Policy::HUB, stop_rx);
+        let (sup, exit) = Supervisor::new(stop_rx);
         let runs = AtomicUsize::new(0);
         let (ready, mut recovered) = watch::channel(false);
         let started = Instant::now();
-        sup.spawn_optional("optional", move || {
+        sup.spawn("flaky", move || {
             let attempt = runs.fetch_add(1, Ordering::SeqCst);
+            assert_ne!(attempt, 2, "factory panicked");
             let ready = ready.clone();
             async move {
-                if attempt < 8 {
-                    return Err("service unavailable".into());
+                match attempt {
+                    0 => return Err("service unavailable"),
+                    1 => return Ok(()),
+                    2..=7 => panic!("broken service"),
+                    _ => {}
                 }
                 ready.send(true).unwrap();
                 std::future::pending().await
@@ -246,88 +133,23 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_secs(183));
         assert_eq!(*exit.borrow(), None);
         assert_eq!(sup.restarts(), 8);
-
-        sup.spawn_optional("broken", || async { panic!("unexpected failure") });
-        tokio::time::timeout(Duration::from_mins(1), exit.changed())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(*exit.borrow(), Some(EXIT_RESTARTS));
         assert_eq!(sup.panics(), 6);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_local_error_neither_counts_nor_clears_unexpected_exits() {
-        let (_stop, stop_rx) = watch::channel(false);
-        let (sup, mut exit) = Supervisor::new(
-            Policy {
-                max_restarts: 1,
-                ..Policy::HUB
-            },
-            stop_rx,
-        );
-        let attempts = AtomicUsize::new(0);
-        sup.spawn_optional("mixed", move || {
-            let run = attempts.fetch_add(1, Ordering::SeqCst);
-            async move {
-                match run {
-                    0 => panic!("unexpected failure"),
-                    1 => Err("service unavailable".into()),
-                    _ => Ok(()),
-                }
-            }
-        });
-        tokio::time::timeout(Duration::from_secs(5), exit.changed())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(*exit.borrow(), Some(EXIT_RESTARTS));
-        assert_eq!(sup.restarts(), 2);
-        assert_eq!(sup.panics(), 1);
-    }
-
-    #[tokio::test]
-    async fn panics_are_caught_and_counted() {
-        let (_stop, stop_rx) = watch::channel(false);
-        let (sup, _exit) = Supervisor::new(quick(), stop_rx);
-        let runs = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&runs);
-        sup.spawn("panicky", move || {
-            let counter = Arc::clone(&counter);
-            async move {
-                assert!(
-                    counter.fetch_add(1, Ordering::SeqCst) > 0,
-                    "first run fails"
-                );
-                std::future::pending::<Result<(), String>>().await
-            }
-        });
-        for _ in 0..100 {
-            if runs.load(Ordering::SeqCst) >= 2 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(runs.load(Ordering::SeqCst), 2);
-        assert_eq!(sup.panics(), 1);
-    }
-
-    #[tokio::test]
-    async fn shutdown_stops_restarting() {
+    async fn shutdown_cancels_a_scheduled_restart() {
         let (stop, stop_rx) = watch::channel(false);
-        let (sup, exit) = Supervisor::new(quick(), stop_rx);
-        let runs = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&runs);
-        stop.send(true).unwrap();
+        let (sup, exit) = Supervisor::new(stop_rx);
+        let (ran, mut seen) = watch::channel(0);
         sup.spawn("done", move || {
-            let counter = Arc::clone(&counter);
-            async move {
-                counter.fetch_add(1, Ordering::SeqCst);
-                Ok::<(), String>(())
-            }
+            ran.send_modify(|n| *n += 1);
+            std::future::ready(Err::<(), _>("interrupted"))
         });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(runs.load(Ordering::SeqCst), 1);
+        seen.changed().await.unwrap();
+        stop.send(true).unwrap();
+        assert!(seen.changed().await.is_err());
+        assert_eq!(*seen.borrow(), 1);
+        assert_eq!(sup.restarts(), 0);
         assert_eq!(*exit.borrow(), None);
     }
 }

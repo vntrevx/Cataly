@@ -29,7 +29,7 @@ const FIELDS: &str = "state merged headRefOid updatedAt totalCommentsCount comme
     reviewThreads(first:100){totalCount pageInfo{hasNextPage} nodes{comments{totalCount}}} \
     commits(last:1){nodes{commit{oid statusCheckRollup{contexts(first:100){totalCount \
     pageInfo{hasNextPage} nodes{__typename ... on CheckRun{databaseId status conclusion} \
-    ... on StatusContext{context state}}}}}}}";
+    ... on StatusContext{id context state}}}}}}}";
 /// Where an answer says whether a list has more than the page asked for.
 const MORE_REVIEWS: &str = "/reviews/pageInfo/hasNextPage";
 const MORE_THREADS: &str = "/reviewThreads/pageInfo/hasNextPage";
@@ -91,7 +91,9 @@ pub(super) async fn read(
         let refs: Vec<(&str, &str, i32)> = chunk.iter().map(|(_, p)| *p).collect();
         let field = format!("query={}", query(&refs));
         // The endpoint goes last, as in every other `gh api` call.
-        let answer = gh.json(&["api", "-f", &field, "graphql"]).await?;
+        let mut answer = gh.json(&["api", "-f", &field, "graphql"]).await?;
+        // A different JSON object order is not a pull request change.
+        answer.sort_all_objects();
         for (i, (pr, _)) in chunk.iter().enumerate() {
             let found = answer
                 .pointer(&format!("/data/p{i}/pullRequest"))

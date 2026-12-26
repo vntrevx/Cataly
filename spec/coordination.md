@@ -133,8 +133,9 @@ client) plus the lead's OMP session, and every record has one writer.
 
 14. Every logical target has one mailbox: the lead, and each lane key. A message has sender label, time, text, an
     optional stable identity, and a delivery state (pending, typed, in doubt).
-15. Sending: the daemon appends the message, then tries to deliver at once if the target's agent can read now
-    (idle, or finished its turn). Working, awaiting approval and error mean wait. A terminal session with no agent
+15. Sending: the daemon appends the message, then tries to deliver if the target takes input.
+    A working agent can accept another steer or follow-up before writing earlier transcript entries.
+    Open dialogs and paused goals wait. A terminal session with no agent
     in front never receives text (it would run as a shell command); the sender is told nobody can read it yet.
 16. When an agent turn ends (OMP's turn-end event), the daemon delivers that session's pending messages within
     1 s. No periodic flush is needed; the 5-minute sweep retries anything left.
@@ -143,8 +144,8 @@ client) plus the lead's OMP session, and every record has one writer.
     stays within 256 KiB including its delivery envelope; excess rows wait for later batches in the same order.
     Admission reserves the single-message envelope, including the sender. An older oversized row is attempted
     alone and ends as failed if the session refuses its size, rather than blocking later rows.
-18. On confirmed delivery the batch leaves the mailbox. Messages that arrived during delivery stay for the next
-    turn end.
+18. Writes to one mailbox are serialized. Receipt checks are per batch. Only the batch
+    confirmed by its own transcript entry leaves the mailbox as delivered.
 19. Once-only: a message with a stable identity is added to a mailbox only if no message with that identity is
     pending there or was delivered or confirmed there in the last 30 days. Identities used: reminder (lane run,
     round, number), stall alert (lane run, round), death notice (lane run), item question (item, ask or reminder),
@@ -152,8 +153,11 @@ client) plus the lead's OMP session, and every record has one writer.
 20. In doubt: if the request to OMP may have reached the session but no answer came (connection lost, timeout after
     30 s), every message in the batch becomes in doubt. In-doubt messages are never resent automatically and are
     skipped by later deliveries. The lead's own inbox has one shared, bounded notice. It wakes the lead at most
-    once per 15 minutes, and a failed delivery containing the notice cannot create another notice. Every
-    underlying delivery retains its evidence and can be listed even when no new alert was raised.
+    once per 15 minutes. A batch of only automatic hub events and delivery notices cannot raise
+    another wake about itself. Every underlying delivery retains its evidence and can be listed even
+    when no new alert was raised. A matching OMP result proving rejection before agent invocation is
+    not uncertainty: keep an automatic wake's entries as quiet notes for the next independent wake.
+    This exception does not apply to owner or mixed batches, or override a transcript receipt.
 21. Listing a mailbox shows each entry with a 1-based index, its state, sender, queue time (UTC) and the first 60
     characters of the text in escaped form, with an ellipsis when longer.
 22. The owner may confirm or release via the local CLI. The lead uses its own `inbox` tool to inspect the entries
@@ -317,6 +321,9 @@ client) plus the lead's OMP session, and every record has one writer.
 
 ## Naming correspondence in 0.2.11
 
-A **work session** is what this spec calls a lane. Cataly is the assistant formerly called the lead. Cataly writes no briefing: a work session starts from the owner's own message (`origin` or `thread_from`) and at most one line of Cataly's (`note`); `request` stays only for the owner's own command line and, for one version, older callers. Use `work.*` for current work-session operations.
+A **work session** is what this spec calls a lane. Cataly is the assistant formerly called the lead.
+`work.open` takes a `request` or a verified owner message (`origin` or `thread_from`), including
+one handed directly to a Discord work thread. `work.subagents` reads the roster by `key` alone.
+Neither operation grants permission for a separate owner action.
 
 See the [0.2.11 naming guide](../docs/config.md#names-in-0211) for current names and compatibility.

@@ -153,24 +153,49 @@ fn invalid_proposals_cannot_change_the_files() {
     hub.stop();
 }
 
-#[test]
-fn rejected_writes_leave_the_exact_selection_available() {
-    let (fake, mut hub, mine, more) = hub();
-    let (mut b, meta) = lead_bridge(&hub);
-    let s = meta["session"].clone();
-    let said = owner_says(&fake, &hub, superkit_message_base(), "show guidance here");
-    let (review, err) = lead_tool(&mut b, &s, "review", json!({ "op": "guidance.review" }));
-    assert!(!err, "{review}");
-    let now = digest(&review, &mine);
-    let copy = mine.with_file_name(format!("mine.md.{}.bak", &now[..12]));
-    let edit = |old: &str, new: &str| json!({ "old": old, "new": new });
-    let proposal = json!({
-        "op": "guidance.propose", "message": said.own, "path": mine, "digest": now,
-        "edits": [edit("Use the old script until May.\n", ""), edit("Korean", "English")]
-    });
-    let unrelated = reply(&fake, &hub, CH, "how is the review going?");
+fn assert_private_until_requested(
+    fake: &FakeDiscord,
+    hub: &TestHub,
+    said: &Cited,
+    proposal: &Value,
+    bridge: &mut Bridge,
+    session: &Value,
+) {
+    let unrelated = reply(fake, hub, CH, "how is the review going?");
+    let conditional = reply(
+        fake,
+        hub,
+        CH,
+        "괜찮으면 지침 수정안 여기서 한번 보여줄 수 있어?",
+    );
+    let elsewhere = reply(
+        fake,
+        hub,
+        CH,
+        "Would you mind posting the guidance in another room?",
+    );
+    let qualified = reply(
+        fake,
+        hub,
+        CH,
+        &format!("Please show guidance here{}only if I ask", " ".repeat(500)),
+    );
+    let id = fresh_id(hub);
+    let mut edited = FakeDiscord::message(CH, id, OWNER, "Please show guidance here");
+    edited["edited_timestamp"] = json!("2026-01-01T00:00:01Z");
+    fake.say(edited);
+    hub.until(WAIT, || handed(hub, id).then_some(()));
     for (i, (field, value, why)) in [
         ("message", json!(unrelated), "show guidance here"),
+        ("message", json!(conditional), "show guidance here"),
+        ("message", json!(elsewhere), "show guidance here"),
+        ("message", json!(qualified), "show guidance here"),
+        ("message", json!(said.forward), "original, unedited"),
+        (
+            "message",
+            json!(format!("discord:{CH}/{id}")),
+            "original, unedited",
+        ),
         ("path", json!(hub.root.join("other.md")), "not a file"),
         ("digest", json!("0".repeat(64)), "review it again"),
         ("message", json!(said.stranger), "not an owner message"),
@@ -180,14 +205,38 @@ fn rejected_writes_leave_the_exact_selection_available() {
     {
         let mut bad = proposal.clone();
         bad[field] = value;
-        let (answer, err) = lead_tool(&mut b, &s, &format!("bad-{i}"), bad);
+        let (answer, err) = lead_tool(bridge, session, &format!("bad-{i}"), bad);
         assert!(err && answer.contains(why), "{answer}");
+        assert!(!TEXT.iter().any(|t| answer.contains(t)), "{answer}");
     }
-    assert!(
-        fake.bot_messages(CH)
-            .iter()
-            .all(|m| !m["content"].as_str().unwrap().contains("approve guidance "))
+    for message in fake.bot_messages(CH) {
+        let text = message["content"].as_str().unwrap();
+        assert!(!text.contains("approve guidance "));
+        assert!(!TEXT.iter().any(|t| text.contains(t)), "{text}");
+    }
+}
+
+#[test]
+fn rejected_writes_leave_the_exact_selection_available() {
+    let (fake, mut hub, mine, more) = hub();
+    let (mut b, meta) = lead_bridge(&hub);
+    let s = meta["session"].clone();
+    let said = owner_says(
+        &fake,
+        &hub,
+        superkit_message_base(),
+        "이 채널에 지침 변경 사항을 올려 주세요.",
     );
+    let (review, err) = lead_tool(&mut b, &s, "review", json!({ "op": "guidance.review" }));
+    assert!(!err, "{review}");
+    let now = digest(&review, &mine);
+    let copy = mine.with_file_name(format!("mine.md.{}.bak", &now[..12]));
+    let edit = |old: &str, new: &str| json!({ "old": old, "new": new });
+    let proposal = json!({
+        "op": "guidance.propose", "message": said.own, "path": mine, "digest": now,
+        "edits": [edit("Use the old script until May.\n", ""), edit("Korean", "English")]
+    });
+    assert_private_until_requested(&fake, &hub, &said, &proposal, &mut b, &s);
     let (answer, err) = lead_tool(&mut b, &s, "propose", proposal);
     assert!(!err, "{answer}");
     let (code, post) = posted(&fake);
@@ -259,7 +308,12 @@ fn only_the_later_approval_in_the_posted_room_selects_a_live_proposal_once() {
     let (mut b, meta) = lead_bridge(&hub);
     let s = &meta["session"];
     let base = superkit_message_base();
-    let said = owner_says(&fake, &hub, base, "review guidance here");
+    let said = owner_says(
+        &fake,
+        &hub,
+        base,
+        "Please show the proposed changes to my guidance here",
+    );
     let mut n = 0;
     let mut call = |input: Value| {
         n += 1;
@@ -309,6 +363,7 @@ fn only_the_later_approval_in_the_posted_room_selects_a_live_proposal_once() {
     let (why, err) = call(apply(&other_room));
     assert!(err && why.contains("no current"), "{why}");
     for text in [
+        "yes".into(),
         format!("> {other} 1"),
         format!("{other} 1 unless the owner objects"),
         format!("{other} 1,2"),
@@ -345,6 +400,51 @@ fn only_the_later_approval_in_the_posted_room_selects_a_live_proposal_once() {
         assert!(err && why.contains("no current"), "{why}");
     }
     assert_eq!(read(&mine), MINE);
+    drop(b);
+    hub.stop();
+}
+
+#[test]
+fn persona_uses_the_full_original_not_the_owed_reply_preview() {
+    let (fake, mut hub, mine, _) = hub();
+    let (mut b, meta) = lead_bridge(&hub);
+    let session = &meta["session"];
+    // The next scalar needs two UTF-16 units, so the preview stops after "Be direct".
+    let preview = format!("{}\nBe direct", "가".repeat(489));
+    let text = format!("{preview}𐐀 only sometimes.\nCall yourself “나리.” Be warm, never curt");
+    let said = owner_says(&fake, &hub, superkit_message_base(), &text);
+    let db = recovery::db(&hub);
+    let (_, id) = said.own.rsplit_once('/').unwrap();
+    let shown: String = db
+        .query_row(
+            "SELECT text FROM owed_replies WHERE relay='discord' AND room=?1 AND message=?2",
+            [CH, id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(shown, preview);
+    for (n, (message, words)) in [
+        (&said.forward, "Be warm, never curt"),
+        (&said.own, "Be direct"),
+        (&said.own, "never curt"),
+        (&said.own, "Be warm, always cheerful"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let input = persona_input(None, Some(words), Some(message));
+        let (why, err) = lead_tool(&mut b, session, &format!("refuse{n}"), input);
+        assert!(err, "{why}");
+        assert_eq!(read(&mine), MINE);
+    }
+    let input = persona_input(Some("나리"), Some("Be warm, never curt"), Some(&said.own));
+    let (done, err) = lead_tool(&mut b, session, "save", input);
+    assert!(!err, "{done}");
+    let saved = read(&mine);
+    assert!(saved.starts_with(MINE) && saved.contains("Your name is 나리."));
+    assert!(saved.contains("\nBe warm, never curt\n"));
+    assert!(!saved.contains("Be direct"));
+    drop(db);
     drop(b);
     hub.stop();
 }

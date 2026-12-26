@@ -203,7 +203,8 @@ operator who configures the daemon (in practice the same person).
     start-up mark derived from the daemon's start time. Messages in a thread created while the
     daemon runs are therefore never skipped, and messages from before start-up are never replayed.
 34. A catch-up read that fails with 429, a 5xx status or a network error is retried with backoff
-    starting at 2 s, doubling to 30 s. A protocol fault or a 401 stops intake and reports it.
+    starting at 2 s, doubling to 30 s. An out-of-order page keeps only that conversation waiting
+    for a valid read. A 401 stops intake and reports it.
 
 ### Message envelope (DISC-IN-12)
 
@@ -226,12 +227,14 @@ operator who configures the daemon (in practice the same person).
 ### Routing (DISC-IN-13, DISC-IN-14, DISC-IN-16, DISC-IN-19)
 
 40. Each owner message goes through these steps in order and stops at the first that takes it:
-    (a) the approval-form component, when the message is a reply or plain text that answers an
-    open question; (a2) the lead session, when the message replies to a message bound to an open lead
+    (a) a file-free reply to an open question, or a plain offered choice that is neither a local command nor
+    a configured stop word; (a2) the lead session, when the message replies to a message bound to an open lead
     question, or is the reply recorded as that question's answer (EVR req. 37); (b) the session that owns this conversation; (c) the lead session.
 41. A conversation is owned by a thread session when exactly one open session record names that
-    conversation, and no other open record shares its session. If two records claim it, the
-    message is held, not sent to the lead. A reply to a lead question is the lead's even in an
+    conversation, and no other open record shares its session. With multiple claimants, leave
+    input queued in order and decide the recipient again on the next pass. Relay status names
+    the pending message and claimants. No failed hand-off or permanent room hold is created.
+    A reply to a lead question is the lead's even in an
     owned conversation (item 40 (a2)). With `[lead] lane_threads = "lead"` no conversation is
     owned: step (b) is skipped, nothing is held for two claimants, and the lead gets the message
     with one line naming the lane (or the claimants) whose thread it is (a reply taken at (a2)
@@ -245,6 +248,8 @@ operator who configures the daemon (in practice the same person).
     When one session serves both its own thread and a category, pin the destination before
     waiting. Keep a question for the other answer route out of the occupied batch and turn.
     Further messages on the active route can still steer that turn.
+    A busy inbox or category session must not block the next room. Leave the unadmitted
+    message on its original route for the next pass; contention is not a failed hand-off.
 43. A held message keeps the read position where it is; the next handling round retries it. Holds
     are per conversation; other conversations continue.
 43a. (Added in 0.2.11, off by default.) With `[cataly] stop_words`, an owner message with no file
@@ -268,6 +273,19 @@ operator who configures the daemon (in practice the same person).
      abort is not told apart. A reply to the message says what was stopped or why nothing was
      (sent too long ago, nothing running, a newer turn, stop unconfirmed, refused).
      A stop is not the owner's return for the away digest. Applies on every relay.
+43b. In an ordinary watched Discord channel or thread, the owner may reserve external review
+     (`!review external`), restore normal routing (`!review cataly`) or inspect it (`!review status`).
+     The lead can do the same on an original owner request in that conversation (`review.reserve`,
+     `review.release`, `review.status`). A reservation takes precedence over fallback to a category
+     desk or the lead, not over an existing work thread, a question answer or a recorded hand-off.
+     Use the newest applicable owner decision in the conversation or its verified thread parent,
+     never its category. Keep the decision across restarts, not a Discord reset.
+     The independent reader gets the original in Discord: advance past feedback without copying
+     it into a session, sending an answer, or scheduling a reminder. Reassignment is prospective.
+     In a reserved room a stop word reports the boundary instead of targeting another session.
+     An owner can address Cataly in the message body even with an attachment. The address
+     carries the review scope; neither the address nor the attachment transfers ownership.
+     State what was stopped, and distinguish independent publishers even under the same bot name.
 44. After a successful hand-off to step (a) or (b), the daemon adds a ⏳ reaction to the owner's
     message. A failed reaction is logged and never causes a second hand-off. The lead's own read
     mark, and the ✅ that replaces the ⏳ once the answer is posted, are part of the outbound spec
@@ -288,20 +306,18 @@ operator who configures the daemon (in practice the same person).
 48. The hand-off is confirmed only when the target session file contains a user entry carrying
     that channel and message ID. A returned RPC call alone is not confirmation. The daemon waits
     up to 30 s for the entry to appear, counted as PATCH-01 rule 10 says (a busy session, or one
-    whose OMP queue still holds the message, holds the count until it is idle, however long); after
-    that the attempt is in doubt and req. 50 applies
-    without waiting for a restart.
+    whose OMP queue still holds the message, holds the count until it is idle). This wait
+    does not prevent the next message reaching the same running turn. When the wait expires
+    the attempt is in doubt and req. 50 applies without waiting for a restart.
 49. On confirmation, in one transaction: the attempt is marked delivered, the read position moves
     to the message, and the queue item is removed. A hand-off to a thread session's inbox uses
     the same single transaction for inbox insert, read position and queue removal.
 50. When an attempt is in doubt (found unconfirmed at start, or after the wait in req. 48), the
     daemon searches the recorded session file from the end for the entry. Found: confirm (req.
-    49). Not found and the recorded OMP process is gone: the file is final, so the message was
-    not delivered; send it again.
-    Not found and the process is alive: ask it over RPC to finish writing, then search again once.
-    Still in doubt: it is sent once more, with the same ID into the same session (a copy may arrive
-    twice; none may be lost), and the wait of req. 48 runs again. Still in doubt after that: the
-    message counts as handled and is never sent again. The conversation is not held: nothing is
+    49). Only proven absence after the local process exits permits one resend to the same
+    conversation with the same delivery ID (PATCH-01 rule 11). A missing entry while OMP
+    runs does not prove absence. If still uncertain, the message remains recorded and is
+    not sent again. The conversation is not held: nothing is
     posted in it and its later messages go on. The lead is told once which message is in doubt,
     before its queue item is removed.
     A failed hand-off is different: the owner may explicitly give up the queued failed

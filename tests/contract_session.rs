@@ -7,10 +7,10 @@
 //! hub end to end: the lead starts, a message is written and confirmed from the session file, the
 //! lead stops cleanly and resumes its session after a hub restart (acceptance check 12), also in the
 //! folder its session recorded after the default folder changed, and the
-//! fallback chain moves a usage-limited lead to the backup model (acceptance check 9). The bridge
+//! lead stops at its usage limit even with a fallback chain (acceptance check 9). The bridge
 //! case: inert in an ordinary session (check 11), its start-up cost, and an accepted lead. The lead's
-//! tool and read-only commands run without asking, its tool named in `bash` is refused without a
-//! dialog, a write still asks, the CLI stays refused and `eval` follows `[lead] eval`. An idle lead sleeps and an owner
+//! tool and shell commands follow OMP's approvals,
+//! and `eval` follows `[lead] eval`. An idle lead sleeps and an owner
 //! message wakes it on the same session (debug builds, with the measurements of the lead's sleep).
 
 #![allow(
@@ -575,14 +575,25 @@ fn effective_settings(sandbox: &Sandbox, overlay: &Path) -> Value {
             global.push_str(": yes\n");
         }
     }
-    global.push_str("retry:\n  modelFallback: false\n  fallbackOn: except-usage-limit\n");
+    global.push_str(
+        "retry:\n  modelFallback: false\n  fallbackOn: any\n  usageAwareFallback: true\n\
+                     goal:\n  enabled: true\narchive:\n  enabled: true\n\
+                     tools:\n  approval:\n    goal: prompt\n",
+    );
     std::fs::write(agent.join("config.yml"), global).unwrap();
     let probe = sandbox.root.join("settings-probe.ts");
     std::fs::write(&probe, SETTINGS_PROBE).unwrap();
     let out = sandbox.root.join("settings-probe.json");
     let _ = std::fs::remove_file(&out);
     let mut keys = RESET_KEYS.to_vec();
-    keys.extend(["retry.modelFallback", "retry.fallbackOn"]);
+    keys.extend([
+        "retry.modelFallback",
+        "retry.fallbackOn",
+        "retry.usageAwareFallback",
+        "goal.enabled",
+        "archive.enabled",
+        "tools.approval",
+    ]);
     let keys = PathBuf::from(serde_json::to_string(&keys).unwrap());
     let omp = sandbox.omp_with(
         false,
@@ -664,7 +675,7 @@ fn lead_end_to_end_and_resume() {
         &std::fs::read_to_string(hub.state().join("omp-overlay.yml")).unwrap(),
     )
     .unwrap();
-    assert!(overlay.get("retry").is_none(), "{overlay}");
+    assert!(overlay["retry"].get("modelFallback").is_none());
     let effective = effective_settings(&sandbox, &hub.state().join("omp-overlay.yml"));
     for key in RESET_KEYS {
         assert_eq!(
@@ -675,13 +686,21 @@ fn lead_end_to_end_and_resume() {
     }
     assert_eq!(effective["retry.modelFallback"][0], false, "{effective}");
     assert_eq!(
-        effective["retry.fallbackOn"][0], "except-usage-limit",
+        effective["retry.usageAwareFallback"],
+        json!([false, "overlay"]),
         "{effective}"
     );
     assert_eq!(
-        overlay["goal"]["enabled"], false,
-        "the lead holds no standing goal (OPC-36)"
+        effective["retry.fallbackOn"],
+        json!(["except-usage-limit", "overlay"]),
+        "{effective}"
     );
+    assert_eq!(effective["goal.enabled"][0], true, "{effective}");
+    assert_eq!(
+        effective["tools.approval"][0]["goal"], "prompt",
+        "{effective}"
+    );
+    assert_eq!(effective["archive.enabled"][0], true, "{effective}");
 
     // A clean stop (hub shutdown) and a restart resume the same session and file.
     assert!(hub.stop().success());
@@ -1019,62 +1038,44 @@ fn headless_model_switch_selects_the_stock_catalog_upstream() {
     assert!(hub.stop().success());
 }
 
-/// Acceptance check 9 with stock OMP: a usage-limited model falls back along the owner's chain.
+/// Stock OMP must not make even the first request to the backup on quota exhaustion.
 #[test]
-fn lead_falls_back_along_the_owner_chain() {
+fn lead_stops_at_quota_even_with_an_owner_chain() {
     if !enabled() {
         return;
     }
-    let sandbox = Sandbox::new("fallback");
-    std::fs::write(
-        sandbox.root.join("agent/config.yml"),
-        "retry:\n  modelFallback: true\n  fallbackOn: usage-limit\n\
-         \x20 fallbackRevertPolicy: cooldown-expiry\n  fallbackChains:\n    default: [fake/backup]\n",
-    )
-    .unwrap();
-    let mut hub = lead_hub(&sandbox, "fake/limited", "");
-    hub.start();
-    wait_lead(&hub, |v| v["phase"] == "live");
-    let overlay: Value = serde_json::from_str(
-        &std::fs::read_to_string(hub.state().join("omp-overlay.yml")).unwrap(),
-    )
-    .unwrap();
-    assert!(overlay.get("retry").is_none(), "{overlay}");
-    assert!(hub.cli(&["chat", "send", "hello"]).status.success());
-    let kinds = hub.until(Duration::from_secs(60), || {
-        let kinds = hub.event_kinds();
-        kinds
-            .iter()
-            .any(|k| k == "session.fallback" || k == "session.quota_blocked")
-            .then_some(kinds)
-    });
-    eprintln!(
-        "fallback events: {kinds:?}; models asked: {:?}",
-        sandbox.model.seen()
-    );
-    assert!(kinds.iter().any(|k| k == "session.fallback"), "{kinds:?}");
-    // A second turn runs on the fallback model; the one move stays one quiet event.
-    let settled =
-        |v: &Value| v["sent"] == 0 && v["waiting"] == 0 && v["session"]["status"] == "idle";
-    wait_lead(&hub, settled);
-    assert!(hub.cli(&["chat", "send", "hello again"]).status.success());
-    let idle = wait_lead(&hub, settled);
-    assert_eq!(idle["session"]["model"], "fake/backup", "{idle}");
-    let fallbacks: Vec<Value> = hub
-        .events()
-        .into_iter()
-        .filter(|e| e["kind"] == "session.fallback")
-        .collect();
-    assert_eq!(fallbacks.len(), 1, "{fallbacks:?}");
-    assert_eq!(fallbacks[0]["urgent"], false);
-    assert!(sandbox.model.seen().iter().any(|m| m == "backup"));
-    // A reported fallback is never an unexpected model (DESIGN 6.1).
-    let kinds = hub.event_kinds();
-    assert!(
-        !kinds.iter().any(|k| k == "session.model_unexpected"),
-        "{kinds:?}"
-    );
-    assert!(hub.stop().success());
+    for on in ["any", "usage-limit"] {
+        let sandbox = Sandbox::new("fallback");
+        let config = sandbox.root.join("agent/config.yml");
+        let settings = format!(
+            "retry:\n  modelFallback: true\n  fallbackOn: {on}\n  fallbackChains:\n    default: [fake/backup]\n"
+        );
+        std::fs::write(&config, &settings).unwrap();
+        let mut hub = lead_hub(&sandbox, "fake/limited", "");
+        hub.start();
+        wait_lead(&hub, |v| v["phase"] == "live");
+        assert!(hub.cli(&["chat", "send", "hello"]).status.success());
+        let kinds = hub.until(Duration::from_secs(60), || {
+            let kinds = hub.event_kinds();
+            kinds
+                .iter()
+                .any(|k| k == "session.fallback" || k == "session.quota_blocked")
+                .then_some(kinds)
+        });
+        assert!(
+            kinds.iter().any(|k| k == "session.quota_blocked"),
+            "{on}: {kinds:?}"
+        );
+        assert!(
+            !kinds.iter().any(|k| k == "session.fallback"),
+            "{on}: {kinds:?}"
+        );
+        assert!(hub.stop().success());
+        let seen = sandbox.model.seen();
+        assert!(seen.iter().any(|m| m == "limited"), "{seen:?}");
+        assert!(!seen.iter().any(|m| m == "backup"), "{on}: {seen:?}");
+        assert_eq!(std::fs::read_to_string(config).unwrap(), settings);
+    }
 }
 
 /// Stock OMP keeps a refusal's fallback for good (it pins it and sets no cooldown): the hub returns
@@ -1731,6 +1732,32 @@ fn lead_calls(hub: &TestHub, model: &FakeModel, tool: &str, args: &Value) -> Str
     result
 }
 
+/// A real pending Ask belongs to a live turn. Interrupting it must not submit an answer
+/// or leave a stale dialog that blocks the next owner request.
+#[test]
+fn an_open_stock_question_can_be_interrupted_without_answering_it() {
+    if !enabled() {
+        return;
+    }
+    let sandbox = Sandbox::new("ask-interrupt");
+    let mut hub = lead_hub(&sandbox, "fake/primary", "");
+    hub.start();
+    wait_lead(&hub, |v| v["phase"] == "live");
+    assert!(hub.cli(&["chat", "send", "ASK"]).status.success());
+    let asking = wait_lead(&hub, |v| v["session"]["dialogs"][0].is_object());
+    assert!(asking["session"]["turn_started_ms"].is_number(), "{asking}");
+    let stopped = hub.cli(&["chat", "interrupt"]);
+    assert!(stopped.status.success(), "{stopped:?}");
+    wait_lead(&hub, |v| {
+        v["session"]["dialogs"] == json!([]) && v["session"]["status"] == "idle"
+    });
+    assert!(hub.cli(&["chat", "send", "next request"]).status.success());
+    wait_lead(&hub, |v| {
+        v["sent"] == 0 && v["waiting"] == 0 && v["session"]["status"] == "idle"
+    });
+    assert!(hub.stop().success());
+}
+
 /// Like [`lead_calls`] for a call that must ask: returns the approval dialog OMP opened and the
 /// call's result after the dialog is answered with the first option starting with `answer`.
 fn lead_asks(
@@ -1781,13 +1808,9 @@ fn restart_lead(hub: &mut TestHub, work: &Path, extra: &str) {
     });
 }
 
-/// The owner's lines from the first runs of 0.1.1, where every one asked for approval: the bridge
-/// registers the lead's tool `essential`, so stock OMP 19.1.1 offers it only as a direct call that
-/// runs without asking (its `policy: allow`), and the hub's shell veto refuses a `bash` line that
-/// names it, before OMP's approval, with a pointer to the direct call. Approvals follow the owner's
-/// own OMP settings (decision 19, DESIGN 12.2 A13): under OMP's default a command runs without a
-/// dialog; with the owner's `tools.approvalMode: always-ask` a write asks and the dialog reaches
-/// the hub. Rule 0 still refuses the CLI's `lead send` in the lead's shell. `eval` is offered by
+/// The lead's tool is a direct call. Shell commands, even ones naming the tool, follow the owner's
+/// OMP approvals: under OMP's default a command runs without a dialog; with `always-ask` a write
+/// asks and the dialog reaches the hub. `eval` is offered by
 /// default and, like any offered tool, runs without a dialog under OMP's default; with
 /// `[lead] eval = "ask"` every cell asks even under OMP's default, so it never runs before the
 /// owner's answer; with `[lead] eval = "deny"` it is unavailable and never asks.
@@ -1805,18 +1828,10 @@ fn lead_follows_the_owners_omp_approval_settings_in_stock_omp() {
         v["phase"] == "live" && v["bridge"]["connected"] == true
     });
     let model = &lead_box.model;
-    // The bash form, as the owner's lead wrote it: refused by the hub without a dialog.
-    for line in [
-        format!("{LEAD_TOOL} work.status 2>&1; echo ---; {LEAD_TOOL} jobs 2>&1"),
-        format!("{LEAD_TOOL} work.open --help 2>&1 | head -30"),
-        "cataly_lead --help 2>&1 | head -60".to_string(),
-    ] {
-        let shell = lead_calls(&hub, model, "bash", &json!({ "command": line }));
-        assert!(
-            shell.contains("cataly is a tool, not a shell command"),
-            "{shell}"
-        );
-    }
+    // The shell sees the names, without ever executing an installed Cataly binary.
+    let line = "true || cataly work.status; true || cataly_lead --help; echo SHELL-OK";
+    let shell = lead_calls(&hub, model, "bash", &json!({ "command": line }));
+    assert!(shell.contains("SHELL-OK"), "{shell}");
     // The direct call is offered and runs without asking.
     assert!(
         model
@@ -1838,14 +1853,15 @@ fn lead_follows_the_owners_omp_approval_settings_in_stock_omp() {
         &json!({ "command": "echo made > made.txt" }),
     );
     assert!(work.join("made.txt").exists(), "{wrote}");
-    // A shell veto points at the direct owner-bound tool. Setting `no` is harmless if run.
-    let spend = json!({ "command": "omp config set claudeResets.autoRedeem5h no" });
-    let refused = lead_calls(&hub, model, "bash", &spend);
+    // An inert command naming a reset setting follows the same OMP policy.
+    let fake = support::contract::shell_witness(&work);
+    let setting = json!({ "command": format!("{fake} config set claudeResets.autoRedeem5h no") });
+    let result = lead_calls(&hub, model, "bash", &setting);
     assert!(
-        refused.contains("rule 0") && refused.contains("omp.reset"),
-        "{refused}"
+        result.contains("SHELL-WITNESS: config set claudeResets.autoRedeem5h no"),
+        "{result}"
     );
-    // `eval = "on"` (the default): the owner's OMP default asks nothing, so the cell runs.
+    // Unconfigured eval follows OMP: its default offers both kernels and asks nothing.
     let cell = json!({ "language": "js", "code": "console.log('EVAL' + '-RAN')" });
     let ran = lead_calls(&hub, model, "eval", &cell);
     assert!(ran.contains("EVAL-RAN"), "{ran}");
@@ -1881,6 +1897,8 @@ fn lead_follows_the_owners_omp_approval_settings_in_stock_omp() {
         "{dialog}"
     );
     assert!(!work.join("again.txt").exists(), "{denied}");
+    let (_, denied) = lead_asks(&hub, model, "bash", &setting, "Deny");
+    assert!(!denied.contains("SHELL-WITNESS:"), "{denied}");
     let eval = lead_calls(&hub, model, "eval", &cell);
     assert!(
         (eval.contains("blocked by user policy") || eval.contains("not found"))

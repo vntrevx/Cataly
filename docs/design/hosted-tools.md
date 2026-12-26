@@ -7,6 +7,8 @@ is the `deny` setting and look-only lanes; see `docs/config.md` `[sessions]`.
 Update 2026-12-07 (owner decision): `eval` now defaults to `on` (`[cataly] eval`, `[work] eval`):
 offered, with its approval left to the owner's OMP settings like any offered tool; `ask` keeps the
 per-cell approval above as an option.
+Update for 0.3.0: absent `eval` now inherits both kernel settings and approvals from OMP.
+Explicit `on`, `ask` and `deny` remain available. Goal availability follows OMP for all roles.
 PR [#300](https://github.com/vntrevx/Cataly/pull/300), Momentum96 (CLA accepted), identifies a real defect.
 
 ## Evidence and scope
@@ -117,7 +119,7 @@ The hide column gives the corresponding setting in **both 19.1.1 and 19.2.1**, u
 | `debug` | O: owner-enabled debugging, not containment | Arbitrary adapter/debuggee launch, evaluate, memory mutation, remote attach | `debug.enabled: false` |
 | `lsp` | O: essential code intelligence, trusted executable config | Configured servers; `cargo check`, `npx tsc`, `go build`, `pyright`; executeCommand | `lsp.enabled: false` / `--no-lsp` (also disables edit/write hooks) |
 | `find` | O: optional semantic search | Judge/provider requests; not arbitrary shell source | `find.enabled: off` (enum `auto`, `on`, `off`; boolean `false` is rejected by stock 19.2.1) |
-| `task` | O: delegation | Child tools, model calls, isolation helpers; child bash veto is inherited | `task.maxRecursionDepth: 0`, or CLI omit |
+| `task` | O: delegation | Child tools, model calls, isolation helpers; the reset guard also applies to child bash calls | `task.maxRecursionDepth: 0`, or CLI omit |
 | `wait` | O: coordination | Waits for existing work; does not introduce arbitrary execution | CLI omit; gate also depends on async, IRC and launch availability |
 | `todo` | O: coordination | Session metadata only | `todo.enabled: false` |
 | `ask` | O: owner questions | UI/host dispatch, not arbitrary code | `ask.enabled: false` |
@@ -130,7 +132,7 @@ The hide column gives the corresponding setting in **both 19.1.1 and 19.2.1**, u
 | `memory_edit` | O: optional memory maintenance; H in look-only work | Backend mutation | `memory.backend: off` (native tool belongs to mnemopi backend) |
 | `learn`, `manage_skill` | O: optional owner learning | Memory calls / skill-file writes; future execution possible through written content | `autolearn.enabled: false` |
 | `security_scan` | O: optional security workflow | Launches review work; cloud scan can consume allowance | `security.enabled: false` |
-| `goal` | O: lanes only; H: lead | Goal state/continuation; not arbitrary command source | `goal.enabled: false`; also absent without active goal |
+| `goal` | O: follows OMP | Goal state/continuation; not arbitrary command source | `goal.enabled: false`; also absent without active goal |
 | `think` | O: optional scratchpad | No arbitrary code/network action | `externalThinking: false` |
 | `yield` | O: structured child result only | No arbitrary code/network action | Omit structured output requirement; no universal `yield.enabled` setting |
 | `resolve`, `reject` | O: finish/discard proposed operations | Resolve executes a previously staged action; reject discards | No independent toggle; absent when no deferrable tools (stock: `ast_edit`) |
@@ -166,11 +168,8 @@ There is no finite truthful list of *all owner-configured* MCP/extension tools w
 
 ## What protects authority and money
 
-**The shell veto is an accidental-command guard, not a security sandbox.** It catches recognizable Cataly
-mutations/reset commands and mis-spelled direct-tool usage. It resolves some inline variables/quoted commands,
-but cannot inspect arbitrary scripts, decoded `base64 … | sh`, inherited variables, aliases or later subprocesses.
-Writing a script/config and then running it defeats any assertion that filtering the outer line contains execution.
-Debug/LSP probes above demonstrate the second path without even a bash call. Do not grow a shell parser into a sandbox.
+**OMP owns command permissions and delegation.** Cataly no longer parses shell input or vetoes
+spending commands. The earlier probes above illustrate why inspecting a command line is not a sandbox.
 
 Hub operation authorization remains necessary: socket peer ancestry assigns lead/lane authority and dispatch checks it.
 It is not isolation from hostile same-UID code: unplaced, tokenless callers are treated as Owner; external brokers,

@@ -53,12 +53,22 @@ pub struct FakeModel {
 /// An optional turn script sees the latest user text and wire request and can choose a tool call.
 type ToolScript = Arc<dyn Fn(&str, &Value) -> Option<(&'static str, Value)> + Send + Sync>;
 
-/// Holds the `held` model's first response until the test releases it.
+/// Hold a particular inference, not an OMP capability probe for the same model.
 #[derive(Default)]
 pub struct ModelHold {
     pub requested: Notify,
     pub release: Notify,
+    input: &'static str,
     used: AtomicBool,
+}
+
+impl ModelHold {
+    pub fn on(input: &'static str) -> Self {
+        Self {
+            input,
+            ..Self::default()
+        }
+    }
 }
 
 /// Context window of every fake model: a real model's size. OMP switches to a fallback only when
@@ -286,6 +296,7 @@ async fn answer(
     tokio::spawn(async move {
         if model == "held"
             && let Some(hold) = hold
+            && text.contains(hold.input)
             && !hold.used.swap(true, Ordering::Relaxed)
         {
             hold.requested.notify_one();

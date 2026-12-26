@@ -91,6 +91,7 @@ struct State {
     scripted: VecDeque<u16>,
     /// Channel -> statuses for its next message creates, used before `scripted`.
     scripted_in: HashMap<String, VecDeque<u16>>,
+    next_dm: Option<Value>,
     callbacks: VecDeque<u16>,
     /// Interaction token -> the retry delay for its next original-message edit.
     limited_edits: HashMap<String, Duration>,
@@ -236,6 +237,11 @@ impl FakeDiscord {
             .entry(channel.to_string())
             .or_default()
             .extend(statuses);
+    }
+
+    /// Override the channel returned by the next request to open a DM.
+    pub fn next_dm(&self, channel: Value) {
+        self.state.lock().unwrap().next_dm = Some(channel);
     }
 
     /// Statuses for interaction acknowledgements; unlike creates these never retry.
@@ -985,8 +991,14 @@ fn setup_route(
         ("GET", ["users", "@me", "guilds"]) => reply(200, &Value::Array(s.guilds.clone())),
         // One direct-message channel per recipient, as Discord answers it every time.
         ("POST", ["users", "@me", "channels"]) => {
-            let recipient = body["recipient_id"].as_str().unwrap_or_default();
-            reply(200, &json!({ "id": dm_channel(recipient), "type": 1 }))
+            let channel = s.next_dm.take().unwrap_or_else(|| {
+                let recipient = body["recipient_id"].as_str().unwrap_or_default();
+                json!({
+                    "id": dm_channel(recipient), "type": 1,
+                    "recipients": [{ "id": recipient, "username": "fake-user" }]
+                })
+            });
+            reply(200, &channel)
         }
         ("GET", ["guilds", guild]) => {
             let everyone = s

@@ -34,7 +34,7 @@ body:
       multiple: true
       options:
         - Linux (x64 / arm64)
-        - macOS (Apple Silicon / Intel)
+        - macOS (Apple Silicon)
         - Windows (x64)
         - OMP bridge extension (`extension/`)
         - CI / packaging / distribution

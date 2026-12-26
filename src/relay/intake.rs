@@ -5,8 +5,8 @@
 //! delays another, since each runs in its own task with its own queue (MSG req. 2).
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -16,7 +16,7 @@ use super::Relay;
 use super::pipeline::{Arrival, Core, HandoffSource, Step};
 use crate::config::Config;
 use crate::host::lead::{Events, Lead};
-use crate::host::{Runtime, SessionEvent};
+use crate::host::{Runtime, SessionEvent, Status};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
 use crate::store::Store;
@@ -26,6 +26,8 @@ use crate::sys::now_ms;
 
 /// A failed start that may pass is tried again after this long.
 pub(crate) const RETRY_START: Duration = Duration::from_secs(30);
+/// Leave time for the store and the reply within the CLI's 30-second call.
+const RESET_WAIT: Duration = Duration::from_secs(20);
 /// The handling round runs at least this often while work is open.
 const TICK: Duration = Duration::from_secs(3);
 const IDLE_TICK: Duration = Duration::from_secs(30);
@@ -111,6 +113,10 @@ pub(crate) struct Shared {
     health: Mutex<Health>,
     /// Restarts intake (after a reset or a release).
     pub(crate) kick: Notify,
+    /// Only reset and the admission of a new attempt contend for this gate.
+    start: tokio::sync::Mutex<()>,
+    /// One receiver per active attempt and per pipeline, including detached writers.
+    writers: OnceLock<watch::Sender<()>>,
     /// Frame or poll response read to OMP `agent_start` (DESIGN 2.3).
     pub(crate) wake_latency: Latency,
     /// Connection established to its catch-up read finished.
@@ -162,6 +168,39 @@ impl Shared {
 
     pub(crate) fn set(&self, f: impl FnOnce(&mut Health)) {
         f(&mut self.lock());
+    }
+
+    pub(super) fn writer(&self) -> watch::Receiver<()> {
+        self.writers
+            .get_or_init(|| watch::channel(()).0)
+            .subscribe()
+    }
+
+    /// Stop the old intake before clearing its binding. No new attempt can bind until the
+    /// reset commits. The store processes any already queued writes ahead of the reset.
+    pub(crate) async fn reset(&self, store: &Store, relay: &str) -> Result<(), String> {
+        let drain = async {
+            let gate = self.start.lock().await;
+            if let Some(writers) = self.writers.get()
+                && !writers.is_closed()
+            {
+                self.kick.notify_one();
+                writers.closed().await;
+            }
+            gate
+        };
+        let _gate = tokio::time::timeout(RESET_WAIT, drain).await.map_err(|_| {
+            format!("{relay} intake is still busy; nothing reset. Try again later.")
+        })?;
+        store
+            .relay(RelayWrite::Reset {
+                relay: relay.into(),
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        // A stopped intake, including one that failed while draining, needs a fresh wake.
+        self.kick.notify_one();
+        Ok(())
     }
 
     /// Waits for this relay's part try under way to end with its outcome stored. The hub's stop is
@@ -269,6 +308,12 @@ impl Source {
             Err(_) => Stop::Retry("relay source cancelled".into()),
         }
     }
+
+    /// The Gateway has no per-attempt halt channel. Wait for its cancellation before restarting.
+    pub(super) async fn cancel(mut self) {
+        self.0.abort();
+        self.join().await;
+    }
 }
 
 impl Drop for Source {
@@ -316,11 +361,15 @@ async fn supervise_loop<'a>(
 ) -> Result<(), String> {
     let mut reported: Option<String> = None;
     loop {
+        let gate = shared.start.lock().await;
         if *shutdown.borrow() {
             return Ok(());
         }
+        // This start already covers releases and resets that raced the last stop.
+        let _ = futures_util::FutureExt::now_or_never(shared.kick.notified());
         let config = Arc::clone(&config_rx.borrow_and_update());
         let wait = if let Some(reason) = off(&config) {
+            drop(gate);
             shared.set(|h| {
                 *h = Health {
                     state: "off".into(),
@@ -330,6 +379,8 @@ async fn supervise_loop<'a>(
             });
             None
         } else {
+            let _attempt = shared.writer();
+            drop(gate);
             shared.set(|h| h.state = "starting".into());
             let (reason, retry) = match attempt(config).await {
                 Stop::Shutdown => return Ok(()),
@@ -399,13 +450,68 @@ pub(crate) async fn bind(
     Ok(())
 }
 
+/// Only the serving loop reads lead events and decides when a reply is final. A failed session
+/// stops the busy indicator but is not evidence that a running turn finished its answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LeadTurn {
+    Unknown,
+    Running,
+    Ended,
+}
+
+impl LeadTurn {
+    fn observe(&mut self, event: &SessionEvent, wake: &Notify) {
+        match event {
+            SessionEvent::TurnStarted => *self = Self::Running,
+            event if event.ends_turn() => {
+                *self = Self::Ended;
+                wake.notify_one();
+            }
+            SessionEvent::Fault { .. } | SessionEvent::Stopped { .. } => {
+                if *self == Self::Running {
+                    *self = Self::Unknown;
+                }
+                wake.notify_one();
+            }
+            _ => {}
+        }
+    }
+
+    /// A missed start invalidates an earlier end just as a missed end invalidates a start.
+    fn recover(status: Option<Status>) -> Self {
+        match status {
+            Some(Status::Working) => Self::Running,
+            Some(Status::Idle) => Self::Ended,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub(super) async fn next<T: Runtime>(
+        &mut self,
+        events: &mut broadcast::Receiver<SessionEvent>,
+        lead: &Lead<T>,
+        wake: &Notify,
+    ) -> Option<SessionEvent> {
+        match events.recv().await {
+            Ok(event) => {
+                self.observe(&event, wake);
+                Some(event)
+            }
+            Err(error) => {
+                if error == broadcast::error::RecvError::Closed {
+                    *events = lead.follow();
+                }
+                *self = Self::recover(lead.snapshot().map(|s| s.status));
+                None
+            }
+        }
+    }
+}
+
 /// The handling round of a relay without questions (Telegram, Slack): queue, answers, lead events.
 pub(crate) struct Round<T: Runtime> {
     pub(super) core: Arc<Core<T>>,
     pub(crate) wake: Notify,
-    turn_running: AtomicBool,
-    /// A turn ended (no continuation) since the last turn start.
-    turn_ended: AtomicBool,
     /// Rooms awaiting history; None fences every room until the source lists them.
     recovering: RwLock<Option<HashSet<String>>>,
 }
@@ -415,8 +521,6 @@ impl<T: Runtime> Round<T> {
         Self {
             core,
             wake: Notify::new(),
-            turn_running: AtomicBool::new(false),
-            turn_ended: AtomicBool::new(false),
             recovering: RwLock::new(Some(HashSet::new())),
         }
     }
@@ -502,28 +606,29 @@ impl<T: Runtime> Round<T> {
     ) -> Stop {
         let _notices = self.core.start_notices();
         let mut events = self.core.lead.follow();
+        let mut turn = LeadTurn::Unknown;
         let end = loop {
-            self.round(shared).await;
-            let tick = if self.busy().await { TICK } else { IDLE_TICK };
+            self.round(shared, turn).await;
+            let tick = if turn == LeadTurn::Running || self.busy().await {
+                TICK
+            } else {
+                IDLE_TICK
+            };
             // The stop first: a wake-up ready beside it starts no new round.
             tokio::select! {
                 biased;
                 _ = shutdown.changed() => break Stop::Shutdown,
                 end = task.join() => return end,
+                () = shared.kick.notified() => break Stop::Again,
                 () = self.wake.notified() => {}
                 () = shared.answer_wake.notified() => {}
-                event = events.recv() => match event {
-                    Ok(event) => self.on_event(&event),
-                    Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => events = self.core.lead.follow(),
-                },
+                _ = turn.next(&mut events, &self.core.lead, &self.wake) => {}
                 () = tokio::time::sleep(tick) => {}
                 _ = config.changed() => {
                     if changed(&config.borrow_and_update()) {
                         break Stop::Again;
                     }
                 }
-                () = shared.kick.notified() => break Stop::Again,
             }
         };
         let _ = halt.send(true);
@@ -535,37 +640,19 @@ impl<T: Runtime> Round<T> {
 
     async fn busy(&self) -> bool {
         let name = self.core.name;
-        self.turn_running.load(Ordering::Acquire)
-            || self
-                .core
-                .store
-                .read(move |r| {
-                    Ok(r.queue_waiting(name)?
-                        || !r.answers_open(name)?.is_empty()
-                        || !r.controls_posting(name)?.is_empty()
-                        || !r.restart_results_pending(name)?.is_empty())
-                })
-                .await
-                .unwrap_or(true)
+        self.core
+            .store
+            .read(move |r| {
+                Ok(r.queue_waiting(name)?
+                    || !r.answers_open(name)?.is_empty()
+                    || !r.controls_posting(name)?.is_empty()
+                    || !r.restart_results_pending(name)?.is_empty())
+            })
+            .await
+            .unwrap_or(true)
     }
 
-    fn on_event(&self, event: &SessionEvent) {
-        match event {
-            SessionEvent::TurnStarted => {
-                self.turn_running.store(true, Ordering::Release);
-                self.turn_ended.store(false, Ordering::Release);
-            }
-            event if event.ends_turn() => {
-                self.turn_running.store(false, Ordering::Release);
-                self.turn_ended.store(true, Ordering::Release);
-                self.wake.notify_one();
-            }
-            SessionEvent::Stopped { .. } => self.wake.notify_one(),
-            _ => {}
-        }
-    }
-
-    async fn round(&self, shared: &Shared) {
+    async fn round(&self, shared: &Shared, turn: LeadTurn) {
         self.core.lead_answers(shared).await;
         // Keep the fence through the queue snapshot and its drain: releasing a room must
         // trigger a fresh snapshot, which includes the older messages just found by catch-up.
@@ -592,9 +679,7 @@ impl<T: Runtime> Round<T> {
                 &[("relay", &self.core.name), ("error", &e)],
             );
         }
-        let turn_over =
-            !self.turn_running.load(Ordering::Acquire) && self.turn_ended.load(Ordering::Acquire);
-        if let Err(e) = self.core.answers(turn_over).await {
+        if let Err(e) = self.core.answers(turn == LeadTurn::Ended).await {
             log::warn(
                 "relay answers not posted",
                 &[("relay", &self.core.name), ("error", &e)],
@@ -714,6 +799,34 @@ mod tests {
     use crate::sys::fs::{create_atomic, tests::scratch};
     use crate::sys::secrets::mask_known;
 
+    #[test]
+    fn a_continuation_is_not_final_and_lag_cannot_keep_a_stale_end() {
+        use super::{LeadTurn, Notify, SessionEvent, Status};
+
+        let mut turn = LeadTurn::Unknown;
+        let wake = Notify::new();
+        turn.observe(&SessionEvent::TurnStarted, &wake);
+        let end = |awaiting| SessionEvent::TurnEnded {
+            will_continue: true,
+            awaiting,
+            at_ms: 1,
+        };
+        turn.observe(&end(false), &wake);
+        assert_eq!(turn, LeadTurn::Running);
+        turn.observe(&end(true), &wake);
+        assert_eq!(turn, LeadTurn::Ended);
+        turn = LeadTurn::recover(Some(Status::Working));
+        turn.observe(
+            &SessionEvent::Fault {
+                reason: "lost".into(),
+            },
+            &wake,
+        );
+        assert_eq!(turn, LeadTurn::Unknown);
+        assert_eq!(LeadTurn::recover(Some(Status::Idle)), LeadTurn::Ended);
+        assert_eq!(LeadTurn::recover(Some(Status::Blocked)), LeadTurn::Unknown);
+    }
+
     #[tokio::test]
     async fn an_intake_cannot_leave_its_old_source_running_or_swallow_its_panic() {
         use super::Source;
@@ -736,6 +849,99 @@ mod tests {
             source.join().await;
         });
         assert!(intake.await.unwrap_err().is_panic());
+    }
+
+    #[tokio::test]
+    async fn reset_drains_the_old_round_and_its_writers_before_rebinding() {
+        use super::{Config, RelayWrite, Shared, Stop, bind, supervise};
+        use crate::host::inbox::LEAD;
+        use crate::store::relay::OwnerWords;
+        use futures_util::FutureExt as _;
+        use std::sync::Arc;
+        use tokio::sync::{oneshot, watch};
+
+        let (store, _writer, _dir) = crate::store::tests::open_temp("relay-reset-drain");
+        let shared = Arc::new(Shared::default());
+        let (_reload, config) = watch::channel(Arc::new(Config::default()));
+        let (_stop, shutdown) = watch::channel(false);
+        assert!(bind(&store, "telegram", "bot", "old").await.is_ok());
+        let (done, pending) = oneshot::channel();
+        let mut first = Some(done);
+        let task = supervise(
+            "telegram",
+            Arc::clone(&shared),
+            config,
+            shutdown,
+            Arc::new(|_| {}),
+            |_| None,
+            |_| {
+                let (shared, store, old) = (&shared, &store, first.take());
+                async move {
+                    let Some(done) = old else {
+                        assert!(bind(store, "telegram", "bot", "new").await.is_ok());
+                        return Stop::Shutdown;
+                    };
+                    // The old round was processing a message when reset arrived.
+                    shared.kick.notified().await;
+                    store
+                        .relay(RelayWrite::Handed {
+                            relay: "telegram".into(),
+                            room: "room".into(),
+                            message: "1".into(),
+                            seq: 1,
+                            target: LEAD.into(),
+                            request_id: "telegram:room:1".into(),
+                            digest: "digest".into(),
+                            words: Some(OwnerWords::Lead {
+                                text: "old owner's request".into(),
+                                original_owner_sent_ms: Some(1),
+                                superkit_text: None,
+                            }),
+                        })
+                        .await
+                        .unwrap();
+                    done.send(shared.writer()).unwrap();
+                    Stop::Again
+                }
+            },
+        );
+        tokio::pin!(task);
+        assert!(task.as_mut().now_or_never().is_none());
+        let reset = shared.reset(&store, "telegram");
+        tokio::pin!(reset);
+        let writer = tokio::select! {
+            result = &mut task => panic!("restarted before draining: {result:?}"),
+            result = &mut reset => panic!("reset before draining: {result:?}"),
+            writer = pending => writer.unwrap(),
+        };
+        // A concurrent release wakes intake with the same config, not a new config revision.
+        shared.kick.notify_one();
+        assert!(task.as_mut().now_or_never().is_none());
+        assert!(reset.as_mut().now_or_never().is_none());
+        let proof = || store.read(|r| r.owner_word("telegram", "room", "1", LEAD));
+        assert!(proof().await.unwrap().is_some());
+        drop(writer);
+        reset.await.unwrap();
+        task.await.unwrap();
+        assert_eq!(proof().await.unwrap(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reset_times_out_without_unbinding_and_retries_without_a_running_intake() {
+        use super::{Shared, Stop, bind};
+
+        let (store, _writer, _dir) = crate::store::tests::open_temp("relay-reset-busy");
+        let shared = Shared::default();
+        assert!(bind(&store, "slack", "team", "old").await.is_ok());
+        let pending = shared.writer();
+        assert!(shared.reset(&store, "slack").await.is_err());
+        assert!(matches!(
+            bind(&store, "slack", "team", "new").await,
+            Err(Stop::Fatal(_))
+        ));
+        drop(pending);
+        shared.reset(&store, "slack").await.unwrap();
+        assert!(bind(&store, "slack", "team", "new").await.is_ok());
     }
 
     #[tokio::test(start_paused = true)]

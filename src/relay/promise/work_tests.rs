@@ -1,8 +1,17 @@
 //! Work promises cross three durable boundaries: receipt, report, answerable due event.
 
+use std::collections::HashSet;
+
+use rusqlite::{Connection, params};
+
 use super::*;
 use crate::jobs::event::field;
-use rusqlite::{Connection, params};
+
+async fn bind(store: &Store, key: &str) {
+    set(store, REQUEST, None, None, Some(key), Language::English)
+        .await
+        .unwrap();
+}
 
 fn lanes(dir: &std::path::Path, keys: &[&str]) -> Connection {
     let db = Connection::open(dir.join("cataly.db")).unwrap();
@@ -30,30 +39,24 @@ fn report(db: &Connection, key: &str, at: i64) {
 async fn four_promised_lanes_each_wake_once_with_their_own_answer_id() {
     let (store, jobs, dir, _stop) = held("promise-four");
     let db = lanes(&dir, &["ci", "ci-long", "pack_1", "ship", "other"]);
-    post(
-        &store,
-        "13",
-        "thread",
-        "ci, ci-long, pack_1 and ship: I'll let you know when it finishes.",
-        true,
-    )
-    .await;
-    let answer = pending(&store).await.remove(0);
-    let at = answer.at_ms;
-    // A lane can close before inspection, e.g. across a restart or an in-flight model read.
+    for (source, key) in [
+        ("13", "ci"),
+        ("13~more", "ci-long"),
+        ("13~third", "pack_1"),
+        ("13~last", "ship"),
+    ] {
+        post(&store, source, "thread", "Started.", true).await;
+        bind(&store, key).await;
+    }
+    let at = now_ms();
     db.execute(
         "UPDATE lanes SET state='closed', closed_ms=?1 WHERE key='ship'",
         [at],
     )
     .unwrap();
-    for _ in 0..2 {
-        classify(&store, note(answer.clone(), false), None, Language::English)
-            .await
-            .unwrap();
-    }
-    assert_eq!(notices(&store).await.len(), 1);
+    assert_eq!(notices(&store).await.len(), 4);
     report(&db, "other", at);
-    check(&store, &jobs, now_ms()).await.unwrap();
+    check(&store, &jobs, at).await.unwrap();
     assert_eq!(due_events(&store).await.len(), 1, "only ship has finished");
     report(&db, "ci", at);
     for (kind, key) in [
@@ -103,324 +106,100 @@ async fn four_promised_lanes_each_wake_once_with_their_own_answer_id() {
             .unwrap();
         assert_eq!(named.as_deref(), Some("thread"));
     }
-    assert!(kept(&store).await.iter().all(Kept::discovery_only));
     check(&store, &jobs, at + WATCH_MS).await.unwrap();
     assert!(kept(&store).await.is_empty());
     assert_eq!(due_events(&store).await.len(), 4);
 }
 
 #[tokio::test]
-async fn a_confirmed_result_only_keeps_its_own_work_promise() {
-    let (store, jobs, dir, _stop) = held("promise-related");
-    let db = lanes(&dir, &["ci", "ci-long"]);
-    post(
-        &store,
-        "13",
-        "thread",
-        "ci and ci-long: I'll let you know when it finishes.",
-        true,
-    )
-    .await;
-    drain(&store).await;
-    let at = kept(&store).await[0].anchor.at_ms;
-    report(&db, "ci", at);
-    report(&db, "ci-long", at);
-    post(&store, "13~right", "thread", "ci-long passed.", true).await;
-    post(&store, "14", "thread", "ci passed.", true).await;
-    post(&store, "13~wrong", "elsewhere", "ci passed.", true).await;
-    post(&store, "13~waiting", "thread", "ci passed.", false).await;
-    post(&store, "13~more", "thread", "A different result.", true).await;
-    post(
-        &store,
-        "13~summary",
-        "thread",
-        "ci-long passed; waiting for ci.",
-        true,
-    )
-    .await;
-    // A reply already bound to another occurrence is not evidence even if it mentions ci.
-    post(
-        &store,
-        "13~p0123456789ab",
-        "thread",
-        "Still waiting on ci.",
-        true,
-    )
-    .await;
-    check(&store, &jobs, at + GRACE_MS).await.unwrap();
-    let events = due_events(&store).await;
-    assert_eq!(events.len(), 1, "{events:?}");
-    let why = field(events[0].fields.as_deref(), "why").unwrap();
-    assert!(
-        why.split_whitespace()
-            .any(|word| word.trim_end_matches(':') == "ci"),
-        "{why}"
-    );
-}
-
-#[tokio::test]
-async fn new_promises_on_one_request_do_not_replace_other_lanes_or_origins() {
-    let (store, jobs, dir, _stop) = held("promise-origins");
-    let db = lanes(&dir, &["pack", "test", "lint"]);
-    post(
-        &store,
-        "13",
-        "thread",
-        "I'll update you when pack reports.",
-        true,
-    )
-    .await;
-    drain(&store).await;
-    // Through 0.2.32 every lane shared this unsuffixed key. Renewing pack must not duplicate it.
-    db.execute(
-        "DELETE FROM coord WHERE kind='promise' AND json_extract(doc,'$.watch.key') IS NULL",
-        [],
-    )
-    .unwrap();
-    db.execute(
-        "UPDATE coord SET id='when:discord:thread/channel/13' WHERE kind='promise'",
-        [],
-    )
-    .unwrap();
-    for (source, key) in [
-        ("13~renew", "pack"),
-        ("13~another", "test / lint"),
-        ("14", "pack"),
-    ] {
-        post(
-            &store,
-            source,
-            "thread",
-            &format!("I'll update you when {key} reports."),
-            true,
-        )
-        .await;
+async fn only_an_ordinary_confirmed_reply_to_the_same_request_after_the_report_counts() {
+    for (i, (source, room, posted, wakes)) in [
+        ("13~more", "thread", true, false),
+        ("14", "thread", true, true),
+        ("13~more", "elsewhere", true, true),
+        ("13~more", "thread", false, true),
+        ("13~p0123456789ab", "thread", true, true),
+        ("13~progress~000", "thread", true, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (store, jobs, dir, _stop) = held(&format!("promise-result-{i}"));
+        let db = lanes(&dir, &["ci", "other"]);
+        post(&store, "13", "thread", "Waiting for other.", true).await;
+        bind(&store, "ci").await;
+        let at = kept(&store).await[0].anchor.at_ms;
+        report(&db, "other", at);
+        check(&store, &jobs, at).await.unwrap();
+        assert_eq!(due_events(&store).await.len(), 0);
+        report(&db, "ci", at);
+        post(&store, source, room, "Done.", posted).await;
+        check(&store, &jobs, at + GRACE_MS).await.unwrap();
+        assert_eq!(due_events(&store).await.len(), usize::from(wakes));
     }
-    drain(&store).await;
-    let at = now_ms();
-    report(&db, "pack", at);
-    check(&store, &jobs, at).await.unwrap();
-    let mut origins: Vec<_> = due_events(&store)
-        .await
-        .iter()
-        .map(|e| field(e.fields.as_deref(), "answers").unwrap())
-        .collect();
-    origins.sort();
-    assert_eq!(origins, ["discord:channel/13", "discord:channel/14"]);
-    let pending = kept(&store).await;
-    let mut keys = pending
-        .iter()
-        .filter_map(Kept::work_key)
-        .collect::<Vec<_>>();
-    keys.sort_unstable();
-    assert_eq!(keys, ["lint", "test"]);
-    end(&store, "discord:channel/13").await.unwrap();
-    assert!(
-        kept(&store)
-            .await
-            .iter()
-            .all(|p| p.anchor.message == "14" && p.discovery_only())
-    );
-    report(&db, "test", at);
-    check(&store, &jobs, at).await.unwrap();
-    assert_eq!(due_events(&store).await.len(), 2);
 }
 
 #[tokio::test]
-async fn an_unnamed_work_promise_tracks_lanes_from_this_request_only() {
-    let (store, jobs, dir, _stop) = held("promise-inferred");
-    post(
-        &store,
-        "13",
-        "thread",
-        "I'll let you know when it finishes.",
-        true,
+async fn a_legacy_bound_watch_is_renewed_without_replacing_another_lane() {
+    let (store, jobs, dir, _stop) = held("promise-upgrade");
+    let db = lanes(&dir, &["ci", "lint"]);
+    post(&store, "13", "thread", "Starting.", true).await;
+    bind(&store, "ci").await;
+    db.execute(
+        "UPDATE coord SET id='when:discord:thread/channel/13', \
+        doc=json_remove(doc,'$.watch.run') WHERE kind='promise'",
+        [],
     )
-    .await;
-    drain(&store).await;
-    // Both start after the promise. The second answer already names one before the first poll.
-    let db = lanes(&dir, &["lint", "unit", "other"]);
-    db.execute("UPDATE lanes SET record=json_object('origin','discord:channel/13') WHERE key IN ('lint','unit')", []).unwrap();
-    post(
-        &store,
-        "13~renew",
-        "thread",
-        "I'll update you when unit reports.",
-        true,
-    )
-    .await;
-    drain(&store).await;
+    .unwrap();
+    for (source, key) in [("13~another", "lint"), ("13~renew", "ci")] {
+        post(&store, source, "thread", "Still running.", true).await;
+        bind(&store, key).await;
+    }
+    assert_eq!(kept(&store).await.len(), 2);
     let at = now_ms();
-    report(&db, "other", at);
+    report(&db, "ci", at);
+    check(&store, &jobs, at).await.unwrap();
+    assert_eq!(due_events(&store).await.len(), 1);
+    assert_eq!(kept(&store).await[0].work_key(), Some("lint"));
+    end(&store, REQUEST).await.unwrap();
+    report(&db, "lint", at);
+    check(&store, &jobs, at).await.unwrap();
+    assert_eq!(due_events(&store).await.len(), 1);
+}
+
+#[tokio::test]
+async fn an_unbound_legacy_watch_still_reminds_once_without_guessing_a_lane() {
+    let (store, jobs, dir, _stop) = held("promise-unbound");
+    let db = lanes(&dir, &["ci"]);
+    post(&store, "13", "thread", "Checking.", true).await;
+    let anchor = store
+        .read(|r| r.promise_anchor("discord", "channel", "13"))
+        .await
+        .unwrap()
+        .unwrap();
+    let at = anchor.at_ms;
+    let mut legacy = serde_json::to_value(anchor).unwrap();
+    legacy["said"] = serde_json::json!("Waiting on ci.");
+    legacy["watch"] = serde_json::json!({
+        "kind": "when", "key": null, "told": false,
+        "find": {"words": ["ci"], "explicit": false, "seen": []}
+    });
+    store
+        .coord(CoordWrite::Put {
+            kind: PROMISE.into(),
+            id: "when:discord:thread/channel/13@1".into(),
+            doc: legacy.to_string(),
+            expect: None,
+        })
+        .await
+        .unwrap();
+    report(&db, "ci", at);
     check(&store, &jobs, at).await.unwrap();
     assert_eq!(due_events(&store).await.len(), 0);
-    for key in ["lint", "unit"] {
-        report(&db, key, at);
-    }
-    check(&store, &jobs, at).await.unwrap();
-    let events = due_events(&store).await;
-    assert_eq!(events.len(), 2);
-    for key in ["unit", "lint"] {
-        assert!(
-            events
-                .iter()
-                .any(|e| field(e.fields.as_deref(), "why").unwrap().contains(key))
-        );
-    }
-}
-
-#[tokio::test]
-async fn a_later_sibling_still_wakes_after_the_first_was_settled() {
-    let (store, jobs, dir, _stop) = held("promise-later-sibling");
-    post(
-        &store,
-        "13",
-        "thread",
-        "I'll let you know when it finishes.",
-        true,
-    )
-    .await;
-    drain(&store).await;
-    let at = kept(&store).await[0].anchor.at_ms;
-    for (i, key) in ["lint", "unit"].into_iter().enumerate() {
-        let db = lanes(&dir, &[key]);
-        db.execute(
-            "UPDATE lanes SET record=json_object('origin','discord:channel/13') WHERE key=?1",
-            [key],
-        )
-        .unwrap();
-        let started = at + i64::try_from(i).unwrap() * HOUR;
-        check(&store, &jobs, started).await.unwrap();
-        report(&db, key, started);
-        check(&store, &jobs, started).await.unwrap();
-        check(&store, &jobs, started + HOUR).await.unwrap();
-        let events = due_events(&store).await;
-        assert_eq!(events.len(), i + 1, "{events:?}");
-        assert!(
-            field(events[i].fields.as_deref(), "why")
-                .unwrap()
-                .contains(key)
-        );
-    }
-    end(&store, "discord:channel/13").await.unwrap();
+    check(&store, &jobs, at + HOUR).await.unwrap();
+    check(&store, &jobs, at + 2 * HOUR).await.unwrap();
+    assert_eq!(due_events(&store).await.len(), 1);
     assert!(kept(&store).await.is_empty());
-}
-
-#[tokio::test]
-async fn late_binding_reads_whole_keys_from_the_entire_answer() {
-    let (store, jobs, dir, _stop) = held("promise-late-keys");
-    post(
-        &store,
-        "13",
-        "thread",
-        "Started scan-api and pack_1. I'll let you know when it finishes.",
-        true,
-    )
-    .await;
-    drain(&store).await;
-    let at = kept(&store).await[0].anchor.at_ms;
-    let db = lanes(&dir, &["scan-api", "pack1"]);
-    report(&db, "scan-api", at);
-    report(&db, "pack1", at);
-    check(&store, &jobs, at).await.unwrap();
-    let events = due_events(&store).await;
-    assert_eq!(events.len(), 1, "{events:?}");
-    assert!(events[0].text.contains("scan-api"));
-    let db = lanes(&dir, &["pack_1"]);
-    report(&db, "pack_1", at);
-    check(&store, &jobs, at).await.unwrap();
-    check(&store, &jobs, at + HOUR).await.unwrap();
-    let events = due_events(&store).await;
-    assert_eq!(events.len(), 2, "{events:?}");
-    assert!(events[1].text.contains("pack_1"));
-}
-
-#[tokio::test]
-async fn two_answers_can_name_different_lanes_before_either_starts() {
-    let (store, jobs, dir, _stop) = held("promise-two-late");
-    for (source, key) in [("13", "lint"), ("13~more", "unit")] {
-        post(
-            &store,
-            source,
-            "thread",
-            &format!("I'll update you when {key} reports."),
-            true,
-        )
-        .await;
-    }
-    drain(&store).await;
-    let db = lanes(&dir, &["lint", "unit"]);
-    let at = now_ms();
-    for key in ["lint", "unit"] {
-        report(&db, key, at);
-    }
-    check(&store, &jobs, at).await.unwrap();
-    check(&store, &jobs, at + HOUR).await.unwrap();
-    let events = due_events(&store).await;
-    assert_eq!(events.len(), 2, "{events:?}");
-    for key in ["lint", "unit"] {
-        assert!(events.iter().any(|event| event.text.contains(key)));
-    }
-}
-
-#[tokio::test]
-async fn a_reply_straddling_a_report_is_still_ambiguous_as_a_whole() {
-    let (store, jobs, dir, _stop) = held("promise-multipart");
-    let db = lanes(&dir, &["ci", "ci-long"]);
-    post(
-        &store,
-        "13",
-        "thread",
-        "I'll update you when ci reports.",
-        true,
-    )
-    .await;
-    drain(&store).await;
-    let at = kept(&store).await[0].anchor.at_ms;
-    post_parts(
-        &store,
-        "13~summary",
-        "thread",
-        &["ci-long passed.", "Waiting for ci."],
-        true,
-    )
-    .await;
-    db.execute(
-        "UPDATE posted_parts SET at_ms=?1 + 2*idx WHERE source='13~summary'",
-        [at],
-    )
-    .unwrap();
-    report(&db, "ci", at + 1);
-    check(&store, &jobs, at + 2).await.unwrap();
-    let events = due_events(&store).await;
-    assert_eq!(events.len(), 1, "{events:?}");
-    assert!(events[0].text.contains("work.report"));
-}
-
-#[tokio::test]
-async fn a_slow_classifier_cannot_resurrect_a_settled_work_promise() {
-    let (store, jobs, dir, _stop) = held("promise-slow-judge");
-    let db = lanes(&dir, &["ci"]);
-    let text = "I'll update you when ci reports.";
-    post(&store, "13", "thread", text, true).await;
-    post(&store, "13~renew", "thread", text, true).await;
-    let mut answers = pending(&store).await;
-    let newer = answers.pop().unwrap();
-    let at = newer.at_ms + 1;
-    classify(&store, note(newer, false), None, Language::English)
-        .await
-        .unwrap();
-    report(&db, "ci", at);
-    check(&store, &jobs, at).await.unwrap();
-    assert_eq!(due_events(&store).await.len(), 1);
-
-    let older = answers.pop().unwrap();
-    classify(&store, note(older, false), None, Language::English)
-        .await
-        .unwrap();
-    check(&store, &jobs, at).await.unwrap();
-    assert_eq!(due_events(&store).await.len(), 1);
-    assert!(kept(&store).await.iter().all(Kept::discovery_only));
 }
 
 #[tokio::test]
@@ -437,7 +216,7 @@ async fn a_reopened_run_cannot_trigger_the_previous_runs_promise() {
         true,
     )
     .await;
-    drain(&store).await;
+    bind(&store, "ci").await;
     let at = kept(&store).await[0].anchor.at_ms;
     report(&db, "ci", at);
     check(&store, &jobs, at).await.unwrap();
@@ -465,7 +244,7 @@ async fn a_reopened_run_cannot_trigger_the_previous_runs_promise() {
         true,
     )
     .await;
-    drain(&store).await;
+    bind(&store, "ci").await;
     let renewed = now_ms().max(at + 2);
     db.execute("UPDATE reports SET at_ms=?1", [renewed])
         .unwrap();
@@ -477,8 +256,8 @@ async fn a_reopened_run_cannot_trigger_the_previous_runs_promise() {
 async fn a_same_room_post_on_another_request_does_not_keep_a_timed_promise() {
     let (store, jobs, _dir, _stop) = held("promise-time-origin");
     post(&store, "13", "thread", "I'll report in 30 minutes.", true).await;
+    timed(&store).await.unwrap();
     post(&store, "14", "thread", "Done.", true).await;
-    drain(&store).await;
     check(&store, &jobs, due(&kept(&store).await[0]))
         .await
         .unwrap();

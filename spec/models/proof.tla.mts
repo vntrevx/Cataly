@@ -27,8 +27,8 @@ const INTERRUPTED = -2;
 
 /** `rec.state`; `held` and `starting` are not modelled. */
 let state: "opening" | "running" | "claimed" | "rejected" | "closing" | "closed" = "opening";
-/** `rec.look_only` is chosen at open and survives reopen. */
-let lookOnly = false;
+/** Requested checks are fixed at open and survive reopen. */
+let checksRequested = false;
 /** `rec.intent`: a close intent is recorded, and nothing may change the decision after it. */
 let intent = false;
 /** `rec.run_id`; a reopen starts a new run. */
@@ -36,12 +36,8 @@ let run = 0;
 let submissions: Submission[] = [];
 /** The `proving` set plus its detached task: the id whose checks run outside the turn, or -1. */
 let proving = -1;
-/** The checkout can have tracked changes or unpushed commits in either mode. */
-let checkoutDirty = false;
-const unsentWork = () => !lookOnly && checkoutDirty;
-/** Who recorded the close intent, and whether work was unsent at that moment. */
+/** Git state governs only worktree removal, outside this model. */
 let closedBy: Closer = "none";
-let closedUnsent = false;
 
 const hasCurrent = () => submissions.length > 0 && submissions[submissions.length - 1].run === run;
 const lastPhase = () => submissions[submissions.length - 1].phase;
@@ -57,14 +53,13 @@ const setLast = (phase: Phase, resultOf: number, checks: number) => {
 const recordIntent = (by: Closer) => {
   intent = true;
   closedBy = by;
-  closedUnsent = unsentWork();
   state = "closing";
 };
 
-/** Choose whether the session writes work or only reviews the checkout. */
-export const open = (review: boolean) => {
+/** Choose whether the session has any requested checks. */
+export const open = (checks: boolean) => {
   if (state !== "opening") return;
-  lookOnly = review;
+  checksRequested = checks;
   state = "running";
 };
 
@@ -79,9 +74,15 @@ export const submit = () => {
   state = "claimed";
 };
 
+/** With no requested checks, settle under the turn without entering Checking. */
+export const settleWithoutChecks = () => {
+  if (checksRequested || proving !== -1 || !proofOpen() || lastPhase() !== "queued") return;
+  setLast("ready", lastId(), 0);
+};
+
 /** `start_proof` and `advance_submission` up to `drop(turn)`: record Checking, then run checks. */
 export const beginCheck = () => {
-  if (proving !== -1 || !proofOpen() || lastPhase() !== "queued") return;
+  if (!checksRequested || proving !== -1 || !proofOpen() || lastPhase() !== "queued") return;
   const s = submissions[submissions.length - 1];
   setLast("checking", UNSETTLED, s.checks + 1);
   proving = s.id;
@@ -110,14 +111,9 @@ export const settleInterrupted = () => {
   setLast("return", INTERRUPTED, s.checks);
 };
 
-/** `advance_submission` on Ready: close if nothing is unsent now, else return the work. */
+/** `advance_submission` on Ready: close once delivery and idle gates allow it. */
 export const closeOnPass = () => {
   if (!proofOpen() || lastPhase() !== "ready") return;
-  if (unsentWork()) {
-    const s = submissions[submissions.length - 1];
-    setLast("return", s.resultOf, s.checks);
-    return;
-  }
   recordIntent("proof");
 };
 
@@ -139,17 +135,17 @@ export const answer = (finish: boolean) => {
 /** `close` by the lead without the owner's word: it never overrides an unsettled proof. */
 export const leadClose = (checksPass: boolean) => {
   if (intent || !(state === "running" || state === "rejected" || state === "claimed")) return;
-  let pass = checksPass;
+  let pass = !checksRequested || checksPass;
   if (state === "claimed" && hasCurrent()) {
     const phase = lastPhase();
     if (phase === "ready") pass = true;
     else if (phase !== "returned") return; // Standing::Owner or Standing::Proving: refused
   }
-  if (!pass || unsentWork()) return;
+  if (!pass) return;
   recordIntent("lead");
 };
 
-/** `close` on the owner's word: waives the proof and unsent work. */
+/** `close` on the owner's word: waives the requested proof. */
 export const ownerClose = () => {
   if (intent || !(state === "running" || state === "rejected" || state === "claimed")) return;
   recordIntent("owner");
@@ -167,30 +163,22 @@ export const reopen = () => {
   run += 1;
   intent = false;
   closedBy = "none";
-  closedUnsent = false;
   state = "running";
-};
-
-/** The session or someone else commits, pushes or edits the checkout. */
-export const work = (dirty: boolean) => {
-  if (state === "closed" || checkoutDirty === dirty) return;
-  checkoutDirty = dirty;
 };
 
 /** A settled result comes from its own submission's checks, never from an earlier one's. */
 export const resultsAreOwn = () =>
   submissions.every((s) => s.resultOf < 0 || s.resultOf === s.id);
 
-/** A submission's checks run at most once, across restarts. */
-export const checksRunOnce = () => submissions.every((s) => s.checks <= 1);
+/** Only requested checks run, at most once across restarts. */
+export const checksRunOnce = () => submissions.every((s) => s.checks <= (checksRequested ? 1 : 0));
 
 /** A close by the proof follows a pass of the current run's own submission. */
 export const proofCloseIsProven = () =>
   closedBy !== "proof" ||
-  (hasCurrent() && lastPhase() === "ready" && submissions[submissions.length - 1].resultOf === lastId());
-
-/** Only the owner's word closes over unsent work. */
-export const noCloseOverUnsentWork = () => closedBy === "owner" || closedBy === "none" || !closedUnsent;
+  (hasCurrent() && lastPhase() === "ready" &&
+    submissions[submissions.length - 1].resultOf === lastId() &&
+    submissions[submissions.length - 1].checks === (checksRequested ? 1 : 0));
 
 /** A claimed lane has a submission of its current run. */
 export const claimedHasSubmission = () => state !== "claimed" || hasCurrent();

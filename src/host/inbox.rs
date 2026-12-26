@@ -13,28 +13,32 @@
 //! target session file (OMP's answer to a steer or follow-up only says it was queued). OMP sends a
 //! user message's event before it appends the entry, so the session's owner checks the batch again
 //! 100, 300 and 700 ms after that event ([`Rechecks`]), and every 5 s while it is unconfirmed.
-//! While a written batch is unconfirmed nothing else is sent to that target. With the same OMP
-//! process still running, the batch waits for as long as OMP's input queue holds it or the session
+//! An unconfirmed batch holds back another idle wake, not input to the running turn. Each batch
+//! waits for its own entry for as long as the same OMP process queues it or the session
 //! is busy (in a turn or a dialog), since OMP writes a queued entry only when it takes the message
 //! in; once the session is idle, 30 s without the entry (counted from the end of the turn a steer
 //! or follow-up went into) make the batch uncertain. It remains visible but does not block later
 //! input. A replay needs proof that the old process is gone and its complete transcript lacks
 //! the entry, with the exact same conversation bound again. The retry is recorded before writing.
 //! Otherwise the outcome stays uncertain: a marker in prompt text is not receiver deduplication.
-//! The lead hears of its uncertain entries through one notice ([`Mailbox::notify_in_doubt`]).
+//! A wake OMP explicitly rejected before invoking the lead can put automatic notices back as
+//! quiet notes. If uncertain instead, they stay in doubt without waking the lead about themselves.
+//! Other entries in doubt share one notice ([`Mailbox::notify_in_doubt`]).
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use super::continuation::Continuation;
 use super::{
     Activity, Control, DeliverOutcome, Delivery, Snapshot, Status, TEXT_MAX, Timing, Workflow,
 };
 use crate::omp::transcript::{self, Found};
 use crate::store::host::{
     Admission, Admit, Admitted, DeliveryRow, HANDOFF_PREFIX, HostDone, HostWrite, IN_DOUBT_NOTICE,
-    IN_DOUBT_PREFIX, InboxRow,
+    IN_DOUBT_PREFIX, InboxRow, LATEST_PREFIX,
 };
 use crate::store::{Store, StoreError};
 use crate::sys::now_ms;
@@ -151,8 +155,8 @@ pub(crate) enum Note {
     },
     /// A batch was found in the session file this long after it was written.
     Confirmed { after_ms: i64 },
-    /// A batch is in doubt; `notify` when it carries an entry that is not itself a notice about
-    /// deliveries in doubt.
+    /// A batch is in doubt; `notify` unless it carries only in-doubt notices or only the
+    /// lead's automatic notifications.
     InDoubt {
         delivery: String,
         rows: Vec<InboxRow>,
@@ -367,8 +371,9 @@ fn outgoing(batch: &DeliveryRow, timing: Timing) -> (String, Delivery) {
 /// What a check of a written batch found.
 enum Check {
     Delivered(i64),
-    /// Not yet: keep waiting, and send nothing else meanwhile.
+    /// Still watching for this entry. Other entries can be confirmed independently.
     Wait,
+    Parked,
     Resend,
     InDoubt(String),
     Failed(String),
@@ -437,10 +442,9 @@ pub(crate) struct Mailbox {
     pub(crate) store: Store,
 }
 
-/// Only the unpinned lead retires large transcripts. Neither limit blocks confirmation.
+/// Only the unpinned lead retires large transcripts. This never blocks confirmation.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Limits {
-    pub(super) quota_blocked: bool,
     pub(super) unpinned: bool,
 }
 
@@ -454,6 +458,27 @@ impl Limits {
             .permits(snapshot, snapshot.activity == Activity::Streaming)
             .then_some(timing)
     }
+}
+
+/// Only this running conversation can take more input without first settling a written batch.
+/// The ordinary batch and delivery checks still apply, including dialogs and paused goals.
+fn working_binding(s: &Snapshot) -> Option<(&str, &str, &str)> {
+    if s.status != Status::Working {
+        return None;
+    }
+    Some((
+        &s.handle,
+        s.session_id.as_deref()?,
+        s.session_file.as_deref()?,
+    ))
+}
+
+/// A stale binding must retire before batching. Otherwise the first bound row
+/// sets a batch boundary, even if there are more continuations behind it.
+enum Continuations {
+    None,
+    First(usize),
+    Stale(usize),
 }
 
 /// A batch ready to be recorded and written.
@@ -486,18 +511,9 @@ impl Mailbox {
         &self,
         req: &Message,
         session: Option<&S>,
-        quota_blocked: bool,
     ) -> Result<(Receipt, Option<i64>, Vec<Note>), String> {
-        self.deliver_as(
-            req,
-            session,
-            Limits {
-                quota_blocked,
-                ..Limits::default()
-            },
-            false,
-        )
-        .await
+        self.deliver_as(req, session, Limits::default(), false)
+            .await
     }
 
     /// Stores a message and delivers what may go now (COORD req. 15, 24). When the target can take
@@ -519,33 +535,40 @@ impl Mailbox {
             .clone()
             .filter(|_| live && self.target == LEAD && req.identity.is_none())
             .map(|rid| (wake_id(&self.target, &rid), rid));
-        let alive = session.filter(|s| s.alive());
-        // One read decides: nothing written still unconfirmed, the open rows a batch would carry,
-        // and whether the store would admit the early wake's request at once.
+        // A scheduled continuation must pass the same binding check on its first
+        // write as on a later flush. Admit it durably before choosing a batch.
+        let bound = req
+            .identity
+            .as_deref()
+            .and_then(Continuation::binding)
+            .is_some();
+        let alive = session.filter(|s| !bound && s.alive());
+        // A running turn can queue more input without a transcript scan per earlier write.
+        // Use the same view to choose the batch: this exception must never admit an idle wake.
         let (target, wake) = (self.target.clone(), early.clone());
-        let decided = match alive {
-            Some(_) => self
+        let decided = match alive.map(Control::snapshot) {
+            Some(view) => self
                 .store
                 .read(move |r| {
-                    if r.has_sent_deliveries(&target)? {
+                    if r.has_sent_deliveries(&target, working_binding(&view))? {
                         return Ok(None);
                     }
-                    let rows = r.inbox_open(&target)?;
+                    let rows = r.inbox_pending(&target)?;
                     let at_once = match &wake {
                         Some((id, rid)) => r.admits_at_once(&target, rid, id)?,
                         None => false,
                     };
-                    Ok(Some((rows, at_once)))
+                    Ok(Some((view, rows, at_once)))
                 })
                 .await
                 .ok()
                 .flatten(),
             None => None,
         };
-        let batch = match (alive, decided) {
-            (Some(s), Some((rows, at_once))) => self
+        let batch = match decided {
+            Some((view, rows, at_once)) => self
                 .batch(
-                    s,
+                    &view,
                     limits,
                     Some(req),
                     early.as_ref().map(|(id, _)| id.as_str()),
@@ -564,9 +587,11 @@ impl Mailbox {
                 .await
                 .map_err(|e| e.to_string())?;
             let (receipt, stored) = self.admitted(req, done).await?;
-            let notes = match stored {
-                Some(_) => self.flush_with(session, limits).await,
-                None => Ok(Vec::new()),
+            // A supervisor may have stopped between admission and the first flush.
+            let notes = if stored.is_some() || (bound && receipt.state == ReceiptState::Waiting) {
+                self.flush_with(session, limits).await
+            } else {
+                Ok(Vec::new())
             };
             return Ok((receipt, stored, self.stored_anyway(notes)));
         };
@@ -709,7 +734,7 @@ impl Mailbox {
     }
 
     /// Checks a message and turns it into its store record.
-    fn offer(&self, req: &Message) -> Result<Admit, String> {
+    pub(crate) fn offer(&self, req: &Message) -> Result<Admit, String> {
         if let Some(id) = &req.request_id
             && !valid_request_id(id)
         {
@@ -908,7 +933,7 @@ impl Mailbox {
     pub(crate) async fn unconfirmed(&self) -> bool {
         let target = self.target.clone();
         self.store
-            .read(move |r| r.has_sent_deliveries(&target))
+            .read(move |r| r.has_sent_deliveries(&target, None))
             .await
             .unwrap_or(false)
     }
@@ -922,21 +947,36 @@ impl Mailbox {
             .unwrap_or(false)
     }
 
+    async fn sent(&self) -> Result<Vec<DeliveryRow>, StoreError> {
+        let target = self.target.clone();
+        self.store.read(move |r| r.sent_deliveries(&target)).await
+    }
+
+    /// Confirm transcript evidence for a tool called by this conversation before
+    /// the regular inbox recheck. Never send pending work during authorization.
+    pub(crate) async fn confirm_received(&self, current: &Snapshot) -> Result<(), StoreError> {
+        let sent = self.sent().await?;
+        let live = live_receipts(&sent, Some(current)).await;
+        for delivery in sent {
+            if delivery.handle == current.handle
+                && current.session_id.as_ref() == Some(&delivery.session_id)
+                && matches!(
+                    self.check(&delivery, Some(current), live.as_ref()).await,
+                    Check::Delivered(_)
+                )
+            {
+                self.resolve(&delivery.id, "delivered", None).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Resolves written batches, then sends what may go now (PATCH-01 rules 4, 8-11, 16).
-    /// `quota_blocked` holds back everything but owner messages and quota notes.
     pub(crate) async fn flush<S: Control>(
         &self,
         session: Option<&S>,
-        quota_blocked: bool,
     ) -> Result<Vec<Note>, StoreError> {
-        self.flush_with(
-            session,
-            Limits {
-                quota_blocked,
-                ..Limits::default()
-            },
-        )
-        .await
+        self.flush_with(session, Limits::default()).await
     }
 
     pub(super) async fn flush_with<S: Control>(
@@ -945,40 +985,74 @@ impl Mailbox {
         limits: Limits,
     ) -> Result<Vec<Note>, StoreError> {
         let mut notes = Vec::new();
-        let target = self.target.clone();
-        let sent = self.store.read(move |r| r.sent_deliveries(&target)).await?;
+        let sent = self.sent().await?;
+        // The check and the next batch must refer to one view, even across transcript I/O.
+        let current = session.map(Control::snapshot);
+        let working = current.as_deref().filter(|s| s.status == Status::Working);
+        let live = live_receipts(&sent, current.as_deref()).await;
+        let mut blocked = false;
         for delivery in sent {
-            match self.check(&delivery, session).await {
+            let mut check = self
+                .check(&delivery, current.as_deref(), live.as_ref())
+                .await;
+            // A transcript entry (even in another session) always beats a prompt result.
+            if matches!(check, Check::Wait | Check::InDoubt(_))
+                && let Some(reason) = current.as_deref().and_then(|s| refused_wake(&delivery, s))
+                && session.is_some_and(Control::alive)
+            {
+                let id = delivery.id.clone();
+                let rows = self.store.read(move |r| r.inbox_rows_of(&id)).await?;
+                if automatic_only(&rows) {
+                    if rows.iter().any(|row| row.urgent) {
+                        self.store
+                            .host(HostWrite::DeferWake {
+                                id: delivery.id,
+                                reason: reason.to_owned(),
+                            })
+                            .await?;
+                        blocked = true;
+                        continue;
+                    }
+                    // A size-limited prefix can be all quiet. Putting it back would have the
+                    // wake behind it send the same refused prefix over and over.
+                    check = Check::Failed(reason.to_owned());
+                }
+            }
+            match check {
                 Check::Delivered(after_ms) => {
                     self.resolve(&delivery.id, "delivered", None).await?;
                     notes.push(Note::Confirmed { after_ms });
                 }
-                Check::Wait => return Ok(notes),
-                Check::Resend => match self.resend(&delivery, session, limits).await? {
-                    Some(note) => {
-                        notes.push(note);
-                        return Ok(notes);
+                Check::Wait => {
+                    // Serialize prompts, not confirmation: a later marker may appear first.
+                    blocked |= working.is_none_or(|s| !same_session(&delivery, s));
+                }
+                Check::Parked => {}
+                Check::Resend => {
+                    // A parked lane can reopen the very same transcript under a new
+                    // run. Proven absence lets us re-batch unaffected rows separately.
+                    if self.target != LEAD
+                        && let Some(view) = current.as_deref()
+                    {
+                        let id = delivery.id.clone();
+                        let rows = self.store.read(move |r| r.inbox_rows_of(&id)).await?;
+                        if let Continuations::Stale(_) = self.continuations(&rows, view).await? {
+                            self.resolve(&delivery.id, "superseded", None).await?;
+                            continue;
+                        }
                     }
-                    None => return Ok(notes),
-                },
+                    if !blocked
+                        && let (Some(session), Some(view)) = (session, current.as_deref())
+                        && let Some(note) = self.resend(&delivery, session, view, limits).await?
+                    {
+                        notes.push(note);
+                    }
+                    return Ok(notes);
+                }
                 Check::InDoubt(reason) => {
                     notes.push(self.in_doubt(&delivery.id, reason).await?);
                 }
-                Check::Failed(reason) => {
-                    self.resolve(&delivery.id, "failed", Some(reason.clone()))
-                        .await?;
-                    let id = delivery.id.clone();
-                    let rows = self
-                        .store
-                        .read(move |r| Ok(r.inbox_rows_of(&id)?.len()))
-                        .await?;
-                    notes.push(Note::Failed {
-                        delivery: delivery.id.clone(),
-                        rows,
-                        workflow: batch_workflow(&delivery.text),
-                        reason,
-                    });
-                }
+                Check::Failed(reason) => notes.push(self.failed(delivery, reason).await?),
                 Check::Misdelivered(found_session) => {
                     let detail = format!(
                         "misdelivered: meant for session {}, found in session {found_session}",
@@ -1001,10 +1075,30 @@ impl Mailbox {
                 }
             }
         }
-        if let Some(note) = self.send(session, limits).await? {
+        if !blocked
+            && let (Some(session), Some(view)) = (session, current)
+            && session.alive()
+            && let Some(note) = self.send(session, &view, limits).await?
+        {
             notes.push(note);
         }
         Ok(notes)
+    }
+
+    async fn failed(&self, delivery: DeliveryRow, reason: String) -> Result<Note, StoreError> {
+        self.resolve(&delivery.id, "failed", Some(reason.clone()))
+            .await?;
+        let id = delivery.id.clone();
+        let rows = self
+            .store
+            .read(move |r| Ok(r.inbox_rows_of(&id)?.len()))
+            .await?;
+        Ok(Note::Failed {
+            delivery: delivery.id,
+            rows,
+            workflow: batch_workflow(&delivery.text),
+            reason,
+        })
     }
 
     async fn resolve(
@@ -1027,7 +1121,8 @@ impl Mailbox {
         self.resolve(id, "in_doubt", Some(reason.clone())).await?;
         let owned = id.to_string();
         let rows = self.store.read(move |r| r.inbox_rows_of(&owned)).await?;
-        let notify = !rows.iter().all(is_notice);
+        let notify =
+            !(rows.iter().all(is_notice) || (self.target == LEAD && automatic_only(&rows)));
         Ok(Note::InDoubt {
             delivery: id.to_string(),
             rows,
@@ -1092,16 +1187,29 @@ impl Mailbox {
     /// entry carrying the batch, the process that took it gone, and the same session (ID and file)
     /// bound again in a new process, which a resume admits only after the old one let go of it.
     /// Anything less (a partial, unreadable or unsearched file) keeps the batch in doubt.
-    async fn check<S: Control>(&self, d: &DeliveryRow, session: Option<&S>) -> Check {
+    async fn check(
+        &self,
+        d: &DeliveryRow,
+        snapshot: Option<&Snapshot>,
+        live: Option<&HashSet<String>>,
+    ) -> Check {
         let now = now_ms();
         let age = now - d.sent_ms;
-        // While the process that took the batch runs, only the entry's presence decides (its
-        // absence proves nothing yet, see below): the search skips the proof of absence, which reads
-        // and parses the whole file, until that process is gone.
+        // While the process that took the batch runs, absence proves nothing: skip the full
+        // search until that process is gone.
         let holds = |s: &Snapshot| s.handle == d.handle && s.stop.is_none();
         let mut found = None;
-        if session.is_some_and(|s| holds(&s.snapshot())) {
-            if transcript::present(d.session_file.clone().into(), marker(&d.id)).await == Ok(true) {
+        if let Some(s) = snapshot.filter(|s| holds(s)) {
+            let present = match live {
+                Some(found) if s.session_file.as_ref() == Some(&d.session_file) => {
+                    !found.is_empty() && found.contains(&marker(&d.id))
+                }
+                _ => {
+                    transcript::present(d.session_file.clone().into(), marker(&d.id)).await
+                        == Ok(true)
+                }
+            };
+            if present {
                 return Check::Delivered(age);
             }
         } else {
@@ -1111,20 +1219,19 @@ impl Mailbox {
             }
             found = Some(full);
         }
-        let snapshot = session.map(Control::snapshot);
         // PATCH-01 rule 9: the ID in the file of the session now current, which is another one.
-        if let Some(s) = &snapshot
+        if let Some(s) = snapshot
             && let (Some(id), Some(file)) = (&s.session_id, &s.session_file)
             && *file != d.session_file
             && transcript::present(file.clone().into(), marker(&d.id)).await == Ok(true)
         {
             return Check::Misdelivered(id.clone());
         }
-        if let Some(s) = snapshot.as_ref().filter(|s| holds(s)) {
+        if let Some(s) = snapshot.filter(|s| holds(s)) {
             // PATCH-01 rule 13: the user left the target session; the record waits for it.
             let left = s.session_id.as_ref().is_some_and(|id| *id != d.session_id);
             return if left && age < LEFT_KEEP_MS {
-                Check::Wait
+                Check::Parked
             } else if left {
                 Check::Failed("its session was not current again within 24 h".into())
             } else {
@@ -1167,10 +1274,7 @@ impl Mailbox {
         let Some(s) = snapshot.filter(|s| s.stop.is_none()) else {
             return Check::Wait;
         };
-        let same = s.session_id.as_deref() == Some(d.session_id.as_str())
-            && s.session_file
-                .as_deref()
-                .is_some_and(|f| same_file(f, &d.session_file));
+        let same = same_session(d, s);
         let remote = crate::worker::split_remote(std::path::Path::new(&d.session_file)).is_some();
         let dropped = "its worker connection dropped before the session file showed it; not resent";
         match (remote, same, absent) {
@@ -1194,20 +1298,19 @@ impl Mailbox {
     async fn resend<S: Control>(
         &self,
         d: &DeliveryRow,
-        session: Option<&S>,
+        session: &S,
+        snapshot: &Snapshot,
         limits: Limits,
     ) -> Result<Option<Note>, StoreError> {
         let workflow = batch_workflow(&d.text);
-        let Some(session) = session else {
-            return Ok(None);
-        };
-        let snapshot = session.snapshot();
         let normal = match (snapshot.status, workflow) {
             (Status::Idle, Some(_)) => Timing::Idle,
-            (Status::Idle | Status::Working, None) => Timing::Any,
+            (Status::Idle, None) => Timing::Any,
+            // The previous batch may still be awaiting its marker. Don't race it with a wake.
+            (Status::Working, None) => Timing::Working,
             _ => return Ok(None),
         };
-        let Some(timing) = limits.timing(&snapshot, normal) else {
+        let Some(timing) = limits.timing(snapshot, normal) else {
             return Ok(None);
         };
         let record = |handle: String, sent_ms: i64, resent: bool| HostWrite::Resend {
@@ -1262,18 +1365,16 @@ impl Mailbox {
 
     async fn send<S: Control>(
         &self,
-        session: Option<&S>,
+        session: &S,
+        snapshot: &Snapshot,
         limits: Limits,
     ) -> Result<Option<Note>, StoreError> {
-        let Some(session) = session.filter(|s| s.alive()) else {
-            return Ok(None);
-        };
         let Some(Batch {
             delivery,
             inbox,
             timing,
             ..
-        }) = self.batch(session, limits, None, None, None).await?
+        }) = self.batch(snapshot, limits, None, None, None).await?
         else {
             return Ok(None);
         };
@@ -1290,18 +1391,72 @@ impl Mailbox {
         self.write(session, id, outgoing, inbox).await
     }
 
+    /// Ordinary inbox rows follow their mailbox. Only reset notices carry a
+    /// conversation binding; no lane lookup on the ordinary delivery path.
+    async fn continuations(
+        &self,
+        rows: &[InboxRow],
+        snapshot: &Snapshot,
+    ) -> Result<Continuations, StoreError> {
+        let mut lane = None;
+        let mut found = Continuations::None;
+        for (index, row) in rows.iter().enumerate() {
+            let Some(binding) = row.identity.as_deref().and_then(Continuation::binding) else {
+                continue;
+            };
+            if self.target != LEAD && lane.is_none() {
+                let key = self.target.clone();
+                let stored = self.store.read(move |r| r.lane(&key)).await?;
+                let Some(rec) = stored.and_then(|l| serde_json::from_str(&l.record).ok()) else {
+                    return Ok(Continuations::Stale(index));
+                };
+                lane = Some(rec);
+            }
+            if row.sender != HUB_SENDER
+                || !Continuation::matches_notice(binding, snapshot, lane.as_ref())
+            {
+                return Ok(Continuations::Stale(index));
+            }
+            if matches!(found, Continuations::None) {
+                found = Continuations::First(index);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Remove stale notices before deciding whether the queue can wake the session.
+    async fn pending_reset(
+        &self,
+        rows: &mut Vec<InboxRow>,
+        snapshot: &Snapshot,
+    ) -> Result<Option<usize>, StoreError> {
+        loop {
+            match self.continuations(rows, snapshot).await? {
+                Continuations::None => return Ok(None),
+                Continuations::First(index) => return Ok(Some(index)),
+                Continuations::Stale(index) => {
+                    self.store
+                        .host(HostWrite::RetirePending {
+                            target: self.target.clone(),
+                            id: rows.remove(index).id,
+                        })
+                        .await?;
+                }
+            }
+        }
+    }
+
     /// The batch of pending rows, and `extra` (a message being admitted), that may go to `session`
     /// now; `None` when nothing may go. A batch of `extra` alone takes the `early` ID when given.
-    /// `open` is the target's open rows when the caller has just read them.
-    async fn batch<S: Control>(
+    /// `pending` is the target's pending rows when the caller has just read them.
+    async fn batch(
         &self,
-        session: &S,
+        snapshot: &Snapshot,
         limits: Limits,
         extra: Option<&Message>,
         early: Option<&str>,
-        open: Option<Vec<InboxRow>>,
+        pending: Option<Vec<InboxRow>>,
     ) -> Result<Option<Batch>, StoreError> {
-        let snapshot = session.snapshot();
         let (Some(session_id), Some(file)) = (&snapshot.session_id, &snapshot.session_file) else {
             return Ok(None);
         };
@@ -1324,27 +1479,23 @@ impl Mailbox {
             Status::Working => ("follow_up", Timing::Working),
             _ => return Ok(None),
         };
-        let Some(timing) = limits.timing(&snapshot, timing) else {
+        let Some(timing) = limits.timing(snapshot, timing) else {
             return Ok(None);
         };
+        // The same snapshot decides both readiness and quota, in chat and work sessions.
+        let quota_blocked = snapshot.quota_blocked.is_some();
         let may_go = |owner: bool, identity: Option<&str>| {
-            !limits.quota_blocked || owner || identity.is_some_and(|i| i.starts_with(QUOTA_PREFIX))
+            !quota_blocked || owner || identity.is_some_and(|i| i.starts_with(QUOTA_PREFIX))
         };
         let extra = extra.filter(|m| may_go(m.owner, m.identity.as_deref()));
-        let open = if let Some(rows) = open {
+        let mut rows = if let Some(rows) = pending {
             rows
         } else {
             let target = self.target.clone();
-            self.store.read(move |r| r.inbox_open(&target)).await?
+            self.store.read(move |r| r.inbox_pending(&target)).await?
         };
-        let mut rows: Vec<InboxRow> = open
-            .into_iter()
-            .filter(|r| r.state == "pending" && may_go(r.owner, r.identity.as_deref()))
-            .collect();
-        // Quiet notes never wake a session (COORD-10).
-        if !rows.iter().any(|r| r.urgent || r.owner) && !extra.is_some_and(|m| m.urgent || m.owner)
-        {
-            return Ok(None);
+        if quota_blocked {
+            rows.retain(|r| may_go(r.owner, r.identity.as_deref()));
         }
         if let Some(index) = rows.iter().position(|row| {
             row.identity
@@ -1354,11 +1505,20 @@ impl Mailbox {
         {
             prefix.rotate_right(1);
         }
+        let reset = self.pending_reset(&mut rows, snapshot).await?;
+        // Check the whole queue: a reset wakes any quiet prefix ahead of it.
+        if !rows.iter().any(|r| r.urgent || r.owner) && !extra.is_some_and(|m| m.urgent || m.owner)
+        {
+            return Ok(None);
+        }
+        // Bound notices are always admitted before batching. Give each its own
+        // delivery so it cannot inherit an adjacent owner's reply route on replay.
         let now = now_ms();
         let mut parts: Vec<(&str, i64, &str)> = rows
             .iter()
             .map(|r| (r.sender.as_str(), r.created_ms, r.text.as_str()))
             .chain(extra.map(|m| (m.sender.as_str(), now, m.text.as_str())))
+            .take(reset.map_or(usize::MAX, |at| at.max(1)))
             .collect();
         // A selection applies to exactly one brief; it cannot steer or consume adjoining
         // work. Earlier ordinary input still goes first and later input waits behind it.
@@ -1379,7 +1539,11 @@ impl Mailbox {
         Ok(Some(Batch {
             delivery: DeliveryRow {
                 id,
-                target: self.target.clone(),
+                target: if reset == Some(0) {
+                    crate::store::host::reset_target(&self.target)
+                } else {
+                    self.target.clone()
+                },
                 handle: snapshot.handle.clone(),
                 session_id: session_id.clone(),
                 session_file: file.clone(),
@@ -1474,8 +1638,49 @@ impl Mailbox {
     }
 }
 
+/// One positive-only search for the live transcript. An unavailable search proves nothing:
+/// keep waiting under the same rules as a missing marker, never retry each ID separately.
+/// Other files and ended processes still need their own delivery or recovery evidence.
+async fn live_receipts(
+    sent: &[DeliveryRow],
+    current: Option<&Snapshot>,
+) -> Option<HashSet<String>> {
+    let current = current.filter(|s| sent.len() > 1 && s.stop.is_none())?;
+    let file = current.session_file.as_ref()?;
+    let pending = sent
+        .iter()
+        .filter(|d| d.handle == current.handle && d.session_file == *file);
+    pending.clone().nth(1)?;
+    let markers = pending.map(|d| marker(&d.id)).collect();
+    Some(
+        transcript::present_many(file.into(), markers)
+            .await
+            .unwrap_or_default(),
+    )
+}
+
+/// A negative result speaks only for the original wake on this live lead binding.
+fn refused_wake<'a>(d: &DeliveryRow, s: &'a Snapshot) -> Option<&'a str> {
+    let refusal = s.wake_refusal.as_ref()?;
+    (refusal.delivery == d.id
+        && d.target == LEAD
+        && d.kind == "wake"
+        && !d.resent
+        && s.handle == d.handle
+        && s.stop.is_none()
+        && same_session(d, s))
+    .then_some(refusal.reason.as_str())
+}
+
+fn same_session(d: &DeliveryRow, s: &Snapshot) -> bool {
+    s.session_id.as_ref() == Some(&d.session_id)
+        && s.session_file
+            .as_deref()
+            .is_some_and(|f| same_file(f, &d.session_file))
+}
+
 /// Whether two recorded paths name the same session file: equal, or the same file once resolved.
-fn same_file(a: &str, b: &str) -> bool {
+pub(super) fn same_file(a: &str, b: &str) -> bool {
     a == b || std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b))
 }
 
@@ -1596,6 +1801,28 @@ pub(crate) fn relayed(row: &InboxRow) -> bool {
         && ["[discord ", "[telegram ", "[slack "]
             .iter()
             .any(|tag| row.text.starts_with(tag))
+}
+
+/// Only the hub's routed events (`hub::to_lead`) and notices, never an owner or relay message.
+fn automatic_only(rows: &[InboxRow]) -> bool {
+    !rows.is_empty()
+        && rows.iter().all(|row| {
+            if row.owner || row.sender != HUB_SENDER {
+                return false;
+            }
+            let Some(identity) = row.identity.as_deref() else {
+                return false;
+            };
+            if let Some(id) = identity.strip_prefix("event:") {
+                return matches!(id.as_bytes().first(), Some(b'1'..=b'9'))
+                    && id.parse::<i64>().is_ok();
+            }
+            is_notice(row)
+                || identity
+                    .strip_prefix(LATEST_PREFIX)
+                    .and_then(|rest| rest.split_once(':'))
+                    == Some((crate::jobs::event::EventKind::Digest.name(), "owner"))
+        })
 }
 
 /// Whether a row is one of the hub's notices about deliveries in doubt: in doubt itself, it raises
@@ -1886,7 +2113,7 @@ mod tests {
         let (mailbox, fake, session, _dir) = box_and_session("inbox-deliver").await;
         let (receipt, id) = mailbox.admit(&owner("hello", Some("r1"))).await.unwrap();
         assert_eq!(receipt.state, ReceiptState::Waiting);
-        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        let notes = mailbox.flush(Some(&*session)).await.unwrap();
         assert!(
             matches!(
                 notes.as_slice(),
@@ -1904,7 +2131,7 @@ mod tests {
                 .unwrap()
                 .contains("from owner\nhello")
         );
-        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        let notes = mailbox.flush(Some(&*session)).await.unwrap();
         assert!(
             matches!(notes.as_slice(), [Note::Confirmed { .. }]),
             "{notes:?}"
@@ -1932,13 +2159,7 @@ mod tests {
             .await
             .unwrap();
         streaming(&fake, &session).await;
-        assert!(
-            mailbox
-                .flush(Some(&*session), false)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(mailbox.flush(Some(&*session)).await.unwrap().is_empty());
         assert_eq!(fake.seen("steer"), [] as [serde_json::Value; 0]);
         assert_eq!(
             mailbox.receipt(None, id.unwrap()).await.state,
@@ -1958,7 +2179,7 @@ mod tests {
         let (mailbox, fake, session, _dir) = box_and_session("inbox-midturn").await;
         streaming(&fake, &session).await;
         let (_, id, notes) = mailbox
-            .deliver(&owner("hello", None), Some(&*session), false)
+            .deliver(&owner("hello", None), Some(&*session))
             .await
             .unwrap();
         assert!(matches!(notes.as_slice(), [Note::Sent { .. }]), "{notes:?}");
@@ -1975,10 +2196,10 @@ mod tests {
         );
         age(&mailbox, CONFIRM_WITHIN_MS + 1).await;
         session.refresh().await.unwrap();
-        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        let notes = mailbox.flush(Some(&*session)).await.unwrap();
         assert!(notes.is_empty(), "{notes:?}");
         assert!(fake.boundary().is_some());
-        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        let notes = mailbox.flush(Some(&*session)).await.unwrap();
         assert!(
             matches!(notes.as_slice(), [Note::Confirmed { .. }]),
             "{notes:?}"
@@ -2005,6 +2226,8 @@ mod tests {
             request_id: None,
         };
         mailbox.admit(&note).await.unwrap();
+        // The transcript exists; it is only the wake's receipt that is missing.
+        transcript(&fake, "");
         fake.set(|s| s.write_entries = false);
         let commits = || {
             mailbox
@@ -2015,7 +2238,7 @@ mod tests {
         };
         let before = commits();
         let (receipt, id, notes) = mailbox
-            .deliver(&owner("hello", Some("r1")), Some(&*session), false)
+            .deliver(&owner("hello", Some("r1")), Some(&*session))
             .await
             .unwrap();
         assert_eq!(commits(), before + 1, "one commit before the write");
@@ -2037,13 +2260,15 @@ mod tests {
         );
         let receipt = mailbox.receipt(Some("r1".into()), id.unwrap()).await;
         assert_eq!(receipt.state, ReceiptState::Sent);
+        fake.wait_for(&session, |s| s.turn_ended_ms.is_some() && s.settled_idle())
+            .await;
         let (_, later, notes) = mailbox
-            .deliver(&owner("later", None), Some(&*session), false)
+            .deliver(&owner("later", None), Some(&*session))
             .await
             .unwrap();
         assert!(later.is_some() && notes.is_empty(), "{notes:?}");
         let (again, stored, _) = mailbox
-            .deliver(&owner("hello", Some("r1")), Some(&*session), false)
+            .deliver(&owner("hello", Some("r1")), Some(&*session))
             .await
             .unwrap();
         assert_eq!((again.state, stored), (ReceiptState::Sent, None));
@@ -2147,25 +2372,20 @@ mod tests {
             request_id: None,
         };
         mailbox.admit(&note).await.unwrap();
-        assert!(
-            mailbox
-                .flush(Some(&*session), false)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(mailbox.flush(Some(&*session)).await.unwrap().is_empty());
         assert_eq!(fake.seen("prompt").len(), 0);
         let (dup, _) = mailbox.admit(&note).await.unwrap();
         assert_eq!(dup.state, ReceiptState::Duplicate);
         mailbox.admit(&owner("now", None)).await.unwrap();
-        mailbox.flush(Some(&*session), false).await.unwrap();
+        mailbox.flush(Some(&*session)).await.unwrap();
         let text = fake.seen("prompt").pop().unwrap()["message"]
             .as_str()
             .unwrap()
             .to_string();
         assert!(text.contains("2 messages queued"), "{text}");
         // Quota-blocked: only owner messages go.
-        mailbox.flush(Some(&*session), false).await.unwrap();
+        mailbox.flush(Some(&*session)).await.unwrap();
+        hit_quota(&fake, &session).await;
         mailbox
             .admit(
                 &Message {
@@ -2176,13 +2396,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(
-            mailbox
-                .flush(Some(&*session), true)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(mailbox.flush(Some(&*session)).await.unwrap().is_empty());
     }
 
     /// #409: a session that takes no input (held for its model, or with its goal paused) gets no
@@ -2204,11 +2418,11 @@ mod tests {
         };
         let tries = |mailbox: Mailbox, session: Arc<Session>| async move {
             mailbox
-                .deliver(&owner("waits", None), Some(&*session), false)
+                .deliver(&owner("waits", None), Some(&*session))
                 .await
                 .unwrap();
             for _ in 0..3 {
-                let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+                let notes = mailbox.flush(Some(&*session)).await.unwrap();
                 assert!(notes.is_empty(), "{notes:?}");
             }
         };
@@ -2225,7 +2439,7 @@ mod tests {
         assert!(bound.held.is_none() && session.model_check().is_some());
         assert_eq!(session.snapshot().status, Status::Idle);
         mailbox
-            .deliver(&owner("waits", None), Some(&*session), false)
+            .deliver(&owner("waits", None), Some(&*session))
             .await
             .unwrap();
         assert_eq!(deliveries(&mailbox).await.unwrap(), 1);
@@ -2245,7 +2459,7 @@ mod tests {
         assert_eq!(fake.seen("prompt").len(), 0);
         fake.set(|s| s.goal = Some("active"));
         session.refresh().await.unwrap();
-        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        let notes = mailbox.flush(Some(&*session)).await.unwrap();
         assert!(matches!(notes.as_slice(), [Note::Sent { .. }]), "{notes:?}");
         assert_eq!(fake.seen("prompt").len(), 1);
     }
@@ -2258,11 +2472,11 @@ mod tests {
         // Found in the file after a restart: delivered, nothing resent.
         let (mailbox, fake, session, _dir) = box_and_session("inbox-found").await;
         mailbox.admit(&owner("a", None)).await.unwrap();
-        mailbox.flush(Some(&*session), false).await.unwrap();
+        mailbox.flush(Some(&*session)).await.unwrap();
         let fake2 = Fake::start();
         fake2.set(|s| s.file = fake.file());
         let (after_restart, _) = fake2.bind(spec("h2", None)).await.unwrap();
-        let notes = mailbox.flush(Some(&*after_restart), false).await.unwrap();
+        let notes = mailbox.flush(Some(&*after_restart)).await.unwrap();
         assert!(
             matches!(notes.as_slice(), [Note::Confirmed { .. }]),
             "{notes:?}"
@@ -2275,7 +2489,7 @@ mod tests {
         fake.set(|s| s.write_entries = false);
         std::fs::write(fake.file(), "{\"type\":\"session\"}\n").unwrap();
         mailbox.admit(&owner("b", None)).await.unwrap();
-        mailbox.flush(Some(&*session), false).await.unwrap();
+        mailbox.flush(Some(&*session)).await.unwrap();
         let first = fake.seen("prompt").pop().unwrap()["message"].clone();
         session.close(false).await.unwrap();
         let fake2 = Fake::start();
@@ -2284,14 +2498,14 @@ mod tests {
             s.write_entries = false;
         });
         let (resumed, _) = fake2.bind(spec("h2", None)).await.unwrap();
-        mailbox.flush(Some(&*resumed), false).await.unwrap();
+        mailbox.flush(Some(&*resumed)).await.unwrap();
         assert_eq!(fake2.seen("prompt").pop().unwrap()["message"], first);
         // Gone again without an entry: failed, never a third write.
         resumed.close(false).await.unwrap();
         let fake3 = Fake::start();
         fake3.set(|s| s.file = fake.file());
         let (third, _) = fake3.bind(spec("h3", None)).await.unwrap();
-        let notes = mailbox.flush(Some(&*third), false).await.unwrap();
+        let notes = mailbox.flush(Some(&*third)).await.unwrap();
         assert!(
             notes.iter().any(|n| matches!(n, Note::Failed { .. })),
             "{notes:?}"
@@ -2304,14 +2518,8 @@ mod tests {
         // The transcript exists but never gets the entry (a missing file would fault the session).
         std::fs::write(fake.file(), "{\"type\":\"session\"}\n").unwrap();
         mailbox.admit(&owner("c", None)).await.unwrap();
-        mailbox.flush(Some(&*session), false).await.unwrap();
-        assert!(
-            mailbox
-                .flush(Some(&*session), false)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        mailbox.flush(Some(&*session)).await.unwrap();
+        assert!(mailbox.flush(Some(&*session)).await.unwrap().is_empty());
         // The wake's turn is over: an idle session, not a busy one.
         fake.wait_for(&session, |s| {
             s.turn_started_ms.is_none() && s.status == Status::Idle
@@ -2325,7 +2533,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        let notes = mailbox.flush(Some(&*session)).await.unwrap();
         assert!(
             matches!(notes.as_slice(), [Note::InDoubt { notify: true, .. }]),
             "{notes:?}"
@@ -2337,7 +2545,7 @@ mod tests {
             .admit(&owner("a later request", None))
             .await
             .unwrap();
-        mailbox.flush(Some(&*session), false).await.unwrap();
+        mailbox.flush(Some(&*session)).await.unwrap();
         let prompts = fake.seen("prompt");
         assert_eq!(
             prompts.len(),
@@ -2430,7 +2638,7 @@ mod tests {
         let (mailbox, fake, session, _dir) = box_and_session("inbox-incident").await;
         streaming(&fake, &session).await;
         let (_, id, notes) = mailbox
-            .deliver(&owner("while busy", None), Some(&*session), false)
+            .deliver(&owner("while busy", None), Some(&*session))
             .await
             .unwrap();
         let id = id.unwrap();
@@ -2440,12 +2648,12 @@ mod tests {
         for _ in 0..7 {
             age(&mailbox, 60 * 60 * 1000).await;
             session.refresh().await.unwrap();
-            let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+            let notes = mailbox.flush(Some(&*session)).await.unwrap();
             assert!(notes.is_empty(), "{notes:?}");
             assert_eq!(mailbox.receipt(None, id).await.state, ReceiptState::Sent);
         }
         assert!(fake.boundary().is_some());
-        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        let notes = mailbox.flush(Some(&*session)).await.unwrap();
         assert!(
             matches!(notes.as_slice(), [Note::Confirmed { .. }]),
             "{notes:?}"
@@ -2465,6 +2673,10 @@ mod tests {
     async fn a_message_waits_out_a_dialog_and_then_steers_the_turn() {
         let (mailbox, fake, session, _dir) = box_and_session("inbox-dialog").await;
         streaming(&fake, &session).await;
+        mailbox
+            .deliver(&owner("before the dialog", None), Some(&*session))
+            .await
+            .unwrap();
         fake.push(
             serde_json::json!({"type": "extension_ui_request", "id": "approval-1",
             "method": "select", "title": "Approve this fake write?",
@@ -2472,12 +2684,12 @@ mod tests {
         );
         fake.wait_for(&session, |s| !s.dialogs.is_empty()).await;
         let (_, id, notes) = mailbox
-            .deliver(&owner("meanwhile", None), Some(&*session), false)
+            .deliver(&owner("meanwhile", None), Some(&*session))
             .await
             .unwrap();
         assert!(notes.is_empty(), "{notes:?}");
         let written = || ["steer", "follow_up", "prompt"].map(|k| fake.seen(k).len());
-        assert_eq!(written(), [0, 0, 0]);
+        assert_eq!(written(), [1, 0, 0]);
         assert_eq!(
             mailbox.receipt(None, id.unwrap()).await.state,
             ReceiptState::Waiting
@@ -2488,11 +2700,11 @@ mod tests {
         );
         fake.wait_for(&session, |s| s.dialogs.is_empty()).await;
         session.refresh().await.unwrap();
-        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        let notes = mailbox.flush(Some(&*session)).await.unwrap();
         assert!(matches!(notes.as_slice(), [Note::Sent { .. }]), "{notes:?}");
-        assert_eq!(written(), [1, 0, 0]);
+        assert_eq!(written(), [2, 0, 0]);
         assert!(
-            fake.seen("steer")[0]["message"]
+            fake.seen("steer")[1]["message"]
                 .as_str()
                 .unwrap()
                 .contains("from owner\nmeanwhile")
@@ -2504,10 +2716,7 @@ mod tests {
     #[tokio::test]
     async fn rollover_does_not_write_after_a_background_wait_resumes() {
         let (mailbox, fake, session, _dir) = box_and_session("inbox-rollover-race").await;
-        let limits = Limits {
-            unpinned: true,
-            quota_blocked: false,
-        };
+        let limits = Limits { unpinned: true };
         std::fs::File::create(fake.file())
             .unwrap()
             .set_len(transcript::LEAD_ROLLOVER_BYTES)
@@ -2558,10 +2767,11 @@ mod tests {
         });
         fake.push(serde_json::json!({"type": "agent_end", "isTerminal": false,
             "yielded": true, "awaitingAsyncWork": true}));
-        fake.wait_for(&session, |s| s.fresh && s.status == Status::Working)
+        // Streaming and awaiting both report Working; wait for the actual yield.
+        fake.wait_for(&session, |s| s.activity == Activity::Awaiting)
             .await;
         mailbox
-            .deliver(&owner("first", None), Some(&*session), false)
+            .deliver(&owner("first", None), Some(&*session))
             .await
             .unwrap();
         assert!(
@@ -2571,7 +2781,7 @@ mod tests {
                 .contains("first")
         );
         assert_eq!(fake.seen("steer").len(), 0);
-        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        let notes = mailbox.flush(Some(&*session)).await.unwrap();
         assert!(
             matches!(notes.as_slice(), [Note::Confirmed { .. }]),
             "{notes:?}"
@@ -2579,7 +2789,7 @@ mod tests {
         // The background work's result starts a run of its own.
         streaming(&fake, &session).await;
         mailbox
-            .deliver(&owner("second", None), Some(&*session), false)
+            .deliver(&owner("second", None), Some(&*session))
             .await
             .unwrap();
         assert!(
@@ -2609,7 +2819,7 @@ mod tests {
         fake.wait_for(&session, |s| s.fresh && s.status == Status::Idle)
             .await;
         let (_, _, notes) = mailbox
-            .deliver(&owner("after the interrupt", None), Some(&*session), false)
+            .deliver(&owner("after the interrupt", None), Some(&*session))
             .await
             .unwrap();
         assert!(matches!(notes.as_slice(), [Note::Sent { .. }]), "{notes:?}");
@@ -2627,8 +2837,8 @@ mod tests {
         assert_eq!(session.snapshot().status, Status::Idle);
     }
 
-    /// Messages that wait behind an unconfirmed steer go together in the next one, in arrival order,
-    /// each under its sender; every batch is confirmed exactly once by its own entry.
+    /// An unconfirmed steer doesn't hold the next batch. Pending rows and the new arrival
+    /// still go in order, and each boundary confirms only the batch OMP actually took.
     #[tokio::test]
     async fn waiting_messages_steer_in_order_and_each_is_confirmed_once() {
         let (mailbox, fake, session, _dir) = box_and_session("inbox-steer-order").await;
@@ -2639,52 +2849,163 @@ mod tests {
             owner: false,
             ..owner(text, None)
         };
-        let mut ids = Vec::new();
-        for m in [owner("one", None), owner("two", None), lane("three")] {
-            let (_, id, _) = mailbox.deliver(&m, Some(&*session), false).await.unwrap();
-            ids.push(id.unwrap());
-        }
-        assert_eq!(fake.seen("steer").len(), 1, "the rest wait for its entry");
-        let mut confirmed = 0;
-        for _ in 0..2 {
-            assert!(fake.boundary().is_some());
-            let notes = mailbox.flush(Some(&*session), false).await.unwrap();
-            confirmed += notes
-                .iter()
-                .filter(|n| matches!(n, Note::Confirmed { .. }))
-                .count();
-        }
+        let (_, first, _) = mailbox
+            .deliver(&owner("one", None), Some(&*session))
+            .await
+            .unwrap();
+        let (_, second, _) = mailbox
+            .deliver(&owner("two", Some("two")), Some(&*session))
+            .await
+            .unwrap();
+        let (_, third) = mailbox.admit(&lane("three")).await.unwrap();
+        let (_, fourth) = mailbox.admit(&owner("four", None)).await.unwrap();
+        let notes = mailbox.flush(Some(&*session)).await.unwrap();
+        assert!(matches!(notes.as_slice(), [Note::Sent { .. }]), "{notes:?}");
+        let (again, stored, notes) = mailbox
+            .deliver(&owner("two", Some("two")), Some(&*session))
+            .await
+            .unwrap();
+        assert_eq!((again.state, stored), (ReceiptState::Sent, None));
+        assert!(notes.is_empty());
         let steers: Vec<String> = fake
             .seen("steer")
             .iter()
             .map(|s| s["message"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(steers.len(), 2, "{steers:?}");
+        assert_eq!(steers.len(), 3, "{steers:?}");
         assert!(steers[0].ends_with("from owner\none"), "{steers:?}");
-        let second = &steers[1];
-        assert!(
-            second.contains("2 messages queued during your turn, oldest first:"),
-            "{second}"
-        );
-        let at = |part: &str| second.find(part).unwrap_or_else(|| panic!("{part}"));
-        assert!(at("(1) owner, ") < at("\ntwo") && at("\ntwo") < at("(2) lane ci, "));
-        assert!(second.ends_with("\nthree"), "{second}");
-        assert_ne!(delivery_id(&steers[0]), delivery_id(second));
-        assert_eq!(confirmed, 2);
-        assert!(
-            mailbox
-                .flush(Some(&*session), false)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        for id in ids {
-            assert_eq!(
-                mailbox.receipt(None, id).await.state,
-                ReceiptState::Delivered
+        assert!(steers[1].ends_with("from owner\ntwo"), "{steers:?}");
+        let batch = &steers[2];
+        assert!(batch.contains("2 messages queued during your turn, oldest first:"));
+        let at = |part: &str| batch.find(part).unwrap_or_else(|| panic!("{part}"));
+        assert!(at("(1) lane ci, ") < at("\nthree") && at("\nthree") < at("(2) owner, "));
+        assert!(batch.ends_with("\nfour"), "{batch}");
+        let ids = [first, second, third, fourth].map(Option::unwrap);
+        past_confirm(&mailbox).await;
+        for (i, steer) in steers.iter().enumerate() {
+            assert_eq!(fake.boundary().as_ref(), Some(steer));
+            let notes = mailbox.flush(Some(&*session)).await.unwrap();
+            assert!(
+                matches!(notes.as_slice(), [Note::Confirmed { .. }]),
+                "{notes:?}"
             );
+            for (j, id) in ids.iter().enumerate() {
+                let receipt = mailbox.receipt(None, *id).await;
+                let index = j.min(2);
+                assert_eq!(receipt.delivery_id.as_deref(), delivery_id(&steers[index]));
+                let expected = if index <= i {
+                    ReceiptState::Delivered
+                } else {
+                    ReceiptState::Sent
+                };
+                assert_eq!(receipt.state, expected);
+            }
         }
-        assert_eq!(fake.seen("steer").len(), 2);
+        assert!(mailbox.flush(Some(&*session)).await.unwrap().is_empty());
+        assert_eq!(fake.seen("steer").len(), 3);
+    }
+
+    /// A missing wake must neither prevent a live owner steer nor hide the steer's receipt.
+    /// Only when the session becomes idle is the original wake genuinely in doubt.
+    #[tokio::test]
+    async fn a_missing_wake_does_not_hold_a_busy_turn_or_mask_a_later_receipt() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-missing-wake").await;
+        fake.set(|s| s.answer_prompts = false);
+        let original = owner("original", None);
+        let (first, ()) = tokio::join!(mailbox.deliver(&original, Some(&*session)), async {
+            let prompt = fake.wait_seen("prompt", 1).await;
+            fake.push(serde_json::json!({
+                "type": "response", "command": "prompt", "id": prompt["id"],
+                "success": true, "data": {}
+            }));
+            streaming(&fake, &session).await;
+        });
+        let first = first.unwrap().1.unwrap();
+        past_confirm(&mailbox).await;
+        // Only the owner is eligible; an urgent automatic notification stays pending.
+        let (_, held) = mailbox.admit(&automatic("held", true)).await.unwrap();
+        hit_quota(&fake, &session).await;
+        let req = owner("correction", Some("live"));
+        let (_, second, notes) = mailbox
+            .deliver_as(&req, Some(&*session), Limits::default(), true)
+            .await
+            .unwrap();
+        let second = second.unwrap();
+        assert!(matches!(notes.as_slice(), [Note::Sent { .. }]), "{notes:?}");
+        let steer = fake.boundary().unwrap();
+        assert!(steer.ends_with("from owner\ncorrection"));
+        assert_eq!(delivery_id(&steer), Some(wake_id(LEAD, "live").as_str()));
+        let notes = mailbox.flush(Some(&*session)).await.unwrap();
+        assert!(
+            matches!(notes.as_slice(), [Note::Confirmed { .. }]),
+            "{notes:?}"
+        );
+        assert_eq!(mailbox.receipt(None, first).await.state, ReceiptState::Sent);
+        assert_eq!(
+            mailbox.receipt(None, second).await.state,
+            ReceiptState::Delivered
+        );
+        fake.set(|s| {
+            s.streaming = false;
+            s.answer_prompts = true;
+        });
+        fake.push(serde_json::json!({"type":"agent_end","isTerminal":true}));
+        fake.wait_for(&session, |s| s.status == Status::Idle).await;
+        let notes = mailbox.flush(Some(&*session)).await.unwrap();
+        assert!(matches!(
+            notes.as_slice(),
+            [Note::InDoubt { rows, notify: true, .. }] if rows.len() == 1 && rows[0].id == first
+        ));
+        assert!(mailbox.flush(Some(&*session)).await.unwrap().is_empty());
+        assert_eq!(
+            mailbox.receipt(None, first).await.state,
+            ReceiptState::InDoubt
+        );
+        assert_eq!(
+            mailbox.receipt(None, held.unwrap()).await.state,
+            ReceiptState::Waiting
+        );
+        assert_eq!(fake.seen("prompt").len(), 1);
+        assert_eq!(fake.seen("steer").len(), 1);
+    }
+
+    /// Once a dead process's complete transcript proves both steers absent, the first
+    /// replay is an idle prompt. Its retry timestamp must not let the second jump it.
+    #[tokio::test]
+    async fn replayed_steers_wait_for_the_first_idle_prompt_in_original_order() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-replay-order").await;
+        streaming(&fake, &session).await;
+        for text in ["first", "second"] {
+            mailbox
+                .deliver(&owner(text, None), Some(&*session))
+                .await
+                .unwrap();
+        }
+        let steers = fake.seen("steer");
+        assert_eq!(steers.len(), 2);
+        past_confirm(&mailbox).await;
+        fake.exit();
+        fake.wait_for(&session, |s| s.stop.is_some()).await;
+        let (next, after) = resumed(&fake, "h2", false).await;
+        mailbox.flush(Some(&*after)).await.unwrap();
+        next.wait_for(&after, |s| {
+            s.status == Status::Idle && s.turn_ended_ms.is_some()
+        })
+        .await;
+        assert!(mailbox.flush(Some(&*after)).await.unwrap().is_empty());
+        let prompts = next.seen("prompt");
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0]["message"], steers[0]["message"]);
+        let entry = serde_json::json!({
+            "type": "message", "message": {"role": "user", "content": prompts[0]["message"]}
+        });
+        transcript(&next, &format!("{entry}\n"));
+        next.set(|s| s.write_entries = true);
+        mailbox.flush(Some(&*after)).await.unwrap();
+        assert_eq!(next.seen("prompt")[1]["message"], steers[1]["message"]);
+        mailbox.flush(Some(&*after)).await.unwrap();
+        assert!(mailbox.list().await.unwrap().is_empty());
+        assert_eq!(next.seen("prompt").len(), 2);
     }
 
     /// A lost steer acknowledgement plus an incomplete transcript proves neither delivery nor
@@ -2698,7 +3019,7 @@ mod tests {
             let (mailbox, session) = (mailbox.clone(), Arc::clone(&session));
             tokio::spawn(async move {
                 mailbox
-                    .deliver(&owner("lost", None), Some(&*session), false)
+                    .deliver(&owner("lost", None), Some(&*session))
                     .await
                     .unwrap()
             })
@@ -2711,7 +3032,7 @@ mod tests {
         assert_eq!(mailbox.receipt(None, id).await.state, ReceiptState::Sent);
         transcript(&fake, "{\"type\":\"message\",\"message\":");
         let (next, resumed) = resumed(&fake, "h2", false).await;
-        let notes = mailbox.flush(Some(&*resumed), false).await.unwrap();
+        let notes = mailbox.flush(Some(&*resumed)).await.unwrap();
         assert!(
             matches!(notes.as_slice(), [Note::InDoubt { .. }]),
             "{notes:?}"
@@ -2745,15 +3066,12 @@ mod tests {
         fake.set(|s| s.write_entries = false);
         transcript(&fake, "");
         mailbox.admit(&owner("missing", None)).await.unwrap();
-        mailbox.flush(Some(&*session), false).await.unwrap();
+        mailbox.flush(Some(&*session)).await.unwrap();
         let original = fake.seen("prompt").pop().unwrap()["message"].clone();
         fake.exit();
         fake.wait_for(&session, |s| s.stop.is_some()).await;
         let (next, after) = resumed(&fake, "h2", true).await;
-        let limits = Limits {
-            unpinned: true,
-            quota_blocked: false,
-        };
+        let limits = Limits { unpinned: true };
         let reads = next.seen("get_state").len();
         next.set(|s| s.hold_states = true);
         let (notes, ()) = tokio::join!(mailbox.flush_with(Some(&*after), limits), async {
@@ -2780,7 +3098,7 @@ mod tests {
     async fn a_batch_outside_the_newest_8_mib_is_confirmed_not_resent() {
         let (mailbox, fake, session, _dir) = box_and_session("inbox-old-entry").await;
         mailbox.admit(&owner("early", None)).await.unwrap();
-        mailbox.flush(Some(&*session), false).await.unwrap();
+        mailbox.flush(Some(&*session)).await.unwrap();
         session.close(false).await.unwrap();
         let filler = serde_json::json!({"type": "message", "message": {"role": "assistant", "content": [{"type": "text", "text": "x".repeat(64 * 1024)}]}}).to_string();
         let mut more = String::new();
@@ -2794,7 +3112,7 @@ mod tests {
             .unwrap();
         std::io::Write::write_all(&mut file, more.as_bytes()).unwrap();
         let (next, after) = resumed(&fake, "h2", true).await;
-        let notes = mailbox.flush(Some(&*after), false).await.unwrap();
+        let notes = mailbox.flush(Some(&*after)).await.unwrap();
         assert!(
             matches!(notes.as_slice(), [Note::Confirmed { .. }]),
             "{notes:?}"
@@ -2811,7 +3129,7 @@ mod tests {
             fake.set(|s| s.write_entries = false);
             transcript(&fake, "");
             mailbox.admit(&owner("maybe", None)).await.unwrap();
-            mailbox.flush(Some(&*session), false).await.unwrap();
+            mailbox.flush(Some(&*session)).await.unwrap();
             session.close(false).await.unwrap();
             if case == "partial" {
                 transcript(
@@ -2823,7 +3141,7 @@ mod tests {
                 std::fs::create_dir(fake.file()).unwrap();
             }
             let (next, after) = resumed(&fake, "h2", true).await;
-            let notes = mailbox.flush(Some(&*after), false).await.unwrap();
+            let notes = mailbox.flush(Some(&*after)).await.unwrap();
             assert!(
                 matches!(notes.as_slice(), [Note::InDoubt { notify: true, .. }]),
                 "{case}: {notes:?}"
@@ -2834,7 +3152,7 @@ mod tests {
                 "in_doubt",
                 "{case}"
             );
-            mailbox.flush(Some(&*after), false).await.unwrap();
+            mailbox.flush(Some(&*after)).await.unwrap();
             assert_eq!(next.seen("prompt").len(), 0, "{case}: still not resent");
         }
     }
@@ -2867,19 +3185,19 @@ mod tests {
         transcript(&fake, "");
         let (_, id) = mailbox.admit(&handed_on("lost?")).await.unwrap();
         let id = id.unwrap();
-        mailbox.flush(Some(&*session), false).await.unwrap();
+        mailbox.flush(Some(&*session)).await.unwrap();
         fake.wait_for(&session, |s| {
             s.turn_started_ms.is_none() && s.status == Status::Idle
         })
         .await;
         past_confirm(&mailbox).await;
-        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        let notes = mailbox.flush(Some(&*session)).await.unwrap();
         assert!(
             matches!(notes.as_slice(), [Note::InDoubt { notify: true, .. }]),
             "{notes:?}"
         );
         assert_eq!(mailbox.receipt(None, id).await.state, ReceiptState::InDoubt);
-        mailbox.flush(Some(&*session), false).await.unwrap();
+        mailbox.flush(Some(&*session)).await.unwrap();
         assert_eq!(
             fake.seen("prompt").len(),
             1,
@@ -2895,7 +3213,7 @@ mod tests {
         fake.set(|s| s.write_entries = false);
         transcript(&fake, "");
         mailbox.admit(&handed_on("twice at most")).await.unwrap();
-        mailbox.flush(Some(&*session), false).await.unwrap();
+        mailbox.flush(Some(&*session)).await.unwrap();
         fake.wait_for(&session, |s| {
             s.turn_started_ms.is_none() && s.status == Status::Idle
         })
@@ -2905,7 +3223,7 @@ mod tests {
         retry.set(|s| s.answer_prompts = false);
         let flushing = {
             let (mailbox, session) = (mailbox.clone(), Arc::clone(&retry_session));
-            tokio::spawn(async move { mailbox.flush(Some(&*session), false).await })
+            tokio::spawn(async move { mailbox.flush(Some(&*session)).await })
         };
         retry.wait_seen("prompt", 1).await;
         flushing.abort();
@@ -2919,7 +3237,7 @@ mod tests {
         );
         retry.exit();
         let (next, after) = resumed(&fake, "h3", true).await;
-        let notes = mailbox.flush(Some(&*after), false).await.unwrap();
+        let notes = mailbox.flush(Some(&*after)).await.unwrap();
         assert!(
             matches!(notes.as_slice(), [Note::InDoubt { .. }]),
             "{notes:?}"
@@ -2943,7 +3261,7 @@ mod tests {
         let (_, id) = mailbox.admit(&handed_on("answer lost")).await.unwrap();
         let flushing = {
             let (mailbox, session) = (mailbox.clone(), Arc::clone(&session));
-            tokio::spawn(async move { mailbox.flush(Some(&*session), false).await })
+            tokio::spawn(async move { mailbox.flush(Some(&*session)).await })
         };
         fake.wait_seen("prompt", 1).await;
         fake.exit();
@@ -2952,31 +3270,377 @@ mod tests {
         let receipt = mailbox.receipt(None, id.unwrap()).await;
         assert_eq!(receipt.state, ReceiptState::Sent);
         let (next, after) = resumed(&fake, "h2", true).await;
-        let notes = mailbox.flush(Some(&*after), false).await.unwrap();
+        let notes = mailbox.flush(Some(&*after)).await.unwrap();
         assert!(matches!(notes.as_slice(), [Note::Sent { .. }]), "{notes:?}");
         assert_eq!(next.seen("prompt").len(), 1, "resent once");
-        let notes = mailbox.flush(Some(&*after), false).await.unwrap();
+        let notes = mailbox.flush(Some(&*after)).await.unwrap();
         assert!(
             matches!(notes.as_slice(), [Note::Confirmed { .. }]),
             "{notes:?}"
         );
     }
 
+    async fn hit_quota(fake: &Fake, session: &Session) {
+        fake.push(serde_json::json!({
+            "type": "prompt_result", "id": "limited", "status": "error",
+            "agentInvoked": true, "sessionSettled": true,
+            "error": {"code": "usage_limit", "message": "Usage limit reached"}
+        }));
+        fake.wait_for(session, |s| s.fresh && s.quota_blocked.is_some())
+            .await;
+    }
+
+    #[tokio::test]
+    async fn scheduled_reset_wakes_only_the_resumed_chat_once_through_quota() {
+        let (mailbox, fake, session, _dir) = box_and_session("reset-resume").await;
+        let target = Continuation::chat(fake.session_id(), fake.file().display().to_string());
+        let message = target.message("0123456789abcdef").unwrap();
+        session.close(false).await.unwrap();
+        let (_, ordinary) = mailbox.admit(&automatic("event:42", true)).await.unwrap();
+        mailbox.admit(&message).await.unwrap();
+
+        let (next, live) = resumed(&fake, "h2", true).await;
+        hit_quota(&next, &live).await;
+        // A supervisor recovery can repeat dispatch either side of the first write.
+        mailbox.deliver(&message, Some(&*live)).await.unwrap();
+        mailbox.deliver(&message, Some(&*live)).await.unwrap();
+        let prompts = next.seen("prompt");
+        assert_eq!(prompts.len(), 1);
+        let text = prompts[0]["message"].as_str().unwrap();
+        assert!(text.contains("from cataly\n[scheduled reset confirmed]"));
+        assert!(!text.contains("event:42"));
+        assert_eq!(
+            mailbox.receipt(None, ordinary.unwrap()).await.state,
+            ReceiptState::Waiting
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduled_reset_is_invisible_to_legacy_readers_pending_and_sent() {
+        let (mailbox, fake, session, dir) = box_and_session("reset-rollback").await;
+        let target = Continuation::chat(fake.session_id(), fake.file().display().to_string());
+        let reset = target.message("0123456789abcdef").unwrap();
+        let later = owner("later owner input", Some("later"));
+        mailbox.admit(&reset).await.unwrap();
+        mailbox.admit(&later).await.unwrap();
+
+        // 0.2.32 knows both ordinary and managed mail, but not session bindings.
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        let legacy = || {
+            db.prepare(
+                "SELECT text FROM inbox WHERE target IN ('lead', 'workflow:lead') AND state = 'pending' \
+                 UNION ALL SELECT text FROM deliveries WHERE target IN ('lead', 'workflow:lead') \
+                 AND state = 'sent'",
+            )?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        };
+        assert_eq!(legacy().unwrap(), ["later owner input"]);
+        mailbox.flush(Some(&*session)).await.unwrap();
+        assert_eq!(legacy().unwrap(), ["later owner input"]);
+        let (receipt, stored) = mailbox.admit(&reset).await.unwrap();
+        assert_eq!((receipt.state, stored), (ReceiptState::Sent, None));
+        assert!(mailbox.unconfirmed().await);
+        session.close(false).await.unwrap();
+        let (next, live) = resumed(&fake, "h2", true).await;
+        mailbox.flush(Some(&*live)).await.unwrap();
+        let (receipt, stored, _) = mailbox.deliver(&reset, Some(&*live)).await.unwrap();
+        assert_eq!((receipt.state, stored), (ReceiptState::Delivered, None));
+
+        for (process, message) in [(&fake, &reset), (&next, &later)] {
+            let prompts = process.seen("prompt");
+            assert_eq!(prompts.len(), 1);
+            let text = prompts[0]["message"].as_str().unwrap();
+            assert_eq!(text.split_once('\n').unwrap().1, message.text);
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_reset_wakes_a_quiet_prefix_without_joining_an_owner_batch() {
+        let (mailbox, fake, session, _dir) = box_and_session("reset-ordered").await;
+        let target = Continuation::chat(fake.session_id(), fake.file().display().to_string());
+        let reset = target.message("0123456789abcdef").unwrap();
+        let note = automatic("event:42", false);
+        streaming(&fake, &session).await;
+        mailbox.admit(&note).await.unwrap();
+        mailbox.deliver(&reset, Some(&*session)).await.unwrap();
+        let later = owner("unrelated", Some("later"));
+        mailbox.deliver(&later, Some(&*session)).await.unwrap();
+        mailbox.flush(Some(&*session)).await.unwrap();
+        for message in [note, reset, later] {
+            let text = fake.boundary().unwrap();
+            assert_eq!(text.split_once('\n').unwrap().1, message.text);
+        }
+        assert!(fake.boundary().is_none());
+    }
+
+    #[tokio::test]
+    async fn scheduled_reset_does_not_follow_a_chat_id_to_another_file() {
+        let (mailbox, fake, session, _dir) = box_and_session("reset-stale").await;
+        let target = Continuation::chat(fake.session_id(), fake.file().display().to_string());
+        let message = target.message("0123456789abcdef").unwrap();
+        let (_, id) = mailbox.admit(&message).await.unwrap();
+        session.close(false).await.unwrap();
+
+        let fresh = Fake::start();
+        let (live, _) = fresh.bind(spec("h2", None)).await.unwrap();
+        mailbox.admit(&owner("independent", None)).await.unwrap();
+        mailbox.flush(Some(&*live)).await.unwrap();
+        let prompts = fresh.seen("prompt");
+        assert_eq!(prompts.len(), 1);
+        let text = prompts[0]["message"].as_str().unwrap();
+        assert!(text.ends_with("from owner\nindependent"));
+        assert!(!text.contains("[scheduled reset confirmed]"));
+        assert_eq!(
+            mailbox.receipt(message.request_id, id.unwrap()).await.state,
+            ReceiptState::Failed
+        );
+    }
+
+    #[tokio::test]
+    async fn a_quota_blocked_lane_keeps_automatic_work_out_of_the_owners_next_turn() {
+        let (mut mailbox, fake, session, _dir) = box_and_session("lane-quota").await;
+        mailbox.target = "review".into();
+        hit_quota(&fake, &session).await;
+        let (_, id, _) = mailbox
+            .deliver(&automatic("event:later", true), Some(&*session))
+            .await
+            .unwrap();
+        mailbox.flush(Some(&*session)).await.unwrap();
+        assert_eq!(fake.seen("prompt").len(), 0);
+        mailbox
+            .deliver(&owner("resume", None), Some(&*session))
+            .await
+            .unwrap();
+        let prompt = fake.seen("prompt");
+        assert_eq!(prompt.len(), 1);
+        assert!(
+            prompt[0]["message"]
+                .as_str()
+                .unwrap()
+                .ends_with("from owner\nresume")
+        );
+        assert_eq!(
+            mailbox.receipt(None, id.unwrap()).await.state,
+            ReceiptState::Waiting
+        );
+    }
+
     /// Writes what may go now, then lets that batch go in doubt (its turn over, its 30 s past):
     /// what the flush that found it reported.
-    async fn written_then_in_doubt(
-        mailbox: &Mailbox,
-        fake: &Fake,
-        session: &Session,
-        quota_blocked: bool,
-    ) -> Vec<Note> {
-        mailbox.flush(Some(session), quota_blocked).await.unwrap();
+    async fn written_then_in_doubt(mailbox: &Mailbox, fake: &Fake, session: &Session) -> Vec<Note> {
+        mailbox.flush(Some(session)).await.unwrap();
         fake.wait_for(session, |s| {
             s.turn_started_ms.is_none() && s.status == Status::Idle
         })
         .await;
         past_confirm(mailbox).await;
-        mailbox.flush(Some(session), quota_blocked).await.unwrap()
+        mailbox.flush(Some(session)).await.unwrap()
+    }
+
+    fn automatic(identity: &str, urgent: bool) -> Message {
+        Message {
+            sender: HUB_SENDER.into(),
+            text: format!("notification {identity}"),
+            urgent,
+            owner: false,
+            identity: Some(identity.into()),
+            request_id: None,
+        }
+    }
+
+    /// OMP accepts the prompt, then rejects it before invoking an agent or creating a transcript.
+    async fn reject_wake(mailbox: &Mailbox, fake: &Fake, session: &Session) {
+        fake.set(|s| s.answer_prompts = false);
+        let next = fake.seen("prompt").len() + 1;
+        let (notes, prompt) = tokio::join!(mailbox.flush(Some(session)), async {
+            let prompt = fake.wait_seen("prompt", next).await;
+            fake.push(serde_json::json!({
+                "type": "response", "command": "prompt", "id": prompt["id"],
+                "success": true, "data": {}
+            }));
+            prompt
+        });
+        assert!(matches!(notes.unwrap().as_slice(), [Note::Sent { .. }]));
+        fake.set(|s| s.answer_prompts = true);
+        fake.push(serde_json::json!({
+            "type": "prompt_result", "id": prompt["id"], "status": "error",
+            "agentInvoked": false, "sessionSettled": true,
+            "error": {"message": "cannot start", "retryable": false}
+        }));
+        fake.wait_for(session, |s| {
+            s.wake_refusal.is_some() && s.status == Status::Idle && s.fresh
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn refused_automatic_wake_waits_quietly_for_independent_input() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-auto-refused").await;
+        for note in [
+            automatic("event:42", true),
+            automatic("latest:owner.digest:owner", false),
+            automatic(IN_DOUBT_NOTICE, false),
+        ] {
+            mailbox.admit(&note).await.unwrap();
+        }
+        reject_wake(&mailbox, &fake, &session).await;
+        for _ in 0..2 {
+            let notes = mailbox.flush(Some(&*session)).await.unwrap();
+            assert!(notes.is_empty(), "{notes:?}");
+            assert!(!mailbox.waking_pending().await);
+            assert!(!mailbox.unconfirmed().await);
+        }
+        assert_eq!(fake.seen("prompt").len(), 1);
+        let open = mailbox.list().await.unwrap();
+        assert_eq!(open.len(), 3);
+        assert!(open.iter().all(|(listed, row)| {
+            listed.state == "pending" && !listed.wakes && row.delivery_id.is_none()
+        }));
+
+        mailbox.admit(&owner("next", None)).await.unwrap();
+        mailbox.flush(Some(&*session)).await.unwrap();
+        let prompts = fake.seen("prompt");
+        let next = prompts[1]["message"].as_str().unwrap();
+        assert_ne!(
+            delivery_id(next),
+            delivery_id(prompts[0]["message"].as_str().unwrap())
+        );
+        for (_, row) in &open {
+            assert!(next.contains(&row.text));
+            assert_eq!(
+                mailbox.receipt(None, row.id).await.state,
+                ReceiptState::Sent
+            );
+        }
+        let notes = mailbox.flush(Some(&*session)).await.unwrap();
+        assert!(matches!(notes.as_slice(), [Note::Confirmed { .. }]));
+        assert!(mailbox.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refused_doubt_alarm_keeps_its_original_cooldown() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-refused-alarm").await;
+        fake.set(|s| s.write_entries = false);
+        transcript(&fake, "");
+        mailbox.admit(&owner("first lost", None)).await.unwrap();
+        written_then_in_doubt(&mailbox, &fake, &session).await;
+        assert_eq!(mailbox.notify_in_doubt(false).await.unwrap(), Told::Alarmed);
+        reject_wake(&mailbox, &fake, &session).await;
+        age(&mailbox, ALARM_EVERY_MS / 2).await;
+        mailbox.flush(Some(&*session)).await.unwrap();
+        assert!(!mailbox.waking_pending().await);
+
+        // Quota lets the next owner message through alone. Updating the deferred notice
+        // must neither raise another alarm nor move the start of its cooldown.
+        mailbox.admit(&owner("second lost", None)).await.unwrap();
+        hit_quota(&fake, &session).await;
+        written_then_in_doubt(&mailbox, &fake, &session).await;
+        assert_eq!(mailbox.notify_in_doubt(false).await.unwrap(), Told::Noted);
+        assert_eq!(mailbox.notify_in_doubt(false).await.unwrap(), Told::Covered);
+        assert!(!mailbox.waking_pending().await);
+        age(&mailbox, ALARM_EVERY_MS / 2).await;
+        assert_eq!(mailbox.notify_in_doubt(false).await.unwrap(), Told::Alarmed);
+    }
+
+    #[tokio::test]
+    async fn refused_automatic_wake_with_a_transcript_entry_is_delivered() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-auto-entry").await;
+        let (_, id) = mailbox.admit(&automatic("event:1", true)).await.unwrap();
+        reject_wake(&mailbox, &fake, &session).await;
+        let entry = serde_json::json!({"type": "message", "message": {
+            "role": "user", "content": [{"type": "text", "text": fake.seen("prompt")[0]["message"]}]
+        }});
+        transcript(&fake, &format!("{entry}\n"));
+        let notes = mailbox.flush(Some(&*session)).await.unwrap();
+        assert!(matches!(notes.as_slice(), [Note::Confirmed { .. }]));
+        assert_eq!(
+            mailbox.receipt(None, id.unwrap()).await.state,
+            ReceiptState::Delivered
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_quiet_prefix_does_not_repeat_ahead_of_urgent_work() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-quiet-prefix").await;
+        let mut quiet = automatic("event:1", false);
+        quiet.text = "a".repeat(140 * 1024);
+        mailbox.admit(&quiet).await.unwrap();
+        let wake = owner(&"b".repeat(140 * 1024), None);
+        mailbox.admit(&wake).await.unwrap();
+        reject_wake(&mailbox, &fake, &session).await;
+        let notes = mailbox.flush(Some(&*session)).await.unwrap();
+        assert!(matches!(
+            notes.as_slice(),
+            [Note::Failed { rows: 1, .. }, Note::Sent { .. }]
+        ));
+        assert!(
+            fake.seen("prompt")[1]["message"]
+                .as_str()
+                .unwrap()
+                .ends_with(&wake.text)
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_mixed_or_untrusted_batches_keep_normal_confirmation() {
+        for other in [
+            owner("owner input", None),
+            Message {
+                owner: true,
+                ..automatic("event:2", true)
+            },
+            Message {
+                sender: "other".into(),
+                ..automatic("event:2", true)
+            },
+            automatic("event:01", true),
+            automatic("event:+1", true),
+            automatic("event:0", true),
+            automatic("event:9223372036854775808", true),
+            automatic("latest:owner.digest:other", true),
+        ] {
+            let (mailbox, fake, session, _dir) = box_and_session("inbox-auto-mixed").await;
+            mailbox.admit(&automatic("event:1", true)).await.unwrap();
+            mailbox.admit(&other).await.unwrap();
+            reject_wake(&mailbox, &fake, &session).await;
+            mailbox.flush(Some(&*session)).await.unwrap();
+            assert!(mailbox.unconfirmed().await, "{other:?}");
+            past_confirm(&mailbox).await;
+            let notes = mailbox.flush(Some(&*session)).await.unwrap();
+            assert!(
+                matches!(notes.as_slice(), [Note::InDoubt { notify: true, .. }]),
+                "{other:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn uncertain_automatic_wake_does_not_raise_or_spend_the_owner_alarm() {
+        let (mailbox, fake, session, _dir) = box_and_session("inbox-auto-uncertain").await;
+        fake.set(|s| s.write_entries = false);
+        transcript(&fake, "");
+        let (_, id) = mailbox.admit(&automatic("event:1", true)).await.unwrap();
+        let notes = written_then_in_doubt(&mailbox, &fake, &session).await;
+        assert!(matches!(
+            notes.as_slice(),
+            [Note::InDoubt { notify: false, .. }]
+        ));
+        assert_eq!(
+            mailbox.receipt(None, id.unwrap()).await.state,
+            ReceiptState::InDoubt
+        );
+        mailbox.admit(&owner("owner input", None)).await.unwrap();
+        let notes = written_then_in_doubt(&mailbox, &fake, &session).await;
+        assert!(matches!(
+            notes.as_slice(),
+            [Note::InDoubt { notify: true, .. }]
+        ));
+        assert_eq!(mailbox.notify_in_doubt(false).await.unwrap(), Told::Alarmed);
+        assert_eq!(mailbox.in_doubt_count().await.unwrap(), 2);
+        let prompts = fake.seen("prompt");
+        assert_eq!(prompts.len(), 2);
+        assert!(!prompts[1]["message"].as_str().unwrap().contains("event:1"));
     }
 
     /// The lead's open notices of its entries in doubt.
@@ -2998,15 +3662,21 @@ mod tests {
         fake.set(|s| s.write_entries = false);
         transcript(&fake, "");
         mailbox.admit(&owner("first lost", None)).await.unwrap();
-        let notes = written_then_in_doubt(&mailbox, &fake, &session, false).await;
+        let notes = written_then_in_doubt(&mailbox, &fake, &session).await;
         assert!(
             matches!(notes.as_slice(), [Note::InDoubt { notify: true, .. }]),
             "{notes:?}"
         );
         assert_eq!(mailbox.notify_in_doubt(false).await.unwrap(), Told::Alarmed);
-        // Quota-blocked, the owner's next message goes while the notice waits, and goes in doubt.
+        // OMP goes idle before the prompt result. The owner's message alone goes in doubt;
+        // the quota hold remains until a successful result actually arrives.
         mailbox.admit(&owner("second lost", None)).await.unwrap();
-        let notes = written_then_in_doubt(&mailbox, &fake, &session, true).await;
+        hit_quota(&fake, &session).await;
+        fake.set(|s| {
+            s.before_reply
+                .push(serde_json::json!({"type": "session_settled"}));
+        });
+        let notes = written_then_in_doubt(&mailbox, &fake, &session).await;
         assert!(
             matches!(notes.as_slice(), [Note::InDoubt { notify: true, .. }]),
             "{notes:?}"
@@ -3025,8 +3695,14 @@ mod tests {
         }
         assert!(!notice.text.contains("cataly lead "), "{}", notice.text);
         // The notice goes with the next message, and both go in doubt: nothing follows.
+        fake.push(serde_json::json!({
+            "type":"prompt_result", "id":fake.seen("prompt")[1]["id"],
+            "agentInvoked":true, "status":"completed", "sessionSettled":true
+        }));
+        fake.wait_for(&session, |s| s.fresh && s.quota_blocked.is_none())
+            .await;
         mailbox.admit(&owner("third lost", None)).await.unwrap();
-        let notes = written_then_in_doubt(&mailbox, &fake, &session, false).await;
+        let notes = written_then_in_doubt(&mailbox, &fake, &session).await;
         assert!(
             matches!(
                 notes.as_slice(),
@@ -3040,7 +3716,7 @@ mod tests {
         let open = mailbox.list().await.unwrap();
         assert_eq!(open.len(), 4, "every entry kept: {open:?}");
         assert!(open.iter().all(|(listed, _)| listed.state == "in_doubt"));
-        mailbox.flush(Some(&*session), false).await.unwrap();
+        mailbox.flush(Some(&*session)).await.unwrap();
         assert_eq!(fake.seen("prompt").len(), 3, "nothing resent");
     }
 
@@ -3054,33 +3730,33 @@ mod tests {
         fake.set(|s| s.write_entries = false);
         transcript(&fake, "");
         mailbox.admit(&owner("lost", None)).await.unwrap();
-        written_then_in_doubt(&mailbox, &fake, &session, false).await;
+        written_then_in_doubt(&mailbox, &fake, &session).await;
         assert_eq!(mailbox.notify_in_doubt(false).await.unwrap(), Told::Alarmed);
-        let notes = written_then_in_doubt(&mailbox, &fake, &session, false).await;
+        let notes = written_then_in_doubt(&mailbox, &fake, &session).await;
         assert!(
             matches!(notes.as_slice(), [Note::InDoubt { notify: false, .. }]),
             "the notice alone: {notes:?}"
         );
         mailbox.admit(&owner("lost too", None)).await.unwrap();
-        written_then_in_doubt(&mailbox, &fake, &session, false).await;
+        written_then_in_doubt(&mailbox, &fake, &session).await;
         assert_eq!(mailbox.notify_in_doubt(false).await.unwrap(), Told::Covered);
         assert_eq!(fake.seen("prompt").len(), 3);
         // A batch reaches the lead, then the next one goes in doubt.
         fake.set(|s| s.write_entries = true);
         mailbox.admit(&owner("arrived", None)).await.unwrap();
-        mailbox.flush(Some(&*session), false).await.unwrap();
+        mailbox.flush(Some(&*session)).await.unwrap();
         fake.wait_for(&session, |s| {
             s.turn_started_ms.is_none() && s.status == Status::Idle
         })
         .await;
-        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        let notes = mailbox.flush(Some(&*session)).await.unwrap();
         assert!(
             matches!(notes.as_slice(), [Note::Confirmed { .. }]),
             "{notes:?}"
         );
         fake.set(|s| s.write_entries = false);
         mailbox.admit(&owner("lost again", None)).await.unwrap();
-        written_then_in_doubt(&mailbox, &fake, &session, false).await;
+        written_then_in_doubt(&mailbox, &fake, &session).await;
         assert_eq!(mailbox.notify_in_doubt(false).await.unwrap(), Told::Noted);
         let quiet = doubt_notices(&mailbox).await;
         let quiet = quiet.iter().find(|n| n.state == "pending").unwrap();
@@ -3093,7 +3769,7 @@ mod tests {
         // The quiet note goes with the next message and both go in doubt, after the period.
         age(&mailbox, ALARM_EVERY_MS).await;
         mailbox.admit(&owner("lost later", None)).await.unwrap();
-        written_then_in_doubt(&mailbox, &fake, &session, false).await;
+        written_then_in_doubt(&mailbox, &fake, &session).await;
         assert_eq!(mailbox.notify_in_doubt(false).await.unwrap(), Told::Alarmed);
     }
 
@@ -3108,7 +3784,7 @@ mod tests {
             let text = format!("{n:02}{}", "x".repeat(300));
             mailbox.admit(&owner(&text, None)).await.unwrap();
         }
-        written_then_in_doubt(&mailbox, &fake, &session, false).await;
+        written_then_in_doubt(&mailbox, &fake, &session).await;
         assert_eq!(mailbox.notify_in_doubt(false).await.unwrap(), Told::Alarmed);
         let [notice]: [InboxRow; 1] = doubt_notices(&mailbox).await.try_into().unwrap();
         let text = &notice.text;
@@ -3133,7 +3809,7 @@ mod tests {
         fake.set(|s| s.write_entries = false);
         transcript(&fake, "");
         mailbox.admit(&owner("IN-DOUBT", None)).await.unwrap();
-        mailbox.flush(Some(&*session), false).await.unwrap();
+        mailbox.flush(Some(&*session)).await.unwrap();
         mailbox
             .store
             .host(HostWrite::Age {
@@ -3142,9 +3818,9 @@ mod tests {
             })
             .await
             .unwrap();
-        mailbox.flush(Some(&*session), false).await.unwrap();
+        mailbox.flush(Some(&*session)).await.unwrap();
         mailbox.admit(&owner("SENT", None)).await.unwrap();
-        mailbox.flush(Some(&*session), false).await.unwrap();
+        mailbox.flush(Some(&*session)).await.unwrap();
         let sent = fake.seen("prompt").pop().unwrap()["message"].clone();
         assert_eq!(fake.seen("prompt").len(), 2);
         session.close(false).await.unwrap();
@@ -3165,24 +3841,12 @@ mod tests {
         };
         let before = states(mailbox.list().await.unwrap());
         // The failed start: no session is bound, the ended one is still the current record.
-        assert!(
-            mailbox
-                .flush(None::<&Session>, false)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            mailbox
-                .flush(Some(&*session), false)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(mailbox.flush(None::<&Session>).await.unwrap().is_empty());
+        assert!(mailbox.flush(Some(&*session)).await.unwrap().is_empty());
         assert_eq!(states(mailbox.list().await.unwrap()), before, "untouched");
         let (next, after) = resumed(&fake, "h2", true).await;
         for _ in 0..4 {
-            mailbox.flush(Some(&*after), false).await.unwrap();
+            mailbox.flush(Some(&*after)).await.unwrap();
         }
         let prompts = next.seen("prompt");
         assert_eq!(prompts.len(), 2, "{prompts:?}");
@@ -3205,7 +3869,7 @@ mod tests {
     /// while every owner message stays.
     #[tokio::test]
     async fn inbox_is_bounded_and_keeps_owner_messages() {
-        use crate::store::host::{INBOX_CAP, LATEST_PREFIX};
+        use crate::store::host::INBOX_CAP;
         let (store, _writer, _dir) = open_temp("inbox-bound");
         let mailbox = Mailbox {
             target: LEAD.into(),
@@ -3271,14 +3935,11 @@ mod tests {
             let second = owner(&"b".repeat(140 * 1024), None);
             let (_, first_id) = mailbox.admit(&first).await.unwrap();
             let (second_id, notes) = if immediate {
-                let (_, id, notes) = mailbox
-                    .deliver(&second, Some(&*session), false)
-                    .await
-                    .unwrap();
+                let (_, id, notes) = mailbox.deliver(&second, Some(&*session)).await.unwrap();
                 (id, notes)
             } else {
                 let (_, id) = mailbox.admit(&second).await.unwrap();
-                (id, mailbox.flush(Some(&*session), false).await.unwrap())
+                (id, mailbox.flush(Some(&*session)).await.unwrap())
             };
             assert!(matches!(notes.as_slice(), [Note::Sent { .. }]), "{notes:?}");
             assert_eq!(fake.seen("prompt").len(), 1);
@@ -3300,7 +3961,7 @@ mod tests {
                 .wait_for(|s| s.status == Status::Idle && s.turn_started_ms.is_none())
                 .await
                 .unwrap();
-            let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+            let notes = mailbox.flush(Some(&*session)).await.unwrap();
             assert!(
                 matches!(
                     notes.as_slice(),
@@ -3315,7 +3976,7 @@ mod tests {
                 assert!(text.len() <= TEXT_MAX);
                 assert_eq!(text.split_once('\n').unwrap().1, message.text);
             }
-            mailbox.flush(Some(&*session), false).await.unwrap();
+            mailbox.flush(Some(&*session)).await.unwrap();
             for id in [first_id.unwrap(), second_id.unwrap()] {
                 assert_eq!(
                     mailbox.receipt(None, id).await.state,
@@ -3344,12 +4005,12 @@ mod tests {
                 .await
                 .is_err()
         );
-        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        let notes = mailbox.flush(Some(&*session)).await.unwrap();
         assert!(matches!(notes.as_slice(), [Note::Sent { .. }]), "{notes:?}");
         let prompts = fake.seen("prompt");
         assert_eq!(prompts.len(), 1);
         assert_eq!(prompts[0]["message"].as_str().unwrap().len(), TEXT_MAX);
-        mailbox.flush(Some(&*session), false).await.unwrap();
+        mailbox.flush(Some(&*session)).await.unwrap();
         assert!(mailbox.list().await.unwrap().is_empty());
     }
 
@@ -3380,7 +4041,13 @@ mod tests {
                 .text
                 .push_str(&"x".repeat(TEXT_MAX - size));
             let batch = mailbox
-                .batch(&*session, Limits::default(), None, None, Some(rows.clone()))
+                .batch(
+                    &session.snapshot(),
+                    Limits::default(),
+                    None,
+                    None,
+                    Some(rows.clone()),
+                )
                 .await
                 .unwrap()
                 .unwrap();
@@ -3388,7 +4055,13 @@ mod tests {
             assert_eq!(batch.delivery.text.len(), TEXT_MAX);
             rows.last_mut().unwrap().text.push('x');
             let batch = mailbox
-                .batch(&*session, Limits::default(), None, None, Some(rows))
+                .batch(
+                    &session.snapshot(),
+                    Limits::default(),
+                    None,
+                    None,
+                    Some(rows),
+                )
                 .await
                 .unwrap()
                 .unwrap();
@@ -3419,7 +4092,7 @@ mod tests {
             panic!("{done:?}");
         };
         let (_, next_id) = mailbox.admit(&owner("next", None)).await.unwrap();
-        let notes = mailbox.flush(Some(&*session), false).await.unwrap();
+        let notes = mailbox.flush(Some(&*session)).await.unwrap();
         assert!(
             matches!(notes.as_slice(), [Note::Failed { rows: 1, reason, .. }] if reason == "text over 256 KiB"),
             "{notes:?}"
@@ -3433,11 +4106,11 @@ mod tests {
             ReceiptState::Waiting
         );
         assert_eq!(fake.seen("prompt").len(), 0);
-        mailbox.flush(Some(&*session), false).await.unwrap();
+        mailbox.flush(Some(&*session)).await.unwrap();
         let prompts = fake.seen("prompt");
         assert_eq!(prompts.len(), 1);
         assert!(prompts[0]["message"].as_str().unwrap().ends_with("\nnext"));
-        mailbox.flush(Some(&*session), false).await.unwrap();
+        mailbox.flush(Some(&*session)).await.unwrap();
         assert_eq!(
             mailbox.receipt(None, next_id.unwrap()).await.state,
             ReceiptState::Delivered

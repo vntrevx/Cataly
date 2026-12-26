@@ -36,8 +36,8 @@
 ## What you get
 
 - **Approval and question cards.** When OMP asks for permission, a card with buttons
-  appears in Discord. When Cataly needs a choice from you, a question card appears,
-  and a plain-text reply answers it too. Only your presses and replies count.
+  appears in Discord. Pick an option or reply directly to a question card for free text.
+  Other requests and attachments stay separate. Only your presses and replies count.
 - **A live panel in `#cataly-ops`.** One message that keeps itself current: host
   load, running sessions, provider usage and the state of your jobs. Choose **Assignments**
   or tell Cataly “Have Opus handle the Development category.” Cataly opens a session for
@@ -107,7 +107,7 @@ how to undo it.
   once and it acts, without asking again. On its own it never spends, deletes,
   publishes, merges or deploys, and text you did not write is never an
   instruction.
-- Browser and computer use follow your OMP approval settings by default and may run without
+- Browser and computer use follow your OMP tool and approval settings by default and may run without
   asking. To require approval for every `eval` call, set `eval = "ask"` under `[cataly]`
   for your chat or `[work]` for work sessions. See [configuration](docs/config.md).
 - Installing starts nothing and writes no configuration. `cataly setup` shows a
@@ -138,7 +138,7 @@ start fresh.
 
 ### Requirements
 
-- Linux or macOS on x64 or arm64, or 64-bit Windows 11 on x64. Windows uses native
+- Linux (x64 or arm64), macOS (Apple Silicon), or Windows 11 (x64). Windows uses native
   `cataly.exe` and stock `omp.exe`; it does not require WSL.
 - [OMP](https://omp.sh) 19.1.1 or newer.
 - A Discord bot (setup walks you through making one), or a Telegram or Slack bot.
@@ -164,17 +164,36 @@ bun add --global cataly
 signature, and puts `cataly` in `~/.local/bin`. npm and Bun install the same
 binary from the `cataly` package.
 
-**macOS:** The optional [login service](docs/config.md#cataly-service-enable) requires Bun, installed
+For a smaller install, use `CATALY_EDITION=core sh install.sh` with the downloaded script,
+or `./install.ps1 -Edition core` on Windows. Core keeps chat, work sessions, approvals and
+job notices but omits voice, phone calls and the live Discord operations panel. New installs
+use Full by default. The scripts, Windows Setup and `cataly update` keep your installed
+edition. npm and Bun install Full.
+To change editions, select the other one when installing a **newer** release: the installer
+will not replace a different binary under the same version.
+
+**macOS:** Use a native arm64 terminal and, for npm or Bun, an arm64 runtime. Intel Macs
+can stay on [0.2.32](https://github.com/vntrevx/Cataly/releases/tag/v0.2.32); there is no Intel
+package starting with 0.3.0. The Apple Silicon downloads carry Cataly's signed checksums,
+not an Apple Developer ID signature or notarization. macOS may ask for approval or renewed
+privacy permissions. Follow your organization's signing requirements if applicable.
+
+If `cataly version --json` reports `darwin-x64` on Apple Silicon, switching shells alone
+won't change the package an old updater requests. For a standalone install, wait for work
+to finish and run the new `install.sh` on that Mac with `uname -m` reporting `arm64`.
+Do this locally on Rosetta workers too. Verify `darwin-arm64` before using `cataly update`
+to restart an older running hub.
+
+The optional [login service](docs/config.md#cataly-service-enable) requires Bun, installed
 in its default location, through Homebrew, or on `PATH`.
 If a headless session needs Accessibility or Screen Recording, macOS checks Bun's permissions.
 You can run `cataly hub` in your terminal without installing the service.
 
 **Windows:** [Download Cataly Setup](https://github.com/vntrevx/Cataly/releases/latest/download/cataly-windows-x64-setup.exe), double-click it,
-and choose **Install**, then **Connect Discord**. The wizard helps you connect your bot, starts
-Cataly in the background, and offers **Open Discord Panel** once it sees the panel in your
-server. If you skip Discord, open Cataly Setup again when you're ready. Start at sign-in is
-optional. Setup installs just for your Windows account and adds `cataly` to your user `Path`.
-No WSL, administrator account, npm, or PowerShell commands are needed.
+and choose **Install**, then **Connect accounts**. This one download gets the files it needs online.
+You don't need administrator rights, WSL, Git, Node.js, npm or terminal commands. Setup installs
+for your Windows account, adds `cataly` to your user `Path` and puts **Cataly** in the Start menu.
+Open it there to continue later, manage the installation or open your Discord chat.
 
 For scripted installs, use `npm install --global cataly` or the release's `install.ps1`:
 
@@ -189,32 +208,49 @@ Installation progress counts completed steps; the OMP download reports bytes rec
 After 30 seconds without progress, Setup shows how long it has been since the last update.
 If Setup asks you to change an incompatible OMP, apply your choice and reopen Setup to update.
 If installation or recovery times out, wait before reopening Setup: work may still be running.
-For chat, click **Use my OMP default** to keep the model shown, or click a service card
-such as **Claude (Anthropic)** to choose a model for an account linked to OMP. If you don't
-see the option you want, check the next page for more cards. OMP keeps your login and
-manages multiple accounts for the same provider. API accounts can incur separate charges.
-Click **Sign in to ChatGPT** to sign in through your browser, or **Discord panel only**
-to set up the panel without chat.
-After **Apply**, check chat separately from the panel. Send messages in the home channel
+
+Choose **Sign in to Claude** (Anthropic) or **Sign in to ChatGPT** and approve in your browser.
+If Claude doesn't return automatically, paste the final redirect URL or authorization code
+in the hidden field, never your password. To link both accounts, sign in to the other service
+before choosing a connected account and a model for Discord. OMP manages your sign-ins.
+API accounts can incur separate charges.
+
+For a new chat, Setup recommends **GPT-6.2 Sol** when OMP lists it. You can choose a different
+model from a service card, including **Claude (Anthropic)**. Check the next page for more cards.
+To connect Discord without chat, choose **Discord panel only** (Full) or **Leave chat off** (Core).
+After **Apply**, check that chat is ready, then send a message in the home channel
 (usually `#cataly`). Starting stopped chat can process waiting messages.
 
 If Cataly stops responding, reopen Setup for a read-only check of the installed files, hub
 and chat. Update older versions that don't support diagnostics first. Confirm **Recover**
 to restore a missing bridge, apply saved settings and resume Cataly and chat as needed,
 then check the result. This may process waiting messages and use your account.
-Setup does not force-stop a busy or unresponsive hub. For installation damage, choose
-**Install / Update**, even for the same version. Keep `CatalyData` and its secrets.
+Setup does not force-stop a busy or unresponsive hub. Choose **Repair files** to download
+the same version again, or **Repair install** if the installed version can't be verified.
+Keep `CatalyData` and its secrets.
 If a `current` folder conflict remains, check only that folder as directed. A downloaded binary
 alone is not a signed release folder; if `SHA256SUMS` is missing, use the Setup download above.
 
-Start at sign-in is preselected on a fresh install. Open
-the latest Setup and choose **Update** to restart a running hub on the new release and keep
-your settings. New local sessions run
+Start at sign-in is preselected on a fresh install. Choose **Get latest version** for the
+latest stable release. A running hub restarts on the new release with your settings.
+For an older installation without a Start menu shortcut, download the latest Setup and update.
+
+**Uninstall and reinstall:** Choose **Control Panel → Programs and Features → Cataly →
+Uninstall**. Start → Cataly → Uninstall and Settings → Apps → Installed apps open the same
+confirmation. Finish active work first. Windows reports the result after the window closes.
+
+- By default, removal cleans up the program, shortcut, sign-in startup, and the Path and
+  bridge entries Cataly owns. Reopen the download to reinstall with your saved data.
+- To also delete the default local settings, tokens, conversations, files, backups and
+  Cataly's private OMP download, check the box and confirm again. **This is permanent.**
+  Setup leaves independently installed OMP, shared sign-ins and Discord server content alone.
+
+New local sessions run
 headless by default. To watch them in Tern, open Tern and set `runtime = "tern"` under
 `[sessions]`. If `tern.exe` is not on the hub's `Path`, set `tern` to its absolute path
 in that section. Windows SSH workers support both checkouts and isolated empty workspaces.
 
-For optional voice calls, choose a provider during **Connect Discord**, a channel and a
+For optional voice calls in Full, choose a provider during **Connect accounts**, a channel and a
 daily minute limit. The default keeps the current settings. Choose **Off** to disable calls.
 OpenAI and Gemini bill your API key: enter it in the masked field and set a daily USD limit.
 **Codex subscription** needs a ChatGPT account with voice access. Install the

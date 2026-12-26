@@ -480,6 +480,7 @@ fn a_fresh_gateway_snapshot_replaces_presence_before_rejoining() {
 }
 
 #[test]
+#[cfg(feature = "ops")]
 fn ops_panel_reports_waiting_from_the_same_voice_state() {
     let mut call = Call::launch("websocket", Script::default(), 0, "", false);
     let ops = "600000000000000002";

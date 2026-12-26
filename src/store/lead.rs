@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use super::relay::RESTART_RESULT_SUFFIX;
-use super::{Reads, host};
+use super::{Reads, coord, host};
 use crate::host::inbox;
 
 /// The `meta` key prefix of a session file's process starts, followed by the file's path.
@@ -107,8 +107,6 @@ const OWNER_USED: &str = "that owner message was already used for this, or is ol
 const SUPERKIT_EXPIRED: &str = "that Superkit request is no longer fresh";
 const SUPERKIT_SUPERSEDED: &str =
     "that Superkit request was superseded by a newer or simultaneous setting change";
-const SUPERKIT_NOT_CURRENT: &str =
-    "that Superkit request is not an unanswered request in the lead's current input";
 const SUPERKIT_UNORDERABLE: &str =
     "could not order that Slack command safely; send a new /superkit command";
 
@@ -150,6 +148,52 @@ pub(crate) struct OpenRequest {
     pub(crate) notes: String,
 }
 
+/// Original hand-off and resolved messenger identity, never the private content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PrivateReply {
+    pub(crate) request: OwnerAdmission,
+    pub(crate) relay: String,
+    pub(crate) room: String,
+    pub(crate) message: String,
+    pub(crate) account: String,
+    pub(crate) recipient: String,
+}
+
+/// The relay binding that authorized a scheduled reset. Even a rebind to the same
+/// account and owner must not revive an earlier authorization.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ResetBinding {
+    pub(crate) relay: String,
+    pub(crate) account: String,
+    pub(crate) owner: String,
+    pub(crate) created_ms: i64,
+}
+
+impl ResetBinding {
+    fn current(&self, tx: &Transaction<'_>) -> rusqlite::Result<bool> {
+        tx.prepare(
+            "SELECT 1 FROM bindings WHERE relay = ?1 AND account = ?2 AND owner = ?3 \
+             AND created_ms = ?4",
+        )?
+        .exists(params![
+            self.relay,
+            self.account,
+            self.owner,
+            self.created_ms
+        ])
+    }
+}
+
+/// The only proofs allowed to create and start a scheduled reset, respectively.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ResetSource {
+    Order {
+        owner: OwnerAdmission,
+        target: String,
+    },
+    Pending(String),
+}
+
 /// Every lead-record mutation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LeadWrite {
@@ -189,17 +233,25 @@ pub(crate) enum LeadWrite {
     /// Spends one owner message on one owner-bound op (plan §7): `Done` the first time, refused
     /// after that or when the message is older than once-only identities are remembered.
     OwnerOnce(OwnerAdmission),
+    /// Claim a single private post only while its original hand-off and binding still exist.
+    PrivateOnce(PrivateReply),
     /// One attempt per listed OMP account, also fenced against message-only readers.
     ResetOnce {
         owner: OwnerAdmission,
         target: String,
+    },
+    /// Reserve the owner's order or claim the exact pending document before starting OMP.
+    ScheduleReset {
+        binding: ResetBinding,
+        id: String,
+        source: ResetSource,
+        doc: String,
     },
     /// Commits both the owner's one-use identity and the requested launch policy.
     Superkit {
         source: SuperkitSource,
         sent_ms: i64,
         enabled: bool,
-        cited: bool,
     },
     /// An opaque Slack native trigger and envelope: an identified retry has no usable issue time.
     /// Admission is terminal for both IDs, even if it could not change the setting.
@@ -242,7 +294,7 @@ pub(crate) struct OwnerAdmission {
     pub(crate) admitted_ms: i64,
 }
 
-/// Stable platform coordinates, identical for a direct command and a citation of that message.
+/// Stable platform coordinates of an owner command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SuperkitSource {
     pub(crate) relay: String,
@@ -355,13 +407,19 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &LeadWrite, now: i64) -> rusqlite::
             outcome,
         } => boundary(tx, &format!("{TURN_ENDS}{file}"), entry, Some(*outcome))?,
         LeadWrite::OwnerOnce(owner) => spend_once(tx, owner, now)?,
+        LeadWrite::PrivateOnce(reply) => private_once(tx, reply, now)?,
         LeadWrite::ResetOnce { owner, target } => reset_once(tx, owner, target, now)?,
+        LeadWrite::ScheduleReset {
+            binding,
+            id,
+            source,
+            doc,
+        } => schedule_reset(tx, binding, id, source, doc, now)?,
         LeadWrite::Superkit {
             source,
             sent_ms,
             enabled,
-            cited,
-        } => set_superkit(tx, source, *sent_ms, *enabled, *cited, now)?,
+        } => set_superkit(tx, source, *sent_ms, *enabled, now)?,
         LeadWrite::SlackSuperkit {
             source,
             envelope_id,
@@ -464,7 +522,6 @@ pub(super) fn set_superkit(
     source: &SuperkitSource,
     sent_ms: i64,
     enabled: bool,
-    cited: bool,
     now: i64,
 ) -> rusqlite::Result<LeadDone> {
     if !superkit_fresh(sent_ms, now) {
@@ -473,11 +530,6 @@ pub(super) fn set_superkit(
     let identity = superkit_identity(source);
     if owner_remembered(tx, &identity)? {
         return Ok(LeadDone::Refused(OWNER_USED.into()));
-    }
-    // Both these checks belong in the writer: the lead can answer or be given another input,
-    // and another relay can commit a newer command, while the tool is parsing the citation.
-    if cited && !super::relay::superkit_current(tx, source, sent_ms)? {
-        return Ok(LeadDone::Refused(SUPERKIT_NOT_CURRENT.into()));
     }
     let done = apply_superkit(tx, sent_ms, enabled)?;
     if done == LeadDone::Done {
@@ -557,6 +609,46 @@ fn remember_owner(tx: &Transaction<'_>, identity: &str, at_ms: i64) -> rusqlite:
     .map(|inserted| inserted == 1)
 }
 
+fn schedule_reset(
+    tx: &Transaction<'_>,
+    binding: &ResetBinding,
+    id: &str,
+    source: &ResetSource,
+    doc: &str,
+    now: i64,
+) -> rusqlite::Result<LeadDone> {
+    if !binding.current(tx)? {
+        return Ok(LeadDone::Refused(
+            "the relay account or owner binding has changed".into(),
+        ));
+    }
+    match source {
+        ResetSource::Order { owner, target } => {
+            // A refusal commits, so check for a collision before consuming the message.
+            if coord::version(tx, coord::USAGE_RESET, id)?.is_some() {
+                return Ok(LeadDone::Refused("that reset schedule ID is in use".into()));
+            }
+            let claim = reset_once(tx, owner, target, now)?;
+            if claim == LeadDone::Done {
+                tx.execute(
+                    "INSERT INTO coord (kind, id, version, at_ms, doc) VALUES (?1, ?2, 1, ?3, ?4)",
+                    params![coord::USAGE_RESET, id, now, doc],
+                )?;
+            }
+            Ok(claim)
+        }
+        ResetSource::Pending(old) => {
+            if coord::replace(tx, coord::USAGE_RESET, id, old, doc, now)? == 1 {
+                Ok(LeadDone::Done)
+            } else {
+                Ok(LeadDone::Refused(
+                    "the scheduled reset changed or was cancelled".into(),
+                ))
+            }
+        }
+    }
+}
+
 /// Older hubs know only the message key. Keep writing it for rollback, but never expand
 /// an old spend into more permissions: only this transaction writes the companion marker.
 fn reset_once(
@@ -580,6 +672,44 @@ fn reset_once(
     spend_once(tx, &account, now)
 }
 
+fn private_once(
+    tx: &Transaction<'_>,
+    reply: &PrivateReply,
+    now: i64,
+) -> rusqlite::Result<LeadDone> {
+    let PrivateReply {
+        request,
+        relay,
+        room,
+        message,
+        account,
+        recipient,
+    } = reply;
+    // Reset removes the binding and its hand-offs together. Check after the
+    // messenger has resolved the destination, in the same transaction as the claim.
+    let bound: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM bindings b JOIN handoffs h USING (relay) \
+         WHERE h.relay = ?1 AND h.room = ?2 AND h.message = ?3 AND h.created_ms = ?4 \
+         AND h.state IN ('handed', 'delivered') AND b.created_ms <= h.created_ms \
+         AND b.account = ?5 AND b.owner = ?6)",
+        params![
+            relay,
+            room,
+            message,
+            request.admitted_ms,
+            account,
+            recipient
+        ],
+        |r| r.get(0),
+    )?;
+    if !bound {
+        return Ok(LeadDone::Refused(
+            "the private recipient or bot no longer matches the original request".into(),
+        ));
+    }
+    spend_once(tx, request, now)
+}
+
 /// [`LeadWrite::OwnerOnce`]: remembered with the once-only identities, for as long as they are.
 pub(super) fn spend_once(
     tx: &Transaction<'_>,
@@ -595,6 +725,23 @@ pub(super) fn spend_once(
 }
 
 impl Reads {
+    pub(crate) fn reset_binding(&self, relay: &str) -> rusqlite::Result<Option<ResetBinding>> {
+        self.0
+            .query_row(
+                "SELECT relay, account, owner, created_ms FROM bindings WHERE relay = ?1",
+                [relay],
+                |r| {
+                    Ok(ResetBinding {
+                        relay: r.get(0)?,
+                        account: r.get(1)?,
+                        owner: r.get(2)?,
+                        created_ms: r.get(3)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
     pub(crate) fn owner_admission_refusal(
         &self,
         owner: &OwnerAdmission,
@@ -735,3 +882,6 @@ impl Reads {
         .collect()
     }
 }
+
+#[cfg(test)]
+mod reset_tests;

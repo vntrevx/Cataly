@@ -2,6 +2,8 @@
 # Use the same static musl configuration for installation tests and tagged builds.
 set -euo pipefail
 triple=$1
+shift
+if (( $# == 0 )); then set -- --features voice; fi
 sysroot=$(rustc --print sysroot)
 export RUSTFLAGS="--remap-path-prefix=$PWD=/cataly --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$sysroot=/rustc"
 # Rust builds a static PIE on x64. Its ARM64 musl target is already a static
@@ -9,7 +11,7 @@ export RUSTFLAGS="--remap-path-prefix=$PWD=/cataly --remap-path-prefix=$HOME/.ca
 if [[ $triple == x86_64-unknown-linux-musl ]]; then
   RUSTFLAGS+=" -C link-arg=-Wl,-z,pack-relative-relocs"
 fi
-cargo build --locked --release --features voice --target "$triple" \
+cargo build --locked --release "$@" --target "$triple" \
   --config 'profile.release.incremental=false'
 binary="${CARGO_TARGET_DIR:-target}/$triple/release/cataly"
 case "$triple" in

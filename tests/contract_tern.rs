@@ -1,7 +1,8 @@
 //! The terminal runtime against stock OMP (milestone 6): the Tern stand-in runs the block's command
 //! line, stock OMP's TUI, in a pseudo-terminal with the loopback model; the bridge in that OMP says
-//! hello with the single-use token and the hub controls the session through it. Runs only with
-//! `CATALY_CONTRACT_OMP=1` (`CATALY_CONTRACT_OMP_PATH` selects the executable).
+//! hello with the single-use token and the hub controls the session through it. Stock OMP cases need
+//! `CATALY_CONTRACT_OMP=1` (`CATALY_CONTRACT_OMP_PATH` selects the executable). Surface tests use
+//! only the CLI and a pseudo-terminal.
 
 #![cfg(unix)] // these cases use the Tern stand-in's Unix PTY/FIFO and process groups
 #![allow(
@@ -27,8 +28,55 @@ use support::model::{FakeModel, models_yml};
 const WAIT: Duration = Duration::from_secs(120);
 const OWNER: &str = "400000000000000001";
 const CH: &str = "600000000000000001";
+#[cfg(feature = "ops")]
 const OPS: &str = "600000000000000002";
 const FLAGS: &str = "extra_flags = [\"--no-skills\", \"--no-rules\", \"--no-context-files\"]\n";
+
+#[test]
+fn tern_status_negotiates_one_private_surface_or_keeps_plain_output() {
+    let mut hub = TestHub::new("");
+    hub.start();
+    let limit = Duration::from_secs(5);
+    let (_, plain) = hub.pty(&["status"], vec![], limit);
+    assert!(plain.contains("socket   ") && !plain.contains("\x1b_tsp;"));
+
+    let record = hub.root.join("record.jsonl");
+    hub.env.push(("TERM_PROGRAM".into(), "tern".into()));
+    hub.env.push(("TERN_TSP_RECORD".into(), record.clone()));
+    let surface = |kinds: &[&str]| {
+        let hello = json!({"r":"hello","v":1,"term":"tern","kinds":kinds});
+        let reply = format!("\x1b_tsp;r;{hello}\x1b\\");
+        let (code, shown) = hub.pty(
+            &["status"],
+            vec![("\x1b_tsp;q;", Box::new(|| Some(reply.clone())))],
+            limit,
+        );
+        assert_eq!(code, Some(0), "{shown}");
+        assert_eq!(shown.matches("\x1b_tsp;q;").count(), 1);
+        shown
+    };
+    let limited = surface(&["col", "card"]);
+    assert!(!limited.contains("\x1b_tsp;o;") && limited.contains("socket   "));
+    let native = surface(&["col", "card", "kv"]);
+    assert!(
+        native.contains("\x1b_tsp;x;") && native.contains("\"socket\""),
+        "{native}"
+    );
+    assert_eq!(native.matches("running, pid").count(), 1);
+    assert!(!native.contains("socket   ") && !record.exists());
+
+    let (code, json) = hub.pty(&["status", "--json"], vec![], limit);
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        serde_json::from_str::<Value>(&json).unwrap()["pid"],
+        hub.pid()
+    );
+    assert!(
+        String::from_utf8(hub.cli(&["status"]).stdout)
+            .unwrap()
+            .starts_with("hub ")
+    );
+}
 
 /// Isolated stock OMP profile and launcher settings shared by both runtimes.
 fn session_profile(catalog: &str, runtime: &str, omp_settings: &str) -> (TestHub, String) {
@@ -220,6 +268,7 @@ fn kill(pid: u64) {
 /// The operator can change OMP's model at the terminal while the Discord target picker is open.
 /// Selecting the session afterwards must show the new model without a conversational turn.
 #[test]
+#[cfg(feature = "ops")]
 fn model_picker_reads_a_terminal_side_change_in_stock_omp() {
     use support::panel_models::{ModelPanel, target_binding};
     const ROUTED: &str = "openrouter/cataly-contract/panel-routed@cerebras";

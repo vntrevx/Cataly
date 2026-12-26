@@ -210,6 +210,50 @@ fn misdelivery(hub: &TestHub, bridge: &mut Bridge, (file1, file2): (&Path, &Path
     assert!(!text.contains(&lost_id), "resent into the target");
 }
 
+#[test]
+fn switching_conversations_does_not_block_or_replay_the_previous_batch() {
+    let (hub, work) = tern_hub(None);
+    let block = block_of(&hub);
+    let pid = block["pid"].as_u64().unwrap();
+    let file = work.join("s1.jsonl");
+    let next = work.join("s2.jsonl");
+    std::fs::write(&file, "").unwrap();
+    std::fs::write(&next, "").unwrap();
+    let mut bridge = Bridge::connect(&hub.socket());
+    bridge.accept(&hello(block["token"].as_str().unwrap(), "s1", &file, pid));
+    let send = |text: &str| hub.command(&["chat", "send", text]).spawn().unwrap();
+    let mut first = send("for one");
+    let old = bridge.command(&json!({"idle":true,"session":"s1","file":file}));
+    bridge.reply(&old, json!({"sent":true}));
+    assert!(first.wait().unwrap().success());
+    bridge.event("s2", "session_switch", &json!({"file":next}));
+    bridge.event("s2", "agent_end", &json!({"will_continue":false}));
+    let mut second = send("for two");
+    let new = bridge.command(&json!({"idle":true,"session":"s2","file":next}));
+    assert_eq!(new["session"], "s2");
+    assert_ne!(new["id"], old["id"]);
+    let text = new["text"].as_str().unwrap();
+    assert!(text.contains("for two") && !text.contains("for one"));
+    write_entry(&next, text, new["id"].as_str().unwrap());
+    bridge.reply(&new, json!({"sent":true}));
+    bridge.event("s2", "agent_end", &json!({"will_continue":false}));
+    assert!(second.wait().unwrap().success());
+    write_entry(
+        &file,
+        old["text"].as_str().unwrap(),
+        old["id"].as_str().unwrap(),
+    );
+    bridge.event("s1", "session_switch", &json!({"file":file}));
+    bridge.event("s1", "agent_end", &json!({"will_continue":false}));
+    hub.until(Duration::from_secs(15), || {
+        let status = hub.json(&["chat", "status", "--json"]);
+        (status["sent"] == 0 && status["waiting"] == 0).then_some(())
+    });
+    let _ = std::process::Command::new("kill")
+        .arg(pid.to_string())
+        .status();
+}
+
 /// Acceptance checks 1, 2 and 3 and the tern wake latency.
 #[test]
 fn tern_lead_is_opened_in_a_block_and_controlled_through_the_bridge() {
@@ -531,60 +575,6 @@ fn a_missing_tern_executable_refuses_starts_with_an_install_hint() {
         (!text.contains("not been probed")).then_some(text)
     });
     assert!(text.contains("install Tern"), "{text}");
-}
-
-/// Safety finding 7: OMP gives a tern session's bridge no usage-limit view, so a tern lane is
-/// refused while the account limits report paid extra usage for its model's provider, and while
-/// they cannot be read; nothing is started and no lane is recorded.
-#[test]
-fn a_tern_lane_is_refused_while_its_provider_reports_extra_usage() {
-    let mut hub = TestHub::new("");
-    hub.install_fake("omp");
-    hub.fixture("omp", "rpc", Some(""));
-    hub.fixture("omp", "tui", Some(""));
-    let tern = hub.install_fake("tern");
-    let work = configure(&hub, "tern", &tern);
-    let text = std::fs::read_to_string(hub.config_path()).unwrap();
-    hub.write_config(&format!(
-        "{text}[lanes]\nmodel = \"fake/primary\"\ncwd = \"{}\"\n",
-        work.display()
-    ));
-    let limit = |id: &str, window: &str, unit: &str| {
-        json!({ "id": id, "label": id, "scope": { "provider": "fake", "windowId": window },
-                "amount": { "used": 1, "limit": 10, "unit": unit } })
-    };
-    let usage = |limits: Value| {
-        json!({ "generatedAt": 1, "reports": [{ "provider": "fake", "limits": limits }],
-                "accountsWithoutUsage": [], "disabledCredentials": [], "capacity": {} })
-        .to_string()
-    };
-    hub.start();
-    let params = json!({ "op": "open", "key": "t-1", "title": "T", "brief": "Do it.",
-                         "checks": [{ "kind": "command", "argv": ["true"] }] });
-    let open = || hub.call("lane", params.clone()).unwrap_err();
-    // No account limits to read: refused (fail closed); a failed read caches nothing.
-    let unread = hub.until(Duration::from_secs(20), || {
-        let text = open();
-        (!text.contains("not been probed")).then_some(text)
-    });
-    assert!(unread.contains("could not be read"), "{unread}");
-    hub.fixture(
-        "omp",
-        "usage.json",
-        Some(&usage(json!([
-            limit("fake:5h", "5h", "percent"),
-            limit("fake:extra", "extra", "usd")
-        ]))),
-    );
-    let refused = open();
-    assert!(refused.contains("paid extra usage"), "{refused}");
-    let lanes = hub.json(&["status", "work", "--all", "--json"]);
-    assert_eq!(lanes, json!([]), "no lane recorded");
-    assert!(
-        !hub.state().join("sessions/lanes/t-1").exists(),
-        "no lane session started"
-    );
-    assert!(hub.stop().success());
 }
 
 /// A transcript OMP could resume: the session header in the lead's session directory, spelled as

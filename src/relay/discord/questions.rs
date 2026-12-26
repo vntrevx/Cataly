@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use serde_json::{Value, json};
+use twilight_model::channel::message::component::{ActionRow, Button, ButtonStyle, Component};
+use twilight_model::http::interaction::InteractionResponseType;
 
 use super::form::{Field, FieldKind, Form};
 use super::intake::{Intake, NAME};
@@ -23,6 +25,8 @@ use crate::config::Language;
 use crate::host::dialogs::DialogKind;
 use crate::host::dialogs::Question;
 use crate::host::{Control, Dialog, DialogOpening, Runtime};
+#[cfg(feature = "ops")]
+use crate::jobs::ops::render::{Action as OpsAction, PanelAction};
 use crate::lanes::LaneDialog;
 use crate::log;
 use crate::relay::Inbound;
@@ -31,6 +35,7 @@ use crate::store::relay::{QueueRow, RelayWrite};
 use crate::sys::secrets;
 
 mod approval;
+#[cfg(feature = "ops")]
 mod models;
 mod panel;
 mod proof;
@@ -133,6 +138,8 @@ struct Card {
     body: String,
     stamp: String,
     state: State,
+    /// A native choice needs a displayed question, not a reply to its placeholder.
+    reply_ready: bool,
     /// The fields of a `Fields` or `Asks` card and the owner's answers so far.
     items: Option<Vec<panel::Item>>,
     draft: Vec<panel::Val>,
@@ -718,42 +725,49 @@ fn pick(choices: &[String], item: &str) -> Option<usize> {
     if let Ok(n) = item.parse::<usize>() {
         return (1..=choices.len()).contains(&n).then(|| n - 1);
     }
-    let hits: Vec<usize> = choices
+    let mut hits = choices
         .iter()
         .enumerate()
-        .filter(|(_, c)| c.eq_ignore_ascii_case(item))
-        .map(|(i, _)| i)
-        .collect();
-    match hits.as_slice() {
-        [one] => Some(*one),
-        _ => None,
+        .filter(|(_, c)| c.eq_ignore_ascii_case(item));
+    let (one, _) = hits.next()?;
+    hits.next().is_none().then_some(one)
+}
+
+/// Every item must name an offered choice, even in a comma-separated answer.
+fn picks<T>(
+    choices: &[String],
+    text: &str,
+    multi: bool,
+    value: impl Fn(usize) -> Option<T>,
+) -> Option<Vec<T>> {
+    let item = |s: &str| pick(choices, s).and_then(&value);
+    if multi {
+        text.split(',').map(item).collect()
+    } else {
+        Some(vec![item(text)?])
     }
 }
 
-/// A typed answer (DISC-OUT req. 70, 72) to a card with one part: an option number, a unique
-/// label, or for `ask` free text. A card with several parts takes [`typed::part_value`].
-fn typed_answer(card: &Card, text: &str, words: &typed::Words) -> Result<Value, String> {
+/// A typed answer (DISC-OUT req. 70, 72) to a card with one part. Only a reply can supply
+/// free text; `None` leaves an ordinary message for intake.
+fn typed_answer(
+    card: &Card,
+    text: &str,
+    reply: bool,
+    words: &typed::Words,
+) -> Result<Option<Value>, String> {
     let text = text.trim();
     if text.is_empty() || text.chars().count() > DISCORD_LIMIT {
         return Err(words.length.into());
     }
-    let pick = |item: &str| pick(&card.choices, item);
     match &card.kind {
         Kind::Ask { question, multi } => {
-            let items: Vec<&str> = if *multi {
-                text.split(',').collect()
-            } else {
-                vec![text]
-            };
-            let picked: Option<Vec<&String>> = items
-                .iter()
-                .map(|i| pick(i).and_then(|n| card.choices.get(n)))
-                .collect();
-            Ok(match picked {
-                Some(labels) => json!({"answers": [{"id": question, "selectedOptions": labels}]}),
-                None => {
+            let labels = picks(&card.choices, text, *multi, |n| card.choices.get(n));
+            Ok(match labels {
+                Some(labels) => Some(json!({"answers": [{"id": question, "selectedOptions": labels}]})),
+                None => reply.then(|| {
                     json!({"answers": [{"id": question, "selectedOptions": [], "customInput": text}]})
-                }
+                }),
             })
         }
         Kind::Fields { .. } | Kind::Asks { .. } => Err(words.which.into()),
@@ -765,35 +779,56 @@ fn typed_answer(card: &Card, text: &str, words: &typed::Words) -> Result<Value, 
             multi,
             limits,
         } => {
-            if *free {
+            let value = if *free {
+                if !reply {
+                    return Ok(None);
+                }
                 words.check(&neutral(field), limits, text)?;
-                return Ok(form_data(field, hidden, json!(text)));
-            }
-            let items: Vec<&str> = if *multi {
-                text.split(',').collect()
+                json!(text)
             } else {
-                vec![text]
+                let picked = picks(&card.choices, text, *multi, |n| values.get(n))
+                    .ok_or_else(|| words.number(card.choices.len()))?;
+                if *multi {
+                    json!(picked)
+                } else {
+                    json!(picked.first())
+                }
             };
-            let picked: Option<Vec<&String>> = items
-                .iter()
-                .map(|i| pick(i).and_then(|n| values.get(n)))
-                .collect();
-            match picked {
-                Some(v) if *multi => Ok(form_data(field, hidden, json!(v))),
-                Some(v) => Ok(form_data(field, hidden, json!(v.first()))),
-                None => Err(words.number(card.choices.len())),
-            }
+            Ok(Some(form_data(field, hidden, value)))
         }
-        Kind::Select | Kind::Confirm => match pick(text) {
-            Some(i) if card.kind == Kind::Select => Ok(json!({ "value": card.choices.get(i) })),
-            Some(i) => Ok(json!({ "confirmed": i == 0 })),
-            None => Err(words.number(card.choices.len())),
-        },
-        Kind::Text => Ok(json!({ "value": text })),
+        Kind::Select | Kind::Confirm => {
+            let i = pick(&card.choices, text).ok_or_else(|| words.number(card.choices.len()))?;
+            Ok(Some(if card.kind == Kind::Select {
+                json!({ "value": card.choices.get(i) })
+            } else {
+                json!({ "confirmed": i == 0 })
+            }))
+        }
+        Kind::Text => Ok(reply.then(|| json!({ "value": text }))),
         Kind::Approval => Err("approvals are answered with the buttons".into()),
         Kind::Proof { .. } => Err("proof cards are answered with the buttons".into()),
         Kind::Restart { .. } => Err("a restart offer is taken with its button".into()),
     }
+}
+
+fn row(components: Vec<Component>) -> Component {
+    Component::ActionRow(ActionRow {
+        id: None,
+        components,
+    })
+}
+
+fn button(custom_id: String, label: String, style: ButtonStyle) -> Component {
+    Component::Button(Button {
+        custom_id: Some(custom_id),
+        label: Some(label),
+        style,
+        disabled: false,
+        id: None,
+        emoji: None,
+        sku_id: None,
+        url: None,
+    })
 }
 
 fn buttons(
@@ -803,31 +838,28 @@ fn buttons(
     approval: bool,
     mark: &str,
 ) -> Value {
-    let row_of = |chunk: &[(usize, &String)]| {
-        let components: Vec<Value> = chunk
-            .iter()
-            .map(|(i, label)| {
-                let label = secrets::mask(label);
-                let label = if !approval && Some(*i) == recommended {
-                    marked(&label, mark, LABEL_MAX)
-                } else if label.chars().count() > LABEL_MAX {
-                    format!("Option {}", i + 1)
-                } else {
-                    label.into_owned()
-                };
-                let style = match (approval, *i) {
-                    (true, 0) => 3,
-                    (true, _) => 4,
-                    (false, i) if Some(i) == recommended => 1,
-                    _ => 2,
-                };
-                json!({"type": 2, "style": style, "label": label, "custom_id": format!("cy:{stamp}:{i}")})
-            })
-            .collect();
-        json!({"type": 1, "components": components})
-    };
-    let indexed: Vec<(usize, &String)> = choices.iter().enumerate().collect();
-    Value::Array(indexed.chunks(5).map(row_of).collect())
+    let rows = choices.chunks(5).enumerate().map(|(n, chunk)| {
+        let buttons = chunk.iter().enumerate().map(|(offset, label)| {
+            let i = n * 5 + offset;
+            let label = secrets::mask(label);
+            let label = if !approval && Some(i) == recommended {
+                marked(&label, mark, LABEL_MAX)
+            } else if label.chars().count() > LABEL_MAX {
+                format!("Option {}", i + 1)
+            } else {
+                label.into_owned()
+            };
+            let style = match (approval, i) {
+                (true, 0) => ButtonStyle::Success,
+                (true, _) => ButtonStyle::Danger,
+                (false, i) if Some(i) == recommended => ButtonStyle::Primary,
+                _ => ButtonStyle::Secondary,
+            };
+            button(format!("cy:{stamp}:{i}"), label, style)
+        });
+        json!(row(buttons.collect()))
+    });
+    Value::Array(rows.collect())
 }
 
 fn choice_lines(choices: &[String], recommended: Option<usize>, mark: &str) -> String {
@@ -1023,7 +1055,7 @@ impl<T: Runtime> Intake<T> {
         if let Some(h) = open.into_iter().rev().find(|h| h.answer == "waiting") {
             if !approval {
                 // The room the answer goes to: the thread started from the request, if any.
-                let room = match self.pipeline.core.answer_room(&h.room, &h.message).await {
+                let room = match self.pipeline.answer_room(&h.room, &h.message).await {
                     Ok(Some(thread)) => thread,
                     Ok(None) | Err(_) => h.room.clone(),
                 };
@@ -1058,6 +1090,9 @@ impl<T: Runtime> Intake<T> {
             Kind::Fields { .. } | Kind::Asks { .. } => {
                 let _ = write!(body, "\n{}", words.panel_hint);
             }
+            Kind::Confirm | Kind::Select => {
+                let _ = write!(body, "\n{}", words.choice_hint);
+            }
             _ => {
                 let _ = write!(body, "\n{}", words.hint);
             }
@@ -1084,14 +1119,7 @@ impl<T: Runtime> Intake<T> {
                 "content": body,
                 "nonce": nonce(&format!("approval:{}:{}:{stamp}", self.bot, pending.key), 0),
             });
-            if let Some(source) = reply_to {
-                super::put(
-                    &mut create,
-                    "message_reference",
-                    json!({"message_id": source.to_string(),
-                "channel_id": channel.to_string(), "fail_if_not_exists": true}),
-                );
-            }
+            super::link_reply(&mut create, channel, reply_to, true);
             self.rest.create(channel, create).await
         } else {
             // A placeholder first, so the question's ID is known before any answer (DISC-OUT req. 66).
@@ -1106,10 +1134,7 @@ impl<T: Runtime> Intake<T> {
             self.rest.create(channel, placeholder).await
         };
         match posted {
-            Ok(v) => v
-                .get("id")
-                .and_then(Value::as_str)
-                .and_then(Snowflake::parse),
+            Ok(created) => Some(created.id),
             Err(e) => {
                 log::warn("question not posted; it stays local", &[("error", &e)]);
                 None
@@ -1150,8 +1175,15 @@ impl<T: Runtime> Intake<T> {
             "content": card.body,
             "components": components.unwrap_or(Value::Array(Vec::new())),
         });
+        let pending_reply = !card.reply_ready;
         self.cards.lock().open.insert(dialog.clone(), card);
         let Err(e) = self.rest.edit(channel, message, edit).await else {
+            if pending_reply
+                && let Some(current) = self.cards.lock().open.get_mut(&dialog)
+                && current.message == message
+            {
+                current.reply_ready = true;
+            }
             return true;
         };
         log::warn("question not shown", &[("error", &e)]);
@@ -1192,14 +1224,7 @@ impl<T: Runtime> Intake<T> {
             "content": local_notice(&pending.dialog, self.settings().remote_approvals, pending.lane_key()),
             "nonce": nonce(&format!("local:{}:{}", self.bot, pending.key), 0),
         });
-        if let Some(source) = reply_to {
-            super::put(
-                &mut create,
-                "message_reference",
-                json!({"message_id": source.to_string(),
-                "channel_id": channel.to_string(), "fail_if_not_exists": false}),
-            );
-        }
+        super::link_reply(&mut create, channel, reply_to, false);
         if let Err(e) = self.rest.create(channel, create).await {
             log::warn("local dialog notice not posted", &[("error", &e)]);
         }
@@ -1313,6 +1338,7 @@ impl<T: Runtime> Intake<T> {
             dialog: pending.key.clone(),
             channel,
             message,
+            reply_ready: !matches!(kind, Kind::Confirm | Kind::Select),
             kind,
             choices,
             body,
@@ -1351,24 +1377,18 @@ impl<T: Runtime> Intake<T> {
             let part = json!({"content": part,
                 "nonce": nonce(&seed, 0), "components": rows});
             let id = match self.rest.create(channel, part).await {
-                Ok(v) => v
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .and_then(Snowflake::parse),
+                Ok(created) => created.id,
                 Err(e) => {
                     log::warn("question part not posted", &[("error", &e)]);
-                    None
+                    // Missing pages would shift the part numbers used by typed replies.
+                    if let Some(card) = self.cards.take(dialog, message) {
+                        self.cards.remove(dialog);
+                        self.close(&card, "Closed: a question part could not be shown here.")
+                            .await;
+                        self.stay_local(pending).await;
+                    }
+                    return;
                 }
-            };
-            let Some(id) = id else {
-                // Missing pages would shift the part numbers used by typed replies.
-                if let Some(card) = self.cards.take(dialog, message) {
-                    self.cards.remove(dialog);
-                    self.close(&card, "Closed: a question part could not be shown here.")
-                        .await;
-                    self.stay_local(pending).await;
-                }
-                return;
             };
             if let Some(card) = self.cards.lock().open.get_mut(dialog) {
                 card.extra.push(id);
@@ -1449,56 +1469,41 @@ impl<T: Runtime> Intake<T> {
     /// A press on the ops panel, or a choice in one of its selects: the owner's is answered by the
     /// panel, anyone else's refused. The watched-channel button and picker also refuse a press from
     /// outside `[discord] guild`.
-    async fn ops_press(&self, press: &Press) {
+    #[cfg(feature = "ops")]
+    async fn ops_press(&self, press: &Press, action: OpsAction<'_>) {
         let (lang, guild) = {
             let config = self.jobs.ctx().config.borrow();
             (config.hub.language, config.discord.guild)
         };
         let watch = matches!(
-            press.custom_id.as_str(),
-            crate::jobs::ops::render::WATCH | crate::jobs::ops::render::WATCHED
+            action,
+            OpsAction::Panel(PanelAction::Watch | PanelAction::Watched(_))
         );
         if watch && (guild.is_none() || press.guild != guild) {
             return self
-                .refuse(press, crate::jobs::ops::watch_refusal(lang))
+                .refuse(press, crate::jobs::ops::panel::watch_refusal(lang))
                 .await;
         }
         if !press.by_owner(self.application, &self.owners) {
             let refusal = if watch {
-                crate::jobs::ops::watch_refusal(lang)
+                crate::jobs::ops::panel::watch_refusal(lang)
             } else {
                 crate::jobs::ops::refusal(lang)
             };
             return self.refuse(press, refusal).await;
         }
-        if press.custom_id == models::OPEN
-            || press.custom_id.starts_with("ops:model:")
-            || press.custom_id.starts_with(models::DESK)
-        {
-            return self.model_press(press, lang).await;
+        match action {
+            OpsAction::Model(action) => self.model_press(press, action, lang).await,
+            OpsAction::Panel(action) => {
+                let body = self.jobs.ops_press(action, press.channel).await;
+                self.reply(press, body).await;
+            }
         }
-        if press
-            .custom_id
-            .starts_with(crate::jobs::ops::render::work::STOP)
-            || press
-                .custom_id
-                .starts_with(crate::jobs::ops::render::work::LIST)
-        {
-            return self.work_press(press, lang).await;
-        }
-        let body = if press.custom_id == crate::jobs::ops::render::WATCHED {
-            self.jobs.watch_channels(&press.values).await
-        } else {
-            self.jobs
-                .ops_press(&press.custom_id, &press.values, press.channel)
-                .await
-        };
-        self.reply(press, body).await;
     }
 
     async fn refuse(&self, press: &Press, text: &str) {
-        let body = json!({"type": 4, "data": {"content": text, "flags": 64}});
-        self.reply(press, body).await;
+        self.reply(press, super::private_response(Some(text.into())))
+            .await;
     }
 
     async fn reply(&self, press: &Press, body: Value) {
@@ -1511,8 +1516,17 @@ impl<T: Runtime> Intake<T> {
     /// else's gets an ephemeral refusal; presses while one is being taken are ignored. Presses on
     /// the ops panel go to the panel.
     pub(super) async fn press(self: Arc<Self>, press: Press) {
-        if press.custom_id.starts_with("ops:") {
-            return self.ops_press(&press).await;
+        // Proof cards have a Stop control even when there is no live ops panel.
+        if let Some(action) = crate::jobs::ops::work::Action::parse(&press.custom_id) {
+            let lang = self.jobs.ctx().config.borrow().hub.language;
+            if !press.by_owner(self.application, &self.owners) {
+                return self.refuse(&press, crate::jobs::ops::refusal(lang)).await;
+            }
+            return self.work_press(&press, action, lang).await;
+        }
+        #[cfg(feature = "ops")]
+        if let Some(action) = OpsAction::parse(&press.custom_id, &press.values, &press.inputs) {
+            return self.ops_press(&press, action).await;
         }
         let words = typed::words(self.language);
         let Some(card) = self.cards.by_message(press.message) else {
@@ -1575,7 +1589,8 @@ impl<T: Runtime> Intake<T> {
         press: &Press,
         changes: Option<Vec<(usize, panel::Val)>>,
     ) -> bool {
-        let result = self.rest.callback(press, json!({"type": 6})).await;
+        let ack = json!({"type": InteractionResponseType::DeferredUpdateMessage});
+        let result = self.rest.callback(press, ack).await;
         let current_card = self.current_card(card);
         // A delayed answer must not outlive the intake or grant a former owner permission.
         let authorized = {
@@ -1686,11 +1701,13 @@ impl<T: Runtime> Intake<T> {
         }
     }
 
-    /// An owner message that answers an open question (DISC-OUT req. 70-73): a reply to the question
-    /// (or to one part of it), or a plain message in its channel when exactly one question is open
-    /// there. On a card with several parts it answers one part; the others stay open. A plain
-    /// message that does not parse as an answer is not one: it goes to normal intake, uncorrected.
+    /// A file-free reply can answer a question or one of its parts. A plain message can only
+    /// choose an option on a sole open ask or form (DISC-OUT req. 70-73). A file belongs
+    /// with its caption in the request envelope, even when sent as a reply to the card.
     pub(super) async fn answer_by_text(&self, row: &QueueRow, inbound: &Inbound) -> bool {
+        if !inbound.attachments.is_empty() || !inbound.authenticated_owner {
+            return false;
+        }
         let target = {
             let inner = self.cards.lock();
             let here: Vec<&Card> = inner
@@ -1712,7 +1729,14 @@ impl<T: Runtime> Intake<T> {
             });
             match (replied, here.as_slice()) {
                 (Some((c, part)), _) => Some(((*c).clone(), part, true)),
-                (None, [one]) if inbound.plain && row.seq > one.message.seq() => {
+                // Even an exact option label cannot claim a local command.
+                (None, [one])
+                    if inbound.plain
+                        && !matches!(one.kind, Kind::Confirm | Kind::Select)
+                        && row.seq > one.message.seq()
+                        && crate::relay::review::command(inbound).is_none()
+                        && !self.pipeline.stop_word(inbound) =>
+                {
                     Some(((*one).clone(), None, false))
                 }
                 _ => None,
@@ -1721,19 +1745,22 @@ impl<T: Runtime> Intake<T> {
         let Some((card, part, reply)) = target else {
             return false;
         };
-        if !inbound.authenticated_owner
-            || self.jobs.ctx().config.borrow().discord.owners() != self.owners
-        {
+        if self.jobs.ctx().config.borrow().discord.owners() != self.owners {
             return false;
         }
         let words = typed::words(self.language);
+        if !card.reply_ready {
+            self.correct(&card, row, words.not_shown).await;
+            return true;
+        }
         if card.items.is_some() {
             return self
                 .answer_part(row, inbound, &card, part, reply, &words)
                 .await;
         }
-        let answer = match typed_answer(&card, &inbound.text, &words) {
-            Ok(a) => a,
+        let answer = match typed_answer(&card, &inbound.text, reply, &words) {
+            Ok(Some(a)) => a,
+            Ok(None) => return false,
             Err(problem) => {
                 if reply {
                     self.correct(&card, row, &words.retry(&problem)).await;
@@ -1770,8 +1797,9 @@ impl<T: Runtime> Intake<T> {
             }
             return reply;
         };
-        let val = match typed::part_value(card, n, &inbound.text, words) {
-            Ok(v) => v,
+        let val = match typed::part_value(card, n, &inbound.text, reply, words) {
+            Ok(Some(v)) => v,
+            Ok(None) => return false,
             Err(problem) => {
                 if reply {
                     self.correct(card, row, &words.retry(&problem)).await;
@@ -1837,7 +1865,7 @@ mod tests {
     use crate::host::dialogs::dialog_of;
 
     fn typed_answer(card: &Card, text: &str) -> Result<Value, String> {
-        super::typed_answer(card, text, &typed::words(Language::English))
+        super::typed_answer(card, text, true, &typed::words(Language::English)).map(Option::unwrap)
     }
 
     /// Local-only dialogs are remembered while open and forgotten once gone.
@@ -1998,6 +2026,7 @@ mod tests {
             body,
             stamp: "s".into(),
             state: State::Open,
+            reply_ready: true,
             draft: items.as_deref().map_or_default(panel::draft),
             items,
             extra: Vec::new(),
@@ -2262,7 +2291,7 @@ mod tests {
         let ko = typed::words(Language::Korean);
         assert_eq!(
             ko.hint,
-            "번호를 누르거나, 원하는 답을 채팅으로 보내 주세요."
+            "이 메시지에 파일 없이 답장해 주세요. 선택지가 있으면 번호나 이름만 보내셔도 돼요."
         );
         assert_eq!(ko.answered, "주인님이 채팅으로 답했습니다.");
         assert_eq!(
@@ -2273,7 +2302,7 @@ mod tests {
         let en = typed::words(Language::English);
         assert_eq!(
             en.hint,
-            "Reply to this message with a number or your answer."
+            "Reply here without files. If there are options, you can also send a number or label."
         );
         assert_eq!(
             en.retry("x"),
@@ -2282,9 +2311,12 @@ mod tests {
         let confirm = dialog_of(&json!({"id": "c", "method": "confirm", "title": "Go?"})).unwrap();
         let mut cc = card(&confirm);
         cc.kind = Kind::Confirm;
-        assert_eq!(super::typed_answer(&cc, "maybe", &ko), Err(ko.number(2)));
         assert_eq!(
-            super::typed_answer(&cc, " ", &ko),
+            super::typed_answer(&cc, "maybe", true, &ko),
+            Err(ko.number(2))
+        );
+        assert_eq!(
+            super::typed_answer(&cc, " ", true, &ko),
             Err(ko.length.to_string())
         );
     }
@@ -2301,41 +2333,59 @@ mod tests {
         assert_eq!(typed::part_of(&c, None), None, "three parts open");
         assert_eq!(typed::part_of(&c, Some(1)), Some(1));
         assert_eq!(
-            typed::part_value(&c, 1, "2", &en),
-            Ok(panel::Val::Picks(vec![1]))
+            typed::part_value(&c, 1, "2", false, &en),
+            Ok(Some(panel::Val::Picks(vec![1])))
         );
         assert_eq!(
-            typed::part_value(&c, 0, "b", &en),
-            Ok(panel::Val::Picks(vec![1]))
+            typed::part_value(&c, 0, "b", true, &en),
+            Ok(Some(panel::Val::Picks(vec![1])))
         );
-        // OMP takes custom input for an `ask` question.
+        // A reply can supply custom input even when an `ask` part offers choices.
+        assert_eq!(typed::part_value(&c, 0, "neither", false, &en), Ok(None));
         assert_eq!(
-            typed::part_value(&c, 0, "neither", &en),
-            Ok(panel::Val::Text("neither".into()))
-        );
-        assert_eq!(
-            typed::part_value(&c, 2, "because", &en),
-            Ok(panel::Val::Text("because".into()))
+            typed::part_value(&c, 0, "neither", true, &en),
+            Ok(Some(panel::Val::Text("neither".into())))
         );
         c.draft[0] = panel::Val::Picks(vec![0]);
         c.draft[1] = panel::Val::Picks(vec![1]);
         assert_eq!(typed::part_of(&c, None), Some(2), "the only open part");
-        c.draft[2] = panel::Val::Text("because".into());
+        assert_eq!(typed::part_value(&c, 2, "because", false, &en), Ok(None));
+        c.draft[2] = typed::part_value(&c, 2, "because", true, &en)
+            .unwrap()
+            .unwrap();
         let a = panel::answer(&c.kind, c.items.as_deref().unwrap(), &c.draft, &en).unwrap();
         assert_eq!(a["answers"][2]["customInput"], "because");
         // A form's choice field takes only its options.
         let html = r#"<form><p>Release</p><fieldset><legend>Channel</legend><label><input type="radio" name="channel" value="s"> Stable</label><label><input type="radio" name="channel" value="b"> Beta</label></fieldset><label>Note <input type="text" name="note" maxlength="5"></label></form>"#;
         let f = card(&dialog_of(&json!({"id": "f", "method": "form", "html": html})).unwrap());
         assert_eq!(
-            typed::part_value(&f, 0, "beta", &en),
-            Ok(panel::Val::Picks(vec![1]))
+            typed::part_value(&f, 0, "beta", true, &en),
+            Ok(Some(panel::Val::Picks(vec![1])))
         );
-        assert_eq!(typed::part_value(&f, 0, "gamma", &en), Err(en.number(2)));
-        assert!(typed::part_value(&f, 1, "too long", &en).is_err());
+        assert_eq!(
+            typed::part_value(&f, 0, "gamma", true, &en),
+            Err(en.number(2))
+        );
+        assert!(typed::part_value(&f, 1, "too long", true, &en).is_err());
         assert_eq!(
             en.recorded("Channel"),
             "Taken for Channel; fill in the rest, then press Submit."
         );
+    }
+
+    #[test]
+    fn plain_ask_answers_must_match_every_choice_unambiguously() {
+        let en = typed::words(Language::English);
+        let mut c = card(&ask(None, true));
+        assert_eq!(
+            super::typed_answer(&c, "1, blue", false, &en),
+            Ok(Some(
+                json!({"answers":[{"id":"q1","selectedOptions":["Red","Blue"]}]})
+            ))
+        );
+        assert_eq!(super::typed_answer(&c, "1, green", false, &en), Ok(None));
+        c.choices.push("RED".into());
+        assert_eq!(super::typed_answer(&c, "red", false, &en), Ok(None));
     }
 
     #[test]

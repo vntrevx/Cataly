@@ -11,6 +11,7 @@ use crate::store::coord::{CoordDone, CoordWrite};
 pub(crate) const QUEUED: &str = "queued";
 /// Files published before 0.2.9; read only by the close guard.
 pub(crate) const FILE: &str = "file";
+#[cfg(any(feature = "ops", test))]
 pub(crate) const BOARD: &str = "board";
 
 pub(crate) const MOVED: &str = "busy: the record changed meanwhile; read it again";

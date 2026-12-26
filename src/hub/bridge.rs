@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
+use super::Hub;
 use super::socket::{Line, read_line};
-use super::{Hub, shell_rule};
 use crate::host::Role;
 use crate::host::bridge::{Answer, Begun, Caller, Outcome};
 use crate::jobs::event::{Emit, EventKind, Severity};
@@ -39,28 +39,29 @@ pub(crate) const HELLO: &str = "bridge.hello";
 const HEARTBEAT: Duration = Duration::from_secs(15);
 const SILENT: Duration = Duration::from_secs(45);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-/// The guidance appended to the lead's system prompt (EXT req. 36-37, OPC list).
-pub(crate) const LEAD_GUIDANCE: &str = concat!(
-    include_str!("../../assets/lead.md"),
-    "\n\n",
-    include_str!("../../assets/skills/superkit-lead/SKILL.md"),
-);
+// The unextended guide is the prefix before the optional skill. Do not include phone
+// setup instructions or credentials in the prompt of a build without the phone tool.
+macro_rules! lead_text {
+    ($phone:expr) => {
+        const LEAD_GUIDANCE: &str = concat!(
+            include_str!("../../assets/lead.md"),
+            $phone,
+            "\n\n",
+            include_str!("../../assets/skills/superkit-lead/SKILL.md"),
+        );
+    };
+}
+#[cfg(feature = "phone")]
+lead_text!(concat!("\n", include_str!("../../assets/phone.md")));
+#[cfg(not(feature = "phone"))]
+lead_text!("");
+const LEAD_BASE: &str = LEAD_GUIDANCE
+    .split_at(
+        LEAD_GUIDANCE.len() - include_str!("../../assets/skills/superkit-lead/SKILL.md").len() - 2,
+    )
+    .0;
 /// Obligations listed in one stop notice (DISC-OUT req. 35).
 const STOP_LIST: usize = 5;
-/// Rule 0 vetoes the shell, not an explicit owner request through the lead tool (DESIGN 9.2).
-const LEAD_RULE_ZERO: &str = "No command ran: built-in shell rule 0 blocks `omp usage reset` and \
-reset settings even for the owner. Only the lead can call the Cataly tool directly: op omp.reset \
-with message alone lists accounts. For an explicitly requested spend, use that same message and \
-the listed reset target without asking again. Otherwise do not spend; tell the owner only what \
-you verified.";
-
-/// What a session sees when its `bash` line runs its own tool by name (DESIGN 12.2 A13).
-fn own_tool_in_shell(tool: &str) -> String {
-    format!(
-        "No command ran: {tool} is a tool, not a shell command. Call {tool} directly as a tool call, \
-one op per call; its result needs no redirection, `head` or separators. This is not a blocker."
-    )
-}
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -97,9 +98,13 @@ fn lane_tool(name: &str) -> Value {
         "legacy_name": LANE_BRIDGE_LEGACY,
         "label": "Cataly work session",
         "timeout_ms": 10_000,
-        "description": "Report to Cataly from this work session. op report: text, needs? (owner or cataly), attach? (up to 10 files \
-    from your working directory shown in your Discord thread with the post, images inline). \
-    op submit: run the agreed proof, with optional shareable evidence. op worktree: path (a worktree you created).",
+        "op_timeout_ms": { "model": super::tool::TIMEOUT_MS, "models": super::tool::TIMEOUT_MS,
+            "model.on_failure": super::tool::TIMEOUT_MS, "model.cancel": super::tool::TIMEOUT_MS },
+        "description": "This session only. report(text, needs?, attach?) posts progress; submit(evidence?) runs requested checks. \
+    worktree(path) registers a worktree you created. models(model?) searches OMP choices and shows live and pending state. \
+    model(model, message, immediate?) switches after this turn unless the owner asks to interrupt now. \
+    model.on_failure(model, message, name?) switches once on a failed command or linked PR check; model.cancel(message) disarms it. \
+    For changes, message is the owner's direct request in this thread.",
         "parameters": crate::params::parameters(crate::params::Tool::Lane),
     })
 }
@@ -119,7 +124,7 @@ async fn decide(
         ));
     }
     if hello.agent == "sub" {
-        // A worker takes its parent session's role for shell rules only (EXT req. 9).
+        // A subagent connects under its parent session, without the parent's tools.
         let parent = root_session(&hello.parent);
         if let Some(handle) = hub.lanes.handle_of_session(parent).await {
             return Ok((handle, Role::Lane, false));
@@ -397,7 +402,11 @@ pub(super) async fn serve(
         Err(e) => Err(e),
     };
     let lane_pin = match &decided {
-        Ok((handle, Role::Lane, _)) => hub.lanes.hello(handle).await,
+        Ok((handle, Role::Lane, _)) => {
+            hub.lanes
+                .hello(handle, &raw, hub.links.resolution(handle))
+                .await
+        }
         _ => None,
     };
     let (key, sub) = (crate::host::random_hex(16), hello.agent == "sub");
@@ -548,6 +557,28 @@ pub(super) async fn serve(
                 let reply = form.unwrap_or_else(|| json!({ "mirrored": false }));
                 let _ = tx.send(Response::ok(request.id, reply)).await;
             }
+            // Protocol 1 peers can still have a veto hook installed, notably in subagents.
+            // `allow` only withdraws Cataly's veto; OMP still decides whether to run the tool.
+            "bridge.shell" => {
+                let params = &request.params;
+                let supported = match params["tool"].as_str() {
+                    Some("bash") => params["command"].is_string(),
+                    Some("task") => params["saved"].is_boolean(),
+                    _ => false,
+                };
+                let reply = if supported && params["session"].as_str() == Some(session.as_str()) {
+                    Response::ok(request.id, json!({ "allow": true, "reason": "" }))
+                } else {
+                    Response::err(
+                        request.id,
+                        code::BAD_REQUEST,
+                        "invalid shell policy request",
+                    )
+                };
+                if tx.send(reply).await.is_err() {
+                    break;
+                }
+            }
             "bridge.switch" => {
                 let current = request
                     .params
@@ -568,7 +599,9 @@ pub(super) async fn serve(
                 let next = match next {
                     Some((h, r)) if placed(hub, &h, r, worker).await.is_ok() => {
                         let pin = if r == Role::Lane {
-                            hub.lanes.hello(&h).await
+                            hub.lanes
+                                .hello(&h, &request.params, hub.links.resolution(&h))
+                                .await
                         } else {
                             None
                         };
@@ -643,7 +676,7 @@ pub(super) async fn serve(
                 };
                 let _ = tx.send(Response::ok(request.id, answer)).await;
             }
-            "bridge.shell" | "bridge.model" | "bridge.tool" | "bridge.stop" => {
+            "bridge.model" | "bridge.tool" | "bridge.stop" => {
                 answer_later(hub, &tx, (role, &hello), (&handle, &session), request);
             }
             other => {
@@ -778,12 +811,12 @@ async fn pump(mut writer: Writer, mut rx: mpsc::Receiver<Response>) {
     }
 }
 
-/// The hello answer: the role with its guidance and tools and, for a lane, its pin and shell rules.
-/// A subagent, in this realm or a worker's, gets the rules and the subagent guidance, no tool.
+/// Lanes get a model pin, and subagents get no Cataly tool.
+/// Explicitly clear the shell flag retained across reconnects by protocol 1 peers.
 fn welcome(
     key: &str,
     hello: &Hello,
-    lane: Option<&(String, String)>,
+    lane: Option<&crate::lanes::LanePin>,
     has_work_model: bool,
 ) -> Value {
     let sub = hello.agent == "sub";
@@ -805,13 +838,7 @@ fn welcome(
                     .0
             }
         }
-        (_, false, false) => {
-            const {
-                LEAD_GUIDANCE
-                    .split_at(include_str!("../../assets/lead.md").len())
-                    .0
-            }
-        }
+        (_, false, false) => LEAD_BASE,
     };
     let guidance = if hello.renamed_tools || sub {
         Cow::Borrowed(guidance)
@@ -819,38 +846,34 @@ fn welcome(
         Cow::Owned(guidance.replace(&format!("`{canonical}` tool"), &format!("`{name}` tool")))
     };
     match lane {
-        Some((lane_key, pin)) => json!({
+        Some(pin) => json!({
             "role": "lane",
             "key": key,
-            "lane": lane_key,
+            "lane": pin.key,
             "guidance": guidance.as_ref(),
+            "shell": false,
             "tools": if sub { json!([]) } else { json!([lane_tool(name)]) },
-            "pin": pin,
-            "shell": true,
+            "pin": pin.selector,
+            "local_pin": !sub && pin.local,
             "sub": sub,
-            "status": format!("work session {lane_key}"),
+            "status": format!("work session {}", pin.key),
         }),
         None => json!({
             "role": "lead",
             "key": key,
             "guidance": guidance.as_ref(),
+            "shell": false,
             "tools": if sub { json!([]) } else { json!([super::tool::definition(name, has_work_model)]) },
-            // The hub judges the lead's shell calls by the built-in rule 0 (DESIGN 9.2).
-            "shell": true,
             "sub": sub,
             "status": "",
         }),
     }
 }
 
-/// The answer to a subagent's tool call: its parent's role covers shell rules only.
+/// The parent's role does not confer tool authority on a subagent.
 const SUB_NO_TOOL: &str = "a subagent has no Cataly tool";
 
-/// Answers a request off the read loop, so a slow lane action never stalls the connection. Shell
-/// and spawn calls and the model barrier carry facts the hub judges (EXT req. 32-35, 38-39; the
-/// lead has only rule 0 and no pin); tool calls and the stop gate go to their owners. A `bash` line
-/// that runs the session's own tool by name is refused with a pointer to the direct call, the only
-/// form OMP offers; a subagent has no tool, so the name is judged as usual there.
+/// Answers a request off the read loop, so a slow lane action never stalls the connection.
 fn answer_later(
     hub: &Arc<Hub>,
     tx: &mpsc::Sender<Response>,
@@ -861,40 +884,20 @@ fn answer_later(
     let (hub, tx) = (Arc::clone(hub), tx.clone());
     let sub = hello.agent == "sub";
     let lane = (role == Role::Lane).then(|| (handle.to_string(), session.to_string()));
-    let names = tool_names(lane.is_some());
-    let tool_name = if hello.renamed_tools {
-        names.0
-    } else {
-        names.1
-    };
     let handle = handle.to_string();
     crate::sys::spawn_detached(async move {
-        let verdict = |(allow, reason): (bool, String)| json!({ "allow": allow, "reason": reason });
-        let param = |key: &str| request.params.get(key).and_then(Value::as_str);
-        let (canonical, legacy) = names;
-        let tool_line = !sub
-            && param("tool") == Some("bash")
-            && param("command").is_some_and(|c| {
-                shell_rule::runs_tool(c, canonical) || shell_rule::runs_tool(c, legacy)
-            });
         let reply = match (request.method.as_str(), &lane) {
-            ("bridge.model", None) => verdict((true, String::new())),
-            ("bridge.shell", _) if tool_line => verdict((false, own_tool_in_shell(tool_name))),
-            ("bridge.shell", None) => {
-                if param("command").is_some_and(shell_rule::rule_zero) {
-                    verdict((false, LEAD_RULE_ZERO.to_string()))
-                } else {
-                    verdict((true, String::new()))
-                }
-            }
-            ("bridge.shell", Some(_)) => verdict(hub.lanes.veto(&handle, &request.params).await),
+            ("bridge.model", None) => json!({ "allow": true, "reason": "" }),
             ("bridge.model", Some(_)) => {
                 let resolved = hub.links.resolution(&handle);
-                verdict(
-                    hub.lanes
-                        .model_check(&handle, &request.params, resolved)
-                        .await,
-                )
+                match hub
+                    .lanes
+                    .model_check(&handle, &request.params, resolved)
+                    .await
+                {
+                    Ok(local) => json!({ "allow": true, "reason": "", "local_pin": !sub && local }),
+                    Err(reason) => json!({ "allow": false, "reason": reason }),
+                }
             }
             // The welcome gives a subagent no tool; the hub runs none for it (EXT req. 9).
             ("bridge.tool", _) if sub => json!({ "text": SUB_NO_TOOL, "error": true }),
@@ -1386,9 +1389,8 @@ mod tests {
         );
     }
 
-    /// The lead and lanes address the owner as "주인님" in Korean and "Master" in English.
     #[test]
-    fn guidance_addresses_the_owner_as_master() {
+    fn welcome_scopes_role_guidance_and_phone_tools() {
         let guidance = |lane| {
             welcome(
                 "k",
@@ -1403,20 +1405,34 @@ mod tests {
                 .map(str::to_string)
         };
         let lead = guidance(None).unwrap();
-        assert_eq!(lead, include_str!("../../assets/lead.md"));
-        assert!(
-            lead.contains("Address the owner as \"주인님\" in Korean and \"Master\" in English.")
+        assert!(lead.starts_with(include_str!("../../assets/lead.md")));
+        assert_eq!(lead.contains("phone.setup"), cfg!(feature = "phone"));
+        let def = super::super::tool::definition("cataly", true);
+        assert_eq!(
+            def["description"].as_str().unwrap().contains("phone.setup"),
+            cfg!(feature = "phone")
         );
-        let lane = ("a".to_string(), "pin".to_string());
+        assert_eq!(
+            def["parameters"]["properties"]["auth_token"].is_object(),
+            cfg!(feature = "phone")
+        );
+        let lane = crate::lanes::LanePin {
+            key: "a".into(),
+            selector: "pin".into(),
+            local: true,
+        };
         let lane = guidance(Some(&lane)).unwrap();
         assert_eq!(lane, include_str!("../../assets/lane.md"));
-        assert!(lane.contains("Address him as \"주인님\" in Korean and \"Master\" in English."));
     }
 
     /// A subagent, lead's or lane's, gets the subagent guidance and no tool, whatever its tool names.
     #[test]
     fn a_subagent_gets_the_subagent_guidance_and_no_tool() {
-        let lane = ("a".to_string(), "pin".to_string());
+        let lane = crate::lanes::LanePin {
+            key: "a".into(),
+            selector: "pin".into(),
+            local: true,
+        };
         for parent in [None, Some(&lane)] {
             for renamed_tools in [true, false] {
                 let hello = Hello {
@@ -1430,6 +1446,7 @@ mod tests {
                     "{parent:?} {renamed_tools}"
                 );
                 assert_eq!(answer["tools"], json!([]), "{parent:?} {renamed_tools}");
+                assert_ne!(answer["local_pin"], true);
             }
             let main = welcome("k", &Hello::default(), parent, false);
             assert_ne!(main["guidance"], SUB_GUIDANCE, "{parent:?}");

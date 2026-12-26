@@ -529,34 +529,21 @@ pub(super) fn answer_parts(
     split_parts(&render_tables(text), limit).ok_or_else(|| "empty answer".into())
 }
 
-/// Refuses text with an unfilled template field (`{name}`), a placeholder word or a banned
-/// character; the reason names what matched.
+/// Refuses only words and characters the owner configured, naming what matched.
 pub(crate) fn check(text: &str, checks: &Checks) -> Result<(), String> {
-    let bytes = text.as_bytes();
-    for (i, _) in text.match_indices('{') {
-        let name: String = text
-            .get(i + 1..)
-            .unwrap_or_default()
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        let starts_ok = name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
-        if starts_ok && bytes.get(i + 1 + name.len()) == Some(&b'}') {
-            return Err(format!("unfilled template field {{{name}}}"));
+    if !checks.placeholders.is_empty() {
+        let lower = text.to_lowercase();
+        if let Some(word) = checks
+            .placeholders
+            .iter()
+            .find(|w| !w.is_empty() && lower.contains(&w.to_lowercase()))
+        {
+            return Err(format!("placeholder word '{word}'"));
         }
     }
-    let lower = text.to_lowercase();
-    if let Some(word) = checks
-        .placeholders
-        .iter()
-        .find(|w| !w.is_empty() && lower.contains(&w.to_lowercase()))
+    if !checks.banned.is_empty()
+        && let Some(c) = text.chars().find(|c| checks.banned.contains(c))
     {
-        return Err(format!("placeholder word '{word}'"));
-    }
-    if let Some(c) = text.chars().find(|c| checks.banned.contains(c)) {
         return Err(format!("banned character U+{:04X}", u32::from(c)));
     }
     Ok(())
@@ -821,11 +808,7 @@ mod tests {
             placeholders: vec!["lorem ipsum".into()],
             banned: vec!['\u{2014}'],
         };
-        assert!(check("all good {\"a\": 1} { spaced }", &checks).is_ok());
-        assert_eq!(
-            check("hello {name}", &checks).unwrap_err(),
-            "unfilled template field {name}"
-        );
+        assert!(check(r#"hello {name} {"a": "{foo_bar}"} { spaced }"#, &checks).is_ok());
         assert!(
             check("Lorem Ipsum here", &checks)
                 .unwrap_err()

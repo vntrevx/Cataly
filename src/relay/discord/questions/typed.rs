@@ -4,13 +4,16 @@
 
 use super::super::form::{Limits, Misfit};
 use super::panel::{Item, Val};
-use super::{Card, Kind, neutral, pick};
+use super::{Card, Kind, neutral, picks};
 use crate::config::Language;
 
 /// The texts around typed answers. A pair is the text before and after the inserted value.
 pub(super) struct Words {
     /// Under a question that takes a typed answer.
     pub(super) hint: &'static str,
+    /// Native confirmations and selections require an explicit card target.
+    pub(super) choice_hint: &'static str,
+    pub(super) not_shown: &'static str,
     /// Under a question with menus.
     pub(super) panel_hint: &'static str,
     /// Added to a card answered by a typed reply.
@@ -52,8 +55,10 @@ pub(super) struct Words {
 pub(super) const fn words(language: Language) -> Words {
     match language {
         Language::Korean => Words {
-            hint: "번호를 누르거나, 원하는 답을 채팅으로 보내 주세요.",
-            panel_hint: "메뉴에서 고르고 Fill in으로 글을 채운 뒤 Submit을 눌러 주세요. 질문 하나에 답장으로 답할 수도 있어요.",
+            hint: "이 메시지에 파일 없이 답장해 주세요. 선택지가 있으면 번호나 이름만 보내셔도 돼요.",
+            choice_hint: "이 메시지에 파일 없이 번호나 이름으로 답장하거나, 버튼이 있으면 눌러 주세요.",
+            not_shown: "아직 질문이 표시되지 않아 답을 받지 못했어요. 질문이 보이면 그 메시지에 답장해 주세요.",
+            panel_hint: "메뉴에서 고르고 Fill in으로 글을 채운 뒤 Submit을 눌러 주세요. 질문 하나에 파일 없이 답장할 수도 있어요.",
             answered: "주인님이 채팅으로 답했습니다.",
             which: "열린 질문이 여러 개예요. 답할 질문의 메시지에 답장하거나 메뉴를 써 주세요",
             length: "답은 1자에서 2000자까지예요",
@@ -80,8 +85,10 @@ pub(super) const fn words(language: Language) -> Words {
             language,
         },
         Language::English => Words {
-            hint: "Reply to this message with a number or your answer.",
-            panel_hint: "Choose in the menus, use Fill in for text, then press Submit. You can also reply to one question.",
+            hint: "Reply here without files. If there are options, you can also send a number or label.",
+            choice_hint: "Reply to this message with a number or label and no files, or use a button if shown.",
+            not_shown: "That answer was not recorded. Reply to the question once it appears.",
+            panel_hint: "Choose in the menus, use Fill in for text, then press Submit. You can also reply to one question without files.",
             answered: "Answered by Master's reply.",
             which: "several parts are open; reply to that part's message or use the menus",
             length: "answers are 1 to 2000 characters",
@@ -241,29 +248,30 @@ pub(super) fn part_of(card: &Card, replied: Option<usize>) -> Option<usize> {
 }
 
 /// A typed answer to part `n`: option numbers or labels for a choice (comma-separated where
-/// several may be picked), free text where OMP takes it (an `ask` question, a text field).
-pub(super) fn part_value(card: &Card, n: usize, text: &str, words: &Words) -> Result<Val, String> {
+/// several may be picked). Only a reply can supply free text, even for the last open part.
+pub(super) fn part_value(
+    card: &Card,
+    n: usize,
+    text: &str,
+    reply: bool,
+    words: &Words,
+) -> Result<Option<Val>, String> {
     let text = text.trim();
     if text.is_empty() || text.chars().count() > 2000 {
         return Err(words.length.into());
     }
     match card.items.as_ref().and_then(|items| items.get(n)) {
-        Some(Item::Choice { options, multi, .. }) => {
-            let given: Vec<&str> = if *multi {
-                text.split(',').collect()
-            } else {
-                vec![text]
-            };
-            let picked: Option<Vec<usize>> = given.iter().map(|g| pick(options, g)).collect();
-            match picked {
-                Some(p) => Ok(Val::Picks(p)),
-                None if matches!(card.kind, Kind::Asks { .. }) => Ok(Val::Text(text.to_string())),
-                None => Err(words.number(options.len())),
+        Some(Item::Choice { options, multi, .. }) => match picks(options, text, *multi, Some) {
+            Some(p) => Ok(Some(Val::Picks(p))),
+            None if matches!(card.kind, Kind::Asks { .. }) => {
+                Ok(reply.then(|| Val::Text(text.to_string())))
             }
-        }
+            None => Err(words.number(options.len())),
+        },
+        Some(Item::Text { .. }) if !reply => Ok(None),
         Some(Item::Text { label, limits, .. }) => {
             words.check(&neutral(label), limits, text)?;
-            Ok(Val::Text(text.to_string()))
+            Ok(Some(Val::Text(text.to_string())))
         }
         None => Err(words.which.into()),
     }

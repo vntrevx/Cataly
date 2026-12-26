@@ -3,7 +3,7 @@
 //! umask), runs the Discord steps only the owner can take (the bot token, asked without echo; the
 //! invite link, then a wait for the bot to join), offers a voice provider on first interactive
 //! setup, and fills in defaults: the application's owner as the owner, `#cataly`, `#cataly-ops`
-//! and the forum `#cataly-work` found or created, OMP's default model, remote approvals on, the home
+//! and the forum `#cataly-work` found or created, a chat model, remote approvals on, the home
 //! backup to `<gh login>/cataly-home`, the health and pressure jobs, and the user service. It shows
 //! one short summary and asks one yes/no before it changes anything; `--yes` answers it in scripts.
 //! A default is applied only where the config says nothing yet, so a second run shows what is set
@@ -38,6 +38,10 @@ use crate::sys::fs::read_private;
 use crate::sys::install::Layout;
 use crate::sys::paths::Paths;
 
+#[path = "windows_onboarding/prompt.rs"]
+pub(super) mod prompt;
+use prompt::{Choice, Field, Label, Prompt, RECOMMENDED_CHAT, Title};
+
 /// The settings setup writes straight from their flags: (section, key, flag).
 const MANAGED: [(&str, &str, &str); 11] = [
     ("hub", "log_level", "--log-level"),
@@ -56,6 +60,29 @@ const MANAGED: [(&str, &str, &str); 11] = [
 const JOBS: [&str; 2] = ["health", "pressure"];
 /// How long one question waits for its answer.
 const ANSWER_WAIT: Duration = Duration::from_mins(30);
+
+/// Only OMP's subscription logins, never the corresponding API providers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChatAccount {
+    ChatGpt,
+    Claude,
+}
+
+impl ChatAccount {
+    pub(super) fn provider(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "openai-codex",
+            Self::Claude => "anthropic",
+        }
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "ChatGPT",
+            Self::Claude => "Claude",
+        }
+    }
+}
 
 /// The owner's terminal. Answers are read on their own thread, so every wait for one is bounded.
 pub(super) struct Terminal {
@@ -101,13 +128,27 @@ impl Terminal {
         }
     }
 
+    /// Also wake on a line while an OMP browser callback races a manual answer. Never
+    /// leave a blocked reader behind to swallow the answer to the next question.
+    #[cfg(windows)]
+    pub(super) async fn wizard_answer(&self) -> Option<String> {
+        let mut input = self.wizard.clone()?;
+        loop {
+            match self.lines.try_recv() {
+                Ok(answer) => return Some(answer),
+                Err(mpsc::TryRecvError::Disconnected) => return None,
+                Err(mpsc::TryRecvError::Empty) => input.changed().await.ok()?,
+            }
+        }
+    }
+
     fn reader(#[cfg(windows)] wizard: bool) -> Self {
         let stdin = std::io::stdin();
         let (tx, lines) = mpsc::channel();
         #[cfg(windows)]
         let (read, requests) = mpsc::channel();
         #[cfg(windows)]
-        let (notify_closed, closed) = wizard.then(|| watch::channel(false)).unzip();
+        let (notify, closed) = wizard.then(|| watch::channel(false)).unzip();
         std::thread::spawn(move || {
             let input = stdin.lock().lines();
             // A Windows console read must start after the prompt sets its echo mode.
@@ -126,10 +167,14 @@ impl Terminal {
                 if tx.send(line).is_err() {
                     break;
                 }
+                #[cfg(windows)]
+                if let Some(input) = &notify {
+                    input.send_replace(false);
+                }
             }
             #[cfg(windows)]
-            if let Some(closed) = notify_closed {
-                closed.send_replace(true);
+            if let Some(input) = notify {
+                input.send_replace(true);
             }
         });
         Self {
@@ -142,11 +187,24 @@ impl Terminal {
     }
 
     /// One answer, trimmed; `None` when stdin closed or no answer came in time.
-    pub(super) fn ask(&self, question: &str) -> Option<String> {
+    pub(super) fn ask(&self, prompt: Prompt<&str>, question: &str) -> Option<String> {
         #[cfg(windows)]
         if self.wizard.is_some() {
-            return self.wizard_input('P', question);
+            out::wizard_record('Q', &prompt).ok()?;
+            return self
+                .lines
+                .recv_timeout(ANSWER_WAIT)
+                .ok()
+                .map(|line| line.trim().to_string());
         }
+        if matches!(prompt, Prompt::Secret(_)) {
+            self.hidden(question)
+        } else {
+            self.console(question)
+        }
+    }
+
+    fn console(&self, question: &str) -> Option<String> {
         out::prompt(&format!("{question} "));
         #[cfg(windows)]
         let answer = self
@@ -162,17 +220,27 @@ impl Terminal {
         answer.map(|a| a.trim().to_string())
     }
 
-    #[cfg(windows)]
-    fn wizard_input(&self, kind: char, question: &str) -> Option<String> {
-        out::wizard_frame(kind, question).ok()?;
-        self.lines
-            .recv_timeout(ANSWER_WAIT)
-            .ok()
-            .map(|line| line.trim().to_string())
+    pub(super) fn menu<T: serde::Serialize + AsRef<str>>(
+        &self,
+        title: Title,
+        selected: Option<usize>,
+        choices: &[Choice<T>],
+        question: &str,
+    ) -> Option<String> {
+        if !out::wizard_active() {
+            return self.console(question);
+        }
+        for choice in choices {
+            out::wizard_record('O', choice).ok()?;
+        }
+        self.ask(Prompt::Menu { title, selected }, question)
+            .filter(|reply| choices.iter().any(|choice| choice.1.as_ref() == reply))
     }
 
-    fn yes(&self, question: &str) -> bool {
-        match self.ask(&format!("{question} [Y/n]")).as_deref() {
+    fn confirm_apply(&self, items: &[Item]) -> bool {
+        let prompt = apply_prompt(items);
+        match self.ask(prompt, "Apply these changes? [Y/n]").as_deref() {
+            Some(answer) if out::wizard_active() => answer == "yes",
             Some("") => true,
             Some(a) => matches!(a.to_ascii_lowercase().as_str(), "y" | "yes"),
             None => false,
@@ -185,87 +253,95 @@ impl Terminal {
         mut models: Vec<String>,
         saved: Option<&str>,
         default: Option<&str>,
-        login: impl FnOnce() -> Result<Vec<String>, Failure>,
-    ) -> Result<String, Failure> {
-        let default = default.filter(|id| models.iter().any(|model| model == id));
-        let mut providers = std::collections::BTreeSet::new();
-        for model in &models {
-            if let Some((provider, _)) = model.split_once('/')
-                && providers.insert(provider)
-            {
-                #[cfg(windows)]
-                out::wizard_frame('M', model).map_err(|e| Failure::Refused(e.to_string()))?;
-            }
-        }
-        let question = if let Some(saved) = saved {
-            format!("Current chat: {saved}")
-        } else {
-            format!("OMP chat: {}", default.unwrap_or_default())
-        };
+        accounts: bool,
+        mut login: impl FnMut(ChatAccount) -> Result<Vec<String>, Failure>,
+    ) -> Result<ChatChoice, Failure> {
         let cancelled = || Failure::Refused("Chat setup cancelled.".into());
-        let answer = self.ask(&question).ok_or_else(cancelled)?;
-        match answer.as_str() {
-            "keep" => return saved.map(str::to_owned).ok_or_else(cancelled),
-            "default" => return default.map(str::to_owned).ok_or_else(cancelled),
-            "skip" if saved.is_none() => return Ok(String::new()),
-            "manual" => return self.choose_model(&[]),
-            "login" => {
-                models = login()?;
-                models.retain(|id| id.starts_with("openai-codex/"));
-                if models.is_empty() {
-                    return Err(Failure::Refused(
-                        "OMP did not list ChatGPT models after sign-in. Choose Retry to check your account.".into(),
-                    ));
+        let belongs =
+            |model: &str, provider: &str| model.split_once('/').is_some_and(|(p, _)| p == provider);
+        let mut signed_in = None;
+        loop {
+            let (title, selected, choices) =
+                chat_choices(&models, saved, default, accounts, signed_in);
+            let answer = self
+                .menu(title, selected, &choices, "Chat account:")
+                .ok_or_else(cancelled)?;
+            let Choice(label, _) = choices
+                .into_iter()
+                .find(|choice| choice.1 == answer)
+                .ok_or_else(cancelled)?;
+            let account = match label {
+                Label::KeepChat(model) => return Ok(ChatChoice::Other(model)),
+                Label::DefaultChat(model) => return Ok(ChatChoice::listed(model)),
+                Label::PanelOnly | Label::LeaveOff => return Ok(ChatChoice::Other(String::new())),
+                Label::Manual => return self.choose_model(&[]).map(ChatChoice::Other),
+                Label::Provider(provider) => {
+                    models.retain(|id| belongs(id, &provider));
+                    break;
                 }
+                Label::Login => ChatAccount::ChatGpt,
+                Label::LoginClaude => ChatAccount::Claude,
+                _ => return Err(cancelled()),
+            };
+            models = login(account)?;
+            if !models.iter().any(|id| belongs(id, account.provider())) {
+                return Err(Failure::Refused(format!(
+                    "OMP did not list {} models after sign-in. Choose Retry to check your account.",
+                    account.name()
+                )));
             }
-            _ => {
-                let provider = answer
-                    .strip_prefix("provider:")
-                    .filter(|name| providers.contains(name))
-                    .ok_or_else(cancelled)?;
-                models.retain(|id| id.split_once('/').is_some_and(|(p, _)| p == provider));
+            if !accounts {
+                // Earlier Setup versions expect the model list immediately after login.
+                models.retain(|id| belongs(id, account.provider()));
+                break;
             }
+            signed_in = Some(account);
         }
-        self.choose_model(&models)
+        let selected = self.choose_model(&models)?;
+        if !models.contains(&selected) {
+            return Err(Failure::Refused(
+                "Choose a model from the selected OMP account.".into(),
+            ));
+        }
+        Ok(ChatChoice::listed(selected))
     }
 
     fn choose_model(&self, models: &[String]) -> Result<String, Failure> {
-        // A native list scrolls. Only a text terminal needs numbered pages.
-        let page = if out::wizard_active() {
-            models.len().max(1)
-        } else {
-            10
-        };
+        let cancelled = || Failure::Refused("Model selection cancelled.".into());
+        if models.is_empty() {
+            return self
+                .ask(
+                    Prompt::Field(Field::ChatModel),
+                    "Enter a chat model (provider/id) or leave blank to skip:",
+                )
+                .ok_or_else(cancelled);
+        }
+        if out::wizard_active() {
+            // Stream the catalog without allocating another list of model names.
+            for model in models {
+                out::wizard_record('O', &Choice(Label::Model, model))
+                    .map_err(|err| Failure::Refused(err.to_string()))?;
+            }
+            let prompt = Prompt::Menu {
+                title: Title::Model,
+                selected: recommended_index(models).or_else(|| (models.len() == 1).then_some(0)),
+            };
+            return self.ask(prompt, "Chat model:").ok_or_else(cancelled);
+        }
+        // Only a text terminal needs numbered pages.
+        let page = 10;
         let mut start = 0;
         loop {
             for (i, model) in models.iter().enumerate().skip(start).take(page) {
-                #[cfg(windows)]
-                if self.wizard.is_some() && std::env::var_os("CATALY_SETUP_MODEL_LIST").is_some() {
-                    out::wizard_frame('M', model).map_err(|e| Failure::Refused(e.to_string()))?;
-                }
-                if !out::wizard_active() {
-                    out::line(&format!("{}. {model}", i + 1));
-                }
+                out::line(&format!("{}. {model}", i + 1));
             }
-            let prompt = if models.is_empty() {
-                "Enter a chat model (provider/id) or leave blank to skip:"
-            } else if models.len() <= page {
-                "Chat model: number or provider/id. Leave blank for panel only:"
+            let prompt = if models.len() <= page {
+                "Chat model: number or provider/id. Leave blank for no chat:"
             } else {
-                "Chat model: number or provider/id. N/P: next/previous. Blank: panel only."
+                "Chat model: number or provider/id. N/P: next/previous. Blank: no chat."
             };
-            let answer = self
-                .ask(prompt)
-                .ok_or_else(|| Failure::Refused("Model selection cancelled.".into()))?;
-            if models.is_empty() || answer.is_empty() {
-                return Ok(answer);
-            }
-            if model_selector(&answer) {
-                if out::wizard_active() && !models.contains(&answer) {
-                    return Err(Failure::Refused(
-                        "Choose a model from the selected OMP account.".into(),
-                    ));
-                }
+            let answer = self.console(prompt).ok_or_else(cancelled)?;
+            if answer.is_empty() || model_selector(&answer) {
                 return Ok(answer);
             }
             if answer.eq_ignore_ascii_case("n") && start + page < models.len() {
@@ -287,21 +363,21 @@ impl Terminal {
     /// One answer typed without echo. `None` also when echo cannot be turned off: then nothing is
     /// asked, so a token never shows on the screen.
     #[cfg(unix)]
-    pub(super) fn hidden(&self, question: &str) -> Option<String> {
+    fn hidden(&self, question: &str) -> Option<String> {
         use rustix::termios::{LocalModes, OptionalActions, tcgetattr, tcsetattr};
         let stdin = std::io::stdin();
         let saved = tcgetattr(&stdin).ok()?;
         let mut quiet = saved.clone();
         quiet.local_modes.remove(LocalModes::ECHO);
         tcsetattr(&stdin, OptionalActions::Now, &quiet).ok()?;
-        let answer = self.ask(question);
+        let answer = self.console(question);
         let _ = tcsetattr(&stdin, OptionalActions::Now, &saved);
         out::line("");
         answer
     }
 
     #[cfg(windows)]
-    pub(super) fn hidden(&self, question: &str) -> Option<String> {
+    fn hidden(&self, question: &str) -> Option<String> {
         use winsafe::HSTD;
         use winsafe::co::{CONSOLE, STD_HANDLE};
 
@@ -312,10 +388,6 @@ impl Terminal {
             }
         }
 
-        if self.wizard.is_some() {
-            return self.wizard_input('S', question);
-        }
-
         // GetStdHandle borrows the process's stdin; closing it here affects the reader too.
         let stdin = HSTD::GetStdHandle(STD_HANDLE::INPUT).ok()?.leak();
         let mode = stdin.GetConsoleMode().ok()?;
@@ -323,11 +395,112 @@ impl Terminal {
             .SetConsoleMode(mode ^ (mode & CONSOLE::ENABLE_ECHO_INPUT))
             .ok()?;
         let restore = Restore(stdin, mode);
-        let answer = self.ask(question);
+        let answer = self.console(question);
         drop(restore);
         out::line("");
         answer
     }
+}
+
+/// Manual entry and saved settings never opt work sessions into a new default.
+#[derive(Debug, PartialEq, Eq)]
+enum ChatChoice {
+    Recommended,
+    Other(String),
+}
+
+impl ChatChoice {
+    fn model(&self) -> &str {
+        match self {
+            Self::Recommended => RECOMMENDED_CHAT,
+            Self::Other(model) => model,
+        }
+    }
+
+    fn listed(model: String) -> Self {
+        if model == RECOMMENDED_CHAT {
+            Self::Recommended
+        } else {
+            Self::Other(model)
+        }
+    }
+}
+
+fn recommended_index(models: &[String]) -> Option<usize> {
+    models.iter().position(|model| model == RECOMMENDED_CHAT)
+}
+
+/// Offer and authorize from the same list. Selecting an account is never implicit.
+fn chat_choices(
+    models: &[String],
+    saved: Option<&str>,
+    default: Option<&str>,
+    accounts: bool,
+    signed_in: Option<ChatAccount>,
+) -> (Title, Option<usize>, Vec<Choice<String>>) {
+    let mut choices = Vec::new();
+    if let Some(model) = saved {
+        choices.push(Choice(Label::KeepChat(model.into()), "keep".into()));
+    } else {
+        // A login may have made the recommendation available or removed a prior default.
+        let offered = if signed_in.is_some() && recommended_index(models).is_some() {
+            Some(RECOMMENDED_CHAT)
+        } else {
+            default.filter(|id| models.iter().any(|model| model == id))
+        };
+        if let Some(model) = offered {
+            choices.push(Choice(Label::DefaultChat(model.into()), "default".into()));
+        }
+    }
+    // Keep both subscription providers and sign-ins on the first five-card page.
+    // Put the newly connected account first without reordering its catalog.
+    let first_provider = choices.len();
+    let mut login_at = first_provider;
+    let mut providers = std::collections::BTreeSet::new();
+    for model in models {
+        if let Some((provider, _)) = model.split_once('/')
+            && providers.insert(provider)
+        {
+            let choice = Choice(
+                Label::Provider(provider.into()),
+                format!("provider:{provider}"),
+            );
+            if !accounts || matches!(provider, "openai-codex" | "anthropic") {
+                let index = if signed_in.map(ChatAccount::provider) == Some(provider) {
+                    first_provider
+                } else {
+                    login_at
+                };
+                choices.insert(index, choice);
+                login_at += 1;
+            } else {
+                choices.push(choice);
+            }
+        }
+    }
+    let title = if choices.is_empty() {
+        Title::NoAccounts
+    } else {
+        Title::Chat
+    };
+    let selected = (!matches!(choices.first(), Some(Choice(Label::Provider(_), _)))).then_some(0);
+    choices.insert(login_at, Choice(Label::Login, "login".into()));
+    if accounts {
+        choices.insert(
+            login_at + 1,
+            Choice(Label::LoginClaude, "login:anthropic".into()),
+        );
+    }
+    choices.push(Choice(Label::Manual, "manual".into()));
+    if saved.is_none() {
+        let skip = if cfg!(feature = "ops") {
+            Label::PanelOnly
+        } else {
+            Label::LeaveOff
+        };
+        choices.push(Choice(skip, "skip".into()));
+    }
+    (title, selected, choices)
 }
 
 /// Why a managed token path, owner, room or Cataly chat value is not valid, if it is not.
@@ -706,7 +879,7 @@ pub(super) fn run_setup(
     if !as_json {
         print_summary(paths, &decided.items, creating, pending);
     }
-    let go = pending && (p.flag("--yes") || term.is_some_and(|t| t.yes("Apply these changes?")));
+    let go = pending && (p.flag("--yes") || term.is_some_and(|t| t.confirm_apply(&decided.items)));
     let mut notes = Vec::new();
     if go {
         file::check_unchanged(&paths.config_file, &before).map_err(Failure::Refused)?;
@@ -939,6 +1112,38 @@ fn discord_channels(planned: &Config, d: &Discord) -> Item {
     )
 }
 
+/// Read the catalog once. Only an explicit sign-in refreshes it.
+fn chat_model(
+    path: &Path,
+    saved: Option<&str>,
+    wizard: Option<&Terminal>,
+) -> Result<Option<ChatChoice>, Failure> {
+    let models = block_on(crate::omp::usage::chat_models(path));
+    let default = if saved.is_some() {
+        None
+    } else if recommended_index(&models).is_some() {
+        Some(ChatChoice::Recommended)
+    } else {
+        block_on(crate::omp::usage::default_model(path)).map(ChatChoice::Other)
+    };
+    let Some(input) = wizard else {
+        return Ok(default);
+    };
+    let offered = default.as_ref().map(ChatChoice::model);
+    let accounts = cfg!(windows) && std::env::var("CATALY_SETUP_CHAT_LOGIN").as_deref() == Ok("2");
+    let choice = input.choose_chat(models, saved, offered, accounts, |account| {
+        #[cfg(windows)]
+        return super::windows_onboarding::login_chat(input, path, account);
+        #[cfg(not(windows))]
+        let _ = account;
+        #[cfg(not(windows))]
+        Err(Failure::Refused(
+            "Browser sign-in needs Windows Setup.".into(),
+        ))
+    })?;
+    Ok(Some(choice))
+}
+
 /// CLI setup keeps its unattended defaults. Desktop setup always asks before using an account.
 fn lead(
     planned: &Config,
@@ -968,47 +1173,39 @@ fn lead(
             ));
         }
     }
-    let saved = planned.lead.as_ref().map(|lead| &lead.model);
-    let offered = omp
-        .as_deref()
-        .filter(|_| saved.is_none())
-        .and_then(|path| block_on(crate::omp::usage::default_model(path)));
-    if let (Some(input), Some(path)) = (wizard, omp.as_deref()) {
-        let models = block_on(crate::omp::usage::chat_models(path));
-        let model = input.choose_chat(
-            models,
-            saved.map(String::as_str),
-            offered.as_deref(),
-            || {
-                #[cfg(windows)]
-                return super::windows_onboarding::login_chat(input, path);
-                #[cfg(not(windows))]
-                Err(Failure::Refused(
-                    "Browser sign-in needs Windows Setup.".into(),
-                ))
-            },
-        )?;
-        if !model.is_empty() && Some(&model) != saved {
-            text = set_value(&text, ("cataly", "model", "--model"), &model)?;
-            items.push(Item::new("Cataly", model, true));
-            return Ok(text);
+    let saved = planned.lead.as_ref().map(|lead| lead.model.as_str());
+    if let Some(path) = omp.as_deref()
+        && (wizard.is_some() || saved.is_none())
+        && let Some(choice) = chat_model(path, saved, wizard)?
+        && !choice.model().is_empty()
+        && Some(choice.model()) != saved
+    {
+        text = set_value(&text, ("cataly", "model", "--model"), choice.model())?;
+        match choice {
+            ChatChoice::Recommended => {
+                items.push(Item::new("Cataly", RECOMMENDED_CHAT, true));
+                if saved.is_none() && planned.lanes.model.is_none() {
+                    text =
+                        file::set_work_model(&text, RECOMMENDED_CHAT).map_err(Failure::Refused)?;
+                    items.push(Item::new("work", RECOMMENDED_CHAT, true));
+                }
+            }
+            ChatChoice::Other(model) => {
+                let shown = if wizard.is_some() {
+                    model
+                } else {
+                    format!("{model} (OMP's default model)")
+                };
+                items.push(Item::new("Cataly", shown, true));
+            }
         }
-    }
-    if let Some(model) = saved {
-        items.push(Item::new("Cataly", model.clone(), false));
+    } else if let Some(model) = saved {
+        items.push(Item::new("Cataly", model, false));
     } else if wizard.is_some() {
         items.push(Item::new(
             "Cataly",
-            "Panel only. Messages will wait for a chat model.",
+            "Chat is off. Messages will wait for a chat model.",
             false,
-        ));
-    } else if let Some(model) = offered {
-        text =
-            file::set_lead_model(&text, &model, file::Thinking::Keep).map_err(Failure::Refused)?;
-        items.push(Item::new(
-            "Cataly",
-            format!("{model} (OMP's default model)"),
-            true,
         ));
     } else {
         items.push(Item::new(
@@ -1024,6 +1221,7 @@ fn lead(
 fn eval_item(planned: &Config) -> Item {
     use crate::omp::tools::Eval;
     let shown = |eval| match eval {
+        Eval::Omp => "follows OMP settings",
         Eval::On => "on",
         Eval::Ask => "on, each run needs your approval",
         Eval::Deny => "off",
@@ -1234,24 +1432,29 @@ fn service(
     Ok((text, step))
 }
 
+fn apply_prompt(items: &[Item]) -> Prompt<&'static str> {
+    Prompt::Apply {
+        yes: "yes",
+        no: "no",
+        sets_work_model: items.iter().any(|i| i.what == "work" && i.change),
+    }
+}
+
 /// The one short summary.
 fn print_summary(paths: &Paths, items: &[Item], creating: bool, pending: bool) {
     if out::wizard_active() {
         for item in items {
-            if matches!(
-                item.what,
-                "discord"
-                    | "token"
-                    | "intent"
-                    | "channels"
-                    | "omp"
-                    | "Cataly"
-                    | "voice"
-                    | "voice cost"
-                    | "voice access"
-                    | "folders"
-            ) {
-                out::line(&item.value);
+            match item.what {
+                "Cataly" if item.change => out::line(&format!("Chat model: {}", item.value)),
+                "work" if item.change => {
+                    out::line(&format!(
+                        "Default model for new work sessions: {}",
+                        item.value
+                    ));
+                }
+                "discord" | "token" | "intent" | "channels" | "omp" | "Cataly" | "voice"
+                | "voice cost" | "voice access" | "folders" => out::line(&item.value),
+                _ => {}
             }
         }
         out::line(if pending {
@@ -1488,6 +1691,7 @@ mod tests {
         .iter()
         .map(|id| format!("openai-codex/{id}"))
         .collect();
+        assert_eq!(recommended_index(&models), Some(7));
         let pick = |models: &[String], answers: &[&str]| {
             let (send, lines) = mpsc::channel();
             for answer in answers {
@@ -1544,6 +1748,141 @@ mod tests {
         assert_eq!(choose(&chosen, &["keep"]).ok(), Some(chosen));
     }
 
+    #[test]
+    fn wizard_previews_work_only_when_the_plan_changes_it() {
+        let mut items = vec![Item::new("Cataly", RECOMMENDED_CHAT, true)];
+        let previews_work = |items: &[Item]| {
+            matches!(
+                apply_prompt(items),
+                Prompt::Apply {
+                    sets_work_model: true,
+                    ..
+                }
+            )
+        };
+        assert!(!previews_work(&items));
+        items.push(Item::new("work", RECOMMENDED_CHAT, true));
+        assert!(previews_work(&items));
+    }
+
+    #[test]
+    fn wizard_offers_only_applicable_account_actions() {
+        let models = ["a/one", "a/two", "b/one"].map(String::from);
+        let offered = |saved, default| {
+            let (title, selected, choices) = chat_choices(&models, saved, default, false, None);
+            assert!(matches!(title, Title::Chat));
+            (
+                selected,
+                choices
+                    .into_iter()
+                    .map(|choice| choice.1)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let (selected, choices) = offered(Some("custom/saved"), Some("a/one"));
+        assert_eq!(selected, Some(0));
+        assert_eq!(
+            choices,
+            ["keep", "provider:a", "provider:b", "login", "manual"]
+        );
+        let (selected, choices) = offered(None, Some("a/two"));
+        assert_eq!(selected, Some(0));
+        assert_eq!(
+            choices,
+            [
+                "default",
+                "provider:a",
+                "provider:b",
+                "login",
+                "manual",
+                "skip"
+            ]
+        );
+        let (selected, choices) = offered(None, Some("a/missing"));
+        assert_eq!(selected, None);
+        assert_eq!(
+            choices,
+            ["provider:a", "provider:b", "login", "manual", "skip"]
+        );
+        let (title, selected, choices) = chat_choices(&[], None, None, false, None);
+        assert!(matches!(title, Title::NoAccounts));
+        assert_eq!(selected, Some(0));
+        let [
+            Choice(Label::Login, _),
+            Choice(Label::Manual, _),
+            Choice(skip, reply),
+        ] = choices.as_slice()
+        else {
+            panic!("expected sign-in, manual entry and a way to leave chat off");
+        };
+        assert_eq!(reply, "skip");
+        if cfg!(feature = "ops") {
+            assert!(matches!(skip, Label::PanelOnly));
+        } else {
+            assert!(matches!(skip, Label::LeaveOff));
+        }
+    }
+
+    #[test]
+    fn both_sign_ins_and_subscription_providers_fit_the_first_page() {
+        let (title, _, fresh) = chat_choices(&[], None, None, true, None);
+        assert!(matches!(title, Title::NoAccounts));
+        assert!(matches!(fresh[0].0, Label::Login));
+        assert!(matches!(fresh[1].0, Label::LoginClaude));
+        assert_eq!(fresh[1].1, "login:anthropic");
+
+        let models = [
+            "a/one",
+            "anthropic-api/one",
+            "openai/one",
+            RECOMMENDED_CHAT,
+            "anthropic/chat",
+            "anthropic/other",
+        ]
+        .map(String::from);
+        let (title, selected, choices) = chat_choices(
+            &models,
+            Some("a/one"),
+            None,
+            true,
+            Some(ChatAccount::Claude),
+        );
+        assert!(matches!(title, Title::Chat));
+        assert_eq!(selected, Some(0));
+        assert_eq!(
+            choices.iter().map(|c| c.1.as_str()).collect::<Vec<_>>(),
+            [
+                "keep",
+                "provider:anthropic",
+                "provider:openai-codex",
+                "login",
+                "login:anthropic",
+                "provider:a",
+                "provider:anthropic-api",
+                "provider:openai",
+                "manual",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_profile_can_sign_in_to_claude_alone() {
+        let (send, lines) = mpsc::channel();
+        for answer in ["login:anthropic", "provider:anthropic", "1"] {
+            send.send(answer.into()).unwrap();
+        }
+        drop(send);
+        let result = Terminal { lines }.choose_chat(Vec::new(), None, None, true, |account| {
+            assert_eq!(account, ChatAccount::Claude);
+            Ok(vec!["anthropic/chat".into()])
+        });
+        assert_eq!(
+            result.ok(),
+            Some(ChatChoice::Other("anthropic/chat".into()))
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn wizard_never_silently_uses_a_default_or_another_providers_model() {
@@ -1557,25 +1896,100 @@ mod tests {
                 vec!["anthropic/one".into(), "openai-codex/two".into()],
                 None,
                 Some(default),
-                || {
+                false,
+                |account| {
+                    assert_eq!(account, ChatAccount::ChatGpt);
                     assert_eq!(answers.first(), Some(&"login"));
-                    Ok(vec!["another/one".into(), "openai-codex/new".into()])
+                    Ok(vec![
+                        "another/one".into(),
+                        "openai-codex/new".into(),
+                        RECOMMENDED_CHAT.into(),
+                    ])
                 },
             )
         };
         let id = "anthropic/one";
         assert!(choose(&[], id).is_err());
         assert!(choose(&["default"], "stale/missing").is_err());
-        assert_eq!(choose(&["default"], id).ok().as_deref(), Some(id));
-        assert_eq!(choose(&["skip"], id).ok().as_deref(), Some(""));
+        let other = |model: &str| Some(ChatChoice::Other(model.into()));
+        assert_eq!(choose(&["default"], id).ok(), other(id));
+        assert_eq!(choose(&["skip"], id).ok(), other(""));
         assert_eq!(
-            choose(&["provider:openai-codex", "1"], id).ok().as_deref(),
-            Some("openai-codex/two")
+            choose(&["provider:openai-codex", "1"], id).ok(),
+            other("openai-codex/two")
         );
         assert!(choose(&["provider:openai"], id).is_err());
+        assert!(choose(&["login:anthropic"], id).is_err());
+        assert_eq!(choose(&["login", "1"], id).ok(), other("openai-codex/new"));
+        assert!(choose(&["login"], id).is_err());
         assert_eq!(
-            choose(&["login", "1"], id).ok().as_deref(),
-            Some("openai-codex/new")
+            choose(&["login", "2"], id).ok(),
+            Some(ChatChoice::Recommended)
+        );
+        assert_eq!(
+            choose(&["manual", RECOMMENDED_CHAT], id).ok(),
+            other(RECOMMENDED_CHAT)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn account_selection_refreshes_after_each_login_and_rejects_stale_models() {
+        let choose = |answers: &[&str], refreshed: &[&str]| {
+            let (send, lines) = mpsc::channel();
+            for answer in answers {
+                send.send(answer.to_string()).unwrap();
+            }
+            drop(send);
+            let mut expected = [ChatAccount::ChatGpt, ChatAccount::Claude].into_iter();
+            Terminal { lines }.choose_chat(
+                Vec::new(),
+                None,
+                Some("openai-codex/old"),
+                true,
+                |account| {
+                    assert_eq!(expected.next(), Some(account));
+                    Ok(match account {
+                        ChatAccount::ChatGpt => vec!["openai-codex/old".into()],
+                        ChatAccount::Claude => refreshed.iter().map(ToString::to_string).collect(),
+                    })
+                },
+            )
+        };
+        let models = ["openai-codex/new", "anthropic/chat", "anthropic-api/other"];
+        for (provider, id) in [
+            ("provider:anthropic", "anthropic/chat"),
+            ("provider:openai-codex", "openai-codex/new"),
+        ] {
+            assert_eq!(
+                choose(&["login", "login:anthropic", provider, "1"], &models).ok(),
+                Some(ChatChoice::Other(id.into()))
+            );
+        }
+        for answer in ["openai-codex/new", "anthropic-api/other", "anthropic/old"] {
+            assert!(
+                choose(
+                    &["login", "login:anthropic", "provider:anthropic", answer],
+                    &models
+                )
+                .is_err()
+            );
+        }
+        assert!(choose(&["login", "login:anthropic", "default"], &models).is_err());
+        assert_eq!(
+            choose(
+                &["login", "login:anthropic", "default"],
+                &["anthropic/chat", RECOMMENDED_CHAT]
+            )
+            .ok(),
+            Some(ChatChoice::Recommended)
+        );
+        assert!(
+            choose(
+                &["login", "login:anthropic", "skip"],
+                &["anthropic-api/other"]
+            )
+            .is_err()
         );
     }
 

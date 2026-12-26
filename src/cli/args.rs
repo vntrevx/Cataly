@@ -25,10 +25,12 @@ pub(crate) const COMMANDS: [Spec; 45] = [
     },
     Spec {
         path: &["work", "model"],
-        args: &["key", "recovery-selector"],
-        flags: &["--json"],
+        args: &["key", "provider/id[:effort]"],
+        flags: &["--now", "--json"],
         values: &["--revision"],
-        summary: "finish an interrupted model change using a selector from cataly status work <key>",
+        summary: "change the model in the same work session. A busy session finishes its turn \
+                  first; --now interrupts it and resumes the work. To recover a change, use a \
+                  recovery selector from cataly status work <key> without --now",
     },
     Spec {
         path: &["work", "answer"],
@@ -138,9 +140,17 @@ pub(crate) const COMMANDS: [Spec; 45] = [
     Spec {
         path: &["uninstall"],
         args: &[],
-        flags: &[],
+        flags: if cfg!(windows) {
+            &["--stop", "--purge"]
+        } else {
+            &[]
+        },
         values: &["--prefix"],
-        summary: "remove the program folder and both links; config and state are kept",
+        summary: if cfg!(windows) {
+            "remove Cataly; --stop asks this installation to shut down safely (no --prefix); --stop --purge also deletes default local settings, secrets and history permanently"
+        } else {
+            "remove the program folder and both links; config and state are kept"
+        },
     },
     Spec {
         path: &["service", "enable"],
@@ -530,6 +540,28 @@ fn invocation(words: Vec<String>) -> Result<Invocation, String> {
     {
         return Err(format!("'{}' needs <{missing}>", spec.path.join(" ")));
     }
+    if parsed.is(&["work", "model"])
+        && let Some(selector) = parsed.args.get(1)
+    {
+        if selector.starts_with("recover:") {
+            if crate::host::model::Recovery::parse(selector).is_none() {
+                return Err("use a model recovery selector from cataly status work <key>".into());
+            }
+            if parsed.flag("--now") {
+                return Err("--now cannot be used with a model recovery selector".into());
+            }
+        } else if let Some(error) = crate::lanes::record::model_error(selector) {
+            return Err(error);
+        }
+    }
+    #[cfg(windows)]
+    if parsed.flag("--stop") && parsed.value("--prefix").is_some() {
+        return Err("run uninstall --stop from the installed command, without --prefix".into());
+    }
+    #[cfg(windows)]
+    if parsed.flag("--purge") && !parsed.flag("--stop") {
+        return Err("uninstall --purge requires --stop on the installed Windows command".into());
+    }
     Ok(Invocation::Run(parsed))
 }
 
@@ -603,6 +635,29 @@ mod tests {
     }
 
     #[test]
+    fn work_model_accepts_exact_selectors_but_never_interrupts_for_recovery() {
+        let recovery = "recover:0123456789abcdef0123456789abcdef:target";
+        let p = run(&[
+            "work",
+            "model",
+            "build",
+            "provider/id:high",
+            "--revision",
+            "1:2",
+            "--now",
+            "--json",
+        ]);
+        assert!(p.flag("--now") && p.flag("--json"));
+        assert_eq!(p.value("--revision"), Some("1:2"));
+        assert!(!run(&["work", "model", "build", recovery]).flag("--now"));
+        let error = parse(words(&["work", "model", "build", recovery, "--now"])).unwrap_err();
+        assert!(error.contains("--now"), "{error}");
+        for invalid in ["recover:bad/target", "alias", "provider/*"] {
+            assert!(parse(words(&["work", "model", "build", invalid])).is_err());
+        }
+    }
+
+    #[test]
     fn value_flags_take_the_next_word_verbatim() {
         let p = run(&["config", "check", "--file", "--help"]);
         assert_eq!(p.value("--file"), Some("--help"));
@@ -624,6 +679,21 @@ mod tests {
             (&["job", "run", ""][..], "empty name refused"),
             (&["job", "run", "a", "b"][..], "unexpected argument 'b'"),
             (&["status", "--verbose"][..], "unknown flag --verbose"),
+            (&["uninstall", "--force"][..], "unknown flag --force"),
+            #[cfg(windows)]
+            (&["uninstall", "--purge"][..], "requires --stop"),
+            #[cfg(windows)]
+            (
+                &["uninstall", "--stop", "--purge", "--prefix", "other"][..],
+                "without --prefix",
+            ),
+            #[cfg(unix)]
+            (&["uninstall", "--stop"][..], "unknown flag --stop"),
+            #[cfg(windows)]
+            (
+                &["uninstall", "--stop", "--prefix", "other"][..],
+                "without --prefix",
+            ),
             (&["launch"][..], "unknown command 'launch'"),
             (&["events", "--limit", " "][..], "non-empty value"),
             (

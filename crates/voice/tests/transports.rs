@@ -13,6 +13,8 @@
     clippy::chunks_exact_to_as_chunks
 )]
 
+#[path = "../../../tests/support/discord_voice.rs"]
+mod discord_voice;
 #[path = "../../../tests/support/realtime.rs"]
 mod realtime;
 #[path = "../../../tests/support/voice_host.rs"]
@@ -75,7 +77,7 @@ struct Harness {
     server: realtime::Server,
     owner: mpsc::Sender<Vec<i16>>,
     play: mpsc::Receiver<Vec<i16>>,
-    presence: watch::Sender<bool>,
+    presence: watch::Sender<Option<u64>>,
     control: mpsc::Sender<Control>,
     _stop: watch::Sender<bool>,
     task: JoinHandle<Result<(), String>>,
@@ -146,7 +148,7 @@ async fn codex_keeps_audio_and_briefing_live_while_lead_accepts_distinct_work() 
     *realtime::lock(&host.codex) = Some(offer);
     let (owner, audio) = mpsc::channel(256);
     let (speaker, mut playback) = mpsc::channel(256);
-    let (present, presence) = watch::channel(false);
+    let (present, presence) = watch::channel(None);
     let (control, commands) = mpsc::channel(8);
     let (_stop, shutdown) = watch::channel(false);
     let mut config = settings("http://127.0.0.1:1", Transport::WebRtc);
@@ -167,7 +169,7 @@ async fn codex_keeps_audio_and_briefing_live_while_lead_accepts_distinct_work() 
         commands,
         shutdown,
     ));
-    present.send(true).unwrap();
+    present.send(Some(1)).unwrap();
     let mut socket = tokio::time::timeout(Duration::from_secs(3), sideband)
         .await
         .unwrap()
@@ -409,7 +411,7 @@ async fn codex_keeps_audio_and_briefing_live_while_lead_accepts_distinct_work() 
         .unwrap()
         .unwrap();
     assert_eq!(pong, Message::Pong(vec![1].into()));
-    present.send(false).unwrap();
+    present.send(None).unwrap();
     assert_eq!(codex_read(&mut socket).await["type"], "session.close");
     tokio::time::timeout(Duration::from_secs(3), task)
         .await
@@ -433,7 +435,7 @@ async fn harness(
     tweak(&mut s);
     let (owner, owner_rx) = mpsc::channel(1024);
     let (play_tx, play) = mpsc::channel(4096);
-    let (presence, presence_rx) = watch::channel(false);
+    let (presence, presence_rx) = watch::channel(None);
     let (control, control_rx) = mpsc::channel(8);
     let (stop, stop_rx) = watch::channel(false);
     let task = tokio::spawn(cataly_voice::run_with_audio(
@@ -481,7 +483,7 @@ async fn a_waiting_call_wakes_only_for_input() {
     let waker = Waker::from(Arc::clone(&counter));
     let (_owner, owner) = mpsc::channel(1);
     let (play, _play) = mpsc::channel(1);
-    let (_presence, presence) = watch::channel(false);
+    let (_presence, presence) = watch::channel(None);
     let (control_tx, control) = mpsc::channel(1);
     let (stop, shutdown) = watch::channel(false);
     let call = cataly_voice::run_with_audio(
@@ -613,7 +615,7 @@ async fn wake_lead_in_and_pace(t: Transport) {
         s.idle_close = Duration::from_secs(2);
     })
     .await;
-    h.presence.send(true).unwrap();
+    h.presence.send(Some(1)).unwrap();
     assert!(
         h.until(Duration::from_secs(10), |h| h.sessions() == 1)
             .await
@@ -700,7 +702,7 @@ async fn barge_in(t: Transport) {
         ..Script::default()
     };
     let mut h = harness(t, script, FakeHost::new(), |_| {}).await;
-    h.presence.send(true).unwrap();
+    h.presence.send(Some(1)).unwrap();
     assert!(
         h.until(Duration::from_secs(10), |h| h.sessions() == 1)
             .await
@@ -752,7 +754,7 @@ async fn pass_outcomes(t: Transport) -> Vec<String> {
         Passed::Refused("the lead has a pending approval".into()),
     ];
     let mut h = harness(t, script, Arc::clone(&host), |_| {}).await;
-    h.presence.send(true).unwrap();
+    h.presence.send(Some(1)).unwrap();
     assert!(
         h.until(Duration::from_secs(10), |h| h.sessions() == 1)
             .await
@@ -903,7 +905,7 @@ async fn delegation_then_reply(t: Transport) {
     };
     let host = FakeHost::new();
     let mut h = harness(t, script, Arc::clone(&host), |_| {}).await;
-    h.presence.send(true).unwrap();
+    h.presence.send(Some(1)).unwrap();
     assert!(
         h.until(Duration::from_secs(10), |h| h.sessions() == 1)
             .await
@@ -983,7 +985,7 @@ async fn client_delegation(t: Transport) {
     };
     let host = FakeHost::new();
     let mut h = harness(t, script, Arc::clone(&host), client_mode).await;
-    h.presence.send(true).unwrap();
+    h.presence.send(Some(1)).unwrap();
     assert!(
         h.until(Duration::from_secs(10), |h| h.sessions() == 1)
             .await
@@ -1091,7 +1093,7 @@ async fn a_backend_answer_after_the_session_ended_is_still_recorded() {
     };
     let host = FakeHost::new();
     let mut h = harness(Transport::WebSocket, script, Arc::clone(&host), client_mode).await;
-    h.presence.send(true).unwrap();
+    h.presence.send(Some(1)).unwrap();
     assert!(
         h.until(Duration::from_secs(10), |h| h.sessions() == 1)
             .await
@@ -1109,7 +1111,7 @@ async fn a_backend_answer_after_the_session_ended_is_still_recorded() {
             .await
     );
     // The owner leaves while the backend request is out; the session ends and is summarised.
-    h.presence.send(false).unwrap();
+    h.presence.send(None).unwrap();
     assert!(
         h.until(Duration::from_secs(15), |h| h
             .host
@@ -1168,7 +1170,7 @@ async fn a_late_backend_answer_with_unpriced_usage_holds_voice() {
     };
     let host = FakeHost::new();
     let mut h = harness(Transport::WebSocket, script, Arc::clone(&host), client_mode).await;
-    h.presence.send(true).unwrap();
+    h.presence.send(Some(1)).unwrap();
     assert!(
         h.until(Duration::from_secs(10), |h| h.sessions() == 1)
             .await
@@ -1185,7 +1187,7 @@ async fn a_late_backend_answer_with_unpriced_usage_holds_voice() {
             == 1)
             .await
     );
-    h.presence.send(false).unwrap();
+    h.presence.send(None).unwrap();
     assert!(
         h.until(Duration::from_secs(15), |h| h
             .host
@@ -1234,7 +1236,7 @@ async fn reply_proof(t: Transport) {
         ..Script::default()
     };
     let mut h = harness(t, script, Arc::clone(&host), |_| {}).await;
-    h.presence.send(true).unwrap();
+    h.presence.send(Some(1)).unwrap();
     assert!(
         h.until(Duration::from_secs(15), |h| !h
             .host
@@ -1270,7 +1272,7 @@ async fn reply_proof(t: Transport) {
         ..Script::default()
     };
     let mut h = harness(t, script, Arc::clone(&host), |_| {}).await;
-    h.presence.send(true).unwrap();
+    h.presence.send(Some(1)).unwrap();
     assert!(
         h.until(Duration::from_secs(10), |h| !h
             .events("session.commentary.append")
@@ -1291,7 +1293,7 @@ async fn reply_proof(t: Transport) {
         ..Script::default()
     };
     let mut h = harness(t, script, Arc::clone(&host), |_| {}).await;
-    h.presence.send(true).unwrap();
+    h.presence.send(Some(1)).unwrap();
     assert!(h.until(Duration::from_secs(10), |h| h.played > 0).await);
     h.speak(600, true).await;
     assert!(
@@ -1309,6 +1311,155 @@ async fn reply_proof(t: Transport) {
 }
 both!(check5_reply_proof, reply_proof);
 
+async fn wait_for_state(control: &mpsc::Sender<Control>, state: &str) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            control.send(Control::Status(tx)).await.unwrap();
+            let status = rx.await.unwrap();
+            assert_eq!(status.held, None);
+            if status.state == state {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+async fn expire_setup(control: &mpsc::Sender<Control>) {
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    wait_for_state(control, "idle").await;
+}
+
+/// Exercise the real Discord manager and provider link, not just the call's presence receiver.
+#[test]
+fn discord_recovery_cannot_retry_a_timed_out_visit() {
+    use cataly_voice::GatewayEvent::{Bot, Down, Guild, Owner, Ready, VoiceServer};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let voice = discord_voice::VoiceServer::start(&runtime, 0);
+    runtime.block_on(async {
+        let server = realtime::start(Script {
+            never_start: true,
+            ..Script::default()
+        })
+        .await;
+        let host = FakeHost::new();
+        let (gateway, events) = mpsc::channel(16);
+        let (control, commands) = mpsc::channel(8);
+        let (_stop, shutdown) = watch::channel(false);
+        let task = tokio::spawn(cataly_voice::run(
+            settings(&server.base, Transport::WebSocket),
+            "sk-test".into(),
+            Arc::clone(&host),
+            events,
+            commands,
+            shutdown,
+        ));
+        let ready = |resumed| Ready { bot: 20, resumed };
+        let guild = Guild {
+            channel_type: Some(2),
+            owner_in: Some(true),
+            bot_in: None,
+        };
+        let bot = |channel| Bot {
+            user: 20,
+            channel,
+            session_id: "bot".into(),
+        };
+        let connect = || {
+            gateway.try_send(bot(Some(111))).unwrap();
+            gateway
+                .try_send(VoiceServer {
+                    token: "voice".into(),
+                    endpoint: Some(voice.endpoint.clone()),
+                })
+                .unwrap();
+        };
+        gateway.try_send(ready(false)).unwrap();
+        gateway.try_send(guild.clone()).unwrap();
+        connect();
+        wait_for_state(&control, "starting").await;
+        expire_setup(&control).await;
+
+        gateway.try_send(Down).unwrap();
+        wait_for_state(&control, "waiting").await;
+        gateway.try_send(ready(true)).unwrap();
+        wait_for_state(&control, "idle").await;
+        gateway.try_send(bot(None)).unwrap();
+        wait_for_state(&control, "waiting").await;
+        gateway.try_send(bot(Some(111))).unwrap();
+        wait_for_state(&control, "idle").await;
+
+        voice.reject_connections(true);
+        voice.disconnect();
+        wait_for_state(&control, "waiting").await;
+        voice.reject_connections(false);
+        wait_for_state(&control, "idle").await;
+
+        gateway.try_send(ready(false)).unwrap();
+        wait_for_state(&control, "waiting").await;
+        gateway.try_send(guild).unwrap();
+        connect();
+        wait_for_state(&control, "idle").await;
+        assert_eq!(host.day.lock().unwrap().sessions, 1);
+
+        gateway.try_send(Owner(false)).unwrap();
+        wait_for_state(&control, "waiting").await;
+        gateway.try_send(Owner(true)).unwrap();
+        connect();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while host.day.lock().unwrap().sessions != 2 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(control);
+        task.await.unwrap().unwrap();
+    });
+}
+
+#[tokio::test]
+async fn a_setup_timeout_waits_for_a_new_join_not_a_durable_restart() {
+    let mut h = harness(
+        Transport::WebSocket,
+        Script {
+            never_start: true,
+            ..Script::default()
+        },
+        FakeHost::new(),
+        |_| {},
+    )
+    .await;
+    h.presence.send(Some(1)).unwrap();
+    assert!(h.until(Duration::from_secs(3), |h| h.sessions() == 1).await);
+    expire_setup(&h.control).await;
+    h.presence.send(Some(1)).unwrap();
+    h.feed(1000, true, Duration::from_millis(1)).await;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    h.control.send(Control::Status(tx)).await.unwrap();
+    let status = rx.await.unwrap();
+    assert_eq!(status.state, "idle");
+    assert_eq!(status.held, None);
+    assert_eq!(h.host.seen.lock().unwrap().holds, Vec::<String>::new());
+    assert_eq!(h.sessions(), 1, "no retry on audio or duplicate presence");
+    // Both sends happen before the call loop can poll. The visit change must survive coalescing.
+    h.presence.send(None).unwrap();
+    h.presence.send(Some(2)).unwrap();
+    assert!(h.until(Duration::from_secs(3), |h| h.sessions() == 2).await);
+    expire_setup(&h.control).await;
+    h.control.send(Control::Restart).await.unwrap();
+    assert!(h.until(Duration::from_secs(3), |h| h.sessions() == 3).await);
+}
+
 /// Check 6: a provider failure holds voice until an explicit restart, with no paid retry; the summary
 /// post goes out.
 async fn failure_holds(t: Transport) {
@@ -1318,7 +1469,7 @@ async fn failure_holds(t: Transport) {
     };
     let host = FakeHost::new();
     let mut h = harness(t, script, Arc::clone(&host), |_| {}).await;
-    h.presence.send(true).unwrap();
+    h.presence.send(Some(1)).unwrap();
     assert!(
         h.until(Duration::from_secs(10), |h| !h
             .host
@@ -1341,9 +1492,9 @@ async fn failure_holds(t: Transport) {
             .await
     );
     // Rejoining and speaking does not start another (paid) session.
-    h.presence.send(false).unwrap();
+    h.presence.send(None).unwrap();
     h.speak(200, false).await;
-    h.presence.send(true).unwrap();
+    h.presence.send(Some(2)).unwrap();
     h.speak(600, true).await;
     h.speak(1000, false).await;
     assert_eq!(h.sessions(), 1, "no automatic retry");
@@ -1388,7 +1539,7 @@ async fn slow_start(t: Transport) {
     };
     let host = FakeHost::new();
     let mut h = harness(t, script, Arc::clone(&host), |_| {}).await;
-    h.presence.send(true).unwrap();
+    h.presence.send(Some(1)).unwrap();
     let live = h
         .until(Duration::from_secs(15), |h| {
             h.played > 0 && !h.server.log.lock().unwrap().input.is_empty()
@@ -1418,7 +1569,7 @@ async fn check1_caps_and_corrupt_ledger() {
         |_| {},
     )
     .await;
-    h.presence.send(true).unwrap();
+    h.presence.send(Some(1)).unwrap();
     h.speak(600, true).await;
     h.speak(400, false).await;
     assert_eq!(h.sessions(), 0);
@@ -1441,7 +1592,7 @@ async fn check1_caps_and_corrupt_ledger() {
         |_| {},
     )
     .await;
-    h.presence.send(true).unwrap();
+    h.presence.send(Some(1)).unwrap();
     h.speak(600, true).await;
     assert_eq!(h.sessions(), 0);
     let seen = host.seen.lock().unwrap();
@@ -1461,7 +1612,7 @@ async fn cap_mid_call_winds_down() {
         ..Script::default()
     };
     let mut h = harness(Transport::WebSocket, script, Arc::clone(&host), |_| {}).await;
-    h.presence.send(true).unwrap();
+    h.presence.send(Some(1)).unwrap();
     assert!(
         h.until(Duration::from_secs(10), |h| !h
             .events("session.instructions.append")

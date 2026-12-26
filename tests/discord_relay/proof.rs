@@ -80,28 +80,18 @@ fn each_promised_work_result_has_its_own_reply_even_after_another_question() {
         );
     }
     let (mut lead, _) = super::LeadBridge::connect(&hub);
-    let (said, error) = lead.tool(&json!({
-        "op": "answer", "message": reference,
-        "text": "Started scan-api, scan-web, scan-cli and scan-worker. I'll let you know when it finishes."
-    }));
-    assert!(!error, "{said}");
+    for key in keys {
+        let (said, error) = lead.tool(&json!({
+            "op": "answer", "message": reference, "text": format!("Started {key}.")
+        }));
+        assert!(!error, "{said}");
+        let (said, error) = lead.tool(&json!({
+            "op": "promise.set", "message": reference, "key": key
+        }));
+        assert!(!error, "{said}");
+    }
     let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
-    let watches = hub.until(WAIT, || {
-        let mut stmt = db
-            .prepare(
-                "SELECT json_extract(doc,'$.watch.key') FROM coord WHERE kind='promise' \
-                 AND json_extract(doc,'$.message')=?1 AND json_extract(doc,'$.watch.kind')='when' \
-                 AND json_extract(doc,'$.watch.key') IS NOT NULL ORDER BY 1",
-            )
-            .unwrap();
-        let rows = stmt
-            .query_map([&source], |r| r.get::<_, String>(0))
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        (!rows.is_empty()).then_some(rows)
-    });
-    assert_eq!(watches, ["scan-api", "scan-cli", "scan-web", "scan-worker"]);
+    assert_eq!(super::promises(&hub).len(), keys.len());
     for key in keys {
         submit(&hub, key, "ready for review");
     }
@@ -126,7 +116,7 @@ fn each_promised_work_result_has_its_own_reply_even_after_another_question() {
 }
 
 #[test]
-fn a_thread_from_and_an_explicit_origin_share_the_unnamed_promise() {
+fn a_shared_origin_only_watches_the_explicit_work_key() {
     let fake = FakeDiscord::start();
     let mut hub = super::relay_hub(&fake, &[], "[work]\nmodel = \"fake/primary\"\n");
     hub.tool_answers();
@@ -151,7 +141,11 @@ fn a_thread_from_and_an_explicit_origin_share_the_unnamed_promise() {
         "text": "I'll let you know when it finishes."
     }));
     assert!(!error, "{text}");
-    hub.until(WAIT, || (!super::promises(&hub).is_empty()).then_some(()));
+    let (text, error) = lead.tool(&json!({
+        "op": "promise.set", "message": reference, "key": "unit"
+    }));
+    assert!(!error, "{text}");
+    assert_eq!(super::promises(&hub), [("when".into(), source.clone())]);
     for key in ["lint", "unit"] {
         submit(&hub, key, "ready for review");
     }
@@ -168,12 +162,10 @@ fn a_thread_from_and_an_explicit_origin_share_the_unnamed_promise() {
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        (rows.len() >= 2).then_some(rows)
+        (!rows.is_empty()).then_some(rows)
     });
-    assert_eq!(reasons.len(), 2, "{reasons:?}");
-    for key in ["lint", "unit"] {
-        assert!(reasons.iter().any(|s| s.contains(key)), "{reasons:?}");
-    }
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert!(reasons[0].contains("unit"), "{reasons:?}");
     assert!(hub.stop().success());
 }
 

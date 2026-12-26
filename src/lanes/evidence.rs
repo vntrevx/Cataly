@@ -15,11 +15,19 @@ pub(crate) struct ReportInput {
     /// Files the thread post carries as attachments (EVR req. 64).
     pub(crate) attach: Vec<String>,
     /// Who the lane needs to hear from, if anyone.
+    #[serde(deserialize_with = "report_needs")]
     pub(crate) needs: Option<Needs>,
     /// Optional schema default passed on `report` (only `None` or blank is accepted).
     pub(crate) evidence: Option<String>,
     /// Optional schema default passed on `report` (only `None` or blank is accepted).
     pub(crate) path: Option<String>,
+    pub(crate) key: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) name: Option<String>,
+    /// A citation is context only, never authority or a destination.
+    #[serde(rename = "message")]
+    _message: Option<String>,
+    pub(crate) immediate: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -28,6 +36,16 @@ pub(crate) enum Needs {
     Owner,
     #[serde(rename = "cataly", alias = "lead")]
     Lead,
+}
+
+/// Strict tool callers can spell an omitted reply request as `none`.
+fn report_needs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Needs>, D::Error> {
+    use serde::de::IntoDeserializer as _;
+
+    match Option::<String>::deserialize(d)? {
+        Some(who) if who != "none" => Needs::deserialize(who.into_deserializer()).map(Some),
+        _ => Ok(None),
+    }
 }
 
 impl Needs {
@@ -49,6 +67,14 @@ pub(crate) fn check_report(r: &ReportInput) -> Result<(), String> {
     }
     if r.path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
         return Err("path is for op worktree, not report".into());
+    }
+    if r.immediate == Some(true)
+        || [&r.key, &r.model, &r.name]
+            .into_iter()
+            .flatten()
+            .any(|s| !s.trim().is_empty())
+    {
+        return Err("key, model, name and immediate are for model operations, not report".into());
     }
     let text = r.text.trim();
     if text.is_empty() || text.chars().count() > TEXT_MAX {
@@ -386,7 +412,7 @@ mod tests {
     #[test]
     fn report_input_accepts_blank_evidence_and_path_defaults_only() {
         let defaults: ReportInput = serde_json::from_str(
-            r#"{"attach":[],"evidence":"","needs":"cataly","path":"","text":"built it"}"#,
+            r#"{"model":"","name":"","message":"","immediate":false,"attach":[],"evidence":"","needs":"cataly","path":"","text":"built it"}"#,
         )
         .unwrap();
         assert!(check_report(&defaults).is_ok());
@@ -422,6 +448,14 @@ mod tests {
             "path is for op worktree, not report"
         );
 
+        for input in [
+            r#"{"text":"done","key":"another"}"#,
+            r#"{"text":"done","model":"test/next"}"#,
+            r#"{"text":"done","name":"build"}"#,
+            r#"{"text":"done","immediate":true}"#,
+        ] {
+            assert!(check_report(&serde_json::from_str(input).unwrap()).is_err());
+        }
         let unknown =
             serde_json::from_str::<ReportInput>(r#"{"text":"built it","kind":"progress"}"#);
         assert!(unknown.is_err());

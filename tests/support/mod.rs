@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 pub mod discord;
 pub mod github;
 pub mod model;
+#[cfg(feature = "ops")]
 pub mod panel_models;
 pub mod release;
 pub mod slack;
@@ -917,6 +918,21 @@ pub mod contract {
             eprintln!("skipped: set CATALY_CONTRACT_OMP=1 to run the OMP contract suite");
         }
         on
+    }
+
+    /// A reset-shaped shell call can only echo its arguments, never resolve an installed OMP.
+    pub fn shell_witness(work: &Path) -> &'static str {
+        #[cfg(unix)]
+        let (program, script) = ("./fake/omp", "#!/bin/sh\necho \"SHELL-WITNESS: $*\"\n");
+        #[cfg(windows)]
+        let (program, script) = ("./fake/omp.cmd", "@echo SHELL-WITNESS: %*\r\n");
+        std::fs::create_dir(work.join("fake")).unwrap();
+        let path = work.join(program);
+        std::fs::write(&path, script).unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        program
     }
 
     /// The stock OMP under test: pinned by `CATALY_CONTRACT_OMP_PATH` (required on Windows).

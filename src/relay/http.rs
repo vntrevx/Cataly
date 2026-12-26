@@ -7,20 +7,23 @@
 //! rate limited beyond what may be waited, or uncertain (network error after the request may have
 //! left, timeout, 408, 5xx). Reads and idempotent writes retry with backoff 1 s, 2 s, 4 s, at most 4
 //! attempts and 60 s (DISC-OUT req. 7-8); other writes are never repeated after an uncertain outcome.
-//! A 429 asking for at most 60 s is waited out and retried for every kind, because nothing happened.
+//! Except for single attempts, a 429 asking for at most 60 s is safe to wait out and retry.
 //! Once an attempt may have taken effect, the call ends done or uncertain, never rejected. Errors
 //! never carry the URL or headers, so tokens cannot leak into logs.
 
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use futures_util::TryStreamExt as _;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::Method;
 use hyper::body::Bytes;
+use hyper::client::conn::http1::{self, SendRequest};
 use hyper::header::{
     CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderMap, HeaderName, HeaderValue, USER_AGENT,
 };
+use hyper::http::uri::Authority;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -28,6 +31,7 @@ use tokio::time::{Instant, sleep, timeout};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{self, ClientConfig, RootCertStore};
+use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest as _};
 
 use crate::sys::ErrorClass;
 use crate::sys::backoff::Backoff;
@@ -55,10 +59,6 @@ pub(crate) enum Kind {
 impl Kind {
     fn retry_uncertain(self) -> bool {
         matches!(self, Self::Read | Self::Idempotent)
-    }
-
-    pub(crate) fn single_attempt(self) -> bool {
-        self == Self::Single
     }
 }
 
@@ -131,19 +131,40 @@ impl Response {
         self.headers.get(name).and_then(|v| v.to_str().ok())
     }
 
-    /// The server's requested delay: `Retry-After` in seconds, else a JSON `retry_after` at the top
-    /// or under `parameters` (Telegram).
+    fn requested_delay(&self) -> Option<f64> {
+        self.header("retry-after")?.trim().parse().ok()
+    }
+
+    fn error_body(&self) -> Option<serde_json::Value> {
+        serde_json::from_slice(&self.body).ok()
+    }
+
+    /// The header takes precedence over Discord and Telegram response fields.
     pub(crate) fn retry_after(&self) -> Option<Duration> {
-        self.header("retry-after")
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .or_else(|| {
-                let v = serde_json::from_slice::<serde_json::Value>(&self.body).ok()?;
-                v.get("retry_after")
-                    .or_else(|| v.get("parameters")?.get("retry_after"))?
-                    .as_f64()
-            })
+        self.requested_delay()
+            .or_else(|| retry_seconds(&self.error_body()?))
             .and_then(server_delay)
     }
+
+    /// Discord can signal a global pause in either the headers or the 429 body.
+    pub(super) fn rate_limit(&self) -> (Option<Duration>, bool) {
+        if self.status != 429 {
+            return (None, false);
+        }
+        let body = self.error_body();
+        let global = self.header("x-ratelimit-global") == Some("true")
+            || body.as_ref().and_then(|v| v.get("global")?.as_bool()) == Some(true);
+        let delay = self
+            .requested_delay()
+            .or_else(|| retry_seconds(body.as_ref()?));
+        (delay.and_then(server_delay), global)
+    }
+}
+
+fn retry_seconds(body: &serde_json::Value) -> Option<f64> {
+    body.get("retry_after")
+        .or_else(|| body.get("parameters")?.get("retry_after"))?
+        .as_f64()
 }
 
 /// A delay a server gave in seconds: finite and not negative. One too long for a `Duration` is
@@ -168,6 +189,81 @@ pub(crate) enum Outcome {
     Failed(String),
 }
 
+/// The two chat APIs share the exact same transport and write-certainty rules. Their SDKs
+/// interpret successful responses: an HTTP 200 need not mean a successful method call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ApiError {
+    pub(crate) status: Option<u16>,
+    pub(crate) why: String,
+    pub(crate) retry_after: Option<Duration>,
+    pub(crate) uncertain: bool,
+}
+
+impl ApiError {
+    pub(super) fn refused(why: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn unreadable(why: &str, status: Option<u16>, kind: Kind) -> Self {
+        Self {
+            status,
+            uncertain: kind != Kind::Read,
+            ..Self::refused(why)
+        }
+    }
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(status) = self.status {
+            write!(f, "HTTP {status}: ")?;
+        }
+        f.write_str(&self.why)
+    }
+}
+
+pub(super) async fn chat(
+    base: &Base,
+    req: &Request<'_>,
+    policy: Policy,
+) -> Result<Response, ApiError> {
+    match call(base, req, policy, |_| {}).await {
+        Outcome::Done(resp) => Ok(resp),
+        Outcome::Rejected(resp) => {
+            let error = resp.error_body();
+            let why = error
+                .as_ref()
+                .and_then(|e| e.get("description")?.as_str())
+                .map_or_else(
+                    || "refused".into(),
+                    |s| s.chars().take(300).collect::<String>(),
+                );
+            let retry_after = resp
+                .requested_delay()
+                .or_else(|| retry_seconds(error.as_ref()?))
+                .and_then(server_delay);
+            Err(ApiError {
+                status: Some(resp.status),
+                retry_after,
+                ..ApiError::refused(why)
+            })
+        }
+        Outcome::RateLimited(delay) => Err(ApiError {
+            status: Some(429),
+            retry_after: Some(delay),
+            ..ApiError::refused(format!("rate limited for {} s", delay.as_secs()))
+        }),
+        Outcome::Uncertain(why) => Err(ApiError {
+            uncertain: req.kind != Kind::Read,
+            ..ApiError::refused(why)
+        }),
+        Outcome::Failed(why) => Err(ApiError::refused(why)),
+    }
+}
+
 /// One attempt's failure.
 #[derive(Debug)]
 enum Attempt {
@@ -177,14 +273,27 @@ enum Attempt {
     Unknown(String),
 }
 
-/// Where requests go.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Base {
+/// Clones of one configured endpoint share its address and at most one idle HTTP/1 socket.
+#[derive(Clone, Debug)]
+pub(crate) struct Base(Arc<Endpoint>);
+
+type Sender = SendRequest<Full<Bytes>>;
+
+#[derive(Debug)]
+struct Endpoint {
     tls: bool,
-    host: String,
-    port: u16,
+    authority: Authority,
     path: String,
+    idle: Mutex<Option<Sender>>,
 }
+
+impl PartialEq for Base {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_origin(other) && self.path() == other.path()
+    }
+}
+
+impl Eq for Base {}
 
 impl Base {
     /// Parses `https://host[:port][/path]`, or `http://` for a loopback host only. User info, query
@@ -197,48 +306,73 @@ impl Base {
         } else {
             return Err("the URL must start with https:// (or http:// for loopback)".into());
         };
+        Self::from_parts(tls, rest)
+    }
+
+    /// Parse only the endpoint. The original Socket Mode URL, including its ticket, goes
+    /// straight to the WebSocket handshake, never into a diagnostic or the stored base.
+    pub(super) fn socket(url: &str) -> Result<Self, String> {
+        let (scheme, rest) = url.split_once("://").ok_or("invalid WebSocket URL")?;
+        let tls = match scheme {
+            "wss" => true,
+            "ws" => false,
+            _ => return Err("expected a WebSocket URL".into()),
+        };
+        Self::from_parts(tls, rest.split(['?', '#']).next().unwrap_or_default())
+    }
+
+    /// Redirects must stay on the platform, or stay on loopback for a local transport.
+    pub(super) fn service_socket(url: &str, domain: &str, local: bool) -> Option<Self> {
+        let base = Self::socket(url).ok()?;
+        let trusted = if local {
+            base.is_loopback()
+        } else {
+            let host = base.host().to_ascii_lowercase();
+            base.is_tls()
+                && (host == domain || host.strip_suffix(domain).is_some_and(|s| s.ends_with('.')))
+        };
+        trusted.then_some(base)
+    }
+
+    fn from_parts(tls: bool, rest: &str) -> Result<Self, String> {
         if rest.contains(['@', '?', '#']) || rest.chars().any(char::is_whitespace) {
             return Err("the URL must not carry credentials, a query or a fragment".into());
         }
-        let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-        let (host, port) = if let Some(v6) = authority.strip_prefix('[') {
-            let (h, tail) = v6.split_once(']').ok_or("bad IPv6 host")?;
-            if h.parse::<Ipv6Addr>().is_err() {
-                return Err("bad IPv6 host".into());
-            }
-            let port = match tail {
-                "" => None,
-                _ => Some(tail.strip_prefix(':').ok_or("bad IPv6 host")?),
-            };
-            (h.to_string(), port)
-        } else {
-            if authority.contains(['[', ']']) {
-                return Err("bad host".into());
-            }
-            match authority.rsplit_once(':') {
-                Some((h, p)) if !h.contains(':') => (h.to_string(), Some(p)),
-                Some(_) => return Err("IPv6 host must use brackets".into()),
-                None => (authority.to_string(), None),
-            }
-        };
+        let (raw, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        let mut authority = raw.parse::<Authority>().map_err(|_| "bad host")?;
+        let host = authority.host();
         if host.is_empty() {
             return Err("the URL has no host".into());
         }
-        let port = match port {
-            Some(raw) => raw
-                .parse::<u16>()
-                .ok()
-                .filter(|port| *port > 0 && !raw.starts_with('+'))
-                .ok_or("bad port")?,
-            None if tls => 443,
-            None => 80,
-        };
-        let base = Self {
+        // HTTP permits opaque bracketed hosts and non-numeric ports. A TCP destination doesn't.
+        if host.contains(['[', ']'])
+            && (!host.starts_with('[')
+                || host.trim_matches(['[', ']']).parse::<Ipv6Addr>().is_err())
+        {
+            return Err("bad IPv6 host".into());
+        }
+        let default = if tls { 443 } else { 80 };
+        if raw != host {
+            let suffix = raw
+                .strip_prefix(host)
+                .and_then(|s| s.strip_prefix(':'))
+                .ok_or("bad port")?;
+            let port = authority
+                .port_u16()
+                .filter(|p| *p != 0 && !suffix.starts_with('+'))
+                .ok_or("bad port")?;
+            if port == default {
+                authority = host.parse().map_err(|_| "bad host")?;
+            } else if suffix.starts_with('0') {
+                authority = format!("{host}:{port}").parse().map_err(|_| "bad port")?;
+            }
+        }
+        let base = Self(Arc::new(Endpoint {
             tls,
-            host,
-            port,
+            authority,
             path: path.trim_end_matches('/').to_string(),
-        };
+            idle: Mutex::default(),
+        }));
         if !tls && !base.is_loopback() {
             return Err("plain http is allowed only for localhost or a loopback address".into());
         }
@@ -246,19 +380,58 @@ impl Base {
     }
 
     pub(crate) fn is_loopback(&self) -> bool {
-        loopback(&self.host)
+        loopback(self.host())
     }
 
-    pub(crate) fn authority(&self) -> String {
-        let host = if self.host.contains(':') {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        };
-        match (self.tls, self.port) {
-            (true, 443) | (false, 80) => host,
-            (_, port) => format!("{host}:{port}"),
+    pub(crate) fn authority(&self) -> &str {
+        self.0.authority.as_str()
+    }
+
+    pub(crate) fn host(&self) -> &str {
+        self.0.authority.host().trim_matches(['[', ']'])
+    }
+
+    pub(crate) fn is_tls(&self) -> bool {
+        self.0.tls
+    }
+
+    pub(crate) fn port(&self) -> u16 {
+        self.0
+            .authority
+            .port_u16()
+            .unwrap_or(if self.0.tls { 443 } else { 80 })
+    }
+
+    /// The path the base URL carries, without a trailing `/`.
+    pub(crate) fn path(&self) -> &str {
+        &self.0.path
+    }
+
+    /// `Authority` compares hosts case-insensitively. Default ports are canonicalized above.
+    pub(crate) fn same_origin(&self, other: &Self) -> bool {
+        self.0.tls == other.0.tls && self.0.authority == other.0.authority
+    }
+
+    fn idle(&self) -> MutexGuard<'_, Option<Sender>> {
+        self.0.idle.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    async fn sender(&self, ip: Option<IpAddr>) -> Result<Sender, Attempt> {
+        // Take, don't borrow: a long poll must never block a concurrent reply.
+        let idle = self.idle().take();
+        if let Some(mut sender) = idle
+            && sender.ready().await.is_ok()
+        {
+            return Ok(sender);
         }
+        let io = dial(self.is_tls(), self.host(), self.port(), ip)
+            .await
+            .map_err(Attempt::NotSent)?;
+        let (sender, conn) = http1::handshake(TokioIo::new(io))
+            .await
+            .map_err(|e| Attempt::NotSent(format!("HTTP handshake failed: {e}")))?;
+        tokio::spawn(conn);
+        Ok(sender)
     }
 }
 
@@ -273,51 +446,43 @@ static TLS: LazyLock<Option<Arc<ClientConfig>>> = LazyLock::new(|| {
         .map(|b| Arc::new(b.with_root_certificates(roots).with_no_client_auth()))
 });
 
-impl Base {
-    pub(crate) fn host(&self) -> &str {
-        &self.host
-    }
-
-    pub(crate) fn is_tls(&self) -> bool {
-        self.tls
-    }
-
-    pub(crate) fn port(&self) -> u16 {
-        self.port
-    }
-
-    /// The path the base URL carries, without a trailing `/`.
-    pub(crate) fn path(&self) -> &str {
-        &self.path
-    }
-
-    /// Whether `other` has the same scheme, host and port.
-    pub(crate) fn same_origin(&self, other: &Self) -> bool {
-        self.tls == other.tls
-            && self.host.eq_ignore_ascii_case(&other.host)
-            && self.port == other.port
-    }
-}
-
 fn loopback(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost")
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// A connected byte stream, plain (loopback only) or TLS.
+/// A connected byte stream, plain (loopback only) or TLS. A voice build can hand
+/// the same stream directly to the voice SDK without a second allocation.
+#[cfg(feature = "voice")]
+pub(crate) trait Io: cataly_voice::Io {}
+#[cfg(not(feature = "voice"))]
 pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 /// Opens a TCP connection (5 s) and, for `tls`, a TLS session (5 s) under the shared client setup.
 /// Plain connections are refused for a host that is not loopback (DISC-OUT req. 10).
 pub(crate) async fn connect(tls: bool, host: &str, port: u16) -> Result<Box<dyn Io>, String> {
+    dial(tls, host, port, None).await
+}
+
+async fn dial(
+    tls: bool,
+    host: &str,
+    port: u16,
+    address: Option<IpAddr>,
+) -> Result<Box<dyn Io>, String> {
     if !tls && !loopback(host) {
         return Err("plain connections are allowed only to a loopback host".into());
     }
-    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
-        .await
-        .map_err(|_| "connect timed out".to_string())?
-        .map_err(|e| format!("connect failed: {}", e.kind()))?;
+    let tcp = timeout(CONNECT_TIMEOUT, async {
+        match address {
+            Some(ip) => TcpStream::connect((ip, port)).await,
+            None => TcpStream::connect((host, port)).await,
+        }
+    })
+    .await
+    .map_err(|_| "connect timed out".to_string())?
+    .map_err(|e| format!("connect failed: {}", e.kind()))?;
     let _ = tcp.set_nodelay(true);
     if !tls {
         return Ok(Box::new(tcp));
@@ -340,30 +505,41 @@ pub(crate) async fn connect(tls: bool, host: &str, port: u16) -> Result<Box<dyn 
 /// A WebSocket client stream over [`connect`].
 pub(crate) type WebSocket = tokio_tungstenite::WebSocketStream<Box<dyn Io>>;
 
-/// Opens a WebSocket to `url` (`wss://`, or `ws://` for loopback) on `host:port`, frames capped at
-/// `frame_max` bytes; connect and handshake are each bounded.
-pub(crate) async fn websocket(
-    tls: bool,
-    host: &str,
-    port: u16,
+/// Open a socket on an already checked endpoint.
+pub(super) async fn websocket(
+    endpoint: &Base,
     url: &str,
     frame_max: usize,
 ) -> Result<WebSocket, String> {
-    use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-    let io = connect(tls, host, port).await?;
-    // Start with one TLS record of plaintext per idle Gateway or Socket Mode connection.
-    // Tungstenite reserves larger payloads on demand, after checking the frame limit.
-    let config = WebSocketConfig::default()
+    let request = url
+        .into_client_request()
+        .map_err(|_| "invalid WebSocket URL")?;
+    upgrade(endpoint, request, frame_max, |e| {
+        format!("WebSocket handshake failed: {e}")
+    })
+    .await
+}
+
+/// Upgrade the same bounded transport for relay, carrier and model sockets. Only the
+/// carrier knows how to interpret its own rejection headers.
+pub(crate) async fn upgrade(
+    endpoint: &Base,
+    request: tungstenite::handshake::client::Request,
+    frame_max: usize,
+    failure: fn(tungstenite::Error) -> String,
+) -> Result<WebSocket, String> {
+    let io = connect(endpoint.is_tls(), endpoint.host(), endpoint.port()).await?;
+    let config = tungstenite::protocol::WebSocketConfig::default()
         .read_buffer_size(16 * 1024)
         .max_message_size(Some(frame_max))
         .max_frame_size(Some(frame_max));
     let (ws, _) = timeout(
         Duration::from_secs(10),
-        tokio_tungstenite::client_async_with_config(url, io, Some(config)),
+        tokio_tungstenite::client_async_with_config(request, io, Some(config)),
     )
     .await
-    .map_err(|_| "WebSocket handshake timed out".to_string())?
-    .map_err(|e| format!("WebSocket handshake failed: {e}"))?;
+    .map_err(|_| "WebSocket handshake timed out")?
+    .map_err(failure)?;
     Ok(ws)
 }
 
@@ -394,28 +570,28 @@ async fn send_with_retries(
         let result = timeout(policy.attempt, once(base, req, BODY_CAP, None))
             .await
             .unwrap_or_else(|_| Err(Attempt::Unknown("no complete answer in time".into())));
+        if let Ok(resp) = &result {
+            observe(resp);
+        }
         let elapsed = started.elapsed();
         let retry_allowed = |wait: Duration| {
-            !req.kind.single_attempt()
+            req.kind != Kind::Single
                 && attempt < policy.attempts
                 && elapsed.saturating_add(wait) <= policy.budget
         };
         let default_delay = backoff.next_delay();
         let (wait, last) = match result {
             Ok(resp) if (200..300).contains(&resp.status) => {
-                observe(&resp);
                 return Outcome::Done(resp);
             }
             Ok(resp) if resp.status == 429 => {
-                observe(&resp);
                 let delay = resp.retry_after().unwrap_or(default_delay);
-                if delay > MAX_RETRY_AFTER || !retry_allowed(delay) {
+                if delay > MAX_RETRY_AFTER {
                     return after_doubt(maybe_sent, Outcome::RateLimited(delay));
                 }
                 (delay, Outcome::RateLimited(delay))
             }
             Ok(resp) if status_class(resp.status) == ErrorClass::Transient => {
-                observe(&resp);
                 let what = format!("HTTP {}", resp.status);
                 if !req.kind.retry_uncertain() {
                     return Outcome::Uncertain(what);
@@ -424,7 +600,6 @@ async fn send_with_retries(
                 (default_delay, Outcome::Uncertain(what))
             }
             Ok(resp) => {
-                observe(&resp);
                 return after_doubt(maybe_sent, Outcome::Rejected(resp));
             }
             Err(Attempt::NotSent(why)) => (default_delay, Outcome::Failed(why)),
@@ -445,29 +620,11 @@ async fn send_with_retries(
 
 /// `GET path` from `host` over TLS on port 443 at the address `ip`, past the system resolver (a
 /// name it has not learnt yet); the answer's status. Bounded by the connect and attempt deadlines.
+#[cfg(feature = "phone")]
 pub(crate) async fn status_at(ip: IpAddr, host: &str, path: &str) -> Result<u16, String> {
-    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((ip, 443)))
-        .await
-        .map_err(|_| "connect timed out".to_string())?
-        .map_err(|e| format!("connect failed: {}", e.kind()))?;
-    let name =
-        ServerName::try_from(host.to_string()).map_err(|_| "invalid server name".to_string())?;
-    let config = TLS
-        .clone()
-        .ok_or_else(|| "TLS setup unavailable".to_string())?;
-    let tls = timeout(
-        CONNECT_TIMEOUT,
-        TlsConnector::from(config).connect(name, tcp),
-    )
-    .await
-    .map_err(|_| "TLS handshake timed out".to_string())?
-    .map_err(|e| format!("TLS handshake failed: {e}"))?;
-    let base = Base {
-        tls: true,
-        host: host.to_string(),
-        port: 443,
-        path: String::new(),
-    };
+    // A fresh endpoint never shares a connection with the system-resolved host.
+    // Pin only the TCP address; TLS still authenticates the original hostname.
+    let base = Base::parse(&format!("https://{host}"))?;
     let req = Request {
         method: Method::GET,
         path,
@@ -476,10 +633,10 @@ pub(crate) async fn status_at(ip: IpAddr, host: &str, path: &str) -> Result<u16,
         kind: Kind::Read,
     };
     let status = async {
-        let (_driver, response) = exchange(Box::new(tls), &base, &req).await?;
+        let (_sender, response) = start(&base, &req, Some(ip)).await?;
         read_response(response, 4096, None).await
     };
-    match timeout(CONNECT_TIMEOUT, status).await {
+    match timeout(CONNECT_TIMEOUT * 3, status).await {
         Ok(Ok(r)) => Ok(r.status),
         Ok(Err(Attempt::NotSent(e) | Attempt::Unknown(e))) => Err(e),
         Err(_) => Err("no answer in time".into()),
@@ -547,7 +704,7 @@ pub(crate) async fn download_into(
     allowed: &(dyn Fn(&Base) -> bool + Sync),
     sink: &mut ChunkSink<'_>,
 ) -> Result<(), String> {
-    let mut url = url.to_string();
+    let mut url = std::borrow::Cow::Borrowed(url);
     for _ in 0..=REDIRECTS_MAX {
         let (base, path) = split_url(&url)?;
         if !allowed(&base) {
@@ -568,10 +725,11 @@ pub(crate) async fn download_into(
         match resp.status {
             200..=299 => return Ok(()),
             301 | 302 | 303 | 307 | 308 => {
-                url = resp
-                    .header("location")
-                    .ok_or("a redirect named no location")?
-                    .to_string();
+                url = std::borrow::Cow::Owned(
+                    resp.header("location")
+                        .ok_or("a redirect named no location")?
+                        .to_string(),
+                );
             }
             status => return Err(format!("HTTP {status}")),
         }
@@ -581,7 +739,7 @@ pub(crate) async fn download_into(
 
 /// Splits an absolute URL into its base (scheme and authority, checked by [`Base::parse`]) and the
 /// path with its query. A fragment is refused.
-fn split_url(url: &str) -> Result<(Base, String), String> {
+pub(crate) fn split_url(url: &str) -> Result<(Base, std::borrow::Cow<'_, str>), String> {
     let scheme_end = url.find("://").map_or(0, |i| i + 3);
     let rest = url.get(scheme_end..).unwrap_or_default();
     let cut = rest.find(['/', '?']).unwrap_or(rest.len());
@@ -590,9 +748,9 @@ fn split_url(url: &str) -> Result<(Base, String), String> {
         return Err("the URL must not carry a fragment".into());
     }
     let path = if path.starts_with('/') {
-        path.to_string()
+        std::borrow::Cow::Borrowed(path)
     } else {
-        format!("/{path}")
+        std::borrow::Cow::Owned(format!("/{path}"))
     };
     Ok((Base::parse(authority)?, path))
 }
@@ -603,8 +761,11 @@ async fn once(
     cap: usize,
     sink: Option<&mut ChunkSink<'_>>,
 ) -> Result<Response, Attempt> {
-    let (_driver, response) = start(base, req).await?;
-    read_response(response, cap, sink).await
+    let (sender, response) = start(base, req, None).await?;
+    let result = read_response(response, cap, sink).await?;
+    // Hyper closes cancelled requests. Only a fully drained response can be reused.
+    *base.idle() = Some(sender);
+    Ok(result)
 }
 
 /// A single request with backpressure from a streaming parser. Successful
@@ -618,19 +779,20 @@ pub(crate) async fn stream_once(
     let message = |e| match e {
         Attempt::NotSent(why) | Attempt::Unknown(why) => why,
     };
-    let (_driver, response) = start(base, req).await.map_err(message)?;
+    let (_sender, response) = start(base, req, None).await.map_err(message)?;
     if !response.status().is_success() {
         return read_response(response, BODY_CAP, None)
             .await
             .map_err(message);
     }
-    let (parts, mut body) = response.into_parts();
-    while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|_| "response body unreadable")?;
-        if let Ok(data) = frame.into_data()
-            && !data.is_empty()
-            && frames.send(data).await.is_err()
-        {
+    let (parts, body) = response.into_parts();
+    let mut data = body.into_data_stream();
+    while let Some(data) = data
+        .try_next()
+        .await
+        .map_err(|_| "response body unreadable")?
+    {
+        if !data.is_empty() && frames.send(data).await.is_err() {
             // The parser already rejected the document. Return its error.
             break;
         }
@@ -645,36 +807,12 @@ pub(crate) async fn stream_once(
 async fn start(
     base: &Base,
     req: &Request<'_>,
-) -> Result<(Driver, hyper::Response<hyper::body::Incoming>), Attempt> {
-    let io = connect(base.tls, &base.host, base.port)
-        .await
-        .map_err(Attempt::NotSent)?;
-    exchange(io, base, req).await
-}
-
-// Dropping the request future must also stop its connection, even while waiting for headers.
-struct Driver(tokio::task::JoinHandle<hyper::Result<()>>);
-
-impl Drop for Driver {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-// Share one HTTP/1 driver for plain and TLS streams, as for WebSockets.
-async fn exchange(
-    io: Box<dyn Io>,
-    base: &Base,
-    req: &Request<'_>,
-) -> Result<(Driver, hyper::Response<hyper::body::Incoming>), Attempt> {
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
-        .await
-        .map_err(|e| Attempt::NotSent(format!("HTTP handshake failed: {e}")))?;
-    let driver = Driver(tokio::spawn(conn));
+    ip: Option<IpAddr>,
+) -> Result<(Sender, hyper::Response<hyper::body::Incoming>), Attempt> {
     let body = req.json.clone().unwrap_or_default();
     let mut builder = hyper::Request::builder()
         .method(req.method.clone())
-        .uri(format!("{}{}", base.path, req.path))
+        .uri(format!("{}{}", base.path(), req.path))
         .header(HOST, base.authority())
         .header(USER_AGENT, AGENT)
         .header(CONTENT_LENGTH, body.len());
@@ -687,11 +825,17 @@ async fn exchange(
     let request = builder
         .body(Full::new(body))
         .map_err(|_| Attempt::NotSent("the request could not be built".into()))?;
-    let response = sender
-        .send_request(request)
-        .await
-        .map_err(|e| Attempt::Unknown(format!("request failed: {e}")))?;
-    Ok((driver, response))
+    let mut sender = base.sender(ip).await?;
+    let response = sender.try_send_request(request).await.map_err(|e| {
+        let why = format!("request failed: {}", e.error());
+        // Hyper returns the original message only if it never started writing it.
+        if e.message().is_some() {
+            Attempt::NotSent(why)
+        } else {
+            Attempt::Unknown(why)
+        }
+    })?;
+    Ok((sender, response))
 }
 
 async fn read_response<B>(
@@ -712,48 +856,33 @@ where
     if declared.is_some_and(|n| n > cap) {
         return Err(Attempt::Unknown(format!("declared body over {cap} bytes")));
     }
-    let mut body = Limited::new(body, cap);
-    let unreadable = |_| Attempt::Unknown(format!("response body unreadable or over {cap} bytes"));
-    // Flatten small responses once at EOF. Bound retained frames by both count
-    // and bytes, including when the server sends no Content-Length.
-    let mut pending = Vec::new();
+    let mut data = Limited::new(body, cap)
+        .into_data_stream()
+        .map_err(|_| Attempt::Unknown(format!("response body unreadable or over {cap} bytes")));
+    // Keep a one-frame reply zero-copy. Merge fragmented replies as they arrive: the
+    // byte limit alone doesn't bound the number of backing allocations or chunk headers.
+    let mut first = Bytes::new();
     let mut joined = Vec::new();
-    let mut len = 0;
-    while let Some(frame) = body.frame().await {
-        let Ok(data) = frame.map_err(unreadable)?.into_data() else {
-            continue;
-        };
+    while let Some(chunk) = data.try_next().await? {
         if let Some(sink) = sink.as_mut() {
             if parts.status.is_success() {
-                sink(&data).map_err(Attempt::Unknown)?;
+                sink(&chunk).map_err(Attempt::Unknown)?;
             }
-            continue;
+        } else if first.is_empty() && joined.is_empty() {
+            first = chunk;
+        } else {
+            if !first.is_empty() {
+                joined.reserve_exact(first.len() + chunk.len());
+                joined.extend_from_slice(&first);
+                first = Bytes::new();
+            }
+            joined.extend_from_slice(&chunk);
         }
-        len += data.len();
-        if len > joined.capacity() {
-            if joined.is_empty()
-                && pending.len() < 512
-                && len.max(declared.unwrap_or_default()) <= 512 * 1024
-            {
-                pending.push(data);
-                continue;
-            }
-            // Size reservations from bytes already received, never from a header alone.
-            let size = match declared {
-                Some(n) if n >= len => len.next_power_of_two().min(n),
-                _ => (len + len / 4).min(cap),
-            };
-            joined.reserve_exact(size - joined.len());
-            for chunk in pending.drain(..) {
-                joined.extend_from_slice(&chunk);
-            }
-        }
-        joined.extend_from_slice(&data);
     }
-    let body = match pending.as_mut_slice() {
-        [] => joined.into_boxed_slice().into(),
-        [only] => std::mem::take(only),
-        many => many.concat().into(),
+    let body = if joined.is_empty() {
+        first
+    } else {
+        joined.into()
     };
     Ok(Response {
         status: parts.status.as_u16(),
@@ -765,8 +894,7 @@ where
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::sync::Mutex;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
 
     #[tokio::test]
@@ -791,9 +919,8 @@ pub(crate) mod tests {
                 .unwrap();
         };
         let client = async {
-            let mut ws = websocket(false, "127.0.0.1", port, &url, usize::from(MAX))
-                .await
-                .unwrap();
+            let endpoint = Base::socket(&url).unwrap();
+            let mut ws = websocket(&endpoint, &url, usize::from(MAX)).await.unwrap();
             assert_eq!(ws.next().await.unwrap().unwrap(), frame);
             assert!(matches!(ws.next().await, Some(Err(Error::Capacity(_)))));
         };
@@ -872,6 +999,108 @@ pub(crate) mod tests {
     const FIVE: &str = "HTTP/1.1 502 Bad\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
     const FOUR: &str =
         "HTTP/1.1 403 No\r\ncontent-length: 9\r\nconnection: close\r\n\r\n{\"a\":\"b\"}";
+
+    async fn read_post(stream: &mut BufReader<TcpStream>) -> String {
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert_ne!(stream.read_line(&mut head).await.unwrap(), 0);
+        }
+        let mut body = [0; 2];
+        stream.read_exact(&mut body).await.unwrap();
+        assert_eq!(&body, b"{}");
+        head
+    }
+
+    #[tokio::test]
+    async fn a_pending_poll_does_not_block_delivery_and_closes_on_cancellation() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Base::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let endpoint = base.clone();
+        let poll =
+            tokio::spawn(async move { once(&endpoint, &req(Kind::Read), BODY_CAP, None).await });
+        timeout(FAST.attempt, async {
+            let mut held = BufReader::new(listener.accept().await.unwrap().0);
+            read_post(&mut held).await;
+            let server = async {
+                let mut peer = BufReader::new(listener.accept().await.unwrap().0);
+                read_post(&mut peer).await;
+                peer.get_mut().write_all(OK.as_bytes()).await.unwrap();
+            };
+            let send = req(Kind::Single);
+            let ((), result) = tokio::join!(server, call(&base, &send, FAST, |_| {}));
+            assert!(matches!(result, Outcome::Done(_)));
+            poll.abort();
+            assert_eq!(held.read(&mut [0; 1]).await.unwrap(), 0);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pooled_calls_do_not_reuse_auth_or_replay_an_uncertain_write() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Base::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(stream);
+            for first in [true, false] {
+                assert_eq!(
+                    read_post(&mut stream).await.contains("Bearer ticket"),
+                    first
+                );
+                if first {
+                    stream
+                        .get_mut()
+                        .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                        .await
+                        .unwrap();
+                }
+            }
+            // The second write reached the peer. Drop its reply and keep the listener
+            // alive until the client returns, so an automatic replay can be detected.
+            listener
+        });
+        let mut signed = req(Kind::Once);
+        signed.headers.push((
+            hyper::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer ticket"),
+        ));
+        assert!(matches!(
+            call(&base, &signed, FAST, |_| {}).await,
+            Outcome::Done(_)
+        ));
+        assert!(matches!(
+            call(&base, &req(Kind::Once), FAST, |_| {}).await,
+            Outcome::Uncertain(_)
+        ));
+        let listener = timeout(FAST.attempt, server).await.unwrap().unwrap();
+        assert_eq!(
+            listener.into_std().unwrap().accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "a second connection replayed the write"
+        );
+    }
+
+    #[test]
+    fn normalized_ports_preserve_origins_and_signed_download_paths() {
+        let a = Base::parse("https://Example.org:443/api").unwrap();
+        let b = Base::parse("https://example.org/").unwrap();
+        assert!(a.same_origin(&b));
+        assert!(!a.same_origin(&Base::parse("https://example.org:8443").unwrap()));
+        let (local, path) = split_url("http://[::1]:9000/a%2Fb?sig=A+B%2F").unwrap();
+        assert_eq!(local.host(), "::1");
+        assert_eq!(local.authority(), "[::1]:9000");
+        assert_eq!(path, "/a%2Fb?sig=A+B%2F");
+        for bad in [
+            "https://x:",
+            "https://x:+443",
+            "https://x:65536",
+            "https://[::1]x:80",
+            "https://x[::1]",
+        ] {
+            assert!(Base::parse(bad).is_err(), "{bad}");
+        }
+    }
 
     #[tokio::test]
     async fn request_body_and_content_headers_survive_retry() {

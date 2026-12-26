@@ -79,11 +79,11 @@ pub(crate) enum LaneWrite {
         save: Box<LaneWrite>,
         notice: super::NewEvent,
     },
-    /// Commit a lane pin and release its model-change reservation in one savepoint.
+    /// Commit the pin, release its journal and resume interrupted work in one savepoint.
     ModelSave {
         save: Box<LaneWrite>,
-        key: String,
-        id: String,
+        change: Option<(String, String)>,
+        resume: Option<Box<super::host::Admit>>,
     },
     /// A start that failed before anything reached the agent (LANE req. 16).
     Delete {
@@ -210,7 +210,11 @@ pub(crate) fn write(tx: &Transaction<'_>, w: LaneWrite, now: i64) -> rusqlite::R
             }
             result
         }
-        LaneWrite::ModelSave { save, key, id } => {
+        LaneWrite::ModelSave {
+            save,
+            change,
+            resume,
+        } => {
             if !matches!(save.as_ref(), LaneWrite::Save { .. }) {
                 return Err(rusqlite::Error::InvalidQuery);
             }
@@ -218,7 +222,12 @@ pub(crate) fn write(tx: &Transaction<'_>, w: LaneWrite, now: i64) -> rusqlite::R
             // A refusal leaves the reservation intact. A stale id fails the entire savepoint,
             // rolling back the lane and any history entry along with it.
             if matches!(result, LaneDone::Saved(_)) {
-                super::writer::finish_model_change(tx, &key, &id)?;
+                if let Some((key, id)) = change {
+                    super::writer::finish_model_change(tx, &key, &id)?;
+                }
+                if let Some(resume) = resume {
+                    super::host::admit(tx, &resume, now)?;
+                }
             }
             result
         }
@@ -468,37 +477,6 @@ impl Reads {
             "SELECT {LANE_COLUMNS} FROM lanes {filter} ORDER BY COALESCE(thread, ''), key"
         ))?;
         stmt.query_map([], lane_row)?.collect()
-    }
-
-    /// Keys of the open lanes.
-    pub(crate) fn open_lane_keys(&self) -> rusqlite::Result<Vec<String>> {
-        let mut stmt = self
-            .0
-            .prepare_cached("SELECT key FROM lanes WHERE state != 'closed' ORDER BY key")?;
-        stmt.query_map([], |r| r.get(0))?.collect()
-    }
-
-    /// The work session of a room: open, or closed after `since_ms`, whose thread is `room` of
-    /// `relay` or that was opened from the owner message `message` there; the newest first.
-    pub(crate) fn lane_for(
-        &self,
-        relay: &str,
-        destination: &str,
-        room: &str,
-        message: &str,
-        since_ms: i64,
-    ) -> rusqlite::Result<Option<String>> {
-        self.0
-            .prepare_cached(
-                "SELECT key FROM lanes WHERE (state != 'closed' OR closed_ms >= ?5) \
-                 AND (thread = ?1 || ':' || ?2 OR (json_valid(record) \
-                      AND json_extract(record, '$.origin') = ?1 || ':' || ?3 || '/' || ?4)) \
-                 ORDER BY (thread = ?1 || ':' || ?2) DESC, opened_ms DESC, key LIMIT 1",
-            )?
-            .query_row(params![relay, destination, room, message, since_ms], |r| {
-                r.get(0)
-            })
-            .optional()
     }
 
     /// When the lane `key` closed, if it did.

@@ -129,10 +129,36 @@ async fn uncertain_post_replays_after_reopening_only_if_the_name_still_resolves_
     }
 }
 
+#[cfg(not(feature = "ops"))]
+#[tokio::test]
+async fn an_ops_destination_delivers_the_event_directly_without_a_panel() {
+    let (base, seen) = canned(vec![
+        answer(r#"{"type":0}"#),
+        answer(r#"{"channel_id":"10","id":"90"}"#),
+    ])
+    .await;
+    let config = format!("{}{PANEL}", discord_sink(&base, "10"));
+    let (ctx, _stop, dir) = ctx_with(&config, "route-plain-ops");
+    credential(&dir, BOT);
+    let id = enqueue(&ctx).await;
+    dispatch(&ctx).await;
+    settled(&ctx, id, "sent").await;
+    let requests = seen.lock().unwrap();
+    let post = requests
+        .iter()
+        .find(|r| r.starts_with("POST /api/channels/10/messages "))
+        .unwrap();
+    let body: serde_json::Value =
+        serde_json::from_str(post.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert!(body["content"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(body["components"].is_null());
+}
+
 #[tokio::test]
 async fn interrupted_attempt_is_not_redirected_by_reusing_a_destination_name() {
     let (base, seen) = canned(vec![answer(r#"{"type":0}"#), answer("{}")]).await;
     let direct = discord_sink(&base, "10");
+    #[cfg(feature = "ops")]
     let panel = format!("{direct}{PANEL}");
     let other = discord_sink(&base, "20");
     let moved = direct.replace("/api\"", "/elsewhere\"");
@@ -141,7 +167,9 @@ async fn interrupted_attempt_is_not_redirected_by_reusing_a_destination_name() {
     for (before, after, token) in [
         (command, direct.as_str(), BOT),
         (telegram, &direct, BOT),
+        #[cfg(feature = "ops")]
         (&panel, &direct, BOT),
+        #[cfg(feature = "ops")]
         (&direct, &panel, BOT),
         (&direct, &other, BOT),
         (&direct, &moved, BOT),

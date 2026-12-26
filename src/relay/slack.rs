@@ -24,31 +24,38 @@
 //!   before any byte is sent. The receipt is `hourglass_flowing_sand`, replaced by
 //!   `white_check_mark` once the answer is posted (SLACK req. 48).
 
-use std::fmt::Write as _;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use hyper::Method;
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
-use serde_json::{Value, json};
-use tokio::sync::watch;
+use serde_json::Value;
+use slack_morphism::prelude::{
+    SlackApiAppsConnectionOpenRequest, SlackApiConversationsHistoryRequest,
+    SlackApiConversationsInfoRequest, SlackApiConversationsRepliesRequest, SlackApiFilesComplete,
+    SlackApiFilesGetUploadUrlExternalRequest, SlackApiReactionsAddRequest,
+    SlackApiReactionsRemoveRequest, SlackChannelId, SlackClientHttpApiUri, SlackFileId,
+    SlackMessageResponseType, SlackReactionName, SlackTextFormat as _, SlackTs, SlackUserId,
+};
+use tokio::sync::{RwLock, watch};
 use tokio_tungstenite::tungstenite::Message as Frame;
 
-use super::http::{self, Base, Kind, Outcome, Policy, Request};
+use super::http::{self, ApiError, Base, Kind, Policy, Request};
 use super::intake::{self, Env, Round, Shared, Stop};
-use super::pipeline::superkit_notice;
 use super::superkit::Command;
 use super::text::{self, Checks};
+use super::usage_reset::Command as UsageReset;
 use super::{Facts, Inbound, PartOutcome, Relay};
 use crate::config::Config;
 use crate::config::relays::slack_channel;
 use crate::host::Runtime;
 use crate::log;
-use crate::store::lead::{LeadDone, LeadWrite, SuperkitSource};
+use crate::store::Store;
+use crate::store::lead::{LeadWrite, SuperkitSource};
 use crate::store::relay::{Arrived, PositionRow, QueueRow, RelayWrite, slack_mpim_flag};
-use crate::store::{Store, StoreError};
 use crate::sys::backoff::Backoff;
 use crate::sys::now_ms;
 
@@ -56,7 +63,7 @@ use crate::sys::now_ms;
 pub(crate) const NAME: &str = "slack";
 const SEEN: &str = "hourglass_flowing_sand";
 /// The real Web API; tests use a loopback base instead.
-pub(crate) const API: &str = "https://slack.com/api";
+pub(crate) const API: &str = SlackClientHttpApiUri::SLACK_API_URI_STR;
 /// Answer parts (Slack advises 4,000 characters per message).
 const LIMIT: usize = 4000;
 const IDENTITY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -68,39 +75,51 @@ const BACKOFF_FIRST: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(60);
 const FRAME_MAX: usize = 1024 * 1024;
 /// Catch-up reads take this many messages at most per room (SLACK req. 39).
-const CATCH_UP_MAX: usize = 200;
+const CATCH_UP_MAX: u16 = 200;
 /// Largest file uploaded; it is held in memory while it is sent.
 pub(crate) const UPLOAD_MAX: u64 = 32 * 1024 * 1024;
 /// How long an untagged thread reply whose thread is not recorded waits for posts in flight; well
 /// inside [`ADMIT_WITHIN`].
 const RECORD_WAIT: Duration = Duration::from_secs(1);
-/// Held shared by every post until its thread is recorded (SLACK req. 40-41): the owner can answer a
-/// post before its response arrives, and the reply must not be judged before the record exists.
-static POSTING: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+/// Jobs and intake use separate API clients. Share a rendezvous only for overlapping posts in
+/// the same channel; a new thread's root isn't known until Slack confirms the post.
+static POSTING: std::sync::Mutex<BTreeMap<String, Weak<RwLock<()>>>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn channel_posts(channel: &str) -> Arc<RwLock<()>> {
+    let mut posts = POSTING.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(active) = posts.get(channel).and_then(Weak::upgrade) {
+        return active;
+    }
+    // Keep only live channels when adding a key, including after cancellation.
+    posts.retain(|_, lock| lock.strong_count() != 0);
+    let active = Arc::new(RwLock::new(()));
+    posts.insert(channel.to_owned(), Arc::downgrade(&active));
+    active
+}
 
 /// A `digits.digits` message timestamp.
 pub(crate) fn valid_ts(ts: &str) -> bool {
-    ts.split_once('.').is_some_and(|(s, f)| {
-        !s.is_empty()
-            && !f.is_empty()
-            && s.len() <= 12
-            && f.len() <= 6
-            && s.bytes().all(|b| b.is_ascii_digit())
-            && f.bytes().all(|b| b.is_ascii_digit())
-    })
+    ts_seq(ts).is_some()
 }
 
-/// A timestamp as an ordering number: microseconds.
+/// A timestamp as microseconds. At most 18 decimal digits, including padding, fit in `i64`.
 pub(crate) fn ts_seq(ts: &str) -> Option<i64> {
-    if !valid_ts(ts) {
+    let (s, f) = ts.split_once('.')?;
+    if s.is_empty() || s.len() > 12 || f.is_empty() || f.len() > 6 {
         return None;
     }
-    let (s, f) = ts.split_once('.')?;
-    let micros: i64 = format!("{f:0<6}").parse().ok()?;
-    s.parse::<i64>()
-        .ok()?
-        .checked_mul(1_000_000)?
-        .checked_add(micros)
+    let mut us = 0;
+    for b in s.bytes().chain(f.bytes()) {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        us = us * 10 + i64::from(b - b'0');
+    }
+    for _ in f.len()..6 {
+        us *= 10;
+    }
+    Some(us)
 }
 
 /// A position as a timestamp again.
@@ -121,47 +140,28 @@ pub(crate) fn room_of(room: &str) -> Option<(&str, Option<&str>)> {
     }
 }
 
-/// A Web API failure. Never carries a token.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ApiError {
-    pub(crate) status: Option<u16>,
-    /// Slack's error code, or a transport reason.
-    pub(crate) why: String,
-    pub(crate) uncertain: bool,
-}
-
-impl ApiError {
-    /// Connection, response and token failures reconnect; they must not hold individual rooms.
-    fn retry_catch_up(&self) -> bool {
-        self.status
-            .is_none_or(|status| matches!(status, 401 | 408 | 429 | 500..=599))
-            || UNCERTAIN_ERRORS.contains(&self.why.as_str())
-            || matches!(
-                self.why.as_str(),
-                "ratelimited"
-                    | "no success field"
-                    | "invalid_auth"
-                    | "token_expired"
-                    | "token_revoked"
-                    | "account_inactive"
-                    | "not_authed"
-            )
-    }
-}
-
-impl std::fmt::Display for ApiError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.status {
-            Some(s) => write!(f, "HTTP {s}: {}", self.why),
-            None => f.write_str(&self.why),
-        }
-    }
+/// Connection, response and token failures reconnect; they must not hold individual rooms.
+fn retry_catch_up(error: &ApiError) -> bool {
+    error
+        .status
+        .is_none_or(|status| matches!(status, 401 | 408 | 429 | 500..=599))
+        || UNCERTAIN_ERRORS.contains(&error.why.as_str())
+        || matches!(
+            error.why.as_str(),
+            "ratelimited"
+                | "no success field"
+                | "invalid_auth"
+                | "token_expired"
+                | "token_revoked"
+                | "account_inactive"
+                | "not_authed"
+        )
 }
 
 /// The two tokens of the token file.
 struct Tokens {
-    app: String,
-    api: String,
+    app: HeaderValue,
+    api: HeaderValue,
 }
 
 fn tokens(text: &str) -> Result<Tokens, String> {
@@ -173,8 +173,8 @@ fn tokens(text: &str) -> Result<Tokens, String> {
         .filter(|l| !l.is_empty() && !l.starts_with('#'))
     {
         match line.split_once('=') {
-            Some(("app", v)) => app = Some(v.trim().to_string()),
-            Some(("api", v)) => api = Some(v.trim().to_string()),
+            Some(("app", v)) => app = Some(v.trim()),
+            Some(("api", v)) => api = Some(v.trim()),
             _ => return Err("the Slack token file holds a line that is not app=… or api=…".into()),
         }
     }
@@ -184,32 +184,29 @@ fn tokens(text: &str) -> Result<Tokens, String> {
     let api = api
         .filter(|t| t.starts_with("xoxb-"))
         .ok_or("the Slack token file needs api=xoxb-… (the app's bot token)")?;
-    let shape = |t: &str| t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    if !shape(&app) || !shape(&api) {
-        return Err("a Slack token holds characters a token never has".into());
-    }
-    Ok(Tokens { app, api })
-}
-
-/// Percent-encodes a query value.
-fn encode(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(char::from(b));
-        } else {
-            let _ = write!(out, "%{b:02X}");
+    let bearer = |token: &str| {
+        if !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err("a Slack token holds characters a token never has");
         }
-    }
-    out
+        crate::sys::secrets::learn(token);
+        let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| "the Slack token cannot be sent")?;
+        value.set_sensitive(true);
+        Ok(value)
+    };
+    Ok(Tokens {
+        app: bearer(app)?,
+        api: bearer(api)?,
+    })
 }
 
 /// A Web API client for one account.
 pub(crate) struct Api {
     base: Base,
     tokens: Tokens,
-    /// Workspace and account, once `auth.test` named them (SLACK-04).
-    pub(crate) account: Mutex<Option<(String, String)>>,
 }
 
 impl std::fmt::Debug for Api {
@@ -229,6 +226,19 @@ const UNCERTAIN_ERRORS: [&str; 5] = [
     "timeout",
 ];
 
+// Slack often returns partial objects. Read just the fields we use, borrowing from the
+// original event for admission and moving strings out of disposable API responses.
+fn field<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
+    v.get(key)?.as_str()
+}
+
+fn take_string(v: &mut Value, key: &str) -> Option<String> {
+    match v.get_mut(key)?.take() {
+        Value::String(s) => Some(s),
+        _ => None,
+    }
+}
+
 impl Api {
     /// The client for the current config's token file.
     pub(crate) fn from_config(
@@ -241,125 +251,142 @@ impl Api {
             "slack-tokens",
         );
         let tokens = tokens(&intake::read_secret(&path)?)?;
-        // The file as a whole holds a line break, so read_secret could not learn its two tokens.
-        for token in [&tokens.app, &tokens.api] {
-            crate::sys::secrets::learn(token);
-        }
         let base = match &config.slack.api_base {
             Some(b) => b.clone(),
             None => Base::parse(API)?,
         };
-        Ok(Self {
-            base,
-            tokens,
-            account: Mutex::new(None),
-        })
+        Ok(Self { base, tokens })
     }
 
-    fn bearer(token: &str) -> Result<HeaderValue, ApiError> {
-        HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| ApiError {
-            status: None,
-            why: "the token cannot be sent".into(),
-            uncertain: false,
-        })
+    // Encode each SDK request in its one wire format and drop it before the network wait.
+    fn get(
+        &self,
+        method: &'static str,
+        args: impl serde::Serialize,
+    ) -> impl Future<Output = Result<Value, ApiError>> {
+        self.call(method, serde_urlencoded::to_string(args).ok(), Kind::Read)
     }
 
-    /// One Web API method: a JSON body (POST) or query arguments (GET).
+    fn post(
+        &self,
+        method: &'static str,
+        args: impl serde::Serialize,
+        kind: Kind,
+    ) -> impl Future<Output = Result<Value, ApiError>> {
+        self.call(method, serde_json::to_string(&args).ok(), kind)
+    }
+
+    /// Slack's Hyper connector collects an unbounded response and retains its body in errors.
     async fn call(
         &self,
         method: &str,
-        args: &Value,
+        args: Option<String>,
         kind: Kind,
-        app_token: bool,
     ) -> Result<Value, ApiError> {
-        let token = if app_token {
+        let args = args.ok_or_else(|| ApiError::refused(format!("cannot encode {method}")))?;
+        let (verb, path, json) = if kind == Kind::Read {
+            (Method::GET, format!("/{method}?{args}"), None)
+        } else {
+            (Method::POST, format!("/{method}"), Some(args.into()))
+        };
+        let token = if method == "apps.connections.open" {
             &self.tokens.app
         } else {
             &self.tokens.api
         };
-        let mut headers = vec![(AUTHORIZATION, Self::bearer(token)?)];
-        let (verb, path, json) = if kind == Kind::Read {
-            let query: Vec<String> = args
-                .as_object()
-                .into_iter()
-                .flatten()
-                .map(|(k, v)| {
-                    let v = v.as_str().map_or_else(|| v.to_string(), str::to_string);
-                    format!("{k}={}", encode(&v))
-                })
-                .collect();
-            (Method::GET, format!("/{method}?{}", query.join("&")), None)
-        } else {
-            headers.push((
-                CONTENT_TYPE,
-                HeaderValue::from_static("application/json; charset=utf-8"),
-            ));
-            (
-                Method::POST,
-                format!("/{method}"),
-                Some(args.to_string().into_bytes()),
-            )
-        };
         let req = Request {
             method: verb,
             path: &path,
-            headers,
-            json: json.map(Into::into),
+            headers: vec![(AUTHORIZATION, token.clone())],
+            json,
             kind,
         };
-        let writes = kind != Kind::Read;
-        let fail = |status, why: String, uncertain| ApiError {
-            status,
-            why,
-            uncertain,
-        };
-        match http::call(&self.base, &req, Policy::CHAT, |_| {}).await {
-            Outcome::Done(resp) => {
-                let v: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
-                match v.get("ok").and_then(Value::as_bool) {
-                    Some(true) => Ok(v),
-                    Some(false) => {
-                        let code = v.get("error").and_then(Value::as_str).unwrap_or("error");
-                        Err(fail(
-                            Some(resp.status),
-                            code.to_string(),
-                            writes && UNCERTAIN_ERRORS.contains(&code),
-                        ))
-                    }
-                    None => Err(fail(Some(resp.status), "no success field".into(), writes)),
-                }
-            }
-            Outcome::Rejected(resp) => Err(fail(Some(resp.status), "refused".into(), false)),
-            Outcome::RateLimited(d) => Err(fail(
-                Some(429),
-                format!("rate limited for {} s", d.as_secs()),
-                false,
-            )),
-            Outcome::Uncertain(why) => Err(fail(None, why, writes)),
-            Outcome::Failed(why) => Err(fail(None, why, false)),
+        let resp = http::chat(&self.base, &req, Policy::CHAT).await?;
+        let status = Some(resp.status);
+        let unreadable = || ApiError::unreadable("no success field", status, kind);
+        let mut v: Value = serde_json::from_slice(&resp.body).map_err(|_| unreadable())?;
+        match v.get("ok").and_then(Value::as_bool) {
+            Some(true) => return Ok(v),
+            Some(false) => {}
+            None => return Err(unreadable()),
         }
+        let code = match v.get_mut("error").map(Value::take) {
+            Some(Value::String(code)) => code,
+            Some(Value::Null) | None => "error".into(),
+            _ => return Err(unreadable()),
+        };
+        Err(ApiError {
+            status,
+            uncertain: kind != Kind::Read && UNCERTAIN_ERRORS.contains(&code.as_str()),
+            ..ApiError::refused(code)
+        })
     }
 
     /// `auth.test`: the workspace and the account (SLACK req. 36).
-    async fn identity(&self) -> Result<(String, String), ApiError> {
-        let v = self
-            .call("auth.test", &json!({}), Kind::Read, false)
-            .await?;
-        let id = |k: &str| {
-            v.get(k).and_then(Value::as_str).filter(|s| {
-                !s.is_empty()
-                    && s.len() <= 64
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            })
+    pub(crate) async fn identity(&self) -> Result<(String, String), ApiError> {
+        let mut v = self.get("auth.test", ()).await?;
+        let valid = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
         };
-        match (id("team_id"), id("user_id")) {
-            (Some(team), Some(user)) => Ok((team.to_string(), user.to_string())),
-            _ => Err(ApiError {
-                status: None,
-                why: "the identity check named no valid workspace and account".into(),
-                uncertain: false,
-            }),
+        match (
+            take_string(&mut v, "team_id"),
+            take_string(&mut v, "user_id"),
+        ) {
+            (Some(team), Some(user)) if valid(&team) && valid(&user) => Ok((team, user)),
+            _ => Err(ApiError::refused(
+                "the identity check named no valid workspace and account",
+            )),
+        }
+    }
+
+    /// Slack opens the one-to-one DM for a member ID. Never take a conversation or thread
+    /// from the request, even when the request itself came from a DM.
+    pub(crate) async fn send_private(&self, owner: &str, text: &str) -> Result<(), ApiError> {
+        // Slack requires separate flags for parsing and the two kinds of previews.
+        #[allow(clippy::struct_excessive_bools)]
+        #[derive(serde::Serialize)]
+        struct Direct<'a> {
+            channel: &'a str,
+            text: &'a str,
+            mrkdwn: bool,
+            parse: &'static str,
+            link_names: bool,
+            unfurl_links: bool,
+            unfurl_media: bool,
+        }
+        if !crate::config::relays::slack_member(owner) {
+            return Err(ApiError::refused("not a Slack member ID"));
+        }
+        let body = Direct {
+            channel: owner,
+            text,
+            mrkdwn: false,
+            parse: "none",
+            link_names: false,
+            unfurl_links: false,
+            unfurl_media: false,
+        };
+        let receipt = self
+            .post("chat.postMessage", body, Kind::Single)
+            .await
+            .map_err(|error| ApiError {
+                // Even Slack's error field may echo the submitted text.
+                why: "Slack did not confirm the direct message".into(),
+                ..error
+            })?;
+        if field(&receipt, "channel").is_some_and(|c| c.starts_with('D') && slack_channel(c))
+            && field(&receipt, "ts").is_some_and(valid_ts)
+        {
+            Ok(())
+        } else {
+            Err(ApiError::unreadable(
+                "the answer named no direct conversation and timestamp",
+                None,
+                Kind::Single,
+            ))
         }
     }
 
@@ -370,22 +397,31 @@ impl Api {
         thread: Option<&str>,
         text: &str,
     ) -> Result<String, ApiError> {
-        let mut body = json!({"channel": channel, "text": text, "unfurl_links": false});
-        if let (Some(t), Some(map)) = (thread, body.as_object_mut()) {
-            map.insert("thread_ts".into(), json!(t));
+        // Text posts never carry Block Kit or attachments. Borrow the exact wire fields
+        // rather than cloning the part and linking both rich-message encoders.
+        #[derive(serde::Serialize)]
+        struct Post<'a> {
+            channel: &'a str,
+            text: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            thread_ts: Option<&'a str>,
+            unfurl_links: bool,
         }
-        let v = self
-            .call("chat.postMessage", &body, Kind::Once, false)
-            .await?;
-        let ts = v.get("ts").and_then(Value::as_str).filter(|t| valid_ts(t));
-        let same = v.get("channel").and_then(Value::as_str) == Some(channel);
-        match ts {
-            Some(ts) if same => Ok(ts.to_string()),
-            _ => Err(ApiError {
-                status: None,
-                why: "the answer named no channel and timestamp".into(),
-                uncertain: true,
-            }),
+        let body = Post {
+            channel,
+            text,
+            thread_ts: thread,
+            unfurl_links: false,
+        };
+        let mut v = self.post("chat.postMessage", body, Kind::Once).await?;
+        // Slack can confirm the post without echoing the entire message.
+        match take_string(&mut v, "ts") {
+            Some(ts) if field(&v, "channel") == Some(channel) && valid_ts(&ts) => Ok(ts),
+            _ => Err(ApiError::unreadable(
+                "the answer named no channel and timestamp",
+                None,
+                Kind::Once,
+            )),
         }
     }
 }
@@ -406,18 +442,35 @@ async fn remember(store: &Store, channel: &str, root: &str, posted: &str) -> Res
         .map_err(|e| e.to_string())
 }
 
-/// Whether a thread room is recorded.
-async fn recorded(store: &Store, room: &str) -> bool {
-    let room = room.to_string();
-    store
-        .read(|s| s.positions(NAME))
+/// None means the thread's eligibility is unresolved: leave the envelope for redelivery.
+async fn recorded(store: &Store, channel: &str, room: &str) -> Option<bool> {
+    // Snapshot before reading: a concurrent post may finish recording during the read.
+    let active = POSTING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(channel)
+        .and_then(Weak::upgrade);
+    let known = || async {
+        store
+            .read(|s| s.positions(NAME))
+            .await
+            .ok()
+            .map(|rooms| rooms.iter().any(|p| p.room == room))
+    };
+    let found = known().await?;
+    let Some(active) = active.filter(|_| !found) else {
+        return Some(found);
+    };
+    // Even if another post is still outstanding, the relevant thread may now be recorded.
+    let settled = tokio::time::timeout(RECORD_WAIT, active.write())
         .await
-        .is_ok_and(|p| p.iter().any(|p| p.room == room))
+        .is_ok();
+    let found = known().await?;
+    (found || settled).then_some(found)
 }
 
 /// Posts one message and records its thread (SLACK req. 40, 45): a recording failure keeps the
-/// confirmed post. Holds [`POSTING`] throughout, so a reply cannot be judged before its thread is
-/// recorded.
+/// confirmed post. Hold the channel's shared guard through the record, not just the request.
 async fn post_and_record(
     api: &Api,
     store: &Store,
@@ -425,7 +478,7 @@ async fn post_and_record(
     thread: Option<&str>,
     text: &str,
 ) -> Result<String, ApiError> {
-    let _posting = POSTING.read().await;
+    let _posting = channel_posts(channel).read_owned().await;
     let ts = api.post_message(channel, thread, text).await?;
     if let Err(e) = remember(store, channel, thread.unwrap_or(&ts), &ts).await {
         log::warn("Slack thread not recorded; post kept", &[("error", &e)]);
@@ -444,16 +497,7 @@ pub(crate) async fn send(
     text: &str,
     checks: &Checks,
 ) -> Result<Vec<String>, (Vec<String>, ApiError)> {
-    let refuse = |why: String| {
-        (
-            Vec::new(),
-            ApiError {
-                status: None,
-                why,
-                uncertain: false,
-            },
-        )
-    };
+    let refuse = |why: String| (Vec::new(), ApiError::refused(why));
     let channel = resolve(api, store, target)
         .await
         .map_err(|e| (Vec::new(), e))?;
@@ -474,14 +518,12 @@ pub(crate) async fn send(
     Ok(done)
 }
 
-/// Whether an upload URL may receive bytes (SLACK req. 47): https on exactly `files.slack.com`, no
-/// user or password, under Slack's upload path.
-pub(crate) fn upload_url_ok(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
-        return false;
-    };
-    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-    authority.eq_ignore_ascii_case("files.slack.com") && path.starts_with("/upload/")
+/// Check the exact authority and keep the signed target verbatim, before URL normalization.
+fn upload_path(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://")?;
+    let (authority, path) = rest.split_at(rest.find('/')?);
+    (authority.eq_ignore_ascii_case("files.slack.com") && path.starts_with("/upload/"))
+        .then_some(path)
 }
 
 /// A destination `<workspace>/<conversation>` (SLACK-04), such as `T0123/C0456`.
@@ -499,17 +541,12 @@ pub(crate) async fn resolve<'a>(
     store: &Store,
     target: &'a str,
 ) -> Result<&'a str, ApiError> {
-    let refuse = |why: String| ApiError {
-        status: None,
-        why,
-        uncertain: false,
-    };
     let (team, channel) = destination(target)
-        .ok_or_else(|| refuse("not a Slack destination <workspace>/<conversation>".into()))?;
+        .ok_or_else(|| ApiError::refused("not a Slack destination <workspace>/<conversation>"))?;
     let bound = store
         .read(|r| r.binding(NAME))
         .await
-        .map_err(|e| refuse(format!("the Slack binding is unreadable: {e}")))?
+        .map_err(|e| ApiError::refused(format!("the Slack binding is unreadable: {e}")))?
         .and_then(|b| b.split_once('/').map(|(t, _)| t.to_string()));
     let own = match bound {
         Some(t) => t,
@@ -518,7 +555,7 @@ pub(crate) async fn resolve<'a>(
     if own == team {
         Ok(channel)
     } else {
-        Err(refuse(format!(
+        Err(ApiError::refused(format!(
             "{team} is not the workspace of this Slack account; nothing was sent"
         )))
     }
@@ -533,87 +570,76 @@ pub(crate) async fn upload(
     name: &str,
     bytes: Vec<u8>,
 ) -> Result<String, ApiError> {
-    let refuse = |why: &str| ApiError {
-        status: None,
-        why: why.to_string(),
-        uncertain: false,
-    };
+    #[derive(serde::Serialize)]
+    struct Complete<'a> {
+        files: [SlackApiFilesComplete; 1],
+        channel_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        thread_ts: Option<&'a str>,
+    }
     let channel = resolve(api, store, target).await?;
     if thread.is_some_and(|t| !valid_ts(t)) {
-        return Err(refuse("not a Slack conversation and thread"));
+        return Err(ApiError::refused("not a Slack conversation and thread"));
     }
     if bytes.is_empty()
         || bytes.len() as u64 > UPLOAD_MAX
         || name.trim().is_empty()
         || name.len() > 255
     {
-        return Err(refuse("the file must be 1 byte to 32 MiB with a name"));
+        return Err(ApiError::refused(
+            "the file must be 1 byte to 32 MiB with a name",
+        ));
     }
     let ticket = api
-        .call(
+        .get(
             "files.getUploadURLExternal",
-            &json!({"filename": name, "length": bytes.len().to_string()}),
-            Kind::Read,
-            false,
+            SlackApiFilesGetUploadUrlExternalRequest::new(name.into(), bytes.len()),
         )
         .await?;
-    let file = ticket
-        .get("file_id")
-        .and_then(Value::as_str)
+    let file = field(&ticket, "file_id")
         .filter(|f| {
             f.len() > 1
                 && f.starts_with('F')
                 && f.bytes()
                     .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
         })
-        .ok_or_else(|| refuse("the upload ticket named no valid file ID"))?
-        .to_string();
-    let url = ticket
-        .get("upload_url")
-        .and_then(Value::as_str)
-        .filter(|u| upload_url_ok(u))
+        .ok_or_else(|| ApiError::refused("the upload ticket named no valid file ID"))?;
+    let path = field(&ticket, "upload_url")
+        .and_then(upload_path)
         .ok_or_else(|| {
-            refuse("the upload URL is not https://files.slack.com/upload/…; nothing was sent")
+            ApiError::refused(
+                "the upload URL is not https://files.slack.com/upload/…; nothing was sent",
+            )
         })?;
-    transfer(api, url, bytes).await?;
-    let mut body = json!({"files": [{"id": file, "title": name}], "channel_id": channel});
-    if let (Some(t), Some(map)) = (thread, body.as_object_mut()) {
-        map.insert("thread_ts".into(), json!(t));
-    }
-    let done = api
-        .call("files.completeUploadExternal", &body, Kind::Once, false)
+    transfer(api, path, bytes).await?;
+    let body = Complete {
+        files: [SlackApiFilesComplete::new(SlackFileId(file.into())).with_title(name.into())],
+        channel_id: channel,
+        thread_ts: thread,
+    };
+    let mut done = api
+        .post("files.completeUploadExternal", body, Kind::Once)
         .await?;
-    let listed = done
-        .get("files")
-        .and_then(Value::as_array)
-        .is_some_and(|f| {
-            f.iter()
-                .any(|x| x.get("id").and_then(Value::as_str) == Some(file.as_str()))
-        });
-    if listed {
-        Ok(file)
-    } else {
-        Err(ApiError {
-            status: None,
-            why: "the completion did not list the file".into(),
-            uncertain: true,
+    done.get_mut("files")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(|f| take_string(f, "id"))
+        .find(|id| id == file)
+        .ok_or_else(|| {
+            ApiError::unreadable("the completion did not list the file", None, Kind::Once)
         })
-    }
 }
 
 /// Sends the file bytes to a checked upload URL; a loopback API base (tests) stands in for
 /// files.slack.com.
-async fn transfer(api: &Api, url: &str, bytes: Vec<u8>) -> Result<(), ApiError> {
-    let refuse = |why: String| ApiError {
-        status: None,
-        why,
-        uncertain: false,
-    };
-    let path = url.strip_prefix("https://files.slack.com").unwrap_or("/");
+async fn transfer(api: &Api, path: &str, bytes: Vec<u8>) -> Result<(), ApiError> {
+    let files;
     let base = if api.base.is_loopback() {
-        api.base.clone()
+        &api.base
     } else {
-        Base::parse("https://files.slack.com").map_err(refuse)?
+        files = Base::parse("https://files.slack.com").map_err(ApiError::refused)?;
+        &files
     };
     let req = Request {
         method: Method::POST,
@@ -625,22 +651,14 @@ async fn transfer(api: &Api, url: &str, bytes: Vec<u8>) -> Result<(), ApiError> 
         json: Some(bytes.into()),
         kind: Kind::Once,
     };
-    match http::call(&base, &req, Policy::TRANSFER, |_| {}).await {
-        Outcome::Done(resp) if resp.status == 200 => Ok(()),
-        Outcome::Done(resp) | Outcome::Rejected(resp) => Err(ApiError {
-            status: Some(resp.status),
-            why: "the upload was not taken".into(),
-            uncertain: false,
-        }),
-        Outcome::Uncertain(why) => Err(ApiError {
-            status: None,
-            why,
-            uncertain: true,
-        }),
-        Outcome::RateLimited(_) | Outcome::Failed(_) => {
-            Err(refuse("the upload was not sent".into()))
-        }
+    let response = http::chat(base, &req, Policy::TRANSFER).await?;
+    if response.status != 200 {
+        return Err(ApiError {
+            status: Some(response.status),
+            ..ApiError::refused("the upload was not taken")
+        });
     }
+    Ok(())
 }
 
 /// The Slack side of the relay trait.
@@ -659,19 +677,26 @@ impl SlackRelay {
     /// Adds (`reactions.add`) or removes (`reactions.remove`) the reaction `name` on an admitted
     /// message when the app has the reactions scope (SLACK req. 48); one already there, or already
     /// gone, counts as done.
-    async fn react(
-        &self,
-        method: &str,
-        room: &str,
-        message: &str,
-        name: &str,
-    ) -> Result<(), String> {
+    async fn react(&self, add: bool, room: &str, message: &str, name: &str) -> Result<(), String> {
         if !self.receipts.load(Ordering::Acquire) {
             return Ok(());
         }
         let (channel, _) = room_of(room).ok_or("bad room")?;
-        let body = json!({"channel": channel, "timestamp": message, "name": name});
-        match self.api.call(method, &body, Kind::Idempotent, false).await {
+        let channel = SlackChannelId(channel.into());
+        let timestamp = SlackTs(message.into());
+        let name = SlackReactionName(name.into());
+        let result = if add {
+            let body = SlackApiReactionsAddRequest::new(channel, name, timestamp);
+            self.api.post("reactions.add", body, Kind::Idempotent).await
+        } else {
+            let body = SlackApiReactionsRemoveRequest::new(name)
+                .with_channel(channel)
+                .with_timestamp(timestamp);
+            self.api
+                .post("reactions.remove", body, Kind::Idempotent)
+                .await
+        };
+        match result {
             Ok(_) => Ok(()),
             Err(e) if e.why == "already_reacted" || e.why == "no_reaction" => Ok(()),
             Err(e) if e.why == "missing_scope" || e.why == "not_allowed_token_type" => {
@@ -687,10 +712,85 @@ impl SlackRelay {
     }
 }
 
+/// Shares can have ordinary-looking fallback text. Only direct rich-text sections
+/// supply the owner's own words, never a quote, preformatted block or shared attachment.
+fn direct_text(m: &Value, mut visit: impl FnMut(&str, bool) -> bool) -> Option<()> {
+    if let Some(attachments) = m.get("attachments")
+        && !attachments.as_array()?.is_empty()
+    {
+        return None;
+    }
+    let Some(blocks) = m.get("blocks") else {
+        return Some(());
+    };
+    let blocks = blocks.as_array()?;
+    // Mentions, emoji and inline code can accompany words, not supply them via fallback text.
+    let mut words = blocks.is_empty();
+    for block in blocks {
+        let sections = match field(block, "type")? {
+            "rich_text" => block.get("elements")?.as_array()?.as_slice(),
+            "rich_text_section" => std::slice::from_ref(block),
+            _ => return None,
+        };
+        for section in sections {
+            if field(section, "type")? != "rich_text_section" {
+                return None;
+            }
+            for item in section.get("elements")?.as_array()? {
+                let code = item.pointer("/style/code") == Some(&Value::Bool(true));
+                match field(item, "type")? {
+                    "text" => {
+                        let part = field(item, "text")?;
+                        if !visit(part, code) {
+                            return None;
+                        }
+                        words |= !code && !part.trim().is_empty();
+                    }
+                    "user" if !code => {}
+                    "emoji" if !code && !field(item, "name")?.trim().is_empty() => {}
+                    _ => return None,
+                }
+            }
+        }
+    }
+    words.then_some(())
+}
+
+fn original_text(m: &Value) -> bool {
+    direct_text(m, |_, code| !code).is_some()
+}
+
+/// Keep only the surrounding prose as citation evidence, never as a standalone control.
+/// The lead still sees the original message, including the identifier.
+fn citation_only(m: &Value) -> Option<String> {
+    let mut prose = String::new();
+    let mut identifier = false;
+    direct_text(m, |part, code| {
+        if code {
+            identifier = true;
+            prose.push(' ');
+            super::inline_identifier(part)
+        } else {
+            prose.push_str(part);
+            true
+        }
+    })?;
+    (identifier && super::citation_prose(&prose)).then_some(prose)
+}
+
+/// A caption can contain the owner's words without being a standalone command.
+fn plain_message(m: &Value) -> bool {
+    original_text(m) && standalone(m)
+}
+
+fn standalone(m: &Value) -> bool {
+    m.get("subtype").is_none_or(Value::is_null)
+        && m.get("files")
+            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+}
+
 impl Relay for SlackRelay {
     const NAME: &'static str = NAME;
-    const REPEATABLE: bool = false;
-    const LIVE_ONCE: bool = false;
     const REFUSED_FALLBACK: bool = false;
     const POSITION_DEDUPE: bool = false;
 
@@ -698,31 +798,34 @@ impl Relay for SlackRelay {
         text::answer_parts(answer, &self.checks, LIMIT)
     }
 
-    fn nonce(&self, room: &str, source: &str, index: usize) -> String {
-        format!("{room}/{source}/{index}")
-    }
-
-    /// The message's `ts`.
-    fn sent_ms(&self, row: &QueueRow) -> Option<i64> {
-        let m: Value = serde_json::from_str(&row.raw).ok()?;
-        ts_seq(m.get("ts")?.as_str()?).map(|micros| micros / 1000)
+    fn unaddressed<'a>(&self, text: &'a str) -> &'a str {
+        text.trim_start()
+            .strip_prefix(self.mention.as_str())
+            .unwrap_or(text)
     }
 
     fn normalise(&self, row: &QueueRow) -> Result<Inbound, String> {
-        let m: Value = serde_json::from_str(&row.raw).map_err(|e| e.to_string())?;
-        let text = m
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string();
+        let mut m: Value = serde_json::from_str(&row.raw).map_err(|e| e.to_string())?;
+        let text = take_string(&mut m, "text").unwrap_or_default();
+        let original = original_text(&m);
+        let control_start = original.then(|| text.len() - self.unaddressed(&text).len());
+        let authenticated_owner =
+            field(&m, "user") == Some(self.owner.as_str()) && m.get("bot_id").is_none();
+        // Live `message_changed` events are dropped; history returns the edited message.
+        let edited = m.get("edited").is_some_and(|edit| !edit.is_null());
+        let citation_only = if authenticated_owner && !edited && !original {
+            citation_only(&m)
+        } else {
+            None
+        };
         let attachments: Vec<String> = m
             .get("files")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
             .map(|f| {
-                let id = f.get("id").and_then(Value::as_str).unwrap_or("?");
-                let name = f.get("name").and_then(Value::as_str).unwrap_or("");
+                let id = field(f, "id").unwrap_or("?");
+                let name = field(f, "name").unwrap_or("");
                 match f.get("size").and_then(Value::as_i64) {
                     Some(n) => format!("file {id} {name} ({n} bytes)"),
                     None => format!("file {id} {name}"),
@@ -734,25 +837,18 @@ impl Relay for SlackRelay {
             parent: row.parent.clone(),
             message: row.message.clone(),
             seq: row.seq,
+            sent_ms: field(&m, "ts").and_then(ts_seq).map(|us| us / 1000),
+            control_start,
+            citation_only,
             reply_to: None,
-            plain: attachments.is_empty(),
-            authenticated_owner: m.get("user").and_then(Value::as_str) == Some(self.owner.as_str())
-                && m.get("bot_id").is_none(),
-            // Live `message_changed` events are dropped; history returns the edited message.
-            edited: m.get("edited").is_some_and(|edit| !edit.is_null()),
+            plain: original && standalone(&m),
+            authenticated_owner,
+            edited,
             stable: format!("{}|{text}|{attachments:?}", row.message),
             text,
             data: Vec::new(),
             attachments,
         })
-    }
-
-    fn control_text<'a>(&self, _row: &QueueRow, text: &'a str) -> Option<&'a str> {
-        Some(
-            text.trim_start()
-                .strip_prefix(self.mention.as_str())
-                .unwrap_or(text),
-        )
     }
 
     /// A request at the top of a channel is answered in its own thread, every part and every
@@ -794,20 +890,15 @@ impl Relay for SlackRelay {
     }
 
     async fn seen(&self, room: &str, message: &str) -> Result<(), String> {
-        self.react("reactions.add", room, message, SEEN).await
+        self.react(true, room, message, SEEN).await
     }
 
     /// Add the check mark before removing the hourglass.
     async fn done(&self, room: &str, message: &str) -> Result<(), String> {
-        self.react("reactions.add", room, message, "white_check_mark")
-            .await?;
-        self.react("reactions.remove", room, message, SEEN)
+        self.react(true, room, message, "white_check_mark").await?;
+        self.react(false, room, message, SEEN)
             .await
             .map_err(|e| format!("the seen mark was not removed: {e}"))
-    }
-
-    fn typing(&self, _room: &str) -> impl Future<Output = Result<(), String>> + Send {
-        std::future::ready(Err("Slack shows no typing for answers".into()))
     }
 
     async fn facts(&self, room: &str) -> Result<Facts, String> {
@@ -819,25 +910,21 @@ impl Relay for SlackRelay {
                 dm: false,
             });
         }
-        let v = self
+        let mut v = self
             .api
-            .call(
+            .get(
                 "conversations.info",
-                &json!({"channel": channel}),
-                Kind::Read,
-                false,
+                SlackApiConversationsInfoRequest::new(SlackChannelId(channel.into())),
             )
             .await
             .map_err(|e| e.to_string())?;
-        let c = v.get("channel").cloned().unwrap_or(Value::Null);
+        let mut c = v.get_mut("channel").map_or(Value::Null, Value::take);
         Ok(Facts {
-            name: c.get("name").and_then(Value::as_str).map(str::to_string),
+            name: take_string(&mut c, "name"),
             topic: c
-                .get("topic")
-                .and_then(|t| t.get("value"))
-                .and_then(Value::as_str)
-                .filter(|t| !t.trim().is_empty())
-                .map(str::to_string),
+                .get_mut("topic")
+                .and_then(|t| take_string(t, "value"))
+                .filter(|t| !t.trim().is_empty()),
             dm: c.get("is_im").and_then(Value::as_bool) == Some(true),
         })
     }
@@ -881,21 +968,21 @@ async fn start<T: Runtime>(
             return Stop::Retry("identity check: no answer within 10 s".into());
         }
     };
-    *api.account.lock().unwrap_or_else(PoisonError::into_inner) =
-        Some((team.clone(), account.clone()));
-    if let Err(stop) = intake::bind(&env.store, NAME, &format!("{team}/{account}"), &owner).await {
+    let binding = format!("{team}/{account}");
+    if let Err(stop) = intake::bind(&env.store, NAME, &binding, &owner).await {
         return stop;
     }
     shared.set(|h| {
-        h.bot = Some(format!("{team}/{account}"));
+        h.bot = Some(binding);
         h.reason = None;
         h.state = "connecting".into();
     });
+    let account = SlackUserId(account);
     let relay = Arc::new(SlackRelay {
         api,
         store: env.store.clone(),
         owner,
-        mention: format!("<@{account}>"),
+        mention: account.to_slack_format(),
         checks: config.outgoing.clone(),
         shared: Arc::clone(&shared),
         receipts: AtomicBool::new(true),
@@ -906,12 +993,11 @@ async fn start<T: Runtime>(
     let socket = Socket {
         relay,
         team,
-        account,
+        account: account.0,
         senders: settings.senders(),
         shared: Arc::clone(&shared),
         round: Arc::clone(&round),
         store: env.store.clone(),
-        loopback: settings.api_base.as_ref().is_some_and(Base::is_loopback),
     };
     round
         .serve(
@@ -925,47 +1011,36 @@ async fn start<T: Runtime>(
         .await
 }
 
-/// Where a Socket Mode URL may point: Slack's own hosts, or loopback when the API base is loopback.
-fn socket_url(url: &str, loopback: bool) -> Option<(bool, String, u16)> {
-    let (tls, rest) = if let Some(r) = url.strip_prefix("wss://") {
-        (true, r)
-    } else {
-        (false, url.strip_prefix("ws://")?)
-    };
-    let authority = rest.split(['/', '?']).next()?;
-    if authority.contains('@') {
-        return None;
-    }
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h.to_ascii_lowercase(), p.parse().ok()?),
-        None => (authority.to_ascii_lowercase(), if tls { 443 } else { 80 }),
-    };
-    let is_loopback = host == "localhost"
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
-    let ok = if loopback {
-        is_loopback
-    } else {
-        tls && (host == "slack.com" || host.ends_with(".slack.com"))
-    };
-    ok.then_some((tls, host, port))
-}
-
 /// Acknowledges an admitted or dropped envelope. On failure the caller drops the connection,
 /// keeping the admitted message even if Slack has to redeliver its envelope.
 async fn acknowledge(
     ws: &mut http::WebSocket,
     envelope: &str,
-    text: Option<&str>,
+    text: Option<String>,
 ) -> Result<(), String> {
-    let ack = match text {
-        Some(text) => {
-            json!({"envelope_id": envelope, "payload": {"response_type": "ephemeral", "text": text}})
-        }
-        None => json!({"envelope_id": envelope}),
-    };
-    match tokio::time::timeout(ACK_WITHIN, ws.send(Frame::text(ack.to_string()))).await {
+    // The SDK listener acknowledges envelopes it cannot decode and passes only the payload
+    // to command callbacks, losing the delivery attempt used to order durable commands.
+    #[derive(serde::Serialize)]
+    struct Ack<'a> {
+        envelope_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        payload: Option<Reply>,
+    }
+    #[derive(serde::Serialize)]
+    struct Reply {
+        response_type: SlackMessageResponseType,
+        text: String,
+    }
+    let payload = text.map(|text| Reply {
+        response_type: SlackMessageResponseType::Ephemeral,
+        text,
+    });
+    let ack = serde_json::to_string(&Ack {
+        envelope_id: envelope,
+        payload,
+    })
+    .map_err(|e| format!("cannot encode acknowledgement: {e}"))?;
+    match tokio::time::timeout(ACK_WITHIN, ws.send(Frame::text(ack))).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(format!("acknowledgement not sent: {e}")),
         Err(_) => Err("acknowledgement not sent within 500 ms".into()),
@@ -979,6 +1054,48 @@ enum Down {
     Shutdown,
 }
 
+/// Keep the original event (including file sizes, edits and bot-field presence) for admission.
+struct Message<'a> {
+    raw: &'a Value,
+    ts: &'a str,
+    seq: i64,
+}
+
+impl<'a> Message<'a> {
+    fn parse(raw: &'a Value) -> Option<Self> {
+        let ts = field(raw, "ts")?;
+        let seq = ts_seq(ts)?;
+        Some(Self { raw, ts, seq })
+    }
+}
+
+#[derive(serde::Serialize)]
+struct Ephemeral<'a> {
+    channel: &'a str,
+    user: &'a str,
+    text: &'a str,
+}
+
+/// A native usage request must not start until its envelope has been acknowledged.
+enum Admission {
+    Ack(Option<String>),
+    Reset {
+        command: UsageReset,
+        channel: String,
+        trigger: String,
+        received_ms: i64,
+    },
+}
+
+fn report_reset_task(result: Result<(), tokio::task::JoinError>) {
+    if let Err(error) = result {
+        log::warn(
+            "Slack usage command interrupted",
+            &[("error", &error.to_string())],
+        );
+    }
+}
+
 /// The Socket Mode connection and its catch-up reads.
 struct Socket<T: Runtime> {
     relay: Arc<SlackRelay>,
@@ -988,18 +1105,20 @@ struct Socket<T: Runtime> {
     shared: Arc<Shared>,
     round: Arc<Round<T>>,
     store: Store,
-    loopback: bool,
 }
 
 impl<T: Runtime> Socket<T> {
     async fn run(self, mut shutdown: watch::Receiver<bool>) -> Stop {
         let mut backoff = Backoff::new(BACKOFF_FIRST, BACKOFF_MAX);
-        loop {
+        // Keep an acknowledged request alive across socket reconnects, but not past this
+        // supervised source. Never queue multiple spends behind a slow child.
+        let mut resets = tokio::task::JoinSet::new();
+        let end = loop {
             let started = Instant::now();
-            let down = self.connect(&mut shutdown).await;
+            let down = self.connect(&mut shutdown, &mut resets).await;
             match down {
-                Down::Shutdown => return Stop::Shutdown,
-                Down::Fatal(why) => return Stop::Fatal(why),
+                Down::Shutdown => break Stop::Shutdown,
+                Down::Fatal(why) => break Stop::Fatal(why),
                 Down::Again(why) => {
                     log::info("Slack socket reconnecting", &[("reason", &why)]);
                     self.shared.set(|h| {
@@ -1013,9 +1132,13 @@ impl<T: Runtime> Socket<T> {
             let wait = backoff.next_delay();
             tokio::select! {
                 () = tokio::time::sleep(wait) => {}
-                _ = shutdown.changed() => return Stop::Shutdown,
+                _ = shutdown.changed() => break Stop::Shutdown,
             }
+        };
+        while let Some(result) = resets.join_next().await {
+            report_reset_task(result);
         }
+        end
     }
 
     /// Opens one Socket Mode connection; a halt wins over each step.
@@ -1023,11 +1146,11 @@ impl<T: Runtime> Socket<T> {
         if *shutdown.borrow() {
             return Err(Down::Shutdown);
         }
-        let args = json!({});
+        let args = SlackApiAppsConnectionOpenRequest::new();
         let opened = tokio::select! {
             biased;
             _ = shutdown.changed() => return Err(Down::Shutdown),
-            opened = self.relay.api.call("apps.connections.open", &args, Kind::Once, true) => match opened {
+            opened = self.relay.api.post("apps.connections.open", args, Kind::Once) => match opened {
                 Ok(v) => v,
                 Err(e) if e.why == "invalid_auth" || e.why == "not_authed" => {
                     return Err(Down::Fatal("the app-level token was refused".into()));
@@ -1035,20 +1158,26 @@ impl<T: Runtime> Socket<T> {
                 Err(e) => return Err(Down::Again(format!("opening the socket: {e}"))),
             },
         };
-        let Some(url) = opened.get("url").and_then(Value::as_str) else {
+        let Some(url) = field(&opened, "url") else {
             return Err(Down::Again("no socket URL".into()));
         };
-        let Some((tls, host, port)) = socket_url(url, self.loopback) else {
+        let Some(endpoint) =
+            Base::service_socket(url, "slack.com", self.relay.api.base.is_loopback())
+        else {
             return Err(Down::Fatal("the socket URL is not Slack's".into()));
         };
         tokio::select! {
             biased;
             _ = shutdown.changed() => Err(Down::Shutdown),
-            connected = http::websocket(tls, &host, port, url, FRAME_MAX) => connected.map_err(Down::Again),
+            connected = http::websocket(&endpoint, url, FRAME_MAX) => connected.map_err(Down::Again),
         }
     }
 
-    async fn connect(&self, shutdown: &mut watch::Receiver<bool>) -> Down {
+    async fn connect(
+        &self,
+        shutdown: &mut watch::Receiver<bool>,
+        resets: &mut tokio::task::JoinSet<()>,
+    ) -> Down {
         self.round.recovering(None).await;
         let mut ws = match self.open(shutdown).await {
             Ok(ws) => ws,
@@ -1069,6 +1198,10 @@ impl<T: Runtime> Socket<T> {
             let frame = tokio::select! {
                 biased;
                 _ = shutdown.changed() => return Down::Shutdown,
+                Some(result) = resets.join_next(), if !resets.is_empty() => {
+                    report_reset_task(result);
+                    continue;
+                }
                 result = &mut catch_up, if catching_up => {
                     catching_up = false;
                     match result {
@@ -1093,7 +1226,7 @@ impl<T: Runtime> Socket<T> {
                 _ => continue,
             };
             let Ok(v) = parsed else { continue };
-            match v.get("type").and_then(Value::as_str) {
+            match field(&v, "type") {
                 Some("hello") => {
                     self.shared.set(|h| {
                         h.state = "connected".into();
@@ -1106,197 +1239,260 @@ impl<T: Runtime> Socket<T> {
                     }
                 }
                 Some("disconnect") => {
-                    let reason = v.get("reason").and_then(Value::as_str).unwrap_or("asked");
+                    let reason = field(&v, "reason").unwrap_or("asked");
                     return Down::Again(format!("Slack asked to reconnect ({reason})"));
                 }
                 _ => {}
             }
-            let Some(envelope) = v.get("envelope_id").and_then(Value::as_str) else {
+            let Some(envelope) = field(&v, "envelope_id") else {
                 continue;
             };
-            let Ok(reply) = self.admit_envelope(&v, read_at).await else {
-                continue;
-            };
-            if let Err(e) = acknowledge(&mut ws, envelope, reply.as_deref()).await {
+            let admit = self.admit_envelope(&v, read_at);
+            if let Ok(Ok(reply)) = tokio::time::timeout(ADMIT_WITHIN, admit).await
+                && let Err(e) = self.respond(&mut ws, envelope, reply, resets).await
+            {
                 return Down::Again(e);
             }
         }
     }
 
-    /// Returns a response to acknowledge, or leaves a failed admission eligible for redelivery.
-    async fn admit_envelope(
+    async fn respond(
         &self,
-        envelope: &Value,
-        read_at: Instant,
-    ) -> Result<Option<String>, ()> {
-        match envelope.get("type").and_then(Value::as_str) {
+        ws: &mut http::WebSocket,
+        envelope: &str,
+        reply: Admission,
+        resets: &mut tokio::task::JoinSet<()>,
+    ) -> Result<(), String> {
+        let (command, channel, trigger, received_ms) = match reply {
+            Admission::Ack(text) => return acknowledge(ws, envelope, text).await,
+            Admission::Reset {
+                command,
+                channel,
+                trigger,
+                received_ms,
+            } => (command, channel, trigger, received_ms),
+        };
+        if !resets.is_empty() {
+            let busy = match self.round.core.superkit_language() {
+                crate::config::Language::English => "Another /usage-reset is in progress.",
+                crate::config::Language::Korean => "다른 /usage-reset 요청을 처리 중입니다.",
+            };
+            return acknowledge(ws, envelope, Some(busy.into())).await;
+        }
+        acknowledge(ws, envelope, None).await?;
+        let core = Arc::clone(&self.round.core);
+        let relay = Arc::clone(&self.relay);
+        resets.spawn(crate::sys::boxed_task(async move {
+            let text = core
+                .usage_reset_reply(command, &channel, &trigger, Some(received_ms), true)
+                .await;
+            // Never follow a response_url from the payload. Post only to the verified owner.
+            let body = Ephemeral {
+                channel: &channel,
+                user: &relay.owner,
+                text: &text,
+            };
+            if relay
+                .api
+                .post("chat.postEphemeral", body, Kind::Once)
+                .await
+                .is_err()
+            {
+                log::warn("Slack usage command reply not confirmed", &[]);
+            }
+        }));
+        Ok(())
+    }
+
+    /// Returns a response to acknowledge, or leaves a failed admission eligible for redelivery.
+    async fn admit_envelope(&self, envelope: &Value, read_at: Instant) -> Result<Admission, ()> {
+        match field(envelope, "type") {
             Some("events_api") => {
-                if let Some(event) = envelope.get("payload").and_then(|p| p.get("event"))
-                    && !matches!(
-                        tokio::time::timeout(ADMIT_WITHIN, self.event(event, read_at)).await,
-                        Ok(true)
-                    )
+                // The app socket can serve several installations. Only Web API history
+                // already comes from the workspace bound by auth.test.
+                if let Some(payload) = envelope.get("payload")
+                    && field(payload, "team_id") == Some(self.team.as_str())
+                    && let Some(event) = payload.get("event")
+                    && !self.event(event, read_at).await
                 {
                     return Err(());
                 }
-                Ok(None)
+                Ok(Admission::Ack(None))
             }
             Some("slash_commands")
-                if envelope
-                    .get("accepts_response_payload")
-                    .and_then(Value::as_bool)
-                    == Some(true) =>
+                if envelope.get("accepts_response_payload") == Some(&Value::Bool(true)) =>
             {
-                let reply =
-                    tokio::time::timeout(ADMIT_WITHIN, self.slash_command(envelope, now_ms()))
-                        .await
-                        .map_err(|_| ())?;
-                reply.transpose().map_err(|e| {
-                    log::warn(
-                        "Slack command admission failed",
-                        &[("error", &e.to_string())],
-                    );
-                })
+                self.slash_command(envelope, now_ms())
+                    .await
+                    .unwrap_or(Ok(Admission::Ack(None)))
+                    .map_err(|e| {
+                        log::warn("Slack command admission failed", &[("error", &e)]);
+                    })
             }
-            _ => Ok(None),
+            _ => Ok(Admission::Ack(None)),
         }
     }
 
-    /// A native `/superkit` configured on the Slack app is delivered on the authenticated socket.
-    /// Its short-lived Slack trigger ID is independent of the envelope's delivery attempts.
+    /// Native commands configured on the Slack app arrive on the authenticated socket.
+    /// The short-lived Slack trigger ID is independent of the envelope's delivery attempts.
     async fn slash_command(
         &self,
         envelope: &Value,
         received_ms: i64,
-    ) -> Option<Result<String, StoreError>> {
-        let envelope_id = envelope
-            .get("envelope_id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty() && id.len() <= 512)?;
+    ) -> Option<Result<Admission, String>> {
+        let envelope_id =
+            field(envelope, "envelope_id").filter(|id| !id.is_empty() && id.len() <= 512)?;
         let payload = envelope.get("payload")?;
-        let field = |key| payload.get(key).and_then(Value::as_str);
-        if field("command") != Some("/superkit") || field("team_id") != Some(self.team.as_str()) {
+        let name = field(payload, "command")?;
+        if !matches!(name, "/superkit" | "/usage-reset")
+            || field(payload, "team_id") != Some(self.team.as_str())
+        {
             return None;
         }
-        let room = field("channel_id").filter(|c| slack_channel(c))?;
-        let id = field("trigger_id").filter(|s| {
+        let room = field(payload, "channel_id").filter(|c| slack_channel(c))?;
+        let id = field(payload, "trigger_id").filter(|s| {
             !s.is_empty()
                 && s.len() <= 512
                 && s.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         })?;
-        let user = field("user_id")?;
-        let command = if user == self.relay.owner.as_str() {
-            Command::arguments(field("text").unwrap_or(""))
-        } else {
-            Command::OwnerOnly
-        };
-        intake::touched(&self.shared);
-        let language = self.round.core.superkit_language();
-        let Command::Set(enabled) = command else {
-            return Some(Ok(superkit_notice(command, language).into()));
-        };
-        // Slack's documented slash envelope has neither an issue timestamp nor retry metadata.
-        // The writer uses the first observation of its opaque IDs; an envelope marked as a retry
-        // cannot supply a new admission time, and a known trigger or envelope is never re-admitted.
+        let user = field(payload, "user_id")?;
+        let owner = user == self.relay.owner.as_str();
+        let text = field(payload, "text").unwrap_or("");
+        // Slash commands lack issue times. Never assign a new admission time to a retry.
         let first = envelope
             .get("retry_attempt")
             .is_none_or(|n| n.as_u64() == Some(0))
             && envelope
                 .get("retry_reason")
                 .is_none_or(|why| why.as_str() == Some(""));
+        intake::touched(&self.shared);
+        if name == "/usage-reset" {
+            if !first
+                || !self.team.starts_with('T')
+                || !crate::config::relays::slack_id(&self.team)
+                || !user.starts_with(['U', 'W'])
+                || !crate::config::relays::slack_id(user)
+                || user == self.account
+                || !id.bytes().any(|b| b.is_ascii_alphanumeric())
+                || !envelope_id.bytes().any(|b| b.is_ascii_alphanumeric())
+                || !envelope_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                || payload.get("bot_id").is_some()
+                || payload.get("edited").is_some()
+                || !plain_message(payload)
+            {
+                return None;
+            }
+            let command = UsageReset::arguments(text);
+            if !owner || matches!(command, UsageReset::Help) {
+                let text = self
+                    .round
+                    .core
+                    .usage_reset_reply(command, room, id, Some(received_ms), owner)
+                    .await;
+                return Some(Ok(Admission::Ack(Some(text))));
+            }
+            return Some(Ok(Admission::Reset {
+                command,
+                channel: room.into(),
+                trigger: id.into(),
+                received_ms,
+            }));
+        }
+        let command = if owner {
+            Command::arguments(text)
+        } else {
+            Command::OwnerOnly
+        };
         Some(
-            self.store
-                .lead(LeadWrite::SlackSuperkit {
-                    source: SuperkitSource {
-                        relay: NAME.into(),
-                        room: room.into(),
-                        message: id.into(),
+            command
+                .native(
+                    &self.store,
+                    self.round.core.superkit_language(),
+                    |enabled| LeadWrite::SlackSuperkit {
+                        source: SuperkitSource {
+                            relay: NAME.into(),
+                            room: room.into(),
+                            message: id.into(),
+                        },
+                        envelope_id: envelope_id.into(),
+                        first_received_ms: first.then_some(received_ms),
+                        enabled,
                     },
-                    envelope_id: envelope_id.into(),
-                    first_received_ms: first.then_some(received_ms),
-                    enabled,
-                })
+                )
                 .await
-                .map(|done| match done {
-                    LeadDone::Done => superkit_notice(command, language).into(),
-                    LeadDone::Refused(why) => why,
-                    LeadDone::Count(_) => "the store did not confirm the Superkit setting".into(),
-                }),
+                .map(|text| Admission::Ack(Some(text))),
         )
     }
 
     /// One live event: gate, then the durable queue (SLACK req. 41-44). True means safe to ack.
     async fn event(&self, e: &Value, read_at: Instant) -> bool {
         intake::touched(&self.shared);
-        let kind = e.get("type").and_then(Value::as_str);
-        if !matches!(kind, Some("message" | "app_mention")) {
+        if !matches!(field(e, "type"), Some("message" | "app_mention")) {
             return true;
         }
-        let Some(channel) = e
-            .get("channel")
-            .and_then(Value::as_str)
-            .filter(|c| slack_channel(c))
-        else {
+        let Some(channel) = field(e, "channel").filter(|c| slack_channel(c)) else {
             return true;
         };
-        let channel_type = e.get("channel_type").and_then(Value::as_str);
-        let direct = matches!(channel_type, Some("im" | "mpim")) || channel.starts_with('D');
-        self.take(channel, e, direct, read_at).await
+        let Some(message) = Message::parse(e) else {
+            return true;
+        };
+        let direct =
+            channel.starts_with('D') || matches!(field(e, "channel_type"), Some("im" | "mpim"));
+        self.take(channel, &message, direct, read_at).await
     }
 
     /// Admits an allowlisted human's message addressed to the account, or a reply in a remembered
     /// thread; anything else is dropped before any receipt (SLACK req. 41-44). False means retry.
-    async fn take(&self, channel: &str, m: &Value, direct: bool, read_at: Instant) -> bool {
-        let subtype = m.get("subtype").and_then(Value::as_str);
-        if subtype.is_some_and(|s| s != "file_share" && s != "thread_broadcast") {
+    async fn take(
+        &self,
+        channel: &str,
+        message: &Message<'_>,
+        direct: bool,
+        read_at: Instant,
+    ) -> bool {
+        let m = message.raw;
+        if let Some(subtype) = m.get("subtype").filter(|s| !s.is_null())
+            && !matches!(subtype.as_str(), Some("file_share" | "thread_broadcast"))
+        {
             return true;
         }
-        let user = m.get("user").and_then(Value::as_str).unwrap_or("");
+        let user = field(m, "user").unwrap_or("");
         if m.get("bot_id").is_some()
             || user == self.account
             || !self.senders.iter().any(|s| s == user)
         {
             return true;
         }
-        let Some(ts) = m.get("ts").and_then(Value::as_str).filter(|t| valid_ts(t)) else {
-            return true;
+        let ts = message.ts;
+        let thread_ts = match m.get("thread_ts") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(t)) => Some(t.as_str()).filter(|t| *t != ts && valid_ts(t)),
+            _ => return true,
         };
-        let thread_ts = m
-            .get("thread_ts")
-            .and_then(Value::as_str)
-            .filter(|t| valid_ts(t) && *t != ts);
-        let room = match thread_ts {
-            Some(r) => format!("{channel}:{r}"),
-            None => channel.to_string(),
-        };
-        let mention = m
-            .get("text")
-            .and_then(Value::as_str)
-            .is_some_and(|t| t.contains(self.relay.mention.as_str()));
-        let remembered = match thread_ts {
-            Some(_) if !(direct || mention) => {
-                if recorded(&self.store, &room).await {
-                    true
-                } else {
-                    // The owner may answer a post before its thread is recorded: wait for the posts
-                    // in flight, then look again.
-                    let _ = tokio::time::timeout(RECORD_WAIT, POSTING.write()).await;
-                    recorded(&self.store, &room).await
-                }
+        let thread = thread_ts.map(|r| format!("{channel}:{r}"));
+        if !direct && !field(m, "text").is_some_and(|t| t.contains(self.relay.mention.as_str())) {
+            let Some(room) = thread.as_deref() else {
+                return true;
+            };
+            match recorded(&self.store, channel, room).await {
+                Some(true) => {}
+                Some(false) => return true,
+                None => return false,
             }
-            _ => false,
-        };
-        if !(direct || mention || remembered) {
-            return true;
         }
-        let Some(seq) = ts_seq(ts) else {
-            return true;
-        };
-        let parent = thread_ts.map(|_| channel.to_string());
         match self
             .round
-            .arrive(&room, ts, seq, parent.as_deref(), m.to_string(), read_at)
+            .arrive(
+                thread.as_deref().unwrap_or(channel),
+                ts,
+                message.seq,
+                thread_ts.map(|_| channel),
+                m.to_string(),
+                read_at,
+            )
             .await
         {
             Ok(Arrived::Full) => {
@@ -1351,21 +1547,25 @@ impl<T: Runtime> Socket<T> {
         let Some((channel, root)) = room_of(&p.room) else {
             return Ok(());
         };
-        let oldest = seq_ts(p.position);
-        let (method, args) = match root {
-            Some(root) => (
-                "conversations.replies",
-                json!({"channel": channel, "ts": root, "oldest": oldest, "limit": CATCH_UP_MAX}),
-            ),
+        let oldest = SlackTs(seq_ts(p.position));
+        let id = SlackChannelId(channel.into());
+        let api = &self.relay.api;
+        let history = if let Some(root) = root {
+            let args = SlackApiConversationsRepliesRequest::new(id, SlackTs(root.into()))
+                .with_oldest(oldest)
+                .with_limit(CATCH_UP_MAX);
+            api.get("conversations.replies", args).await
+        } else {
             // Only positively classified direct rooms were selected in catch_up.
-            None => (
-                "conversations.history",
-                json!({"channel": channel, "oldest": oldest, "limit": CATCH_UP_MAX}),
-            ),
+            let args = SlackApiConversationsHistoryRequest::new()
+                .with_channel(id)
+                .with_oldest(oldest)
+                .with_limit(CATCH_UP_MAX);
+            api.get("conversations.history", args).await
         };
-        let v = match self.relay.api.call(method, &args, Kind::Read, false).await {
+        let v = match history {
             Ok(v) => v,
-            Err(e) if e.retry_catch_up() => return Err(format!("{}: {e}", p.room)),
+            Err(e) if retry_catch_up(&e) => return Err(format!("{}: {e}", p.room)),
             Err(e) => {
                 let reason = format!("catch-up read: {e}");
                 self.store
@@ -1384,32 +1584,29 @@ impl<T: Runtime> Socket<T> {
                 return Ok(());
             }
         };
-        let mut messages: Vec<Value> = v
+        let mut messages: Vec<_> = v
             .get("messages")
             .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        messages.retain(|m| {
-            m.get("ts")
-                .and_then(Value::as_str)
-                .and_then(ts_seq)
-                .is_some_and(|s| s > p.position)
-        });
-        messages.sort_by_key(|m| m.get("ts").and_then(Value::as_str).and_then(ts_seq));
-        messages.truncate(CATCH_UP_MAX);
+            .into_iter()
+            .flatten()
+            .filter_map(Message::parse)
+            .filter(|m| m.seq > p.position)
+            .collect();
+        messages.sort_by_key(|m| m.seq);
+        messages.truncate(usize::from(CATCH_UP_MAX));
         // A reply whose stated channel or root disagrees stops this read (SLACK req. 43).
         // Group-DM history normally has no channel_type; explicit contrary metadata must not
         // turn a private channel's messages into direct messages.
         let consistent = messages.iter().all(|m| {
-            let ch = m.get("channel").and_then(Value::as_str);
-            let rt = m.get("thread_ts").and_then(Value::as_str);
-            ch.is_none_or(|c| c == channel)
-                && root.is_none_or(|r| rt == Some(r))
+            m.raw
+                .get("channel")
+                .is_none_or(|c| c.is_null() || c == channel)
+                && root.is_none_or(|r| field(m.raw, "thread_ts") == Some(r))
                 && (root.is_some()
                     || channel.starts_with('D')
-                    || m.get("channel_type")
-                        .and_then(Value::as_str)
-                        .is_none_or(|t| t == "mpim"))
+                    || m.raw
+                        .get("channel_type")
+                        .is_none_or(|t| t.is_null() || t == "mpim"))
         });
         if !consistent {
             log::warn(
@@ -1430,6 +1627,7 @@ impl<T: Runtime> Socket<T> {
 mod tests {
     use super::*;
     use std::future::poll_fn;
+    use std::sync::Mutex;
     use std::task::Poll;
 
     use crate::host::headless::Headless;
@@ -1437,6 +1635,7 @@ mod tests {
     use crate::relay::pipeline::{Core, Parts};
     use crate::store::WriterHandle;
     use crate::sys::fs::tests::Scratch;
+    use serde_json::json;
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -1481,11 +1680,7 @@ mod tests {
         });
         let api = Arc::new(Api {
             base,
-            tokens: Tokens {
-                app: "xapp-test".into(),
-                api: "xoxb-test".into(),
-            },
-            account: Mutex::new(None),
+            tokens: tokens("app=xapp-test\napi=xoxb-test").unwrap(),
         });
         let shared = Arc::new(Shared::default());
         let relay = Arc::new(SlackRelay {
@@ -1518,7 +1713,6 @@ mod tests {
             shared,
             round: Arc::new(Round::new(core)),
             store,
-            loopback: true,
         };
         (socket, writer, dir)
     }
@@ -1586,6 +1780,114 @@ mod tests {
         listener.accept().await.unwrap().0
     }
 
+    #[test]
+    fn slack_shared_and_quoted_fallback_text_is_not_a_plain_command() {
+        for message in [
+            json!({"attachments": [{"is_msg_unfurl": true}]}),
+            json!({"blocks": [{"type": "rich_text", "elements": [{"type": "rich_text_quote"}]}]}),
+            json!({"blocks": [{"type": "rich_text", "elements": [{
+                "type": "rich_text_section", "elements": [
+                    {"type": "text", "text": "멈춰", "style": {"code": true}},
+                    {"type": "emoji", "name": "wave"}
+                ]
+            }]}]}),
+            json!({"text": "멈춰", "blocks": [{"type": "rich_text", "elements": [{
+                "type": "rich_text_section", "elements": [
+                    {"type": "user", "user_id": "U1"}, {"type": "text", "text": " "},
+                    {"type": "emoji", "name": "wave"}
+                ]
+            }]}]}),
+            json!({"blocks": [{"type": "rich_text", "elements": [{
+                "type": "rich_text_section", "elements": [
+                    {"type": "text", "text": "멈춰"}, {"type": "emoji", "name": ""}
+                ]
+            }]}]}),
+        ] {
+            assert!(!plain_message(&message));
+            assert!(!original_text(&message));
+            assert!(citation_only(&message).is_none());
+        }
+        let caption = json!({
+            "subtype": "file_share", "files": [{"id":"F1"}],
+            "blocks": [{"type":"rich_text","elements":[{
+                "type":"rich_text_section","elements":[{"type":"text","text":"Call yourself Mi."}]
+            }]}]
+        });
+        assert!(original_text(&caption));
+        assert!(!plain_message(&caption));
+    }
+
+    #[test]
+    fn slack_inline_identifiers_leave_only_surrounding_prose_for_citation() {
+        let message = |before, code, after| {
+            json!({"blocks": [{"type": "rich_text", "elements": [{
+                "type": "rich_text_section", "elements": [
+                    {"type": "user", "user_id": "U0SELF"},
+                    {"type": "text", "text": before},
+                    {"type": "text", "text": code, "style": {"code": true}},
+                    {"type": "text", "text": after}
+                ]
+            }]}]})
+        };
+        let mixed = message(" DM me ", "API_TOKEN", " please");
+        assert!(!original_text(&mixed));
+        assert!(!plain_message(&mixed));
+        let proof = citation_only(&mixed).unwrap();
+        assert!(
+            proof.contains("DM me") && proof.contains("please") && !proof.contains("API_TOKEN")
+        );
+        for example in [
+            message(" ", "API_TOKEN", " "),
+            message(" /superkit ", "on", ""),
+            message(" Example: ", "/superkit on", ""),
+        ] {
+            assert!(citation_only(&example).is_none());
+        }
+    }
+
+    fn slash_envelope(command: &str, trigger: &str, text: &str) -> Value {
+        json!({
+            "type": "slash_commands", "accepts_response_payload": true, "envelope_id": "original",
+            "payload": {"team_id": "T0TEAM", "channel_id": "C1", "user_id": "U0OWNER",
+                "command": command, "trigger_id": trigger, "text": text}
+        })
+    }
+
+    #[tokio::test]
+    async fn only_first_owner_slash_delivery_can_defer_a_usage_spend() {
+        let (socket, writer, _dir) = socket(Base::parse("http://127.0.0.1:9").unwrap());
+        let envelope = slash_envelope("/usage-reset", "stable.1.hash", "openai-codex/2 1");
+        let admitted = socket.slash_command(&envelope, 123).await.unwrap().unwrap();
+        assert!(
+            matches!(admitted, Admission::Reset { command: UsageReset::Use(target), channel, trigger, received_ms: 123 }
+            if target == "openai-codex/2" && channel == "C1" && trigger == "stable.1.hash")
+        );
+        for (path, replacement) in [
+            ("/payload/team_id", "T0OTHER"),
+            ("/payload/channel_id", "C1:thread"),
+            ("/payload/trigger_id", "bad/id"),
+            ("/payload/user_id", "U0OTHER"),
+            ("/payload/text", "openai-codex/2 2"),
+        ] {
+            let mut invalid = envelope.clone();
+            *invalid.pointer_mut(path).unwrap() = json!(replacement);
+            assert!(!matches!(
+                socket.slash_command(&invalid, 123).await,
+                Some(Ok(Admission::Reset { .. }))
+            ));
+        }
+        for (key, value) in [
+            ("retry_attempt", json!(1)),
+            ("retry_reason", json!("timeout")),
+        ] {
+            let mut retry = envelope.clone();
+            retry[key] = value;
+            assert!(socket.slash_command(&retry, 123).await.is_none());
+        }
+        drop(socket);
+        writer.join().unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn a_slack_superkit_retry_cannot_replace_a_newer_setting() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1603,22 +1905,20 @@ mod tests {
                     },
                     sent_ms: newer,
                     enabled: true,
-                    cited: false,
                 })
                 .await
                 .unwrap(),
-            LeadDone::Done
+            crate::store::lead::LeadDone::Done
         );
-        let mut envelope = json!({
-            "type": "slash_commands", "accepts_response_payload": true, "envelope_id": "original",
-            "payload": {"team_id": "T0TEAM", "channel_id": "C1", "user_id": "U0OWNER",
-                "command": "/superkit", "trigger_id": "superseded.1.hash", "text": "off"}
-        });
-        let original = socket
+        let mut envelope = slash_envelope("/superkit", "superseded.1.hash", "off");
+        let Admission::Ack(Some(original)) = socket
             .slash_command(&envelope, newer - 1)
             .await
             .unwrap()
-            .unwrap();
+            .unwrap()
+        else {
+            panic!("expected immediate Superkit reply");
+        };
         assert!(original.contains("superseded"), "{original}");
 
         let (halt, halted) = watch::channel(false);
@@ -1691,6 +1991,55 @@ mod tests {
         writer.join().unwrap().unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_post_leaves_its_first_reply_for_redelivery() {
+        let (socket, writer, _dir) = socket(Base::parse("http://127.0.0.1:9").unwrap());
+        let reply = |channel: &str| {
+            json!({"type": "events_api", "envelope_id": "reply",
+                "payload": {"team_id": "T0TEAM", "event": {"type": "message", "channel": channel,
+                    "user": "U0OWNER", "ts": "2.000001", "thread_ts": "1.000001", "text": "reply"}}})
+        };
+        let posting = channel_posts("CSLOW").read_owned().await;
+        let first = reply("CSLOW");
+        let start = tokio::time::Instant::now();
+        assert!(socket.admit_envelope(&first, Instant::now()).await.is_err());
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        assert!(matches!(
+            socket
+                .admit_envelope(&reply("COTHER"), Instant::now())
+                .await,
+            Ok(Admission::Ack(None))
+        ));
+        assert_eq!(socket.store.read(|r| r.queue_keys(NAME)).await.unwrap(), []);
+        assert!(matches!(
+            socket
+                .admit_envelope(&reply("DOTHER"), Instant::now())
+                .await,
+            Ok(Admission::Ack(None))
+        ));
+        remember(&socket.store, "CSLOW", "1.000001", "1.000001")
+            .await
+            .unwrap();
+        drop(posting);
+        for _ in 0..2 {
+            assert!(matches!(
+                socket.admit_envelope(&first, Instant::now()).await,
+                Ok(Admission::Ack(None))
+            ));
+        }
+        let queue = socket.store.read(|r| r.queue_keys(NAME)).await.unwrap();
+        assert_eq!(queue.len(), 2);
+        for room in ["CSLOW:1.000001", "DOTHER:1.000001"] {
+            assert!(
+                queue
+                    .iter()
+                    .any(|q| q.room == room && q.message == "2.000001")
+            );
+        }
+        drop(socket);
+        writer.join().unwrap().unwrap();
+    }
+
     #[tokio::test]
     async fn a_halt_finishes_the_read_envelope_before_stopping() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1710,7 +2059,7 @@ mod tests {
             };
             // An untagged reply waits for a post's thread record, just as it does while the
             // Web API response to a post is still in flight.
-            let posting = POSTING.read().await;
+            let posting = channel_posts("C1").read_owned().await;
             tokio::time::pause();
             for (id, event) in [
                 (
@@ -1725,7 +2074,7 @@ mod tests {
                 ),
             ] {
                 let envelope = json!({"type": "events_api", "envelope_id": id,
-                    "payload": {"event": event}});
+                    "payload": {"team_id": "T0TEAM", "event": event}});
                 ws.send(Frame::text(envelope.to_string())).await.unwrap();
             }
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -1986,10 +2335,9 @@ mod tests {
         {
             let error = ApiError {
                 status,
-                why: why.into(),
-                uncertain: false,
+                ..ApiError::refused(why)
             };
-            assert!(error.retry_catch_up(), "{error}");
+            assert!(retry_catch_up(&error), "{error}");
         }
         for (status, why) in [
             (200, "thread_not_found"),
@@ -2001,10 +2349,9 @@ mod tests {
         ] {
             let error = ApiError {
                 status: Some(status),
-                why: why.into(),
-                uncertain: false,
+                ..ApiError::refused(why)
             };
-            assert!(!error.retry_catch_up(), "{error}");
+            assert!(!retry_catch_up(&error), "{error}");
         }
     }
 
@@ -2015,19 +2362,49 @@ mod tests {
         assert_eq!(seq_ts(1_500_000), "1.500000");
         assert_eq!(room_of("C1:1.000002"), Some(("C1", Some("1.000002"))));
         assert_eq!(room_of("U1"), None);
-        assert!(upload_url_ok("https://files.slack.com/upload/v1/abc"));
-        assert!(!upload_url_ok(
-            "https://files.slack.com.evil.example/upload/v1/abc"
-        ));
-        assert!(!upload_url_ok(
-            "https://user:pw@files.slack.com/upload/v1/abc"
-        ));
-        assert!(!upload_url_ok("http://files.slack.com/upload/v1/abc"));
-        assert!(!upload_url_ok("https://files.slack.com/other"));
-        assert!(socket_url("wss://wss-primary.slack.com/link/?ticket=1", false).is_some());
-        assert!(socket_url("wss://evil.example/link", false).is_none());
-        assert!(socket_url("ws://127.0.0.1:9/link", true).is_some());
-        assert!(socket_url("ws://127.0.0.1:9/link", false).is_none());
+        assert_eq!(
+            upload_path("https://files.slack.com/upload/v1/abc"),
+            Some("/upload/v1/abc")
+        );
+        assert_eq!(
+            upload_path("https://FILES.SLACK.COM/upload/v1/abc?ticket=%2F"),
+            Some("/upload/v1/abc?ticket=%2F")
+        );
+        for url in [
+            "https://files.slack.com.evil.example/upload/v1/abc",
+            "https://user:pw@files.slack.com/upload/v1/abc",
+            "https://files.slack.com:443/upload/v1/abc",
+            "http://files.slack.com/upload/v1/abc",
+            "https://files.slack.com/other",
+        ] {
+            assert_eq!(upload_path(url), None);
+        }
+        assert!(
+            Base::service_socket(
+                "wss://wss-primary.slack.com/link/?ticket=1",
+                "slack.com",
+                false
+            )
+            .is_some()
+        );
+        assert!(Base::service_socket("wss://evil.example/link", "slack.com", false).is_none());
+        assert!(Base::service_socket("ws://127.0.0.1:9/link", "slack.com", true).is_some());
+        assert!(Base::service_socket("ws://127.0.0.1:9/link", "slack.com", false).is_none());
+    }
+
+    #[tokio::test]
+    async fn slack_private_posts_reject_conversations_before_connecting() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = Api {
+            base: Base::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap(),
+            tokens: tokens("app=xapp-test\napi=xoxb-test").unwrap(),
+        };
+        for target in ["C0PUBLIC", "G0GROUP", "D0OTHER", "U1,U2", "W1:1.0"] {
+            tokio::select! {
+                result = api.send_private(target, "synthetic") => assert!(result.is_err()),
+                _ = listener.accept() => panic!("connected for {target}"),
+            }
+        }
     }
 
     #[test]
@@ -2038,7 +2415,6 @@ mod tests {
         assert!(tokens(&format!("app={app}\napi={bot}\n")).is_ok());
         assert!(tokens(&format!("app={app}\napi={user}")).is_err());
         assert!(tokens(&format!("api={bot}")).is_err());
-        assert_eq!(encode("a b&c"), "a%20b%26c");
     }
 
     /// Both tokens of the Slack file are masked once its client is made.

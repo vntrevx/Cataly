@@ -1,30 +1,18 @@
-//! Rule-based reading of the follow-ups promised in an answer.
-
-use std::sync::LazyLock;
+//! Frozen local time, cadence and work phrases from 0.2.32. Only legacy receipts reach
+//! this decoder. There is no judge, retained sentence, or process-lifetime regex cache.
 
 use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use regex::{Captures, Regex};
 
-use crate::jobs::event::one_line;
-use crate::log;
+use super::super::{AHEAD_MAX_MS, EVERY_MS};
 
-/// The furthest ahead a time is taken as a promise.
-const AHEAD_MAX_MS: i64 = 36 * 3_600_000;
-/// The shortest and longest repeat taken.
-pub(super) const EVERY_MIN_MS: i64 = 5 * 60_000;
-pub(super) const EVERY_MAX_MS: i64 = 12 * 3_600_000;
-/// The most times one answer is watched for.
 const BY_MAX: usize = 4;
-/// How much of the promising sentence is kept, in characters.
-pub(super) const SAID_MAX: usize = 200;
-/// How much of a condition's words the model is shown, in characters.
-const CONDITION_MAX: usize = 80;
 
 /// What a sentence promises.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Kind {
+pub(super) enum Kind {
     /// A follow-up by this instant (a time of day, or a delay from the answer), epoch ms.
     By(i64),
     /// A follow-up every this many milliseconds.
@@ -33,15 +21,8 @@ pub(crate) enum Kind {
     When,
 }
 
-/// One promise read from an answer, with the sentence that made it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Promise {
-    pub(crate) kind: Kind,
-    pub(crate) said: String,
-}
-
-/// The fixed patterns, compiled once.
-struct Patterns {
+/// Compiled for the import only.
+pub(super) struct Patterns {
     /// Korean first-person commitments other than the `ㄹ게` and `겠` endings ([`commits`]), on a
     /// verb of doing: `할 예정`, `올릴 거예요`, `볼 테니` (never `걸릴 거야`, `나올 예정`).
     ko_commit: Regex,
@@ -71,9 +52,6 @@ struct Patterns {
     ko_when: Regex,
     /// `when it finishes`, `once the run is done`, `as soon as CI passes`, `if it ends early`.
     en_when: Regex,
-    /// Ends of work the rules leave out, kept as conditions for the model to decide: `끝난 후`,
-    /// `빌드 후에`, `정리되는 대로`, `when it wraps up`, `once it succeeds`, `upon completion`.
-    cond: Regex,
     ko_stop: Regex,
     en_stop: Regex,
     /// A complement of a checking verb (`check that it finished`), not the timing of the check.
@@ -86,7 +64,7 @@ struct Patterns {
     ko_adnominal: Regex,
 }
 
-static PATTERNS: LazyLock<Result<Patterns, String>> = LazyLock::new(|| {
+pub(super) fn patterns() -> Result<Patterns, String> {
     let re = |p: &str| Regex::new(p).map_err(|e| e.to_string());
     Ok(Patterns {
         ko_commit: re(
@@ -129,9 +107,6 @@ static PATTERNS: LazyLock<Result<Patterns, String>> = LazyLock::new(|| {
         en_when: re(
             r"\b(when|once|as soon as|after|if)\b[^,;]{0,60}?\b(finish(es|ed)?|done|complete[sd]?|lands?|ready|pass(es)?|merged?|ends?|reports|hears? back|comes? (back|in|out)|results?|is up|goes through)\b",
         )?,
-        cond: re(
-            r"(끝난|끝내고|끝나고|마친|마치고|완료된|완료하고|종료된|마무리된|마무리하고)\s?(후|뒤|다음|나서)|(완료|종료|작업|빌드|배포|실행|학습|테스트|머지|검증|리뷰)\s?(후|뒤)에?(?:\s|$|[.,!?])|되는\s?대로|되자마자|\b(when(ever)?|once|as soon as|after|if|upon|on)\b[^,;]{0,60}?\b(wraps? up|is over|succeed(s|ed)?|fail(s|ed)?|returns?|responds?|repl(y|ies)|gets? back|turns? (green|red)|settles?|completion)\b",
-        )?,
         ko_stop: re(
             r"(?:이번이|이게|여기까지가)\s*마지막\s*(?:보고|업데이트)(?:입니다|예요|이에요|야)?[.!。]*$|마지막\s*(?:보고|업데이트)(?:입니다|예요|이에요|야|를\s*(?:드립|올립|남깁))|(?:보고|업데이트)(?:는|를)?\s*(?:이제|여기서)?\s*(?:그만|중단)\s*(?:할게|하겠|합니다|할께)|더\s*(?:이상|는)\s*(?:보고|업데이트)(?:하지|는|를\s*하지)\s*않",
         )?,
@@ -147,100 +122,48 @@ static PATTERNS: LazyLock<Result<Patterns, String>> = LazyLock::new(|| {
         ko_compact_report: re(r"^한\s*줄(?:씩)?[.!。]*$")?,
         ko_adnominal: re(r"^(?:(?:자동(?:으로)?|주기적으로|계속|정기적으로)\s+)?\S*(는|던)(\s|$)")?,
     })
-});
-
-/// The patterns; `None` (logged) if one did not compile, which the tests rule out.
-fn patterns() -> Option<&'static Patterns> {
-    match &*PATTERNS {
-        Ok(p) => Some(p),
-        Err(e) => {
-            log::warn("promise patterns not compiled", &[("error", e)]);
-            None
-        }
-    }
 }
 
-/// The promises in `text`, an answer posted at `now` (epoch ms) on a machine in `zone`: every time
-/// it names (at most [`BY_MAX`]), the shortest repeat and one end of work. A clause that ends
-/// the updates promises nothing.
-pub(crate) fn read(text: &str, now: i64, zone: &TimeZone) -> Vec<Promise> {
-    let Some(pat) = patterns() else {
-        return Vec::new();
-    };
-    let mut found: Vec<Promise> = Vec::new();
+/// As in 0.2.32: at most the first four distinct times, shortest repeat and one work end.
+pub(super) fn read(pat: &Patterns, text: &str, now: i64, zone: &TimeZone) -> (Vec<Kind>, bool) {
+    let mut by = Vec::new();
+    let mut every = None;
+    let mut work = false;
+    let mut stop = false;
     for sentence in sentences(&normal(text)) {
         let committed = commits(pat, &sentence);
-        let mut promise = |kind| {
-            found.push(Promise {
-                kind,
-                said: one_line(sentence.trim(), SAID_MAX),
-            });
-        };
         let clauses = clauses(pat, &sentence);
         for (i, &clause) in clauses.iter().enumerate() {
-            if negated(clause) || ends_repeat(pat, clause) {
+            if ends_repeat(pat, clause) {
+                stop = true;
                 continue;
             }
-            if committed && timed(pat, clause) {
-                for at in due(pat, clause, now, zone, true) {
-                    promise(Kind::By(at));
+            if negated(clause) {
+                continue;
+            }
+            if committed && timed(pat, clause) && by.len() < BY_MAX {
+                for at in due(pat, clause, now, zone) {
+                    if by.len() < BY_MAX && !by.contains(&at) {
+                        by.push(at);
+                    }
                 }
             }
             for cue in repeat_cues(pat, clause) {
                 if !cue.described && repeat_commit(pat, &clauses, i, &cue) {
-                    promise(Kind::Every(cue.period));
+                    every = Some(every.map_or(cue.period, |old: i64| old.min(cue.period)));
                 }
             }
-            if committed && when_cue(pat, clause) {
-                promise(Kind::When);
-            }
+            work |= committed && when_cue(pat, clause);
         }
     }
-    capped(found)
-}
-
-/// What one answer is watched for, of `found` in the order said: the first [`BY_MAX`] distinct
-/// times (earliest first), the shortest repeat and the first end of work.
-pub(super) fn capped(found: impl IntoIterator<Item = Promise>) -> Vec<Promise> {
-    let mut by: Vec<Promise> = Vec::new();
-    let mut every: Option<Promise> = None;
-    let mut when: Option<Promise> = None;
-    for p in found {
-        match p.kind {
-            Kind::By(at) => {
-                if by.len() < BY_MAX && !by.iter().any(|b| b.kind == Kind::By(at)) {
-                    by.push(p);
-                }
-            }
-            Kind::Every(period) => {
-                if every
-                    .as_ref()
-                    .is_none_or(|e| matches!(e.kind, Kind::Every(t) if period < t))
-                {
-                    every = Some(p);
-                }
-            }
-            Kind::When => {
-                if when.is_none() {
-                    when = Some(p);
-                }
-            }
-        }
-    }
-    by.sort_by_key(|p| match p.kind {
-        Kind::By(at) => at,
-        _ => 0,
-    });
-    by.into_iter().chain(every).chain(when).collect()
-}
-
-/// Whether `text` ends the promised repeats in its room.
-pub(crate) fn stops(text: &str) -> bool {
-    patterns().is_some_and(|pat| {
-        sentences(&normal(text))
-            .iter()
-            .any(|s| clauses(pat, s).into_iter().any(|c| ends_repeat(pat, c)))
-    })
+    by.sort_unstable();
+    let kinds = by
+        .into_iter()
+        .map(Kind::By)
+        .chain(every.map(Kind::Every))
+        .chain(work.then_some(Kind::When))
+        .collect();
+    (kinds, stop)
 }
 
 fn ends_repeat(pat: &Patterns, clause: &str) -> bool {
@@ -503,7 +426,7 @@ fn historical_clock(pat: &Patterns, before: &str, after: &str) -> bool {
         })
 }
 
-fn clocks(pat: &Patterns, clause: &str, rule: bool) -> Vec<Clock> {
+fn clocks(pat: &Patterns, clause: &str) -> Vec<Clock> {
     let mut found = Vec::new();
     let before = |at: usize| clause.get(..at).unwrap_or_default();
     let after = |at: usize| clause.get(at..).unwrap_or_default();
@@ -516,7 +439,7 @@ fn clocks(pat: &Patterns, clause: &str, rule: bool) -> Vec<Clock> {
                 .any(|w| before(range.start).ends_with(w))
     };
     let historical = |range: &std::ops::Range<usize>| {
-        rule && historical_clock(pat, before(range.start), after(range.end))
+        historical_clock(pat, before(range.start), after(range.end))
     };
     let mut covered: Vec<std::ops::Range<usize>> = Vec::new();
     for c in pat.clock.captures_iter(clause) {
@@ -601,9 +524,9 @@ fn clocks(pat: &Patterns, clause: &str, rule: bool) -> Vec<Clock> {
 
 /// The instants `clause` promises, earliest first: the times of day it names, and the end of each
 /// delay it names from `now`. A time something runs from (`17:26부터`, `since 9:00`) is none.
-fn due(pat: &Patterns, clause: &str, now: i64, zone: &TimeZone, rule: bool) -> Vec<i64> {
+fn due(pat: &Patterns, clause: &str, now: i64, zone: &TimeZone) -> Vec<i64> {
     let tomorrow = clause.contains("내일") || clause.contains("tomorrow");
-    let mut found: Vec<i64> = clocks(pat, clause, rule)
+    let mut found: Vec<i64> = clocks(pat, clause)
         .into_iter()
         .filter_map(|c| {
             at_time(
@@ -802,8 +725,7 @@ fn repeat_cues<'a>(pat: &'a Patterns, clause: &'a str) -> impl Iterator<Item = R
             described: pat.en_descriptive.is_match(before),
         })
     });
-    ko.chain(en)
-        .filter(|cue| (EVERY_MIN_MS..=EVERY_MAX_MS).contains(&cue.period))
+    ko.chain(en).filter(|cue| EVERY_MS.contains(&cue.period))
 }
 
 /// A cadence shares the speaker's commitment when they say it in that clause, or in the
@@ -815,82 +737,4 @@ fn repeat_commit(pat: &Patterns, clauses: &[&str], i: usize, cue: &RepeatCue) ->
             && clauses.get(i + 1).is_some_and(|next| {
                 !negated(next) && !ends_repeat(pat, next) && commits(pat, next)
             }))
-}
-
-/// The first end of work `clause` names, as said: a rule's condition (`끝나면`, `once ci passes`)
-/// or one only the model decides on (`빌드 후에`, `when it wraps up`).
-fn condition_in<'t>(pat: &'t Patterns, clause: &'t str) -> Option<&'t str> {
-    ko_when(pat, clause)
-        .chain(pat.en_when.find_iter(clause))
-        .chain(pat.cond.find_iter(clause))
-        .min_by_key(regex::Match::start)
-        .map(|m| m.as_str().trim())
-}
-
-/// The cues `text` (a candidate sentence, masked) names, in the order said: each time of day or
-/// delay ending ahead within reach, each repeat within bounds, and one end of work. These are the
-/// only follow-ups the model may confirm, with the times and periods computed here; who commits
-/// to them, in what tense and whether at all is left to the model.
-pub(super) fn cues(text: &str, now: i64, zone: &TimeZone) -> Vec<Kind> {
-    let Some(pat) = patterns() else {
-        return Vec::new();
-    };
-    let mut found: Vec<Kind> = Vec::new();
-    for sentence in sentences(&normal(text)) {
-        for clause in clauses(pat, &sentence) {
-            let kinds = due(pat, clause, now, zone, false)
-                .into_iter()
-                .map(Kind::By)
-                .chain(repeat_cues(pat, clause).map(|cue| Kind::Every(cue.period)))
-                .chain(condition_in(pat, clause).map(|_| Kind::When));
-            for kind in kinds {
-                if !found.contains(&kind) {
-                    found.push(kind);
-                }
-            }
-        }
-    }
-    found
-}
-
-/// The words of the end of work [`cues`] finds in `text`, as said, to tell the model which
-/// condition it decides on.
-pub(super) fn condition(text: &str) -> Option<String> {
-    let pat = patterns()?;
-    sentences(&normal(text)).iter().find_map(|sentence| {
-        clauses(pat, sentence)
-            .into_iter()
-            .find_map(|clause| condition_in(pat, clause))
-            .map(|said| one_line(said, CONDITION_MAX))
-    })
-}
-
-/// The sentences of `text` the model reads: each naming a time, a delay, a repeat or the end of
-/// something, whatever its verb or tense. The caller reads each complete sentence and applies
-/// the model request limits. Only [`super::judge::Disclosed`] cuts them for the model, from
-/// masked text.
-pub(super) fn candidates(text: &str) -> Vec<String> {
-    let Some(pat) = patterns() else {
-        return Vec::new();
-    };
-    sentences(&normal(text))
-        .into_iter()
-        .filter(|s| {
-            pat.clock.is_match(s)
-                || pat.ko_hour.captures_iter(s).any(|c| c.get(2).is_none())
-                || pat
-                    .en_hour
-                    .captures_iter(s)
-                    .any(|c| c.get(1).is_some() || c.get(4).is_some())
-                || pat
-                    .ko_after
-                    .captures_iter(s)
-                    .any(|c| c.get(1).is_some() || c.get(3).is_some())
-                || pat.en_after.is_match(s)
-                || pat.ko_every.is_match(s)
-                || pat.en_every.is_match(s)
-                || condition_in(pat, s).is_some()
-        })
-        .map(|s| s.trim().to_string())
-        .collect()
 }

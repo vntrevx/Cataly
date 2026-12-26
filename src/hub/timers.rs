@@ -161,8 +161,25 @@ async fn sleep_for(wait: Option<Duration>) {
     }
 }
 
+/// Keep an original relay request answerable after the scheduled wake consumes its document.
+pub(super) async fn keep_message(store: &Store, tag: Option<&str>) -> Result<bool, String> {
+    let Some((relay, room, message)) = tag.and_then(super::owner::cited) else {
+        return Ok(false);
+    };
+    let keep = RelayWrite::Keep {
+        relay: relay.into(),
+        room: room.into(),
+        message: message.into(),
+    };
+    match store.relay(keep).await {
+        Ok(RelayDone::Kept(kept)) => Ok(kept),
+        Ok(_) => Ok(true),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// An instant in this machine's zone, to the second.
-fn when(ms: i64) -> String {
+pub(super) fn when(ms: i64) -> String {
     Timestamp::from_millisecond(ms).map_or_else(
         |_| ms.to_string(),
         |t| {
@@ -211,6 +228,29 @@ pub(crate) async fn answer_id(
     Ok((!room.is_empty()).then_some(room))
 }
 
+/// Offset timestamp or positive duration relative to the scheduling event.
+pub(crate) fn at_ms(at: &str, now: i64) -> Result<i64, String> {
+    let due = match crate::config::parse_duration(at) {
+        Some(delay) if !delay.is_zero() => now.saturating_add(crate::jobs::duration_ms(delay)),
+        Some(_) => return Err("at: a delay of at least 1s".into()),
+        None => at
+            .parse::<Timestamp>()
+            .map_err(|_| {
+                "at: an instant with its offset, such as 2026-12-06T09:00:00+09:00, or a \
+                 delay such as 20m or 1h30m"
+                    .to_string()
+            })?
+            .as_millisecond(),
+    };
+    if due < now.saturating_add(AHEAD_MIN_MS) {
+        return Err(format!("at: {} is not at least 1s from now", when(due)));
+    }
+    if due - now > AHEAD_MAX_MS {
+        return Err("at: at most 366 days ahead".into());
+    }
+    Ok(due)
+}
+
 /// The timer `timer.set` asks for, checked against `now`.
 fn timer_of(input: &Value, now: i64) -> Result<(Timer, Option<(Cron, TimeZone)>), String> {
     let name = super::tool::watch_name(input)?;
@@ -227,27 +267,7 @@ fn timer_of(input: &Value, now: i64) -> Result<(Timer, Option<(Cron, TimeZone)>)
             if p::ZONE.text(input).is_some() {
                 return Err("zone goes with cron; at carries its own offset".into());
             }
-            let due = match crate::config::parse_duration(at) {
-                Some(delay) if !delay.is_zero() => {
-                    now.saturating_add(crate::jobs::duration_ms(delay))
-                }
-                Some(_) => return Err("at: a delay of at least 1s".into()),
-                None => at
-                    .parse::<Timestamp>()
-                    .map_err(|_| {
-                        "at: an instant with its offset, such as 2026-12-06T09:00:00+09:00, or a \
-                         delay such as 20m or 1h30m"
-                            .to_string()
-                    })?
-                    .as_millisecond(),
-            };
-            if due < now.saturating_add(AHEAD_MIN_MS) {
-                return Err(format!("at: {} is not at least 1s from now", when(due)));
-            }
-            if due - now > AHEAD_MAX_MS {
-                return Err("at: at most 366 days ahead".into());
-            }
-            (due, None, None, None)
+            (at_ms(at, now)?, None, None, None)
         }
         (None, Some(expr)) => {
             if expr.chars().count() > CRON_MAX {
@@ -565,25 +585,6 @@ impl Timers {
             })
     }
 
-    /// Restarts the retention of the message `timer` answers: `true` while that message can still
-    /// be answered, `false` when it names none or the message is gone, `Err` when the store failed.
-    async fn keep_message(&self, timer: &Timer) -> Result<bool, String> {
-        let Some((relay, room, message)) = timer.message.as_deref().and_then(super::owner::cited)
-        else {
-            return Ok(false);
-        };
-        let keep = RelayWrite::Keep {
-            relay: relay.into(),
-            room: room.into(),
-            message: message.into(),
-        };
-        match self.store.relay(keep).await {
-            Ok(RelayDone::Kept(kept)) => Ok(kept),
-            Ok(_) => Ok(true),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
     /// Fires one due timer: the event commits together with the timer's move to its next occurrence
     /// (kept, `true`) or its removal (`false`). A fire that failed is tried again a minute later.
     async fn fire(&self, entry: &mut Entry, now: i64) -> bool {
@@ -592,7 +593,7 @@ impl Timers {
         // before the event, so a timer whose message could not be kept fires a minute later
         // instead of firing with a message that may go before Cataly answers it. A message gone
         // meanwhile (the relay's state was reset) is told, not offered.
-        let answerable = match self.keep_message(timer).await {
+        let answerable = match keep_message(&self.store, timer.message.as_deref()).await {
             Ok(true) => timer.message.as_deref(),
             Ok(false) => None,
             Err(e) => {
@@ -1104,7 +1105,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            // Storage alone is not a post. Even after posting, this result needs classification.
+            // Storage alone is not a post. The first answer is not its own follow-up.
             assert!(timers.cancel("a", None).await.is_err());
             store
                 .relay(RelayWrite::PartDone {
@@ -1117,9 +1118,9 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            assert!(timers.cancel("a", None).await.is_err());
-            let id = store.read(crate::store::Reads::last_post_id).await.unwrap();
-            store.relay(RelayWrite::PostRead { id }).await.unwrap();
+            if source == "13" {
+                assert!(timers.cancel("a", None).await.is_err());
+            }
         }
         assert_eq!(
             timers.cancel("a", None).await,

@@ -7,13 +7,13 @@ marker="${XDG_RUNTIME_DIR:-/nonexistent}/fake-hub"
 # take <folder>: the folder's linux-x64 binary becomes the current one.
 take() {
     mkdir -p "$data/current" "$HOME/.local/bin"
-    cp "$1"/cataly-*-linux-x64 "$data/current/cataly"
+    cp "$1"/cataly-*-linux-x64@SUFFIX@ "$data/current/cataly"
     chmod 755 "$data/current/cataly"
     ln -sf "$data/current/cataly" "$HOME/.local/bin/cataly"
 }
 case "$1 ${2:-}" in
 "version --json")
-    printf '{"version":"@VERSION@","commit":"@COMMIT@","target":"linux-x64"}\n'
+    printf '{"version":"@VERSION@","commit":"@COMMIT@","target":"linux-x64"@EDITION_FIELD@}\n'
     ;;
 "extension "*)
     echo "// the fake extension of @VERSION@"

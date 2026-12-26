@@ -13,18 +13,21 @@ How the product reaches a user's machine and stays current. Three audiences:
 
 The new product is one Rust binary (the daemon and its command line) plus one small TypeScript extension file that
 OMP loads. A release therefore carries a binary per target and a shared extension, not a source tree.
-Release targets are linux-x64, linux-arm64, darwin-arm64, darwin-x64 and windows-x64. There is no patched OMP,
+Release targets are linux-x64, linux-arm64, darwin-arm64 and windows-x64. There is no patched OMP,
 no bundled script runtime and no dependency cache: OMP is installed and
 updated by the owner with OMP's own tools.
 
-On Windows the native setup wizard embeds `install.ps1`, which also works on its own for scripts.
-It verifies the same signed manifest before invoking `cataly.exe install`; the default adds
-the installed command directory to the user PATH. The installer switches a write-through `current` record instead of using
+On Windows the per-user setup wizard embeds `install.ps1`, which also works on its own for scripts.
+It verifies the signed release and adds the installed command directory to the user PATH by default.
+GUI installs also provide a verified Start menu entry for setup and maintenance, and removal
+through Installed apps. The installer switches a write-through `current` record instead of using
 symlinks and reconciles the private bridge file on recovery. The optional user sign-in entry
-starts the hub but does not supervise it.
+starts and supervises the hub.
 
-Installing never starts anything. It does not start the daemon, write configuration, enable a service, touch OMP's
-configuration or executable, or contact a messenger. Configuration writing belongs to the setup capability in the
+File installation alone never starts the daemon or connects an account. Windows Setup can
+prepare a verified stock OMP if requested without replacing an existing copy. In a separate
+connection step the owner can sign in to ChatGPT and Claude through OMP, select a model and
+approve configuration and startup. Configuration writing belongs to the setup capability in the
 coordination area (COORD-51); session start and health belong to the session-host area (HOST-03, HOST-35); the
 extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 
@@ -65,12 +68,12 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 | IR-31 | Reproducible native build: pinned compiler, no user build settings, path remapping, fixed timestamps, two independent builds compared byte for byte, executable format checked | maintainer | KEEP | Core supply-chain proof. |
 | IR-32 | macOS binary built on a macOS runner, handed to the Linux publisher with its digest, re-checked there | maintainer | KEEP | Each target builds natively; the digest binds the hand-over. |
 | IR-33 | Deterministic source archive plus a filter that keeps secrets and private folders out of it | maintainer | DROP | No source is shipped in a release. |
-| IR-34 | Publish gate: tag resolves to the commit, commit is on main, the separate CI workflow passed for that exact commit and app, first release must be a prerelease | maintainer | SIMPLIFY | Require main ancestry and reuse passing checks on the exact tag commit; Intel Mac CI is optional, its binary is not. No release-only CI run. |
+| IR-34 | Publish gate: tag resolves to the commit, commit is on main, the separate CI workflow passed for that exact commit and app, first release must be a prerelease | maintainer | SIMPLIFY | Require main ancestry and reuse one successful CI run with all required checks on the exact tag commit. No release-only CI run. |
 | IR-35 | Draft-then-publish with an on-disk intent record, markers in the release body, read-back of every asset and no replay of ambiguous writes | maintainer | SIMPLIFY | GitHub's own release state is the record; read before every write, never overwrite. |
 | IR-36 | Main CI: lint, format, type check, a per-file line cap, dead-code scan, three TypeScript test suites | maintainer | SIMPLIFY | Rust checks plus the extension's checks; one suite per language. |
 | IR-37 | CI that prepares the patched OMP and runs its tests | maintainer | DROP | No patch. |
 | IR-38 | CI against official OMP release binaries: pinned versions on every change, the latest release nightly, offline with a loopback model | maintainer | KEEP | The proof that the product stays thin over stock OMP. |
-| IR-39 | Cross-OS CI: macOS full suites and a release-install check, Windows script suites | maintainer | SIMPLIFY | `linux-x64`, `linux-arm64`, `darwin-arm64` and `windows-x64` are the four required CI targets; `darwin-x64` is the fifth release build target with optional CI. |
+| IR-39 | Cross-OS CI: macOS full suites and a release-install check, Windows script suites | maintainer | SIMPLIFY | CI covers every release target: `linux-x64`, `linux-arm64`, `darwin-arm64` and `windows-x64`. |
 | IR-40 | End-to-end install, reinstall, start and status check of a locally built release in an isolated home | maintainer | KEEP | Extend with update, rollback, tamper and running-daemon cases. |
 | IR-41 | Contributor licence agreement workflow | maintainer | DROP | Belongs to the upstream project's repository. |
 | IR-42 | Local developer setup that mirrors CI and downloads a pinned script runtime | maintainer | DROP | Cargo and the extension's type checker are enough. |
@@ -83,19 +86,20 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 1. A release is a GitHub release on the product's canonical repository, tagged `v` followed by the product version
    (`MAJOR.MINOR.PATCH`). A tag with a semver pre-release suffix (for example `-rc.1`) is published as a GitHub
    prerelease; any other tag as a normal release.
-2. Release assets: one executable per target across all five build targets (`cataly-<version>-<target>` for
-   `linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `windows-x64`), one shared extension file
-   (`cataly-<version>.ts`), the bootstrap installers (`install.sh` for the four POSIX targets, `install.ps1`
+2. Release assets: a full executable `cataly-<version>-<target>` and a core executable
+   `cataly-<version>-<target>-core` for each of `linux-x64`, `linux-arm64`, `darwin-arm64`
+   and `windows-x64`, one shared extension file
+   (`cataly-<version>.ts`), the bootstrap installers (`install.sh` for the three POSIX targets, `install.ps1`
    and `cataly-windows-x64-setup.exe` for Windows x64), `LICENSE` and per-target third-party notices
-   (`THIRD-PARTY-NOTICES-<target>.txt`), the six npm/Bun tarballs (`cataly-<version>.tgz` and
+   (`THIRD-PARTY-NOTICES-<target>.txt`), the five npm/Bun tarballs (`cataly-<version>.tgz` and
    `cataly-<target>-<version>.tgz`), the checksum list (`SHA256SUMS`), and its detached Ed25519 signature
    (`SHA256SUMS.sig`).
 3. The checksum list has one line per other asset: lowercase hex SHA-256, two spaces, asset name, in name order,
    in the format `sha256sum --check` and `shasum -a 256 --check` accept.
 4. The extension file is a single self-contained TypeScript file importing only OMP's public extension API. It is the
-   same file for all five targets.
+   same file for all four targets.
 5. The binary reports, on a machine-readable version command that needs no configuration and starts nothing: product
-   version, commit, target, minimum supported OMP version, and extension protocol version. The extension file carries
+   version, commit, target, edition, minimum supported OMP version, and extension protocol version. The extension file carries
    the same product version and protocol version as constants.
 6. The version in the Rust package manifest is the single source of the product version. The extension's version
    constant is generated from it at build time, never edited by hand.
@@ -103,13 +107,17 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 ### B. First install (IR-01, IR-05, IR-06, IR-19, IR-20, IR-43)
 
 7. The POSIX install script (`install.sh`) needs only a POSIX shell, `curl`, `uname`, and `sha256sum` or `shasum`.
-   It supports the four POSIX targets (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`) and refuses any
-   host other than Linux or macOS on `x86_64` or `arm64`, naming those platforms; Windows `windows-x64` installs
+   It supports three POSIX targets (`linux-x64`, `linux-arm64`, `darwin-arm64`) and refuses other
+   hosts before downloading any files. Windows `windows-x64` installs
    through `install.ps1` or `cataly-windows-x64-setup.exe`.
 8. Release selection: no argument means the highest stable Cataly version among the 30 newest releases
    (excluding prereleases and drafts). An exact tag selects that release including
    prereleases; a local folder selects the assets in it. If no stable release exists yet, the script says so
    and suggests an exact tag.
+   `CATALY_EDITION=core` (shell) or `-Edition core` (PowerShell) selects Core. Fresh installs default
+   to Full, as do records predating Core. Unless explicitly overridden, both scripts and graphical
+   Setup follow the active installation's edition. npm and Bun install Full. A missing matching
+   asset is not permission to silently switch editions.
 9. Downloads use HTTPS only, follow redirects only to HTTPS, and have bounds: 10 s to connect, 120 s per asset,
    checksum list at most 64 KiB, extension at most 1 MiB, binary at most 128 MiB. Exceeding any bound fails the
    install with the asset named.
@@ -162,12 +170,16 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
     without waiting. A second operation fails at once with "another install operation is running".
 23. Before using any asset the binary checks: `SHA256SUMS` carries a valid Ed25519 signature (`SHA256SUMS.sig`) and
     has exactly one line for each needed asset; the SHA-256 of the binary and the extension match; the binary is an
-    executable for this host (ELF 64-bit x86-64 or ARM aarch64 on Linux, Mach-O 64-bit arm64 or x86_64 on macOS,
+    executable for this host (ELF 64-bit x86-64 or ARM aarch64 on Linux, Mach-O 64-bit arm64 on macOS,
     PE32+ x86-64 on Windows); the candidate binary's version report (requirement 5, run with a 5 s limit and 64 KiB
     output cap) states the expected version and this target.
 24. Staging: assets are written into a fresh folder under the staging folder (same file system as the version
-    folders), hashed while writing, then renamed to the version folder. Any staging folder found while holding the
-    lock is a leftover and is deleted first.
+    folders) and hashed while writing. On Unix the folder is renamed into place. On Windows a reader may still
+    hold the checked program open, so a new version is prepared in its own private folder without moving the
+    running or open image. An interrupted copy can be finished by the same signed release. A private version
+    folder without a receipt must be empty or match the complete release. Only a verified version can become `current`.
+    Old staging folders are collected under the install lock. On Windows, files still held open are left
+    for a later cleanup; a new install uses a separate folder rather than waiting for the reader.
 25. OMP compatibility: if `omp --version` (5 s limit) reports a version below the candidate's minimum, a first install
     proceeds with a warning; an update or rollback is held and tells the owner to update OMP first with OMP's own
     updater. If OMP is absent, install warns and proceeds.
@@ -194,9 +206,10 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 32. Check reports the latest stable release (or the given tag) against the current version: newer, same, or older.
     It reads only the GitHub release metadata (15 s total) and changes nothing. The list and exact-tag
     checks stream the response without a fixed byte limit, skipping notes and unrelated fields. `cataly update`
-    acts only on a newer version (IR-20): when the latest release or the given `--tag` is the current version or
-    older, it installs nothing and ends with status done, saying the current version is up to date; it does not
-    refuse or downgrade. A local `--from` folder holding an older version is held.
+    installs only a newer release. An older remote release is not a downgrade request; an older local
+    `--from` folder is held. When the requested version is already installed and an older daemon is
+    running, finish the restart below without reinstalling the files. Do nothing to an absent or
+    matching daemon, or when `--no-restart` was requested.
 33. Restart and failure recovery (IR-27): the default behaviour of `cataly update` and `cataly rollback` when a
     daemon is running (skipped with `--no-restart`). Steps: ask the daemon for orderly shutdown (it refuses while a
     session is busy or waits for a voice call's wind-down bound; if still busy after 60 s, hold with nothing changed
@@ -216,7 +229,12 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 34. Outcomes are distinct exit statuses: done; held (nothing changed, reason given); switched back (the system is as
     before); needs attention (state differs from both before and after). Messages never contain secrets.
 35. Uninstall removes the command link, the extension link and the program folder, and stops a user service it
-    created. It never touches configuration, state, sessions or OMP. It is held while the daemon runs.
+    created. It preserves configuration, state, sessions and OMP by default. It is held while the
+    daemon runs, unless the Windows owner explicitly requests an orderly stop with removal. Busy
+    work is not interrupted. Control Panel and Installed apps open the same per-user confirmation.
+    Delete local data and the installer's own private OMP copy only on a separate, explicit request.
+    Refuse redirected or nonstandard data roots. Never remove shared OMP logins. Reinstallation
+    detects saved settings and checks them before offering to start again.
 
 ### E. Update notice (IR-21, IR-22)
 
@@ -268,14 +286,14 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
     `install.ps1` must carry the repository's `CATALY_RELEASE_KEY`; otherwise the workflow stops before building.
 42. The workflow requires an existing completed `ci.yml` run on the exact tagged commit (from a push to `main` or a
     workflow dispatch) in which every required job passed on the four required CI targets (`linux-x64`,
-    `linux-arm64`, `darwin-arm64`, `windows-x64`). Intel Mac (`darwin-x64`) CI is optional, though its release build
-    artifact is still required. If no run qualifies, the gate stops before building and never starts another CI run.
-43. All five release targets (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `windows-x64`) are built on
+    `linux-arm64`, `darwin-arm64`, `windows-x64`). If no successful run qualifies, the gate stops before
+    building and never starts another CI run.
+43. All four release targets (`linux-x64`, `linux-arm64`, `darwin-arm64`, `windows-x64`) are built on
     their native GitHub-hosted runners from a clean checkout of the tagged commit: pinned compiler version from
     `rust-toolchain.toml`, locked dependencies, no user or runner build configuration, build paths remapped to fixed
     prefixes, fixed timestamp (`SOURCE_DATE_EPOCH`), incremental compilation off, single codegen unit. The Windows
     job also builds `cataly-windows-x64-setup.exe`, and every target generates `THIRD-PARTY-NOTICES-<target>.txt`.
-44. Each runner builds twice in two separate fresh folders and compares the binaries byte for byte. A difference
+44. Each runner builds both editions twice in separate fresh folders and compares each pair byte for byte. A difference
     fails the release. The runner also checks the executable format (requirement 23) and runs the version report.
     On macOS the runner signs after the comparison with Developer ID Application, Hardened Runtime
     and a secure timestamp, verifies the fixed identifier and team, and requires Apple to accept
@@ -283,22 +301,21 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
     setting is configured does it instead warn that both macOS builds lack a Developer ID signature and
     Apple notarization and keep the compared build, which the release notes must disclose; any Apple
     setting requires all of them, and an incomplete setting or failed signing or notarization fails the release.
-45. Each of the five build jobs uploads `binary-<target>` and records the SHA-256 of its binary (and, on Windows,
+45. Each of the four build jobs uploads `binary-<target>` and records the SHA-256 of both binaries (and, on Windows,
     `cataly-windows-x64-setup.exe`) as a `sha256 <asset>` check-run annotation and job output for the workflow
     summary. The maintainer runs `sh scripts/publish.sh <version>` on Linux x64 in a clean checkout of the tag,
-    which verifies the completed release run, downloads all five artifacts, and recomputes every digest against the
+    which verifies the completed release run, downloads all four artifacts, and recomputes every digest against the
     check-run annotations before signing.
 46. The maintainer keeps the Ed25519 signing key offline (`~/.config/cataly-release`). `scripts/publish.sh` runs
-    `scripts/release.sh` to verify formats and build stamps, write `cataly-<version>.ts`, pack the six npm/Bun
+    `scripts/release.sh` to verify formats and build stamps, write `cataly-<version>.ts`, pack the five npm/Bun
     tarballs, and write and sign `SHA256SUMS` (`SHA256SUMS.sig`), checks that every asset and tarball is present,
     runs isolated fresh-install and upgrade smoke checks, then creates or continues the GitHub draft release,
-    uploads missing assets, downloads every asset back to verify hashes, count and signature, marks the GitHub
-    release published (prerelease with `--prerelease`), and publishes the npm packages (`cataly-<target>` first,
-    then `cataly`).
-47. Re-running `scripts/publish.sh` is safe: an existing local signed folder and an existing draft with matching
-    assets are re-verified and continued; any differing asset stops publication and is never replaced; an already
-    published GitHub release is only read back and verified, and npm package versions already on the registry are
-    skipped.
+    uploads missing assets and verifies the downloaded hashes, count and signature. Publish and verify
+    each npm platform package before the `cataly` launcher. Only after the registry serves the signed
+    tarballs with the intended tags (`latest`, or `next` for `--prerelease`) publish the GitHub release.
+47. Re-running `scripts/publish.sh` continues a matching release without replacing assets. Verify existing
+    package bytes before repairing a missing or older tag. Never promote a stale stable release over a
+    newer one. A published GitHub release is only read back, never overwritten.
 48. The release workflow runs with read-only permissions (`contents: read`, `actions: read` on the gate job) and
     holds neither release-signing keys nor registry credentials; GitHub release writes and npm publication happen
     only from the maintainer's `scripts/publish.sh`. Third-party actions are pinned by commit hash.
@@ -306,8 +323,8 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 ### H. What CI must prove (IR-36, IR-38 to IR-40)
 
 49. Pull requests run the Linux x64 and arm64 checks by default (with optional labels for Windows, Apple Silicon and
-    all five targets); pushes to `main` and `os=release` dispatches run the required checks across the four required
-    CI targets (`linux-x64`, `linux-arm64`, `darwin-arm64`, `windows-x64`), and `os=all` adds `darwin-x64`:
+    all four targets); pushes to `main` and `os=release` dispatches run the required checks across all four
+    CI targets (`linux-x64`, `linux-arm64`, `darwin-arm64`, `windows-x64`):
     formatting check, lint with warnings as errors, Rust tests with locked dependencies, the extension's type check
     and tests against OMP's public extension types, release builds, OMP contracts and release smoke checks.
 50. Stock OMP compatibility on every pull request: for the minimum supported OMP version and the newest version known
@@ -337,7 +354,7 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 - GitHub REST API: latest release, release by tag, release assets (anonymous reads for installs and checks);
   create release (draft), upload asset with exact `Content-Length`, update release (publish) for the publisher.
 - GitHub Actions: tag-push trigger, scheduled trigger, CI run and job lookup, job outputs, check-run annotations,
-  artifacts, Linux (x64, arm64), macOS (arm64, x64) and Windows (x64) hosted runners, pinned actions.
+  artifacts, Linux (x64, arm64), macOS (arm64) and Windows (x64) hosted runners, pinned actions.
 - OMP: `omp --version` output `omp/X.Y.Z`; official release assets per platform (for example `omp-linux-x64`) with
   a published `SHA256SUMS.txt`; per-user extension folder `~/.omp/agent/extensions/`; `-e`, `--no-extensions`,
   `--mode rpc-ui`, `--offline`; the agent-directory override variable `PI_CODING_AGENT_DIR` used for isolated tests

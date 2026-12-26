@@ -165,6 +165,21 @@ fn item<'a>(report: &'a Value, name: &str) -> &'a Value {
         .unwrap()
 }
 
+fn invite_permissions(output: &str) -> bool {
+    const VOICE: u64 = (1 << 20) | (1 << 21);
+    let Some((_, query)) = output.split_once("permissions=") else {
+        return false;
+    };
+    let bits: u64 = query
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    bits & VOICE == if cfg!(feature = "voice") { VOICE } else { 0 }
+        && (bits & (1 << 51) != 0) == cfg!(feature = "ops")
+}
+
 #[test]
 fn first_run_at_a_terminal_then_a_second_run_changes_nothing() {
     let (hub, fake) = sandbox(true);
@@ -200,14 +215,12 @@ fn first_run_at_a_terminal_then_a_second_run_changes_nothing() {
         "{shown}"
     );
     assert!(
-        shown.contains("browser/computer use: on") && !shown.contains("needs your approval"),
-        "eval is on by default, under the owner's own OMP approvals:\n{shown}"
+        shown.contains("browser/computer use: follows OMP settings")
+            && !shown.contains("needs your approval"),
+        "setup must not promise a browser when OMP may have disabled eval:\n{shown}"
     );
     assert_eq!(fake.app_flags(), (1 << 23) | (1 << 13) | (1 << 19));
-    assert!(
-        shown.contains("permissions=2252126234463312"),
-        "the invite link:\n{shown}"
-    );
+    assert!(invite_permissions(&shown), "the invite link:\n{shown}");
     assert_eq!(creates(&fake), ["cataly", "cataly-ops", "cataly-work"]);
     // The work-session forum, with a tag for each status in the owner's language.
     assert_eq!(made_forum_tags(&fake), TAGS);
@@ -816,6 +829,61 @@ fn a_script_sets_up_with_yes_and_flags() {
     assert_eq!(repair["action"], "keep");
     assert_eq!(repair["applied"], true);
     assert_eq!(fake.app_flags(), 1 << 19);
+}
+
+#[test]
+fn setup_prefers_listed_codex_sol_only_for_unset_models() {
+    const SOL: &str = "openai-codex/gpt-6.2-sol";
+    let (hub, _fake) = sandbox(false);
+    let setup = |settings: &str, flags: &[&str]| {
+        hub.write_config(&format!(
+            "{settings}\n[telegram]\nowner = 7\n[setup]\nservice = false\nbackup = false\n"
+        ));
+        let (ok, report, stderr) = json_run(&hub, flags);
+        assert!(ok, "{stderr}\n{report}");
+        let saved: toml::Table = read(&hub.config_path()).parse().unwrap();
+        let work = saved.get("work").or_else(|| saved.get("lanes"));
+        (
+            saved["cataly"]["model"].as_str().unwrap().to_string(),
+            work.and_then(|w| w.get("model")?.as_str())
+                .map(str::to_owned),
+        )
+    };
+    let apply = &["--yes"];
+    hub.fixture(
+        "omp",
+        "models.json",
+        Some(r#"{"models":[{"provider":"openai-codex","id":"gpt-6.2-sol"}]}"#),
+    );
+    assert_eq!(setup("", apply), (SOL.into(), Some(SOL.into())));
+    assert_eq!(
+        setup("lanes = { eval = 'ask' }", apply),
+        (SOL.into(), Some(SOL.into()))
+    );
+    assert_eq!(
+        setup("[work]\nmodel = 'other/work'", apply),
+        (SOL.into(), Some("other/work".into()))
+    );
+    assert_eq!(
+        setup("[cataly]\nmodel = 'other/saved'", apply),
+        ("other/saved".into(), None)
+    );
+    assert_eq!(setup("", &["--yes", "--model", SOL]), (SOL.into(), None));
+    assert_eq!(
+        setup("", &["--yes", "--model", "other/explicit"]),
+        ("other/explicit".into(), None)
+    );
+
+    hub.fixture(
+        "omp",
+        "models.json",
+        Some(
+            r#"{"models":[{"provider":"openai","id":"gpt-6.2-sol"},
+               {"provider":"proxy","id":"gpt-6.2-sol"},
+               {"provider":"openai-codex","id":"gpt-6.2-sol-preview"}]}"#,
+        ),
+    );
+    assert_eq!(setup("", apply), (MODEL.into(), None));
 }
 
 #[test]
@@ -1638,7 +1706,7 @@ fn voice_on_stops_when_the_bot_cannot_join() {
     let (ok, _, stderr) = run_with(&hub, &base, &["--voice", "on", "--yes"]);
     assert!(!ok);
     assert!(
-        stderr.contains("lacks Speak") && stderr.contains("permissions=2252126234463312"),
+        stderr.contains("lacks Speak") && invite_permissions(&stderr),
         "{stderr}"
     );
     assert!(!enabled(&hub));

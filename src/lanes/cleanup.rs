@@ -79,7 +79,6 @@ impl<R: Runtime> Lanes<R> {
                         checks: Vec::new(),
                         step: "rollback".into(),
                         receipt: Vec::new(),
-                        lesson: None,
                         quiescence: cleanup,
                     });
                     match self
@@ -102,14 +101,7 @@ impl<R: Runtime> Lanes<R> {
                 }
             }
         }
-        self.hold_start(
-            rec,
-            rev,
-            &why,
-            cleanup,
-            cleanup.confirmed().then_some(reply),
-        )
-        .await
+        self.hold_start(rec, rev, &why, cleanup, Some(reply)).await
     }
 
     /// A hub that stopped between the fresh-rollback intent and its end runs the rollback again

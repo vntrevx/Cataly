@@ -41,35 +41,37 @@ fn migrate(state: &Path, config_file: &Path, config: &mut Config) -> Result<(), 
     let Some(lead) = &config.lead else {
         return Ok(());
     };
+    // Only a file we might replace needs an identity snapshot. A completed import needs just
+    // the receipt on reload, even if the owner has since removed the marker or the source.
+    let read = |path: &Path| fs::read_private(path, config::FILE_MAX).map_err(|e| e.to_string());
     let receipt = state.join("profile-migration.json");
-    let progress = file::snapshot(&receipt)?
-        .bytes
+    let progress = read(&receipt)?
         .as_deref()
         .map(serde_json::from_slice::<Progress>)
         .transpose()
         .map_err(|e| format!("{}: {e}", receipt.display()))?;
+    let finish = |target: &Path, configure: bool, config: &mut Config| {
+        if configure {
+            *config = configure_instructions(config_file, target)?;
+        }
+        record(&receipt, &Progress::Done)
+    };
+    let configure = lead.instructions.is_none();
     match progress {
         Some(Progress::Done) => return Ok(()),
-        Some(Progress::Pending { target, configure }) => {
-            let committed = file::snapshot(&target)?
-                .bytes
-                .as_deref()
-                .is_some_and(imported);
-            if committed {
-                if configure && lead.instructions.is_none() {
-                    *config = configure_instructions(config_file, &target)?;
-                }
-                return record(&receipt, &Progress::Done);
-            }
+        Some(Progress::Pending {
+            target,
+            configure: pending,
+        }) if read(&target)?.as_deref().is_some_and(imported) => {
+            return finish(&target, pending && configure, config);
         }
-        None => {}
+        _ => {}
     }
 
     let source = state.join("profile.md");
-    let Some(profile) = file::snapshot(&source)?.bytes else {
+    let Some(profile) = read(&source)? else {
         return Ok(());
     };
-    let configure = lead.instructions.is_none();
     let target = match &lead.instructions {
         Some(path) => canonical(path)?,
         None => state.join("lead-instructions.md"),
@@ -93,10 +95,7 @@ fn migrate(state: &Path, config_file: &Path, config: &mut Config) -> Result<(), 
 
     let mut before = file::snapshot(&target)?;
     if before.bytes.as_deref().is_some_and(imported) {
-        if configure {
-            *config = configure_instructions(config_file, &target)?;
-        }
-        return record(&receipt, &Progress::Done);
+        return finish(&target, configure, config);
     }
     if before.bytes.is_none() {
         // Reserve a missing path without overwriting an owner file that appeared meanwhile.
@@ -122,10 +121,7 @@ fn migrate(state: &Path, config_file: &Path, config: &mut Config) -> Result<(), 
     file::publish_in_place(&target, &before, &contents)?;
     #[cfg(debug_assertions)]
     crate::sys::fault::point("profile_import_published");
-    if configure {
-        *config = configure_instructions(config_file, &target)?;
-    }
-    record(&receipt, &Progress::Done)
+    finish(&target, configure, config)
 }
 
 fn imported(bytes: &[u8]) -> bool {

@@ -2,9 +2,12 @@
 //! receipts and once-only identities. Writes run on the writer thread inside its transaction; reads
 //! on the read pool.
 
+use std::borrow::Cow;
+
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 
 use super::Reads;
+use crate::host::continuation::Continuation;
 use crate::host::inbox::{LEAD, batch_workflow, prompt_digest, sender_workflow};
 
 pub(crate) mod anchor;
@@ -51,13 +54,34 @@ pub(crate) const HANDOFF_PREFIX: &str = "lead-handoff:";
 /// Owner messages and the rollover memo are never retired and do not count.
 pub(crate) const INBOX_CAP: i64 = 200;
 
-// Older hubs flush inbox and delivery rows by their exact target, and interpret every row there
-// as an ordinary prompt. Keep managed work in a separate storage namespace that cannot be a lane
-// key. Current hubs merge both namespaces in queue order; ordinary rows and receipt keys stay put.
+// Older hubs flush ordinary prompts and some also flush workflow: rows. Neither may
+// pick up a bound continuation, even after it has moved from pending to sent.
+// Colons cannot occur in lane keys. Receipt keys stay at the logical target.
 const WORKFLOW_TARGET_PREFIX: &str = "workflow:";
+const RESET_TARGET_PREFIX: &str = "reset:";
 
-fn workflow_target(target: &str) -> String {
-    format!("{WORKFLOW_TARGET_PREFIX}{target}")
+// Bind the prefixes once; SQLite seeks the three addresses (?1, ?2 || ?1, ?3 || ?1)
+// without building additional Strings for every mailbox poll.
+fn mailbox(target: &str) -> [&str; 3] {
+    [target, WORKFLOW_TARGET_PREFIX, RESET_TARGET_PREFIX]
+}
+
+pub(crate) fn reset_target(target: &str) -> String {
+    format!("{RESET_TARGET_PREFIX}{target}")
+}
+
+fn inbox_target<'a>(target: &'a str, sender: &str, identity: Option<&str>) -> Cow<'a, str> {
+    if identity.and_then(Continuation::binding).is_some() {
+        Cow::Owned(reset_target(target))
+    } else if sender_workflow(sender).is_some() {
+        Cow::Owned(format!("{WORKFLOW_TARGET_PREFIX}{target}"))
+    } else {
+        Cow::Borrowed(target)
+    }
+}
+
+fn notice_target<'a>(target: &'a str, identity: &str) -> Cow<'a, str> {
+    inbox_target(target, crate::host::inbox::HUB_SENDER, Some(identity))
 }
 
 /// One session record (HOST req. 6, 69).
@@ -130,7 +154,7 @@ pub(crate) struct SessionUpdate {
 }
 
 /// A message offered to a target's inbox.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Admit {
     pub(crate) target: String,
     pub(crate) request_id: Option<String>,
@@ -213,7 +237,10 @@ fn delivery_from_row(r: &Row<'_>) -> rusqlite::Result<DeliveryRow> {
     let target: String = r.get(1)?;
     Ok(DeliveryRow {
         id: r.get(0)?,
-        target: match target.strip_prefix(WORKFLOW_TARGET_PREFIX) {
+        target: match target
+            .strip_prefix(WORKFLOW_TARGET_PREFIX)
+            .or_else(|| target.strip_prefix(RESET_TARGET_PREFIX))
+        {
             Some(lane) => lane.to_string(),
             None => target,
         },
@@ -278,9 +305,19 @@ pub(crate) enum HostWrite {
         state: String,
         detail: Option<String>,
     },
+    /// OMP refused an automatic lead wake before invocation. Keep its notes for the next wake.
+    DeferWake {
+        id: String,
+        reason: String,
+    },
     /// Records positive transcript evidence only if the batch is still in doubt.
     ConfirmDoubted {
         id: String,
+    },
+    /// An unsent notice bound to a conversation that has since been replaced.
+    RetirePending {
+        target: String,
+        id: i64,
     },
     /// Ends a target's unsent rows: they belonged to a run that is over (a closed lane's notes).
     Retire {
@@ -420,12 +457,20 @@ pub(super) fn write(
             Ok(HostDone::Admitted(admitted))
         }
         HostWrite::Resolve { id, state, detail } => resolve(tx, id, state, detail.as_deref(), now),
+        HostWrite::DeferWake { id, reason } => defer_wake(tx, id, reason, now),
         HostWrite::ConfirmDoubted { id } => confirm_doubted(tx, id, now),
+        HostWrite::RetirePending { target, id } => tx
+            .execute(
+                "UPDATE inbox SET state = 'failed', updated_ms = ?3 \
+                 WHERE target IN (?1, ?4 || ?1) AND id = ?2 AND state = 'pending' AND owner = 0",
+                params![target, id, now, RESET_TARGET_PREFIX],
+            )
+            .map(HostDone::Rows),
         HostWrite::Retire { target } => tx
             .execute(
-                "UPDATE inbox SET state = 'failed', updated_ms = ?2 \
-                 WHERE target IN (?1, ?3) AND state = 'pending'",
-                params![target, now, workflow_target(target)],
+                "UPDATE inbox SET state = 'failed', updated_ms = ?4 \
+                 WHERE target IN (?1, ?2 || ?1, ?3 || ?1) AND state = 'pending'",
+                params![target, WORKFLOW_TARGET_PREFIX, RESET_TARGET_PREFIX, now],
             )
             .map(HostDone::Rows),
         HostWrite::Resend {
@@ -449,18 +494,57 @@ pub(super) fn write(
         #[cfg(test)]
         HostWrite::Age { target, by_ms } => tx
             .execute(
-                "UPDATE deliveries SET sent_ms = sent_ms - ?2 WHERE target IN (?1, ?3)",
-                params![target, by_ms, workflow_target(target)],
+                "UPDATE deliveries SET sent_ms = sent_ms - ?4 WHERE target IN (?1, ?2 || ?1, ?3 || ?1)",
+                params![target, WORKFLOW_TARGET_PREFIX, RESET_TARGET_PREFIX, by_ms],
             )
             .map(HostDone::Rows),
     }
 }
 
+fn defer_wake(
+    tx: &Transaction<'_>,
+    id: &str,
+    reason: &str,
+    now: i64,
+) -> rusqlite::Result<HostDone> {
+    let rows = tx.execute(
+        "UPDATE deliveries SET state = 'superseded', detail = ?2 \
+         WHERE id = ?1 AND target IN (?3, ?4 || ?3) AND kind = 'wake' AND state = 'sent' AND resent = 0",
+        params![id, reason, LEAD, RESET_TARGET_PREFIX],
+    )?;
+    if rows == 0 {
+        return Ok(HostDone::Rows(0));
+    }
+    // The notice may be replaced or sent again quietly. Keep the original alarm's delivery
+    // as the clock even after we detach the rows; a quiet passenger must not reset it.
+    tx.execute(
+        "INSERT OR REPLACE INTO meta (key, value) \
+         SELECT 'lead.deferred_alarm', delivery_id FROM inbox \
+         WHERE target = ?1 AND identity = ?2 AND delivery_id = ?3 AND urgent = 1 \
+         AND state IN ('pending', 'sent', 'in_doubt') AND state IS 'sent'",
+        params![LEAD, IN_DOUBT_NOTICE, id],
+    )?;
+    // Admission could not retire a latest note while it was sent. Keep its replacement instead.
+    tx.execute(
+        "UPDATE inbox AS i SET urgent = 0, delivery_id = NULL, updated_ms = ?2, \
+         state = CASE WHEN substr(i.identity, 1, length(?3)) = ?3 AND EXISTS (\
+             SELECT 1 FROM inbox n WHERE n.target = i.target AND n.identity = i.identity \
+             AND n.id > i.id AND n.state IN ('pending', 'sent', 'in_doubt') AND n.state IS 'pending'\
+         ) THEN 'failed' ELSE 'pending' END \
+         WHERE target IN (?4, ?5 || ?4) AND delivery_id = ?1 AND owner = 0 \
+         AND state IN ('pending', 'sent', 'in_doubt') AND state IS 'sent'",
+        params![id, now, LATEST_PREFIX, LEAD, RESET_TARGET_PREFIX],
+    )?;
+    // Admissions while the wake was sent could use all its pending slots.
+    trim_pending(tx, LEAD, INBOX_CAP, now)?;
+    Ok(HostDone::Rows(rows))
+}
+
 fn confirm_doubted(tx: &Transaction<'_>, id: &str, now: i64) -> rusqlite::Result<HostDone> {
     let doubted: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM deliveries WHERE id = ?1 AND target = ?2 AND state = 'in_doubt' \
-         AND EXISTS (SELECT 1 FROM inbox WHERE delivery_id = ?1 AND state = 'in_doubt'))",
-        params![id, crate::host::inbox::LEAD],
+        "SELECT EXISTS (SELECT 1 FROM deliveries WHERE id = ?1 AND target IN (?2, ?3 || ?2) \
+         AND state = 'in_doubt' AND EXISTS (SELECT 1 FROM inbox WHERE delivery_id = ?1 AND state = 'in_doubt'))",
+        params![id, LEAD, RESET_TARGET_PREFIX],
         |row| row.get(0),
     )?;
     if !doubted {
@@ -525,11 +609,8 @@ fn settle_steer(
 }
 
 fn send(tx: &Transaction<'_>, d: &DeliveryRow, inbox: &[i64], now: i64) -> rusqlite::Result<()> {
-    let target = if batch_workflow(&d.text).is_some() {
-        workflow_target(&d.target)
-    } else {
-        d.target.clone()
-    };
+    // Only the batch builder knows the continuation identity; never infer it from prompt text.
+    let target = batch_workflow(&d.text).map(|_| format!("{WORKFLOW_TARGET_PREFIX}{}", d.target));
     tx.execute(
         &format!(
             "INSERT INTO deliveries ({DELIVERY_COLUMNS}) VALUES \
@@ -537,7 +618,7 @@ fn send(tx: &Transaction<'_>, d: &DeliveryRow, inbox: &[i64], now: i64) -> rusql
         ),
         params![
             d.id,
-            target,
+            target.as_deref().unwrap_or(&d.target),
             d.handle,
             d.session_id,
             d.session_file,
@@ -570,7 +651,11 @@ fn send_rows(
             params![id, d.handle],
         )?;
     }
-    trim_receipts(tx, &d.target, &d.handle, None)
+    let target = d
+        .target
+        .strip_prefix(RESET_TARGET_PREFIX)
+        .unwrap_or(&d.target);
+    trim_receipts(tx, target, &d.handle, None)
 }
 
 /// The oldest settled receipts go first. `keep` is a steering reservation not yet fenced in this
@@ -602,57 +687,51 @@ const RETIRE_LATEST: &str = "UPDATE inbox SET state = 'failed', updated_ms = ?3 
     WHERE target = ?1 AND identity = ?2 AND owner = 0 \
     AND state IN ('pending', 'sent', 'in_doubt') AND state IS 'pending'";
 
-// Count only the two pending ranges, not settled history. Reserving a slot usually ends here.
+// Count only the pending ranges, not settled history. Reserving a slot usually ends here.
 const PENDING_COUNT: &str = "SELECT count(*) FROM inbox \
-    WHERE target IN (CAST(?1 AS TEXT), CAST(?2 AS TEXT)) AND owner = 0 \
+    WHERE target IN (CAST(?1 AS TEXT), CAST(?2 || ?1 AS TEXT), CAST(?3 || ?1 AS TEXT)) AND owner = 0 \
     AND state IN ('pending', 'sent', 'in_doubt') AND state IS 'pending' \
-    AND (identity IS NULL OR substr(identity, 1, length(?3)) <> ?3)";
+    AND (identity IS NULL OR substr(identity, 1, length(?4)) <> ?4)";
 
-// Each (target, state) range in inbox_open is ordered by id. Merge both addresses within
+// Each (target, state) range in inbox_open is ordered by id. Merge all addresses within
 // each priority, then apply one shared cap. A stopped lead can have a single urgent alert
 // followed by hundreds of ordinary notices; keep the alert without an unbounded exemption.
 // With IS, SQLite can seek to 'pending' without rebuilding the IN list in each arm.
 // The addresses already bind as text and the limit as an integer. Cast those parameters,
 // not the indexed columns: bare parameters make SQLite recompile the cached merge on rebind.
-const RETIRE_OVERFLOW: &str = "UPDATE inbox SET state = 'failed', updated_ms = ?3 WHERE id IN ( \
+const RETIRE_OVERFLOW: &str = "UPDATE inbox SET state = 'failed', updated_ms = ?6 WHERE id IN ( \
     WITH eligible AS NOT MATERIALIZED ( \
-        SELECT id, target FROM inbox WHERE owner = 0 AND (?6 OR urgent = 0) \
+        SELECT id, target FROM inbox WHERE owner = 0 AND (?7 OR urgent = 0) \
         AND state IN ('pending', 'sent', 'in_doubt') AND state IS 'pending' \
         AND (identity IS NULL OR substr(identity, 1, length(?4)) <> ?4)) \
     SELECT id FROM eligible WHERE target = CAST(?1 AS TEXT) \
-    UNION ALL SELECT id FROM eligible WHERE target = CAST(?5 AS TEXT) \
-    ORDER BY id LIMIT CAST(?2 AS INTEGER))";
+    UNION ALL SELECT id FROM eligible WHERE target = CAST(?2 || ?1 AS TEXT) \
+    UNION ALL SELECT id FROM eligible WHERE target = CAST(?3 || ?1 AS TEXT) \
+    ORDER BY id LIMIT CAST(?5 AS INTEGER))";
 
-fn reserve_slot(
-    tx: &Transaction<'_>,
-    target: &str,
-    workflow: &str,
-    now: i64,
-) -> rusqlite::Result<()> {
+fn trim_pending(tx: &Transaction<'_>, target: &str, limit: i64, now: i64) -> rusqlite::Result<()> {
+    let [target, workflow, reset] = mailbox(target);
     let pending: i64 = tx
         .prepare_cached(PENDING_COUNT)?
-        .query_row(params![target, workflow, HANDOFF_PREFIX], |row| row.get(0))?;
-    let overflow = pending - (INBOX_CAP - 1);
+        .query_row([target, workflow, reset, HANDOFF_PREFIX], |row| row.get(0))?;
+    let overflow = pending - limit;
     if overflow > 0 {
-        let mut retire = tx.prepare_cached(RETIRE_OVERFLOW)?;
-        let ordinary = retire.execute(params![
-            target,
-            overflow,
-            now,
-            HANDOFF_PREFIX,
-            workflow,
-            false
-        ])?;
+        let mut stmt = tx.prepare_cached(RETIRE_OVERFLOW)?;
+        let mut retire = |count: i64, urgent: bool| {
+            stmt.execute(params![
+                target,
+                workflow,
+                reset,
+                HANDOFF_PREFIX,
+                count,
+                now,
+                urgent
+            ])
+        };
+        let ordinary = retire(overflow, false)?;
         let remaining = overflow - i64::try_from(ordinary).unwrap_or(i64::MAX);
         if remaining > 0 {
-            retire.execute(params![
-                target,
-                remaining,
-                now,
-                HANDOFF_PREFIX,
-                workflow,
-                true
-            ])?;
+            retire(remaining, true)?;
         }
     }
     Ok(())
@@ -690,12 +769,7 @@ pub(super) fn admit(tx: &Transaction<'_>, a: &Admit, now: i64) -> rusqlite::Resu
             return Ok(Admitted::RouteLost);
         }
     }
-    let workflow = workflow_target(&a.target);
-    let target = if sender_workflow(&a.sender).is_some() {
-        &workflow
-    } else {
-        &a.target
-    };
+    let target = inbox_target(&a.target, &a.sender, a.identity.as_deref());
     if let Some(identity) = &a.identity {
         if identity.starts_with(LATEST_PREFIX) {
             tx.prepare_cached(RETIRE_LATEST)?
@@ -719,7 +793,7 @@ pub(super) fn admit(tx: &Transaction<'_>, a: &Admit, now: i64) -> rusqlite::Resu
             .as_deref()
             .is_some_and(|i| i.starts_with(HANDOFF_PREFIX))
     {
-        reserve_slot(tx, &a.target, &workflow, now)?;
+        trim_pending(tx, &a.target, INBOX_CAP - 1, now)?;
     }
     tx.execute(
         "INSERT INTO inbox (target, sender, text, urgent, owner, identity, state, created_ms, updated_ms) \
@@ -848,8 +922,8 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
 }
 
 /// The current or last input to the target, including an uncertain write that may have reached it.
-pub(super) const NEWEST_DELIVERY: &str = "SELECT id FROM deliveries \
-    WHERE target = ?1 AND state IN ('sent', 'delivered', 'in_doubt') \
+const NEWEST_DELIVERY: &str = "SELECT id FROM deliveries \
+    WHERE target IN (?1, ?2 || ?1, ?3 || ?1) AND state IN ('sent', 'delivered', 'in_doubt') \
     ORDER BY sent_ms DESC, rowid DESC LIMIT 1";
 
 /// A status read never needs inbox bodies or a transcript scan. The oldest outstanding
@@ -889,9 +963,10 @@ impl Reads {
              MIN(CASE i.state WHEN 'sent' THEN COALESCE(d.sent_ms, i.updated_ms) \
                  WHEN 'in_doubt' THEN i.updated_ms ELSE i.created_ms END), d.handle, d.session_id \
              FROM inbox i LEFT JOIN deliveries d ON d.id = i.delivery_id \
-             WHERE i.target IN (?1, ?2) AND i.state IN ('pending', 'sent', 'in_doubt') GROUP BY bucket",
+             WHERE i.target IN (?1, ?2 || ?1, ?3 || ?1) \
+             AND i.state IN ('pending', 'sent', 'in_doubt') GROUP BY bucket",
         )?;
-        let mut rows = stmt.query(params![target, workflow_target(target)])?;
+        let mut rows = stmt.query(mailbox(target))?;
         let mut status = InboxStatus::default();
         while let Some(row) = rows.next()? {
             let count = usize::try_from(row.get::<_, i64>(1)?).unwrap_or(usize::MAX);
@@ -983,21 +1058,29 @@ impl Reads {
     /// Pending, sent and in-doubt inbox rows of a target, oldest first.
     pub(crate) fn inbox_open(&self, target: &str) -> rusqlite::Result<Vec<InboxRow>> {
         let mut stmt = self.0.prepare(&format!(
-            "SELECT {INBOX_COLUMNS} FROM inbox WHERE target IN (?1, ?2) \
+            "SELECT {INBOX_COLUMNS} FROM inbox WHERE target IN (?1, ?2 || ?1, ?3 || ?1) \
              AND state IN ('pending', 'sent', 'in_doubt') ORDER BY id"
         ))?;
-        stmt.query_map(params![target, workflow_target(target)], inbox_from_row)?
-            .collect()
+        stmt.query_map(mailbox(target), inbox_from_row)?.collect()
+    }
+
+    /// Only unsent input belongs in a new batch. Don't load the bodies of earlier writes.
+    pub(crate) fn inbox_pending(&self, target: &str) -> rusqlite::Result<Vec<InboxRow>> {
+        let mut stmt = self.0.prepare(&format!(
+            "SELECT {INBOX_COLUMNS} FROM inbox WHERE target IN (?1, ?2 || ?1, ?3 || ?1) \
+             AND state IN ('pending', 'sent', 'in_doubt') AND state IS 'pending' ORDER BY id"
+        ))?;
+        stmt.query_map(mailbox(target), inbox_from_row)?.collect()
     }
 
     /// Whether a pending urgent or owner message waits for the target.
     pub(crate) fn inbox_waking_pending(&self, target: &str) -> rusqlite::Result<bool> {
         // Match the open-state predicate so SQLite can use the partial inbox_open index.
         self.0.query_row(
-            "SELECT EXISTS (SELECT 1 FROM inbox WHERE target IN (?1, ?2) \
+            "SELECT EXISTS (SELECT 1 FROM inbox WHERE target IN (?1, ?2 || ?1, ?3 || ?1) \
              AND state IN ('pending', 'sent', 'in_doubt') AND state = 'pending' \
              AND (urgent <> 0 OR owner <> 0))",
-            params![target, workflow_target(target)],
+            mailbox(target),
             |r| r.get(0),
         )
     }
@@ -1007,19 +1090,19 @@ impl Reads {
     pub(super) fn inbox_blocks_sleep(&self, target: &str) -> rusqlite::Result<bool> {
         self.0
             .prepare_cached(
-                "SELECT 1 FROM inbox WHERE target IN (?1, ?2) \
+                "SELECT 1 FROM inbox WHERE target IN (?1, ?2 || ?1, ?3 || ?1) \
                  AND state IN ('pending', 'sent', 'in_doubt') \
                  AND (state = 'sent' OR (state = 'pending' AND (urgent <> 0 OR owner <> 0)))",
             )?
-            .exists(params![target, workflow_target(target)])
+            .exists(mailbox(target))
     }
 
     /// Count in-doubt rows without reading message bodies. Include the partial index predicate.
     pub(crate) fn inbox_in_doubt_count(&self, target: &str) -> rusqlite::Result<i64> {
         self.0.query_row(
-            "SELECT count(*) FROM inbox WHERE target IN (?1, ?2) AND state = 'in_doubt' \
+            "SELECT count(*) FROM inbox WHERE target IN (?1, ?2 || ?1, ?3 || ?1) AND state = 'in_doubt' \
              AND state IN ('pending', 'sent', 'in_doubt')",
-            params![target, workflow_target(target)],
+            mailbox(target),
             |r| r.get(0),
         )
     }
@@ -1049,7 +1132,7 @@ impl Reads {
         let mut stmt = self.0.prepare(&format!(
             "SELECT {INBOX_COLUMNS} FROM inbox WHERE delivery_id = ({NEWEST_DELIVERY}) ORDER BY id"
         ))?;
-        stmt.query_map([target], inbox_from_row)?.collect()
+        stmt.query_map(mailbox(target), inbox_from_row)?.collect()
     }
 
     /// Whether a once-only identity is known for a target: remembered, or on a row of its inbox.
@@ -1057,7 +1140,7 @@ impl Reads {
         self.0.query_row(
             "SELECT EXISTS (SELECT 1 FROM once_ids WHERE target = ?1 AND identity = ?2) \
              OR EXISTS (SELECT 1 FROM inbox WHERE target = ?1 AND identity = ?2)",
-            params![target, identity],
+            params![notice_target(target, identity), identity],
             |r| r.get(0),
         )
     }
@@ -1124,12 +1207,9 @@ impl Reads {
                         return Ok(Admission::Expired);
                     };
                     let row = inbox_from_row(r)?;
-                    let matches = if sender_workflow(&row.sender).is_some() {
-                        address.strip_prefix(WORKFLOW_TARGET_PREFIX) == Some(target)
-                    } else {
-                        address == target
-                    };
-                    if !matches || prompt_digest(&row.sender, &row.text) != r.get::<_, String>(10)? {
+                    if address != inbox_target(target, &row.sender, row.identity.as_deref())
+                        || prompt_digest(&row.sender, &row.text) != r.get::<_, String>(10)?
+                    {
                         return Ok(Admission::Expired);
                     }
                     Ok(Admission::Inbox(row))
@@ -1209,24 +1289,36 @@ pub(crate) struct NoticeState {
 type DoubtedEntry = (InboxRow, Option<String>);
 
 impl Reads {
-    /// Whether a target has a written delivery that still waits for confirmation.
-    pub(crate) fn has_sent_deliveries(&self, target: &str) -> rusqlite::Result<bool> {
-        // Match the open-state predicate so SQLite can use the partial deliveries_open index.
-        self.0.query_row(
-            "SELECT EXISTS (SELECT 1 FROM deliveries WHERE target IN (?1, ?2) \
-             AND state IN ('sent', 'in_doubt') AND state = 'sent')",
-            params![target, workflow_target(target)],
-            |r| r.get(0),
-        )
+    /// Any unconfirmed delivery, optionally excluding one running binding. A different
+    /// process, even on the same transcript, needs reconciliation before new work.
+    pub(crate) fn has_sent_deliveries(
+        &self,
+        target: &str,
+        except: Option<(&str, &str, &str)>,
+    ) -> rusqlite::Result<bool> {
+        self.0
+            .prepare_cached(
+                "SELECT 1 FROM deliveries WHERE target IN (?1, ?2 || ?1, ?3 || ?1) \
+                 AND state IN ('sent', 'in_doubt') AND state = 'sent' \
+                 AND (handle, session_id, session_file) IS NOT (?4, ?5, ?6)",
+            )?
+            .exists(params![
+                target,
+                WORKFLOW_TARGET_PREFIX,
+                RESET_TARGET_PREFIX,
+                except.map(|b| b.0),
+                except.map(|b| b.1),
+                except.map(|b| b.2),
+            ])
     }
 
-    /// Deliveries of a target still `sent` (written, not yet confirmed), oldest first.
+    /// Original write order, even across a resend (which updates `sent_ms`) or a clock tie.
     pub(crate) fn sent_deliveries(&self, target: &str) -> rusqlite::Result<Vec<DeliveryRow>> {
         let mut stmt = self.0.prepare(&format!(
-            "SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE target IN (?1, ?2) \
-             AND state IN ('sent', 'in_doubt') AND state = 'sent' ORDER BY sent_ms"
+            "SELECT {DELIVERY_COLUMNS} FROM deliveries WHERE target IN (?1, ?2 || ?1, ?3 || ?1) \
+             AND state IN ('sent', 'in_doubt') AND state = 'sent' ORDER BY rowid"
         ))?;
-        stmt.query_map(params![target, workflow_target(target)], delivery_from_row)?
+        stmt.query_map(mailbox(target), delivery_from_row)?
             .collect()
     }
 
@@ -1241,7 +1333,8 @@ impl Reads {
              FROM inbox i LEFT JOIN deliveries d ON d.id = i.delivery_id WHERE i.target = ?1 \
              AND i.identity = ?2 AND i.state IN ('pending', 'sent', 'in_doubt') ORDER BY i.id DESC",
         )?;
-        let rows = stmt.query_map(params![target, identity], |r| {
+        let address = notice_target(target, identity);
+        let rows = stmt.query_map(params![address, identity], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, bool>(1)?,
@@ -1261,16 +1354,20 @@ impl Reads {
         }
         if let Some(at) = doubted_ms {
             state.doubted = !self.0.query_row(
-                "SELECT EXISTS (SELECT 1 FROM deliveries WHERE target = ?1 AND state = 'delivered' \
-                 AND sent_ms > ?2)",
-                params![target, at],
+                "SELECT EXISTS (SELECT 1 FROM deliveries WHERE target IN (?1, ?2 || ?1, ?3 || ?1) \
+                 AND state = 'delivered' AND sent_ms > ?4)",
+                params![target, WORKFLOW_TARGET_PREFIX, RESET_TARGET_PREFIX, at],
                 |r| r.get::<_, bool>(0),
             )?;
         }
         state.woke_ms = self.0.query_row(
-            "SELECT MAX(d.sent_ms) FROM inbox i JOIN deliveries d ON d.id = i.delivery_id \
-             WHERE i.target = ?1 AND i.identity = ?2 AND i.urgent = 1",
-            params![target, identity],
+            "SELECT MAX(sent_ms) FROM (\
+                 SELECT d.sent_ms FROM inbox i JOIN deliveries d ON d.id = i.delivery_id \
+                 WHERE i.target = ?1 AND i.identity = ?2 AND i.urgent = 1 \
+                 UNION ALL \
+                 SELECT d.sent_ms FROM meta m JOIN deliveries d ON d.id = m.value \
+                 WHERE m.key = 'lead.deferred_alarm' AND d.target IN (?1, ?4 || ?1) AND ?2 = ?3)",
+            params![address, identity, IN_DOUBT_NOTICE, RESET_TARGET_PREFIX],
             |r| r.get(0),
         )?;
         Ok(state)
@@ -1289,7 +1386,7 @@ impl Reads {
             "SELECT i.id, i.sender, substr(i.text, 1, ?3), i.urgent, i.owner, i.identity, i.state, \
              i.delivery_id, i.created_ms, d.detail, COUNT(*) OVER () \
              FROM inbox i LEFT JOIN deliveries d ON d.id = i.delivery_id \
-             WHERE i.target IN (?1, ?6) AND i.state = 'in_doubt' AND (i.identity IS NULL \
+             WHERE i.target IN (?1, ?6 || ?1, ?7 || ?1) AND i.state = 'in_doubt' AND (i.identity IS NULL \
              OR (i.identity <> ?4 AND substr(i.identity, 1, length(?5)) <> ?5)) \
              ORDER BY i.id LIMIT ?2",
         )?;
@@ -1302,7 +1399,8 @@ impl Reads {
                     chars,
                     IN_DOUBT_NOTICE,
                     IN_DOUBT_PREFIX,
-                    workflow_target(target)
+                    WORKFLOW_TARGET_PREFIX,
+                    RESET_TARGET_PREFIX
                 ],
                 |r| {
                     let reason: Option<String> = r.get(9)?;
@@ -1347,7 +1445,7 @@ mod tests {
         let mut db = rusqlite::Connection::open_in_memory()?;
         crate::store::schema::migrate(&mut db, &dir.join("backup"))?;
         let reads = Reads(db);
-        for target in ["lead", "workflow:lead", "work-1"] {
+        for target in ["lead", "workflow:lead", "reset:lead", "work-1"] {
             for (state, urgent, owner, blocks) in [
                 ("pending", false, false, false),
                 ("pending", true, false, true),
@@ -1375,16 +1473,99 @@ mod tests {
     }
 
     #[test]
+    fn deferred_wake_keeps_only_the_newest_note() -> Result<(), crate::store::StoreError> {
+        let dir = crate::sys::fs::tests::scratch("deferred-wake");
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        crate::store::schema::migrate(&mut db, &dir.join("backup"))?;
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "INSERT INTO deliveries (id, target, handle, session_id, session_file, kind, text,
+                                     state, created_ms, sent_ms) VALUES
+             ('d1', 'lead', 'h', 's', '/f', 'wake', 'batch', 'sent', 1, 1),
+             ('d2', 'lead', 'h', 's', '/f', 'wake', 'other', 'sent', 2, 2);
+             INSERT INTO inbox (id, target, sender, text, urgent, owner, identity, state,
+                                delivery_id, created_ms, updated_ms) VALUES
+             (1, 'lead', 'hub', 'old', 1, 0, 'latest:recap', 'sent', 'd1', 1, 1),
+             (2, 'lead', 'hub', 'keep', 1, 0, 'event:1', 'sent', 'd1', 1, 1),
+             (3, 'lead', 'hub', 'other', 1, 0, 'event:2', 'sent', 'd2', 2, 2),
+             (4, 'lead', 'hub', 'new', 1, 0, 'latest:recap', 'pending', NULL, 3, 3);",
+        )?;
+        resolve(&tx, "d2", "delivered", Some("confirmed"), 4)?;
+        for id in ["d1", "d2"] {
+            let refusal = HostWrite::DeferWake {
+                id: id.into(),
+                reason: "refused".into(),
+            };
+            write(&tx, &refusal, 5)?;
+        }
+        tx.commit()?;
+        let reads = Reads(db);
+        let attempt = reads.delivery("d1")?.unwrap();
+        assert_eq!(attempt.state, "superseded");
+        assert_eq!(attempt.detail.as_deref(), Some("refused"));
+        assert_eq!(reads.inbox_row(1)?.unwrap().state, "failed");
+        let kept = reads.inbox_row(2)?.unwrap();
+        assert_eq!(kept.state, "pending");
+        assert!(!kept.urgent);
+        assert_eq!(kept.delivery_id, None);
+        assert_eq!(kept.identity.as_deref(), Some("event:1"));
+        assert_eq!(kept.text, "keep");
+        assert_eq!(reads.delivery("d2")?.unwrap().state, "delivered");
+        assert_eq!(reads.inbox_row(3)?.unwrap().state, "delivered");
+        let newer = reads.inbox_row(4)?.unwrap();
+        assert_eq!(newer.state, "pending");
+        assert!(newer.urgent);
+        Ok(())
+    }
+
+    #[test]
+    fn deferred_wake_trims_only_excess_ordinary_mail() -> Result<(), crate::store::StoreError> {
+        let dir = crate::sys::fs::tests::scratch("deferred-overflow");
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        crate::store::schema::migrate(&mut db, &dir.join("backup"))?;
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            "INSERT INTO deliveries (id, target, handle, session_id, session_file, kind, text,
+                                     state, created_ms, sent_ms) VALUES
+             ('d', 'lead', 'h', 's', '/f', 'wake', 'batch', 'sent', 1, 1);
+             INSERT INTO inbox (id, target, sender, text, urgent, owner, identity, state,
+                                delivery_id, created_ms, updated_ms) VALUES
+             (1, 'lead', 'owner', '', 0, 1, NULL, 'pending', NULL, 0, 0),
+             (2, 'lead', 'hub', '', 0, 0, 'lead-handoff:s', 'pending', NULL, 0, 0),
+             (3, 'workflow:lead', 'hub', '', 1, 0, NULL, 'pending', NULL, 0, 0),
+             (4, 'lead', 'hub', '', 1, 0, 'event:1', 'sent', 'd', 1, 1),
+             (5, 'lead', 'hub', '', 0, 0, 'event:2', 'sent', 'd', 1, 1);",
+        )?;
+        // Leave one ordinary slot for the two returning rows.
+        tx.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < ?1)
+             INSERT INTO inbox (target, sender, text, urgent, owner, state, created_ms, updated_ms)
+             SELECT 'lead', 'hub', '', 0, 0, 'pending', 2, 2 FROM n",
+            [INBOX_CAP - 2],
+        )?;
+        defer_wake(&tx, "d", "refused", 3)?;
+        tx.commit()?;
+        let reads = Reads(db);
+        assert_eq!(reads.inbox_row(4)?.unwrap().state, "failed");
+        assert_eq!(reads.inbox_row(5)?.unwrap().state, "pending");
+        assert_eq!(
+            reads.inbox_open(LEAD)?.len(),
+            usize::try_from(INBOX_CAP + 2).unwrap()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn overflow_spares_urgent_while_ordinary_waits() -> Result<(), crate::store::StoreError> {
         let dir = crate::sys::fs::tests::scratch("urgent-overflow");
         let mut db = rusqlite::Connection::open_in_memory()?;
         crate::store::schema::migrate(&mut db, &dir.join("backup"))?;
         let tx = db.transaction()?;
-        // The oldest message is an urgent event. The oldest ordinary one is managed work.
+        // The oldest message is an urgent reset. The oldest ordinary one is managed work.
         tx.execute(
             "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < ?1)
              INSERT INTO inbox (target, sender, text, urgent, owner, identity, state, created_ms, updated_ms)
-             SELECT CASE WHEN i = 2 THEN 'workflow:lead' ELSE 'lead' END, 'hub', '', i = 1,
+             SELECT CASE i WHEN 1 THEN 'reset:lead' WHEN 2 THEN 'workflow:lead' ELSE 'lead' END, 'hub', '', i = 1,
                     0, 'event:' || i, 'pending', 0, 0 FROM n",
             [INBOX_CAP],
         )?;
@@ -1452,7 +1633,7 @@ mod tests {
             digest: String::new(),
         };
         assert!(matches!(super::admit(&tx, &note, 1)?, Admitted::Stored(_)));
-        // Only the plain copy is replaced. The oldest eligible row across both addresses goes too.
+        // Only the plain copy is replaced. The oldest eligible row across all addresses goes too.
         let retired = tx
             .prepare("SELECT id FROM inbox WHERE state = 'failed' ORDER BY id")?
             .query_map([], |r| r.get::<_, i64>(0))?

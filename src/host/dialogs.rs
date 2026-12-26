@@ -1,12 +1,16 @@
 //! Pure parsers over OMP rpc-ui frames (HOST-12 to HOST-14, HOST-18): goal and model readback,
 //! `get_state`, dialogs (`extension_ui_request`), output-ring entries, `extension_ui_response` answers,
-//! the status precedence, and the spend-offer test of DESIGN 9.2.
+//! the status precedence, and owner-configured dialog matching.
 
 use std::collections::VecDeque;
 use std::ops::Deref;
 use std::sync::Arc;
 
-use serde::{Serialize, Serializer};
+use omp_rpc::{
+    AnswersUiResponse, AskAnswer, CancelUiResponse, ConfirmUiResponse, DataUiResponse,
+    ExtensionUiResponse, LitTrue, ValueUiResponse,
+};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 use super::model::ModelState;
@@ -37,6 +41,16 @@ pub(crate) struct Goal {
     pub(crate) objective: Option<String>,
 }
 
+/// Read the goal from the same verified state as the rest of the session.
+pub(super) async fn refresh_goal(session: &impl super::Control) -> Result<Goal, String> {
+    session.refresh().await?;
+    session
+        .snapshot()
+        .goal
+        .clone()
+        .ok_or_else(|| "the goal was not reported".into())
+}
+
 /// OMP's goal readback: `Some(&Value::Null)` is "no goal"; an absent value is unreadable.
 pub(crate) fn goal_of(value: Option<&Value>) -> Option<Goal> {
     if value.is_some_and(Value::is_null) {
@@ -45,16 +59,24 @@ pub(crate) fn goal_of(value: Option<&Value>) -> Option<Goal> {
             objective: None,
         });
     }
-    let goal = object(object(value)?.get("goal"))?;
-    let status = match string(goal.get("status"))? {
-        "active" => GoalStatus::Active,
-        "paused" => GoalStatus::Paused,
-        "complete" => GoalStatus::Complete,
-        "dropped" => GoalStatus::Dropped,
-        "budget-limited" => GoalStatus::Blocked,
+    goal_mode(object(value)?.get("goal")?)
+}
+
+/// Both rpc-ui and the Tern bridge expose the same OMP session mode.
+pub(super) fn goal_mode(value: &Value) -> Option<Goal> {
+    use omp_rpc::GoalStatus as Reported;
+    let status = match string(value.get("status"))? {
+        "inactive" | "none" => GoalStatus::None,
+        s if s == Reported::Active.as_str() => GoalStatus::Active,
+        s if s == Reported::Paused.as_str() => GoalStatus::Paused,
+        s if s == Reported::Complete.as_str() => GoalStatus::Complete,
+        s if s == Reported::Dropped.as_str() => GoalStatus::Dropped,
+        s if s == Reported::BudgetLimited.as_str() => GoalStatus::Blocked,
         _ => return None,
     };
-    let objective = string(goal.get("objective")).map(str::to_owned);
+    let objective = string(value.get("objective"))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     Some(Goal { status, objective })
 }
 
@@ -70,10 +92,10 @@ pub(crate) fn model_of(value: Option<&Value>) -> Option<String> {
 fn upstream_of(value: Option<&Value>) -> Option<&str> {
     let model = object(value)?;
     let provider = string(model.get("provider"))?;
+    let compat = object(model.get("compat"))?;
     let url = string(model.get("baseUrl"))
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let compat = object(model.get("compat"))?;
     let routing = if provider == "vercel-ai-gateway" || url.contains("ai-gateway.vercel.sh") {
         compat.get("vercelGatewayRouting")
     } else if provider == "openrouter" || url.contains("openrouter.ai") {
@@ -116,8 +138,6 @@ pub(crate) struct ReadState {
     pub(crate) thinking: Option<String>,
     pub(crate) upstream: Option<String>,
     pub(crate) configured_thinking: Option<String>,
-    /// `usageLimit` says the next request would bill extra usage (DESIGN 9.2).
-    pub(crate) extra_usage: bool,
     /// The todo progress and context use OMP reports; `None` when it reports neither.
     pub(crate) progress: Option<Progress>,
 }
@@ -175,23 +195,28 @@ fn todos_of(phases: Option<&Value>) -> Option<Todos> {
         .iter()
         .filter_map(|phase| phase.get("tasks")?.as_array())
         .flatten()
-        .filter_map(|task| Some((task, task.get("status")?.as_str()?)));
+        .filter_map(|task| Some((task, string(task.get("status"))?)));
     for (task, status) in tasks {
+        use omp_rpc::TodoStatus;
         todos.total += 1;
-        match status {
-            "completed" | "abandoned" => todos.done += 1,
-            "in_progress" if todos.current.is_none() => {
-                // The model wrote it: one status line's worth is kept.
-                todos.current =
-                    string(task.get("content")).map(|c| c.chars().take(CURRENT_CHARS).collect());
-            }
-            _ => {}
+        if status == TodoStatus::Completed.as_str() || status == TodoStatus::Abandoned.as_str() {
+            todos.done += 1;
+        } else if todos.current.is_none() && status == TodoStatus::InProgress.as_str() {
+            todos.current =
+                string(task.get("content")).map(|c| c.chars().take(CURRENT_CHARS).collect());
         }
     }
     (todos.total > 0).then_some(todos)
 }
 
 impl ReadState {
+    /// A turn ended by our interrupt can be quiet before OMP reports settlement.
+    pub(super) fn activity(&self, interrupted: bool) -> Status {
+        Status::activity(
+            Some(&self.goal),
+            self.quiet() && (self.settled || interrupted),
+        )
+    }
     /// Idle means no streaming, no compaction, nothing queued and settled (HOST req. 37).
     pub(crate) fn idle(&self) -> bool {
         self.settled && self.quiet()
@@ -213,33 +238,33 @@ impl ReadState {
     }
 }
 
-/// Reads a `get_state` reply's data.
+/// The SDK defaults missing `goal`, `isSettled` and `hasPendingAsyncWork`. Binding
+/// needs the first two explicitly and distinguishes unknown async work from none.
+/// Older model and goal records can omit fields outside this projection.
 pub(crate) fn read_state(data: Option<&Value>) -> Option<ReadState> {
     let data = object(data)?;
     let session_id = string(data.get("sessionId")).filter(|id| !id.is_empty())?;
     let session_file = string(data.get("sessionFile")).filter(|file| !file.is_empty())?;
     let goal = goal_of(data.get("goal"))?;
     let settled = data.get("isSettled")?.as_bool()?;
-    let flag = |key: &str| data.get(key) == Some(&Value::Bool(true));
-    let extra_usage = object(data.get("usageLimit"))
-        .is_some_and(|limit| limit.get("extraUsage") == Some(&Value::Bool(true)));
+    let streaming = data.get("isStreaming") == Some(&Value::Bool(true));
+    let model = data.get("model");
     Some(ReadState {
         session_id: session_id.to_owned(),
         session_file: session_file.to_owned(),
         goal,
         settled,
         async_pending: data.get("hasPendingAsyncWork").and_then(Value::as_bool),
-        foreground: flag("isStreaming") || flag("isCompacting"),
-        streaming: flag("isStreaming"),
+        foreground: streaming || data.get("isCompacting") == Some(&Value::Bool(true)),
+        streaming,
         queued: data
             .get("queuedMessageCount")
             .and_then(Value::as_u64)
             .unwrap_or(0),
-        model: model_of(data.get("model")),
+        model: model_of(model),
         thinking: string(data.get("thinkingLevel")).map(str::to_owned),
-        upstream: upstream_of(data.get("model")).map(str::to_owned),
+        upstream: upstream_of(model).map(str::to_owned),
         configured_thinking: string(data.get("configuredThinkingLevel")).map(str::to_owned),
-        extra_usage,
         progress: progress_of(data),
     })
 }
@@ -319,55 +344,26 @@ impl Dialog {
                 .any(|tool| tool.trim().trim_matches('`') == "eval")
     }
 
-    /// Every visible word of the dialog, lower-cased, for the spend-offer test.
-    fn text(&self) -> String {
-        let mut all = String::new();
-        for part in [&self.title, &self.message, &self.html]
-            .into_iter()
-            .flatten()
-        {
-            all.push_str(part);
-            all.push('\n');
-        }
-        for option in self.options.iter().flatten() {
-            all.push_str(option);
-            all.push('\n');
-        }
-        for q in self.questions.iter().flatten() {
-            all.push_str(&q.text);
-            all.push('\n');
-            for o in &q.options {
-                all.push_str(o);
-                all.push('\n');
-            }
-        }
-        all.to_lowercase()
+    /// Owner-configured phrases deliberately apply to all dialog kinds (DESIGN 9.2).
+    pub(super) fn matches_owner_phrase(&self, phrases: &[String]) -> bool {
+        !phrases.is_empty()
+            && self
+                .title
+                .iter()
+                .chain(&self.message)
+                .chain(&self.html)
+                .chain(self.options.iter().flatten())
+                .chain(
+                    self.questions
+                        .iter()
+                        .flatten()
+                        .flat_map(|q| std::iter::once(&q.text).chain(&q.options)),
+                )
+                .any(|field| {
+                    let text = field.to_lowercase();
+                    phrases.iter().any(|p| !p.is_empty() && text.contains(p))
+                })
     }
-}
-
-/// Phrases that mark an offer to spend: redeem a saved reset, buy credits, enable overage (DESIGN 9.2).
-const SPEND_PHRASES: [&str; 12] = [
-    "redeem",
-    "saved reset",
-    "usage reset",
-    "reset now",
-    "buy credits",
-    "purchase credits",
-    "add credits",
-    "extra usage",
-    "overage",
-    "pay as you go",
-    "top up",
-    "upgrade your plan",
-];
-
-/// Whether a dialog offers to spend money or a saved reset.
-pub(crate) fn spend_offer(dialog: &Dialog, owner_phrases: &[String]) -> bool {
-    let text = dialog.text();
-    SPEND_PHRASES.iter().any(|p| text.contains(p))
-        || owner_phrases
-            .iter()
-            .any(|p| !p.is_empty() && text.contains(p.as_str()))
 }
 
 pub(crate) fn question_of(item: &Value) -> Option<Question> {
@@ -402,7 +398,7 @@ pub(crate) enum UiFrame {
     /// OMP closed the dialog with this ID.
     Cancel(String),
     /// A notice for the output ring.
-    Notice(String),
+    Notice(Entry),
     /// Presentation only.
     Ignore,
 }
@@ -418,7 +414,8 @@ pub(crate) fn ui_frame(frame: &Value) -> UiFrame {
         }
         Some("notify") => {
             return string(frame.get("message"))
-                .map_or(UiFrame::Ignore, |m| UiFrame::Notice(m.to_owned()));
+                .and_then(|message| ring_entry(EntryKind::Notice, message))
+                .map_or(UiFrame::Ignore, UiFrame::Notice);
         }
         Some("setStatus" | "setWidget" | "setTitle" | "set_editor_text") => return UiFrame::Ignore,
         _ => {}
@@ -428,13 +425,12 @@ pub(crate) fn ui_frame(frame: &Value) -> UiFrame {
 
 /// Builds the dialog of an `extension_ui_request` frame; `None` for non-dialog methods.
 pub(crate) fn dialog_of(frame: &Value) -> Option<Dialog> {
-    let id = string(frame.get("id"))
-        .filter(|id| !id.is_empty())?
-        .to_owned();
+    let id = string(frame.get("id")).filter(|id| !id.is_empty())?;
+    let bare = |kind| Dialog::bare(id.to_owned(), kind);
     let summary = |kind| Dialog {
         title: string(frame.get("title")).map(str::to_owned),
         message: string(frame.get("message")).map(str::to_owned),
-        ..Dialog::bare(id.clone(), kind)
+        ..bare(kind)
     };
     match string(frame.get("method")) {
         Some("select") => {
@@ -473,11 +469,11 @@ pub(crate) fn dialog_of(frame: &Value) -> Option<Dialog> {
                 .filter_map(question_of)
                 .collect();
             Some(if questions.is_empty() {
-                Dialog::bare(id, DialogKind::Unsupported)
+                bare(DialogKind::Unsupported)
             } else {
                 Dialog {
                     questions: Some(questions),
-                    ..Dialog::bare(id, DialogKind::Ask)
+                    ..bare(DialogKind::Ask)
                 }
             })
         }
@@ -486,12 +482,12 @@ pub(crate) fn dialog_of(frame: &Value) -> Option<Dialog> {
                 html: Some(html.to_owned()),
                 ..summary(DialogKind::Form)
             },
-            None => Dialog::bare(id, DialogKind::Unsupported),
+            None => bare(DialogKind::Unsupported),
         }),
         Some("cancel" | "notify" | "setStatus" | "setWidget" | "setTitle" | "set_editor_text") => {
             None
         }
-        _ => Some(Dialog::bare(id, DialogKind::Unsupported)),
+        _ => Some(bare(DialogKind::Unsupported)),
     }
 }
 
@@ -560,8 +556,19 @@ const ENTRY_UNITS: usize = 2_000;
 
 /// The last `limit` UTF-16 code units of `text`, never splitting a character.
 pub(crate) fn last_units(text: &str, limit: usize) -> &str {
+    tail(text, limit, false)
+}
+
+fn visible(c: char) -> bool {
+    c == '\n' || c == '\t' || !c.is_control()
+}
+
+fn tail(text: &str, limit: usize, skip_controls: bool) -> &str {
     let mut units = 0;
     for (at, c) in text.char_indices().rev() {
+        if skip_controls && !visible(c) {
+            continue;
+        }
         units += c.len_utf16();
         if units > limit {
             return text.get(at + c.len_utf8()..).unwrap_or_default();
@@ -572,9 +579,7 @@ pub(crate) fn last_units(text: &str, limit: usize) -> &str {
 
 /// Control characters other than newline and tab removed.
 pub(crate) fn clean(text: &str) -> String {
-    text.chars()
-        .filter(|&c| c == '\n' || c == '\t' || !c.is_control())
-        .collect()
+    text.chars().filter(|&c| visible(c)).collect()
 }
 
 /// The text parts of a message's content.
@@ -592,125 +597,49 @@ pub(crate) fn message_text(message: &Value) -> Option<String> {
     }
 }
 
-/// The output ring's view of an assistant message, command output or notice.
-pub(crate) fn entry_of(frame: &Value) -> Option<Entry> {
-    let message = frame.get("message");
-    let kind_of = string(frame.get("type"));
-    let (kind, text) = if kind_of == Some("message_end")
-        && message.is_some_and(|m| string(m.get("role")) == Some("assistant"))
-        && message.is_some_and(|m| m.get("content").is_some_and(Value::is_array))
-    {
-        (EntryKind::Assistant, message.and_then(message_text))
-    } else if kind_of == Some("command_output") {
-        (
-            EntryKind::Output,
-            string(frame.get("text")).map(str::to_owned),
-        )
-    } else if kind_of == Some("extension_ui_request")
-        && string(frame.get("method")) == Some("notify")
-    {
-        (
-            EntryKind::Notice,
-            string(frame.get("message")).map(str::to_owned),
-        )
-    } else {
+pub(super) fn ring_entry(kind: EntryKind, text: &str) -> Option<Entry> {
+    if text.trim().is_empty() {
         return None;
-    };
-    let text = text.filter(|text| !text.trim().is_empty())?;
+    }
+    // Bound the allocation itself, not just the length retained in the ring.
     Some(Entry {
         kind,
-        text: last_units(&clean(&text), ENTRY_UNITS).to_owned(),
+        text: clean(tail(text, ENTRY_UNITS, true)),
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) struct AnswerItem {
-    id: String,
-    selected_options: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    custom_input: Option<String>,
+pub(super) fn cancel(id: &str) -> ExtensionUiResponse {
+    ExtensionUiResponse::CancelUiResponse(CancelUiResponse {
+        id: id.to_owned(),
+        cancelled: LitTrue,
+        timed_out: None,
+    })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum AnswerResponse {
-    Cancelled(bool),
-    Confirmed(bool),
-    Value(String),
-    Answers(Vec<AnswerItem>),
-    Data(Map<String, Value>),
-}
-
-/// An `extension_ui_response` frame: `{type,id,<one response field>}`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct AnswerFrame {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    id: String,
-    #[serde(flatten)]
-    response: AnswerResponse,
-}
-
-impl AnswerFrame {
-    /// The cancel answer, which every supported dialog accepts.
-    pub(crate) fn cancel(id: &str) -> Self {
-        Self {
-            kind: "extension_ui_response",
-            id: id.to_owned(),
-            response: AnswerResponse::Cancelled(true),
-        }
-    }
-
-    pub(crate) fn to_map(&self) -> Map<String, Value> {
-        match serde_json::to_value(self) {
-            Ok(Value::Object(map)) => map,
-            _ => Map::new(),
-        }
-    }
-}
-
-fn answer_item(question: &Question, answer: &Value) -> Option<AnswerItem> {
-    let answer = answer.as_object()?;
-    if string(answer.get("id")) != Some(question.id.as_str()) {
+fn answer_item(question: &Question, answer: &Value) -> Option<AskAnswer> {
+    // Explicit null is not an answer; the SDK treats it as an omitted optional field.
+    if !answer.is_object() || answer.get("customInput").is_some_and(Value::is_null) {
         return None;
     }
-    let selected = answer.get("selectedOptions")?.as_array()?;
-    let selected: Vec<String> = selected
-        .iter()
-        .map(|option| {
-            option
-                .as_str()
-                .filter(|option| question.options.iter().any(|known| known == option))
-                .map(str::to_owned)
-        })
-        .collect::<Option<_>>()?;
-    for (at, option) in selected.iter().enumerate() {
-        if selected
-            .get(..at)
-            .is_some_and(|before| before.contains(option))
-        {
-            return None;
-        }
-    }
-    let custom = match answer.get("customInput") {
-        None => None,
-        Some(Value::String(custom)) => Some(custom.clone()),
-        Some(_) => return None,
-    };
-    let filled = custom
+    let item = AskAnswer::deserialize(answer).ok()?;
+    let selected = &item.selected_options;
+    let filled = item
+        .custom_input
         .as_deref()
-        .is_some_and(|custom| !custom.trim().is_empty());
-    if (!question.multi && selected.len() + usize::from(filled) > 1)
+        .is_some_and(|s| !s.trim().is_empty());
+    if item.id != question.id
+        || (!question.multi && selected.len() + usize::from(filled) > 1)
         || (selected.is_empty() && !filled)
+        || selected.iter().enumerate().any(|(at, option)| {
+            !question.options.contains(option)
+                || selected
+                    .get(..at)
+                    .is_some_and(|before| before.contains(option))
+        })
     {
         return None;
     }
-    Some(AnswerItem {
-        id: question.id.clone(),
-        selected_options: selected,
-        custom_input: custom,
-    })
+    Some(item)
 }
 
 fn form_value(value: &Value) -> bool {
@@ -724,47 +653,58 @@ fn form_value(value: &Value) -> bool {
 /// Exactly one recognized answer field for the dialog's kind (HOST req. 45-47). Unrecognized fields
 /// (notably `timedOut`, which may submit recommended answers) are never forwarded, secrets are never
 /// answered, and approvals grant one call only: no session or global grants.
-pub(crate) fn answer_frame(dialog: &Dialog, answer: &Value) -> Option<AnswerFrame> {
+pub(crate) fn answer_frame(dialog: &Dialog, answer: &Value) -> Option<ExtensionUiResponse> {
+    wire_answer(dialog, &dialog.id, answer)
+}
+
+/// Headless openings can have a public ID distinct from the request ID OMP expects.
+pub(super) fn wire_answer(
+    dialog: &Dialog,
+    wire_id: &str,
+    answer: &Value,
+) -> Option<ExtensionUiResponse> {
     let response = answer.as_object().filter(|response| response.len() == 1)?;
-    let frame = |response| {
-        Some(AnswerFrame {
-            kind: "extension_ui_response",
-            id: dialog.id.clone(),
-            response,
-        })
-    };
-    if dialog.kind != DialogKind::Unsupported
-        && response.get("cancelled") == Some(&Value::Bool(true))
-    {
-        return frame(AnswerResponse::Cancelled(true));
+    if response.get("cancelled") == Some(&Value::Bool(true)) {
+        return (dialog.kind != DialogKind::Unsupported).then(|| cancel(wire_id));
     }
-    if dialog.secret || dialog.kind == DialogKind::Unsupported {
+    if dialog.secret {
         return None;
     }
-    if dialog.kind == DialogKind::Confirm
-        && let Some(Value::Bool(confirmed)) = response.get("confirmed")
-    {
-        return frame(AnswerResponse::Confirmed(*confirmed));
-    }
-    if dialog.kind == DialogKind::Form {
-        let data = response.get("data")?.as_object()?;
-        return data
-            .values()
-            .all(form_value)
-            .then(|| AnswerResponse::Data(data.clone()))
-            .and_then(frame);
-    }
-    let value = string(response.get("value"));
+    let id = || wire_id.to_owned();
     match dialog.kind {
-        DialogKind::Input | DialogKind::Editor => {
-            return frame(AnswerResponse::Value(value?.to_owned()));
+        DialogKind::Confirm => Some(ExtensionUiResponse::ConfirmUiResponse(ConfirmUiResponse {
+            confirmed: response.get("confirmed")?.as_bool()?,
+            id: id(),
+        })),
+        DialogKind::Form => {
+            let data = response.get("data")?.as_object()?;
+            data.values().all(form_value).then(|| {
+                ExtensionUiResponse::DataUiResponse(DataUiResponse {
+                    id: id(),
+                    data: data.clone(),
+                })
+            })
         }
-        DialogKind::Approval | DialogKind::Select => {
-            let value = value?;
-            if !dialog
-                .options
-                .as_ref()
-                .is_some_and(|options| options.iter().any(|o| o == value))
+        DialogKind::Ask => {
+            let answers = response.get("answers")?.as_array()?;
+            let questions = dialog.questions.as_ref()?;
+            if answers.len() != questions.len() {
+                return None;
+            }
+            let answers = questions
+                .iter()
+                .zip(answers)
+                .map(|(question, answer)| answer_item(question, answer))
+                .collect::<Option<_>>()?;
+            Some(ExtensionUiResponse::AnswersUiResponse(AnswersUiResponse {
+                id: id(),
+                answers,
+            }))
+        }
+        DialogKind::Input | DialogKind::Editor | DialogKind::Approval | DialogKind::Select => {
+            let value = string(response.get("value"))?;
+            if matches!(dialog.kind, DialogKind::Approval | DialogKind::Select)
+                && !dialog.options.as_ref()?.iter().any(|o| o == value)
             {
                 return None;
             }
@@ -773,21 +713,13 @@ pub(crate) fn answer_frame(dialog: &Dialog, answer: &Value) -> Option<AnswerFram
             {
                 return None;
             }
-            return frame(AnswerResponse::Value(value.to_owned()));
+            Some(ExtensionUiResponse::ValueUiResponse(ValueUiResponse {
+                id: id(),
+                value: value.to_owned(),
+            }))
         }
-        _ => {}
+        DialogKind::Unsupported => None,
     }
-    let answers = response.get("answers")?.as_array()?;
-    let questions = dialog.questions.as_ref()?;
-    if answers.len() != questions.len() {
-        return None;
-    }
-    let valid = questions
-        .iter()
-        .zip(answers)
-        .map(|(question, answer)| answer_item(question, answer))
-        .collect::<Option<_>>()?;
-    frame(AnswerResponse::Answers(valid))
 }
 
 /// A session's status (HOST req. 36).
@@ -801,45 +733,46 @@ pub(crate) enum Status {
     Unknown,
 }
 
-/// What the status is computed from.
-// Independent facts the status is computed from.
+impl Status {
+    pub(super) fn activity(goal: Option<&Goal>, idle: bool) -> Self {
+        if goal.is_some_and(|g| g.status == GoalStatus::Blocked) {
+            Self::Blocked
+        } else if idle {
+            Self::Idle
+        } else {
+            Self::Working
+        }
+    }
+}
+
+/// Fresh session observations, without copying model, path or transcript state.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Facts<'a> {
+pub(crate) struct Facts {
     /// The identity is bound.
     pub(crate) bound: bool,
     /// The last readback, when it is fresh.
-    pub(crate) state: Option<&'a ReadState>,
+    pub(crate) state: Option<Status>,
     pub(crate) fault: bool,
     /// Held: model mismatch or another reason the owner must clear.
     pub(crate) held: bool,
     pub(crate) stopping: bool,
     pub(crate) dialogs: bool,
-    /// The hub's own interrupt ended the turn, which only waited for background work: OMP never
-    /// resumes such a turn for that work, so its `isSettled` is not a running turn (HOST req. 62).
-    pub(crate) ended: bool,
 }
 
 /// Status precedence is error, blocked, unknown, idle, working (HOST req. 36); input is blocked on a
 /// dialog, fault, stopping, hold, no binding or no fresh readback (HOST req. 38).
-pub(crate) fn status(f: &Facts<'_>) -> (Status, bool) {
+pub(crate) fn status(f: Facts) -> (Status, bool) {
     let blocked_input =
         f.dialogs || f.fault || f.stopping || f.held || !f.bound || f.state.is_none();
     let status = if f.fault {
         Status::Error
-    } else if f.dialogs
-        || f.state
-            .is_some_and(|s| s.goal.status == GoalStatus::Blocked)
-    {
+    } else if f.dialogs || f.state == Some(Status::Blocked) {
         Status::Blocked
     } else if !f.bound || f.stopping {
         Status::Unknown
     } else {
-        match f.state {
-            None => Status::Unknown,
-            Some(state) if state.idle() || (f.ended && state.quiet()) => Status::Idle,
-            Some(_) => Status::Working,
-        }
+        f.state.unwrap_or(Status::Unknown)
     };
     (status, blocked_input)
 }
@@ -873,8 +806,8 @@ mod tests {
         dialog_of(frame).expect("dialog")
     }
 
-    fn sent(dialog: &Dialog, answer: &Value) -> Option<String> {
-        answer_frame(dialog, answer).map(|frame| serde_json::to_string(&frame).unwrap())
+    fn sent(dialog: &Dialog, answer: &Value) -> Option<Value> {
+        answer_frame(dialog, answer).map(|frame| serde_json::to_value(frame).unwrap())
     }
 
     #[test]
@@ -921,8 +854,8 @@ mod tests {
             None
         );
         assert_eq!(
-            sent(&approval, &json!({ "value": "Deny" })).as_deref(),
-            Some(r#"{"type":"extension_ui_response","id":"approval-1","value":"Deny"}"#)
+            sent(&approval, &json!({ "value": "Deny" })),
+            Some(json!({"type":"extension_ui_response","id":"approval-1","value":"Deny"}))
         );
         assert!(sent(&approval, &json!({ "value": "Approve Once" })).is_some());
         // Recognized wording that this dialog did not offer.
@@ -958,13 +891,13 @@ mod tests {
             assert_eq!(sent(&approval, &answer), None, "{answer}");
         }
         assert_eq!(
-            sent(&approval, &json!({ "cancelled": true })).as_deref(),
-            Some(r#"{"type":"extension_ui_response","id":"approval-1","cancelled":true}"#)
+            sent(&approval, &json!({ "cancelled": true })),
+            Some(json!({"type":"extension_ui_response","id":"approval-1","cancelled":true}))
         );
         let confirm = dialog(&json!({ "id": "c", "method": "confirm", "title": "Sure?" }));
         assert_eq!(
-            sent(&confirm, &json!({ "confirmed": false })).as_deref(),
-            Some(r#"{"type":"extension_ui_response","id":"c","confirmed":false}"#)
+            sent(&confirm, &json!({ "confirmed": false })),
+            Some(json!({"type":"extension_ui_response","id":"c","confirmed":false}))
         );
         assert_eq!(sent(&confirm, &json!({ "confirmed": "yes" })), None);
         assert_eq!(sent(&confirm, &json!({ "value": "yes" })), None);
@@ -991,8 +924,8 @@ mod tests {
             r#"{"id":"i","kind":"input"}"#
         );
         assert_eq!(
-            sent(&plain, &json!({ "value": "text" })).as_deref(),
-            Some(r#"{"type":"extension_ui_response","id":"i","value":"text"}"#)
+            sent(&plain, &json!({ "value": "text" })),
+            Some(json!({"type":"extension_ui_response","id":"i","value":"text"}))
         );
     }
 
@@ -1086,9 +1019,9 @@ mod tests {
             None
         );
         assert_eq!(
-            one(json!({ "id": "single", "selectedOptions": ["B"] })).as_deref(),
+            one(json!({ "id": "single", "selectedOptions": ["B"] })),
             Some(
-                r#"{"type":"extension_ui_response","id":"question-1","answers":[{"id":"single","selectedOptions":["B"]}]}"#
+                json!({"type":"extension_ui_response","id":"question-1","answers":[{"id":"single","selectedOptions":["B"]}]})
             )
         );
         assert_eq!(
@@ -1103,6 +1036,7 @@ mod tests {
             one(json!({ "id": "single", "selectedOptions": [], "customInput": "C" })).is_some()
         );
         assert_eq!(one(json!({ "id": "single", "selectedOptions": [] })), None);
+        assert_eq!(one(json!(["single", ["A"]])), None);
         assert_eq!(
             one(json!({ "id": "single", "selectedOptions": ["A"], "customInput": null })),
             None
@@ -1135,30 +1069,31 @@ mod tests {
                 { "type": "text", "text": "/only-literal" }, { "type": "text", "text": 1 },
             ] },
         });
+        let text = message_text(&assistant["message"]).unwrap();
         assert_eq!(
-            serde_json::to_string(&entry_of(&assistant).unwrap()).unwrap(),
+            serde_json::to_string(&ring_entry(EntryKind::Assistant, &text).unwrap()).unwrap(),
             r#"{"kind":"assistant","text":"[CATALY message]\n/only-literal"}"#
         );
-        let user = json!({ "type": "message_end", "message": { "role": "user", "content": [{ "type": "text", "text": "x" }] } });
-        assert_eq!(entry_of(&user), None);
-        let string_content =
-            json!({ "type": "message_end", "message": { "role": "assistant", "content": "x" } });
-        assert_eq!(entry_of(&string_content), None);
-        let output = entry_of(&json!({ "type": "command_output", "text": "done" })).unwrap();
+        let output = ring_entry(EntryKind::Output, "done").unwrap();
         assert_eq!(
             (output.kind, output.text.as_str()),
             (EntryKind::Output, "done")
         );
-        let notice = entry_of(
-            &json!({ "type": "extension_ui_request", "method": "notify", "message": "hi" }),
-        )
-        .unwrap();
-        assert_eq!(notice.kind, EntryKind::Notice);
+        let notice = |message: &str| {
+            ui_frame(&json!({
+                "type": "extension_ui_request", "method": "notify", "message": message
+            }))
+        };
+        assert_eq!(notice(" \n"), UiFrame::Ignore);
+        let tail = "x".repeat(ENTRY_UNITS - 2);
         assert_eq!(
-            entry_of(&json!({ "type": "command_output", "text": " \n" })),
-            None
+            notice(&format!("drop{tail}\u{1b}\n!")),
+            UiFrame::Notice(Entry {
+                kind: EntryKind::Notice,
+                text: format!("{tail}\n!")
+            })
         );
-        assert_eq!(entry_of(&json!({ "type": "agent_start" })), None);
+        assert_eq!(ring_entry(EntryKind::Output, " \n"), None);
         assert_eq!(last_units("abcdef", 3), "def");
     }
 
@@ -1209,9 +1144,6 @@ mod tests {
         assert!(state.foreground && !state.settled && !state.idle());
         assert_eq!(state.model.as_deref(), Some("fixture/initial"));
         assert_eq!(state.thinking.as_deref(), Some("low"));
-        let mut data = fixture_state(true);
-        data["usageLimit"] = json!({ "stage": "wrap_up", "extraUsage": true });
-        assert!(read_state(Some(&data)).unwrap().extra_usage);
         for key in ["sessionId", "sessionFile", "goal", "isSettled"] {
             let mut data = fixture_state(true);
             data.as_object_mut().unwrap().remove(key);
@@ -1306,17 +1238,16 @@ mod tests {
         budget.goal.status = GoalStatus::Blocked;
         let base = Facts {
             bound: true,
-            state: Some(&idle),
+            state: Some(idle.activity(false)),
             fault: false,
             held: false,
             stopping: false,
             dialogs: false,
-            ended: false,
         };
-        assert_eq!(status(&base), (Status::Idle, false));
+        assert_eq!(status(base), (Status::Idle, false));
         assert_eq!(
-            status(&Facts {
-                state: Some(&busy),
+            status(Facts {
+                state: Some(busy.activity(false)),
                 ..base
             }),
             (Status::Working, false)
@@ -1324,9 +1255,8 @@ mod tests {
         // A turn the hub itself interrupted that only waits for background work is idle: nothing
         // streams, nothing is queued, and OMP's not-settled is that work (HOST req. 62).
         assert_eq!(
-            status(&Facts {
-                state: Some(&busy),
-                ended: true,
+            status(Facts {
+                state: Some(busy.activity(true)),
                 ..base
             }),
             (Status::Working, false)
@@ -1334,22 +1264,21 @@ mod tests {
         let mut waiting = idle.clone();
         waiting.settled = false;
         assert_eq!(
-            status(&Facts {
-                state: Some(&waiting),
-                ended: true,
+            status(Facts {
+                state: Some(waiting.activity(true)),
                 ..base
             }),
             (Status::Idle, false)
         );
         assert_eq!(
-            status(&Facts {
-                state: Some(&budget),
+            status(Facts {
+                state: Some(budget.activity(false)),
                 ..base
             }),
             (Status::Blocked, false)
         );
         assert_eq!(
-            status(&Facts {
+            status(Facts {
                 dialogs: true,
                 fault: true,
                 ..base
@@ -1357,39 +1286,40 @@ mod tests {
             (Status::Error, true)
         );
         assert_eq!(
-            status(&Facts {
+            status(Facts {
                 dialogs: true,
                 ..base
             }),
             (Status::Blocked, true)
         );
         assert_eq!(
-            status(&Facts {
+            status(Facts {
                 stopping: true,
                 ..base
             }),
             (Status::Unknown, true)
         );
         assert_eq!(
-            status(&Facts {
+            status(Facts {
                 state: None,
                 ..base
             }),
             (Status::Unknown, true)
         );
-        assert_eq!(status(&Facts { held: true, ..base }), (Status::Idle, true));
+        assert_eq!(status(Facts { held: true, ..base }), (Status::Idle, true));
     }
 
     #[test]
-    fn spend_offers_are_recognised() {
+    fn cancellation_requires_an_owner_phrase() {
         let offer = dialog(&json!({
             "id": "s", "method": "select", "title": "Usage limit reached",
             "options": ["Redeem a saved reset", "Wait"],
         }));
-        assert!(spend_offer(&offer, &[]));
-        let plain = dialog(&fixture_approval());
-        assert!(!spend_offer(&plain, &[]));
-        assert!(spend_offer(&plain, &["fake write".to_string()]));
+        assert!(!offer.matches_owner_phrase(&[]));
+        assert!(!offer.matches_owner_phrase(&[String::new(), "buy credits".into()]));
+        assert!(offer.matches_owner_phrase(&["redeem a saved reset".into()]));
+        let approval = dialog(&fixture_approval());
+        assert!(approval.matches_owner_phrase(&["fake write".into()]));
     }
 
     /// Snapshots share the output ring while it is unchanged, and its entries always (#306). It

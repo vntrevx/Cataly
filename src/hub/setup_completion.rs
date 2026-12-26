@@ -98,6 +98,7 @@ impl Completion {
                 })
                 .await
                 .map_err(|e| e.to_string())?;
+            #[cfg(feature = "ops")]
             jobs.wake_ops_panel();
         }
         *committed = true;

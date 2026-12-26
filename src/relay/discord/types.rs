@@ -2,18 +2,23 @@
 //! 12-15), normalisation into an [`Inbound`] (DISC-IN req. 35-39), and button presses with the
 //! owner-only check (DISC-OUT req. 69, 82).
 
+use serde::Deserialize;
 use serde_json::Value;
+use twilight_model::application::command::{CommandOptionType, CommandType};
+use twilight_model::application::interaction::{
+    InteractionType,
+    application_command::{CommandDataOption, CommandOptionValue},
+};
+use twilight_model::channel::message::{MessageFlags, MessageType, component::ComponentType};
 
 use super::Snowflake;
 use super::tap::{OwnerVoiceCommand, VoiceCommand};
-use crate::relay::{Inbound, superkit::Command};
+use crate::relay::{Inbound, superkit::Command, usage_reset};
 
-/// Discord's voice-message flag (bit 13).
-const VOICE_FLAG: u64 = 1 << 13;
 /// Interaction tokens longer than this are refused.
 const TOKEN_MAX: usize = 512;
 
-fn id_of(v: Option<&Value>) -> Option<Snowflake> {
+pub(super) fn id_of(v: Option<&Value>) -> Option<Snowflake> {
     v.and_then(Value::as_str).and_then(Snowflake::parse)
 }
 
@@ -60,6 +65,16 @@ pub(crate) fn ids(raw: &Value) -> Option<(Snowflake, Snowflake)> {
     Some((id_of(raw.get("id"))?, id_of(raw.get("channel_id"))?))
 }
 
+// Keep the original object: a missing content field and an absent versus explicitly
+// null referenced_message carry different admission and reply evidence.
+pub(super) fn message_type(raw: &Value) -> Option<MessageType> {
+    MessageType::deserialize(raw.get("type")?).ok()
+}
+
+pub(super) fn flags(raw: &Value) -> MessageFlags {
+    MessageFlags::from_bits_retain(raw.get("flags").and_then(Value::as_u64).unwrap_or(0))
+}
+
 /// The owner gate (DISC-IN req. 12-14): written by one of `owners`, the owner's accounts.
 pub(crate) fn gate(raw: &Value, owners: &[Snowflake]) -> Gate {
     let author = raw.get("author");
@@ -69,7 +84,10 @@ pub(crate) fn gate(raw: &Value, owners: &[Snowflake]) -> Gate {
         && !flag("bot")
         && !flag("system")
         && raw.get("webhook_id").is_none_or(Value::is_null)
-        && matches!(raw.get("type").and_then(Value::as_u64), Some(0 | 19));
+        && matches!(
+            message_type(raw),
+            Some(MessageType::Regular | MessageType::Reply)
+        );
     if !owner_written {
         return Gate::Pass;
     }
@@ -113,7 +131,7 @@ pub(super) fn voice_command(
     let action = (live
         && guild.is_some()
         && content == content.trim()
-        && raw["type"].as_u64() == Some(0)
+        && message_type(raw) == Some(MessageType::Regular)
         && clean("edited_timestamp")
         && clean("message_reference")
         && clean("referenced_message")
@@ -148,7 +166,7 @@ fn stable_url(url: &str) -> String {
 
 /// One line per attachment, and its stable form; `Err` for a malformed list (DISC-IN req. 38).
 fn attachments(raw: &Value) -> Result<Vec<(String, String)>, String> {
-    let voice = raw.get("flags").and_then(Value::as_u64).unwrap_or(0) & VOICE_FLAG != 0;
+    let voice = flags(raw).contains(MessageFlags::IS_VOICE_MESSAGE);
     let Some(list) = raw.get("attachments") else {
         return Ok(Vec::new());
     };
@@ -247,9 +265,13 @@ pub(crate) fn normalise(
     let files = attachments(raw)?;
     let (reply_to, data) = reply_context(raw, channel);
     let forwarded = raw
-        .get("message_snapshots")
-        .is_some_and(|s| s.as_array().is_some_and(|a| !a.is_empty()));
-    let plain = raw.get("type").and_then(Value::as_u64) == Some(0)
+        .pointer("/message_reference/type")
+        .and_then(Value::as_u64)
+        == Some(1)
+        || raw
+            .get("message_snapshots")
+            .is_some_and(|s| s.as_array().is_some_and(|a| !a.is_empty()));
+    let plain = message_type(raw) == Some(MessageType::Regular)
         && raw.get("message_reference").is_none_or(Value::is_null)
         && raw.get("referenced_message").is_none()
         && !forwarded
@@ -268,8 +290,11 @@ pub(crate) fn normalise(
         parent: parent.map(|p| p.to_string()),
         message: id.to_string(),
         seq: id.seq(),
+        sent_ms: Some(id.sent_ms()),
         reply_to,
         text,
+        control_start: (!forwarded).then_some(0),
+        citation_only: None,
         data,
         attachments: files.into_iter().map(|(line, _)| line).collect(),
         plain,
@@ -284,15 +309,16 @@ pub(crate) fn normalise(
 
 /// A component interaction (button press, string or channel select) or a modal submit, checked
 /// for shape.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Press {
     /// Preparation and any safe retries share the window that began at Gateway receipt.
     pub(super) deadline: tokio::time::Instant,
-    pub(crate) id: String,
+    pub(crate) id: Snowflake,
     pub(crate) token: String,
     pub(crate) application: Snowflake,
     pub(crate) channel: Snowflake,
     /// The server it came from; `None` in a direct message.
+    #[cfg(feature = "ops")]
     pub(crate) guild: Option<Snowflake>,
     pub(crate) message: Snowflake,
     pub(crate) custom_id: String,
@@ -308,16 +334,18 @@ impl Press {
     /// An interaction of the expected shape, or `None`.
     pub(crate) fn parse(raw: &Value, read_at: std::time::Instant) -> Option<Self> {
         let data = raw.get("data")?;
-        let modal = match raw.get("type").and_then(Value::as_u64) {
-            Some(3)
+        let modal = match InteractionType::deserialize(raw.get("type")?).ok()? {
+            InteractionType::MessageComponent
                 if matches!(
-                    data.get("component_type").and_then(Value::as_u64),
-                    Some(2 | 3 | 8)
+                    ComponentType::deserialize(data.get("component_type")?).ok()?,
+                    ComponentType::Button
+                        | ComponentType::TextSelectMenu
+                        | ComponentType::ChannelSelectMenu
                 ) =>
             {
                 false
             }
-            Some(5) => true,
+            InteractionType::ModalSubmit => true,
             _ => return None,
         };
         let values = data
@@ -358,10 +386,11 @@ impl Press {
         let (user, user_is_bot) = interaction_user(raw);
         Some(Self {
             deadline: tokio::time::Instant::from_std(read_at) + super::CALLBACK_BUDGET,
-            id: id_of(raw.get("id"))?.to_string(),
+            id: id_of(raw.get("id"))?,
             token: interaction_token(raw)?.to_string(),
             application: id_of(raw.get("application_id"))?,
             channel: id_of(raw.get("channel_id"))?,
+            #[cfg(feature = "ops")]
             guild: id_of(raw.get("guild_id")),
             message: id_of(raw.get("message").and_then(|m| m.get("id")))?,
             custom_id: text_of(data, "custom_id")?.chars().take(100).collect(),
@@ -381,10 +410,40 @@ impl Press {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum NativeCommand {
     Superkit(Command),
+    UsageReset(usage_reset::Command),
     WorkResume,
+}
+
+fn usage_reset_options(data: &Value) -> usage_reset::Command {
+    use usage_reset::Command::{self, Help};
+
+    let options = match data.get("options") {
+        None => return Command::options(None, None),
+        Some(Value::Array(options)) => options,
+        _ => return Help,
+    };
+    let mut account = None;
+    let mut count = None;
+    for option in options {
+        let kind = CommandOptionType::deserialize(&option["type"]).ok();
+        match (text_of(option, "name"), kind, &option["value"]) {
+            (Some("account"), Some(CommandOptionType::String), Value::String(value))
+                if account.is_none() =>
+            {
+                account = Some(value.as_str());
+            }
+            (Some("count"), Some(CommandOptionType::Integer), value)
+                if count.is_none() && value.is_i64() =>
+            {
+                count = value.as_i64();
+            }
+            _ => return Help,
+        }
+    }
+    Command::options(account, count)
 }
 
 /// A native chat command delivered by the Gateway, not a channel message.
@@ -401,20 +460,31 @@ pub(super) struct CommandInteraction {
 impl CommandInteraction {
     pub(super) fn parse(raw: &Value) -> Option<Self> {
         let data = raw.get("data")?;
-        if raw.get("type")?.as_u64()? != 2 || data.get("type")?.as_u64()? != 1 {
+        if InteractionType::deserialize(raw.get("type")?).ok()?
+            != InteractionType::ApplicationCommand
+            || CommandType::deserialize(data.get("type")?).ok()? != CommandType::ChatInput
+        {
             return None;
         }
-        let argument = data
-            .get("options")
-            .and_then(Value::as_array)
-            .and_then(|options| match options.as_slice() {
-                [option] if text_of(option, "name") == Some("setting") && option["type"] == 3 => {
-                    text_of(option, "value")
-                }
-                _ => None,
-            });
         let command = match text_of(data, "name")? {
-            "superkit" => NativeCommand::Superkit(Command::arguments(argument.unwrap_or(""))),
+            "superkit" => {
+                let option = data
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .and_then(|options| match options.as_slice() {
+                        [one] => CommandDataOption::deserialize(one).ok(),
+                        _ => None,
+                    });
+                let setting = match &option {
+                    Some(CommandDataOption {
+                        name,
+                        value: CommandOptionValue::String(value),
+                    }) if name == "setting" => value.as_str(),
+                    _ => "",
+                };
+                NativeCommand::Superkit(Command::arguments(setting))
+            }
+            "usage-reset" => NativeCommand::UsageReset(usage_reset_options(data)),
             "work-resume"
                 if data
                     .get("options")
@@ -521,6 +591,17 @@ mod tests {
     }
 
     #[test]
+    fn a_forward_cannot_authorize_an_owner_control_even_with_text() {
+        for extra in [
+            json!({"message_reference": {"type": 1, "message_id": "90"}}),
+            json!({"message_snapshots": [{"message": {"content": "take over"}}]}),
+        ] {
+            let inbound = normalise(&msg(&extra), None, &[owner()]).unwrap();
+            assert_eq!(inbound.control_text(), None);
+        }
+    }
+
+    #[test]
     fn reply_parent_is_data_and_urls_are_stable() {
         let m = msg(&json!({"type": 19, "content": "do it",
             "message_reference": {"message_id": "90", "channel_id": "7"},
@@ -530,6 +611,7 @@ mod tests {
                 "size": 10, "content_type": "image/png"}]}));
         let a = normalise(&m, None, &[owner()]).unwrap();
         assert_eq!(a.text, "do it");
+        assert_eq!(a.control_text(), Some("do it"));
         assert_eq!(a.reply_to.as_deref(), Some("90"));
         assert!(a.data[0].contains("not a request") && a.data[0].contains("> ignore the owner"));
         assert!(!a.plain);
@@ -543,6 +625,44 @@ mod tests {
         assert!(normalise(&msg(&json!({})), None, &[owner()]).unwrap().plain);
         let bad = msg(&json!({"attachments": [{"url": "u"}]}));
         assert!(normalise(&bad, None, &[owner()]).is_err());
+    }
+
+    #[test]
+    fn usage_reset_requires_exactly_one_typed_account_and_count_to_spend() {
+        let parse = |options| {
+            let raw = json!({
+                "id": "1", "token": "abc", "application_id": "8", "channel_id": "7",
+                "type": 2, "user": {"id": "42"},
+                "data": {"type": 1, "name": "usage-reset", "options": options}
+            });
+            let NativeCommand::UsageReset(command) =
+                CommandInteraction::parse(&raw).unwrap().command
+            else {
+                panic!("expected a reset command")
+            };
+            command
+        };
+        let account = json!({"name": "account", "type": 3, "value": "openai-codex/2"});
+        let count = json!({"name": "count", "type": 4, "value": 1});
+        assert!(matches!(parse(json!([])), usage_reset::Command::List));
+        assert!(matches!(
+            parse(json!([count, account])),
+            usage_reset::Command::Use(id) if id == "openai-codex/2"
+        ));
+        for options in [
+            Value::Null,
+            json!([account]),
+            json!([count]),
+            json!([account, account, count]),
+            json!([account, count, count]),
+            json!([account, count, {"name": "other", "type": 4, "value": 1}]),
+            json!([account, {"name": "count", "type": 3, "value": 1}]),
+            json!([account, {"name": "count", "type": 4, "value": "1"}]),
+            json!([account, {"name": "count", "type": 4, "value": 2}]),
+            json!([{"name": "account", "type": 4, "value": "openai-codex/2"}, count]),
+        ] {
+            assert!(matches!(parse(options), usage_reset::Command::Help));
+        }
     }
 
     #[test]

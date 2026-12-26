@@ -7,6 +7,7 @@
 //! Each request is one POST to `<api_base>/v1/responses`, never repeated: a refused or uncertain
 //! request ends the delegation with a spoken failure.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,6 +22,8 @@ use crate::tools;
 
 /// Deadline of one backend request: within the session's stall rule.
 const STEP: Duration = Duration::from_secs(90);
+/// Bytes of recent turns indexed for delegation, always retaining the latest turn.
+const SAID_KEPT: usize = 12_000;
 /// Transcript characters the first request carries, newest kept.
 const TRANSCRIPT_MAX: usize = 6000;
 
@@ -37,34 +40,70 @@ pub(crate) struct StepDone {
     pub(crate) spend: Option<f64>,
 }
 
-/// The first request's input: the transcript, newest last, framed as data.
-pub(crate) fn first_input(said: &[(bool, String)]) -> Vec<Value> {
-    let mut lines: Vec<String> = said
-        .iter()
-        .map(|(owner, t)| {
-            let who = if *owner { "Owner" } else { "Assistant" };
-            format!("{who}: {}", t.trim())
-        })
-        .collect();
-    // Keep the newest lines within the budget; a newest line longer than the budget keeps its end.
-    let mut total = 0;
-    let mut keep = lines.len();
-    for (i, l) in lines.iter().enumerate().rev() {
-        total += l.chars().count() + 1;
-        if total > TRANSCRIPT_MAX {
-            break;
+/// Client delegation indexes the two existing summary buffers, without copying deltas.
+#[derive(Default)]
+pub(crate) struct Transcript {
+    /// Speaker (true for owner) and byte length of each turn, oldest first.
+    turns: VecDeque<(bool, usize)>,
+    bytes: usize,
+}
+
+impl Transcript {
+    pub(crate) fn heard(&mut self, owner: bool, delta: &str) {
+        if delta.is_empty() {
+            return;
         }
-        keep = i;
+        match self.turns.back_mut() {
+            Some((who, len)) if *who == owner => *len += delta.len(),
+            _ => self.turns.push_back((owner, delta.len())),
+        }
+        self.bytes += delta.len();
+        while self.bytes > SAID_KEPT && self.turns.len() > 1 {
+            if let Some((_, len)) = self.turns.pop_front() {
+                self.bytes -= len;
+            }
+        }
     }
-    if keep == lines.len()
-        && let Some(last) = lines.last_mut()
-    {
-        let skip = last.chars().count().saturating_sub(TRANSCRIPT_MAX);
-        *last = last.chars().skip(skip).collect();
-        keep -= 1;
+
+    /// Keep the newest whole lines within budget, or the tail of one oversized turn.
+    pub(crate) fn first_input<'a>(&self, mut owner: &'a str, mut model: &'a str) -> Vec<Value> {
+        let mut lines = Vec::new();
+        let mut remaining = TRANSCRIPT_MAX;
+        for &(is_owner, len) in self.turns.iter().rev() {
+            let said = if is_owner { &mut owner } else { &mut model };
+            let (before, turn) = said.split_at(said.len() - len);
+            *said = before;
+            let turn = turn.trim();
+            let label = if is_owner { "Owner: " } else { "Assistant: " };
+            let chars = turn.chars().rev().take(remaining).count();
+            let Some(left) = remaining.checked_sub(label.len() + chars + 1) else {
+                if lines.is_empty() {
+                    if let Some((start, _)) = turn.char_indices().rev().nth(TRANSCRIPT_MAX - 1) {
+                        return input(turn.split_at(start).1);
+                    }
+                    // The text fits but part of the ASCII speaker label may not.
+                    let skip = label.len() + chars - TRANSCRIPT_MAX;
+                    lines.push((label.split_at(skip).1, turn));
+                }
+                break;
+            };
+            remaining = left;
+            lines.push((label, turn));
+        }
+        let mut transcript = String::with_capacity(TRANSCRIPT_MAX - remaining);
+        for (label, turn) in lines.into_iter().rev() {
+            if !transcript.is_empty() {
+                transcript.push('\n');
+            }
+            transcript.push_str(label);
+            transcript.push_str(turn);
+        }
+        input(&transcript)
     }
-    let transcript = lines.split_off(keep).join("\n");
-    vec![json!({"role": "user", "content": text::client_delegation(&transcript)})]
+}
+
+fn input(transcript: &str) -> Vec<Value> {
+    vec![json!({"role": "user", "content": text::client_delegation(transcript)})]
 }
 
 /// One Responses request of the delegation.
@@ -231,10 +270,16 @@ mod tests {
 
     #[test]
     fn the_transcript_keeps_the_newest_lines() {
-        let said: Vec<(bool, String)> = (0..400)
-            .map(|i| (i % 2 == 0, format!("line {i} {}", "x".repeat(40))))
-            .collect();
-        let input = first_input(&said);
+        let mut said = Transcript::default();
+        let mut owner = String::new();
+        let mut model = String::new();
+        for i in 0..400 {
+            let delta = format!("line {i} {}", "x".repeat(40));
+            let speaker = if i % 2 == 0 { &mut owner } else { &mut model };
+            speaker.push_str(&delta);
+            said.heard(i % 2 == 0, &delta);
+        }
+        let input = said.first_input(&owner, &model);
         let content = input[0]["content"].as_str().unwrap();
         assert!(content.contains("line 399"));
         assert!(!content.contains("line 0 "));
@@ -244,11 +289,31 @@ mod tests {
     #[test]
     fn a_newest_turn_over_the_budget_keeps_its_end() {
         let long = format!("{} check the build", "x".repeat(TRANSCRIPT_MAX * 2));
-        let input = first_input(&[(false, "earlier".into()), (true, long)]);
+        let mut said = Transcript::default();
+        said.heard(false, "earlier");
+        said.heard(true, &long);
+        let input = said.first_input(&long, "earlier");
         let content = input[0]["content"].as_str().unwrap();
         assert!(content.ends_with("check the build"), "{}", &content[..80]);
         assert!(!content.contains("earlier"));
         assert!(content.len() < TRANSCRIPT_MAX + 1000);
+    }
+
+    #[test]
+    fn delegation_reassembles_utf8_deltas_after_eviction() {
+        let mut said = Transcript::default();
+        let old = "é".repeat(SAID_KEPT / 2);
+        said.heard(true, &old);
+        for (owner, delta) in [(false, "안"), (false, "녕"), (true, "go"), (false, "ok")] {
+            said.heard(owner, delta);
+        }
+        let input = said.first_input(&format!("{old}go"), "안녕ok");
+        assert!(
+            input[0]["content"]
+                .as_str()
+                .unwrap()
+                .ends_with("Transcript:\nAssistant: 안녕\nOwner: go\nAssistant: ok")
+        );
     }
 
     #[test]

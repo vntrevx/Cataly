@@ -347,7 +347,7 @@ event_kinds! {
         SpendOffer,
         "session.spend_offer",
         &["role", "dialog", "count"],
-        "{role} session: spend offer cancelled ({count} in 10 minutes): {dialog}",
+        "{role} session: dialog cancelled by your spend_phrases setting",
     ),
     (
         ModelFallback,
@@ -365,7 +365,7 @@ event_kinds! {
         QuotaBlocked,
         "session.quota_blocked",
         &["role", "message"],
-        "{role} session is quota-blocked, no fallback left: {message}",
+        "{role} session paused at its usage limit: {message}",
     ),
     /// Cataly's chat reached OMP's cost cap; told to the owner directly, as the chat cannot
     /// answer. Once until a model answer comes after it or the chat starts again.

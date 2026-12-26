@@ -1,6 +1,7 @@
 //! The ops room against a Discord stand-in that records every create, edit and pin.
 
 use super::*;
+use crate::jobs::ops::status::People;
 use crate::store::tests::open_temp;
 
 #[derive(Default)]
@@ -1138,7 +1139,7 @@ fn the_live_omp_usage_renders_named_providers_and_green() {
     let mut p = render::tests::sample();
     p.limits = Some(limits);
     p.people = People {
-        lead: render::LeadState::Idle,
+        lead: crate::jobs::ops::status::LeadState::Idle,
         model: Some("anthropic/claude-opus-5-5".into()),
         fallback: None,
         running: 0,

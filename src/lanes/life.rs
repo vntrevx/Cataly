@@ -7,18 +7,22 @@ use std::time::Duration;
 use super::Lanes;
 use super::proof::{Standing, owner_items};
 use super::record::{Intent, Record, State, Watch};
+use crate::host::continuation::Continuation;
 use crate::host::dialogs::GoalStatus;
 use crate::host::inbox::LEAD;
-use crate::host::{Control, Runtime, SessionEvent, Snapshot, Status};
+use crate::host::{Control, Role, Runtime, SessionEvent, Snapshot, Status};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::store::host::InboxRow;
 use crate::store::lanes::Revision;
+use crate::store::lead::OwnerAdmission;
 use crate::sys::now_ms;
 
 /// How often a lane's unconfirmed batch is checked against its session file.
 const CONFIRM_BEAT: Duration = Duration::from_secs(5);
 /// The alert when a held lane starts a turn by itself.
 const HELD_ACTIVE: &str = "a held work session started a turn; it stays held until you continue it";
+const CLOSE_BUSY: &str =
+    "not closed: messages are undelivered or the work session is busy; try again";
 
 /// Goal states that count as stopped for a hold (LANE req. 44).
 const STOPPED: [GoalStatus; 4] = [
@@ -144,12 +148,21 @@ pub(super) async fn goal_to<S: Control>(
     op: &str,
     ok: &[GoalStatus],
 ) -> Result<GoalStatus, String> {
+    settle_goal(session, op, ok, GOAL_SETTLE).await
+}
+
+async fn settle_goal<S: Control>(
+    session: &S,
+    op: &str,
+    ok: &[GoalStatus],
+    window: Duration,
+) -> Result<GoalStatus, String> {
     let from = match op {
         "pause" => Some(GoalStatus::Active),
         "resume" => Some(GoalStatus::Paused),
         _ => None,
     };
-    let until = tokio::time::Instant::now() + GOAL_SETTLE;
+    let until = tokio::time::Instant::now() + window;
     loop {
         let (goal, refused) = match session.goal(op, None).await {
             Ok(g) => (g, None),
@@ -188,18 +201,29 @@ pub(super) async fn goal_to<S: Control>(
     }
 }
 
-/// Whether a message is one a waiting lane waits for: the owner's, or the lead's own (`lane.send`,
-/// an objection). Hub notices and reminders carry an identity and resume nothing (OPC-34).
+/// An incoming answer can signal the watcher. A scheduled continuation still
+/// needs its exact conversation and run checked under the lane turn before resume.
 pub(super) fn is_answer(sender: &str, urgent: bool, owner: bool, identity: Option<&str>) -> bool {
     owner
         || (urgent
             && (sender == LEAD || crate::host::inbox::sender_workflow(sender).is_some())
             && identity.is_none())
+        || (urgent
+            && sender == crate::host::inbox::HUB_SENDER
+            && identity.and_then(Continuation::binding).is_some())
 }
 
 /// A pending inbox row that [`is_answer`].
-pub(super) fn answers(row: &InboxRow) -> bool {
-    row.state == "pending" && is_answer(&row.sender, row.urgent, row.owner, row.identity.as_deref())
+pub(super) fn answers(row: &InboxRow, rec: &Record, snap: &Snapshot) -> bool {
+    row.state == "pending"
+        && is_answer(&row.sender, row.urgent, row.owner, row.identity.as_deref())
+        && row
+            .identity
+            .as_deref()
+            .and_then(Continuation::binding)
+            .is_none_or(|binding| {
+                !snap.input_blocked && Continuation::matches_notice(binding, snap, Some(rec))
+            })
 }
 
 impl<R: Runtime> Lanes<R> {
@@ -318,7 +342,7 @@ impl<R: Runtime> Lanes<R> {
 
     /// A headless lane's unheld pause is its own; owner pauses through the hub are recorded
     /// holds. Tern has no pause provenance, so its terminal pauses require explicit resume.
-    /// Only an owner/lead answer resumes an eligible goal, never a notice or reminder.
+    /// Only an owner/lead answer or the owner's bound reset continuation may resume it.
     /// `locked` means the caller holds the lane's turn.
     pub(super) async fn resume_for_answer(
         &self,
@@ -334,14 +358,7 @@ impl<R: Runtime> Lanes<R> {
                 .as_ref()
                 .is_some_and(|g| g.status == GoalStatus::Paused)
         };
-        if !paused()
-            || (!incoming
-                && !self
-                    .mailbox(key)
-                    .list()
-                    .await
-                    .is_ok_and(|rows| rows.iter().any(|(_, row)| answers(row))))
-        {
+        if !paused() {
             return;
         }
         // The turn keeps a hold from landing between the state read and the resume.
@@ -358,13 +375,35 @@ impl<R: Runtime> Lanes<R> {
         };
         if !matches!(rec.state, State::Running | State::Rejected | State::Claimed)
             || rec.intent.is_some()
+            || rec.model_request.is_some()
             || rec.pending_reopen.is_some()
             || rec.runtime != crate::config::session::RuntimeKind::Headless
             || !paused()
+            || (!incoming
+                && !self.mailbox(key).list().await.is_ok_and(|rows| {
+                    let snap = session.snapshot();
+                    rows.iter().any(|(_, row)| answers(row, &rec, &snap))
+                }))
         {
             return;
         }
-        match goal_to(session, "resume", &GOING).await {
+        // Once the restoration window ran out, a later pass gets one read-backed
+        // attempt, not another burst of mutations or repeated warnings.
+        let window = if rec.watch.held_back.is_some() {
+            // The last operation's readback may itself have failed. Never
+            // reissue it on the strength of the old paused snapshot alone.
+            if !session
+                .goal("get", None)
+                .await
+                .is_ok_and(|goal| goal.status == GoalStatus::Paused)
+            {
+                return;
+            }
+            Duration::ZERO
+        } else {
+            GOAL_SETTLE
+        };
+        match settle_goal(session, "resume", &GOING, window).await {
             Ok(_) => {
                 self.alert(
                     key,
@@ -375,12 +414,13 @@ impl<R: Runtime> Lanes<R> {
                 )
                 .await;
             }
-            Err(e) => {
+            Err(e) if !window.is_zero() => {
                 crate::log::warn(
                     "the lane's own paused goal was not resumed",
                     &[("lane", &key), ("error", &e)],
                 );
             }
+            Err(_) => {}
         }
     }
 
@@ -392,10 +432,29 @@ impl<R: Runtime> Lanes<R> {
         run: Option<&str>,
         reason: &str,
     ) -> Result<String, String> {
+        self.stop_run(key, run, reason, None).await
+    }
+
+    pub(super) async fn stop_run(
+        &self,
+        key: &str,
+        run: Option<&str>,
+        reason: &str,
+        owner: Option<&crate::hub::owner::Word>,
+    ) -> Result<String, String> {
         let (before, _) = self.load(key).await?;
         if run.is_some_and(|run| run != before.run_id) {
             return Err("this button belongs to an earlier run".into());
         }
+        // A replay must not cancel a later start. Spend the instruction only with the
+        // stop intent, after the turn and run checks, in the same store transaction.
+        let admission = if let Some(word) = owner {
+            let op = format!("work.stop:{key}");
+            crate::hub::owner::preflight(&self.env.store, word, &op).await?;
+            Some(word.admission(&op))
+        } else {
+            None
+        };
         self.starts.cancel(key, Some(&before.run_id));
         self.starts.wait(Some(key)).await;
         let _turn = self.turn(key).await?;
@@ -420,13 +479,18 @@ impl<R: Runtime> Lanes<R> {
             step: "intent".into(),
             receipt: vec![format!("reason: {reason}"), "worktrees kept".into()],
             quiescence: crate::host::startup::Cleanup::Unknown,
-            lesson: None,
         });
         rec.prev = Some(rec.state);
         rec.state = State::Held;
         rec.pending_reopen = None;
+        rec.clear_model_choices();
         let rev = self
-            .save(&rec, Some(rev), Some(format!("stop requested: {reason}")))
+            .save_record(
+                &rec,
+                Some(rev),
+                Some(format!("stop requested: {reason}")),
+                admission,
+            )
             .await?;
         self.finish_close(rec, rev).await
     }
@@ -448,10 +512,35 @@ impl<R: Runtime> Lanes<R> {
         note: &str,
         owner: Option<crate::hub::owner::Word>,
     ) -> Result<String, String> {
-        self.starts.cancel(key, None);
-        self.starts.wait(Some(key)).await;
+        let authorized = if let Some(word) = owner {
+            let (before, _) = self.load(key).await?;
+            let op = format!("lane.close:{key}");
+            // A recorded intent needs only replay. A new override, like stop, can interrupt
+            // only its own run and spends the instruction with the durable intent.
+            if before.intent.is_none() {
+                crate::hub::owner::preflight(&self.env.store, &word, &op).await?;
+                self.starts.cancel(key, Some(&before.run_id));
+            }
+            self.starts.wait(Some(key)).await;
+            Some((before.run_id, word.admission(&op), word))
+        } else {
+            // A new writer has nothing to close before binding. Once visible, let
+            // startup finish publishing it rather than rejecting a live session.
+            if self.starts.in_progress(Some(key)) {
+                if !self.live_map().contains_key(key) {
+                    return Err(CLOSE_BUSY.into());
+                }
+                self.starts.wait(Some(key)).await;
+            }
+            None
+        };
         let _turn = self.turn(key).await?;
-        let (rec, rev) = self.load(key).await?;
+        let (mut rec, rev) = self.load(key).await?;
+        if let Some((run, _, _)) = &authorized
+            && *run != rec.run_id
+        {
+            return Err("the requested run has already been reopened".into());
+        }
         if rec.intent.is_some() {
             return self.finish_close(rec, rev).await;
         }
@@ -459,7 +548,7 @@ impl<R: Runtime> Lanes<R> {
         // before this retry gets the turn. Reopen clears the outcome and receipt.
         if rec.state == State::Closed
             && rec.empty_workspace.is_some()
-            && owner.is_none()
+            && authorized.is_none()
             && let Some(outcome) = rec.outcome.as_deref()
         {
             return Ok(super::preservation::close_answer(outcome, &rec.receipt));
@@ -473,27 +562,33 @@ impl<R: Runtime> Lanes<R> {
                 rec.state.name()
             ));
         }
-        if let Some(word) = owner {
-            crate::hub::owner::once(&self.env.store, &word, &format!("lane.close:{key}")).await?;
+        if let Some((_, admission, word)) = authorized {
             let note = format!("{note}; owner {}: {}", word.tag(), word.text);
-            return self
-                .commit_close(
-                    rec,
-                    rev,
-                    &note,
-                    vec![
-                        "closed on the owner's word; unsent work and completion checks waived"
-                            .into(),
-                    ],
-                )
-                .await;
+            let receipt = if rec.checks.is_empty() {
+                "closed on the owner's word"
+            } else {
+                "closed on the owner's word; completion checks waived"
+            };
+            let rev = self
+                .begin_close(&mut rec, rev, &note, vec![receipt.into()], Some(admission))
+                .await?;
+            return self.finish_close(rec, rev).await;
         }
+        let receipt = self.completion_receipt(&rec).await?;
+        let gate = self.inboxes.gate(key);
+        let writer = self.close_guard(&rec, &gate).await.ok_or(CLOSE_BUSY)?;
+        self.commit_close(rec, rev, note, receipt, Some(writer))
+            .await
+    }
+
+    async fn completion_receipt(&self, rec: &Record) -> Result<Vec<String>, String> {
         // A submission's proof stands once recorded: its checks are not run again, since one that
         // passed may not pass after the work went on (a merged pull request, a deploy).
+        let fresh;
         let results = match rec.standing() {
             Standing::Owner(results) => {
                 return Err(format!(
-                    "not closed: the checks passed and the owner's confirmation is pending ({}); \
+                    "not closed: the owner's confirmation is pending ({}); \
                      he confirms on the proof card in the work session's thread, or close on his \
                      message",
                     owner_items(results)
@@ -507,43 +602,82 @@ impl<R: Runtime> Lanes<R> {
                 );
             }
             Standing::Ready(results) => {
-                let mut results = results.to_vec();
-                results.extend(self.unsent_items(&rec).await);
+                self.verify_empty_workspace(rec).await.map_err(|why| {
+                    format!("not closed: empty workspace identity not verified: {why}")
+                })?;
                 results
             }
-            Standing::Open => self.proof_results(&rec).await,
+            Standing::Open => {
+                // Identity and owner requirements can rule out a close even while busy.
+                // Only run commands when idle, then check again for input during proof.
+                fresh = if let Err(failure) = self.workspace_proof(rec).await {
+                    vec![failure]
+                } else if !rec.checks.is_empty() && !self.ready_to_close(rec).await {
+                    let owners: Vec<_> = rec
+                        .checks
+                        .iter()
+                        .filter_map(super::checks::owner_requirement)
+                        .collect();
+                    if owners.is_empty() {
+                        return Err(CLOSE_BUSY.into());
+                    }
+                    owners
+                } else {
+                    self.read_checks(rec).await
+                };
+                &fresh
+            }
         };
         if results.iter().any(|item| !item.pass && !item.owner) {
             return Err(format!(
                 "not closed: {}",
-                super::proof::lines(&results).join("; ")
+                super::proof::lines(results).join("; ")
             ));
         }
         if results.iter().any(|item| !item.pass) {
             return Err(format!(
                 "not closed: the owner confirms this work ({}); submit it for his confirmation, \
                  or close on his message",
-                owner_items(&results)
+                owner_items(results)
             ));
         }
-        if !self.ready_to_close(&rec).await {
-            return Err(
-                "not closed: messages are undelivered or the work session is busy; try again"
-                    .into(),
-            );
-        }
-        self.commit_close(rec, rev, note, super::proof::lines(&results))
-            .await
+        Ok(super::proof::lines(results))
     }
 
-    /// Records the close intent before stopping the session or touching its worktrees.
+    /// A thread hand-off need not take the lane turn. Hold its inbox writer from the last
+    /// readiness check through the close intent, never across proof or process shutdown.
+    pub(super) async fn close_guard<'a>(
+        &self,
+        rec: &Record,
+        gate: &'a super::InboxGate,
+    ) -> Option<tokio::sync::MutexGuard<'a, bool>> {
+        let writer = gate.writer.lock().await;
+        self.ready_to_close(rec).await.then_some(writer)
+    }
+
+    /// Only retirement of an unused desk bypasses `close_guard` without the owner's word.
     pub(super) async fn commit_close(
         &self,
         mut rec: Record,
         rev: Revision,
         note: &str,
         lines: Vec<String>,
+        writer: Option<tokio::sync::MutexGuard<'_, bool>>,
     ) -> Result<String, String> {
+        let rev = self.begin_close(&mut rec, rev, note, lines, None).await?;
+        drop(writer);
+        self.finish_close(rec, rev).await
+    }
+
+    /// Records the close intent before stopping the session or touching its worktrees.
+    async fn begin_close(
+        &self,
+        rec: &mut Record,
+        rev: Revision,
+        note: &str,
+        lines: Vec<String>,
+        owner: Option<OwnerAdmission>,
+    ) -> Result<Revision, String> {
         if let Some(s) = self.session(&rec.key)
             && s.snapshot().session_id != rec.session_id
         {
@@ -556,15 +690,12 @@ impl<R: Runtime> Lanes<R> {
             checks: lines.clone(),
             step: "intent".into(),
             receipt: lines,
-            lesson: None,
             quiescence: crate::host::startup::Cleanup::Unknown,
         });
         rec.prev = Some(rec.state);
         rec.state = State::Closing;
-        let rev = self
-            .save(&rec, Some(rev), Some(format!("close intent: {note}")))
-            .await?;
-        self.finish_close(rec, rev).await
+        self.save_record(rec, Some(rev), Some(format!("close intent: {note}")), owner)
+            .await
     }
 
     /// Stops the writer before the close journal can advance to file preservation.
@@ -700,6 +831,7 @@ impl<R: Runtime> Lanes<R> {
             }
         }
         rec.state = State::Closed;
+        rec.clear_model_choices();
         rec.outcome = Some(intent.outcome.clone());
         rec.closed_ms = Some(now_ms());
         rec.receipt = intent.receipt.clone();
@@ -733,6 +865,9 @@ impl<R: Runtime> Lanes<R> {
             },
         )
         .await?;
+        self.starts.unschedule(&rec.key);
+        // A different recovery may be waiting for the slot this run released.
+        self.nudge.notify_one();
         self.env.event_stream.wake_after_commit();
         self.spend
             .lock()
@@ -773,24 +908,56 @@ impl<R: Runtime> Lanes<R> {
     /// message and on a beat while a written batch is unconfirmed, oversight wakes, and the lane's
     /// last words not covered by a report go to its thread ([`Lanes::turn_words`]).
     #[allow(clippy::too_many_lines)]
-    pub(super) async fn watch(self: Arc<Self>, key: String, session: Arc<R::Session>) {
-        let mut events = session.subscribe();
+    pub(super) async fn watch(
+        self: Arc<Self>,
+        key: String,
+        session: Arc<R::Session>,
+        mut events: tokio::sync::broadcast::Receiver<(u64, SessionEvent)>,
+        inbox: Arc<super::InboxGate>,
+    ) {
         // An accepted write need not produce a session event. Its inbox wakes this lane's
         // confirmation beat even after an empty beat stopped it. The first beat covers writes
         // made before this watch began; later wakes never postpone a check already due.
-        let inbox = self.inboxes.gate(&key);
         let mut beat = std::pin::pin!(tokio::time::sleep(CONFIRM_BEAT));
         let mut armed = true;
+        let mut retry_after = None;
+        let mut states = session.states();
         let mut rechecks = crate::host::inbox::Rechecks::default();
         let mut spoken = Spoken::new(now_ms());
         loop {
             let got = tokio::select! {
-                got = events.recv() => Some(got),
+                got = events.recv() => match got {
+                    // Just enqueue the owner's notice; don't rearm the lane's inbox beat.
+                    Ok((_, SessionEvent::SpendOffer)) => {
+                        self.emit(crate::host::lead::spend_offer(Role::Lane, &key));
+                        continue;
+                    }
+                    other => Some(other),
+                },
                 () = inbox.sent.notified() => None,
+                () = inbox.paused_answer.notified() => {
+                    if retry_after.is_none_or(|due| tokio::time::Instant::now() >= due)
+                        || session.snapshot().takes_input()
+                    {
+                        retry_after = self.flush_answer(&key, &session).await;
+                    }
+                    continue;
+                }
+                // A terminal resume publishes state, not necessarily a turn or any
+                // numbered event. The current value also covers an update mid-flush.
+                true = async { states.wait_for(|s| s.takes_input()).await.is_ok() },
+                    if retry_after.is_some() => {
+                    retry_after = None;
+                    inbox.paused_answer.notify_one();
+                    continue;
+                }
                 () = &mut beat, if armed => {
-                    armed = self.mailbox(&key).unconfirmed().await;
-                    if armed {
+                    let changed = self.drive_model(&key, &session, &inbox, false).await;
+                    armed = *inbox.writer.lock().await || self.mailbox(&key).unconfirmed().await;
+                    if changed || armed {
                         self.flush_inbox(&key, &session, false).await;
+                    }
+                    if armed {
                         beat.as_mut().reset(tokio::time::Instant::now() + CONFIRM_BEAT);
                     }
                     continue;
@@ -810,7 +977,12 @@ impl<R: Runtime> Lanes<R> {
             }
             let event = match got {
                 Some(Ok((_, e))) => e,
-                None | Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                None | Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {
+                    if self.drive_model(&key, &session, &inbox, false).await {
+                        self.flush_inbox(&key, &session, false).await;
+                    }
+                    continue;
+                }
                 Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) => return,
             };
             rechecks.follow(&event);
@@ -842,6 +1014,7 @@ impl<R: Runtime> Lanes<R> {
                 | SessionEvent::Settled { .. } => {
                     let idle = idle_after_readback(&*session).await;
                     if idle {
+                        self.drive_model(&key, &session, &inbox, false).await;
                         self.keep_if(&key, |r| {
                             std::mem::replace(&mut r.watch.active_noticed, false)
                         })
@@ -877,6 +1050,7 @@ impl<R: Runtime> Lanes<R> {
                         false,
                     )
                     .await;
+                    self.drive_model(&key, &session, &inbox, false).await;
                     self.flush_inbox(&key, &session, false).await;
                 }
                 SessionEvent::Stopped { record } => {
@@ -889,9 +1063,9 @@ impl<R: Runtime> Lanes<R> {
     }
 
     async fn lost(&self, key: &str, session: &Arc<R::Session>, stopped: &crate::host::StopRecord) {
-        let Ok(_turn) = self.turn(key).await else {
-            return;
-        };
+        // Unlike a caller, the watch gets only one exit. Keep its place behind even
+        // a long proof, then recheck the intent and the exact binding under the turn.
+        let _turn = self.wait_turn(key).await;
         let Ok((mut rec, rev)) = self.load(key).await else {
             return;
         };
@@ -914,9 +1088,21 @@ impl<R: Runtime> Lanes<R> {
         );
         rec.lost = Some(why.clone());
         rec.startup_cleanup = Some(stopped.cleanup);
-        let _ = self
+        let saved = self
             .save(&rec, Some(rev), Some(format!("lost: {why}")))
             .await;
+        if saved.is_ok()
+            && stopped.how == "exited"
+            && stopped.cleanup == crate::host::startup::Cleanup::LocalReaped
+            && rec.worker.is_none()
+            && rec.runtime == crate::config::session::RuntimeKind::Headless
+            && matches!(rec.state, State::Running | State::Rejected | State::Claimed)
+        {
+            self.starts
+                .schedule(key, rec.run_id, Some(Duration::from_secs(5)));
+            self.nudge.notify_one();
+            return;
+        }
         self.emit(
             Emit::new(EventKind::WorkEnded, Severity::Warning, true, key)
                 .with("lane", key)
@@ -952,6 +1138,183 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn an_exit_during_binding_reaches_the_lane_even_if_the_watcher_starts_late() {
+        use crate::host::startup::{Cleanup, StartupStage};
+        use crate::host::testing::{Fake, spec};
+
+        let (store, _writer, dir) = crate::store::tests::open_temp("lane-exit-at-binding");
+        let (lanes, rec) = super::super::tests::registration_lane(store, &dir).await;
+        let fake = Fake::start();
+        let (session, _) = fake.bind(spec("handle", None)).await.unwrap();
+        let events = session.binding_events().unwrap();
+        lanes
+            .live_map()
+            .insert(rec.key.clone(), Arc::clone(&session));
+        let mut states = session.states();
+        fake.exit();
+        let limit = Duration::from_secs(5);
+        tokio::time::timeout(limit, states.wait_for(|s| s.stop.is_some()))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // A new binding must reject the dead child, but the existing one must see its exit.
+        assert!(matches!(
+            session.binding_events(),
+            Err(crate::host::StartError::Startup {
+                stage: StartupStage::Binding,
+                cleanup: Cleanup::LocalReaped,
+                ..
+            })
+        ));
+        // A proof owns the turn longer than an action can wait. The one exit must
+        // still schedule recovery once that proof gives up the turn.
+        let held = lanes.turn(&rec.key).await.unwrap();
+        let mut watch = std::pin::pin!(Arc::clone(&lanes).watch(
+            rec.key.clone(),
+            session,
+            events,
+            lanes.inboxes.gate(&rec.key),
+        ));
+        tokio::time::pause();
+        assert!(
+            tokio::time::timeout(super::super::TURN_WAIT * 2, &mut watch)
+                .await
+                .is_err()
+        );
+        tokio::time::resume();
+        drop(held);
+        tokio::time::timeout(limit, watch).await.unwrap();
+        let (lost, _) = lanes.load(&rec.key).await.unwrap();
+        assert!(lanes.starts.scheduled(&rec.key, &rec.run_id));
+        assert_eq!(lost.run_id, rec.run_id);
+        assert_eq!(lost.startup_cleanup, Some(Cleanup::LocalReaped));
+        assert!(lost.lost.unwrap().starts_with("exited"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_stop_leaves_the_instruction_for_retry_but_not_for_another_start() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("lane-stop-retry");
+        let (lanes, rec) = super::super::tests::registration_lane(store, &dir).await;
+        let word = crate::hub::owner::Word {
+            relay: "discord".into(),
+            room: "1".into(),
+            message: "2".into(),
+            text: "stop this work".into(),
+            admitted_ms: now_ms(),
+        };
+        let stop = || lanes.stop_run(&rec.key, None, "owner requested stop", Some(&word));
+        let held = lanes.turn(&rec.key).await.unwrap();
+        assert!(stop().await.unwrap_err().contains("busy"));
+        drop(held);
+        tokio::time::resume();
+        assert_eq!(stop().await.unwrap(), "closed parked");
+
+        let (_starting, cancel) = lanes.starts.enter(&rec.key, &rec.run_id).unwrap();
+        let replay = tokio::time::timeout(Duration::from_secs(5), stop())
+            .await
+            .unwrap();
+        assert!(replay.unwrap_err().contains("once per owner message"));
+        assert!(!*cancel.borrow());
+    }
+
+    #[tokio::test]
+    async fn a_close_override_interrupts_only_its_run_and_spends_only_on_commit() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("lane-close-retry");
+        let (lanes, rec) = super::super::tests::registration_lane(store, &dir).await;
+        let word = crate::hub::owner::Word {
+            relay: "discord".into(),
+            room: "1".into(),
+            message: "2".into(),
+            text: "close this work".into(),
+            admitted_ms: now_ms(),
+        };
+        let close = || lanes.close(&rec.key, "done", Some(word.clone()));
+        let (starting, mut cancel) = lanes.starts.enter(&rec.key, &rec.run_id).unwrap();
+        let mut first = std::pin::pin!(close());
+        tokio::select! {
+            result = &mut first => panic!("closed before startup settled: {result:?}"),
+            changed = cancel.changed() => changed.unwrap(),
+            () = tokio::time::sleep(Duration::from_secs(5)) => panic!("startup not interrupted"),
+        }
+        assert!(*cancel.borrow());
+        // A reopen won the turn before the override. Its run needs a new close request.
+        let (mut next, rev) = lanes.load(&rec.key).await.unwrap();
+        next.run_id = "next".into();
+        lanes.save(&next, Some(rev), None).await.unwrap();
+        drop(starting);
+        assert!(first.await.unwrap_err().contains("already been reopened"));
+        assert_eq!(lanes.load(&rec.key).await.unwrap().0.state, State::Running);
+        assert_eq!(close().await.unwrap(), "closed completed");
+
+        let (_, rev) = lanes.load(&rec.key).await.unwrap();
+        next.run_id = "later".into();
+        lanes.save(&next, Some(rev), None).await.unwrap();
+        let (_starting, cancel) = lanes.starts.enter(&rec.key, &next.run_id).unwrap();
+        let replay = tokio::time::timeout(Duration::from_secs(5), close())
+            .await
+            .unwrap();
+        assert!(replay.unwrap_err().contains("once per owner message"));
+        assert!(!*cancel.borrow());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn input_accepted_during_proof_prevents_close_and_another_check() {
+        use crate::host::inbox::Message;
+        use crate::host::testing::{Fake, spec};
+
+        let (store, _writer, dir) = crate::store::tests::open_temp("lane-proof-input");
+        let (lanes, mut rec) = super::super::tests::registration_lane(store, &dir).await;
+        let fake = Fake::start();
+        let (session, _) = fake.bind(spec("handle", None)).await.unwrap();
+        rec.session_id = Some(fake.session_id());
+        let command = "echo checked >> proof; until test -f release; do sleep 0.01; done";
+        rec.checks = crate::lanes::checks::parse(&serde_json::json!([
+            {"kind": "command", "argv": ["sh", "-c", command], "timeout": 5}
+        ]))
+        .unwrap();
+        let (_, rev) = lanes.load(&rec.key).await.unwrap();
+        lanes.save(&rec, Some(rev), None).await.unwrap();
+        lanes.live_map().insert(rec.key.clone(), session);
+
+        let proof = dir.join("proof");
+        let close = || lanes.close(&rec.key, "done", None);
+        let mut first = std::pin::pin!(close());
+        while !proof.exists() {
+            tokio::select! {
+                result = &mut first => panic!("close before proof: {result:?}"),
+                () = tokio::time::sleep(Duration::from_millis(10)) => {}
+            }
+        }
+        lanes
+            .mailbox(&rec.key)
+            .admit(&Message {
+                sender: LEAD.into(),
+                text: "check one more thing".into(),
+                urgent: true,
+                owner: false,
+                identity: None,
+                request_id: None,
+            })
+            .await
+            .unwrap();
+        std::fs::write(dir.join("release"), "").unwrap();
+        assert!(first.await.unwrap_err().contains("undelivered"));
+        assert!(close().await.unwrap_err().contains("undelivered"));
+
+        let (mut pending, rev) = lanes.load(&rec.key).await.unwrap();
+        assert_eq!(pending.state, State::Running);
+        pending.checks.push(crate::lanes::checks::Signal::Owner {
+            text: "Review the result".into(),
+        });
+        lanes.save(&pending, Some(rev), None).await.unwrap();
+        let why = close().await.unwrap_err();
+        assert!(why.contains("the owner confirms this work (Review the result)"));
+        assert_eq!(std::fs::read_to_string(proof).unwrap(), "checked\n");
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_idle_lane_confirms_a_silent_write_after_an_empty_beat() {
         use crate::host::inbox::{Message, ReceiptState};
@@ -963,7 +1326,10 @@ mod tests {
         let mailbox = lanes.mailbox(&rec.key);
         let fake = Fake::start();
         let (session, _) = fake.bind(spec("handle", None)).await.unwrap();
-        let watch = tokio::spawn(Arc::clone(&lanes).watch(rec.key, Arc::clone(&session)));
+        let events = session.binding_events().unwrap();
+        let inbox = lanes.inboxes.gate(&rec.key);
+        let watch =
+            tokio::spawn(Arc::clone(&lanes).watch(rec.key, Arc::clone(&session), events, inbox));
         // Let the watch find an empty inbox and stop its confirmation timer.
         tokio::time::sleep(CONFIRM_BEAT * 2).await;
 
@@ -1114,17 +1480,19 @@ mod tests {
             s.goal_refusals = ["busy: another change is in flight"].into();
         });
         let (session, _) = fake.bind(spec("h1", None)).await.unwrap();
-        let before = fake.seen("goal").len();
+        let reads = fake.seen("get_state").len();
+        fake.set(|s| s.hold_states = true);
+        let resume = tokio::spawn(async move { goal_to(&*session, "resume", &GOING).await });
+        fake.wait_seen("get_state", reads + 1).await;
         assert_eq!(
-            goal_to(&*session, "resume", &GOING).await,
-            Ok(GoalStatus::Active)
+            changes(&fake, "resume"),
+            1,
+            "retried before reading the goal"
         );
-        let commands = fake.seen("goal");
-        let operations: Vec<_> = commands[before..]
-            .iter()
-            .map(|c| c["op"].as_str())
-            .collect();
-        assert_eq!(operations, [Some("resume"), Some("get"), Some("resume")]);
+        fake.set(|s| s.hold_states = false);
+        fake.release_states();
+        assert_eq!(resume.await.unwrap(), Ok(GoalStatus::Active));
+        assert_eq!(changes(&fake, "resume"), 2);
     }
 
     /// After contention, check what the other operation left before attempting another resume.

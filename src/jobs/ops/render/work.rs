@@ -2,40 +2,11 @@
 
 use serde_json::{Value, json};
 
-use super::{Language, button, cut, plain, t, text_display};
-use crate::lanes::ThreadStatus;
+use super::{Language, button, plain, t, text_display};
+use crate::jobs::ops::work::{LIST, Line, stop, summary};
 
-pub(crate) const STOP: &str = "ops:stop:";
-pub(crate) const LIST: &str = "ops:work:";
 const SHOWN: usize = 2;
 const PAGE: usize = 5;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Line {
-    pub(crate) key: String,
-    pub(crate) run: String,
-    pub(crate) title: String,
-    pub(crate) status: ThreadStatus,
-    /// Finished and total TODOs, when the live OMP session reports a list.
-    pub(crate) todo_counts: Option<(usize, usize)>,
-    pub(crate) context_percent: Option<u64>,
-}
-
-pub(crate) fn stop(key: &str, run: &str, lang: Language) -> Value {
-    button(
-        t(lang, "중지", "Stop"),
-        "⏹",
-        &format!("{STOP}{run}:{key}"),
-        4,
-    )
-}
-
-/// The same title and state shown in the owner panel and `status lanes`.
-pub(crate) fn summary(title: &str, status: ThreadStatus, lang: Language) -> String {
-    let title = cut(&crate::sys::secrets::mask(title), 100);
-    let title = title.replace(char::is_control, " ");
-    format!("{title} · {}", status.word(lang))
-}
 
 fn row(line: &Line, lang: Language) -> (String, Value) {
     let mut text = plain(&summary(&line.title, line.status, lang));
@@ -138,7 +109,7 @@ mod tests {
                 key: format!("k{i}"),
                 run: format!("r{i}"),
                 title: format!("session {i}"),
-                status: ThreadStatus::Working,
+                status: crate::lanes::ThreadStatus::Working,
                 todo_counts: None,
                 context_percent: None,
             })

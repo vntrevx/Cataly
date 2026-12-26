@@ -91,6 +91,26 @@ fn an_idle_worker_updates_to_the_hubs_release() {
     hub.stop();
 }
 
+/// A successful installer is not proof that worker mode switched binaries.
+#[test]
+fn a_reconnect_still_running_the_old_binary_reports_failure() {
+    let mut hub = published(hub());
+    let w = WorkerBox::new(&hub, "box", 22);
+    enrol(&hub, &w, "dev@box", &[]);
+    w.answers_as(2, "0.2.8");
+    w.fake_cataly("exit 0");
+    hub.start();
+    let out = hub.cli(&["worker", "update", "box"]);
+    let reason = format!("{HUB} was installed, but worker mode still runs 0.2.8");
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert_eq!(stdout(&out), format!("box: failed: {reason}\n"));
+    let workers = list(&hub);
+    assert_eq!(workers[0]["update"]["result"], "failed");
+    assert_eq!(workers[0]["update"]["reason"], reason);
+    assert_eq!(w.runs().len(), 1);
+    hub.stop();
+}
+
 /// A worker running a lane installs the update but keeps its connection and its turn; the update
 /// applies once the lane ended, by a reconnect the hub makes then.
 #[test]
@@ -170,6 +190,45 @@ fn an_incompatible_worker_is_left_to_the_owner() {
     );
     assert_eq!(w.runs().len(), 0);
     assert_eq!(list(&hub)[0]["update"]["result"], "incompatible");
+    hub.stop();
+}
+
+#[test]
+fn a_retained_install_survives_an_outage_but_not_an_incompatible_hello() {
+    let mut hub = published(hub());
+    let w = WorkerBox::new(&hub, "old", 22);
+    enrol(&hub, &w, "dev@old", &[]);
+    w.answers_as(1, "0.2.6");
+    w.fake_cataly(&w.installs());
+    hub.start();
+    hub.stop();
+    let pending = json!({
+        "state": "idle", "changed_ms": 1,
+        "update": { "at_ms": 1, "result": "pending", "from": "0.2.6", "to": "0.2.8" }
+    });
+    rusqlite::Connection::open(hub.state().join("cataly.db"))
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO coord (kind,id,version,at_ms,doc) VALUES ('worker','old',1,1,?1)",
+            [pending.to_string()],
+        )
+        .unwrap();
+
+    hub.fixture("ssh", "down", Some(""));
+    hub.start();
+    let offline = hub.cli(&["worker", "update", "old"]);
+    assert!(stdout(&offline).contains("installed 0.2.8"), "{offline:?}");
+    assert_eq!(list(&hub)[0]["update"], pending["update"]);
+    hub.fixture("ssh", "down", None);
+    let refused = hub.cli(&["worker", "update", "old"]);
+    assert!(
+        stdout(&refused).contains(&format!(
+            "manual update needed; run `cataly update --tag v{HUB}`"
+        )),
+        "{refused:?}"
+    );
+    assert_eq!(list(&hub)[0]["update"]["result"], "incompatible");
+    assert_eq!(w.runs(), Vec::<String>::new());
     hub.stop();
 }
 

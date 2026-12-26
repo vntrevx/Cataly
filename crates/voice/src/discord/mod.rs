@@ -40,6 +40,8 @@ pub(crate) struct Voice<H: VoiceHost> {
     checked: bool,
     gateway_up: bool,
     owner_in: bool,
+    /// Confirmed owner departures, not changes in transport audibility.
+    visit: u64,
     bot_in: bool,
     session_id: Option<String>,
     server: Option<(String, String)>,
@@ -61,6 +63,7 @@ impl<H: VoiceHost> Voice<H> {
             checked: false,
             gateway_up: false,
             owner_in: false,
+            visit: 0,
             bot_in: false,
             session_id: None,
             server: None,
@@ -82,7 +85,7 @@ impl<H: VoiceHost> Voice<H> {
     pub(crate) async fn run(
         mut self,
         mut gateway: mpsc::Receiver<GatewayEvent>,
-        presence: watch::Sender<bool>,
+        presence: watch::Sender<Option<u64>>,
         owner: mpsc::Sender<Vec<i16>>,
         mut play: mpsc::Receiver<Vec<i16>>,
         mut shutdown: watch::Receiver<bool>,
@@ -172,7 +175,7 @@ impl<H: VoiceHost> Voice<H> {
             if !self.audible() {
                 while play.try_recv().is_ok() {}
             }
-            let present = self.owner_in && self.audible();
+            let present = (self.owner_in && self.audible()).then_some(self.visit);
             presence.send_if_modified(|p| {
                 let changed = *p != present;
                 *p = present;
@@ -180,8 +183,15 @@ impl<H: VoiceHost> Voice<H> {
             });
         };
         self.teardown().await;
-        let _ = presence.send(false);
+        let _ = presence.send(None);
         result
+    }
+
+    fn observe_owner(&mut self, inside: Option<bool>) {
+        self.owner_in = inside == Some(true);
+        if inside == Some(false) {
+            self.visit += 1;
+        }
     }
 
     fn connection_down(&mut self, why: &str, events: &mpsc::Sender<ConnEvent>) {
@@ -214,34 +224,29 @@ impl<H: VoiceHost> Voice<H> {
                 if !resumed {
                     self.teardown().await;
                     self.checked = false;
-                    self.owner_in = false;
+                    self.observe_owner(None);
                 } else if self.conn.is_none() && self.down_since.is_some() {
                     self.connect(events);
                 }
             }
             GatewayEvent::Guild {
                 channel_type,
-                voice_states,
+                owner_in,
+                bot_in,
             } => {
                 if channel_type != Some(GUILD_VOICE) {
                     return Err("the voice channel is not a guild voice channel".into());
                 }
-                self.owner_in = voice_states
-                    .iter()
-                    .any(|(u, c, _)| *u == s.owner && *c == Some(s.voice_channel));
-                self.bot_in = voice_states
-                    .iter()
-                    .any(|(u, c, _)| Some(*u) == self.bot && *c == Some(s.voice_channel));
+                self.observe_owner(owner_in);
+                self.bot_in = bot_in.is_some() && bot_in == self.bot;
                 self.checked = true;
             }
-            GatewayEvent::VoiceState {
+            GatewayEvent::Owner(inside) => self.observe_owner(Some(inside)),
+            GatewayEvent::Bot {
                 user,
                 channel,
                 session_id,
             } => {
-                if user == s.owner {
-                    self.owner_in = channel == Some(s.voice_channel);
-                }
                 if Some(user) == self.bot {
                     match channel {
                         Some(c) if c == s.voice_channel => {

@@ -3,6 +3,7 @@
 use rusqlite::{OptionalExtension, Transaction, params};
 
 use super::{HostDone, Reads, SESSION_COLUMNS, SessionRow, SessionUpdate, session_from_row};
+use crate::host::lead::notice::{Cause, Hold};
 
 #[derive(Debug)]
 pub(crate) struct Selection {
@@ -10,7 +11,7 @@ pub(crate) struct Selection {
     pub(crate) ever_started: bool,
     pub(crate) ever_bound: bool,
     pub(crate) intent: String,
-    pub(crate) hold: Option<String>,
+    pub(crate) hold: Option<Hold>,
     pub(crate) provenance: Option<String>,
 }
 
@@ -143,16 +144,13 @@ pub(super) fn maintain(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 impl Reads {
     /// The only resolver for current and pinned lead identity. Unbound attempts are never candidates.
     pub(crate) fn lead_target(&self, pin: Option<&str>) -> rusqlite::Result<Selection> {
-        let (current, ever_started, intent, mut hold): (
-            Option<String>,
-            bool,
-            String,
-            Option<String>,
-        ) = self.0.query_row(
-            "SELECT handle, ever_started, intent, hold FROM lead_anchor WHERE singleton = 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?;
+        let (current, ever_started, intent, hold): (Option<String>, bool, String, Option<String>) =
+            self.0.query_row(
+                "SELECT handle, ever_started, intent, hold FROM lead_anchor WHERE singleton = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+        let mut hold = hold.map(Hold::stored);
         let handle = match pin {
             None => current,
             Some(id) => {
@@ -181,8 +179,11 @@ impl Reads {
                         hold = None;
                         self.0.query_row("SELECT handle FROM lead_bindings WHERE session_id = ?1 ORDER BY bound_ms DESC, rowid DESC LIMIT 1", [id], |r| r.get(0)).optional()?
                     } else {
-                        hold = Some(format!(
-                            "required lead session {id} has {files} proven transcripts; held, never substituted"
+                        hold = Some(Hold::new(
+                            Cause::Ambiguous,
+                            format!(
+                                "required lead session {id} has {files} proven transcripts; held, never substituted"
+                            ),
                         ));
                         None
                     }
@@ -219,7 +220,7 @@ impl Reads {
             [],
             |r| r.get::<_, bool>(0),
         )? {
-            hold = Some("an earlier unbound lead attempt has unknown process ownership; held until its exit is reconciled".into());
+            hold = Some(Hold::new(Cause::Ownership, "an earlier unbound lead attempt has unknown process ownership; held until its exit is reconciled".into()));
         }
         let ever_bound = self.0.query_row(
             "SELECT EXISTS(SELECT 1 FROM lead_bindings) OR EXISTS(SELECT 1 FROM sessions WHERE role = 'lead' AND session_id IS NOT NULL)",

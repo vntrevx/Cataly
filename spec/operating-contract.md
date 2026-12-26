@@ -49,12 +49,12 @@ supervision timers, delivery locks) are referenced, not repeated.
 | OPC-25 | Thread title carries a status word and a single edited status line with elapsed time; archive when done | lead | SIMPLIFY | [code] Daemon sets title and archive from lane state; drop removing the seen mark at the end. Changed in 0.2.11: the status is the tag of the lane's post in the work-session forum and the ops panel's lanes line; titles carry none and nothing is archived. |
 | OPC-26 | Finished files posted at once, in the main channel; before/after for visual changes | lead | SIMPLIFY | [prompt] Keep "deliver artefacts immediately"; channel choice becomes config. |
 | OPC-27 | Report only state changes (new evidence, new failure, completion, real blocker), once per transition, no narration, no invented percentages or ETAs | lead, lanes | KEEP | [both] Prompt rule; daemon suppresses an identical repeat. Lane prompt sentence removed in 0.2.11. |
-| OPC-28 | Never start a goal, timer or polling turn just to produce a status update | lead, lanes | KEEP | [code] Cadence is a daemon timer; the extension refuses goal creation without executable work. |
+| OPC-28 | Never start a goal, timer or polling turn just to produce a status update | lead, lanes | KEEP | [prompt] Reserve OMP goals for work. Requested cadence belongs to a watch. |
 | OPC-29 | Owner-requested cadence or "tell me when" becomes a daemon watch, confirmed to the owner at once | lead | KEEP | [code] Watches are daemon jobs (watch area). |
 | OPC-30 | Otherwise say nothing: no courtesy notes, no acknowledgements; a quiet period never means things went well | lead | KEEP | [prompt] |
 | OPC-31 | A report never pauses, relaunches or closes work | lead, lanes | KEEP | [code] Reports are append-only events with no side effects. |
-| OPC-32 | An objective belongs to the piece of work; check for an existing owner before creating one; never replace another | lead, lanes | KEEP | [code] Extension refuses a second or replacing goal. |
-| OPC-33 | Create an objective only for executable work with an observable stop condition | lead, lanes | KEEP | [both] Model judges; code requires a stop condition. |
+| OPC-32 | An objective belongs to the piece of work; check for an existing owner before creating one; never replace another | lead, lanes | KEEP | OMP owns the active goal. |
+| OPC-33 | Create an objective only for executable work with an observable stop condition | lead, lanes | KEEP | [prompt] The session judges when a goal is useful. |
 | OPC-34 | A paused job remains paused; none of reminders, wake-ups, crash recovery or reading saved notes counts as resuming it | all | KEEP | [code] Only an owner resume event clears a pause. Lane prompt sentence removed in 0.2.11. |
 | OPC-35 | Two kinds of objective holder (the native goal and a separately persisted plan ledger), with rules against both holding one job | lead, lanes | SIMPLIFY | [code] One holder type: OMP's native goal. |
 | OPC-36 | After finishing, the lead idles with no standing goal until a new request or a watch wakes it | lead | KEEP | [both] Prompt sentence removed in 0.2.11; the lead's idle sleep does it. |
@@ -84,7 +84,7 @@ supervision timers, delivery locks) are referenced, not repeated.
 | OPC-60 | Worker brief content: source references, relevant facts only, allowed repo and branch, acceptance, things to preserve, unfinished external effects with receipts, resume point, real deadline only | lead | KEEP | [both] Daemon brief has typed fields; model fills them. |
 | OPC-61 | Follow-ups keep the original scope; paths in a brief grant nothing; conflicts go back to the lead | lanes | KEEP | [prompt] Removed in 0.2.11. |
 | OPC-62 | Check an uncertain external effect by its receipt before repeating it | all | KEEP | [prompt] |
-| OPC-63 | No usage-reset coupon, credit, top-up or paid overage without the owner's explicit permission for that use and amount | all | KEEP | [code] Only `omp.reset`, one attempt per explicitly requested account per owner message, one at a time. The shell refuses `omp usage reset` from every session. |
+| OPC-63 | The owner chooses the action and amount; Cataly adds no second confirmation | all | KEEP | [both] One explicit owner instruction suffices. Standalone `/usage-reset` requires a listed target and count `1` to spend. For `omp.reset` the lead interprets free text; the hub authenticates the author but cannot verify that interpretation. Both share one attempt per account per owner message, one at a time. OMP handles its own shell permissions. |
 | OPC-64 | Quota exhausted: stop model work, keep progress, report, wait; no switching account, provider or model, no retry | all | KEEP | [code] Daemon detects it and suppresses all nudges and reminders. |
 | OPC-65 | The spending paragraph repeated in every prompt and reminder | all | SIMPLIFY | Once in the shared skill, enforced by OPC-63/64. |
 | OPC-66 | Onboarding: one consent question before reading anything; a no is recorded and stays final until the owner brings onboarding up himself | lead | KEEP | [code] Consent state stored by daemon. |
@@ -184,8 +184,7 @@ successful final delivery settles the owed reply. Owner-requested reminders rema
 20. A work-session progress report is allowed only for: new evidence, a newly observed failure, a completion, or a
     new blocker. The daemon drops a report identical to the previous one for the same thread.
 21. Unchanged waits (CI, review, an external party) produce no post.
-22. Neither the lead nor a worker may create a goal, timer or polling turn whose only purpose is a status update. The
-    extension refuses goal creation whose text has no executable work and stop condition.
+22. Neither the lead nor a worker starts a goal, timer or polling turn just for a status update.
 23. An owner-requested cadence or "tell me when X" is stored as a daemon watch, and the lead confirms it once at
     creation.
 24. Reports are events. Recording or posting one changes no lane state.
@@ -195,7 +194,7 @@ successful final delivery settles the owed reply. Owner-requested reminders rema
 ### Objective ownership and pausing
 
 26. Before creating an objective, the session checks for an existing one, including one that is paused or stopped by a budget. If one
-    exists, it is reused; the extension refuses to replace it.
+    exists, reuse it. OMP controls goal availability and approvals.
 27. An objective needs an observable stop condition. Questions, status replies and waiting do not create objectives.
 28. A paused objective resumes only on an owner resume event. Reminders, watch wakes, queued messages, recovery after
     a crash and reading saved notes never clear a hold. A headless lane that paused its own goal to wait for an
@@ -284,10 +283,21 @@ successful final delivery settles the owed reply. Owner-requested reminders rema
 
 58. When OMP reports quota, allowance or credit exhaustion for any session, the daemon marks it blocked, stops all
     automatic reminders and nudges to it, and tells the lead once. The session does no further model work until the
-    owner decides.
-59. The daemon has no ability to redeem coupons, buy credits, enable overage, or change account, provider or model to
-    get around a limit. The skill states once that only the owner, per use and amount, may do so; balances, urgency
-    or approval from some other agent does not count as the owner's consent; compaction is not a quota reset.
+    owner decides. Use provider error codes where available. A disk quota or context length limit
+    is not provider exhaustion.
+59. Only the owner may authorize a saved reset for a specific account and amount. `/usage-reset` without
+    arguments only lists accounts. The daemon never decides to redeem a coupon, buy credits or enable overage.
+    A balance, urgency or another agent's approval is not consent. Compaction is not a quota reset.
+    The owner may specify a one-time use and request continuation of the same chat or local work
+    run. Check the normalized reservation against the request; use a standalone `/usage-reset`
+    command for exact terms. Overlapping reservations are allowed. The hub processes them in
+    due-time order, breaking ties by earliest storage time, then by stable reservation ID.
+    Only one reset may run at a time, including immediate use. A slow call can exhaust the
+    next order's start window: each order must start before its own due time plus 60 seconds
+    or be marked missed without retry. Space time-critical orders apart.
+    A quota-blocked session receives that continuation only after OMP confirms use.
+    No other session is resumed.
+    Hosted model fallback excludes usage limits; see `DESIGN.md` 9.2 for the limits of these controls.
 
 ### Onboarding
 
@@ -311,6 +321,8 @@ successful final delivery settles the owed reply. Owner-requested reminders rema
     or worker environments.
 66. Public issues, pull requests and messages never contain secrets, internal host names or personal data; the daemon
     masks credential-shaped strings on outbound posts.
+    A requested unmasked value goes once to the configured owner's private DM on the same
+    messenger. An unavailable or uncertain DM never falls back to the source room.
 67. The bot gets the default name and bundled avatar only if it has none. A human account's profile is never changed.
 68. For Slack the lead explains user-token versus bot-token reach and cost before setup.
 
@@ -368,6 +380,6 @@ successful final delivery settles the owed reply. Owner-requested reminders rema
 
 ## Naming correspondence in 0.2.11
 
-The lead is now **Cataly** and a lane is a **work session**. Use the `cataly` tool to manage work sessions (`work.*`), and `cataly_work` inside one. A work session starts from the owner's own message (`origin` or `thread_from`); naming it as the start does not authorize a distinct owner action.
+The lead is now **Cataly** and a lane is a **work session**. Use the `cataly` tool to manage work sessions (`work.*`), and `cataly_work` inside one. A work session starts from a `request` or a verified owner message (`origin` or `thread_from`); neither authorizes a distinct owner action.
 
 See the [0.2.11 naming guide](../docs/config.md#names-in-0211) for current names and compatibility.

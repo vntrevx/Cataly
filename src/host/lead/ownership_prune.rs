@@ -1,11 +1,57 @@
 //! Prune settled attempt receipts only after all durable consumers have released their handles. An
 //! attempt this hub process still owns is never settled.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::io;
 use std::path::Path;
 
 use super::{Evidence, owned_here, reconcile_attempt};
 use crate::store::Store;
+
+const STDERR_HISTORY: usize = 16;
+
+/// The hub alone writes local session stderr. It registers the one-use handle before opening
+/// the log and keeps it through pipe drainage. A transcript pin need not pin its diagnostics.
+pub(crate) fn prune_stderr(state: &Path, logs: &Path) -> io::Result<()> {
+    let journals = state.join("startup");
+    let mut recent = BinaryHeap::new();
+    for entry in std::fs::read_dir(logs)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(handle) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix("session-"))
+            .and_then(|s| s.strip_suffix(".err"))
+        else {
+            continue;
+        };
+        if handle.len() != 16
+            || !handle
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            || owned_here(&journals.join(format!("{handle}.json")))
+        {
+            continue;
+        }
+        let meta = match entry.metadata() {
+            Ok(meta) if meta.is_file() => meta,
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        // Bound memory too, including the first sweep over logs from an older hub.
+        recent.push(Reverse((meta.modified()?, name)));
+        if recent.len() > STDERR_HISTORY
+            && let Some(Reverse((_, oldest))) = recent.pop()
+            && let Err(error) = std::fs::remove_file(logs.join(oldest))
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            crate::log::warn("session stderr retained", &[("error", &error)]);
+        }
+    }
+    Ok(())
+}
 
 async fn referenced(store: &Store, handle: &str, evidence: &Evidence) -> Result<bool, String> {
     let handle = handle.to_string();
@@ -110,6 +156,43 @@ mod tests {
     use super::*;
     use crate::host::lead::ownership::{Ownership, recorded};
     use crate::host::startup::Cleanup;
+
+    #[test]
+    fn stderr_history_bounds_restarts_without_evicting_a_quiet_live_session() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let state = crate::sys::fs::tests::scratch("session-stderr");
+        let logs = state.join("logs");
+        crate::sys::fs::ensure_private_dir(&logs).unwrap();
+        let owner = Ownership::prepare(&state, "0000000000000000").unwrap();
+        let path = |n: usize| logs.join(format!("session-{n:016x}.err"));
+        let unrelated = logs.join("session-not-a-handle.err");
+        for file in [path(0), unrelated.clone()] {
+            std::fs::write(&file, b"keep").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+                .unwrap();
+        }
+        for n in 1..=STDERR_HISTORY * 3 {
+            let when = 1_700_000_000 + u64::try_from(n).unwrap() * 10;
+            crate::sys::fs::create_private(&path(n))
+                .unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(when))
+                .unwrap();
+            prune_stderr(&state, &logs).unwrap();
+        }
+        assert_eq!(std::fs::read(path(0)).unwrap(), b"keep");
+        assert_eq!(std::fs::read(unrelated).unwrap(), b"keep");
+        for n in 1..=STDERR_HISTORY * 3 {
+            assert_eq!(path(n).exists(), n > STDERR_HISTORY * 2);
+        }
+        drop(owner);
+        prune_stderr(&state, &logs).unwrap();
+        assert!(!path(0).exists());
+    }
 
     #[tokio::test]
     async fn a_receipt_that_cannot_be_removed_is_kept_and_cleanup_goes_on() {

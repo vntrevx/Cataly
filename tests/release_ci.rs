@@ -158,13 +158,7 @@ fn main_run(status: &str, conclusion: Option<&str>) -> Value {
 fn full_jobs() -> Vec<Value> {
     let passed = |name: &str| json!({"name": name, "conclusion": "success"});
     let mut jobs = vec![passed("targets"), passed("cargo deny")];
-    for target in [
-        "linux-x64",
-        "linux-arm64",
-        "darwin-arm64",
-        "darwin-x64",
-        "windows-x64",
-    ] {
+    for target in ["linux-x64", "linux-arm64", "darwin-arm64", "windows-x64"] {
         for name in [
             "build",
             "build with voice",
@@ -210,22 +204,28 @@ fn only_completed_full_ci_on_the_exact_tagged_commit_passes() {
     dispatch["event"] = json!("workflow_dispatch");
     dispatch["head_branch"] = json!("v1.2.3");
     gate.write(LIST, &json!({"workflow_runs": [dispatch]}));
-    let mut partial = full_jobs();
-    for job in &mut partial {
-        if job["name"] == "release build (darwin-arm64)" {
-            job["steps"] = json!([]);
-        }
+    for steps in [
+        json!([]),
+        json!([{"name": "release smoke (darwin-arm64)", "conclusion": "skipped"}]),
+    ] {
+        let mut partial = full_jobs();
+        let apple = partial
+            .iter_mut()
+            .find(|job| job["name"] == "release build (darwin-arm64)")
+            .unwrap();
+        apple["steps"] = steps;
+        gate.write(JOBS, &json!({"jobs": partial}));
+        gate.refuses("missing: release smoke (darwin-arm64)");
     }
-    gate.write(JOBS, &json!({"jobs": partial}));
-    gate.refuses("missing: release smoke (darwin-arm64)");
-
-    gate.write(
-        LIST,
-        &json!({"workflow_runs": [main_run("completed", Some("failure"))]}),
-    );
-    gate.refuses("CI did not pass");
 
     gate.write(JOBS, &json!({"jobs": full_jobs()}));
+    for conclusion in ["failure", "timed_out", "cancelled"] {
+        gate.write(
+            LIST,
+            &json!({"workflow_runs": [main_run("completed", Some(conclusion))]}),
+        );
+        gate.refuses(&format!("CI {RUN} ended {conclusion}"));
+    }
     for ci in [exact, dispatch] {
         gate.write(LIST, &json!({"workflow_runs": [ci]}));
         let out = gate.run();

@@ -1,6 +1,6 @@
-// Bridge authority tests (DESIGN 8, EXT req. 9): a subagent's shell veto and the private socket directory.
+// Bridge authority tests (DESIGN 8, EXT req. 9): subagent isolation and the private socket directory.
 // The module is imported whole so that each test fails on its own against a bridge without these parts.
-import { expect, spyOn, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,7 +18,7 @@ function subCtx(pi: ReturnType<typeof fakePi>, id: string, parentId: string) {
 	};
 }
 
-test("a lane's subagent connects as sub with its parent session, gets the subagent guidance and its shell calls are judged by the hub", async () => {
+test.each(["registry", "header"])("a lane's subagent gets guidance but no tool, token or bash decision (parent from %s)", async source => {
 	const lane = fakePi();
 	bridge(lane, laneHub([], {}));
 	await lane.emit("session_start", {}, laneCtx(lane, { provider: "fake", id: "primary" }, { n: 0 }));
@@ -26,23 +26,24 @@ test("a lane's subagent connects as sub with its parent session, gets the subage
 	const pi = fakePi();
 	const sent: any[] = [];
 	bridge(pi, laneHub(sent, {}));
-	const ctx = subCtx(pi, "0-Worker", "a1");
+	const sub = subCtx(pi, "0-Worker", source === "registry" ? "a1" : "external");
+	const ctx = { ...sub, sessionManager: { ...sub.sessionManager, getHeader: () => ({ parentSession: "parent-file" }) } };
 	await pi.emit("session_start", {}, ctx);
 	expect(sent[0].method).toBe("bridge.hello");
-	expect(sent[0].params).toMatchObject({ agent: "sub", parent: "s1", session: "0-Worker-session" });
+	expect(sent[0].params).toMatchObject({ agent: "sub", parent: source === "registry" ? "s1" : "parent-file", session: "0-Worker-session" });
 	expect(sent[0].params.token).toBeUndefined();
-	expect(pi.handlers.get("tool_call")?.length).toBe(1);
-	expect(await pi.emit("tool_call", { toolName: "bash", toolCallId: "w1", input: { command: "ls" } }, ctx)).toBeUndefined();
-	const denied = await pi.emit("tool_call", { toolName: "bash", toolCallId: "w2", input: { command: "git push" } }, ctx);
-	expect(denied).toEqual({ block: true, reason: "Blocked by shell rule 1 (command sha256 ab)" });
-	expect(sent.filter(m => m.method === "bridge.shell").map(m => m.params.session)).toEqual(["0-Worker-session", "0-Worker-session"]);
+	expect(pi.tools).toEqual([]);
+	const before = sent.length;
+	expect(await pi.emit("tool_call", { toolName: "bash", toolCallId: "w1", input: { command: "# omp usage reset" } }, ctx)).toBeUndefined();
+	expect(await pi.emit("tool_call", { toolName: "task", toolCallId: "spawn", input: {} }, ctx)).toBeUndefined();
+	expect(sent.length).toBe(before);
 	// The subagent's own prompt gets the subagent guidance once; the parent's bridge adds nothing to it.
 	expect(await pi.emit("before_agent_start", { systemPrompt: ["BASE"] }, ctx)).toEqual({ systemPrompt: ["BASE", "SUB"] });
 	expect(await pi.emit("before_agent_start", { systemPrompt: ["BASE", "SUB"] }, ctx)).toBeUndefined();
 	expect(await lane.emit("before_agent_start", { systemPrompt: ["BASE"] }, ctx)).toBeUndefined();
 });
 
-test("a subagent of an accepted session whose hub gives no verdict runs no shell command", async () => {
+test("a subagent with no hub leaves bash and task to OMP", async () => {
 	const lane = fakePi();
 	bridge(lane, laneHub([], {}));
 	await lane.emit("session_start", {}, laneCtx(lane, { provider: "fake", id: "primary" }, { n: 0 }));
@@ -50,13 +51,9 @@ test("a subagent of an accepted session whose hub gives no verdict runs no shell
 	bridge(pi, async () => Promise.reject(new Error("hub down")));
 	const ctx = subCtx(pi, "1-Worker", "a1");
 	await pi.emit("session_start", {}, ctx);
-	// Run past the verdict deadline while the first hello is still waiting for its retry.
-	const pending = pi.emit("tool_call", { toolName: "bash", toolCallId: "w3", input: { command: "ls" } }, ctx);
-	const now = spyOn(performance, "now").mockReturnValue(performance.now() + 2_001);
-	const blocked = await pending.finally(() => now.mockRestore());
-	expect(blocked?.block).toBe(true);
-	expect(blocked?.reason).toContain("the connection to Cataly is down");
-	// A subagent of a session the hub never accepted stays inert: no veto, no connection.
+	expect(await pi.emit("tool_call", { toolName: "bash", toolCallId: "w1", input: { command: "# omp usage reset" } }, ctx)).toBeUndefined();
+	expect(await pi.emit("tool_call", { toolName: "task", toolCallId: "w2", input: {} }, ctx)).toBeUndefined();
+	// A subagent of a session the hub never accepted stays inert.
 	const other = fakePi();
 	const sent: any[] = [];
 	bridge(other, laneHub(sent, {}));
@@ -120,10 +117,10 @@ test.skipIf(process.platform === "win32")("a character the hub's bytes split acr
 	}
 });
 
-test.skipIf(process.platform === "win32")("a lane subagent's long shell frames and the calls behind them arrive intact on one Unix connection", async () => {
+test.skipIf(process.platform === "win32")("long work reports and the calls behind them arrive intact on one Unix connection", async () => {
 	const root = mkdtempSync(join(tmpdir(), "cataly-bridge-"));
 	const path = join(root, "hub.sock");
-	const commands = ["x".repeat(15_898), "ls", "한".repeat(180_000) + "git push", "pwd"];
+	const reports = ["x".repeat(15_898), "second", "한".repeat(180_000), "fourth"];
 	const received: string[] = [];
 	const decoder = new TextDecoder();
 	let buf = "", hellos = 0;
@@ -139,27 +136,25 @@ test.skipIf(process.platform === "win32")("a lane subagent's long shell frames a
 					const reply = (ok: unknown) => socket.write(JSON.stringify({ v: 1, id, ok }) + "\n");
 					if (method === "bridge.hello") {
 						hellos++;
-						reply({ role: "lane", key: "k", shell: true });
-					} else if (method === "bridge.shell") {
-						received.push(params.command);
-						reply(params.command.endsWith("git push") ? { allow: false, reason: "denied by hub" } : { allow: true });
+						reply({ role: "lane", key: "k", tools: [{ name: "cataly_work" }] });
+					} else if (method === "bridge.tool") {
+						received.push(params.input.text);
+						reply({ text: params.call });
 					}
 				}
 			},
 		},
 	});
-	const pi = fakePi();
-	const sub = subCtx(pi, "SocketWorker", "SocketParent");
-	const ctx = { ...sub, sessionManager: { ...sub.sessionManager, getHeader: () => ({ parentSession: "parent" }) } };
+	const pi = fakePi(), ctx = ctxOf(pi);
 	const b = cataly.bridge(pi, { env: { CATALY_LAUNCH: "tok", CATALY_SOCKET: path }, connect: cataly.unixConnect, uid: () => 1 });
 	try {
 		await pi.emit("session_start", {}, ctx);
 		// No await between writes: a later request must not overtake an unsent suffix.
-		const results = await Promise.all(commands.map((command, i) =>
-			pi.emit("tool_call", { toolName: "bash", toolCallId: `w${i}`, input: { command } }, ctx)));
-		expect(results).toEqual([undefined, undefined, { block: true, reason: "denied by hub" }, undefined]);
+		const results = await Promise.all(reports.map((text, i) =>
+			pi.tools[0].execute(`w${i}`, { op: "report", text }, undefined, undefined, ctx)));
+		expect(results.map(result => result.content[0].text)).toEqual(["w0", "w1", "w2", "w3"]);
 		expect(hellos).toBe(1);
-		expect(received).toEqual(commands);
+		expect(received).toEqual(reports);
 	} finally {
 		b.wire?.close();
 		server.stop(true);

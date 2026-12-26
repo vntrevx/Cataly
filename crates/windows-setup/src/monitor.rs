@@ -3,16 +3,19 @@ use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
 use super::{
-    ARGUMENTS, CONTENT, FIXTURE, HIDDEN, KOREAN, LEFT, Label, Mode, Session, Stage, Wizard, button,
-    co, gui, label, newer_setup, point, show, surface, tr, win,
+    ARGUMENTS, CONTENT, FIXTURE, HIDDEN, KOREAN, LEFT, Label, Mode, Package, Session, Stage,
+    Wizard, button, co, gui, label, newer_setup, point, show, surface, tr, win,
 };
 use crate::status::{Action, Progress, Report};
 use winsafe::prelude::*;
 
 pub(super) struct Monitor {
     pub(super) prepare: gui::CheckBox,
+    pub(super) purge: gui::CheckBox,
     again: gui::Button,
     configure: gui::Button,
+    repair: gui::Button,
+    remove: gui::Button,
     headline: gui::Label,
     explanation: gui::Label,
     footnote: gui::Label,
@@ -45,11 +48,26 @@ impl Monitor {
                     ..Default::default()
                 },
             ),
+            purge: gui::CheckBox::new(
+                window,
+                gui::CheckBoxOpts {
+                    text: tr(
+                        "Also delete my local Cataly data and Cataly’s private OMP download",
+                        "Cataly의 로컬 데이터와 Cataly 전용 OMP도 삭제",
+                    ),
+                    position: point(LEFT, 355),
+                    size: point(CONTENT, 36),
+                    window_style: HIDDEN | co::WS::GROUP | co::WS::TABSTOP,
+                    ..Default::default()
+                },
+            ),
             headline: label(window, Label::Heading, "", (LEFT, 214), (CONTENT, 44)),
             explanation: label(window, Label::Hint, "", (LEFT, 269), (CONTENT, 78)),
             footnote: label(window, Label::Caption, "", (LEFT, 405), (CONTENT, 32)),
-            again: button(window, LEFT, 351, 181, 38, false),
-            configure: button(window, 229, 351, 206, 38, false),
+            again: button(window, LEFT, 351, 141, 38, false),
+            configure: button(window, 183, 351, 171, 38, false),
+            repair: button(window, 364, 351, 155, 38, false),
+            remove: button(window, 529, 351, 119, 38, false),
             updates: None,
             version: None,
             report: None,
@@ -74,11 +92,14 @@ impl Monitor {
         self.stage = None;
         for hwnd in [
             self.prepare.hwnd(),
+            self.purge.hwnd(),
             self.headline.hwnd(),
             self.explanation.hwnd(),
             self.footnote.hwnd(),
             self.again.hwnd(),
             self.configure.hwnd(),
+            self.repair.hwnd(),
+            self.remove.hwnd(),
         ] {
             show(hwnd, false);
         }
@@ -90,6 +111,18 @@ impl Monitor {
         show(self.headline.hwnd(), true);
         show(self.explanation.hwnd(), true);
         Ok(())
+    }
+
+    fn removal_options(&self) -> win::SysResult<()> {
+        self.purge.set_check(false);
+        show(self.purge.hwnd(), true);
+        self.info(
+            tr("Keep data for reinstall?", "재설치에 쓸 데이터를 남길까요?"),
+            tr(
+                "By default we keep your settings, bot tokens, conversations and backups.\nChoose below to delete them permanently. Shared OMP sign-ins stay.",
+                "기본적으로 설정, 봇 토큰, 대화, 백업을 남겨요. 아래 항목을 선택하면\n이 데이터를 영구 삭제해요. 다른 앱과 공유하는 OMP 로그인은 유지돼요.",
+            ),
+        )
     }
 
     fn note(&self, value: &str) -> win::SysResult<()> {
@@ -113,6 +146,14 @@ impl Monitor {
             let wizard = wizard.clone();
             move || wizard.borrow_mut().offer_connection()
         });
+        self.repair.on().bn_clicked({
+            let wizard = wizard.clone();
+            move || wizard.borrow_mut().offer_install(Package::Repair)
+        });
+        self.remove.on().bn_clicked({
+            let wizard = wizard.clone();
+            move || wizard.borrow_mut().offer_removal()
+        });
     }
 }
 
@@ -120,8 +161,19 @@ impl Wizard {
     pub(super) fn record_check(&mut self, event: super::Event) {
         use super::Event;
         match event {
-            Event::Fresh { omp_found } => self.monitor.fresh = Some(omp_found),
+            Event::Fresh {
+                omp_found,
+                retained,
+            } => {
+                self.monitor.fresh = Some(omp_found);
+                self.package = if retained {
+                    Package::Latest
+                } else {
+                    Package::Tagged
+                };
+            }
             Event::Installed(version) => self.monitor.version = Some(version),
+            Event::Home(url) => self.home = Some(url),
             Event::Report(report) if self.monitor.report.is_none() => {
                 self.monitor.report = Some(report);
             }
@@ -137,6 +189,7 @@ impl Wizard {
     pub(super) fn check(&mut self, recover: bool) -> win::AnyResult<()> {
         self.monitor.report = None;
         self.monitor.fresh = None;
+        self.home = None;
         if !recover {
             self.monitor.version = None;
         }
@@ -159,6 +212,16 @@ impl Wizard {
 
     pub(super) fn checked(&mut self, success: bool) -> win::AnyResult<()> {
         self.session = None;
+        if std::mem::take(&mut self.uninstall_requested) {
+            if self.monitor.version.is_some() {
+                return self.offer_removal();
+            }
+            if self.monitor.fresh.is_some() {
+                self.screen(Stage::Absent)?;
+                self.close.hwnd().SetFocus();
+                return Ok(());
+            }
+        }
         let state = &self.monitor;
         let result = if !success {
             if state.version.is_none() {
@@ -183,7 +246,8 @@ impl Wizard {
         Ok(())
     }
 
-    pub(super) fn offer_install(&mut self) -> win::AnyResult<()> {
+    pub(super) fn offer_install(&mut self, package: Package) -> win::AnyResult<()> {
+        self.package = package;
         self.monitor.prepare.set_check(false);
         self.screen(Stage::Install)?;
         self.action.hwnd().SetFocus();
@@ -210,6 +274,19 @@ impl Wizard {
                         ),
                     )?;
                 } else if let Some(found) = m.fresh {
+                    if self.package == Package::Latest && self.stage == Stage::Install {
+                        surface::set(&self.heading, tr("Reinstall Cataly", "Cataly 다시 설치"))?;
+                        surface::set(
+                            &self.status,
+                            tr(
+                                "We found your saved settings. Install the latest release, then check\nwhat’s ready before restarting chat.",
+                                "기존 설정을 찾았어요. 최신 버전을 설치한 뒤 연결 상태를 확인해요.\n저장된 설정과 대화는 지우지 않아요.",
+                            ),
+                        )?;
+                        self.action
+                            .hwnd()
+                            .SetWindowText(tr("&Reinstall", "다시 설치"))?;
+                    }
                     m.note(if found {
                         tr(
                             "OMP found on this PC. Setup can check its version.",
@@ -222,20 +299,34 @@ impl Wizard {
                         )
                     })?;
                 } else if self.stage == Stage::Install {
+                    let repair = self.package == Package::Repair;
                     surface::set(
                         &self.heading,
-                        tr("Update or repair Cataly", "Cataly 업데이트 및 설치 복구"),
+                        if repair {
+                            tr("Repair installed files", "설치된 파일 복구")
+                        } else {
+                            tr("Install the latest stable release", "최신 정식 버전 설치")
+                        },
                     )?;
                     surface::set(
                         &self.status,
-                        tr(
-                            "Keep your settings and sign-ins. A running hub may restart.\nFinish active work before continuing.",
-                            "기존 설정과 로그인은 유지돼요. 실행 중인 Cataly가 다시 시작될 수 있어요.\n작업을 마친 뒤 진행하세요.",
-                        ),
+                        if repair {
+                            tr(
+                                "Download this version again and restore its verified files.\nYour conversations, settings and sign-ins stay on this PC.",
+                                "같은 버전을 다시 받아 손상된 파일과 바로가기를 복구해요.\n기존 대화, 설정, 로그인 정보는 유지돼요.",
+                            )
+                        } else {
+                            tr(
+                                "Download the latest release. If already up to date, repair it.\nA running hub may restart. Finish active work first.",
+                                "최신 정식 버전을 받거나 같은 버전이면 설치를 복구해요.\nCataly가 다시 시작될 수 있으니 진행 중인 작업을 먼저 마치세요.",
+                            )
+                        },
                     )?;
-                    self.action
-                        .hwnd()
-                        .SetWindowText(tr("&Install / Update", "설치 복구 / 업데이트"))?;
+                    self.action.hwnd().SetWindowText(if repair {
+                        tr("&Repair", "복구")
+                    } else {
+                        tr("&Install latest", "최신 버전 설치")
+                    })?;
                 }
             }
             Stage::Installing => {
@@ -251,9 +342,13 @@ impl Wizard {
             Stage::Connect if m.completed => {
                 surface::set(
                     &self.heading,
-                    tr("Installation complete · 100%", "설치 완료 · 100%"),
+                    tr(
+                        "Files installed · Connect your account",
+                        "파일 설치 완료 · 계정 연결하기",
+                    ),
                 )?;
             }
+            Stage::ConfirmRemoval => m.removal_options()?,
             Stage::Report(report) => self.present_report(report)?,
             _ => {}
         }
@@ -266,17 +361,27 @@ impl Wizard {
             .version
             .as_deref()
             .is_some_and(|version| ARGUMENTS.is_some_and(|args| newer_setup(version, args)));
+        let open_chat = report == Report::Ready && self.home.is_some();
         let label = match report.action() {
-            Action::Configure => tr("&Connect Discord", "Discord 연결"),
+            Action::Configure => tr("&Connect accounts", "계정 연결"),
+            Action::Remove => tr("Finish &removal", "제거 마무리"),
             Action::Recover => tr("&Recover", "복구하고 시작"),
             Action::Install if newer => tr("&Update", "업데이트"),
             Action::Install => tr("&Repair install", "설치 복구"),
+            Action::Recheck if open_chat => tr("&Open chat", "대화방 열기"),
             Action::Recheck => tr("&Check again", "다시 검사"),
         };
         let (title, hint) = report.message(*KOREAN);
         surface::set(&self.heading, title)?;
         surface::set(&self.status, hint)?;
         let (reason, next) = match report.action() {
+            Action::Remove => (
+                tr("Keep your settings", "기존 설정 유지"),
+                tr(
+                    "We’ll check the installed program before removing it.\nYour settings and conversations will be kept.",
+                    "기존 프로그램을 확인한 뒤 제거해요. 설정과 대화는 지우지 않아요.",
+                ),
+            ),
             Action::Recover => (
                 tr("What recovery does", "복구하기 전에 확인해 주세요"),
                 tr(
@@ -308,19 +413,47 @@ impl Wizard {
         };
         m.info(reason, next)?;
         self.action.hwnd().SetWindowText(label)?;
+        self.management_controls(report, newer, open_chat)
+    }
+
+    fn management_controls(
+        &self,
+        report: Report,
+        newer: bool,
+        open_chat: bool,
+    ) -> win::AnyResult<()> {
+        let m = &self.monitor;
         self.update.hwnd().SetWindowText(if newer {
-            tr("&Update", "업데이트")
+            tr("&Update Cataly", "Cataly 업데이트")
         } else {
-            tr("&Install / Update", "설치 복구 / 업데이트")
+            tr("&Get latest version", "최신 버전 설치")
         })?;
-        show(self.update.hwnd(), report.action() != Action::Install);
+        show(
+            self.update.hwnd(),
+            !matches!(report.action(), Action::Install | Action::Remove),
+        );
         m.again
             .hwnd()
             .SetWindowText(tr("Check again", "다시 검사"))?;
         m.configure
             .hwnd()
             .SetWindowText(tr("Connection setup", "연결 설정"))?;
-        show(m.again.hwnd(), report.action() != Action::Recheck);
+        m.repair
+            .hwnd()
+            .SetWindowText(tr("Repair files", "파일 복구"))?;
+        m.remove.hwnd().SetWindowText(tr("Uninstall", "제거"))?;
+        show(
+            m.repair.hwnd(),
+            m.version.is_some() && !newer && report.action() != Action::Install,
+        );
+        show(
+            m.remove.hwnd(),
+            m.version.is_some() && report != Report::Legacy,
+        );
+        show(
+            m.again.hwnd(),
+            open_chat || report.action() != Action::Recheck,
+        );
         show(
             m.configure.hwnd(),
             report.action() != Action::Configure && m.version.is_some(),
@@ -354,7 +487,7 @@ impl Wizard {
             }
             self.progress.set_position(percent);
             let detail = if let Progress::Download(percent) = value {
-                format!("{caption} · {percent}%")
+                format!("{caption} · {percent}%  /  331 MB")
             } else {
                 caption.to_owned()
             };
@@ -390,7 +523,11 @@ impl Wizard {
     pub(super) fn refresh_time(&mut self) -> win::AnyResult<()> {
         if !matches!(
             self.stage,
-            Stage::Installing | Stage::Checking { .. } | Stage::Connecting | Stage::Stopping
+            Stage::Installing
+                | Stage::Checking { .. }
+                | Stage::Connecting
+                | Stage::Stopping
+                | Stage::Removing
         ) {
             return Ok(());
         }

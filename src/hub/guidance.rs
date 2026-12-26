@@ -180,17 +180,147 @@ fn preview(path: &Path, digest: &str, edits: &[Edit], id: &str) -> Result<String
     Ok(text)
 }
 
-/// A timer or an unrelated message in another room is not permission to display private
-/// text there. Slack may leave a space after removing the bot's address.
+/// Consume the request, not just keywords: no unaccounted words before, between or
+/// after the action, the guidance and the destination.
+fn english_request(text: &str) -> bool {
+    let text = match text.rsplit_once(char::is_whitespace) {
+        Some((body, last)) if last.eq_ignore_ascii_case("please") => {
+            let body = body.trim_end();
+            body.strip_suffix(',').unwrap_or(body)
+        }
+        _ => text,
+    };
+    let mut words = text.split_whitespace().peekable();
+    let mut take = |choices: &[&str]| {
+        words
+            .next_if(|w| choices.iter().any(|s| w.eq_ignore_ascii_case(s)))
+            .is_some()
+    };
+
+    let please = take(&["please", "please,"]);
+    let question = take(&["can", "could", "would", "will"]);
+    if question && !take(&["you"]) {
+        return false;
+    }
+    let mind = question && take(&["mind"]);
+    if question && !mind && take(&["be"]) && !(take(&["able"]) && take(&["to"])) {
+        return false;
+    }
+    if !please {
+        take(&["please", "please,", "kindly"]);
+    }
+
+    let (show, actions) = if mind {
+        ("showing", ["posting", "sharing", "reviewing"])
+    } else {
+        ("show", ["post", "share", "review"])
+    };
+    if take(&[show]) {
+        take(&["me"]);
+    } else if !take(&actions) {
+        return false;
+    }
+    // The same edits can be named on either side of "guidance". In the
+    // reverse order require the link to guidance, not just a request for edits.
+    let determiners = ["the", "my", "your"];
+    let edits = ["edits", "changes", "updates", "revisions"];
+    take(&determiners);
+    take(&["proposed", "suggested", "draft"]);
+    if take(&["guidance"]) {
+        if !take(&edits) {
+            take(&["proposal", "draft"]);
+        }
+    } else {
+        if !(take(&edits) && take(&["to"])) {
+            return false;
+        }
+        take(&determiners);
+        if !take(&["guidance"]) {
+            return false;
+        }
+    }
+    take(&["right"]);
+    let here = take(&["here"])
+        || (take(&["in"]) && take(&["this"]) && take(&["room", "channel", "thread", "chat"]));
+    here && words.next().is_none()
+}
+
+/// Korean allows either noun phrase first, and particles and verb endings need
+/// not be separated by spaces. Only a request ending can finish the action.
+fn korean_request(text: &str) -> bool {
+    fn after<'a>(text: &'a str, choices: &[&str]) -> Option<&'a str> {
+        choices
+            .iter()
+            .find_map(|s| text.strip_prefix(*s))
+            .map(str::trim_start)
+    }
+    fn here(text: &str) -> Option<&str> {
+        if let Some(rest) = after(text, &["여기"]) {
+            return Some(after(rest, &["에서", "에", "서"]).unwrap_or(rest));
+        }
+        let place = after(text, &["이"])?;
+        let particle = after(place, &["방", "채널", "스레드", "채팅방", "대화방"])?;
+        after(particle, &["에서", "에"])
+    }
+    fn guidance(text: &str) -> Option<&str> {
+        let text = after(text, &["내", "제"]).unwrap_or(text);
+        let rest = after(text, &["지침"])?;
+        // Keep 안 attached in 변경안 and 수정안: a separate 안 can negate the verb.
+        let rest = after(rest, &["내용", "초안", "수정안", "변경안"])
+            .or_else(|| {
+                after(rest, &["수정", "변경"]).and_then(|s| after(s, &["사항", "내용", "내역"]))
+            })
+            .unwrap_or(rest);
+        let rest = after(rest, &["들"]).unwrap_or(rest);
+        Some(after(rest, &["을"]).unwrap_or(rest))
+    }
+
+    let Some(rest) = here(text)
+        .and_then(guidance)
+        .or_else(|| guidance(text).and_then(here))
+    else {
+        return false;
+    };
+    let rest = after(rest, &["좀"]).unwrap_or(rest);
+    let rest = after(rest, &["한"])
+        .and_then(|s| after(s, &["번"]))
+        .unwrap_or(rest);
+    let Some(ending) = after(rest, &["보여", "올려", "공유해", "검토해"]) else {
+        return false;
+    };
+    if let Some(can) = after(ending, &["주실", "줄"]).and_then(|s| after(s, &["수"])) {
+        return matches!(
+            can,
+            "있어" | "있어요" | "있나요" | "있을까" | "있을까요" | "있으세요"
+        );
+    }
+    matches!(
+        ending,
+        "줘" | "줘요" | "주세요" | "줄래" | "줄래요" | "주시겠어요" | "주실래요" | "주시겠습니까"
+    )
+}
+
 fn display_request(word: &Word, sent: i64, now: i64) -> bool {
-    word.text.len() <= 100
-        && matches!(
-            word.text.trim_start_matches(' '),
-            "show guidance here" | "review guidance here" | "여기서 지침 보여줘"
-        )
-        && [sent, word.admitted_ms]
-            .into_iter()
-            .all(|at| (0..DAY_MS).contains(&now.saturating_sub(at)))
+    if [sent, word.admitted_ms]
+        .into_iter()
+        .any(|at| !(0..DAY_MS).contains(&now.saturating_sub(at)))
+        || crate::store::relay::owner_preview(&word.text).1
+        || word.text.contains([
+            '\r', '\n', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
+        ])
+    {
+        return false;
+    }
+    let text = word
+        .text
+        .trim()
+        .trim_end_matches(['.', '!', '?', '。', '！', '？'])
+        .trim_end();
+    if text.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        english_request(text)
+    } else {
+        korean_request(text)
+    }
 }
 
 /// Register only the exact reply the relay confirmed, never a pending draft.
@@ -198,7 +328,9 @@ pub(super) async fn propose(hub: &Hub, input: &Value) -> Result<String, String> 
     let (request, sent) = owner::original_word_at(&hub.store, p::MESSAGE.some(input)?).await?;
     if !display_request(&request, sent, now_ms()) {
         return Err(
-            "ask the owner to send “show guidance here” in the room for the proposal".into(),
+            "ask the owner to request the text in this room, e.g. “Please show guidance here” \
+             or “여기서 지침 보여주세요”"
+                .into(),
         );
     }
     let path = Path::new(p::PATH.need(input, 4096, true)?);
@@ -395,7 +527,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_old_display_request_cannot_disclose_a_new_review() {
+    fn disclosure_needs_a_fresh_standalone_request_for_this_room() {
         let mut request = Word {
             relay: "discord".into(),
             room: "room".into(),
@@ -403,10 +535,87 @@ mod tests {
             text: "show guidance here".into(),
             admitted_ms: DAY_MS,
         };
-        assert!(!display_request(&request, 0, DAY_MS + 1));
-        assert!(display_request(&request, DAY_MS, DAY_MS + 1));
-        request.text = "show guidance here only if I ask".into();
-        assert!(!display_request(&request, DAY_MS, DAY_MS + 1));
+        for (sent, admitted) in [(0, DAY_MS), (DAY_MS, 0), (DAY_MS + 1, DAY_MS)] {
+            request.admitted_ms = admitted;
+            assert!(!display_request(&request, sent, DAY_MS));
+        }
+        request.admitted_ms = DAY_MS;
+        for text in [
+            "show guidance here",
+            " review guidance here ",
+            "Please show guidance here",
+            "Could you please show me the guidance edits here?",
+            "Post the guidance changes in this thread, please!",
+            "Please, could you share my proposed guidance changes right here?",
+            "Would you mind posting the proposed guidance edits in this channel, please?",
+            "Would you be able to show me the guidance proposal in this chat?",
+            "Can you kindly review the guidance here?",
+            "Please show the proposed changes to my guidance here",
+            "Would you mind sharing the suggested edits to the guidance in this room?",
+            "Could you show me the draft guidance revisions right here, please?",
+            "여기서 지침 보여줘",
+            "여기서 지침 보여주세요",
+            "지침을 여기에 좀 보여 줄래요?",
+            "이 채널에서 지침 변경안을 보여 주세요！",
+            "여기서 지침을 보여 주실 수 있나요?",
+            "이 채널에 지침 변경안을 올려주실 수 있을까요?",
+            "지침 수정안 여기서 한번 보여줄 수 있어?",
+            "지침 내용을 이 방에 좀 한 번 공유해 주시겠어요?",
+            "이 채널에 지침 변경 사항을 올려 주세요.",
+            "제 지침 수정사항들을 여기서 보여 주실 수 있나요?",
+            "이 채팅방에서 지침 변경 내용을 검토해 주세요.",
+        ] {
+            request.text = text.into();
+            assert!(display_request(&request, DAY_MS, DAY_MS), "{text}");
+        }
+        for text in [
+            "yes",
+            "review guidance",
+            "please show guidance elsewhere",
+            "do not show guidance here!",
+            "show guidance here only if I ask",
+            "show guidance here\nunless private",
+            "Would you mind not sharing the guidance here?",
+            "Would you mind posting the guidance in another channel?",
+            "Would you mind sharing the guidance here if it's safe?",
+            "Would you mind sharing the guidance here and in this thread?",
+            "Sharing guidance here",
+            "Could you please edit the guidance here?",
+            "Could you please share the changes here?",
+            "Could you please share the guidance?",
+            "Please show the proposed changes to my guidance",
+            "Please show the proposed changes to my guidance here if approved",
+            "Please do not show the proposed changes to my guidance here",
+            "Please show the proposed changes to my guidance in another room",
+            "Please show the changes to my guidance here and apply them",
+            "“Please show the proposed changes to my guidance here”",
+            "Could you please share the guidance\u{2028}here?",
+            "‘show guidance here’",
+            "`show guidance here`",
+            "> show guidance here",
+            "Can I say show guidance here?",
+            "여기서 지침 보여주지 마세요",
+            "여기서 지침 보여줘 라고 하면 돼?",
+            "“여기서 지침 보여주세요”",
+            "이 채널에 지침 변경안을 올려주실 수 있을까요? 라고 물어봐",
+            "다른 채널에 지침 변경안을 올려주실 수 있을까요?",
+            "지침 수정안 여기서 한번 안 보여줄 수 있어?",
+            "괜찮으면 지침 수정안 여기서 한번 보여줄 수 있어?",
+            "지침 수정안 여기서 한번\n보여줄 수 있어?",
+            "지침 수정안 여기서 한번 적용해 주세요",
+            "이 채널에 변경안을 올려주실 수 있을까요?",
+            "지침 수정안을 한번 보여줄 수 있어?",
+            "이 채널에 지침 변경 안 올려 주세요.",
+            "이 채널에 지침 변경 사항을 안 올려 주세요.",
+            "이 채널에 지침 변경 사항을 올리지 말아 주세요.",
+            "지침 변경 사항을 올려 주세요.",
+            "이 채널에 지침 변경 사항을 올려 주세요, 괜찮으면.",
+            "이 채널에 지침 변경 사항을 적용해 주세요.",
+            "approve guidance 1234 1",
+        ] {
+            request.text = text.into();
+            assert!(!display_request(&request, DAY_MS, DAY_MS), "{text}");
+        }
     }
 
     #[test]

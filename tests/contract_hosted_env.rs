@@ -1,7 +1,7 @@
 //! Stock OMP's setting environment variables against the hosted policy (DESIGN 12.2 A13). OMP ranks
 //! a setting's own variable above every `--config` overlay and fills an unset or empty one from
-//! `.env` files, the working tree's included. Every launch therefore sets each bound variable to the
-//! overlay's value (`src/omp/tools.rs` `ENV`). This contract finds every binding of a pinned setting
+//! `.env` files, the working tree's included. Only explicit overrides and look-only denials pin
+//! kernel variables (`src/omp/tools.rs` `ENV`). This contract finds every binding of a pinned setting
 //! through stock OMP's public `config set --json` report, and proves that hostile values inherited
 //! or in a project `.env` cannot re-enable eval in a Tern lead or lane or a headless lead.
 //! Run: `CATALY_CONTRACT_OMP=1 cargo test --release --test contract_hosted_env -- --nocapture`
@@ -67,7 +67,9 @@ export default function (pi: ExtensionAPI) {
     walk(overlay, '');
     const env: Record<string, string | null> = {};
     for (const name of NAMES) env[name] = process.env[name] ?? null;
-    appendFileSync(FILE, JSON.stringify({ session: ctx.sessionManager.getSessionId(), pins, env }) + '\n');
+    const get = (id: string) => lookup(id)?.get(pi.pi.settings);
+    const profile = { py: get('eval.py'), js: get('eval.js'), approval: get('tools.approval'), timeout: get('ask.timeout') };
+    appendFileSync(FILE, JSON.stringify({ session: ctx.sessionManager.getSessionId(), pins, env, profile }) + '\n');
   });
 }
 ";
@@ -86,14 +88,10 @@ fn hostile_env() -> Vec<(&'static str, &'static str)> {
 
 /// A stock session as an adversarial owner environment leaves it: a hostile project `.env` for
 /// every launch, and the read-back extension next to the harness's request witness.
-fn hosted(runtime: &str, fallback: bool) -> Hosted {
+fn hosted(runtime: &str) -> Hosted {
     let host = Hosted::new(
         runtime,
-        if fallback {
-            "retry:\n  modelFallback: true\n  fallbackOn: usage-limit\n  fallbackChains:\n    default: [fake/primary]\n"
-        } else {
-            ""
-        },
+        "retry:\n  modelFallback: true\n  fallbackOn: usage-limit\n  usageAwareFallback: true\n  fallbackChains:\n    default: [fake/primary]\n",
     );
     let root = &host.hub.root;
     let dotenv = hostile_env()
@@ -102,6 +100,11 @@ fn hosted(runtime: &str, fallback: bool) -> Hosted {
         .collect::<Vec<_>>()
         .join("\n");
     std::fs::write(root.join("work/.env"), dotenv).unwrap();
+    install_readback(root);
+    host
+}
+
+fn install_readback(root: &Path) {
     let names: Vec<&str> = ENV.iter().map(|b| b.name).collect();
     let extension = READBACK
         .replace("NAMES", &serde_json::to_string(&names).unwrap())
@@ -110,7 +113,6 @@ fn hosted(runtime: &str, fallback: bool) -> Hosted {
             &serde_json::to_string(&root.join("readback.jsonl")).unwrap(),
         );
     std::fs::write(root.join("agent/extensions/readback.ts"), extension).unwrap();
-    host
 }
 
 /// Replaces the Tern stand-in with a terminal whose tabs inherit the hostile variables. The red
@@ -195,6 +197,16 @@ fn request(host: &Hosted, from: usize, lane: Option<&str>) -> Surface {
     })
 }
 
+fn readback(host: &Hosted, surface: &Surface, label: &str) -> Value {
+    let session = &surface.agent.as_ref().expect("request witness").session;
+    std::fs::read_to_string(host.hub.root.join("readback.jsonl"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|r| r["session"] == *session.as_str())
+        .unwrap_or_else(|| panic!("{label}: no read-back for session {session}"))
+}
+
 /// Everything that makes a hosted session break the policy: an advertised H tool or helper, and a
 /// pinned setting stock OMP does not resolve to its overlay value (records: each pinned entry).
 fn failures(host: &Hosted, surface: &Surface, role: Role, label: &str) -> Vec<String> {
@@ -203,17 +215,21 @@ fn failures(host: &Hosted, surface: &Surface, role: Role, label: &str) -> Vec<St
         .into_iter()
         .map(|v| format!("{label}: {v:?}"))
         .collect();
-    let session = &surface.agent.as_ref().expect("request witness").session;
-    let readback = std::fs::read_to_string(host.hub.root.join("readback.jsonl")).unwrap();
-    let record: Value = readback
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .find(|r| r["session"] == *session.as_str())
-        .unwrap_or_else(|| panic!("{label}: no read-back for session {session}"));
+    let record = readback(host, surface, label);
     let pins = record["pins"].as_object().expect("pins");
     assert!(
-        pins.contains_key("eval.py") && pins.contains_key("ask.timeout"),
+        pins.contains_key("eval.py")
+            && pins.contains_key("eval.js")
+            && pins["retry.fallbackOn"]["effective"] == "except-usage-limit",
         "{label}: not the hosted overlay: {record}"
+    );
+    assert_eq!(
+        pins["retry.usageAwareFallback"]["effective"], false,
+        "{record}"
+    );
+    assert_eq!(
+        pins["retry.modelFallback"]["effective"], false,
+        "a usage-only profile cannot walk a non-quota chain: {record}"
     );
     for (id, pin) in pins {
         let (pinned, effective) = (&pin["pinned"], &pin["effective"]);
@@ -256,6 +272,17 @@ fn lane(host: &Hosted, key: &str, label: &str) -> Vec<String> {
         &format!("{label} active goal"),
     ));
     out
+}
+
+fn look_only(host: &Hosted, label: &str) -> Vec<String> {
+    let before = host.model.bodies().len();
+    host.open("env-look", true);
+    failures(
+        host,
+        &request(host, before, Some("env-look")),
+        Role::LookOnly,
+        label,
+    )
 }
 
 /// Every setting leaf of the overlays the hub wrote, keyed as stock OMP's schema names them.
@@ -543,11 +570,55 @@ fn stock_bindings(host: &Hosted) -> BTreeSet<(String, String)> {
 }
 
 #[test]
+fn stock_eval_inherits_kernel_settings_and_preserves_omp_approvals_and_form_timeout() {
+    if !enabled() {
+        return;
+    }
+    for (eval, settings, py) in [
+        (None, "", true),
+        (None, "eval:\n  py: false\n", false),
+        (Some("on"), "eval:\n  py: false\n", true),
+    ] {
+        let mut host = Hosted::with_eval(
+            "headless",
+            &format!("{settings}tools:\n  approval:\n    eval: prompt\nask:\n  timeout: 15\n"),
+            eval,
+        );
+        install_readback(&host.hub.root);
+        host.start();
+        let witness = |surface: &Surface| {
+            assert!(surface.tools.contains("eval"), "{surface:?}");
+            let record = readback(&host, surface, "eval profile");
+            let profile = &record["profile"];
+            assert_eq!(profile["py"], py, "{record}");
+            assert_eq!(profile["js"], true, "{record}");
+            assert_eq!(profile["approval"]["eval"], "prompt", "{record}");
+            assert_eq!(profile["timeout"], 15, "{record}");
+            for binding in ENV {
+                assert_eq!(
+                    record["env"][binding.name].as_str(),
+                    eval.map(|_| "1"),
+                    "{record}"
+                );
+            }
+        };
+        let from = host.lead("Witness eval kernel settings");
+        witness(&request(&host, from, None));
+        if !py {
+            let before = host.model.bodies().len();
+            host.open("eval-profile", false);
+            witness(&request(&host, before, Some("eval-profile")));
+        }
+        assert!(host.hub.stop().success());
+    }
+}
+
+#[test]
 fn headless_lead_and_lane_keep_pins_against_listed_and_dotenv_variables() {
     if !enabled() {
         return;
     }
-    let mut host = hosted("headless", true);
+    let mut host = hosted("headless");
     // The owner lists the bound variables as "credentials" and the hub has them: passed on, unless
     // the launch pins them last.
     let config = std::fs::read_to_string(host.hub.config_path()).unwrap();
@@ -563,14 +634,7 @@ fn headless_lead_and_lane_keep_pins_against_listed_and_dotenv_variables() {
     host.start();
     let mut out = lead(&host, "headless lead");
     out.extend(lane(&host, "env-lane", "headless lane"));
-    let before = host.model.bodies().len();
-    host.open("env-look", true);
-    out.extend(failures(
-        &host,
-        &request(&host, before, Some("env-look")),
-        Role::LookOnly,
-        "headless look-only",
-    ));
+    out.extend(look_only(&host, "headless look-only"));
     assert_eq!(out, Vec::<String>::new());
     let found = stock_bindings(&host);
     let table: Vec<(&str, &str)> = ENV.iter().map(|b| (b.setting, b.name)).collect();
@@ -588,11 +652,12 @@ fn tern_lead_and_lane_keep_pins_against_inherited_and_dotenv_variables() {
     if !enabled() {
         return;
     }
-    let mut host = hosted("tern", false);
+    let mut host = hosted("tern");
     hostile_terminal(&host, false);
     host.start();
     let mut out = lead(&host, "Tern lead");
     out.extend(lane(&host, "env-lane", "Tern lane"));
+    out.extend(look_only(&host, "Tern look-only"));
     assert_eq!(out, Vec::<String>::new());
     assert!(host.hub.stop().success());
 }
@@ -603,7 +668,7 @@ fn tern_without_the_pins_fails_the_contract() {
     if !enabled() {
         return;
     }
-    let mut host = hosted("tern", false);
+    let mut host = hosted("tern");
     hostile_terminal(&host, true);
     host.start();
     let red = lead(&host, "red Tern lead without pins");

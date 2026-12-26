@@ -10,13 +10,21 @@ use std::time::Duration;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::watch;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
-use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
+use twilight_model::gateway::event::EventType;
+use twilight_model::gateway::payload::incoming::Hello;
+use twilight_model::gateway::payload::outgoing::{
+    Heartbeat, Identify, Resume, UpdatePresence, UpdateVoiceState,
+    identify::{IdentifyInfo, IdentifyProperties},
+    update_presence::UpdatePresencePayload,
+};
+use twilight_model::gateway::presence::{Activity, ActivityType, MinimalActivity, Status};
+use twilight_model::gateway::{Capabilities, CloseCode, Intents, OpCode, ShardId};
 
-use crate::relay::http::{self, Io};
+use crate::relay::http::{self, Base, WebSocket as Socket};
 use crate::sys::backoff::Backoff;
 
 /// Largest incoming frame (DISC-IN req. 17).
@@ -34,12 +42,13 @@ const IDENTIFY_GAP: Duration = Duration::from_secs(6);
 /// Close 4008 (rate limited) waits at least this long.
 const RATE_LIMITED: Duration = Duration::from_secs(60);
 
-type Socket = WebSocketStream<Box<dyn Io>>;
-
 /// Intents: guild messages, direct messages, message content, and guilds when threads are followed;
 /// voice adds guilds and voice states (VOICE req. 51).
-pub(crate) fn intents(follow_threads: bool, voice: bool) -> u64 {
-    (1 << 9) | (1 << 12) | (1 << 15) | u64::from(follow_threads || voice) | (u64::from(voice) << 7)
+pub(crate) fn intents(follow_threads: bool, voice: bool) -> Intents {
+    let mut intents = Intents::GUILD_MESSAGES | Intents::DIRECT_MESSAGES | Intents::MESSAGE_CONTENT;
+    intents.set(Intents::GUILDS, follow_threads || voice);
+    intents.set(Intents::GUILD_VOICE_STATES, voice);
+    intents
 }
 
 /// Frames other parts of the hub send on the connection (voice's op 4), sent only once READY or
@@ -47,101 +56,44 @@ pub(crate) fn intents(follow_threads: bool, voice: bool) -> u64 {
 pub(crate) type Ops = std::sync::Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<QueuedOp>>>;
 
 pub(crate) struct QueuedOp {
-    pub(crate) frame: Value,
+    frame: UpdateVoiceState,
     /// Only subscription joins carry revocation; leaves must survive teardown.
-    pub(crate) revoked: Option<futures_util::future::BoxFuture<'static, ()>>,
+    revoked: Option<futures_util::future::BoxFuture<'static, ()>>,
 }
 
-/// A WebSocket URL: `wss://host[:port][/path]`, or `ws://` for a loopback host only.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WsUrl {
-    tls: bool,
-    host: String,
-    port: u16,
-    path: String,
-}
-
-impl WsUrl {
-    pub(crate) fn parse(url: &str) -> Result<Self, String> {
-        let (tls, rest) = if let Some(rest) = url.strip_prefix("wss://") {
-            (true, rest)
-        } else if let Some(rest) = url.strip_prefix("ws://") {
-            (false, rest)
-        } else {
-            return Err("the Gateway URL must start with wss://".into());
+#[cfg(any(feature = "voice", test))]
+impl QueuedOp {
+    pub(crate) fn voice(
+        guild: u64,
+        channel: Option<u64>,
+        revoked: Option<futures_util::future::BoxFuture<'static, ()>>,
+    ) -> Result<Self, String> {
+        use twilight_model::id::{
+            Id,
+            marker::{ChannelMarker, GuildMarker},
         };
-        let rest = rest.split(['?', '#']).next().unwrap_or_default();
-        if rest.contains('@') || rest.chars().any(char::is_whitespace) {
-            return Err("the Gateway URL must not carry credentials".into());
-        }
-        let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-        let (host, port) = match authority.rsplit_once(':') {
-            Some((h, p)) => (
-                h,
-                p.parse::<u16>()
-                    .map_err(|_| "bad Gateway port".to_string())?,
-            ),
-            None => (authority, if tls { 443 } else { 80 }),
-        };
-        if host.is_empty() {
-            return Err("the Gateway URL has no host".into());
-        }
-        let url = Self {
-            tls,
-            host: host.to_ascii_lowercase(),
-            port,
-            path: path.trim_end_matches('/').to_string(),
-        };
-        if !tls && !url.loopback() {
-            return Err("ws:// is allowed only for a loopback host".into());
-        }
-        Ok(url)
-    }
-
-    fn loopback(&self) -> bool {
-        self.host == "localhost"
-            || self
-                .host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-    }
-
-    /// Discord's own Gateway host.
-    fn discord(&self) -> bool {
-        self.tls && (self.host == "discord.gg" || self.host.ends_with(".discord.gg"))
-    }
-
-    fn text(&self) -> String {
-        let scheme = if self.tls { "wss" } else { "ws" };
-        format!(
-            "{scheme}://{}:{}{}/?v=10&encoding=json",
-            self.host, self.port, self.path
-        )
+        let guild = Id::<GuildMarker>::new_checked(guild).ok_or("invalid voice guild ID")?;
+        let channel = channel
+            .map(|id| Id::<ChannelMarker>::new_checked(id).ok_or("invalid voice channel ID"))
+            .transpose()?;
+        Ok(Self {
+            frame: UpdateVoiceState::new(guild, channel, false, false),
+            revoked,
+        })
     }
 }
 
-/// Whether a resume URL from READY may be used (DISC-IN req. 19). With a loopback test Gateway only
-/// loopback resume URLs are, so the real Gateway is never contacted (DISC-OUT req. 10).
-pub(crate) fn resume_url(first: &WsUrl, offered: &str) -> Option<WsUrl> {
-    let url = WsUrl::parse(offered).ok()?;
-    if first.loopback() {
-        url.loopback().then_some(url)
-    } else {
-        url.discord().then_some(url)
-    }
+fn gateway_endpoint(url: &Base) -> String {
+    let scheme = if url.is_tls() { "wss" } else { "ws" };
+    format!(
+        "{scheme}://{}{}/?v=10&encoding=json",
+        url.authority(),
+        url.path()
+    )
 }
 
-/// Close codes that stop intake, with their meaning (DISC-IN req. 20).
-pub(crate) fn fatal_close(code: u16) -> Option<&'static str> {
-    Some(match code {
-        4004 => "the bot token was refused (4004 authentication failed)",
-        4010 => "invalid shard (4010)",
-        4011 => "sharding required (4011)",
-        4012 => "invalid API version (4012)",
-        4013 => "invalid intents (4013)",
-        4014 => "disallowed intents: enable Message Content Intent in the Developer Portal (4014)",
-        _ => return None,
-    })
+fn resume_url(first: &Base, offered: &str) -> Option<Base> {
+    Base::service_socket(offered, "discord.gg", first.is_loopback())
 }
 
 /// How one connection ended.
@@ -165,12 +117,25 @@ pub(crate) enum End {
 
 /// The classification of a close frame (DISC-IN req. 20).
 pub(crate) fn close_end(code: u16) -> End {
-    if let Some(meaning) = fatal_close(code) {
-        return End::Fatal(meaning.into());
-    }
-    match code {
-        4008 => End::RateLimited,
-        1000 | 1001 | 4003 | 4005 | 4007 | 4009 => End::Identify(format!("closed with {code}")),
+    match CloseCode::try_from(code) {
+        Ok(c) if !c.can_reconnect() => {
+            let help = match c {
+                CloseCode::DisallowedIntents => {
+                    ": enable Message Content Intent in the Developer Portal"
+                }
+                CloseCode::AuthenticationFailed => ": the bot token was refused",
+                _ => "",
+            };
+            End::Fatal(format!("{c} ({code}){help}"))
+        }
+        Ok(CloseCode::RateLimited) => End::RateLimited,
+        Ok(
+            CloseCode::NotAuthenticated
+            | CloseCode::AlreadyAuthenticated
+            | CloseCode::InvalidSequence
+            | CloseCode::SessionTimedOut,
+        ) => End::Identify(format!("closed with {code}")),
+        _ if matches!(code, 1000 | 1001) => End::Identify(format!("closed with {code}")),
         _ => End::Resume(format!("closed with {code}")),
     }
 }
@@ -194,31 +159,31 @@ pub(crate) trait Handler: Send + Sync + 'static {
 }
 
 /// The known session for a resume.
-#[derive(Debug, Clone)]
 struct Session {
-    url: WsUrl,
+    url: Base,
     id: String,
     seq: u64,
 }
 
+// Read top-level keys only. Twilight's substring scanner can pick up nested `op`, `s`
+// or `t` before the envelope; dispatch data must survive unchanged for durable admission.
 #[derive(Deserialize)]
-struct Frame {
+struct Frame<T = Value> {
     op: u8,
     s: Option<u64>,
     t: Option<String>,
-    #[serde(default)]
-    d: Value,
+    d: Option<T>,
 }
 
 /// The Gateway client of one bot.
 pub(crate) struct Gateway {
-    pub(crate) url: WsUrl,
+    pub(crate) url: Base,
     pub(crate) token: String,
-    pub(crate) intents: u64,
+    pub(crate) intents: Intents,
     pub(crate) ops: Option<Ops>,
     /// The presence to show as it changes (`[discord] presence = "auto"`); `None` shows
     /// [`presence`] always.
-    pub(crate) presence: Option<watch::Receiver<Value>>,
+    pub(crate) presence: Option<watch::Receiver<UpdatePresence>>,
     /// The least time between two presences one connection shows ([`PRESENCE_GAP`]).
     pub(crate) presence_gap: Duration,
 }
@@ -284,17 +249,8 @@ impl Gateway {
         }
     }
 
-    async fn open(url: &WsUrl) -> Result<Socket, String> {
-        http::websocket(url.tls, &url.host, url.port, &url.text(), FRAME_MAX).await
-    }
-
-    fn identify(&self, presence: &Value) -> Value {
-        json!({"op": 2, "d": {
-            "token": self.token,
-            "intents": self.intents,
-            "properties": {"os": std::env::consts::OS, "browser": "cataly", "device": "cataly"},
-            "presence": presence,
-        }})
+    async fn open(url: &Base) -> Result<Socket, String> {
+        http::websocket(url, &gateway_endpoint(url), FRAME_MAX).await
     }
 
     /// Reads HELLO and sends identify (showing the newest `presence`, read once HELLO came, and
@@ -303,16 +259,15 @@ impl Gateway {
         &self,
         ws: &mut Socket,
         session: Option<&Session>,
-        presence: Option<&mut watch::Receiver<Value>>,
-        shown: &mut Value,
+        presence: Option<&mut watch::Receiver<UpdatePresence>>,
+        shown: &mut Option<UpdatePresencePayload>,
     ) -> Result<Duration, End> {
         let interval = match timeout(HELLO, ws.next()).await {
-            Ok(Some(Ok(Message::Text(text)))) => {
-                match serde_json::from_str::<Frame>(text.as_str()) {
-                    Ok(f) if f.op == 10 => f.d.get("heartbeat_interval").and_then(Value::as_u64),
-                    _ => None,
-                }
-            }
+            Ok(Some(Ok(Message::Text(text)))) => serde_json::from_str::<Frame<Hello>>(&text)
+                .ok()
+                .filter(|f| OpCode::from(f.op) == Some(OpCode::Hello))
+                .and_then(|frame| frame.d)
+                .map(|hello| hello.heartbeat_interval),
             Ok(Some(Ok(Message::Close(Some(close))))) => {
                 return Err(close_end(u16::from(close.code)));
             }
@@ -322,34 +277,46 @@ impl Gateway {
         let Some(interval) = interval.filter(|ms| (100..=120_000).contains(ms)) else {
             return Err(End::Resume("bad HELLO".into()));
         };
-        let hello = if let Some(s) = session {
-            json!({"op": 6, "d": {"token": self.token, "session_id": s.id, "seq": s.seq}})
+        if let Some(s) = session {
+            send(ws, &Resume::new(s.seq, &s.id, &self.token))
+                .await
+                .map_err(End::Resume)?;
         } else {
-            *shown = newest(presence);
-            self.identify(shown)
-        };
-        send(ws, &hello).await.map_err(End::Resume)?;
+            let identify = Identify::new(IdentifyInfo {
+                capabilities: Capabilities::empty(),
+                compress: false,
+                intents: self.intents,
+                large_threshold: 50,
+                presence: Some(newest(presence).d),
+                properties: IdentifyProperties::new("cataly", "cataly", std::env::consts::OS),
+                shard: Some(ShardId::ONE),
+                token: self.token.clone(),
+            });
+            send(ws, &identify).await.map_err(End::Resume)?;
+            *shown = identify.d.presence;
+        }
         Ok(Duration::from_millis(interval))
     }
 
     /// The session READY names, with its resume URL checked (DISC-IN req. 19).
-    fn ready(&self, frame: &Frame) -> Result<Session, End> {
-        let id = frame
-            .d
-            .get("session_id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| End::Identify("READY without a session".into()))?;
-        let offered = frame
-            .d
-            .get("resume_gateway_url")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let url = resume_url(&self.url, offered)
+    fn ready(&self, data: Value, seq: u64) -> Result<Session, End> {
+        // Only these fields belong to session recovery; don't parse the guilds or user again.
+        #[derive(Deserialize)]
+        struct Ready {
+            session_id: String,
+            resume_gateway_url: Option<String>,
+        }
+        let ready = Ready::deserialize(data)
+            .map_err(|_| End::Identify("READY without a session".into()))?;
+        let url = ready
+            .resume_gateway_url
+            .as_deref()
+            .and_then(|url| resume_url(&self.url, url))
             .ok_or_else(|| End::Identify("refused resume URL".into()))?;
         Ok(Session {
             url,
-            id: id.to_string(),
-            seq: frame.s.unwrap_or(0),
+            id: ready.session_id,
+            seq,
         })
     }
 
@@ -368,7 +335,7 @@ impl Gateway {
         // A presence equal to the one shown last is not sent again.
         let mut presence = self.presence.clone();
         let mut owed = None;
-        let mut shown_value = Value::Null;
+        let mut shown_value = None;
         let interval = match self
             .greet(
                 &mut ws,
@@ -410,11 +377,11 @@ impl Gateway {
                     }
                     owed = None;
                     let now = newest(presence.as_mut());
-                    if now != shown_value {
-                        if let Err(e) = send(&mut ws, &json!({"op": 3, "d": now})).await {
+                    if Some(&now.d) != shown_value.as_ref() {
+                        if let Err(e) = send(&mut ws, &now).await {
                             return End::Resume(e);
                         }
-                        shown_value = now;
+                        shown_value = Some(now.d);
                         shown = Instant::now();
                     }
                 }
@@ -447,7 +414,7 @@ impl Gateway {
                         return End::Resume("heartbeat ACK missed".into());
                     }
                     let seq = session.as_ref().map(|s| s.seq);
-                    if let Err(e) = send(&mut ws, &json!({"op": 1, "d": seq})).await {
+                    if let Err(e) = send(&mut ws, &Heartbeat::new(seq)).await {
                         return End::Resume(e);
                     }
                     awaiting_ack = true;
@@ -467,54 +434,54 @@ impl Gateway {
                     let Ok(frame) = serde_json::from_str::<Frame>(text.as_str()) else {
                         return End::Resume("unreadable frame".into());
                     };
-                    match frame.op {
-                        0 => {
+                    match OpCode::from(frame.op) {
+                        Some(OpCode::Dispatch) => {
                             if let (Some(s), Some(seq)) = (session.as_mut(), frame.s) {
                                 s.seq = s.seq.max(seq);
                             }
-                            match frame.t.as_deref() {
-                                Some("READY") => {
-                                    match self.ready(&frame) {
+                            let Some(kind) = frame.t.as_deref() else { continue };
+                            let data = frame.d.unwrap_or_default();
+                            match EventType::try_from(kind) {
+                                Ok(EventType::Ready) => {
+                                    match self.ready(data, frame.s.unwrap_or_default()) {
                                         Ok(s) => *session = Some(s),
-                                        Err(end) => {
-                                            *session = None;
-                                            return end;
-                                        }
+                                        Err(end) => return end,
                                     }
                                     ready = true;
                                     handler.link(None);
                                     handler.established(false).await;
                                 }
-                                Some("RESUMED") => {
+                                Ok(EventType::Resumed) => {
                                     ready = true;
                                     handler.link(None);
                                     // Presence is sent again after a resume (DISC-OUT req. 84), the
                                     // newest; a change owed till now goes with it.
                                     owed = None;
-                                    shown_value = newest(presence.as_mut());
-                                    if let Err(e) = send(&mut ws, &json!({"op": 3, "d": shown_value})).await {
+                                    let now = newest(presence.as_mut());
+                                    if let Err(e) = send(&mut ws, &now).await {
                                         return End::Resume(e);
                                     }
+                                    shown_value = Some(now.d);
                                     shown = Instant::now();
                                     handler.established(true).await;
                                 }
-                                Some(kind) if ready || resuming => {
-                                    handler.dispatch(kind, frame.d, read_at).await;
+                                _ if ready || resuming => {
+                                    handler.dispatch(kind, data, read_at).await;
                                 }
                                 _ => {}
                             }
                         }
-                        1 => {
+                        Some(OpCode::Heartbeat) => {
                             let seq = session.as_ref().map(|s| s.seq);
-                            if let Err(e) = send(&mut ws, &json!({"op": 1, "d": seq})).await {
+                            if let Err(e) = send(&mut ws, &Heartbeat::new(seq)).await {
                                 return End::Resume(e);
                             }
                             awaiting_ack = true;
                             handler.pulse(false);
                         }
-                        7 => return End::Reconnect,
-                        9 => return End::Invalid(frame.d == Value::Bool(true)),
-                        11 => {
+                        Some(OpCode::Reconnect) => return End::Reconnect,
+                        Some(OpCode::InvalidSession) => return End::Invalid(frame.d == Some(Value::Bool(true))),
+                        Some(OpCode::HeartbeatAck) => {
                             awaiting_ack = false;
                             handler.pulse(true);
                         }
@@ -526,40 +493,55 @@ impl Gateway {
     }
 }
 
-fn presence() -> Value {
-    json!({"status": "online", "since": null, "activities": [], "afk": false})
+fn presence() -> UpdatePresence {
+    // Clearing custom status uses an empty activity list, which UpdatePresence::new rejects.
+    UpdatePresence {
+        op: OpCode::PresenceUpdate,
+        d: UpdatePresencePayload {
+            status: Status::Online,
+            activities: Vec::new(),
+            since: None,
+            afk: false,
+        },
+    }
 }
 
 /// The presence that shows Cataly's state (`[discord] presence = "auto"`): online while it runs,
 /// idle while it starts, recovers or sleeps, do not disturb while it is held, stopped or failed,
 /// with its state in the panel's words as the custom status.
 pub(crate) fn presence_of(
-    state: crate::jobs::ops::render::LeadState,
+    state: crate::jobs::ops::status::LeadState,
     lang: crate::config::Language,
-) -> Value {
-    use crate::jobs::ops::render::LeadState;
-    let status = match state {
-        LeadState::Working | LeadState::Idle | LeadState::Blocked | LeadState::Off => "online",
-        LeadState::Starting | LeadState::Recovering | LeadState::Asleep => "idle",
-        LeadState::Error | LeadState::Stopped | LeadState::Held => "dnd",
+) -> UpdatePresence {
+    use crate::jobs::ops::status::LeadState;
+    let mut update = presence();
+    update.d.status = match state {
+        LeadState::Off => return update,
+        LeadState::Working | LeadState::Idle | LeadState::Blocked => Status::Online,
+        LeadState::Starting | LeadState::Recovering | LeadState::Asleep => Status::Idle,
+        LeadState::Error | LeadState::Stopped | LeadState::Held => Status::DoNotDisturb,
     };
-    let activities = if state == LeadState::Off {
-        json!([])
-    } else {
-        json!([{"type": 4, "name": "Custom Status", "state": format!("Cataly: {}", state.word(lang))}])
+    let activity = MinimalActivity {
+        kind: ActivityType::Custom,
+        name: "Custom Status".into(),
+        url: None,
     };
-    json!({"status": status, "since": null, "activities": activities, "afk": false})
+    update.d.activities.push(Activity {
+        state: Some(format!("Cataly: {}", state.word(lang))),
+        ..Activity::from(activity)
+    });
+    update
 }
 
 /// The newest presence to show, marked seen; [`presence`] without a followed one.
-fn newest(followed: Option<&mut watch::Receiver<Value>>) -> Value {
+fn newest(followed: Option<&mut watch::Receiver<UpdatePresence>>) -> UpdatePresence {
     followed.map_or_else(presence, |p| p.borrow_and_update().clone())
 }
 
 /// A change owed until the gap ends survives cancellation by other Gateway events.
 /// Only [`newest`] reads the value, so changes during the gap coalesce.
 async fn presence_changed(
-    followed: Option<&mut watch::Receiver<Value>>,
+    followed: Option<&mut watch::Receiver<UpdatePresence>>,
     owed: Option<Instant>,
 ) -> bool {
     if let Some(deadline) = owed {
@@ -580,8 +562,9 @@ async fn next_op(ops: Option<&mut tokio::sync::mpsc::Receiver<QueuedOp>>) -> Opt
     }
 }
 
-async fn send(ws: &mut Socket, value: &Value) -> Result<(), String> {
-    match timeout(WRITE, ws.send(Message::text(value.to_string()))).await {
+async fn send(ws: &mut Socket, value: &impl serde::Serialize) -> Result<(), String> {
+    let text = serde_json::to_string(value).map_err(|e| format!("invalid Gateway payload: {e}"))?;
+    match timeout(WRITE, ws.send(Message::text(text))).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(format!("write failed: {e}")),
         Err(_) => Err("write took over 3 s".into()),
@@ -591,29 +574,36 @@ async fn send(ws: &mut Socket, value: &Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
     use std::sync::{Arc, Mutex};
     use tokio::net::TcpListener;
 
     #[test]
     fn urls_and_close_codes() {
-        let real = WsUrl::parse("wss://gateway.discord.gg").unwrap();
+        let real = Base::socket("wss://gateway.discord.gg").unwrap();
         assert!(resume_url(&real, "wss://gateway-us-east1-b.discord.gg").is_some());
         assert!(resume_url(&real, "wss://evil.example").is_none());
         assert!(resume_url(&real, "wss://user@gateway.discord.gg").is_none());
         assert!(resume_url(&real, "ws://gateway.discord.gg").is_none());
-        assert!(WsUrl::parse("ws://example.com").is_err());
-        let fake = WsUrl::parse("ws://127.0.0.1:9").unwrap();
+        assert!(Base::socket("ws://example.com").is_err());
+        let fake = Base::socket("ws://127.0.0.1:9").unwrap();
         assert!(resume_url(&fake, "wss://gateway.discord.gg").is_none());
         assert!(resume_url(&fake, "ws://127.0.0.1:10").is_some());
-        assert_eq!(fake.text(), "ws://127.0.0.1:9/?v=10&encoding=json");
+        assert_eq!(
+            gateway_endpoint(&fake),
+            "ws://127.0.0.1:9/?v=10&encoding=json"
+        );
         assert!(matches!(close_end(4004), End::Fatal(_)));
         assert!(matches!(close_end(4014), End::Fatal(m) if m.contains("Message Content")));
         assert_eq!(close_end(4008), End::RateLimited);
         assert!(matches!(close_end(4009), End::Identify(_)));
         assert!(matches!(close_end(4000), End::Resume(_)));
-        assert_eq!(intents(true, false), (1 << 9) | (1 << 12) | (1 << 15) | 1);
         assert_eq!(
-            intents(false, true),
+            intents(true, false).bits(),
+            (1 << 9) | (1 << 12) | (1 << 15) | 1
+        );
+        assert_eq!(
+            intents(false, true).bits(),
             (1 << 9) | (1 << 12) | (1 << 15) | (1 << 7) | 1
         );
     }
@@ -675,7 +665,7 @@ mod tests {
                     Script::ReadyThenReconnect => {
                         ws.send(Message::text(ready.to_string())).await.unwrap();
                         ws.send(Message::text(
-                            json!({"op": 0, "s": 2, "t": "MESSAGE_CREATE", "d": {}}).to_string(),
+                            json!({"op": 0, "s": 2, "t": "MESSAGE_CREATE", "d": {"s": 99, "t": "GUILD_CREATE"}}).to_string(),
                         ))
                         .await
                         .unwrap();
@@ -684,14 +674,24 @@ mod tests {
                             .unwrap();
                     }
                     Script::ResumedThenInvalid => {
-                        ws.send(Message::text(
-                            json!({"op": 0, "s": 3, "t": "RESUMED", "d": {}}).to_string(),
-                        ))
-                        .await
-                        .unwrap();
-                        ws.send(Message::text(json!({"op": 9, "d": false}).to_string()))
-                            .await
-                            .unwrap();
+                        assert_eq!(first["d"]["seq"], 2);
+                        assert_eq!(first["d"]["session_id"], "s1");
+                        // Thread events replayed before RESUMED must reach intake before catch-up.
+                        send_test(
+                            &mut ws,
+                            json!({"op":0,"s":3,"t":"THREAD_UPDATE","d":{"id":"11"}}),
+                        )
+                        .await;
+                        send_test(&mut ws, json!({"op":0,"s":4,"t":"RESUMED","d":{}})).await;
+                        while let Some(Ok(Message::Text(t))) = ws.next().await {
+                            let event: Value = serde_json::from_str(&t).unwrap();
+                            if event["op"] == 3 {
+                                assert_eq!(event["d"]["status"], "online");
+                                assert_eq!(event["d"]["activities"], json!([]));
+                                send_test(&mut ws, json!({"op":9,"d":false})).await;
+                                break;
+                            }
+                        }
                     }
                     Script::ReadyNoAck => {
                         ws.send(Message::text(ready.to_string())).await.unwrap();
@@ -740,23 +740,24 @@ mod tests {
         });
         let (tx, rx) = tokio::sync::mpsc::channel(2);
         let (consent, mut revoked) = watch::channel(false);
-        tx.send(QueuedOp {
-            frame: json!({"op":4,"d":{"channel_id":"11"}}),
-            revoked: Some(Box::pin(async move {
-                drop(revoked.wait_for(|stop| *stop).await);
-            })),
-        })
+        tx.send(
+            QueuedOp::voice(
+                10,
+                Some(11),
+                Some(Box::pin(async move {
+                    drop(revoked.wait_for(|stop| *stop).await);
+                })),
+            )
+            .unwrap(),
+        )
         .await
         .unwrap();
         consent.send_replace(true);
-        tx.send(QueuedOp {
-            frame: json!({"op":4,"d":{"channel_id":null}}),
-            revoked: None,
-        })
-        .await
-        .unwrap();
+        tx.send(QueuedOp::voice(10, None, None).unwrap())
+            .await
+            .unwrap();
         let gateway = Gateway {
-            url: WsUrl::parse(&format!("ws://127.0.0.1:{port}")).unwrap(),
+            url: Base::socket(&format!("ws://127.0.0.1:{port}")).unwrap(),
             token: "fixture".into(),
             intents: intents(false, true),
             ops: Some(Arc::new(tokio::sync::Mutex::new(rx))),
@@ -770,7 +771,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(leave, json!({"op":4,"d":{"channel_id":null}}));
+        assert_eq!(
+            leave,
+            json!({"op":4,"d":{"guild_id":"10","channel_id":null,"self_mute":false,"self_deaf":false}})
+        );
         stop.send_replace(true);
         let _ = client.await.unwrap();
     }
@@ -795,7 +799,7 @@ mod tests {
         ];
         let port = fake(scripts, Arc::clone(&ops)).await;
         let gateway = Gateway {
-            url: WsUrl::parse(&format!("ws://127.0.0.1:{port}")).unwrap(),
+            url: Base::socket(&format!("ws://127.0.0.1:{port}")).unwrap(),
             token: "t".into(),
             intents: intents(true, false),
             ops: None,
@@ -817,6 +821,7 @@ mod tests {
             vec![
                 "established resumed=false",
                 "MESSAGE_CREATE",
+                "THREAD_UPDATE",
                 "established resumed=true",
                 "established resumed=false",
             ]
@@ -864,11 +869,11 @@ mod tests {
         });
         let gap = Duration::from_millis(600);
         let (tx, rx) = watch::channel(presence_of(
-            crate::jobs::ops::render::LeadState::Idle,
+            crate::jobs::ops::status::LeadState::Idle,
             crate::config::Language::English,
         ));
         let gateway = Gateway {
-            url: WsUrl::parse(&format!("ws://127.0.0.1:{port}")).unwrap(),
+            url: Base::socket(&format!("ws://127.0.0.1:{port}")).unwrap(),
             token: "t".into(),
             intents: intents(true, false),
             ops: None,
@@ -885,8 +890,8 @@ mod tests {
         // READY has to reach the client before a change can go out as op 3.
         tokio::time::sleep(Duration::from_millis(100)).await;
         let state = |s| presence_of(s, crate::config::Language::English);
-        tx.send_replace(state(crate::jobs::ops::render::LeadState::Working));
-        tx.send_replace(state(crate::jobs::ops::render::LeadState::Held));
+        tx.send_replace(state(crate::jobs::ops::status::LeadState::Working));
+        tx.send_replace(state(crate::jobs::ops::status::LeadState::Held));
         let frames = timeout(Duration::from_secs(10), server)
             .await
             .unwrap()

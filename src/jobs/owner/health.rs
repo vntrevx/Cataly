@@ -67,7 +67,10 @@ fn hub_checks(ctx: &Ctx, config: &Config) -> Vec<Check> {
             Err(e) => check(
                 "omp",
                 "warn",
-                format!("{e} ({})", r.summary()),
+                match &r.path {
+                    Some(path) => format!("{e} ({path})"),
+                    None => e,
+                },
                 Some(if r.retry.is_some() {
                     "the hub probes again by itself and starts sessions once a probe works; if it keeps failing, check omp --version or set [omp] path"
                 } else {
@@ -165,12 +168,23 @@ fn sandbox_check(sandboxed: bool) -> Option<Check> {
     })
 }
 
-/// The configured lead's line in `cataly health`. Never a warning: a lead that cannot start alerts
-/// the owner on its own, and a sleeping lead is a normal state. A recovering start shows its
-/// evidence (target, phase and elapsed time, attempts and next retry, cleanup and lease) and the
-/// inbox; a held lead shows the text the owner was told.
+/// A live process can still reject input before a turn starts. Startup failures already
+/// alert the owner separately; a sleeping lead is a normal state.
 pub(crate) fn lead_check(view: &crate::host::lead::View) -> Check {
     use crate::host::lead::Phase;
+    if view.phase == Phase::Live
+        && let Some(refusal) = view.session.as_ref().and_then(|s| s.wake_refusal.as_ref())
+    {
+        return check(
+            "lead",
+            "warn",
+            format!(
+                "OMP rejected the last wake before starting a turn: {}",
+                refusal.reason
+            ),
+            Some("check the selected model and sign-in in OMP; see cataly chat status"),
+        );
+    }
     let said = |state: &str| match &view.reason {
         Some(reason) => format!("{state}: {reason}"),
         None => state.to_string(),
@@ -374,7 +388,7 @@ fn host_check(low: Low, p: &Pressure) -> Check {
         HOST,
         "warn",
         host_detail(low, p),
-        Some("free some memory or disk; the ops panel shows the numbers"),
+        Some("free some memory or disk"),
     )
 }
 

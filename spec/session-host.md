@@ -68,6 +68,8 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
    process exists.
 2. The daemon talks to each headless child only through the child's stdin (commands) and stdout (responses and
    events). The child's stderr goes to a per-session log file capped at 1 MiB (oldest half dropped when full).
+   On local headless starts, the hub keeps the 16 most recently modified inactive session logs across
+   the lead and lanes, in addition to all active logs.
 3. Per session, at most one state-changing operation (deliver, answer, goal change, interrupt, model change, close)
    runs at a time. A second one arriving meanwhile is refused at once with "busy: another change is in flight";
    it is not queued.
@@ -108,14 +110,15 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
 18. Extra flags may not choose mode, session directory, resume, continue, restore, fork, print, goal, plan, approval
     mode, auto-approve or working directory, and may not add initial prompt text. Such a flag fails config
     validation at daemon start, not at session start.
-19. The daemon always adds: `--mode rpc-ui`, `--approval-mode always-ask`, `--config <overlay>`, `--model
-    <provider/id>`, the optional `--thinking <level>`, the Cataly extension with `-e <path>`, and for role
-    sessions `--append-system-prompt <owner-only file>` holding the role instructions. The working directory is
+19. The daemon adds `--mode rpc-ui`, `--config <overlay>`, `--model <provider/id>` and
+    the optional `--thinking <level>` for headless sessions. OMP loads the installed bridge
+    and applies the owner's approval settings. The working directory is
     set as the child's process cwd, and `--allow-home` keeps it when it is the home directory (OMP would
     otherwise move to a temporary directory, and an exact resume would then refuse the recorded cwd).
-20. The overlay file is written once per daemon run, owner-only, and sets two public OMP settings: questions from
-    the ask tool never time out (`ask.timeout` 0), and goals may continue in rpc mode (`goal.continuationModes`
-    includes rpc).
+20. OMP owns question deadlines, goal availability and approvals. A headless work session
+    defaults to RPC goal continuation only if the owner has not configured the modes.
+    Hosted sessions do not automatically spend saved resets or switch models to bypass a
+    usage limit (DESIGN 4.2 and 9.2).
 21. The child environment starts empty and receives only: PATH, HOME, TMPDIR, LANG, the provider credentials the
     owner listed, the session handle the extension needs to find its record, and the daemon socket path.
     Messenger tokens and Cataly's own secrets are never passed. Secrets never appear in argv.
@@ -139,13 +142,12 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
     it requests (a suffix `:<level>` of the documented levels, or the explicit thinking setting, which wins; an ID
     with a colon part of its own stays whole). The model OMP reports in get_state must equal that provider/id
     (provider exact, id case-insensitive), and the reported thinking level must equal the requested one when one
-    was requested; a clamped level is a mismatch. If not, the session stays open but held with reason
-    "model mismatch". A bridge whose hello lacks `model_resolution_version` 1 (older than the hub) cannot answer:
+    was requested; a clamped level is a mismatch. A bridge whose hello lacks `model_resolution_version` 1 cannot answer:
     the model is unverified at once, without a query, a retry or waiting for the deadline. A session whose bridge
     never says hello is not a failed start either: when the deadline has all but run out it binds, unverified.
-    Either way the session is held with reason "model unverified"; the owner hears it once, not on every start,
-    with the fix (`cataly update` or a restart of the session) and `cataly lead accept-model`. No input is
-    delivered and no goal is set until the owner closes it or explicitly accepts the observed model.
+    A mismatch or missing proof is reported, not a reason to stop ordinary headless work or chat.
+    A turn that requires an enforced selection still needs the decision in EXT-38–40. A warning
+    neither changes the saved model nor confirms a requested switch.
 28. Start returns only after steps 23-27 complete or fail: within the 60 s deadline of 23 plus at most 30 s of
     owned cleanup (end of input, TERM, KILL and reap). At 15 s a still-starting attempt is reported as still
     starting, not failed (108). Callers are notified by event, not by polling.
@@ -172,7 +174,8 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
 36. Status precedence: error (faulted) beats blocked (pending dialog, or goal blocked by budget) beats unknown (not
     yet bound, stopping, or no fresh readback) beats idle beats working.
 37. Idle means OMP reports no streaming, no compaction and no queued messages. Working means any of those.
-38. Input is blocked on: pending dialog, fault, stopping, unbound, model mismatch, or no fresh readback.
+38. A pending dialog, budget block, fault, shutdown, missing binding or stale readback prevents input.
+    A budget block alone does not imply a running turn or prevent closing settled work.
 39. Identity fields (session id, path, goal, model) appear only for a bound, non-faulted session.
 40. The output ring keeps the last 40 of: final assistant text of a message, command output, OMP notify texts.
     Each is cut to its last 2000 characters, control characters other than newline and tab removed, blanks skipped.
@@ -184,8 +187,10 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
     approve option), confirm, input (secret when OMP marks it so), editor, a multi-question form if OMP sends one,
     or unsupported (any other method, URL-open included). Cancel frames remove the named dialog. Notify, status,
     widget, title and editor-text frames are not dialogs.
-43. A dialog id seen again replaces the earlier one in place.
-44. An answer must name the bound session id and the dialog id exactly; otherwise it is refused.
+43. An OMP dialog id seen again replaces the earlier one in place. Headless confirm and select
+    dialogs expose a fresh id per opening, including when OMP reuses the same id.
+44. An answer must name the bound session id and the current public dialog id exactly; otherwise it
+    is refused. Only the response to OMP uses its original id.
 45. Allowed answers: cancel (any supported kind); confirm yes or no; a select value that is one of the offered
     options; for approvals only Deny or a single-call approval (never a session-wide or permanent grant); input
     or editor text; for ask, one answer per question in order, each choosing offered options without repeats,
@@ -259,6 +264,9 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
     It releases the change slot meanwhile, so the owner can interrupt. If idle is published before that
     interrupt completes, reacquiring the slot shares the same deadline. Recheck the live session before
     applying the switch. A second switch is refused, and a refused switch is never replayed.
+    Work sessions schedule a requested selection at the lane boundary (LANE req. 33), not in the
+    host's mutation lock. The host still requires idle before switching. An interrupt for an immediate
+    selection must target the same active turn and conversation, never a later turn.
 64. Goal start requires an idle session with no goal, a non-blank objective, and a matched launch model (step 27).
     OMP must answer with an active goal. Pause on a working session also interrupts the turn and must read back
     idle. Resume must read back active. A goal blocked by budget needs the owner and is refused here.
@@ -332,11 +340,9 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
     is checked again when someone tries to start it.
 87. Not held: the record is marked lost (host exited) and becomes eligible for resume. Lanes are not resumed
     automatically (the lane-lifecycle spec decides); role sessions follow step 81.
-88. Each automatic lead restart uses the same single lease check as a normal resume, under the
-    start lock. Only if the read-only command times out and is confirmed reaped, repeat it once
-    for the same id (10 s per read). This is not a startup attempt.
-    A second timeout, a failed check, or an explicit unknown answer holds the record for the owner.
-    Report a timeout separately from confirmed use. Never start on a transcript not proven free.
+88. Automatic lead restarts check the exact transcript's lease under the start lock. A timeout or
+    unavailable result delays the next read-only check; it is neither a startup attempt nor evidence
+    of ownership. A confirmed owner stops recovery. Never start on a transcript not proven free.
 
 ### Capacity (HOST-29)
 
@@ -390,16 +396,14 @@ the lead session through Cataly commands, and the Cataly OMP extension running i
      same commit that binds a start (24-27) and never by a failed attempt. It is kept apart from the attempt log and
      its retention. After a failed explicit fresh start the old conversation stays the anchor, held, until the
      owner chooses `cataly lead start` (resume old) or `cataly lead start --fresh` (retry fresh).
-104. Retry: only a startup timeout whose child exit is verified may be retried, on the same exact identity, after a
-     fresh lease check, with 1, 2, 4, 8 and 16 s backoff, at most five retries, inside one 300 s recovery episode
-     that counts cleanup and waits and survives hub restarts without rolling its deadline forward. Anything else
-     (a rejection such as an early exit or a protocol or identity mismatch, an unknown cleanup or lease, the spent
-     episode) holds the lead. An automatic start, wake or restart continues an episode only while it is active
-     and its window is open; one that ended (bound, or a startup recorded fenced) or whose window closed is
-     nobody's recovery, and that start begins a fresh episode. A held or cancelled episode is a hold (105).
+104. Retry a timed-out startup only after verifying the child's exit and checking the lease again, on the
+     exact same identity. An inconclusive lease check defers an automatic resume without starting a child.
+     Retry delays double from 1 s to 60 s; neither an attempt count nor total elapsed time ends recovery.
+     A hub restart honours the pending delay. Binding or a long inactive gap resets the delay, not a hold.
+     An early exit during startup, protocol or identity mismatch, or unverified cleanup holds the lead (105).
 105. A hold stays across hub restarts and updates until the owner acts: a restart finds the hold, names its first
-     cause, and starts nothing. This includes the hold after more than five child restarts within ten minutes,
-     even with autostart enabled; only an explicit `cataly lead start` clears that hold. `cataly lead start` after
+     cause, and starts nothing. Repeated exits of a previously bound child use backoff (1 s doubling
+     to 60 s), not a permanent hold based on the number of exits. `cataly lead start` after
      fixing the cause resumes the anchor; stop, shutdown and a target change cancel a planned retry and wait
      for owned cleanup. Every owner-facing hold text (the hold notice, the update result, `lead status`, `health`)
      names the cause in plain words in `[hub] language` with what to do; the raw reason stays in the log and
@@ -443,7 +447,7 @@ OMP public surfaces (installed 19.1.1 checked):
   `--resume=<path>`, `--no-session`, `--append-system-prompt`, `-e`, `--no-extensions`, `--no-skills`,
   `--no-rules`, `--no-context-files`, `--no-tools`, `--offline`, `--allow-home`, `--version`,
   `omp session lease --json`.
-- Settings in an overlay: `ask.timeout`, `goal.continuationModes`.
+- OMP settings registry: scoped `goal.continuationModes` for RPC work.
 - rpc-ui commands: negotiate_protocol, get_state, prompt (with streamingBehavior), steer, follow_up, abort,
   set_model, set_host_tools (health check only). Frames: ready, response, rpc_chunk, rpc_frame_error, events
   agent_start, agent_end, message_end, extension_ui_request, extension_ui_response. End of stdin as shutdown.
@@ -466,7 +470,7 @@ flag on turn end. The old tree also pinned OMP 19.0.1 built from source with a l
   and transcript path, lifecycle state (starting, live, stopped, lost, orphan-held, failed) and stop details.
 - Per session: the submission receipts and their states.
 - The lead's resume anchor, the owner's fresh or resume intent, the recovery episode (attempt count, next retry,
-  deadline, state and first cause), the crash restart-limit hold and its reason, and what the owner was last
+  deadline, state and first cause), any unresolved hold and its reason, and what the owner was last
   told about a slow start and a hold.
 - Any required lead session id.
 - Config: OMP executable, minimum version, allowed extra flags, capacity cap, default runtime.

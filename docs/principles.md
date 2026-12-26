@@ -37,5 +37,5 @@ Every design and review in Cataly is judged against these principles, in this or
 
 - The Cataly hub and commands are Rust. The macOS login service uses Bun to launch the hub with
   the same privacy identity across Cataly updates.
-- Releases target linux-x64, linux-arm64, darwin-arm64, darwin-x64 and windows-x64.
+- Releases target linux-x64, linux-arm64, darwin-arm64 and windows-x64.
   Windows uses the native MSVC target and the GitHub-hosted `windows-latest` runner.

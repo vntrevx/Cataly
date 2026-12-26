@@ -44,7 +44,7 @@ struct Terminal {
 
 #[path = "ownership_prune.rs"]
 mod retention;
-pub(crate) use retention::prune;
+pub(crate) use retention::{prune, prune_stderr};
 
 /// The journals of the attempts this hub process still owns: prepared and not yet dropped. Such an
 /// attempt is not settled even while the store does not reference it yet (a fresh lead is bound

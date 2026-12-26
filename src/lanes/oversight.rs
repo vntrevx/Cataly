@@ -1,24 +1,25 @@
 //! Report delivery, turn-end posting, proof settlement and the pass over open work sessions.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use serde_json::{Value, json};
 use tokio::sync::watch;
+use tokio::task::JoinSet;
 
 use super::attach;
 use super::evidence::{self, Needs, ReportInput};
 use super::record::{GoalIdle, Record, State};
+use super::recovery::Resume;
 use super::{Lanes, Posted};
 use crate::config::Language;
 use crate::host::dialogs::GoalStatus;
-use crate::host::startup::STARTUP_BUDGET;
 use crate::host::{Control, Runtime};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
-use crate::omp::probe::Report;
 use crate::params as p;
 pub(crate) use crate::store::lanes::HELD_FOR_CATALY;
 use crate::store::lanes::{LaneDone, LaneWrite, ReportRow};
@@ -38,42 +39,35 @@ const HOLD_RETRIES: [Duration; 3] = [
     Duration::from_secs(4),
 ];
 
-/// A single start budget can expire during OMP's short retry
-/// sequence (5 + 15 + 45 seconds, before probe time). Allow each advancing retry a
-/// bounded wait. Never delay recovery for a missing/old OMP or the steady 5-minute backoff.
-async fn wait_for_recovery_probe(mut probes: watch::Receiver<Option<Arc<Report>>>) {
-    if probes.wait_for(Option::is_some).await.is_err() {
-        return;
-    }
-    let mut previous = 1;
-    for _ in crate::omp::RETRY {
-        let wait = {
-            let latest = probes.borrow_and_update();
-            let Some(report) = latest.as_ref() else {
-                return;
-            };
-            let Some(retry) = report.retry else { return };
-            if report.path.is_none()
-                || (report.version.is_some() && !report.meets_minimum)
-                || retry.attempt <= previous
-                || retry.after_s >= STARTUP_BUDGET.as_secs()
-            {
-                return;
+/// The pass owns at most one recovery per lane, including the wait for its worker and turn.
+/// Only the initial attempts contribute to the restart notice; a scheduled retry is later work.
+#[derive(Default)]
+struct Recoveries {
+    /// A nudge can arrive after admission refused but before the task reports the deferral.
+    active: HashMap<String, bool>,
+    tasks: JoinSet<(String, bool, bool)>,
+    initial: usize,
+    had_work: bool,
+}
+
+impl Recoveries {
+    fn start<R: Runtime>(&mut self, lanes: &Arc<Lanes<R>>, key: String, run: String, why: Resume) {
+        self.active.insert(key.clone(), false);
+        let initial = matches!(why, Resume::Restart { .. });
+        self.initial += usize::from(initial);
+        let lanes = Arc::clone(lanes);
+        self.tasks.spawn(async move {
+            // Only local restarts need the hub's first probe. Wait outside the lane turn.
+            if matches!(why, Resume::Restart { local: true }) {
+                lanes.env.omp.first_probe().await;
             }
-            previous = retry.attempt;
-            // An unknown executable still gets only the original bounded wait.
-            if report.meets_minimum {
-                STARTUP_BUDGET + Duration::from_secs(retry.after_s)
-            } else {
-                STARTUP_BUDGET
+            let waiting = Box::pin(lanes.recover_one(&key, &run, why)).await;
+            if initial {
+                let (this, key) = (Arc::clone(&lanes), key.clone());
+                crate::sys::spawn_detached(async move { this.unposted_progress(&key).await });
             }
-        };
-        if !matches!(
-            tokio::time::timeout(wait, probes.changed()).await,
-            Ok(Ok(()))
-        ) {
-            return;
-        }
+            (key, initial, waiting)
+        });
     }
 }
 
@@ -90,6 +84,7 @@ impl<R: Runtime> Lanes<R> {
         let uploads = attach::of_report(rec, &r.attach)?;
         let needs = r.needs.map(evidence::Needs::as_str);
         let text = r.text.trim();
+        // Only input OMP actually took can be covered, regardless of any report citation.
         let thread_input = self.owner_input(rec, 0, now_ms()).await?.map(|(_, id)| id);
         let cataly = self.cataly_thread(rec).await;
         let relay = if cataly {
@@ -510,42 +505,83 @@ impl<R: Runtime> Lanes<R> {
         mut stop: watch::Receiver<bool>,
         restart_notice: super::RestartNotice,
     ) -> Result<(), String> {
-        // Restarts need a viable probe (DESIGN 3.4), not the first report of a scheduled retry.
-        tokio::select! {
-            biased;
-            _ = stop.wait_for(|stopped| *stopped) => return Ok(()),
-            () = wait_for_recovery_probe(self.env.omp.report_changes()) => {}
-        }
-        let mut waiting = self.recover(restart_notice).await;
+        let mut probes = self.env.omp.report_changes();
+        let mut recoveries = Recoveries::default();
+        let mut first = Some(restart_notice);
         // A worker that connects or drops wakes the sweep: a lost lane reattaches, a queued one
         // starts (docs/design/workers.md 2.4, 2.6).
         let mut workers = crate::worker::link::registry().map(|w| w.changes());
         loop {
             if *stop.borrow() {
+                // Let supervised starts finish their cleanup before the pass drops its tasks.
+                self.starts.cancel_all().await;
                 return Ok(());
             }
-            self.resume_waiting(&mut waiting).await;
-            self.pass().await;
-            self.reattach().await;
+            let restart = self.starts.due(|key, run| {
+                if first.is_some() || recoveries.active.contains_key(key) {
+                    return false;
+                }
+                recoveries.start(&self, key.into(), run.into(), Resume::Retry);
+                true
+            });
+            let mut waiting = false;
+            self.pass(&mut recoveries, first.take()).await;
             self.queue_sweep().await;
-            let sleep = BACKSTOP
-                .min(
-                    crate::worker::link::registry()
-                        .and_then(|w| w.next_retry())
-                        .unwrap_or(Duration::MAX),
-                )
+            self.prune_attempts().await;
+            let sleep = crate::worker::link::registry()
+                .and_then(|w| w.next_retry())
+                .unwrap_or(BACKSTOP)
+                .min(BACKSTOP)
                 .max(Duration::from_millis(200));
-            tokio::select! {
-                () = self.nudge.notified() => {}
-                () = tokio::time::sleep(sleep) => {}
-                () = worker_change(&mut workers) => {}
-                _ = stop.changed() => {}
+            // The sweep may itself take time. Don't start a second relative delay after it.
+            let backstop = tokio::time::Instant::now() + sleep;
+            let wake = restart.map_or(backstop, |due| due.min(backstop));
+            let mut backstop = std::pin::pin!(tokio::time::sleep_until(wake));
+            loop {
+                // An offline worker or unchanged runtime refusal must not trigger another sweep.
+                let done = tokio::select! {
+                    biased;
+                    _ = stop.changed() => break,
+                    Some(done) = recoveries.tasks.join_next() => done,
+                    () = self.nudge.notified() => {
+                        for nudged in recoveries.active.values_mut() {
+                            *nudged = true;
+                        }
+                        break;
+                    }
+                    () = &mut backstop => break,
+                    () = worker_change(&mut workers) => break,
+                    _ = probes.changed(), if waiting => break,
+                };
+                let (key, initial, deferred) = done.map_err(|error| error.to_string())?;
+                let nudged = recoveries.active.remove(&key).unwrap_or_default();
+                if initial {
+                    recoveries.initial -= 1;
+                    if recoveries.initial == 0 {
+                        self.report_recovery(restart_notice, recoveries.had_work)
+                            .await;
+                    }
+                }
+                // A retry may have fallen due while the previous attempt was finishing.
+                if self.starts.retry_done(&key, deferred) || self.session(&key).is_some() {
+                    self.nudge.notify_one();
+                } else if deferred {
+                    waiting = true;
+                    if nudged {
+                        break;
+                    }
+                }
             }
         }
     }
 
-    /// Supervise each open lane; changes wake this pass without waiting for the backstop.
-    async fn pass(self: &Arc<Self>) {
+    /// One ordered snapshot for both oversight and worker recovery. A candidate is not authority:
+    /// each recovery reloads its run and the live facts under the lane turn before acting.
+    async fn pass(
+        self: &Arc<Self>,
+        recoveries: &mut Recoveries,
+        first: Option<super::RestartNotice>,
+    ) {
         let rows = match self.env.store.read(|r| r.lanes(true)).await {
             Ok(rows) => rows,
             Err(e) => {
@@ -554,10 +590,34 @@ impl<R: Runtime> Lanes<R> {
             }
         };
         for row in rows {
+            let recovering = recoveries.active.contains_key(&row.key);
+            // A missing runtime must not starve an existing claim: proof has its own turn.
+            if recovering && row.state != State::Claimed.name() {
+                continue;
+            }
+            if first.is_some() {
+                recoveries.had_work |=
+                    row.state == State::Running.name() || row.state == State::Starting.name();
+            }
             let Ok(rec) = serde_json::from_str::<Record>(&row.record) else {
                 continue;
             };
+            if first.is_some() {
+                let restart = Resume::Restart {
+                    local: rec.worker.is_none(),
+                };
+                recoveries.start(self, row.key, rec.run_id, restart);
+                continue;
+            }
             self.oversee(&rec).await;
+            if !recovering && let Some(why) = self.worker_recovery(&rec) {
+                recoveries.start(self, row.key, rec.run_id, why);
+            }
+        }
+        if let Some(notice) = first
+            && recoveries.initial == 0
+        {
+            self.report_recovery(notice, recoveries.had_work).await;
         }
     }
 
@@ -571,7 +631,6 @@ impl<R: Runtime> Lanes<R> {
         }
         if rec.state == State::Claimed {
             self.start_proof(rec);
-            return;
         }
         let Some(session) = self.session(&rec.key) else {
             return;
@@ -580,12 +639,13 @@ impl<R: Runtime> Lanes<R> {
             return;
         }
         let snap = session.snapshot();
-        self.dialogs(rec, &snap.dialogs).await;
-        if !matches!(rec.state, State::Running | State::Rejected) {
-            return;
+        if rec.state != State::Claimed {
+            self.dialogs(rec, &snap.dialogs).await;
         }
-        self.held_back(rec, &session).await;
-        self.goal_idle(rec, &session).await;
+        self.check_answers(rec, &snap).await;
+        if matches!(rec.state, State::Running | State::Rejected) {
+            self.goal_idle(rec, &session).await;
+        }
     }
 
     /// A session whose goal is active takes turns by itself; settled idle past
@@ -636,16 +696,63 @@ impl<R: Runtime> Lanes<R> {
         self.keep(&rec.key, |r| r.watch.dialogs = set).await;
     }
 
-    /// Messages from the owner or the lead that the lane's goal keeps out (HOST req. 50). A goal
-    /// the lane paused itself is resumed for them and they are delivered ([`Lanes::flush_inbox`]);
-    /// when the goal still refuses (blocked by its budget, or the resume failed) the lead hears
-    /// the real reason once, and again only when it changes (LANE req. 47).
-    async fn held_back(&self, rec: &Record, session: &R::Session) {
-        let goal = || session.snapshot().goal.as_ref().map(|g| g.status);
-        if matches!(goal(), Some(GoalStatus::Paused)) {
-            self.flush_inbox(&rec.key, session, false).await;
+    /// The sweep only signals the lane's watch. Neither proof nor a slow resume
+    /// may hold up another lane, and pending answers have no sent-batch beat.
+    pub(super) async fn check_answers(&self, rec: &Record, snap: &crate::host::Snapshot) {
+        if !matches!(rec.state, State::Running | State::Rejected | State::Claimed) {
+            return;
         }
-        let why = match goal() {
+        if rec.watch.held_back.is_some()
+            || (matches!(
+                snap.goal.as_ref().map(|g| g.status),
+                Some(GoalStatus::Paused | GoalStatus::Blocked)
+            ) && self.mailbox(&rec.key).list().await.is_ok_and(|rows| {
+                rows.iter()
+                    .any(|(_, row)| super::life::answers(row, rec, snap))
+            }))
+        {
+            self.inboxes.gate(&rec.key).paused_answer.notify_one();
+        }
+    }
+
+    /// Keep the wake behind even a long proof. Recheck the binding and pending
+    /// answers under the turn, not the snapshot that first saw the pause.
+    pub(super) async fn flush_answer(
+        &self,
+        key: &str,
+        session: &Arc<R::Session>,
+    ) -> Option<tokio::time::Instant> {
+        let turn = self.wait_turn(key).await;
+        let (rec, _, live) = self.control_session(key, None).await.ok()?;
+        if !Arc::ptr_eq(session, &live)
+            || !matches!(rec.state, State::Running | State::Rejected | State::Claimed)
+            || rec.intent.is_some()
+            || rec.model_request.is_some()
+            || rec.pending_reopen.is_some()
+            || rec.lost.is_some()
+        {
+            return None;
+        }
+        let snap = session.snapshot();
+        let waiting = self
+            .mailbox(key)
+            .list()
+            .await
+            .ok()?
+            .iter()
+            .filter(|(_, row)| super::life::answers(row, &rec, &snap))
+            .count();
+        let goal = || session.snapshot().goal.as_ref().map(|g| g.status);
+        let mut status = goal();
+        if waiting > 0
+            && status != Some(GoalStatus::Blocked)
+            && !(status == Some(GoalStatus::Paused)
+                && rec.runtime == crate::config::session::RuntimeKind::Tern)
+        {
+            self.flush_inbox(key, session, true).await;
+            status = goal();
+        }
+        let why = match status {
             Some(GoalStatus::Paused)
                 if rec.runtime == crate::config::session::RuntimeKind::Tern =>
             {
@@ -655,21 +762,19 @@ impl<R: Runtime> Lanes<R> {
             Some(GoalStatus::Blocked) => Some("the goal is blocked by its budget"),
             _ => None,
         };
-        let waiting = match why {
-            Some(_) => self.mailbox(&rec.key).list().await.map_or(0, |rows| {
-                rows.iter()
-                    .filter(|(_, row)| super::life::answers(row))
-                    .count()
-            }),
-            None => 0,
-        };
         let why = why.filter(|_| waiting > 0);
-        if rec.watch.held_back.as_deref() == why {
-            return;
+        let changed = rec.watch.held_back.as_deref() != why;
+        if changed {
+            self.keep_locked(key, |r| r.watch.held_back = why.map(str::to_owned))
+                .await;
         }
-        if let Some(why) = why {
+        drop(turn);
+        if why.is_none() && (changed || waiting > 0) {
+            self.nudge.notify_one();
+        }
+        if changed && let Some(why) = why {
             let next = if rec.runtime == crate::config::session::RuntimeKind::Tern
-                && goal() == Some(GoalStatus::Paused)
+                && status == Some(GoalStatus::Paused)
             {
                 if rec.thread.as_deref().is_some_and(|t| t.starts_with("discord:")) {
                     "The owner can run /work-resume in this work session's Discord thread, or \
@@ -697,8 +802,7 @@ impl<R: Runtime> Lanes<R> {
             )
             .await;
         }
-        let why = why.map(str::to_string);
-        self.keep(&rec.key, |r| r.watch.held_back = why).await;
+        why.map(|_| tokio::time::Instant::now() + BACKSTOP)
     }
 }
 
@@ -788,105 +892,9 @@ async fn worker_change(rx: &mut Option<watch::Receiver<u64>>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{GOAL_IDLE_MS, GoalIdle, STARTUP_BUDGET, goal_idle_step, wait_for_recovery_probe};
-    use crate::omp::probe::{Retry, probe};
-    use std::sync::Arc;
-    use std::task::{Context, Waker};
-    use tokio::sync::watch;
+    use super::{GOAL_IDLE_MS, GoalIdle, goal_idle_step};
 
     const START: i64 = 1_000_000;
-
-    #[tokio::test(start_paused = true)]
-    async fn recovery_waits_for_a_scheduled_retry_to_succeed() {
-        let (reports, probe_rx) = watch::channel(None);
-        let mut wait = std::pin::pin!(wait_for_recovery_probe(probe_rx));
-        assert!(
-            wait.as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
-        let mut report = probe(None, None).await;
-        report.path = Some("test-omp".into());
-        report.version = Some(report.minimum.clone());
-        report.meets_minimum = true;
-        report.error = Some("the first probe did not exit".into());
-        report.retry = Some(Retry {
-            attempt: 2,
-            after_s: 5,
-            at_ms: 0,
-        });
-        reports.send_replace(Some(Arc::new(report.clone())));
-        assert!(
-            wait.as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
-        report.error = None;
-        report.retry = None;
-        reports.send_replace(Some(Arc::new(report)));
-        wait.await;
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn recovery_waits_through_three_slow_probes_but_not_steady_backoff() {
-        let mut report = probe(None, None).await;
-        report.path = Some("omp.exe".into());
-        report.version = Some(report.minimum.clone());
-        report.meets_minimum = true;
-        report.error = Some("probe timed out".into());
-        let (reports, rx) = watch::channel(None);
-        let mut wait = std::pin::pin!(wait_for_recovery_probe(rx));
-        let mut cx = Context::from_waker(Waker::noop());
-        for (attempt, after_s) in [(2, 5), (3, 15), (4, 45)] {
-            report.retry = Some(Retry {
-                attempt,
-                after_s,
-                at_ms: 0,
-            });
-            reports.send_replace(Some(Arc::new(report.clone())));
-            assert!(wait.as_mut().poll(&mut cx).is_pending());
-            tokio::time::advance(std::time::Duration::from_secs(after_s + 16)).await;
-            assert!(wait.as_mut().poll(&mut cx).is_pending());
-        }
-        report.retry = None;
-        report.error = None;
-        reports.send_replace(Some(Arc::new(report.clone())));
-        assert!(wait.as_mut().poll(&mut cx).is_ready());
-
-        report.retry = Some(Retry {
-            attempt: 5,
-            after_s: 300,
-            at_ms: 0,
-        });
-        report.error = Some("probe timed out".into());
-        reports.send_replace(Some(Arc::new(report)));
-        let start = tokio::time::Instant::now();
-        wait_for_recovery_probe(reports.subscribe()).await;
-        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn recovery_does_not_wait_indefinitely_for_an_unusable_omp() {
-        let mut report = probe(None, None).await;
-        report.retry = Some(Retry {
-            attempt: 2,
-            after_s: 5,
-            at_ms: 0,
-        });
-        let (reports, probe_rx) = watch::channel(Some(Arc::new(report.clone())));
-        let start = tokio::time::Instant::now();
-        wait_for_recovery_probe(probe_rx).await;
-        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
-        report.path = Some("test-omp".into());
-        report.version = Some("0.0.1".into());
-        reports.send_replace(Some(Arc::new(report.clone())));
-        wait_for_recovery_probe(reports.subscribe()).await;
-        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
-        report.version = None;
-        reports.send_replace(Some(Arc::new(report)));
-        wait_for_recovery_probe(reports.subscribe()).await;
-        assert_eq!(start.elapsed(), STARTUP_BUDGET);
-    }
 
     fn stretch(since: i64, told: bool) -> GoalIdle {
         GoalIdle { since, told }

@@ -104,6 +104,8 @@ fn port_in(spill: PathBuf) -> (Arc<Port>, oneshot::Receiver<()>) {
         spill,
         Latency::default(),
         Duration::from_millis(300),
+        None,
+        Weak::new(),
     )
 }
 
@@ -119,15 +121,13 @@ async fn bound_in(
     let (seen, tx) = fake_bridge(&port, answer);
     port.attach(&hello("s1", 42), "k1", tx, false).unwrap();
     attached.await.unwrap();
-    let started = port.bind(&spec("t1", None)).await.unwrap();
+    let links = Arc::new(Links::default());
+    links.connect("t1", Role::Lane, "k1", "s1");
+    let started = port.bind(&spec("t1", None), &links).await.unwrap();
     assert_eq!(
         (started.session_id.as_str(), started.pid, started.held),
         ("s1", Some(42), None)
     );
-    // As a hub start does: the bridge's link is accepted and the bound resolution shared.
-    let links = Arc::new(super::super::bridge::Links::default());
-    links.connect("t1", Role::Lane, "k1", "s1");
-    port.share_resolution(&links);
     (Session { port, links }, seen)
 }
 
@@ -243,10 +243,9 @@ fn the_block_runs_omp_with_the_token_and_without_rpc_flags() {
         links: Arc::default(),
     };
     let s = spec("t2", None);
-    assert!(
-        tern.argv(Path::new("/bin/tern"), &s, "tok", None).is_err(),
-        "no overlay, no pins: refused"
-    );
+    let overlay = crate::omp::launch::overlay_path(&state, s.tool_role());
+    let command_line = |package| tern.argv(Path::new("/bin/tern"), &s, "tok", package, &overlay);
+    assert!(command_line(None).is_err(), "no overlay, no pins: refused");
     let lead = crate::omp::tools::Role::Lead;
     let agent = crate::sys::fs::tests::scratch("tern-memory");
     let database = agent.join("cataly-worker-memory/mnemopi.db");
@@ -260,7 +259,7 @@ fn the_block_runs_omp_with_the_token_and_without_rpc_flags() {
         Some(&database),
     )
     .unwrap();
-    let asked = tern.argv(Path::new("/bin/tern"), &s, "tok", None).unwrap();
+    let asked = command_line(None).unwrap();
     let exe = asked.iter().position(|a| a == "/bin/omp").unwrap();
     let end = exe - usize::from(cfg!(windows));
     assert_eq!(asked[end - 5], "CATALY_WORKER_MEMORY_SINK=on");
@@ -283,14 +282,7 @@ fn the_block_runs_omp_with_the_token_and_without_rpc_flags() {
         None,
     )
     .unwrap();
-    let argv = tern
-        .argv(
-            Path::new("/bin/tern"),
-            &s,
-            "tok",
-            Some(Path::new("/state/managed runtime")),
-        )
-        .unwrap();
+    let argv = command_line(Some(Path::new("/state/managed runtime"))).unwrap();
     let head: Vec<&str> = argv.iter().take(5).map(String::as_str).collect();
     assert_eq!(head, ["/bin/tern", "new", "tab", "work", "--json"]);
     let at = argv.iter().position(|a| a == "--").unwrap();
@@ -422,6 +414,94 @@ async fn deliveries_go_through_the_bridge_and_not_current_keeps_them_pending() {
 }
 
 #[tokio::test]
+async fn a_model_interrupt_never_falls_back_to_an_unnamed_stop() {
+    let (session, seen) = bound(|cmd| {
+        json!({ "interrupted": cmd["op"] == "interrupt_turn" && cmd["turn"] == "current"
+            && cmd["session"] == "s1" && cmd["file"] == json!(transcript("s1")) })
+    })
+    .await;
+    session.port.event(&json!({ "kind": "agent_start" }));
+    let old = session.snapshot().turn_started_ms.unwrap();
+    assert!(session.interrupt_for_model(old).await.is_err());
+    session.port.event(&json!({ "kind": "agent_end" }));
+    session
+        .port
+        .event(&json!({ "kind": "agent_start", "turn": "current" }));
+    let current = session.snapshot().turn_started_ms.unwrap();
+    assert!(!session.interrupt_for_model(old).await.unwrap());
+    session.check_model_switch("fake/second:low").await.unwrap();
+    assert_eq!(session.snapshot().model.as_deref(), Some("fake/primary"));
+    assert!(seen.lock().unwrap().is_empty());
+    assert!(session.interrupt_for_model(current).await.unwrap());
+    session
+        .port
+        .event(&json!({ "kind": "agent_end", "awaiting": true }));
+    assert!(session.snapshot().background_pending);
+    assert!(!session.interrupt_for_model(current).await.unwrap());
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_end_before_the_model_interrupt_reply_needs_proof_to_release_the_run() {
+    for interrupted in [false, true] {
+        let (port, attached) = port();
+        let bridge = Arc::downgrade(&port);
+        let (_, tx) = fake_bridge(&port, move |_| {
+            bridge
+                .upgrade()
+                .unwrap()
+                .event(&json!({ "kind": "agent_end", "awaiting": true }));
+            json!({ "interrupted": interrupted })
+        });
+        port.attach(&hello("s1", 42), "k1", tx, false).unwrap();
+        attached.await.unwrap();
+        let session = Session::new(port, &Arc::default());
+        session
+            .port
+            .event(&json!({ "kind": "agent_start", "turn": "old" }));
+        let turn = session.snapshot().turn_started_ms.unwrap();
+        assert_eq!(
+            session.interrupt_for_model(turn).await.unwrap(),
+            interrupted
+        );
+        let after = session.snapshot();
+        let expected = if interrupted {
+            Status::Idle
+        } else {
+            Status::Working
+        };
+        assert_eq!(after.status, expected);
+        assert_eq!(after.background_pending, interrupted);
+    }
+}
+
+#[tokio::test]
+async fn only_the_current_terminal_goal_can_release_a_waiting_answer() {
+    let (session, seen) = bound(|_| json!({ "sent": true })).await;
+    let port = &session.port;
+    port.event(&json!({"kind": "goal_updated", "session": "s1", "status": "paused"}));
+    for update in [
+        json!({"kind": "goal_updated", "session": "s2", "status": "active"}),
+        json!({"kind": "goal_updated", "status": "active"}),
+        json!({"kind": "goal_updated", "session": "s1"}),
+        json!({"kind": "snapshot", "session": "s2", "goal": {"status": "active"}}),
+        json!({"kind": "snapshot", "goal": {"status": "active"}}),
+    ] {
+        port.event(&update);
+        assert!(matches!(
+            session.deliver(delivery("answer", false)).await,
+            DeliverOutcome::NotReady(..)
+        ));
+    }
+    assert!(seen.lock().unwrap().is_empty());
+    port.event(&json!({"kind": "goal_updated", "session": "s1", "status": "active"}));
+    assert!(matches!(
+        session.deliver(delivery("answer", false)).await,
+        DeliverOutcome::Delivered { .. }
+    ));
+}
+
+#[tokio::test]
 async fn interrupt_model_goal_and_shutdown_are_bridge_commands() {
     // A create is refused "busy" once (OMP restoring its saved modes), then enters goal mode.
     let refused = AtomicBool::new(false);
@@ -441,7 +521,7 @@ async fn interrupt_model_goal_and_shutdown_are_bridge_commands() {
         }
         Some("goal") => json!({ "goal": { "status": "paused" } }),
         Some("state") => json!({ "idle": true, "session": "s1", "file": transcript("s1"),
-            "goal": { "status": "paused" } }),
+            "goal": { "status": "complete" } }),
         _ => json!({}),
     })
     .await;
@@ -464,7 +544,7 @@ async fn interrupt_model_goal_and_shutdown_are_bridge_commands() {
     assert_eq!(goal.status, GoalStatus::Paused);
     assert_eq!(
         session.goal("get", None).await.unwrap().status,
-        GoalStatus::Paused
+        GoalStatus::Complete
     );
     let goal = session.goal("create", Some("x")).await.unwrap();
     assert_eq!(
@@ -488,6 +568,31 @@ async fn interrupt_model_goal_and_shutdown_are_bridge_commands() {
     let record = session.close(false).await.unwrap();
     assert_eq!(record.how, "clean");
     assert!(!session.alive());
+}
+
+#[tokio::test]
+async fn a_budget_blocked_terminal_needs_positive_settlement_to_close() {
+    let (session, _) = bound(|_| json!({})).await;
+    let port = &session.port;
+    port.event(&json!({
+        "kind": "goal_updated", "session": "s1",
+        "status": omp_rpc::GoalStatus::BudgetLimited.as_str()
+    }));
+    // The hello reported idle, but did not report background work.
+    assert!(!session.snapshot().idle_for_close());
+    for (idle, pending) in [(false, false), (true, true), (true, false)] {
+        port.event(&json!({"kind": "snapshot", "idle": idle, "async_pending": pending}));
+        let snap = session.snapshot();
+        assert_eq!(snap.status, Status::Blocked);
+        assert!(!snap.takes_input());
+        assert_eq!(snap.idle_for_close(), idle && !pending);
+    }
+    port.event(&json!({"kind": "tool_approval_requested", "call": "one"}));
+    assert!(!session.snapshot().idle_for_close());
+    port.event(&json!({"kind": "tool_approval_resolved", "call": "one"}));
+    assert!(session.snapshot().idle_for_close());
+    port.detach("k1");
+    assert!(!session.snapshot().idle_for_close());
 }
 
 /// The hub's own interrupt ends a turn that only waited for background work: OMP folds that work's
@@ -795,7 +900,9 @@ async fn a_late_form_reply_does_not_close_an_identical_replacement() {
     });
     port.attach(&hello("s1", 42), "k1", tx, false).unwrap();
     attached.await.unwrap();
-    port.bind(&spec("t1", None)).await.unwrap();
+    port.bind(&spec("t1", None), &Links::default())
+        .await
+        .unwrap();
     let session = Session {
         port,
         links: Arc::default(),
@@ -981,6 +1088,32 @@ async fn a_user_switch_moves_the_current_session_and_deliveries_follow_it() {
 }
 
 #[tokio::test]
+async fn model_choices_discard_a_late_catalog_after_a_terminal_switch() {
+    let (session, _) = bound(|_| panic!("unexpected mutation")).await;
+    assert!(
+        session
+            .model_choices("")
+            .await
+            .unwrap_err()
+            .contains("extension")
+    );
+    let port = &session.port;
+    let mut live = hello("s1", 42);
+    live["model_catalog"] = json!(true);
+    let (tx, mut rx) = mpsc::channel(1);
+    port.attach(&live, "k2", tx, false).unwrap();
+    let bridge = async {
+        let cmd = rx.recv().await.unwrap().item.unwrap()["cmd"].clone();
+        assert_eq!(cmd["file"], json!(transcript("s1")));
+        port.event(&json!({"kind":"session_branch", "session":"s2", "file":transcript("s2")}));
+        port.event(&json!({"kind":"session_branch", "session":"s1", "file":transcript("s1")}));
+        port.reply(&json!({"n":cmd["n"], "model_catalog":[["fake/other",null]]}));
+    };
+    let (found, ()) = tokio::join!(session.model_choices("other"), bridge);
+    assert_eq!(found.unwrap_err(), "the session changed");
+}
+
+#[tokio::test]
 async fn a_panel_model_change_refuses_the_old_conversation_in_the_same_process() {
     let (session, seen) = bound(|cmd| {
         let mut reply = resolution(cmd["model"].as_str().unwrap(), None);
@@ -1021,10 +1154,9 @@ async fn a_late_panel_model_reply_cannot_update_a_new_conversations_facts_or_pin
     });
     port.attach(&hello("s1", 42), "k1", tx, false).unwrap();
     attached.await.unwrap();
-    port.bind(&spec("t1", None)).await.unwrap();
-    let links = Arc::new(super::super::bridge::Links::default());
+    let links = Arc::new(Links::default());
     links.connect("t1", Role::Lane, "k1", "s1");
-    port.share_resolution(&links);
+    port.bind(&spec("t1", None), &links).await.unwrap();
     let session = Session { port, links };
     let target = ChangeTarget {
         session_id: "s1",
@@ -1056,8 +1188,16 @@ async fn a_detached_terminal_process_exit_emits_a_confirmed_stop() {
     let child = command::attach(&argv, Some(&dir), &[], None, 4096).unwrap();
     let owner = Arc::new(Ownership::prepare(&dir, "t1").unwrap());
     owner.spawned(child.pid()).await.unwrap();
-    let (port, attached) = port();
-    *port.ownership.lock().unwrap() = Some(owner);
+    let links = Arc::new(super::super::bridge::Links::default());
+    let (port, attached) = Port::new(
+        &spec("t1", None),
+        dir.to_path_buf(),
+        Latency::default(),
+        Duration::from_millis(300),
+        Some(owner),
+        Arc::downgrade(&links),
+    );
+    links.add_port("t1", Arc::clone(&port));
     let (_seen, tx) = fake_bridge(&port, |_| json!({}));
     port.attach(
         &hello("s1", u64::from(child.pid().unwrap())),
@@ -1067,7 +1207,7 @@ async fn a_detached_terminal_process_exit_emits_a_confirmed_stop() {
     )
     .unwrap();
     attached.await.unwrap();
-    port.bind(&spec("t1", None)).await.unwrap();
+    port.bind(&spec("t1", None), &links).await.unwrap();
     let mut states = port.snapshot.subscribe();
     let (exit, _) = child
         .close(Duration::from_secs(1), Duration::from_secs(1))
@@ -1086,6 +1226,10 @@ async fn a_detached_terminal_process_exit_emits_a_confirmed_stop() {
     .expect("a proven process exit must end the session, not leave it lost");
     assert_eq!(stopped.cleanup, Cleanup::LocalReaped);
     assert_eq!(stopped.how, "exited");
+    assert!(
+        links.port("t1").is_none(),
+        "a stopped session cannot reconnect"
+    );
 }
 
 #[cfg(unix)]
@@ -1142,14 +1286,15 @@ async fn a_suffixed_selector_verifies_and_an_old_bridge_is_unverified_at_once() 
     attached.await.unwrap();
     let mut high = spec("t1", None);
     high.model = "fake/primary:high".into();
-    let started = current.bind(&high).await.unwrap();
+    let links = Links::default();
+    let started = current.bind(&high, &links).await.unwrap();
     assert_eq!(started.held, None);
 
     let (old, attached) = port();
     let (seen, tx) = fake_bridge(&old, |_| json!({}));
     old.attach(&old_hello("s1", 42), "k1", tx, false).unwrap();
     attached.await.unwrap();
-    let held = old.bind(&high).await.unwrap().held.unwrap();
+    let held = old.bind(&high, &links).await.unwrap().held.unwrap();
     assert!(
         held.starts_with("model unverified") && held.contains("older than the hub"),
         "{held}"
@@ -1262,7 +1407,11 @@ async fn current_terminal_preflight_refuses_lost_tags_and_unknown_auto_before_wr
     startup["model_resolution_version"] = json!(2);
     port.attach(&startup, "k1", tx, false).unwrap();
     attached.await.unwrap();
-    assert!(port.bind(&spec("t1", None)).await.unwrap().held.is_none());
+    let started = port
+        .bind(&spec("t1", None), &Links::default())
+        .await
+        .unwrap();
+    assert!(started.held.is_none());
     let session = Session {
         port,
         links: Arc::default(),
@@ -1301,7 +1450,11 @@ async fn a_legacy_terminal_bridge_keeps_plain_cli_changes_and_refuses_unprovable
     legacy.as_object_mut().unwrap().remove("model_change_proof");
     port.attach(&legacy, "k1", tx, false).unwrap();
     attached.await.unwrap();
-    assert_eq!(port.bind(&spec("t1", None)).await.unwrap().held, None);
+    let started = port
+        .bind(&spec("t1", None), &Links::default())
+        .await
+        .unwrap();
+    assert_eq!(started.held, None);
     let session = Session {
         port,
         links: Arc::default(),

@@ -855,14 +855,14 @@ fn owner_only_files_and_directories() {
     hub.stop();
 }
 
-/// Retired setup flags cannot write configuration. A 0.2.10 `[fallback]` still reaches OMP for
-/// one version, and `config check` names the four OMP keys to move it to instead of calling it
-/// deletable; `[limits]` stays accepted and ignored.
+/// Retired setup flags cannot write configuration. `config check` distinguishes the hosted
+/// fallback override from settings that no longer do anything.
 #[test]
 fn fallback_settings_belong_to_omp() {
     let hub = TestHub::new(
         "[hub]\nlog_level = \"info\"\n[fallback]\non = \"usage-limit\"\n\
-         [fallback.chains]\ndefault = [\"fake/backup\"]\n[limits]\nenabled = \"old-value\"\n",
+         [fallback.chains]\ndefault = [\"fake/backup\"]\n[limits]\nenabled = \"old-value\"\n\
+         [cataly]\nmodel = 'fake/chat'\npromise_jev = true\n",
     );
     let before = std::fs::read_to_string(hub.config_path()).unwrap();
     for flag in ["--fallback-on", "--fallback-chain"] {
@@ -895,6 +895,12 @@ fn fallback_settings_belong_to_omp() {
         assert!(fallback[0].contains(key), "{warnings:?}");
     }
     assert!(!fallback[0].contains("can be deleted"), "{warnings:?}");
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.starts_with("cataly.promise_jev ") && w.contains("ignored")),
+        "{warnings:?}"
+    );
     assert_eq!(
         warnings.iter().filter(|w| w.starts_with("limits ")).count(),
         1,

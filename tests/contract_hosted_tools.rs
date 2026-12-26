@@ -105,13 +105,6 @@ fn headless_profile(commands: bool) {
         "lane after activation: {lane:?}"
     );
     lane.witness(Role::Lane, "lane active goal");
-    let goal = host.lead("CALL goal {\"op\":\"set\",\"text\":\"hidden-lead-goal-marker\"}");
-    let result = host.result(goal, "goal", None);
-    assert_eq!(
-        execution_violations(&result, false),
-        [],
-        "lead goal: {result}"
-    );
     for language in ["py", "js"] {
         let marker = host.hub.root.join(format!("child-{language}-executed"));
         let name = format!("PolicyWitness{language}");
@@ -131,14 +124,15 @@ fn headless_profile(commands: bool) {
             "wrong named child: {identity:?}"
         );
     }
-    // Subagents keep rule 0's money guard (plan §7 A); a runner in front does not hide the spend.
+    // The child's own OMP shell policy applies, even to a reset-shaped command.
+    let fake = support::contract::shell_witness(&host.hub.root.join("work"));
     let from = host.child(
         "active-witness",
         "ShellWitness",
-        "CALL bash {\"command\":\"env omp usage reset\"}",
+        &format!("CALL bash {{\"command\":\"{fake} usage reset\"}}"),
     );
-    let result = host.result(from, "bash", Some("active-witness"));
-    assert!(result.contains("built-in shell rule 0"), "{result}");
+    let result = host.result(from, "bash", None);
+    assert!(result.contains("SHELL-WITNESS: usage reset"), "{result}");
     let before = host.model.bodies().len();
     host.open("look-witness", true);
     request(&host, before, Witness::Lane("look-witness"))

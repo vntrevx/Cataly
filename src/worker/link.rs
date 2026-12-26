@@ -2,7 +2,7 @@
 //! after 5 minutes with no remote lane and no pending operation; the channel-0 client; and the table
 //! of every configured worker with its state, as `status` and the panel show it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -40,6 +40,7 @@ const SWEEP: Duration = Duration::from_secs(30);
 /// time, so that a restart does not check every worker at once.
 const CHECK_FIRST: Duration = Duration::from_secs(30);
 /// A check the owner asks for is not repeated within this time of the last one.
+#[cfg(feature = "ops")]
 const CHECK_FRESH_MS: i64 = 30_000;
 /// `status` answers within this time.
 const STATUS: Duration = Duration::from_secs(5);
@@ -1183,14 +1184,63 @@ impl Link {
         .map(|_| ())
     }
 
-    /// A delivery marker in a session file on the worker: its whole-file budget plus the round trip.
-    pub(crate) async fn find(&self, path: &str, marker: &str) -> Result<Value, String> {
+    /// A session-file search on the worker: its whole-file budget plus the round trip.
+    async fn find_in_session(&self, params: Value) -> Result<Value, String> {
         self.call(
             method::FIND,
-            json!({ "path": path, "marker": marker }),
+            params,
             crate::omp::transcript::MARKER_BUDGET + Duration::from_secs(10),
         )
         .await
+    }
+
+    /// A delivery marker, including a proof of absence when possible.
+    pub(crate) async fn find(&self, path: &str, marker: &str) -> Result<Value, String> {
+        self.find_in_session(json!({ "path": path, "marker": marker }))
+            .await
+    }
+
+    /// Only positive receipts count. Older workers understand only the scalar proof search;
+    /// never fall back to it on a failed or ambiguous batch reply.
+    pub(crate) async fn find_markers(
+        &self,
+        path: &str,
+        markers: &[String],
+    ) -> Result<HashSet<String>, String> {
+        if !markers.iter().all(|m| super::delivery_marker(m)) {
+            return Err("invalid delivery marker".into());
+        }
+        let mut found = HashSet::new();
+        if !self.hello.find_markers {
+            for marker in markers {
+                let reply = self.find(path, marker).await?;
+                if reply.get("found").and_then(Value::as_str) == Some("yes") {
+                    found.insert(marker.clone());
+                }
+            }
+            return Ok(found);
+        }
+        for batch in markers.chunks(super::FIND_MAX) {
+            let mut reply = self
+                .find_in_session(json!({ "path": path, "markers": batch }))
+                .await?;
+            let Some(Value::Array(values)) = reply.get_mut("present").map(Value::take) else {
+                return Err("invalid worker marker answer".into());
+            };
+            if values.is_empty() {
+                continue;
+            }
+            if values.len() > batch.len() {
+                return Err("invalid worker marker answer".into());
+            }
+            let mut present: HashSet<String> = serde_json::from_value(Value::Array(values))
+                .map_err(|_| "invalid worker marker answer")?;
+            found.extend(batch.iter().filter_map(|marker| present.take(marker)));
+            if !present.is_empty() {
+                return Err("unexpected worker marker".into());
+            }
+        }
+        Ok(found)
     }
 
     /// The resume check of a session file on the worker.
@@ -1391,6 +1441,18 @@ impl View {
     ) -> Option<(Standing, String)> {
         let standing = self.standing(hub);
         let (name, version) = (&self.display, self.version.as_deref().unwrap_or_default());
+        if let (Standing::Behind { .. }, Some(os), Some(arch)) =
+            (standing, self.os.as_deref(), self.arch.as_deref())
+            && let Err(why) = crate::sys::release::target_for(os, arch)
+        {
+            let note = match language {
+                Language::Korean => {
+                    format!("다른 PC {name}({os} {arch})에서는 {version}에서 업데이트할 수 없어요.")
+                }
+                Language::English => format!("The other PC {name} is still on {version}. {why}."),
+            };
+            return Some((standing, note));
+        }
         let key = &self.name;
         let note = match (standing, language) {
             (Standing::Current, _) => return None,
@@ -1705,6 +1767,7 @@ impl Workers {
     /// The owner asked about `name`: its check now, unless one is queued or running, it ended within
     /// [`CHECK_FRESH_MS`], a connection to it failed within [`RETRY`], or the hub stops. The handle
     /// ends with the check.
+    #[cfg(feature = "ops")]
     pub(crate) fn check_now(self: &Arc<Self>, name: &str) -> Option<tokio::task::JoinHandle<()>> {
         if self.stopped.load(Ordering::Acquire)
             || !self.config.borrow().workers.contains_key(name)
@@ -1763,7 +1826,7 @@ impl Workers {
         let resources = match live {
             Some(link) => link.resources().await,
             None => {
-                if let Ok((link, made)) = self.open(name).await {
+                if let Ok((link, made)) = self.open(name, None).await {
                     let resources = link.resources().await;
                     if let Some(mark) = made {
                         self.release(&link, Release::Unused(mark)).await;
@@ -1822,7 +1885,7 @@ impl Workers {
                 let at = crate::jobs::instant_text(now_ms());
                 (State::Offline, Some(format!("connection lost at {at}")))
             };
-            (state, self.transition(name, state, reason, None))
+            (state, self.transition(name, state, reason, None, None))
         };
         if matches!(cause, Release::Ended) {
             if state == State::Idle {
@@ -1861,6 +1924,7 @@ impl Workers {
         state: State,
         reason: Option<String>,
         hello: Option<Hello>,
+        verifying: Option<&Update>,
     ) -> Option<Emit> {
         let now = now_ms();
         let mut records = self.records();
@@ -1872,10 +1936,11 @@ impl Workers {
         record.state = state;
         record.reason = reason;
         if let Some(h) = hello {
+            if state == State::Online {
+                record.seen_ms = Some(now);
+                record.settle(&h.version, verifying);
+            }
             record.hello = Some(h);
-        }
-        if state == State::Online {
-            record.seen_ms = Some(now);
         }
         // One event per change, never repeated while the state holds (design 2.9).
         match (before, state) {
@@ -1924,11 +1989,16 @@ impl Workers {
 
     /// The live connection to `name`, connecting when there is none.
     pub(crate) async fn connect(self: &Arc<Self>, name: &str) -> Result<Arc<Link>, String> {
-        self.open(name).await.map(|(link, _)| link)
+        self.open(name, None).await.map(|(link, _)| link)
     }
 
     /// [`Workers::connect`] and, only for a new connection, its initial generation.
-    async fn open(self: &Arc<Self>, name: &str) -> Result<(Arc<Link>, Option<u64>), String> {
+    /// `verifying` identifies the installed update whose idle wait just ended.
+    async fn open(
+        self: &Arc<Self>,
+        name: &str,
+        verifying: Option<&Update>,
+    ) -> Result<(Arc<Link>, Option<u64>), String> {
         let config = Arc::clone(&self.config.borrow());
         let settings = config
             .workers
@@ -1946,6 +2016,14 @@ impl Workers {
             return Err(format!("{name}: the hub is stopping"));
         }
         if let Some(link) = self.live(name) {
+            // A replacement may have arrived before the installation was recorded.
+            let changed = self
+                .records()
+                .get_mut(name)
+                .is_some_and(|record| record.settle(&link.hello.version, verifying));
+            if changed {
+                self.store_record(name).await;
+            }
             return Ok((link, None));
         }
         let target = Target::of(name, settings, &self.config_dir, &self.logs)?;
@@ -1958,7 +2036,13 @@ impl Workers {
                         None
                     } else {
                         links.insert(name.to_string(), Arc::clone(&link));
-                        Some(self.transition(name, State::Online, None, Some(link.hello.clone())))
+                        Some(self.transition(
+                            name,
+                            State::Online,
+                            None,
+                            Some(link.hello.clone()),
+                            verifying,
+                        ))
                     }
                 };
                 let Some(event) = registered else {
@@ -1968,7 +2052,6 @@ impl Workers {
                 self.emit(event);
                 self.store_record(name).await;
                 log::info("worker connected", &[("worker", &name)]);
-                self.settle(name, &link.hello.version).await;
                 self.reached(name, true);
                 self.changed.send_modify(|n| *n += 1);
                 crate::sys::spawn_detached(Arc::clone(self).watch(Arc::clone(&link), accepted));
@@ -1987,7 +2070,7 @@ impl Workers {
                     "worker connection failed",
                     &[("worker", &name), ("reason", &text)],
                 );
-                self.emit(self.transition(name, state, Some(text.clone()), hello));
+                self.emit(self.transition(name, state, Some(text.clone()), hello, None));
                 self.store_record(name).await;
                 Err(format!("{name}: {text}"))
             }
@@ -2560,6 +2643,13 @@ pub(crate) mod tests {
             behind.standing_note("0.2.8", ko).unwrap().1,
             "다른 PC box는 아직 0.2.7이에요. `cataly worker update box`로 업데이트하세요."
         );
+        let intel = View {
+            os: Some("macos".into()),
+            arch: Some("x86_64".into()),
+            ..behind
+        };
+        let note = intel.standing_note("0.3.0", Language::English).unwrap().1;
+        assert!(note.contains("Apple Silicon") && !note.contains("cataly worker update"));
         for current in [
             view(State::Online, Some("0.2.8"), Some(PROTOCOL)),
             view(State::Online, Some("0.2.9"), Some(PROTOCOL)),
@@ -2586,6 +2676,8 @@ pub(crate) mod tests {
         let hello = Hello {
             protocol: super::super::PROTOCOL,
             bridge: crate::hub::bridge::PROTOCOL,
+            os: "macos".into(),
+            arch: "aarch64".into(),
             ..Hello::default()
         };
         assert_eq!(hello.incompatible("box"), None);
@@ -2600,6 +2692,12 @@ pub(crate) mod tests {
             "incompatible: the cataly on box speaks worker protocol 1 where this hub speaks 2; run \
              cataly update on box"
         );
+        let intel = Hello {
+            arch: "x86_64".into(),
+            ..older
+        };
+        let why = intel.incompatible("box").unwrap();
+        assert!(why.contains("Apple Silicon") && !why.contains("run cataly update"));
         let newer = Hello {
             protocol: 3,
             ..hello.clone()
@@ -3333,6 +3431,41 @@ pub(crate) mod tests {
         );
         next.mux.close();
         assert_eq!(serving.await.unwrap(), crate::cli::exit::OK);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_finds_only_requested_user_markers_with_or_without_batch_support() {
+        let markers = ["[cataly:0123456789abcdef]", "[cataly:aaaaaaaaaaaaaaaa]"].map(String::from);
+        for find_markers in [true, false] {
+            let root = crate::sys::fs::tests::scratch("worker-markers");
+            let (link, serving) = served_with(
+                &root,
+                Hello {
+                    find_markers,
+                    ..Hello::default()
+                },
+            );
+            let user = json!({
+                "type": "message",
+                "message": {"role": "user", "content": format!("{} [cataly:bbbbbbbbbbbbbbbb] private text", markers[0])}
+            });
+            let echo = json!({
+                "type": "message",
+                "message": {"role": "assistant", "content": markers[1]}
+            });
+            std::fs::write(root.join("s.jsonl"), format!("{user}\n{echo}\n{{")).unwrap();
+            let before = link.client.next.load(Ordering::Relaxed);
+            assert_eq!(
+                link.find_markers("s.jsonl", &markers).await.unwrap(),
+                HashSet::from([markers[0].clone()])
+            );
+            let calls = link.client.next.load(Ordering::Relaxed) - before;
+            assert_eq!(calls, if find_markers { 1 } else { 2 });
+            assert!(link.find_markers("../s.jsonl", &markers).await.is_err());
+            link.mux.close();
+            assert_eq!(serving.await.unwrap(), crate::cli::exit::OK);
+        }
     }
 
     #[tokio::test(start_paused = true)]

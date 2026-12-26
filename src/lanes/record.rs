@@ -1,5 +1,5 @@
 //! The lane record (LANE req. 28-35) and the pure rules of opening a lane (LANE req. 1-14): key,
-//! model, origin and brief validation, and the assembled brief with its instruction block.
+//! model, origin and brief validation, and the kickoff with the session's facts.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -47,15 +47,6 @@ impl State {
     }
 }
 
-/// No longer used; written because the 0.2.11 and 0.2.12 readers fail without it. This reader
-/// does not need it.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Ceilings {
-    pub(crate) minutes: Option<f64>,
-    pub(crate) tokens: Option<f64>,
-    pub(crate) cost: Option<f64>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Claim {
     pub(crate) at_ms: i64,
@@ -73,57 +64,26 @@ pub(crate) struct Intent {
     pub(crate) checks: Vec<String>,
     pub(crate) step: String,
     pub(crate) receipt: Vec<String>,
-    /// No longer used; written for one version so 0.2.10 still reads the record after a rollback.
-    pub(crate) lesson: Option<String>,
     /// Durable exit evidence; legacy close intents have no authority to discard work.
     #[serde(default)]
     pub(super) quiescence: crate::host::startup::Cleanup,
 }
 
-/// A one-attempt grant for one rule of one command (LANE req. 75).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Grant {
-    pub(crate) rule: usize,
-    pub(crate) digest: String,
-    pub(crate) reason: String,
-    pub(crate) used: bool,
-}
-
 /// The lane pass's memory of one run (WS req. 18, 24-27, LANE req. 47).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Watch {
-    /// No longer used; written because the 0.2.11 and 0.2.12 readers fail without it. This reader
-    /// does not need it.
-    #[serde(default)]
-    pub(crate) round_ms: i64,
-    /// As `round_ms`.
-    #[serde(default)]
-    pub(crate) reminders: u8,
-    /// As `round_ms`.
-    #[serde(default)]
-    pub(crate) alerted: bool,
-    /// As `round_ms`.
-    #[serde(default)]
-    pub(crate) stuck: bool,
-    /// As `round_ms`.
-    #[serde(default)]
-    pub(crate) active_ms: i64,
-    /// No longer used; written for one version so 0.2.10 still reads the record after a rollback.
-    pub(crate) ceiling: Option<String>,
-    /// As `round_ms`.
-    #[serde(default)]
-    pub(crate) ceiling_warned: Vec<String>,
     pub(crate) dialogs: Vec<String>,
     /// A held lane started a turn and the lead heard it for this active stretch (LANE req. 47).
     pub(crate) active_noticed: bool,
-    /// As `ceiling`.
-    pub(crate) thread_post_ms: Option<i64>,
     /// Why the owner's or the lead's messages wait undelivered, once the lead heard it.
     #[serde(default)]
     pub(crate) held_back: Option<String>,
     /// The stretch the session has sat settled idle with its goal active.
     #[serde(default)]
     pub(crate) goal_idle: Option<GoalIdle>,
+    /// A future check, unlike a queued switch, must not stop this run from taking input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) on_failure: Option<Box<super::model::OnFailure>>,
 }
 
 /// A stretch a session sat settled idle with its goal active: one alert per stretch.
@@ -152,10 +112,6 @@ pub(crate) struct Record {
     pub(crate) look_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) workflow: Option<crate::host::Workflow>,
-    /// No longer used; written because the 0.2.11 and 0.2.12 readers fail without it. This reader
-    /// does not need it.
-    #[serde(default)]
-    pub(crate) ceilings: Ceilings,
     pub(crate) worktrees: Vec<String>,
     pub(crate) state: State,
     pub(crate) prev: Option<State>,
@@ -176,6 +132,8 @@ pub(crate) struct Record {
     /// An accepted reopen's episode, new-run checkpoint and note; absent in older records.
     #[serde(default)]
     pub(super) pending_reopen: Option<super::reopen::Pending>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) model_request: Option<super::model::Request>,
     pub(crate) held_by: Option<String>,
     pub(crate) hold_reason: Option<String>,
     pub(crate) claim: Option<Claim>,
@@ -185,23 +143,11 @@ pub(crate) struct Record {
     pub(crate) intent: Option<Intent>,
     pub(crate) receipt: Vec<String>,
     pub(crate) lost: Option<String>,
-    /// Retired shell fields. `deny`, `allow` and `grants` are written because the 0.2.11 and 0.2.12
-    /// readers fail without them; this reader does not need them.
-    #[serde(default)]
-    pub(crate) deny: Vec<String>,
-    #[serde(default)]
-    pub(crate) allow: Vec<String>,
-    #[serde(default)]
-    pub(crate) grants: Vec<Grant>,
-    pub(crate) last_block: Option<(String, Vec<usize>)>,
     /// An uncertain delivery, retained for status and worktree preservation.
     pub(crate) doubt: Option<String>,
     pub(crate) watch: Watch,
     /// Final spend reading of the run: tokens and cost (WS req. 29).
     pub(crate) spend: Option<(f64, f64)>,
-    /// No longer used; written for one version so 0.2.10 still reads the record after a rollback.
-    #[serde(default = "default_priority")]
-    pub(crate) priority: u8,
     /// The runtime the lane's session was started with; a resume or reopen stays on it (HOST req. 91).
     #[serde(default)]
     pub(crate) runtime: crate::config::session::RuntimeKind,
@@ -225,10 +171,6 @@ pub(crate) struct Record {
     /// admitting any input: OMP may not create the transcript until its first turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) desk_draft: Option<bool>,
-}
-
-pub(crate) const fn default_priority() -> u8 {
-    5
 }
 
 impl Record {
@@ -298,6 +240,10 @@ impl Record {
     }
 }
 
+fn no_checks() -> Value {
+    Value::Array(Vec::new())
+}
+
 /// The inputs of an open (LANE req. 2).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -308,6 +254,7 @@ pub(crate) struct OpenInput {
     pub(crate) brief: Option<String>,
     #[serde(rename = "request_file")]
     pub(crate) brief_file: Option<String>,
+    #[serde(default = "no_checks")]
     pub(crate) checks: Value,
     pub(crate) thread: Option<String>,
     pub(crate) cwd: Option<String>,
@@ -366,8 +313,8 @@ pub(crate) struct Validated {
     pub(crate) thread: Option<String>,
     /// Absent only for an explicitly empty worker workspace.
     pub(crate) checkout: Option<Checkout>,
+    /// Only the session's OMP knows whether a final `:high` is part of the ID.
     pub(crate) model: String,
-    pub(crate) thinking: Option<String>,
     pub(crate) origin: Option<String>,
     pub(crate) look_only: bool,
     pub(super) workflow: Option<crate::host::Workflow>,
@@ -430,7 +377,14 @@ pub(crate) fn origin_ok(origin: &str) -> bool {
     match relay {
         "discord" => digits(room, 17, 20) && digits(message, 17, 20),
         "telegram" => {
-            digits(room.strip_prefix('-').unwrap_or(room), 1, 20) && digits(message, 1, 12)
+            // Use the relay's chat[:topic] parser, but accept only emitted spellings:
+            // integer parsing alone would also allow a leading '+' or padded IDs.
+            let unpadded = |id: &str| matches!(id.bytes().next(), Some(b'1'..=b'9'));
+            let ids = room.strip_prefix('-').unwrap_or(room);
+            crate::relay::telegram::room_of(room).is_some()
+                && ids.split(':').all(unpadded)
+                && unpadded(message)
+                && digits(message, 1, 12)
         }
         "slack" => {
             (2..=24).contains(&room.len())
@@ -478,7 +432,7 @@ pub(crate) fn validate(input: &OpenInput, settings: &LaneSettings) -> Result<Val
             Some(brief),
             Some(checks),
             Some(()),
-            Some((model, thinking)),
+            Some(model),
             Some((worker, checkout)),
             Some(thread),
         ) if errors.is_empty() => Ok(Validated {
@@ -489,7 +443,6 @@ pub(crate) fn validate(input: &OpenInput, settings: &LaneSettings) -> Result<Val
             thread,
             checkout,
             model,
-            thinking,
             origin: input.origin.clone(),
             look_only: input.look_only,
             workflow: input.workflow,
@@ -542,19 +495,16 @@ fn origin(given: Option<&str>) -> Result<(), String> {
     }
 }
 
-fn model(input: &OpenInput, settings: &LaneSettings) -> Result<(String, Option<String>), String> {
+fn model(input: &OpenInput, settings: &LaneSettings) -> Result<String, String> {
     let model = input
         .model
-        .clone()
-        .or_else(|| settings.model.clone())
+        .as_ref()
+        .or(settings.model.as_ref())
         .ok_or("no model: give one or set [work] model")?;
-    if let Some(e) = model_error(&model) {
+    if let Some(e) = model_error(model) {
         return Err(e);
     }
-    Ok(match thinking_suffix(&model) {
-        Some((b, t)) => (b.to_string(), Some(t.to_string())),
-        None => (model, None),
-    })
+    Ok(model.clone())
 }
 
 fn placement(
@@ -656,47 +606,35 @@ pub(super) fn open_digest(
             list.push(serde_json::json!({ "workflow": workflow }));
         }
     }
+    // The Tern SDK enables serde_json's insertion-order maps. Existing open IDs used sorted keys.
+    doc.sort_all_objects();
     crate::config::sha256_hex(doc.to_string().as_bytes())
 }
 
-/// The work session's kickoff: the owner's request, then the fixed instruction block (LANE req. 12-13,
-/// OPC-60, OPC-93) and the steps already recorded (EVR req. 33).
+/// The request and facts specific to this work session. Role guidance lives in the overlay.
 pub(crate) fn kickoff(rec: &Record, steps: &[(String, String)]) -> String {
     let mut text = format!(
-        "[work session {}] {}\n\n{}\n\n",
+        "[work session {}] {}\n\n{}\n\nWork session instructions\nThread: {}\nDirectory: {}\n",
         rec.key,
         rec.title,
-        rec.brief.trim()
+        rec.brief.trim(),
+        rec.thread.as_deref().unwrap_or("none"),
+        rec.cwd,
     );
-    let checks: Vec<String> = rec.checks.iter().map(Signal::description).collect();
-    let _ = write!(
-        text,
-        "Work session instructions\n\
-         - You are in work session {key}. Thread: {thread}. Done when every check passes: {checks}.\n\
-         - Cataly owns the thread's title and finished state; never rename, archive or mark it.\n\
-         - Keep to the recorded directory {cwd}, its repository, branch and acceptance. Report \
-         missing or conflicting facts with needs: cataly; never invent them.\n\
-         - Use the work tool offered here (cataly_work, or cataly_lane in an older session) to \
-         report text with optional attachments. Set needs to owner or cataly when you need a \
-         reply. When the work is complete, submit it. A failed proof comes back to this session \
-         with the item that needs fixing.\n\
-         - Never redeem coupons or resets, spend or buy credits, enable overage, or switch account, \
-         provider or model yourself. OMP's configured fallback may change the model for you; when \
-         it is exhausted, stop, save progress and report.\n\
-         - Merging, deploying, publishing, spending and destroying data need an explicit owner grant.\n",
-        key = rec.key,
-        thread = rec.thread.as_deref().unwrap_or("none"),
-        checks = checks.join("; "),
-        cwd = rec.cwd,
-    );
+    if let Some(worker) = &rec.worker {
+        let _ = writeln!(text, "Worker: {worker}");
+    }
     if rec.look_only {
-        text.push_str("- Look only: read and write up findings; change nothing.\n");
+        text.push_str("Look only: read and write up findings; change nothing.\n");
+    }
+    if !rec.checks.is_empty() {
+        text.push_str("Requested checks:\n");
+        for check in &rec.checks {
+            let _ = writeln!(text, "- {}", check.description());
+        }
     }
     if !steps.is_empty() {
-        text.push_str(
-            "\nSteps already recorded (do not do them again; confirm an effect whose record may be \
-             missing on the remote system before retrying it):\n",
-        );
+        text.push_str("\nSteps already recorded:\n");
         for (name, result) in steps {
             let _ = writeln!(text, "- {name}: {result}");
         }
@@ -707,7 +645,7 @@ pub(crate) fn kickoff(rec: &Record, steps: &[(String, String)]) -> String {
 /// The goal objective set through OMP's goal feature (LANE req. 15g).
 pub(crate) fn objective(rec: &Record) -> String {
     format!(
-        "Lane {}: {}. Submit the work for proof when it is complete.",
+        "Lane {}: {}. Submit the work when it is complete.",
         rec.key, rec.title
     )
 }
@@ -734,6 +672,35 @@ mod tests {
     }
 
     #[test]
+    fn omitted_and_empty_checks_share_an_open_receipt_but_null_is_invalid() {
+        let mut request = json!({
+            "key": "web-1", "title": "Fix it", "request": "Do the thing",
+            "cwd": std::env::temp_dir(), "model": "p/m"
+        });
+        let digest = |request: &Value| {
+            let input = OpenInput::deserialize(request).unwrap();
+            validate(&input, &LaneSettings::default())
+                .map(|v| open_digest(&input, &v, None, None, None))
+        };
+        let original = digest(&request).unwrap();
+        request["checks"] = json!([]);
+        assert_eq!(digest(&request).unwrap(), original);
+        request["checks"] = Value::Null;
+        assert!(digest(&request).is_err());
+    }
+
+    #[test]
+    fn a_reordered_check_keeps_the_same_open_receipt() {
+        let mut i = input();
+        let v = validate(&i, &LaneSettings::default()).unwrap();
+        let original = open_digest(&i, &v, None, None, None);
+        i.checks = json!([{"argv": ["true"], "kind": "command"}]);
+        assert_eq!(open_digest(&i, &v, None, None, None), original);
+        i.checks = json!([{"argv": ["false"], "kind": "command"}]);
+        assert_ne!(open_digest(&i, &v, None, None, None), original);
+    }
+
+    #[test]
     fn open_refuses_bad_keys_models_checks_and_origins() {
         let settings = LaneSettings::default();
         assert!(validate(&input(), &settings).is_ok());
@@ -748,13 +715,6 @@ mod tests {
             assert!(validate(&i, &settings).is_err(), "{model}");
         }
         let mut i = input();
-        i.model = Some("p/m:high".into());
-        let v = validate(&i, &settings).unwrap();
-        assert_eq!(
-            (v.model.as_str(), v.thinking.as_deref()),
-            ("p/m", Some("high"))
-        );
-        let mut i = input();
         i.checks = json!([{ "kind": "pr_merged" }]);
         assert!(validate(&i, &settings).is_err());
         let mut i = input();
@@ -763,6 +723,22 @@ mod tests {
         assert!(origin_ok("discord:123456789012345678/123456789012345679"));
         assert!(origin_ok("slack:C0123/1700000000.000100"));
         assert!(origin_ok("telegram:-100123/42"));
+        assert!(origin_ok("telegram:-100:1/77"));
+        assert!(origin_ok("telegram:-100:5/77"));
+        for malformed in [
+            "telegram:-100:/77",
+            "telegram:-100:0/77",
+            "telegram:-100:-5/77",
+            "telegram:-100:+5/77",
+            "telegram:-100:05/77",
+            "telegram:-100:5:6/77",
+            "telegram:-100:9223372036854775808/77",
+            "telegram::5/77",
+            "telegram:-100:5/0",
+            "telegram:-100:5/77.12",
+        ] {
+            assert!(!origin_ok(malformed), "{malformed}");
+        }
         let mut i = input();
         i.look_only = true;
         let v = validate(&i, &settings).unwrap();

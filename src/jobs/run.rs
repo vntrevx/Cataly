@@ -1,7 +1,7 @@
 //! Running a job command and applying its outcome (WS req. 56-62, DESIGN 6.2). The order is fixed:
 //! recheck timed occurrences after acquiring a command slot, record the run, spawn, record its end,
-//! append the run's events, then commit memory and run state. A crash after the append but before the
-//! commit makes start-up apply the run again, so an event may repeat but is never lost.
+//! then commit the run's events, memory and applied state together. Recovery applies only
+//! finished runs whose transaction did not commit, without re-executing the command.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -275,25 +275,18 @@ fn broken_emit(job: &str, run: i64, started_ms: i64) -> Emit {
         .with("started", instant_text(started_ms))
 }
 
-/// Appends the run's events, then commits memory and run state. `job: None` (removed from the config)
-/// only marks the run applied.
+/// Commit the run once. For removed jobs only the applied marker remains.
 async fn apply(
     ctx: &Ctx,
     job: Option<&Arc<Job>>,
     facts: &Facts,
 ) -> Result<Vec<EventRecord>, JobsError> {
-    let Some(job) = job else {
-        ctx.store
-            .apply(Apply {
-                run: Some(facts.run),
-                ..Apply::default()
-            })
-            .await?;
-        return Ok(Vec::new());
-    };
     let mut state = Apply {
         run: Some(facts.run),
         ..Apply::default()
+    };
+    let Some(job) = job else {
+        return Ok(ctx.stream.apply(state).await?);
     };
     let mut emits = Vec::new();
     let mut delete_own = false;
@@ -329,7 +322,7 @@ async fn apply(
         }
     }
     let at = now_ms();
-    let events: Vec<_> = emits
+    state.events = emits
         .into_iter()
         .map(|e| {
             build(
@@ -342,9 +335,6 @@ async fn apply(
             )
         })
         .collect();
-    let records = ctx.stream.append(events).await?;
-    #[cfg(test)]
-    crate::sys::fault::point("after_event_append");
     if delete_own {
         state.outputs_dropped.push(facts.run);
     }
@@ -359,7 +349,11 @@ async fn apply(
         }
     }
     let cleanup = !state.outputs_dropped.is_empty();
-    ctx.store.apply(state).await?;
+    #[cfg(test)]
+    crate::sys::fault::point("before_run_commit");
+    let records = ctx.stream.apply(state).await?;
+    #[cfg(test)]
+    crate::sys::fault::point("after_run_commit");
     if cleanup && let Err(error) = ctx.store.cleanup_outputs(now_ms()).await {
         crate::log::warn("run output cleanup deferred", &[("error", &error)]);
     }
@@ -506,7 +500,7 @@ pub(super) fn decide(
 }
 
 /// Start-up recovery (WS req. 67): runs in progress become broken off with their jobs on hold; runs
-/// that finished without their outcome applied are applied now (their events may repeat).
+/// that finished without a committed result are applied now.
 pub(super) async fn recover(ctx: &Ctx) -> Result<(), JobsError> {
     let found = ctx.store.recover(now_ms()).await?;
     let config = ctx.config();
@@ -905,9 +899,9 @@ mod tests {
         assert!(!Path::new(&stdout).exists());
     }
 
-    /// Child half of the crash test: dies at the fault point between event append and state commit.
+    /// Child half of the crash test: dies on either side of the transaction.
     #[test]
-    #[ignore = "run by crash_between_append_and_commit as a child process"]
+    #[ignore = "run by crash_at_run_commit as a child process"]
     fn crash_child() {
         let Ok(dir) = std::env::var("CATALY_FAULT_DIR") else {
             return;
@@ -932,41 +926,44 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn crash_between_append_and_commit() {
-        let dir = crate::sys::fs::tests::scratch("crash");
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "jobs::run::tests::crash_child",
-                "--ignored",
-                "--nocapture",
-                "--test-threads=1",
-            ])
-            .env("CATALY_FAULT", "after_event_append")
-            .env("CATALY_FAULT_DIR", dir.as_os_str())
-            .status()
-            .unwrap();
-        assert!(!status.success(), "the child must die at the fault point");
-        let (store, _writer) =
-            crate::store::Store::open_in_scratch(&dir, &dir.join("cataly.db"), &dir.join("backup"))
+    async fn crash_at_run_commit() {
+        for (point, committed) in [("before_run_commit", false), ("after_run_commit", true)] {
+            let dir = crate::sys::fs::tests::scratch(point);
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "jobs::run::tests::crash_child",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("CATALY_FAULT", point)
+                .env("CATALY_FAULT_DIR", dir.as_os_str())
+                .status()
                 .unwrap();
-        let before = store.read(|r| r.events_after(0, 10)).await.unwrap();
-        assert_eq!(
-            before.len(),
-            1,
-            "the event entered the stream before the crash"
-        );
-        let memory = store.read(|r| r.memory("p", false)).await.unwrap();
-        assert_eq!(memory, [], "state was not committed");
-        let argv = fixture_shell("echo up", "[Console]::Write('up' + [char]10)");
-        let (ctx, _stop) = ctx_in(store, &dir, &probe_config(&argv, ""));
-        recover(&ctx).await.unwrap();
-        let after = ctx.store.read(|r| r.events_after(0, 10)).await.unwrap();
-        let kinds: Vec<&str> = after.iter().map(|e| e.kind.as_str()).collect();
-        assert_eq!(kinds, ["probe.fired", "probe.fired"], "repeated, none lost");
-        let run = ctx.store.read(Reads::last_runs).await.unwrap().remove(0);
-        assert_eq!(run.state, "applied");
-        let memory = ctx.store.read(|r| r.memory("p", false)).await.unwrap();
-        assert!(memory.iter().any(|(_, c, v)| c == "primed" && v == "0"));
+            assert!(!status.success(), "the child must die at the fault point");
+            let (store, _writer) = crate::store::Store::open_in_scratch(
+                &dir,
+                &dir.join("cataly.db"),
+                &dir.join("backup"),
+            )
+            .unwrap();
+            let before = store.read(|r| r.events_after(0, 10)).await.unwrap();
+            assert_eq!(before.len(), usize::from(committed), "{point}");
+            let last = store.read(Reads::last_runs).await.unwrap().remove(0);
+            assert_eq!(last.state, if committed { "applied" } else { "finished" });
+            let memory = store.read(|r| r.memory("p", false)).await.unwrap();
+            assert_eq!(!memory.is_empty(), committed, "{point}");
+            let argv = fixture_shell("echo up", "[Console]::Write('up' + [char]10)");
+            let (ctx, _stop) = ctx_in(store, &dir, &probe_config(&argv, ""));
+            recover(&ctx).await.unwrap();
+            let after = ctx.store.read(|r| r.events_after(0, 10)).await.unwrap();
+            let kinds: Vec<&str> = after.iter().map(|e| e.kind.as_str()).collect();
+            assert_eq!(kinds, ["probe.fired"], "{point}");
+            let run = ctx.store.read(Reads::last_runs).await.unwrap().remove(0);
+            assert_eq!(run.state, "applied");
+            let memory = ctx.store.read(|r| r.memory("p", false)).await.unwrap();
+            assert!(memory.iter().any(|(_, c, v)| c == "primed" && v == "0"));
+        }
     }
 }

@@ -26,6 +26,10 @@ impl PrJob {
     /// One live tick, returned once it has finished: a finished tick sets the next one a whole
     /// period ahead.
     fn tick(&self, hub: &TestHub) {
+        self.tick_with(hub, || {});
+    }
+
+    fn tick_with(&self, hub: &TestHub, during: impl FnOnce()) {
         let minutes = self.minutes.get() + 1;
         self.minutes.set(minutes);
         hub.write_config(&format!(
@@ -37,6 +41,7 @@ impl PrJob {
         ));
         let before = epoch_ms();
         assert!(hub.cli(&["config", "reload"]).status.success());
+        during();
         hub.until(WAIT, || {
             let due = hub.job("prs")["next_due_ms"].as_i64()?;
             (due >= before + minutes * 60_000).then_some(())
@@ -204,6 +209,184 @@ fn a_pr_followed_for_a_work_session_reports_in_its_thread() {
     let (to, session, _) = routes(&hub, "after the close");
     assert_eq!(to, ["room"], "a closed work session hears nothing more");
     assert_eq!(session, None);
+    hub.stop();
+}
+
+fn model_pr() -> (FakeDiscord, TestHub, PrJob) {
+    let (fake, hub, work) = discord_lane_hub();
+    let job = PrJob::new(&hub);
+    let mut lead = Lead::new(&hub);
+    open(&hub, "m-1", &json!({ "cwd": work }));
+    lead.pr("pr.follow", &json!({ "key": "m-1", "thread": "none" }))
+        .unwrap();
+    (fake, hub, job)
+}
+
+fn arm_build(hub: &TestHub, model: &str) {
+    lane(
+        hub,
+        "model.on_failure",
+        &json!({ "key": "m-1", "model": model, "name": "build" }),
+    )
+    .unwrap();
+}
+
+fn commit_file(endpoint: &str) -> String {
+    format!("repos_o_r_commits_{}_{endpoint}.json", "1".repeat(40))
+}
+
+fn check_runs(hub: &TestHub, checks: &Value) {
+    hub.fixture(
+        "gh",
+        &commit_file("check-runs"),
+        Some(&json!({ "check_runs": checks }).to_string()),
+    );
+}
+
+/// A finished tick has stored its events, but the lead router may not have processed their
+/// tickets yet. Wait for it before checking that a choice is still armed.
+fn failure_counts(hub: &TestHub) -> (i64, i64) {
+    let db = recovery::db(hub);
+    let (counts, last) = db
+        .query_row(
+            "SELECT count(*), count(json_extract(fields, '$.failure_ticket')), coalesce(max(id), 0) \
+             FROM events WHERE kind = 'pr.check_failed' AND json_extract(fields, '$.lane') = 'm-1'",
+            [],
+            |row| Ok(((row.get(0)?, row.get(1)?), row.get::<_, i64>(2)?)),
+        )
+        .unwrap();
+    hub.until(WAIT, || {
+        db.query_row(
+            "SELECT CAST(value AS INTEGER) >= ?1 FROM meta WHERE key = 'lead_cursor'",
+            [last],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+        .then_some(counts)
+    })
+}
+
+#[test]
+fn only_a_new_matching_pr_failure_switches_the_lane_once() {
+    let (_fake, mut hub, job) = model_pr();
+    let tick = |checks: &Value| {
+        check_runs(&hub, checks);
+        job.tick(&hub);
+    };
+    tick(&json!([{ "id": 1, "name": "Build", "conclusion": "failure" }]));
+    let before = record(&hub, "m-1");
+    arm_build(&hub, "fake/second:low");
+    tick(&json!([
+        { "id": 1, "name": "Build", "conclusion": "failure" },
+        { "id": 2, "name": "lint", "conclusion": "failure" },
+        { "id": 3, "name": "Build", "conclusion": "cancelled" },
+        { "id": 4, "name": " Build ", "conclusion": "failure" },
+        { "id": 5, "name": "Build", "conclusion": "timed_out" },
+        { "id": 6, "name": "Build", "conclusion": "action_required" }
+    ]));
+    assert_eq!(failure_counts(&hub), (5, 0));
+    assert_eq!(record(&hub, "m-1")["model_on_failure"], "fake/second:low");
+    let failed = json!([{ "id": 7, "name": "Build", "conclusion": "failure" }]);
+    tick(&failed);
+    await_lane_model(&hub, &before, "fake/second", "low");
+    assert!(record(&hub, "m-1")["model_on_failure"].is_null());
+    arm_build(&hub, "fake/primary:low");
+    tick(&failed);
+    assert_eq!(failure_counts(&hub), (6, 1));
+    let status = record(&hub, "m-1");
+    assert_eq!(status["model"], "fake/second");
+    assert_eq!(status["model_on_failure"], "fake/primary:low");
+    hub.stop();
+}
+
+#[test]
+fn a_pr_failure_already_read_cannot_spend_a_replacement_choice() {
+    use rustix::fs::{Mode, OFlags, open};
+
+    let (_fake, mut hub, job) = model_pr();
+    job.tick(&hub);
+    let before = record(&hub, "m-1");
+    arm_build(&hub, "fake/first:low");
+    let failed = |id| json!([{ "id": id, "name": "Build", "conclusion": "failure" }]);
+    check_runs(&hub, &failed(1));
+
+    // The follower reads /status after /check-runs. Only a pending reader lets us open
+    // the FIFO for writing; closing the writer releases that same response.
+    let gate = hub
+        .root
+        .join("bin/gh-data")
+        .join(format!("{}.gate", commit_file("status")));
+    assert!(
+        Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .unwrap()
+            .success()
+    );
+    job.tick_with(&hub, || {
+        let writer = hub.until(WAIT, || {
+            let flags = OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            match open(&gate, flags, Mode::empty()) {
+                Err(rustix::io::Errno::NXIO) => None,
+                result => Some(result.unwrap()),
+            }
+        });
+        arm_build(&hub, "fake/second:low");
+        drop(writer);
+    });
+    std::fs::remove_file(gate).unwrap();
+    assert_eq!(failure_counts(&hub).0, 1);
+    let status = record(&hub, "m-1");
+    assert_eq!(status["model"], "fake/primary");
+    assert!(status["pending_model"].is_null());
+    assert_eq!(status["model_on_failure"], "fake/second:low");
+
+    check_runs(&hub, &failed(2));
+    job.tick(&hub);
+    await_lane_model(&hub, &before, "fake/second", "low");
+    assert!(record(&hub, "m-1")["model_on_failure"].is_null());
+    hub.stop();
+}
+
+#[test]
+fn only_a_new_commit_status_failure_switches_the_lane_once() {
+    let (_fake, mut hub, job) = model_pr();
+    // A check run and a commit status can have the same numeric ID.
+    check_runs(
+        &hub,
+        &json!([{ "id": 11, "name": "Build", "conclusion": "failure" }]),
+    );
+    let tick = |id, state: &str| {
+        let status = json!({ "statuses": [{ "id": id, "context": "Build", "state": state }] });
+        hub.fixture("gh", &commit_file("status"), Some(&status.to_string()));
+        job.tick(&hub);
+    };
+    tick(10, "failure");
+    let before = record(&hub, "m-1");
+    arm_build(&hub, "fake/second:low");
+    tick(10, "failure");
+    assert_eq!(failure_counts(&hub), (0, 0));
+    assert_eq!(record(&hub, "m-1")["model_on_failure"], "fake/second:low");
+
+    tick(11, "failure");
+    await_lane_model(&hub, &before, "fake/second", "low");
+    assert!(record(&hub, "m-1")["model_on_failure"].is_null());
+    arm_build(&hub, "fake/first:low");
+    tick(11, "failure");
+    tick(12, "success");
+    assert_eq!(failure_counts(&hub), (1, 1));
+    assert_eq!(record(&hub, "m-1")["model_on_failure"], "fake/first:low");
+
+    tick(13, "failure");
+    await_lane_model(&hub, &before, "fake/first", "low");
+    tick(13, "failure");
+    assert_eq!(failure_counts(&hub), (2, 2));
+    assert!(record(&hub, "m-1")["model_on_failure"].is_null());
+    let switches = std::fs::read_to_string(data(&hub).join("models-set")).unwrap();
+    assert!(
+        switches.lines().eq(["fake/second", "fake/first"]),
+        "{switches}"
+    );
     hub.stop();
 }
 

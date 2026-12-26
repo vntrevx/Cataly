@@ -387,7 +387,7 @@ fn settings(g: &Gate, transport: Transport) -> Settings {
 struct Run {
     owner: mpsc::Sender<Vec<i16>>,
     played: Arc<Mutex<usize>>,
-    presence: watch::Sender<bool>,
+    presence: watch::Sender<Option<u64>>,
     control: mpsc::Sender<cataly_voice::Control>,
     stop: watch::Sender<bool>,
     task: tokio::task::JoinHandle<Result<(), String>>,
@@ -396,7 +396,7 @@ struct Run {
 fn run(host: &Arc<LiveHost>, s: Settings, key: &str) -> Run {
     let (owner, owner_rx) = mpsc::channel(4096);
     let (play_tx, mut play_rx) = mpsc::channel::<Vec<i16>>(4096);
-    let (presence, presence_rx) = watch::channel(false);
+    let (presence, presence_rx) = watch::channel(None);
     let (control, control_rx) = mpsc::channel(8);
     let (stop, stop_rx) = watch::channel(false);
     let played = Arc::new(Mutex::new(0usize));
@@ -467,7 +467,7 @@ async fn transport(g: &Gate, t: Transport) -> f64 {
     host.budget().unwrap();
     // One exchange from the recording, with one pass-to-lead and its proven receipt.
     let r = run(&host, settings(g, t), &g.key);
-    r.presence.send(true).unwrap();
+    r.presence.send(Some(1)).unwrap();
     r.feed(&vec![vec![0i16; 480]; 100]).await;
     r.feed(&g.frames).await;
     r.quiet_until(Duration::from_secs(60), || {
@@ -528,7 +528,7 @@ async fn transport(g: &Gate, t: Transport) -> f64 {
     s.daily_cap = Duration::from_secs_f64(used + 8.0);
     host.budget().unwrap();
     let r = run(&host, s, &g.key);
-    r.presence.send(true).unwrap();
+    r.presence.send(Some(1)).unwrap();
     r.quiet_until(Duration::from_secs(25), || false).await;
     let connects = host.book.lock().unwrap().connects;
     r.feed(&g.frames).await;

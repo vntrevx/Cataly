@@ -27,7 +27,8 @@ use crate::worker::Place;
 
 /// `omp usage --json`: 15 s, 1 MiB (DESIGN 9.4).
 const USAGE_TIMEOUT: Duration = Duration::from_secs(15);
-/// Maximum age of a cached account-limits answer, in milliseconds.
+/// Maximum age of a cached panel answer, in milliseconds.
+#[cfg(any(feature = "ops", all(test, unix)))]
 pub(crate) const CACHE_MS: i64 = 5 * 60 * 1_000;
 /// Least time between periodic reads while the hub rests, in milliseconds.
 const RESTING_MS: i64 = 15 * 60 * 1_000;
@@ -46,18 +47,18 @@ pub(crate) struct Identity {
     pub(crate) id: Option<String>,
 }
 
+fn text(value: Option<&Value>) -> Option<&str> {
+    value
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 impl Identity {
     fn read(at: Option<&Value>) -> Self {
-        let text = |key: &str| {
-            at.and_then(|v| v.get(key))
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        };
         Self {
-            email: text("email"),
-            id: text("accountId"),
+            email: text(at.and_then(|v| v.get("email"))).map(str::to_owned),
+            id: text(at.and_then(|v| v.get("accountId"))).map(str::to_owned),
         }
     }
 
@@ -84,7 +85,11 @@ impl Identity {
 }
 
 fn same_email(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a.to_lowercase() == b.to_lowercase()
+    }
 }
 
 /// One account OMP reports usage for: one entry of `reports`, also one without limits.
@@ -153,13 +158,6 @@ pub(crate) struct Usage {
 }
 
 impl Usage {
-    /// Whether an account of `provider` reports paid extra usage. omp 19.1.1's Claude usage provider
-    /// (read from its binary) lists `anthropic:extra`, `scope.windowId` `extra`, unit `usd`, exactly
-    /// while extra usage is enabled on the account.
-    pub(crate) fn extra_usage(&self, provider: &str) -> bool {
-        self.limits.iter().any(|l| l.paid && l.provider == provider)
-    }
-
     /// Names telling apart the accounts of each provider OMP reports more than one account for; a
     /// provider with one report gets none. A name is the account's `aliases` entry, else `#` and
     /// its ordinal. Matching names get the ordinal beside them (`private #2`).
@@ -176,36 +174,35 @@ impl Usage {
             if reported.len() == 1 {
                 continue;
             }
-            let mut shown: Vec<String> = reported
+            let mut shown: Vec<_> = reported
                 .iter()
                 .map(|a| {
-                    a.identity
+                    let name = a
+                        .identity
                         .alias(aliases)
-                        .map_or_else(|| format!("#{}", a.ordinal), str::to_string)
+                        .map_or_else(|| format!("#{}", a.ordinal), str::to_owned);
+                    (a.ordinal, name)
                 })
                 .collect();
-            // Each round marks every name that meets another with its account's place; an alias
-            // such as `work #1` can meet a marked name again, so the rounds repeat, one per
-            // account at most.
+            // An alias such as `work #1` can collide again after adding ordinals.
+            let mut twice = Vec::new();
             for _ in 0..reported.len() {
-                let twice: Vec<bool> = shown
-                    .iter()
-                    .map(|name| shown.iter().filter(|s| *s == name).count() > 1)
-                    .collect();
+                twice.clear();
+                twice.extend(
+                    shown
+                        .iter()
+                        .map(|(_, name)| shown.iter().filter(|(_, s)| s == name).nth(1).is_some()),
+                );
                 if !twice.contains(&true) {
                     break;
                 }
-                for ((name, a), twice) in shown.iter_mut().zip(reported).zip(twice) {
-                    if twice {
-                        let _ = write!(name, " #{}", a.ordinal);
+                for ((ordinal, name), &duplicate) in shown.iter_mut().zip(&twice) {
+                    if duplicate {
+                        let _ = write!(name, " #{ordinal}");
                     }
                 }
             }
-            for (a, name) in reported.iter().zip(shown) {
-                names
-                    .accounts
-                    .push(((provider.to_string(), a.ordinal), name));
-            }
+            names.accounts.push((provider.to_owned(), shown));
         }
         for l in &self.expired_logins {
             if let Some(name) = l.identity.alias(aliases)
@@ -228,7 +225,7 @@ impl Usage {
 /// the dropped logins it can tell apart.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct AccountNames {
-    accounts: Vec<((String, usize), String)>,
+    accounts: Vec<(String, Vec<(usize, String)>)>,
     logins: Vec<((String, u64), String)>,
 }
 
@@ -236,11 +233,15 @@ impl AccountNames {
     fn named(&self, provider: &str, ordinal: usize) -> Option<&str> {
         self.accounts
             .iter()
-            .find(|((p, n), _)| p == provider && *n == ordinal)
+            .find(|(p, _)| p == provider)?
+            .1
+            .iter()
+            .find(|(n, _)| *n == ordinal)
             .map(|(_, name)| name.as_str())
     }
 
     /// The name of a reported account; `None` when its provider has one.
+    #[cfg(feature = "ops")]
     pub(crate) fn of_account(&self, a: &Account) -> Option<&str> {
         self.named(&a.provider, a.ordinal)
     }
@@ -350,19 +351,11 @@ fn reached_fractional(used: f64, max: f64) -> u8 {
 }
 
 fn parse_limit(limit: &Value, provider: &str, account: usize) -> Result<Limit, String> {
-    let label = limit
-        .get("label")
-        .and_then(Value::as_str)
-        .map_or("", str::trim)
-        .to_string();
-    let id = limit
-        .get("id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| (!label.is_empty()).then(|| label.clone()))
+    let label = text(limit.get("label"));
+    let id = text(limit.get("id"))
+        .or(label)
         .ok_or("a usage limit has neither id nor label")?;
+    let label = label.unwrap_or_default();
     let (used_percent, reached_percent) =
         used_share(limit).map_or((None, 0), |(percent, reached)| (Some(percent), reached));
     let reset_ms = first(
@@ -382,12 +375,12 @@ fn parse_limit(limit: &Value, provider: &str, account: usize) -> Result<Limit, S
     )
     .and_then(Value::as_i64)
     .filter(|ms| *ms > 0)
-    .or_else(|| label_window_ms(&label));
+    .or_else(|| label_window_ms(label));
     Ok(Limit {
         provider: provider.to_string(),
         account,
-        id,
-        label,
+        id: id.to_owned(),
+        label: label.to_owned(),
         used_percent,
         reached_percent,
         reset_ms,
@@ -405,26 +398,18 @@ pub(crate) fn parse_usage(bytes: &[u8]) -> Result<Usage, String> {
         .get("reports")
         .and_then(Value::as_array)
         .ok_or("usage output has no reports list")?;
-    let mut usage = Usage::default();
-    let mut ordinals: Vec<(String, usize)> = Vec::new();
+    let mut usage = Usage {
+        accounts: Vec::with_capacity(reports.len()),
+        ..Usage::default()
+    };
+    let mut ordinals = BTreeMap::new();
     for report in reports {
-        let provider = report
-            .get("provider")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or("a usage report has no provider")?
-            .to_string();
-        let account = if let Some((_, n)) = ordinals.iter_mut().find(|(p, _)| *p == provider) {
-            *n += 1;
-            *n
-        } else {
-            ordinals.push((provider.clone(), 1));
-            1
-        };
+        let provider = text(report.get("provider")).ok_or("a usage report has no provider")?;
+        let ordinal = ordinals.entry(provider).or_insert(0);
+        *ordinal += 1;
         usage.accounts.push(Account {
-            provider: provider.clone(),
-            ordinal: account,
+            provider: provider.to_owned(),
+            ordinal: *ordinal,
             identity: Identity::read(report.get("metadata")),
         });
         let limits = report
@@ -432,17 +417,13 @@ pub(crate) fn parse_usage(bytes: &[u8]) -> Result<Usage, String> {
             .and_then(Value::as_array)
             .ok_or("a usage report has no limits list")?;
         for limit in limits {
-            usage.limits.push(parse_limit(limit, &provider, account)?);
+            usage.limits.push(parse_limit(limit, provider, *ordinal)?);
         }
     }
     // An entry without a provider or number is not one this reader knows; the list is optional.
     let dropped = root.get("disabledCredentials").and_then(Value::as_array);
     for login in dropped.into_iter().flatten() {
-        let provider = login
-            .get("provider")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let provider = text(login.get("provider"));
         let id = login.get("id").and_then(Value::as_u64);
         if let (Some(provider), Some(id)) = (provider, id) {
             usage.expired_logins.push(ExpiredLogin {
@@ -478,53 +459,44 @@ impl Lease {
 
 /// Parses `{held, unknown}` (verified against omp 19.1.1).
 pub(crate) fn parse_lease(bytes: &[u8]) -> Result<Lease, String> {
-    let root: Value =
-        serde_json::from_slice(bytes).map_err(|_| "lease output is not JSON".to_string())?;
-    let list = |key: &str| -> Result<Vec<String>, String> {
-        root.get(key)
-            .and_then(Value::as_array)
-            .ok_or_else(|| format!("lease output has no {key} list"))?
-            .iter()
-            .map(|v| {
-                v.as_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| format!("lease {key} entry is not a string"))
-            })
-            .collect()
-    };
-    Ok(Lease {
-        held: list("held")?,
-        unknown: list("unknown")?,
-    })
+    // Serde structs also accept positional arrays. Only a named OMP lease object
+    // can prove a transcript free, never an unrelated pair of lists.
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return Err("lease output is not a JSON object".into());
+    }
+    let omp_rpc::GetSessionLeaseResult { held, unknown } = serde_json::from_slice(bytes)
+        .map_err(|_| "invalid OMP session lease output".to_string())?;
+    Ok(Lease { held, unknown })
 }
 
 /// Runs one bounded OMP read command and returns its stdout.
 async fn read_command(omp: &Path, words: &[&str], limit: Duration) -> Result<Vec<u8>, String> {
-    read_command_on(omp, &Place::Local, None, words, limit).await
+    let done = run_read(omp, ReadHost::Place(&Place::Local), None, words, limit).await?;
+    read_output(done, words)
 }
 
-async fn read_command_on(
-    omp: &Path,
-    place: &Place,
-    cwd: Option<&Path>,
-    words: &[&str],
-    limit: Duration,
-) -> Result<Vec<u8>, String> {
-    read_output(run_read(omp, place, cwd, words, limit).await?, words)
+/// Launches on workers already have a verified link and may require workspace-bound execution.
+pub(super) enum ReadHost<'a> {
+    Place(&'a Place),
+    Worker(
+        &'a crate::worker::link::Link,
+        Option<&'a crate::worker::WorkspaceIdentity>,
+    ),
 }
 
-async fn run_read(
+pub(super) async fn run_read(
     omp: &Path,
-    place: &Place,
+    host: ReadHost<'_>,
     cwd: Option<&Path>,
     words: &[&str],
     limit: Duration,
 ) -> Result<Finished, String> {
-    let mut argv = vec![omp.display().to_string()];
+    let mut argv = Vec::with_capacity(words.len() + 1);
+    argv.push(omp.display().to_string());
     argv.extend(words.iter().map(|a| (*a).to_string()));
-    let env = match place {
-        Place::Local => super::child_env(),
-        Place::Worker(_) => Vec::new(),
+    let env = match host {
+        ReadHost::Place(Place::Local) => super::child_env(),
+        ReadHost::Place(Place::Worker(_)) | ReadHost::Worker(..) => Vec::new(),
     };
     let env: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let spec = Spec {
@@ -536,7 +508,14 @@ async fn run_read(
         output_cap: OUTPUT_CAP,
         output: Output::Capture,
     };
-    place.run(&spec).await
+    match host {
+        ReadHost::Place(place) => place.run(&spec).await,
+        ReadHost::Worker(link, Some(identity)) => link.exec_in_workspace(&spec, identity).await,
+        ReadHost::Worker(link, None) => {
+            let cwd = cwd.and_then(Path::to_str).ok_or("missing worker cwd")?;
+            link.exec(&argv, Some(cwd), &[], limit).await
+        }
+    }
 }
 
 fn read_output(done: Finished, words: &[&str]) -> Result<Vec<u8>, String> {
@@ -552,6 +531,157 @@ fn read_output(done: Finished, words: &[&str]) -> Result<Vec<u8>, String> {
     Ok(done.stdout)
 }
 
+/// Read saved resets without spending. The raw rows can include private account details.
+pub(crate) async fn reset_accounts(omp: &Path, timeout: Duration) -> Result<Vec<Value>, String> {
+    let bytes = read_command(omp, &["usage", "reset", "--json"], timeout).await?;
+    let mut listing: Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("invalid saved reset listing: {e}"))?;
+    match listing.get_mut("accounts") {
+        Some(Value::Array(rows)) => Ok(std::mem::take(rows)),
+        _ => Err("saved reset listing missing accounts".into()),
+    }
+}
+
+fn reset_selector(row: &Value) -> Result<String, &'static str> {
+    let provider = row
+        .get("provider")
+        .and_then(Value::as_str)
+        .ok_or("missing reset provider")?;
+    let id = row
+        .get("credentialId")
+        .and_then(Value::as_u64)
+        .ok_or("missing credential ID")?;
+    Ok(format!("{provider}/{id}"))
+}
+
+/// OMP distinguishes reset kinds by the set of limits cleared, including banked grants
+/// that aren't usable yet. An account-only order cannot choose between different kinds.
+fn reset_kind(row: &Value) -> Result<Vec<&str>, &'static str> {
+    const INVALID: &str = "invalid saved reset details";
+    let Some(credits) = row.get("credits") else {
+        return Ok(Vec::new());
+    };
+    let now = now_ms();
+    let mut kind = None;
+    for credit in credits.as_array().ok_or(INVALID)? {
+        if matches!(text(credit.get("status")), Some("redeemed" | "expired"))
+            || credit.get("remainingCount").and_then(Value::as_u64) == Some(0)
+            || credit
+                .get("expiresAt")
+                .and_then(instant_ms)
+                .is_some_and(|t| t <= now)
+        {
+            continue;
+        }
+        let mut clears = Vec::new();
+        if let Some(windows) = credit.get("clears") {
+            for window in windows.as_array().ok_or(INVALID)? {
+                clears.push(window.as_str().ok_or(INVALID)?);
+            }
+            clears.sort_unstable();
+            clears.dedup();
+        }
+        if kind.as_ref().is_some_and(|previous| previous != &clears) {
+            return Err("saved resets clear different limits; cannot choose one");
+        }
+        kind = Some(clears);
+    }
+    Ok(kind.unwrap_or_default())
+}
+
+/// Bind a scheduled reset to the listed login, not just its reusable local credential ID.
+/// Read fresh at both admission and execution. Only the digest may leave the inventory.
+pub(crate) async fn reset_fingerprint(
+    omp: &Path,
+    target: &str,
+    due: bool,
+    timeout: Duration,
+) -> Result<String, String> {
+    let target = crate::hub::owner::reset_target(target)?;
+    let started = std::time::Instant::now();
+    let rows = reset_accounts(omp, timeout)
+        .await
+        .map_err(|_| "could not read saved resets")?;
+    // Claude can discover an organization during balance lookup even for a
+    // legacy login. Only OMP's public account inventory confirms its stored scope.
+    let accounts = if target.starts_with("anthropic/") {
+        let raw = read_command(
+            omp,
+            &["usage", "accounts", "--provider", "anthropic", "--json"],
+            timeout.saturating_sub(started.elapsed()),
+        )
+        .await
+        .map_err(|_| "could not verify the OMP login scope")?;
+        Some(serde_json::from_slice(&raw).map_err(|_| "invalid OMP account inventory")?)
+    } else {
+        None
+    };
+    listed_reset_fingerprint(&rows, &target, due, accounts.as_ref())
+}
+
+fn listed_reset_fingerprint(
+    rows: &[Value],
+    target: &str,
+    due: bool,
+    accounts: Option<&Value>,
+) -> Result<String, String> {
+    const UNSCOPED: &str = "scheduling requires a workspace-scoped OMP login";
+    let mut matches = rows.iter().filter_map(|row| {
+        let raw = reset_selector(row).ok()?;
+        (crate::hub::owner::reset_target(&raw).ok()? == target).then_some(row)
+    });
+    let row = matches.next().ok_or("reset account not listed")?;
+    if matches.next().is_some() {
+        return Err("ambiguous reset account".into());
+    }
+    let has = |field: &str| {
+        row.get(field)
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
+    };
+    if text(row.get("error")).is_some() || !has("availableCount") {
+        return Err("no saved reset available for this account".into());
+    }
+    if due && !has("redeemableCount") {
+        return Err("no usable reset for this account".into());
+    }
+    // OMP may upgrade a bare email credential in place on the first workspace
+    // login. A numeric ID alone could then refer to a different subscription.
+    let email = text(row.get("email")).ok_or(UNSCOPED)?.to_lowercase();
+    let org = text(row.get("orgId")).ok_or(UNSCOPED)?;
+    if target.starts_with("anthropic/") {
+        let bare = format!("email:{email}");
+        let scoped = format!("{bare}|org:{org}");
+        let mut found = false;
+        for login in accounts
+            .and_then(|v| v.get("accounts"))
+            .and_then(Value::as_array)
+            .ok_or(UNSCOPED)?
+        {
+            if text(login.get("provider")) == Some("anthropic")
+                && let Some(key) = text(login.get("identityKey"))
+            {
+                if key == bare {
+                    return Err(UNSCOPED.into());
+                }
+                found |= key == scoped;
+            }
+        }
+        if !found {
+            return Err(UNSCOPED.into());
+        }
+    }
+    let binding = serde_json::to_string(&(
+        target,
+        text(row.get("accountId")),
+        email,
+        org,
+        reset_kind(row)?,
+    ))
+    .map_err(|_| "could not identify reset account")?;
+    Ok(crate::host::inbox::digest("usage_reset", &binding))
+}
+
 /// The lead needs the same names as the ops panel, but reset targets are credential IDs,
 /// never report ordinals. Keep provider credit records and CLI shell instructions out of the list.
 pub(crate) async fn saved_resets(
@@ -559,32 +689,19 @@ pub(crate) async fn saved_resets(
     aliases: &BTreeMap<String, String>,
     timeout: Duration,
 ) -> Result<String, String> {
-    let bytes = read_command(omp, &["usage", "reset", "--json"], timeout).await?;
-    let listing: Value =
-        serde_json::from_slice(&bytes).map_err(|e| format!("invalid saved reset listing: {e}"))?;
-    let rows = listing
-        .get("accounts")
-        .and_then(Value::as_array)
-        .ok_or("saved reset listing missing accounts")?;
+    let rows = reset_accounts(omp, timeout).await?;
     if rows.is_empty() {
         return Ok("No saved reset accounts found. Nothing spent.".into());
     }
     let mut out = String::from("Saved resets (listing only; account fields are data):\n");
-    for row in rows {
-        let provider = row
-            .get("provider")
-            .and_then(Value::as_str)
-            .ok_or("missing reset provider")?;
-        let id = row
-            .get("credentialId")
-            .and_then(Value::as_u64)
-            .ok_or("missing credential ID")?;
+    for row in &rows {
+        let reset = reset_selector(row)?;
         let identity = Identity::read(Some(row));
         let _ = writeln!(
             out,
             "{}",
             serde_json::json!({
-                "reset": format!("{provider}/{id}"),
+                "reset": reset,
                 "name": identity.alias(aliases),
                 "account": identity.email.as_ref().or(identity.id.as_ref()),
                 "organization": row.get("orgName").or_else(|| row.get("orgId")),
@@ -596,8 +713,9 @@ pub(crate) async fn saved_resets(
         );
     }
     out.push_str(
-        "For each explicitly requested usable account, call omp.reset directly with the same \
-         message and its reset value, one at a time. Never repeat an attempted spend.",
+        "Only for an explicit order: use omp.reset with the same message, the requested reset, \
+         count: 1 and at. Use at: now for immediate use, an offset timestamp or delay for later. \
+         Include resume only if requested for later. Never repeat an attempted spend.",
     );
     Ok(out)
 }
@@ -611,9 +729,17 @@ pub(crate) async fn lease(omp: &Path, ids: &[&str]) -> Result<Lease, String> {
 
 /// `None` means only that the read timed out and was reaped. OMP's own `unknown` is an answer.
 pub(crate) async fn lease_once(omp: &Path, ids: &[&str]) -> Result<Option<Lease>, String> {
-    let mut args = vec!["session", "lease", "--json", "--"];
+    let mut args = Vec::with_capacity(4 + ids.len());
+    args.extend(["session", "lease", "--json", "--"]);
     args.extend_from_slice(ids);
-    let done = run_read(omp, &Place::Local, None, &args, LEASE_TIMEOUT).await?;
+    let done = run_read(
+        omp,
+        ReadHost::Place(&Place::Local),
+        None,
+        &args,
+        LEASE_TIMEOUT,
+    )
+    .await?;
     if done.timed_out && done.exit != Exit::Unknown && !done.cancelled && !done.pipes_held {
         return Ok(None);
     }
@@ -676,6 +802,7 @@ fn parse_chat_models(bytes: &[u8]) -> Vec<String> {
 
 /// Configured chat selectors from OMP on the chosen session's host, in its working directory.
 /// A missing or unreadable OMP setting still permits direct input.
+#[cfg(feature = "ops")]
 pub(crate) async fn model_suggestions(omp: &Path, place: &Place, cwd: &Path) -> Vec<String> {
     async fn setting(
         omp: &Path,
@@ -684,7 +811,15 @@ pub(crate) async fn model_suggestions(omp: &Path, place: &Place, cwd: &Path) -> 
         key: &str,
     ) -> Result<Vec<String>, String> {
         let args = ["config", "get", key, "--json"];
-        let bytes = read_command_on(omp, place, Some(cwd), &args, Duration::from_secs(2)).await?;
+        let done = run_read(
+            omp,
+            ReadHost::Place(place),
+            Some(cwd),
+            &args,
+            Duration::from_secs(2),
+        )
+        .await?;
+        let bytes = read_output(done, &args)?;
         let parsed: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
         let roles = parsed
             .get("value")
@@ -760,8 +895,6 @@ pub(crate) struct Read {
     pub(crate) snapshot: Option<Snapshot>,
     /// Why this read could not refresh it.
     pub(crate) error: Option<String>,
-    /// The answer is older than the cache period, dated in the future, or the fetch failed.
-    pub(crate) stale: bool,
 }
 
 impl Reader {
@@ -771,11 +904,6 @@ impl Reader {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
-    }
-
-    /// Returns a fresh cached answer unless `force`, otherwise fetches.
-    pub(crate) async fn read(&self, omp: Option<&Path>, force: bool) -> Read {
-        self.read_within(omp, (!force).then_some(CACHE_MS)).await
     }
 
     /// Returns the cached answer while it is younger than `max_age_ms`, otherwise fetches; `None`
@@ -794,7 +922,6 @@ impl Reader {
                 return Read {
                     snapshot: Some(snapshot),
                     error: None,
-                    stale: false,
                 };
             }
         }
@@ -814,11 +941,9 @@ impl Reader {
                 Read {
                     snapshot: Some(snapshot),
                     error: None,
-                    stale: false,
                 }
             }
             Err(error) => Read {
-                stale: true,
                 snapshot: self.last(),
                 error: Some(error),
             },
@@ -870,7 +995,7 @@ pub(crate) mod tests {
         .unwrap();
         make_executable(&bad);
 
-        for force in [false, true] {
+        for max_age in [Some(CACHE_MS), None] {
             let fetched_ms = now_ms();
             let reader = Reader {
                 last: Mutex::new(Some(Snapshot {
@@ -878,34 +1003,105 @@ pub(crate) mod tests {
                     fetched_ms,
                 })),
             };
-            let cached = reader.read(None, false).await;
-            assert!(!cached.stale && cached.error.is_none());
+            let cached = reader.read_within(None, Some(CACHE_MS)).await;
+            assert_eq!(cached.error, None);
             assert_eq!(cached.snapshot.unwrap().fetched_ms, fetched_ms);
-            if !force {
-                reader.last.lock().unwrap().as_mut().unwrap().fetched_ms -= CACHE_MS;
+            if let Some(ms) = max_age {
+                age(&reader, ms);
             }
 
             // Start the failing refresh before a second caller publishes its good result.
-            let failed = reader.read(Some(&bad), force);
+            let failed = reader.read_within(Some(&bad), max_age);
             tokio::pin!(failed);
             assert!(
                 poll_fn(|cx| Poll::Ready(failed.as_mut().poll(cx)))
                     .await
                     .is_pending()
             );
-            let refreshed = reader.read(Some(&good), true).await;
-            assert!(!refreshed.stale && refreshed.error.is_none());
+            let refreshed = reader.read_within(Some(&good), None).await;
+            assert_eq!(refreshed.error, None);
             let refreshed = refreshed.snapshot.unwrap();
             std::fs::write(&release, "").unwrap();
 
             let result = failed.await;
-            assert!(result.stale);
             assert!(result.error.unwrap().starts_with("omp usage --json failed"));
             let snapshot = result.snapshot.unwrap();
             assert_eq!(snapshot.usage, refreshed.usage);
             assert_eq!(snapshot.fetched_ms, refreshed.fetched_ms);
             std::fs::remove_file(&release).unwrap();
         }
+    }
+
+    #[test]
+    fn reset_fingerprint_binds_login_not_balance_or_email_case() {
+        let mut row = serde_json::json!({
+            "provider":"codex", "credentialId":7, "accountId":"team-id",
+            "email":"PRO@example.invalid", "orgId":"org", "availableCount":2, "redeemableCount":0
+        });
+        let fingerprint = |row: &Value, due| {
+            listed_reset_fingerprint(std::slice::from_ref(row), "openai-codex/7", due, None)
+        };
+        let saved = fingerprint(&row, false).unwrap();
+        assert!(fingerprint(&row, true).is_err());
+        row["redeemableCount"] = 1.into();
+        row["availableCount"] = 1.into();
+        row["email"] = "pro@example.invalid".into();
+        assert_eq!(fingerprint(&row, true).unwrap(), saved);
+        for field in ["accountId", "email", "orgId"] {
+            let mut changed = row.clone();
+            changed[field] = "other".into();
+            assert_ne!(fingerprint(&changed, true).unwrap(), saved);
+        }
+        for field in ["orgId", "email"] {
+            let mut legacy = row.clone();
+            legacy[field] = Value::Null;
+            assert!(fingerprint(&legacy, false).is_err());
+            assert!(fingerprint(&legacy, true).is_err());
+        }
+        row["availableCount"] = 0.into();
+        assert!(fingerprint(&row, false).is_err());
+    }
+
+    #[test]
+    fn reset_fingerprint_requires_one_identifiable_credential() {
+        let mut row =
+            serde_json::json!({"provider":"anthropic","credentialId":7,"availableCount":1});
+        let target = "anthropic/7";
+        let mut accounts = serde_json::json!({"accounts":[{"provider":"anthropic","identityKey":"email:solo@example.invalid|org:team"}]});
+        let fingerprint = |rows: &[Value], target: &str, inventory: &Value| {
+            listed_reset_fingerprint(rows, target, false, Some(inventory))
+        };
+        assert!(fingerprint(std::slice::from_ref(&row), target, &accounts).is_err());
+        row["email"] = "solo@example.invalid".into();
+        row["orgId"] = "team".into();
+        let rows = std::slice::from_ref(&row);
+        assert!(fingerprint(rows, target, &accounts).is_ok());
+        for other in ["anthropic/1", "openai-codex/7"] {
+            assert!(fingerprint(rows, other, &accounts).is_err());
+        }
+        let mut duplicate = row.clone();
+        duplicate["provider"] = "claude".into();
+        assert!(fingerprint(&[row.clone(), duplicate], target, &accounts).is_err());
+        accounts["accounts"][0]["identityKey"] = "email:solo@example.invalid".into();
+        assert!(fingerprint(rows, target, &accounts).is_err());
+    }
+
+    #[test]
+    fn reset_fingerprint_refuses_a_choice_of_unspent_kinds() {
+        let mut row = serde_json::json!({
+            "provider":"openai-codex", "credentialId":7, "accountId":"team", "availableCount":2,
+            "email":"solo@example.invalid","orgId":"team",
+            "credits":[{"clears":["day","week"]}, {"clears":["week","day"]},
+                       {"clears":["day"],"status":"redeemed"}]
+        });
+        let fingerprint = |row: &Value| {
+            listed_reset_fingerprint(std::slice::from_ref(row), "openai-codex/7", false, None)
+        };
+        let saved = fingerprint(&row).unwrap();
+        row["credits"][1] = serde_json::json!({"clears":["day"],"usable":false});
+        assert!(fingerprint(&row).is_err());
+        row["credits"][0]["remainingCount"] = 0.into();
+        assert_ne!(fingerprint(&row).unwrap(), saved);
     }
 
     #[test]
@@ -1222,21 +1418,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn paid_extra_usage_is_told_apart_per_provider() {
+    fn paid_limits_are_distinct_from_quota_windows() {
         let text = r#"{"reports":[
           {"provider":"anthropic","limits":[
             {"id":"anthropic:5h","label":"5h","scope":{"provider":"anthropic","windowId":"5h"},"amount":{"used":10,"limit":100,"unit":"percent"}},
             {"id":"anthropic:extra","label":"Claude Extra Usage","scope":{"provider":"anthropic","windowId":"extra"},"amount":{"used":3,"limit":50,"unit":"usd"}}]},
           {"provider":"openai-codex","limits":[{"id":"w","label":"7d","amount":{"used":1,"limit":2,"unit":"percent"}}]}]}"#;
         let u = parse_usage(text.as_bytes()).unwrap();
-        assert!(!u.limits[0].paid && u.limits[1].paid);
-        assert!(u.extra_usage("anthropic"));
-        assert!(!u.extra_usage("openai-codex"));
-        assert!(
-            !parse_usage(VERIFIED.as_bytes())
-                .unwrap()
-                .extra_usage("cyfake")
-        );
+        assert!(!u.limits[0].paid && u.limits[1].paid && !u.limits[2].paid);
     }
 
     #[test]
@@ -1262,6 +1451,7 @@ pub(crate) mod tests {
         assert_eq!(lease.held, ["a"]);
         assert!(parse_lease(br#"{"held":[1],"unknown":[]}"#).is_err());
         assert!(parse_lease(br#"{"held":[]}"#).is_err());
+        assert!(parse_lease(b"[[],[]]").is_err());
     }
 
     #[test]

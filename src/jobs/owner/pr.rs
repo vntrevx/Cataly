@@ -35,8 +35,9 @@ const FAILURES: &str = "failures";
 const OWN: &str = "_own";
 /// Until when a failed change probe stays off (memory condition of [`OWN`]).
 const PROBE_OFF: &str = "probe_off";
-const FAILED_CHECKS: [&str; 5] = [
+const FAILED_CHECKS: [&str; 6] = [
     "failure",
+    "error",
     "timed_out",
     "cancelled",
     "action_required",
@@ -236,6 +237,7 @@ struct Read {
     issue_comments: Vec<Value>,
     review_comments: Vec<Value>,
     reviews: Vec<Value>,
+    check_lane: Option<Record>,
     check_runs: Vec<Value>,
     statuses: Vec<Value>,
     commits: Option<Vec<Value>>,
@@ -273,6 +275,13 @@ async fn read(
             .await?,
         review_comments: gh.list(&format!("{base}/pulls/{n}/comments"), None).await?,
         reviews: gh.list(&format!("{base}/pulls/{n}/reviews"), None).await?,
+        // Only a selection already armed when the check reads start is eligible.
+        // The first read establishes a baseline and never spends a selection.
+        check_lane: if cursor.is_some() {
+            linked_lane(gh.t, pr).await.map(|(_, rec)| rec)
+        } else {
+            None
+        },
         check_runs: gh
             .list(
                 &format!("{base}/commits/{head}/check-runs"),
@@ -282,10 +291,9 @@ async fn read(
         statuses: gh
             .api(&format!("{base}/commits/{head}/status"))
             .await?
-            .get("statuses")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default(),
+            .get_mut("statuses")
+            .and_then(Value::as_array_mut)
+            .map_or_default(std::mem::take),
         commits: if moved {
             Some(gh.list(&format!("{base}/pulls/{n}/commits"), None).await?)
         } else {
@@ -329,31 +337,78 @@ fn feedback(r: &Read) -> Vec<(String, String, Value)> {
     out
 }
 
-fn failed_checks(r: &Read, head: &str) -> Vec<(String, String, String)> {
+struct FailedCheck<'a> {
+    name: Option<&'a str>,
+    fallback: &'static str,
+    conclusion: &'a str,
+}
+
+impl FailedCheck<'_> {
+    fn event(&self, pr: &str, head: &str, lane: Option<&Record>) -> Emit {
+        let mut event = Emit::new(EventKind::PrCheckFailed, Severity::Warning, true, pr)
+            .with("pr", pr)
+            .with("check", clean(self.name.unwrap_or(self.fallback)))
+            .with("conclusion", self.conclusion)
+            .with("head", short(head));
+        // Match GitHub's original name, never the shortened notification or its fallback.
+        if matches!(self.conclusion, "failure" | "error" | "startup_failure")
+            && let Some(rec) = lane
+            && let Some(ticket) = rec.failure_ticket(Some(self.name.unwrap_or_default()))
+        {
+            event.values.push(("failure_ticket", ticket.to_string()));
+        }
+        event
+    }
+}
+
+/// Remember every failure, returning only those this cursor has not seen.
+fn failed_checks<'a>(
+    runs: &'a [Value],
+    statuses: &'a [Value],
+    head: &str,
+    seen: &mut BTreeSet<String>,
+) -> Vec<FailedCheck<'a>> {
     let mut out = Vec::new();
-    for c in &r.check_runs {
+    for c in runs {
         let conclusion = c
             .get("conclusion")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if FAILED_CHECKS.contains(&conclusion) {
-            let name = c.get("name").and_then(Value::as_str).unwrap_or("check");
-            out.push((
-                format!("cr:{}", id_of(c)),
-                clean(name),
-                conclusion.to_string(),
-            ));
+        if FAILED_CHECKS.contains(&conclusion) && seen.insert(format!("cr:{}", id_of(c))) {
+            out.push(FailedCheck {
+                name: c.get("name").and_then(Value::as_str),
+                fallback: "check",
+                conclusion,
+            });
         }
     }
-    for s in &r.statuses {
+    // Older cursors and statuses without an ID identify a context on a head.
+    // Retire that marker on recovery, or silently replace it with the current
+    // failure's ID. A later post to the same context has its own ID.
+    let legacy = !statuses.is_empty() && seen.iter().any(|key| key.starts_with("st:"));
+    for s in statuses {
         let state = s.get("state").and_then(Value::as_str).unwrap_or_default();
-        if state == "failure" || state == "error" {
-            let context = s.get("context").and_then(Value::as_str).unwrap_or("status");
-            out.push((
-                format!("st:{context}:{head}"),
-                clean(context),
-                state.to_string(),
-            ));
+        let context = s.get("context").and_then(Value::as_str);
+        let old_key = || format!("st:{}:{head}", context.unwrap_or("status"));
+        if !matches!(state, "failure" | "error") {
+            if legacy {
+                seen.remove(&old_key());
+            }
+            continue;
+        }
+        let fresh = match s.get("id").and_then(Value::as_u64) {
+            Some(id) => {
+                let migrated = legacy && seen.remove(&old_key());
+                seen.insert(format!("cs:{id}")) && !migrated
+            }
+            None => seen.insert(old_key()),
+        };
+        if fresh {
+            out.push(FailedCheck {
+                name: context,
+                fallback: "status",
+                conclusion: state,
+            });
         }
     }
     out
@@ -374,7 +429,7 @@ pub(super) async fn follow_one(
     pr: &str,
     visit: &Visit<'_>,
 ) -> Result<(), String> {
-    let cursor = cursor_of(t, pr);
+    let mut cursor = cursor_of(t, pr);
     if cursor
         .as_ref()
         .is_some_and(|c| c.state == "merged" || (visit.listed_closed && c.state == "closed"))
@@ -410,48 +465,56 @@ pub(super) async fn follow_one(
             .map_or_else(Default::default, |c| c.commits.clone()),
         seen: BTreeSet::new(),
         checks: cursor
-            .as_ref()
-            .map_or_else(Default::default, |c| c.checks.clone()),
+            .as_mut()
+            .map_or_else(Default::default, |c| std::mem::take(&mut c.checks)),
         print: visit.print.unwrap_or_default().to_string(),
         read_ms: t.now,
     };
     let mut emits = Vec::new();
     let feedback = feedback(&got);
-    let failed = failed_checks(&got, &head);
+    let failed = failed_checks(&got.check_runs, &got.statuses, &head, &mut next.checks);
     if let Some(commits) = &got.commits {
         next.commits = commits
             .iter()
             .filter_map(|c| c.get("sha").and_then(Value::as_str).map(str::to_string))
             .collect();
     }
-    match &cursor {
-        None => {
-            if visit.announce {
-                let title = got
-                    .pull
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                emits.push(
-                    Emit::new(EventKind::PrBaseline, Severity::Info, false, pr)
-                        .with("pr", pr)
-                        .with("title", clean(title))
-                        .with("state", state),
-                );
+    if let Some(c) = &cursor {
+        emits.extend(news(pr, c, &who, &feedback));
+        let push = got
+            .commits
+            .as_deref()
+            .and_then(|commits| pushed(pr, c, commits, &who, &head, &next.commits));
+        let change = moved(pr, &c.state, state, &got);
+        if !emits.is_empty() || !failed.is_empty() || push.is_some() || change.is_some() {
+            // Route using the still-open link, but match against the selection
+            // from before the read. Delivery compares its ticket under the lane turn.
+            let linked = linked_lane(t, pr).await;
+            let lane = linked.as_ref().and(got.check_lane.as_ref());
+            emits.extend(failed.iter().map(|check| check.event(pr, &head, lane)));
+            emits.extend(push);
+            emits.extend(change);
+            if let Some((link, rec)) = linked {
+                tell_lane(&mut emits, &link, &rec);
             }
         }
-        Some(c) => {
-            emits.extend(news(pr, c, &who, &head, &feedback, &failed));
-            if c.head != head
-                && let Some(commits) = &got.commits
-            {
-                emits.extend(pushed(pr, c, commits, &who, &head, &next.commits));
-            }
-            emits.extend(moved(pr, &c.state, state, &got));
+    } else if visit.announce {
+        let title = got
+            .pull
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        emits.push(
+            Emit::new(EventKind::PrBaseline, Severity::Info, false, pr)
+                .with("pr", pr)
+                .with("title", clean(title))
+                .with("state", state),
+        );
+        if let Some((link, rec)) = linked_lane(t, pr).await {
+            tell_lane(&mut emits, &link, &rec);
         }
     }
     next.seen = feedback.into_iter().map(|(k, _, _)| k).collect();
-    next.checks.extend(failed.into_iter().map(|(k, _, _)| k));
     let value = serde_json::to_string(&next).map_err(|e| e.to_string())?;
     t.memory.transition(pr, CURSOR, &value);
     t.memory.clear(pr, ERROR);
@@ -459,14 +522,12 @@ pub(super) async fn follow_one(
     Ok(())
 }
 
-/// Feedback by others and failed checks that the cursor has not seen.
+/// Feedback by others that the cursor has not seen.
 fn news(
     pr: &str,
     before: &Cursor,
     who: &Who<'_>,
-    head: &str,
     feedback: &[(String, String, Value)],
-    failed: &[(String, String, String)],
 ) -> Vec<Emit> {
     let mut emits = Vec::new();
     for (key, what, item) in feedback {
@@ -483,17 +544,6 @@ fn news(
                 .with("excerpt", clean(body))
                 .with("url", link(item.get("html_url").and_then(Value::as_str))),
         );
-    }
-    for (key, check, conclusion) in failed {
-        if !before.checks.contains(key) {
-            emits.push(
-                Emit::new(EventKind::PrCheckFailed, Severity::Warning, true, pr)
-                    .with("pr", pr)
-                    .with("check", check)
-                    .with("conclusion", conclusion)
-                    .with("head", short(head)),
-            );
-        }
     }
     emits
 }
@@ -603,10 +653,8 @@ pub(super) async fn follow_all(
             listed_closed: listed_closed(&pr),
             print: print.map(String::as_str),
         };
-        let from = t.emits.len();
         let Err(reason) = follow_one(t, gh, &login, own, &pr, &visit).await else {
             t.memory.clear(&pr, FAILURES);
-            tell_lane(t, &pr, from).await;
             continue;
         };
         let failures = t
@@ -628,41 +676,51 @@ pub(super) async fn follow_all(
     Ok(())
 }
 
-/// The emits of `pr` from `from` on name the work session it is linked to and that session's
-/// thread, and the urgent ones also go there: to the thread the follow named, else the session's
-/// own thread, else the room it started from, as its alerts do ([`Record::room`]). An unlinked PR,
-/// a link to no thread, and a work session closed or gone change nothing.
-async fn tell_lane(t: &mut Tick<'_>, pr: &str, from: usize) {
-    let link = t
-        .memory
-        .get(pr, LINK)
-        .and_then(|v| serde_json::from_str::<Link>(v).ok());
-    let Some(link) = link.filter(|l| t.memory.get(pr, FOLLOW) == Some(l.since.as_str())) else {
-        return;
-    };
-    if t.emits.len() <= from {
-        return;
+async fn linked_lane(t: &Tick<'_>, pr: &str) -> Option<(Link, Record)> {
+    let raw = t.memory.get(pr, LINK)?;
+    let link: Link = serde_json::from_str(raw).ok()?;
+    if t.memory.get(pr, FOLLOW) != Some(link.since.as_str()) {
+        return None;
     }
+    // A follow can be removed or relinked while the tick holds its memory snapshot.
+    let (job, subject, dry) = (t.job.name.clone(), pr.to_string(), t.dry);
     let key = link.lane.clone();
-    let rec = match t.ctx.store.read(move |r| r.lane(&key)).await {
-        Ok(row) => row.and_then(|row| serde_json::from_str::<Record>(&row.record).ok()),
+    let current = t
+        .ctx
+        .store
+        .read(move |r| {
+            Ok((
+                r.lane(&key)?,
+                r.memory_value(&job, &subject, LINK, dry)?,
+                r.memory_value(&job, &subject, FOLLOW, dry)?,
+            ))
+        })
+        .await;
+    let rec = match current {
+        Ok((Some(row), Some(active), Some(since))) if active == raw && since == link.since => {
+            serde_json::from_str::<Record>(&row.record).ok()
+        }
+        Ok(_) => return None,
         Err(e) => {
             crate::log::warn(
                 "work session of a followed PR not read; its events go to the job's destinations only",
                 &[("pr", &pr), ("lane", &link.lane), ("error", &e)],
             );
-            return;
+            return None;
         }
     };
-    let Some(rec) = rec.filter(Record::open) else {
-        return;
-    };
+    Some((link, rec.filter(Record::open)?))
+}
+
+/// Urgent events also go to the thread the follow named, else the session's own thread,
+/// else the room it started from, as its alerts do ([`Record::room`]).
+fn tell_lane(emits: &mut [Emit], link: &Link, rec: &Record) {
     let (thread, room) = match link.thread.as_deref() {
         Some(NO_THREAD) => (None, None),
         Some(given) => (Some(given), given.strip_prefix("discord:")),
         None => (rec.thread.as_deref(), rec.room()),
     };
-    for emit in t.emits.iter_mut().skip(from) {
+    for emit in emits {
         emit.values.push(("lane", link.lane.clone()));
         if let Some(thread) = thread {
             emit.values.push(("thread", thread.to_string()));
@@ -714,6 +772,21 @@ pub(super) async fn tick(t: &mut Tick<'_>, p: &Pr) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_upgrade_does_not_replay_or_hide_the_next_post() {
+        let mut seen = BTreeSet::from(["st:ci:linux:abc".to_string(), "st:lint:abc".to_string()]);
+        let mut fresh = |context: &str, id: u64, state: &str| {
+            let status = serde_json::json!({"context": context, "id": id, "state": state});
+            !failed_checks(&[], &[status], "abc", &mut seen).is_empty()
+        };
+        assert!(!fresh("ci:linux", 42, "failure"));
+        assert!(!fresh("ci:linux", 42, "failure"));
+        assert!(fresh("ci:linux", 43, "failure"));
+        assert!(!fresh("ci:linux", 43, "failure"));
+        assert!(!fresh("lint", 44, "success"));
+        assert!(fresh("lint", 45, "error"));
+    }
 
     #[test]
     fn references_and_urls() {

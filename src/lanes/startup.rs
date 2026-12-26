@@ -7,6 +7,8 @@ use std::time::Instant;
 use super::record::{Record, State};
 use super::{Lanes, record, supervisor};
 use crate::config::Config;
+use crate::config::session::thinking_suffix;
+use crate::host::dialogs::same_model;
 use crate::host::inbox::ReceiptState;
 use crate::host::{Control as _, Role, Runtime, StartError, StartSpec};
 use crate::jobs::event::{Emit, EventKind, Severity};
@@ -25,6 +27,46 @@ impl Ownership {
             Self::ResumeExisting(identity) => Some(identity),
         }
     }
+}
+
+/// Consume the verified identity once. A held session stays visible for inspection.
+fn record_binding(
+    rec: &mut Record,
+    started: crate::host::Started,
+    ownership: &Ownership,
+    session: &impl crate::host::Control,
+) -> Option<String> {
+    // Fresh starts pass the entire selector to OMP. Only split off an effort for
+    // restart when OMP verified the shorter ID. Never reinterpret an existing pin.
+    if ownership.identity().is_none()
+        && rec.thinking.is_none()
+        && let Some((base, level)) = thinking_suffix(&rec.model)
+        && let Some(model) = started.model.as_deref()
+        && (same_model(base, model)
+            || (base.contains('@') && session.snapshot().routed_model().as_deref() == Some(base)))
+        && started.held.is_none()
+        && session.model_check().is_none()
+    {
+        rec.thinking = Some(level.to_owned());
+        rec.model.truncate(base.len());
+    }
+    if rec.session_id.as_ref() != Some(&started.session_id) {
+        rec.clear_model_choices();
+    }
+    rec.session_id = Some(started.session_id);
+    rec.session_file = Some(started.file);
+    rec.pid = started.pid;
+    rec.start_note = None;
+    if let Some(reason) = &started.held {
+        rec.state = State::Held;
+        rec.held_by = Some("hub".into());
+        rec.hold_reason = Some(reason.clone());
+        rec.start_note = Some("start held: model".into());
+    } else if rec.desk_draft.is_some() && ownership.identity().is_none() {
+        // A new category has no kickoff or goal following its binding.
+        rec.state = State::Running;
+    }
+    started.held
 }
 
 impl<R: Runtime> Lanes<R> {
@@ -52,7 +94,6 @@ impl<R: Runtime> Lanes<R> {
             thinking: rec.thinking.clone(),
             target,
             expected_id: expected,
-            recovery_deadline: None,
             instructions: None,
             look_only: rec.look_only,
             worker: rec.worker.clone(),
@@ -68,7 +109,7 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// The start sequence after the record exists (LANE req. 15-16; HOST-19). Returns the outcome
-    /// line: `started`, `start held: model`, `unconfirmed: ...` or `failed: ...`.
+    /// line: `started`, `recovering`, `start held: model`, `unconfirmed: ...` or `failed: ...`.
     pub(super) async fn start(
         self: &Arc<Self>,
         mut rec: Record,
@@ -105,42 +146,35 @@ impl<R: Runtime> Lanes<R> {
         let budget =
             crate::host::startup::STARTUP_BUDGET + crate::host::startup::STARTUP_CLEANUP_BUDGET;
         let (session, started) = match launched {
-            Ok(pair) => pair,
+            Ok(Some(pair)) => pair,
+            Ok(None) => return "recovering".into(),
             Err(failure) => {
                 return self
                     .start_failed(rec, rev, &ownership, failure, reply)
                     .await;
             }
         };
+        let events = match session.binding_events() {
+            Ok(events) => events,
+            Err(failure) => {
+                rec.startup_cleanup = Some(supervisor::cleanup(&failure));
+                return self
+                    .start_failed(rec, rev, &ownership, failure, reply)
+                    .await;
+            }
+        };
+        let held = record_binding(&mut rec, started, &ownership, &*session);
+        let inbox = self.inboxes.gate(&rec.key);
+        *inbox.writer.lock().await = rec.model_request.is_some();
         self.live_map()
             .insert(rec.key.clone(), Arc::clone(&session));
         drop(admission);
-        rec.session_id = Some(started.session_id.clone());
-        rec.session_file = Some(started.file.clone());
-        rec.pid = started.pid;
-        rec.start_note = None;
-        // A category has no kickoff and no goal. Commit the running state with its binding.
-        if rec.desk_draft.is_some() && ownership.identity().is_none() {
-            rec.state = State::Running;
-        }
-        if let Some(reason) = &started.held {
-            // Never substitute a model; keep the process for inspection (LANE req. 15f).
-            rec.state = State::Held;
-            rec.held_by = Some("hub".into());
-            rec.hold_reason = Some(reason.clone());
-            rec.start_note = Some("start held: model".into());
-        }
-        let note = started
-            .held
-            .as_ref()
-            .map(|reason| format!("start held: {reason}"));
+        let note = held.as_ref().map(|reason| format!("start held: {reason}"));
         let persisted = async {
             rev = self.save(&rec, Some(rev), note).await?;
             // A start that came up fenced ends its episode like a bound one, also for a reopen
             // (which otherwise ends it once finished): a later exit gets a fresh window.
-            if ownership.identity().is_some()
-                && (rec.pending_reopen.is_none() || started.held.is_some())
-            {
+            if ownership.identity().is_some() && (rec.pending_reopen.is_none() || held.is_some()) {
                 self.end_episode(&rec.key).await?;
             }
             Ok::<(), String>(())
@@ -164,10 +198,19 @@ impl<R: Runtime> Lanes<R> {
                 )
                 .await;
         }
-        crate::sys::spawn_detached(Arc::clone(self).watch(rec.key.clone(), Arc::clone(&session)));
-        if let Some(reason) = started.held {
-            self.alert(&rec.key, "start held: model", &reason, true)
-                .await;
+        crate::sys::spawn_detached(Arc::clone(self).watch(
+            rec.key.clone(),
+            Arc::clone(&session),
+            events,
+            inbox,
+        ));
+        if let Some(reason) = held {
+            if matches!(reply, super::replies::Reply::Continuing) {
+                self.alert_reopen_held(&rec.key, &reason, reply).await;
+            } else {
+                self.alert(&rec.key, "start held: model", &reason, true)
+                    .await;
+            }
             return "start held: model".into();
         }
         // A headless lane keeps working on the model OMP runs: the check is told once and shown in
