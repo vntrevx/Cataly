@@ -263,7 +263,7 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
     `cataly rollback` nor marked manual-only after a failed automatic switch or package downgrade, and with no voice
     call winding down or awaiting usage accounting) starts `cataly update --tag v<version>` in its own
     detached process or transient user unit; busy sessions hold that attempt until the next daily check.
-    An unattended upgrade from 0.3.0 Core must not start voice or phone calls or publish an ops panel,
+    An upgrade from 0.3.0 Core must not start voice or phone calls or publish an ops panel,
     even if their settings were saved or a `cataly-ops` destination already exists. The owner can turn
     these integrations on after the upgrade. Turning `[update] check` off makes no network
     request and starts no automatic update. For an npm or Bun install, the daemon forwards only the package

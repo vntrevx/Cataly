@@ -241,6 +241,7 @@ fn known_file(folder: Folder, name: &str) -> bool {
                 | "profile.md"
                 | "lead-instructions.md"
                 | "profile-migration.json"
+                | "core-migration.json"
         ),
         F::Backup => between("cataly-v", ".db").is_some_and(digits),
         F::ConfigCopy => name == "cataly.toml",

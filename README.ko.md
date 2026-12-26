@@ -161,8 +161,7 @@ bun add --global cataly
 상황판을 끄려면 `[ops]`에 `destination = ""`을 설정하세요.
 
 0.3.0을 쓰고 있다면 다음 릴리스가 나올 때 다시 설치할 필요 없이 `cataly update`를 실행하세요.
-0.3.0 Core에서 직접 업데이트하면 저장해 둔 음성 통화, 전화, 상황판 설정이 적용되니
-먼저 확인하세요. Core에서 자동으로 업데이트할 때는 세 기능을 직접 켤 때까지 꺼 둡니다.
+0.3.0 Core에서 업데이트해도 음성 통화, 전화, 상황판은 직접 켤 때까지 꺼 둡니다.
 
 **macOS:** arm64 터미널에서 설치하세요. npm이나 Bun을 쓸 때는 런타임도 arm64여야 합니다.
 Intel Mac용 패키지는 [0.2.32](https://github.com/vntrevx/Cataly/releases/tag/v0.2.32)가 마지막입니다.

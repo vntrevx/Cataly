@@ -1128,11 +1128,11 @@ rest on the registry's own integrity check, not on the release signature (11.4).
   updater requests a `-core` filename (11.4) and expects `"edition":"core"` in the staged
   candidate's `version --json` reply. Only that compatibility probe needs the field. Normal
   version reports and new installation records omit it. A retained 0.3.0 version remains
-  available for rollback with its original binary. On an unattended switch from Core,
-  keep the previously unavailable integrations inactive before starting them, including
-  the default `cataly-ops` destination. Apply this once, not on each hub restart:
-  the owner's subsequent settings take precedence. An explicit update uses the saved
-  settings, as does an update from a build that already supported the integrations.
+  available for rollback with its original binary. At the first hub start after a switch
+  from Core, preserve the inactive voice, phone and panel settings, including an implicit
+  `cataly-ops` destination. This follows the retained installation, not an update process
+  that may already have exited. A private completion receipt keeps subsequent opt-ins
+  intact. Upgrading from Full leaves the settings as they were.
 
 - Managed Superkit is opt-in. Without an explicit owner choice the gateway neither fetches nor
   loads it. While enabled, the gateway checks stable releases on startup and every ten minutes

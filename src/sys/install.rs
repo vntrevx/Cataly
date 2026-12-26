@@ -246,48 +246,31 @@ impl Layout {
         }
     }
 
-    /// The 0.3.0 updater settles the roles before restarting the hub. Only a pending
-    /// automatic request for the selected version counts, not the owner's auto preference.
+    /// Carry over the effective settings, not the updater's intent. A service restart
+    /// has no attempt ID and a files-only switch can finish long before the first boot.
+    /// The hub lock serializes this with the next start; the config edit is idempotent.
     pub(crate) fn migrate_core_update(
         &self,
         running: &str,
-        log: &Path,
-        request_id: Option<&str>,
+        state: &Path,
         config: &Path,
     ) -> Result<(), String> {
         if self.package.is_some()
-            || self.current_version().as_deref() != Some(running)
+            || running == "0.3.0"
             || !core_receipt_030(&self.record_file("0.3.0"))
-            || self
-                .record("0.3.0")
-                .is_none_or(|old| old.role != "previous")
+            || self.current_version().as_deref() != Some(running)
         {
             return Ok(());
         }
-        // The frozen updater keeps its exclusive lock until after finish. A stray
-        // pending file left by a dead updater is not a reason to edit on a later boot.
-        match super::lock::is_held(&self.lock()) {
-            Ok(true) => {}
-            Ok(false) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.to_string()),
-        }
-        let dir = attempt::directory(log);
-        super::fs::check_private_dir(&dir).map_err(|e| e.to_string())?;
-        // Detached hubs inherit the exact ID. A service manager starts with its own environment.
-        let path = if let Some(id) = request_id.filter(|id| attempt::valid_id(id)) {
-            dir.join(format!("{id}.json"))
-        } else if self
-            .service_marker()
-            .try_exists()
+        let receipt = state.join("core-migration.json");
+        if super::fs::read_private(&receipt, 64)
             .map_err(|e| e.to_string())?
-            && let Some(path) = latest_update_request(&dir)?
+            .is_some()
         {
-            path
-        } else {
             return Ok(());
-        };
-        attempt::migrate_core_settings(&path, running, config)
+        }
+        crate::config::file::preserve_core_settings(config)?;
+        super::fs::create_atomic(&receipt, br#""Done""#).map_err(|e| e.to_string())
     }
 
     /// Whether there is an installed Cataly to run: a current version, or a package install.
@@ -451,36 +434,6 @@ impl Record {
             (EXTENSION, &self.extension_sha256, EXTENSION_MAX),
         ]
     }
-}
-
-/// A restarted service does not inherit the updater's environment. Use the request
-/// IDs (`pid-start_ms-sequence`), not directory order or the diagnostic log. A newer
-/// owner request supersedes an abandoned automatic attempt.
-fn latest_update_request(dir: &Path) -> Result<Option<PathBuf>, String> {
-    let mut latest = None;
-    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        let Some(id) = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_suffix(".json"))
-            .filter(|id| attempt::valid_id(id))
-        else {
-            continue;
-        };
-        let Some((ms, seq)) = id
-            .split_once('-')
-            .and_then(|(_, rest)| rest.split_once('-'))
-        else {
-            continue;
-        };
-        if let (Ok(ms), Ok(seq)) = (ms.parse::<i64>(), seq.parse::<u64>())
-            && latest.as_ref().is_none_or(|(time, _)| (ms, seq) > *time)
-        {
-            latest = Some(((ms, seq), path));
-        }
-    }
-    Ok(latest.map(|(_, path)| path))
 }
 
 /// Only the 0.3.0 Core updater requires an edition in the staged `version --json`
@@ -1363,8 +1316,8 @@ mod core_update_tests {
     use crate::sys::fs::{ensure_private_dir, tests::scratch};
 
     #[test]
-    fn only_a_pending_auto_upgrade_from_core_turns_off_saved_integrations_once() {
-        let root = scratch("core-auto");
+    fn core_migration_preserves_inactive_settings_once_even_after_an_offline_switch() {
+        let root = scratch("core-switch");
         let layout = Layout {
             root: root.join("program"),
             command: root.join(BINARY),
@@ -1372,7 +1325,6 @@ mod core_update_tests {
             package: None,
         };
         ensure_private_dir(&layout.records()).unwrap();
-        let lock = crate::sys::lock::acquire(&layout.lock()).unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink("versions/0.3.1", layout.current()).unwrap();
         #[cfg(windows)]
@@ -1391,45 +1343,16 @@ mod core_update_tests {
                         [update]\nauto = true\n\
                         [destinations.cataly-ops]\nkind = 'discord'\nchannel = '100000000000000012'\n";
         write_atomic(&config, original.as_bytes()).unwrap();
-        let log = root.join("update.log");
-        let dir = attempt::directory(&log);
-        ensure_private_dir(&dir).unwrap();
         let start = || {
-            layout
-                .migrate_core_update("0.3.1", &log, None, &config)
-                .unwrap();
+            layout.migrate_core_update("0.3.1", &root, &config).unwrap();
             fs::read_to_string(&config).unwrap()
         };
-        // The frozen updater writes these private requests before stopping the hub.
-        let auto = br#"{"request":{"auto":"0.3.1"},"result":null}"#;
-        let abandoned = dir.join("9-1800000000000-0.json");
-        let owner = dir.join("1-1800000000001-0.json");
-        let pending = dir.join("2-1800000000002-0.json");
-        previous("core");
-        assert_eq!(start(), original, "a CLI update has no request");
-        write_atomic(&abandoned, auto).unwrap();
-        assert_eq!(start(), original, "manual CLI with an orphan request");
-        write_atomic(&layout.service_marker(), b"test").unwrap();
-        write_atomic(
-            &owner,
-            br#"{"request":{"owner":"discord:7/8"},"result":null}"#,
-        )
-        .unwrap();
-        assert_eq!(start(), original, "owner update with auto enabled");
-        write_atomic(&pending, br#"{"request":{"auto":"0.3.2"},"result":null}"#).unwrap();
-        assert_eq!(start(), original, "another release");
-        write_atomic(&pending, auto).unwrap();
+        // No updater process, lock or pending request remains. The retained version
+        // is the evidence of what was actually running, even on a much later boot.
+        assert_eq!(start(), original, "fresh installation");
         previous("full");
         assert_eq!(start(), original, "Full already had these capabilities");
         previous("core");
-        layout
-            .migrate_core_update("0.3.1", &log, Some("1-1800000000001-0"), &config)
-            .unwrap();
-        assert_eq!(
-            fs::read_to_string(&config).unwrap(),
-            original,
-            "direct owner request"
-        );
         let saved = start();
         assert_eq!(
             saved,
@@ -1446,28 +1369,13 @@ mod core_update_tests {
                 .is_none()
         );
 
-        // A detached restart gets the same protection via the exact request ID.
-        fs::remove_file(layout.service_marker()).unwrap();
+        // A leftover request, service re-enable or ordinary restart cannot undo opt-in.
         write_atomic(&config, original.as_bytes()).unwrap();
-        write_atomic(&pending, auto).unwrap();
-        let detached = || {
-            layout
-                .migrate_core_update("0.3.1", &log, Some("2-1800000000002-0"), &config)
-                .unwrap();
-            fs::read_to_string(&config).unwrap()
-        };
-        assert_eq!(detached(), saved);
-
-        // An owner can opt back in even before the updater has seen this hub answer.
-        write_atomic(&config, original.as_bytes()).unwrap();
-        assert_eq!(detached(), original);
-        attempt::finish(&log, "2-1800000000002-0", attempt::Completion::Done).unwrap();
-        assert_eq!(detached(), original, "a completed receipt is not a request");
-        drop(lock);
-        fs::remove_file(pending).unwrap();
-        fs::remove_file(owner).unwrap();
+        let log = root.join("update.log");
+        attempt::start(&log, attempt::Request::Auto("0.3.1".into())).unwrap();
         write_atomic(&layout.service_marker(), b"test").unwrap();
-        assert_eq!(start(), original, "ordinary restart with an orphan request");
+        let _lock = crate::sys::lock::acquire(&layout.lock()).unwrap();
+        assert_eq!(start(), original);
     }
 }
 

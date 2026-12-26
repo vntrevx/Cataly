@@ -249,7 +249,7 @@ fn append_setting(text: &str, section: &str, key: &str, rendered: &str) -> Strin
     out
 }
 
-/// Keep a 0.3.0 Core installation's inactive integrations off on an unattended upgrade.
+/// Keep a 0.3.0 Core installation's inactive integrations off on first upgrade.
 /// Change only the switches, not credentials, ordinary message routes or other panel settings.
 pub(crate) fn preserve_core_settings(path: &Path) -> Result<(), String> {
     use std::borrow::Cow;
