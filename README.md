@@ -178,6 +178,12 @@ package starting with 0.3.0. The Apple Silicon downloads carry Cataly's signed c
 not an Apple Developer ID signature or notarization. macOS may ask for approval or renewed
 privacy permissions. Follow your organization's signing requirements if applicable.
 
+If `cataly version --json` reports `darwin-x64` on Apple Silicon, switching shells alone
+won't change the package an old updater requests. For a standalone install, wait for work
+to finish and run the new `install.sh` on that Mac with `uname -m` reporting `arm64`.
+Do this locally on Rosetta workers too. Verify `darwin-arm64` before using `cataly update`
+to restart an older running hub.
+
 The optional [login service](docs/config.md#cataly-service-enable) requires Bun, installed
 in its default location, through Homebrew, or on `PATH`.
 If a headless session needs Accessibility or Screen Recording, macOS checks Bun's permissions.

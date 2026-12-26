@@ -166,6 +166,12 @@ Apple Silicon용 파일은 Cataly가 서명한 체크섬으로 검증하며, App
 제공하지 않습니다. macOS에서 실행 승인이나 개인정보 보호 권한을 다시 요청할 수 있습니다.
 별도 서명이 필요하면 소속 조직의 정책을 따르세요.
 
+Apple Silicon에서 `cataly version --json`이 `darwin-x64`를 표시하면 Rosetta용 설치본입니다.
+터미널만 바꿔도 기존 업데이트 명령은 계속 Intel용 파일을 찾습니다. 독립 설치판은 작업이
+끝난 뒤 `uname -m`이 `arm64`인 터미널에서 새 `install.sh`를 실행하세요. Rosetta로 설치한
+워커도 해당 Mac에서 직접 전환하세요. `darwin-arm64`로 바뀐 것을 확인한 뒤 이전 허브가
+계속 실행 중이면 새 `cataly update`로 재시작을 마무리하세요.
+
 [로그인 서비스](docs/config.md#cataly-service-enable)를 쓰려면 Bun이 `PATH`에
 있어야 합니다. 서비스가 띄운 헤드리스 세션에 손쉬운 사용이나 화면 기록이 필요하면
 macOS는 Bun의 권한을 확인합니다. 서비스 없이 터미널에서 `cataly hub`를 실행해도 됩니다.

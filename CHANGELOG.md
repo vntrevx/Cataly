@@ -6,6 +6,8 @@
 
 - Releases now cover Linux x64 and arm64, macOS on Apple Silicon, and Windows x64.
   Intel Mac users can stay on 0.2.32. On Apple Silicon, use a native arm64 shell and runtime.
+  If a standalone hub or worker on Apple Silicon reports `darwin-x64`, use the new
+  installer in an arm64 shell on that Mac instead of updating with the Intel binary.
 
 - A refused reopen no longer cancels recovery. A pending answer survives a slow goal
   resume. Settled work can close without lifting a goal's budget stop.
