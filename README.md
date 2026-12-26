@@ -146,10 +146,6 @@ start fresh.
 
 ### Install
 
-These instructions describe the next release. If your download is 0.3.0, use the
-[0.3.0 installation guide](https://github.com/vntrevx/Cataly/blob/v0.3.0/README.md#install).
-The Windows Setup screens are different.
-
 Pick one:
 
 ```sh
@@ -172,9 +168,8 @@ Every install includes Discord voice, [phone calls](docs/phone.md) and the
 [live Discord panel](docs/config.md#ops). Voice and phone calls are off by default.
 To turn off the panel, set `destination = ""` under `[ops]`.
 
-If you're on 0.3.0, run `cataly update` when the next release is available. No reinstall
-is needed. When upgrading from 0.3.0 Core, voice, phone and the panel stay off until
-you enable them. An update does not turn on a feature you weren't using.
+If you're on 0.3.0, run `cataly update`. No reinstall is needed. When upgrading
+from 0.3.0 Core, voice, phone and the panel stay off until you enable them.
 
 **macOS:** Use a native arm64 terminal and, for npm or Bun, an arm64 runtime. Intel Macs
 can stay on [0.2.32](https://github.com/vntrevx/Cataly/releases/tag/v0.2.32); there is no Intel

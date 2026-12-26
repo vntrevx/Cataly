@@ -136,9 +136,6 @@
 
 ### 설치
 
-아래는 다음 릴리스 기준입니다. 받은 파일이 0.3.0이라면 Windows 설치 화면이 다르니
-[0.3.0 설치 안내](https://github.com/vntrevx/Cataly/blob/v0.3.0/README.ko.md#설치)를 참고하세요.
-
 하나를 고르세요.
 
 ```sh
@@ -160,7 +157,7 @@ bun add --global cataly
 [Discord 실시간 상황판](docs/config.md#ops)이 포함됩니다. 음성 통화와 전화는 기본적으로 꺼져 있습니다.
 상황판을 끄려면 `[ops]`에 `destination = ""`을 설정하세요.
 
-0.3.0을 쓰고 있다면 다음 릴리스가 나올 때 다시 설치할 필요 없이 `cataly update`를 실행하세요.
+0.3.0을 쓰고 있다면 다시 설치할 필요 없이 `cataly update`를 실행하세요.
 0.3.0 Core에서 업데이트해도 음성 통화, 전화, 상황판은 직접 켤 때까지 꺼 둡니다.
 
 **macOS:** arm64 터미널에서 설치하세요. npm이나 Bun을 쓸 때는 런타임도 arm64여야 합니다.
