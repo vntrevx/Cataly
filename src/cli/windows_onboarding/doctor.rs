@@ -54,7 +54,13 @@ pub(super) fn run(recover: bool) -> Result<(), Failure> {
         Ok(Finding::Chat { .. }) => "chat-off",
         Err(reason) => reason,
     };
-    frame('R', token)
+    // Older Setup readers require a single report word. Only advertise the
+    // uninstall --stop [--purge] contract to readers that understand it.
+    if std::env::var_os("CATALY_SETUP_CAPABILITIES").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        frame('R', &format!("{token} uninstall"))
+    } else {
+        frame('R', token)
+    }
 }
 
 fn examine(recover: bool) -> Check<Finding> {

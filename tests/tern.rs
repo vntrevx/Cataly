@@ -146,6 +146,10 @@ fn configure(hub: &TestHub, runtime: &str, tern: &Path) -> PathBuf {
 
 fn hub_on(runtime: &str, tern: Option<&Path>) -> (TestHub, PathBuf) {
     let mut hub = TestHub::new("");
+    hub.env.push((
+        "DBUS_SESSION_BUS_ADDRESS".into(),
+        "unix:abstract=hub-bus".into(),
+    ));
     hub.install_fake("omp");
     // The probe's health check needs the fake's rpc-ui peer; the block runs its TUI mode.
     hub.fixture("omp", "rpc", Some(""));
@@ -254,12 +258,8 @@ fn switching_conversations_does_not_block_or_replay_the_previous_batch() {
         .status();
 }
 
-/// Acceptance checks 1, 2 and 3 and the tern wake latency.
-#[test]
-fn tern_lead_is_opened_in_a_block_and_controlled_through_the_bridge() {
-    let (hub, work) = tern_hub(None);
-    let block = block_of(&hub);
-    // Check 1: Tern ran OMP's TUI in a terminal with the token, without rpc flags.
+/// Tern starts the selected model in a terminal, using that terminal's own session bus.
+fn assert_tern_launch(hub: &TestHub, block: &Value) {
     assert_eq!(block["tty"], "yes", "{block}");
     let args = block["args"].as_str().unwrap();
     assert!(
@@ -268,6 +268,17 @@ fn tern_lead_is_opened_in_a_block_and_controlled_through_the_bridge() {
     );
     let calls = std::fs::read_to_string(hub.root.join("bin/tern-data/calls.log")).unwrap();
     assert!(calls.starts_with("new tab --json --cwd"), "{calls}");
+    assert!(calls.contains("XDG_CONFIG_HOME="), "{calls}");
+    assert!(!calls.contains("XDG_RUNTIME_DIR="), "{calls}");
+    assert!(!calls.contains("DBUS_SESSION_BUS_ADDRESS="), "{calls}");
+}
+
+/// Acceptance checks 1, 2 and 3 and the tern wake latency.
+#[test]
+fn tern_lead_is_opened_in_a_block_and_controlled_through_the_bridge() {
+    let (hub, work) = tern_hub(None);
+    let block = block_of(&hub);
+    assert_tern_launch(&hub, &block);
     let token = block["token"].as_str().unwrap().to_string();
     let pid = block["pid"].as_u64().unwrap();
     let (file1, file2) = (work.join("s1.jsonl"), work.join("s2.jsonl"));

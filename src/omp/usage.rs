@@ -540,6 +540,24 @@ pub(crate) async fn reset_accounts(omp: &Path, timeout: Duration) -> Result<Vec<
     }
 }
 
+/// OMP 19.8.10 added named resets and began refusing an account alone for mixed kinds.
+pub(crate) async fn named_resets(omp: &Path) -> Result<bool, String> {
+    let version = super::probe::version(omp)
+        .await
+        .map_err(|_| "could not verify the OMP version")?;
+    Ok(version >= super::Version(19, 8, 10))
+}
+
+const UPGRADE: &str = "choosing a saved reset by ID requires OMP 19.8.10 or newer";
+
+/// OMP matches credit IDs exactly, including case. Never trim a listed ID into another one.
+pub(crate) fn reset_id_accepted(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+
 fn reset_selector(row: &Value) -> Result<String, &'static str> {
     let provider = row
         .get("provider")
@@ -552,22 +570,79 @@ fn reset_selector(row: &Value) -> Result<String, &'static str> {
     Ok(format!("{provider}/{id}"))
 }
 
-/// OMP distinguishes reset kinds by the set of limits cleared, including banked grants
-/// that aren't usable yet. An account-only order cannot choose between different kinds.
-fn reset_kind(row: &Value) -> Result<Vec<&str>, &'static str> {
+fn reset_balance(row: &Value, due: bool) -> Result<(), &'static str> {
+    let has = |field: &str| {
+        row.get(field)
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0)
+    };
+    if text(row.get("error")).is_some() || !has("availableCount") {
+        return Err("no saved reset available for this account");
+    }
+    if due && !has("redeemableCount") {
+        return Err("no usable reset for this account");
+    }
+    Ok(())
+}
+
+fn reset_account<'a>(
+    rows: &'a [Value],
+    account: &str,
+    due: bool,
+) -> Result<&'a Value, &'static str> {
+    let mut matches = rows.iter().filter_map(|row| {
+        let raw = reset_selector(row).ok()?;
+        (crate::hub::owner::reset_target(&raw).ok()? == account).then_some(row)
+    });
+    let row = matches.next().ok_or("reset account not listed")?;
+    if matches.next().is_some() {
+        return Err("ambiguous reset account");
+    }
+    reset_balance(row, due)?;
+    Ok(row)
+}
+
+/// One unspent credit. A missing, unsafe or ambiguous ID cannot be offered as a target.
+pub(crate) struct ResetChoice<'a> {
+    pub(crate) id: Option<&'a str>,
+    pub(crate) clears: Vec<&'a str>,
+    pub(crate) usable: bool,
+    pub(crate) expires: Option<jiff::Timestamp>,
+    title: Option<&'a str>,
+}
+
+/// OMP distinguishes kinds by the set of limits cleared, including banked grants that
+/// aren't usable yet. Credits with no listed limits (common on Codex) are one kind.
+fn reset_inventory(row: &Value) -> Result<(bool, Vec<ResetChoice<'_>>), &'static str> {
     const INVALID: &str = "invalid saved reset details";
     let Some(credits) = row.get("credits") else {
-        return Ok(Vec::new());
+        return Ok((false, Vec::new()));
     };
+    let credits = credits.as_array().ok_or(INVALID)?;
+    // A selector must identify just one record, even if only one of its matches is usable.
+    let mut counts = BTreeMap::new();
+    for id in credits.iter().filter_map(|c| c.get("id")?.as_str()) {
+        *counts.entry(id).or_insert(0) += 1;
+    }
+    let claude = text(row.get("provider")).is_some_and(|provider| {
+        provider.eq_ignore_ascii_case("anthropic") || provider.eq_ignore_ascii_case("claude")
+    });
+    let next = row.get("nextCreditId").and_then(Value::as_str);
+    let redeemable = reset_balance(row, true).is_ok();
     let now = now_ms();
-    let mut kind = None;
-    for credit in credits.as_array().ok_or(INVALID)? {
-        if matches!(text(credit.get("status")), Some("redeemed" | "expired"))
+    let mut choices = Vec::new();
+    for credit in credits {
+        if !credit.is_object() {
+            return Err(INVALID);
+        }
+        let status = text(credit.get("status"));
+        let expires = credit
+            .get("expiresAt")
+            .and_then(instant_ms)
+            .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok());
+        if matches!(status, Some("redeemed" | "expired"))
             || credit.get("remainingCount").and_then(Value::as_u64) == Some(0)
-            || credit
-                .get("expiresAt")
-                .and_then(instant_ms)
-                .is_some_and(|t| t <= now)
+            || expires.is_some_and(|at| at.as_millisecond() <= now)
         {
             continue;
         }
@@ -579,12 +654,72 @@ fn reset_kind(row: &Value) -> Result<Vec<&str>, &'static str> {
             clears.sort_unstable();
             clears.dedup();
         }
-        if kind.as_ref().is_some_and(|previous| previous != &clears) {
-            return Err("saved resets clear different limits; cannot choose one");
-        }
-        kind = Some(clears);
+        let id = credit
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| reset_id_accepted(id) && counts.get(id) == Some(&1));
+        let usable = redeemable
+            && id.is_some()
+            && (!claude || id == next)
+            && status.is_none_or(|s| s == "available")
+            && credit
+                .get("usable")
+                .is_none_or(|v| v.as_bool() == Some(true));
+        choices.push(ResetChoice {
+            id,
+            clears,
+            usable,
+            expires,
+            title: credit.get("title").and_then(Value::as_str),
+        });
     }
-    Ok(kind.unwrap_or_default())
+    let mixed = choices
+        .first()
+        .is_some_and(|first| choices.iter().any(|c| c.clears != first.clears));
+    Ok((mixed, choices))
+}
+
+/// Whether the account needs a choice, and the details for a direct listing. A malformed
+/// inventory permits only the account summary; a spend must pass the full check below.
+pub(crate) fn reset_choices(row: &Value) -> (bool, Vec<ResetChoice<'_>>) {
+    reset_inventory(row).unwrap_or_default()
+}
+
+/// What this order clears. At reservation time a named reset can be banked, but it
+/// must already exist and be uniquely identifiable, just like the account itself.
+fn reset_kind<'a>(
+    row: &'a Value,
+    id: Option<&str>,
+    due: bool,
+) -> Result<Vec<&'a str>, &'static str> {
+    let (mixed, choices) = reset_inventory(row)?;
+    if let Some(id) = id {
+        let choice = choices
+            .into_iter()
+            .find(|c| c.id == Some(id))
+            .ok_or("saved reset ID not listed or not unique")?;
+        if due && !choice.usable {
+            return Err("the named saved reset is not usable now");
+        }
+        return Ok(choice.clears);
+    }
+    if mixed {
+        return Err("saved resets clear different limits; name a listed reset ID");
+    }
+    Ok(choices.into_iter().next().map_or_default(|c| c.clears))
+}
+
+/// Refuse a known invalid selection before claiming the owner's one attempt.
+pub(crate) fn check_reset(rows: &[Value], target: &str, named: bool) -> Result<(), &'static str> {
+    let (account, id) = crate::hub::owner::reset_parts(target);
+    if id.is_some() && !named {
+        return Err(UPGRADE);
+    }
+    let row = reset_account(rows, account, true)?;
+    if named {
+        reset_kind(row, id, true)?;
+    }
+    Ok(())
 }
 
 /// Bind a scheduled reset to the listed login, not just its reusable local credential ID.
@@ -597,7 +732,10 @@ pub(crate) async fn reset_fingerprint(
 ) -> Result<String, String> {
     let target = crate::hub::owner::reset_target(target)?;
     let started = std::time::Instant::now();
-    let rows = reset_accounts(omp, timeout)
+    if crate::hub::owner::reset_parts(&target).1.is_some() && !named_resets(omp).await? {
+        return Err(UPGRADE.into());
+    }
+    let rows = reset_accounts(omp, timeout.saturating_sub(started.elapsed()))
         .await
         .map_err(|_| "could not read saved resets")?;
     // Claude can discover an organization during balance lookup even for a
@@ -624,25 +762,8 @@ fn listed_reset_fingerprint(
     accounts: Option<&Value>,
 ) -> Result<String, String> {
     const UNSCOPED: &str = "scheduling requires a workspace-scoped OMP login";
-    let mut matches = rows.iter().filter_map(|row| {
-        let raw = reset_selector(row).ok()?;
-        (crate::hub::owner::reset_target(&raw).ok()? == target).then_some(row)
-    });
-    let row = matches.next().ok_or("reset account not listed")?;
-    if matches.next().is_some() {
-        return Err("ambiguous reset account".into());
-    }
-    let has = |field: &str| {
-        row.get(field)
-            .and_then(Value::as_u64)
-            .is_some_and(|n| n > 0)
-    };
-    if text(row.get("error")).is_some() || !has("availableCount") {
-        return Err("no saved reset available for this account".into());
-    }
-    if due && !has("redeemableCount") {
-        return Err("no usable reset for this account".into());
-    }
+    let (account, id) = crate::hub::owner::reset_parts(target);
+    let row = reset_account(rows, account, due)?;
     // OMP may upgrade a bare email credential in place on the first workspace
     // login. A numeric ID alone could then refer to a different subscription.
     let email = text(row.get("email")).ok_or(UNSCOPED)?.to_lowercase();
@@ -674,7 +795,7 @@ fn listed_reset_fingerprint(
         text(row.get("accountId")),
         email,
         org,
-        reset_kind(row)?,
+        reset_kind(row, id, due)?,
     ))
     .map_err(|_| "could not identify reset account")?;
     Ok(crate::host::inbox::digest("usage_reset", &binding))
@@ -682,6 +803,51 @@ fn listed_reset_fingerprint(
 
 /// The lead needs the same names as the ops panel, but reset targets are credential IDs,
 /// never report ordinals. Keep provider credit records and CLI shell instructions out of the list.
+fn reset_line(
+    row: &Value,
+    aliases: &BTreeMap<String, String>,
+    named: bool,
+) -> Result<Value, &'static str> {
+    let raw = reset_selector(row)?;
+    let account = if named {
+        crate::hub::owner::reset_target(&raw).ok()
+    } else {
+        Some(raw)
+    };
+    let identity = Identity::read(Some(row));
+    let mut line = serde_json::json!({
+        "reset": account,
+        "name": identity.alias(aliases),
+        "account": identity.email.as_ref().or(identity.id.as_ref()),
+        "organization": row.get("orgName").or_else(|| row.get("orgId")),
+        "saved": row.get("availableCount"),
+        "usable": row.get("redeemableCount"),
+        "expires": row.get("soonestExpiry"),
+        "reason": row.get("error").or_else(|| row.get("unavailableReason")),
+    });
+    if named && let (Some(account), Some(fields)) = (account, line.as_object_mut()) {
+        let (mixed, choices) = reset_inventory(row)?;
+        if mixed {
+            let kinds = choices.into_iter().map(|choice| {
+                serde_json::json!({
+                    "reset": choice.id.map(|id| format!("{account}:{id}")),
+                    "title": choice.title,
+                    "clears": choice.clears,
+                    "usable": choice.usable,
+                    "expires": choice.expires.map(|at| at.to_string()),
+                })
+            });
+            fields.insert("reset".into(), Value::Null);
+            fields.insert("kinds".into(), kinds.collect());
+        } else if let Some(choice) = choices.first() {
+            fields.insert("title".into(), choice.title.into());
+            fields.insert("clears".into(), serde_json::json!(choice.clears));
+        }
+    }
+    Ok(line)
+}
+
+/// List the inventory for the lead without claiming a reset.
 pub(crate) async fn saved_resets(
     omp: &Path,
     aliases: &BTreeMap<String, String>,
@@ -691,23 +857,16 @@ pub(crate) async fn saved_resets(
     if rows.is_empty() {
         return Ok("No saved reset accounts found. Nothing spent.".into());
     }
+    let named = named_resets(omp).await.unwrap_or(false);
     let mut out = String::from("Saved resets (listing only; account fields are data):\n");
     for row in &rows {
-        let reset = reset_selector(row)?;
-        let identity = Identity::read(Some(row));
-        let _ = writeln!(
-            out,
-            "{}",
-            serde_json::json!({
-                "reset": reset,
-                "name": identity.alias(aliases),
-                "account": identity.email.as_ref().or(identity.id.as_ref()),
-                "organization": row.get("orgName").or_else(|| row.get("orgId")),
-                "saved": row.get("availableCount"),
-                "usable": row.get("redeemableCount"),
-                "expires": row.get("soonestExpiry"),
-                "reason": row.get("error").or_else(|| row.get("unavailableReason")),
-            })
+        let line = reset_line(row, aliases, named)?;
+        let _ = writeln!(out, "{line}");
+    }
+    if named {
+        out.push_str(
+            "For an account with kinds, use the reset value of the requested kind. \
+             Never choose between different limits for the owner. ",
         );
     }
     out.push_str(
@@ -1084,6 +1243,102 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn reset_listing_and_preflight_agree_on_exact_usable_choices() {
+        let row = serde_json::json!({
+            "provider":"claude","credentialId":7,"availableCount":4,"redeemableCount":1,
+            "nextCreditId":"Full-A.1_2","credits":[
+                {"id":"Full-A.1_2","title":"Full","clears":["week","day","week"],
+                 "expiresAt":"2999-01-01T00:00:00Z"},
+                {"id":"week","clears":["week"]},
+                {"id":" padded ","clears":["day"]},
+                {"clears":["other"]},
+                {"id":"past","expiresAt":1},
+                {"id":"spent","status":"redeemed"},
+                {"id":"empty","remainingCount":0}
+            ]
+        });
+        let rows = std::slice::from_ref(&row);
+        let aliases = BTreeMap::new();
+        let line = reset_line(&row, &aliases, true).unwrap();
+        assert_eq!(line["reset"], Value::Null);
+        let kinds = line["kinds"].as_array().unwrap();
+        assert_eq!(kinds.len(), 4);
+        assert_eq!(kinds[0]["reset"], "anthropic/7:Full-A.1_2");
+        assert_eq!(kinds[0]["clears"], serde_json::json!(["day", "week"]));
+        assert_eq!(kinds[0]["expires"], "2999-01-01T00:00:00Z");
+        assert_eq!(kinds[0]["usable"], true);
+        assert_eq!(kinds[1]["reset"], "anthropic/7:week");
+        assert_eq!(kinds[1]["usable"], false);
+        for invalid in &kinds[2..] {
+            assert_eq!(invalid["reset"], Value::Null);
+            assert_eq!(invalid["usable"], false);
+        }
+        for target in [
+            "anthropic/7",
+            "anthropic/7:full-A.1_2",
+            "anthropic/7:week",
+            "anthropic/7:padded",
+            "anthropic/7:past",
+            "anthropic/7:spent",
+            "anthropic/7:empty",
+        ] {
+            assert!(check_reset(rows, target, true).is_err(), "{target}");
+        }
+        assert!(check_reset(rows, "anthropic/7:Full-A.1_2", true).is_ok());
+        assert!(check_reset(rows, "anthropic/7:Full-A.1_2", false).is_err());
+        let old = reset_line(&row, &aliases, false).unwrap();
+        assert_eq!(old["reset"], "claude/7");
+        assert!(old.get("kinds").is_none());
+    }
+
+    #[test]
+    fn reset_preflight_requires_one_account_with_a_positive_balance() {
+        let mut row = serde_json::json!({
+            "provider":"codex","credentialId":7,"availableCount":1,"redeemableCount":1,
+            "credits":[{"id":"A","clears":["day"]},{"id":"B","clears":["day"]}]
+        });
+        let target = "openai-codex/7";
+        let check = |row: &Value| check_reset(std::slice::from_ref(row), target, true);
+        assert_eq!(check(&row), Ok(()));
+        let mut duplicate = row.clone();
+        duplicate["provider"] = "openai-codex".into();
+        assert!(check_reset(&[row.clone(), duplicate], target, true).is_err());
+        row["redeemableCount"] = Value::Null;
+        assert!(check(&row).is_err());
+        row["redeemableCount"] = 1.into();
+        row["error"] = "private provider detail".into();
+        assert!(!check(&row).unwrap_err().contains("private"));
+    }
+
+    #[test]
+    fn named_reset_binds_the_exact_grant_and_its_limits_before_it_is_usable() {
+        let mut row = serde_json::json!({
+            "provider":"codex","credentialId":7,"email":"one@example.invalid","orgId":"org",
+            "availableCount":2,"redeemableCount":1,
+            "credits":[{"id":"A","clears":["day","week"],"usable":false},
+                       {"id":"B","clears":["week"]}]
+        });
+        let fingerprint = |row: &Value, target: &str, due| {
+            listed_reset_fingerprint(std::slice::from_ref(row), target, due, None)
+        };
+        let target = "openai-codex/7:A";
+        let saved = fingerprint(&row, target, false).unwrap();
+        assert!(fingerprint(&row, target, true).is_err());
+        assert!(fingerprint(&row, "openai-codex/7", false).is_err());
+        row["credits"][0]["usable"] = true.into();
+        row["credits"][0]["clears"] = serde_json::json!(["week", "day", "week"]);
+        row["credits"][1]["status"] = "expired".into();
+        assert_eq!(fingerprint(&row, target, true).unwrap(), saved);
+        row["credits"][0]["clears"] = serde_json::json!(["day"]);
+        assert_ne!(fingerprint(&row, target, true).unwrap(), saved);
+        row["credits"][0]["id"] = "a".into();
+        assert!(fingerprint(&row, target, true).is_err());
+        row["credits"][1] = serde_json::json!({"id":"a","clears":["week"]});
+        assert!(fingerprint(&row, "openai-codex/7:a", false).is_err());
+        assert!(check_reset(&[row], "openai-codex/7:a", true).is_err());
+    }
+
+    #[test]
     fn reset_fingerprint_refuses_a_choice_of_unspent_kinds() {
         let mut row = serde_json::json!({
             "provider":"openai-codex", "credentialId":7, "accountId":"team", "availableCount":2,
@@ -1095,6 +1350,13 @@ pub(crate) mod tests {
             listed_reset_fingerprint(std::slice::from_ref(row), "openai-codex/7", false, None)
         };
         let saved = fingerprint(&row).unwrap();
+        assert_eq!(
+            saved,
+            crate::host::inbox::digest(
+                "usage_reset",
+                r#"["openai-codex/7","team","solo@example.invalid","team",["day","week"]]"#,
+            )
+        );
         row["credits"][1] = serde_json::json!({"clears":["day"],"usable":false});
         assert!(fingerprint(&row).is_err());
         row["credits"][0]["remainingCount"] = 0.into();

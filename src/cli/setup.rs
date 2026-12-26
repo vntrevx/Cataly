@@ -1341,7 +1341,7 @@ fn service(
 ) -> Result<(String, ServiceStep), Failure> {
     let flag = switch(p, "--service")?;
     let layout = Layout::of_running().map_err(Failure::Refused)?;
-    let exists = layout.service_marker().exists();
+    let exists = super::install::has_service(&layout).map_err(Failure::Refused)?;
     let installed = layout.installed();
     let manager = if cfg!(windows) {
         "Windows sign-in startup"
@@ -1391,6 +1391,8 @@ fn service(
             ServiceStep::Keep
         }
         (_, false, true) => {
+            #[cfg(unix)]
+            crate::sys::service::check_enable(&layout).map_err(Failure::Refused)?;
             if let Some(omp) = crate::omp::resolve(&planned.omp.path)
                 && !Path::new(&planned.omp.path).is_absolute()
             {

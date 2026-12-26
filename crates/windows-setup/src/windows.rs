@@ -249,23 +249,22 @@ pub(super) fn run() -> ExitCode {
             install(None, false, Package::Tagged)
         } else {
             match wizard::run(uninstall) {
-                Ok(Some(Err(_))) => return ExitCode::FAILURE,
-                Ok(Some(result)) => result,
-                Ok(None) => return ExitCode::from(2),
+                Ok(code) => {
+                    if FIXTURE && code == ExitCode::SUCCESS {
+                        let _ = win::HWND::NULL.MessageBox(
+                            "The signed Cataly fixture installed successfully.",
+                            TITLE,
+                            co::MB::ICONINFORMATION,
+                        );
+                    }
+                    return code;
+                }
                 Err(err) => Err(format!("Cannot run the setup window: {err}")),
             }
         };
     match result {
         Ok(output) => {
-            if silent {
-                let _ = std::io::stdout().write_all(output.as_bytes());
-            } else if FIXTURE {
-                let _ = win::HWND::NULL.MessageBox(
-                    "The signed Cataly fixture installed successfully.",
-                    TITLE,
-                    co::MB::ICONINFORMATION,
-                );
-            }
+            let _ = std::io::stdout().write_all(output.as_bytes());
             ExitCode::SUCCESS
         }
         Err(error) => {

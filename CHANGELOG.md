@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 0.3.1 (2026-12-27)
+
+- On Unix, OMP can reach your keyring when the hub has your login's runtime directory
+  and session bus. Cataly doesn't save these session values in service definitions.
+- With OMP 19.8.10 or newer, `/usage-reset` and chat can select a specific saved
+  reset when an account has several kinds. Scheduled orders keep the same selection.
+  Finish or cancel orders that name a reset before rolling back to 0.3.0.
+  OMP 19.8.14 is now marked as tested. The minimum remains 19.1.1.
+- Updating from a different home no longer stops a running hub or replaces another
+  login's service definition. On macOS, Cataly waits for the old agent to unload
+  before loading its replacement. Re-enabling a loaded agent leaves its work running.
 - Every Cataly install now includes Discord voice, carrier calls and the live Discord
   panel. Voice and calls are off by default. To turn off the panel, set `destination = ""`
   under `[ops]`. Run `cataly update` as usual from either Core or Full 0.3.0. You can
@@ -14,12 +25,17 @@
   `.\install.ps1 -RegisterSetup` at the default location. Open Cataly from Start to
   check or repair your installation, update it or open your Discord chat.
   Uninstall keeps your settings and conversations for reinstallation unless you
-  explicitly confirm their permanent removal.
+  explicitly confirm their permanent removal. Setup offers an update before
+  removing an older installation. A running job prevents removal. If cleanup was
+  interrupted, reopen Setup to finish removing the remaining program files.
 - In Windows Setup, sign in to Claude (Anthropic), ChatGPT or both, then choose
   the account and model that will reply in Discord.
 - `cargo build --release` includes all integrations. Remove any edition selection
   from install scripts and any Cataly feature flags from build commands.
   `cataly version --json` and new installation records no longer include `edition`.
+- The Apple Silicon download has Cataly's signed checksums, but no Apple Developer
+  ID signature or Apple notarization. macOS may ask for approval or renewed privacy
+  permissions. Intel Mac support ended with 0.2.32.
 
 ## 0.3.0 (2026-12-26)
 

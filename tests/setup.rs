@@ -74,7 +74,8 @@ fn sandbox(installed: bool) -> (TestHub, FakeDiscord) {
         let path = hub.root.join("bin").join(manager);
         std::fs::write(
             &path,
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/manager.log\"\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/manager.log\"\n\
+             if [ \"$1\" = print ]; then exit 113; fi\n",
         )
         .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -123,15 +124,21 @@ fn read(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap_or_default()
 }
 
-/// The service definition and the manager's log.
-fn service(hub: &TestHub) -> (String, String) {
-    let unit = if cfg!(target_os = "macos") {
+fn service_file(hub: &TestHub) -> PathBuf {
+    if cfg!(target_os = "macos") {
         hub.root
             .join("home/Library/LaunchAgents/dev.cataly.hub.plist")
     } else {
         hub.root.join("config/systemd/user/cataly.service")
-    };
-    (read(&unit), read(&hub.root.join("bin/manager.log")))
+    }
+}
+
+/// The service definition and the manager's log.
+fn service(hub: &TestHub) -> (String, String) {
+    (
+        read(&service_file(hub)),
+        read(&hub.root.join("bin/manager.log")),
+    )
 }
 
 /// The service runs the runtime, the installed binary's copy at a path every version shares.
@@ -688,6 +695,107 @@ fn gone_configured_channels_are_made_again() {
     }
     let check = hub.cli(&["config", "check"]);
     assert!(check.status.success(), "{check:?}");
+}
+
+#[test]
+fn a_service_from_another_home_refuses_before_setup_or_runtime_repair() {
+    let (hub, _fake) = sandbox(true);
+    let config = "[telegram]\nowner = 7\n[cataly]\nmodel = 'fake/chat'\n\
+                  [setup]\nbackup = false\nservice = false\n";
+    hub.write_config(config);
+    std::fs::set_permissions(config_dir(&hub), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::os::unix::fs::symlink("omp", hub.root.join("bin/bun")).unwrap();
+    let enabled = hub.cli(&["service", "enable"]);
+    assert!(enabled.status.success(), "{enabled:?}");
+    let original = service(&hub);
+    assert_runs_the_runtime(&hub, &original.0);
+    let data = hub.root.join("home/.local/share");
+    std::fs::set_permissions(data.join("cataly"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let marker = data.join("cataly/service");
+    let runtime = data.join("cataly/runtime/cataly");
+    let recorded = read(&marker);
+    std::fs::remove_file(&runtime).unwrap();
+    std::fs::remove_file(config_dir(&hub).join("secrets/service.env")).unwrap();
+
+    // Keep the installation (and thus its marker) but change where the shell puts the unit.
+    let other = hub.root.join("other");
+    let (key, home, config_dir) = if cfg!(target_os = "macos") {
+        ("HOME", hub.root.join("home"), config_dir(&hub))
+    } else {
+        (
+            "XDG_CONFIG_HOME",
+            hub.root.join("config"),
+            other.join("cataly"),
+        )
+    };
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let file = config_dir.join("config.toml");
+    std::fs::write(&file, config).unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let run = |args: &[&str], dir: &Path| {
+        hub.command(args)
+            .env("XDG_DATA_HOME", &data)
+            .env(key, dir)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &["service", "enable"][..],
+        &["service", "refresh"],
+        &["service", "disable"],
+        &["setup", "--yes", "--service", "on"],
+        &["setup", "--yes", "--service", "off"],
+        &["uninstall"],
+    ] {
+        let out = run(args, &other);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && error.contains(&recorded),
+            "{out:?}"
+        );
+        assert!(error.contains(other.to_str().unwrap()), "{error}");
+        assert_eq!(read(&file), config);
+        assert!(!config_dir.join("secrets/service.env").exists());
+        assert!(!runtime.exists());
+        assert_eq!(read(&marker), recorded);
+        assert_eq!(service(&hub), original);
+    }
+
+    // A different spelling of the same home is not a different installation.
+    let alias = hub.root.join("alias");
+    std::os::unix::fs::symlink(home, &alias).unwrap();
+    let refreshed = run(&["service", "refresh"], &alias);
+    assert!(refreshed.status.success(), "{refreshed:?}");
+    assert_eq!(read(&marker), recorded);
+    assert_runs_the_runtime(&hub, &service(&hub).0);
+}
+
+#[test]
+fn a_foreign_definition_blocks_enable_but_not_setup_with_service_off() {
+    let (hub, _fake) = sandbox(true);
+    hub.write_config(
+        "[telegram]\nowner = 7\n[cataly]\nmodel = 'fake/chat'\n[setup]\nbackup = false\n",
+    );
+    let config = read(&hub.config_path());
+    let unit = service_file(&hub);
+    std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    std::fs::write(&unit, "not Cataly's").unwrap();
+    for args in [["service", "enable"], ["setup", "--yes"]] {
+        let out = hub.cli(&args);
+        assert!(
+            !out.status.success()
+                && String::from_utf8_lossy(&out.stderr).contains("was not written by Cataly"),
+            "{out:?}"
+        );
+        assert_eq!(read(&hub.config_path()), config);
+        assert!(!config_dir(&hub).join("secrets/service.env").exists());
+        assert!(!hub.root.join("home/.local/share/cataly/runtime").exists());
+    }
+    let off = hub.cli(&["setup", "--yes", "--service", "off"]);
+    assert!(off.status.success(), "{off:?}");
+    assert!(read(&hub.config_path()).contains("service = false"));
+    assert_eq!(service(&hub), ("not Cataly's".into(), String::new()));
 }
 
 #[test]

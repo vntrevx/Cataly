@@ -15,6 +15,8 @@ use crate::store::Store;
 use super::tools::Role;
 
 pub(crate) use package::Package;
+#[cfg(windows)]
+pub(crate) use package::{PurgeInventory, purge_active, purge_inventory};
 pub(crate) use release::prepare_worker;
 
 const CHECK_EVERY: Duration = Duration::from_mins(10);

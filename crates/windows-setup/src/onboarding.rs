@@ -17,12 +17,38 @@ use crate::prompt::{Choice, Prompt};
 use crate::protocol::{Completion, Questions, chat_link};
 use crate::status::{Progress, Report};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[path = "../../../src/sys/install/windows_retire.rs"]
+mod retire;
+
+#[derive(PartialEq, Eq)]
 pub(super) enum Mode {
-    Connect { sign_in: bool },
+    Connect {
+        sign_in: bool,
+    },
     Diagnose,
     Recover,
-    Remove { purge: bool },
+    Remove {
+        purge: bool,
+        expected: Option<String>,
+    },
+}
+
+impl Mode {
+    // Only a verified, diagnosed client can receive a new removal or a purge request.
+    // Without its digest the confirmation is strictly for already pending cleanup.
+    fn finishing_removal(&self) -> Result<bool, String> {
+        if let Self::Remove {
+            expected: None,
+            purge,
+        } = self
+        {
+            if *purge {
+                return Err("Finishing removal cannot delete local data.".into());
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 const PORTAL: &str = "https://discord.com/developers/applications";
@@ -50,11 +76,27 @@ impl Guide {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Diagnosis {
+    pub(super) report: Report,
+    pub(super) uninstall: bool,
+}
+
+impl Diagnosis {
+    pub(super) fn parse(text: &str) -> Option<Self> {
+        let token = text.strip_suffix(" uninstall");
+        Some(Self {
+            report: Report::parse(token.unwrap_or(text))?,
+            uninstall: token.is_some(),
+        })
+    }
+}
+
 pub(super) enum Event {
     Fresh { omp_found: bool, retained: bool },
-    Installed(String),
+    Installed(Receipt),
     Progress(Progress),
-    Report(Report),
+    Report(Diagnosis),
     Log(String),
     Choice(Choice<String>),
     Prompt(Prompt<String>),
@@ -82,7 +124,7 @@ impl Session {
         let (request, requests) = mpsc::channel();
         let (events, event_receiver) = mpsc::sync_channel(64);
         let worker = thread::Builder::new().spawn(move || {
-            let result = launch(mode, &requests, &events);
+            let result = launch(&mode, &requests, &events);
             let _ = events.send(Event::End(result));
         })?;
         Ok(Self {
@@ -121,10 +163,33 @@ struct Entrypoints {
 }
 
 #[derive(Deserialize)]
-struct Receipt {
-    version: String,
+pub(super) struct Receipt {
+    pub(super) version: String,
     target: String,
-    binary_sha256: String,
+    pub(super) binary_sha256: String,
+}
+
+impl Receipt {
+    fn removal_args(
+        &self,
+        expected: Option<&str>,
+        purge: bool,
+    ) -> Result<&'static [&'static str], String> {
+        // The active release can roll back while the confirmation is open.
+        if let Some(hash) = expected {
+            if !hash.eq_ignore_ascii_case(&self.binary_sha256) {
+                return Err("The installed Cataly changed. Check again before removing it.".into());
+            }
+            if purge {
+                return Ok(&["uninstall", "--stop", "--purge"]);
+            }
+        } else if matches!(self.version.as_str(), "0.3.0" | "v0.3.0") {
+            // Only a verified tombstoned runtime can reach this retry. 0.3.0
+            // predates uninstall flags; newer releases can also lack a ticket.
+            return Ok(&["uninstall"]);
+        }
+        Ok(&["uninstall", "--stop"])
+    }
 }
 
 struct Runtime {
@@ -155,13 +220,19 @@ fn omp_found(local: &Path) -> bool {
 }
 
 impl Runtime {
-    fn open(removing: bool) -> Result<Self, String> {
+    fn open(retrying: bool) -> Result<Self, String> {
         let program = local()?.join("Cataly");
         let root = private_directory(&program)?;
         match fs::symlink_metadata(root.path().join("uninstalling")) {
-            Ok(_) if removing => {}
+            Ok(_) if retrying => {}
             Ok(_) => return Err("Cataly is being uninstalled.".into()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if retrying {
+                    return Err(
+                        "Removal is no longer pending. Check the installation again.".into(),
+                    );
+                }
+            }
             Err(error) => return Err(format!("Cannot check Cataly's uninstall status: {error}")),
         }
         let marker = private_bytes(root.path(), "cataly-install", 256)?;
@@ -212,11 +283,11 @@ impl Runtime {
 
     fn spawn(
         mut self,
-        mode: Mode,
+        mode: &Mode,
         stdout: PipeWriter,
         stderr: PipeWriter,
         deadline: Option<Instant>,
-    ) -> Result<Child, String> {
+    ) -> Result<(Child, Receipt), String> {
         let executable = self.directory.path().join("cataly.exe");
         let mut hash = Sha256::new();
         let mut input = (&mut self.binary).take(BINARY_MAX + 1);
@@ -249,13 +320,10 @@ impl Runtime {
         // The stable bin facade can be from a release that does not hide its child console.
         // Keep the private release pointer, the executable and its parents pinned through spawn.
         let mut command = Command::new(&executable);
-        if let Mode::Remove { purge } = mode {
+        if let Mode::Remove { purge, expected } = mode {
             command
-                .args(["uninstall", "--stop"])
+                .args(self.receipt.removal_args(expected.as_deref(), *purge)?)
                 .env("CATALY_SETUP_REMOVAL", "1");
-            if purge {
-                command.arg("--purge");
-            }
         } else {
             command
                 .arg("--internal-windows-onboarding")
@@ -271,15 +339,17 @@ impl Runtime {
             .stdout(stdout)
             .stderr(stderr);
         match mode {
-            Mode::Diagnose => {
-                command.arg("--diagnose");
-            }
-            Mode::Recover => {
-                command.arg("--recover");
+            Mode::Diagnose | Mode::Recover => {
+                command.env("CATALY_SETUP_CAPABILITIES", "1");
+                command.arg(if *mode == Mode::Diagnose {
+                    "--diagnose"
+                } else {
+                    "--recover"
+                });
             }
             Mode::Connect { sign_in } => {
                 command.env("CATALY_SETUP_CHAT_LOGIN", "2");
-                if sign_in {
+                if *sign_in {
                     command.arg("--start-at-sign-in");
                 }
             }
@@ -288,12 +358,13 @@ impl Runtime {
         if deadline.is_some_and(|end| Instant::now() >= end) {
             return Err(TIMEOUT.into());
         }
-        command.spawn().map_err(|error| {
+        let child = command.spawn().map_err(|error| {
             format!(
                 "Cannot open the installed Cataly at {}: {error}.",
                 executable.display()
             )
-        })
+        })?;
+        Ok((child, self.receipt))
     }
 }
 
@@ -368,7 +439,7 @@ pub(super) fn installed_version() -> Option<String> {
 }
 
 fn launch(
-    mode: Mode,
+    mode: &Mode,
     requests: &Receiver<Request>,
     events: &SyncSender<Event>,
 ) -> Result<(), String> {
@@ -378,10 +449,32 @@ fn launch(
         Mode::Remove { .. } => Some(Instant::now() + REMOVE_LIMIT),
         Mode::Connect { .. } => None, // A person can take as long as needed at a prompt.
     };
-    if mode == Mode::Diagnose {
+    let diagnostic = *mode == Mode::Diagnose;
+    let retrying = mode.finishing_removal()?;
+    if diagnostic || retrying {
         let base = local()?;
-        if fs::symlink_metadata(base.join("Cataly"))
-            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+        let program = base.join("Cataly");
+        let pending = || {
+            let _ = events.send(Event::Report(Diagnosis {
+                report: Report::Retiring,
+                uninstall: false,
+            }));
+            Ok(())
+        };
+        if diagnostic && program.join("uninstalling").is_file() {
+            return pending();
+        }
+        if let Some((plan, true)) = retire::pending(&program)? {
+            if diagnostic {
+                return pending();
+            }
+            return retire::command(&program, &plan, true, true)?
+                .spawn()
+                .map(drop)
+                .map_err(|e| format!("Cannot resume Windows cleanup: {e}"));
+        }
+        if diagnostic
+            && fs::symlink_metadata(&program).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
         {
             // A hint only. The installed CLI checks the saved file's owner and contents.
             let config = env::var_os("XDG_CONFIG_HOME")
@@ -395,15 +488,10 @@ fn launch(
             return Ok(());
         }
     }
-    // If Windows held the directory open beyond the cleanup deadline, normal
-    // startup is forbidden. A confirmed retry still verifies the installed image.
-    if mode == Mode::Diagnose && local()?.join(r"Cataly\uninstalling").is_file() {
-        let _ = events.send(Event::Report(Report::Retiring));
-        return Ok(());
-    }
+    // Before the rename, a confirmed retry still requires the verified active CLI
+    // and its tombstone. Never fall through to removing a replacement install.
     let removing = matches!(mode, Mode::Remove { .. });
-    let runtime = Runtime::open(removing)?;
-    let version = (mode == Mode::Diagnose).then(|| runtime.receipt.version.clone());
+    let runtime = Runtime::open(retrying)?;
     let reader = |protocol| {
         let events = events.clone();
         Output::start(move |input| {
@@ -416,19 +504,22 @@ fn launch(
     let (stdout, progress) = reader(!removing)?;
     let (stderr, errors) = reader(false)?;
     // Report the version only after the binary matched its receipt and started.
-    let mut child = runtime.spawn(mode, stdout, stderr, deadline)?;
-    if let Some(version) = version {
-        let _ = events.send(Event::Installed(version));
+    let (mut child, receipt) = runtime.spawn(mode, stdout, stderr, deadline)?;
+    if matches!(mode, Mode::Diagnose | Mode::Recover) {
+        let _ = events.send(Event::Installed(receipt));
     }
-    let status = supervise(&mut child, requests, deadline, mode == Mode::Diagnose)?;
+    let status = supervise(&mut child, requests, deadline, diagnostic)?;
     progress.finish()?;
     errors.finish()?;
     if status.success() {
         Ok(())
     } else if removing {
         Err(format!("Cataly could not finish removal ({status})."))
-    } else if mode == Mode::Diagnose && status.code() == Some(2) {
-        let _ = events.send(Event::Report(Report::Legacy));
+    } else if diagnostic && status.code() == Some(2) {
+        let _ = events.send(Event::Report(Diagnosis {
+            report: Report::Legacy,
+            uninstall: false,
+        }));
         Ok(())
     } else if status.code() == Some(2) {
         Err(
@@ -560,7 +651,7 @@ fn read_lines(input: impl Read, protocol: bool, events: &SyncSender<Event>) -> i
 fn parse_record(kind: &str, text: &str) -> Event {
     match kind {
         "G" => Progress::parse(text).map(Event::Progress),
-        "R" => Report::parse(text).map(Event::Report),
+        "R" => Diagnosis::parse(text).map(Event::Report),
         "L" if text == PORTAL => Some(Event::Guide(Guide::Portal)),
         "L" if invite_url(text) => Some(Event::Guide(Guide::Invite(text.to_owned()))),
         "N" if !text.trim().is_empty() => Some(Event::Notice(text.to_owned())),
@@ -587,6 +678,41 @@ fn invite_url(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cleanup_retry_cannot_add_a_purge_or_replace_a_confirmed_removal() {
+        let remove = |purge, expected| Mode::Remove { purge, expected }.finishing_removal();
+        assert_eq!(remove(false, None), Ok(true));
+        assert!(remove(true, None).is_err());
+        for purge in [false, true] {
+            assert_eq!(remove(purge, Some("verified digest".into())), Ok(false));
+        }
+    }
+
+    #[test]
+    fn only_pending_030_removal_uses_the_flagless_command() {
+        let args = |version: &str, expected, purge| {
+            Receipt {
+                version: version.into(),
+                target: "windows-x64".into(),
+                binary_sha256: "abcd".into(),
+            }
+            .removal_args(expected, purge)
+        };
+        for version in ["0.3.0", "v0.3.0"] {
+            assert_eq!(args(version, None, false).unwrap(), ["uninstall"]);
+            assert!(args(version, Some("changed"), false).is_err());
+            assert_eq!(
+                args(version, Some("abcd"), false).unwrap(),
+                ["uninstall", "--stop"]
+            );
+        }
+        assert_eq!(args("0.3.1", None, false).unwrap(), ["uninstall", "--stop"]);
+        assert_eq!(
+            args("0.3.1", Some("ABCD"), true).unwrap(),
+            ["uninstall", "--stop", "--purge"]
+        );
+    }
 
     #[test]
     fn active_release_is_an_exact_single_windows_component() {

@@ -239,6 +239,44 @@ fn direct_schedule_list_and_cancel_need_no_model_and_only_accept_the_owner() {
 }
 
 #[test]
+fn a_named_schedule_never_substitutes_another_reset() {
+    for replaced in [false, true] {
+        let fake = FakeDiscord::start();
+        let mut hub = usage_reset_hub(&fake);
+        hub.fixture("omp", "version", Some("19.8.13"));
+        let inventory = |id: &str| {
+            let accounts = json!({"accounts":[{
+                "provider":"openai-codex", "credentialId":2, "accountId":"team-id",
+                "email":"team@example.invalid", "orgId":"team-id",
+                "availableCount":2, "redeemableCount":2,
+                "credits":[
+                    {"id":"weekly", "status":"available", "usable":true, "remainingCount":1,
+                     "clears":["7d"]},
+                    {"id":id, "status":"available", "usable":true, "remainingCount":1,
+                     "clears":["5h","7d"]}
+                ]
+            }]});
+            hub.fixture("omp", "reset-accounts.json", Some(&accounts.to_string()));
+        };
+        inventory("Full_2");
+        let reply = direct(&fake, id_now(1), "/usage-reset codex/2:Full_2 1 at 1h");
+        assert!(reply.contains("openai-codex/2:Full_2"), "{reply}");
+        if replaced {
+            // Same login, balance and limits, but not the owner's chosen ID.
+            inventory("replacement");
+        }
+        restart_due(&mut hub);
+        finished(&hub);
+        assert!(hub.stop().success());
+        if replaced {
+            assert_eq!(attempts(&hub), [] as [String; 0]);
+        } else {
+            assert_eq!(attempts(&hub), ["usage reset openai-codex/2:Full_2"]);
+        }
+    }
+}
+
+#[test]
 fn a_reused_credential_number_does_not_authorize_the_replacement_account() {
     let fake = FakeDiscord::start();
     let mut hub = usage_reset_hub(&fake);

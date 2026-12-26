@@ -218,6 +218,11 @@ const METHODS: &[Method] = &[
         mutating: false,
     },
     Method {
+        name: method::HUB_STOP_FOR_UNINSTALL,
+        needs: Needs::Owner,
+        mutating: false,
+    },
+    Method {
         name: method::WHOAMI,
         needs: Needs::Any,
         mutating: false,
@@ -439,7 +444,7 @@ async fn handle(hub: &Hub, name: &str, raw: Value, caller: &Authority) -> Result
         }
         // The stop begins once this acceptance is written (`socket::connection`); the answer says
         // how long a voice call may keep the hub winding down.
-        method::HUB_STOP => hub
+        method::HUB_STOP | method::HUB_STOP_FOR_UNINSTALL => hub
             .may_stop()
             .map_err(refused)
             .and_then(|()| ok(&hub.stopping())),

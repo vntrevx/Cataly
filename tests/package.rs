@@ -524,11 +524,13 @@ fn a_bun_install_updates_through_bun() {
     ));
     trust_test_key(&mut hub);
     hub.install_fake("omp");
-    // Both service managers are fakes: on macOS a real `launchctl` would start the hub.
+    // Both service managers are fakes: on macOS a real `launchctl` would start the hub. launchd
+    // has no job loaded.
     for manager in ["systemctl", "launchctl"] {
         executable(
             &hub.root.join("bin").join(manager),
-            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/manager.log\"\n",
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/manager.log\"\n\
+             if [ \"$1\" = print ]; then exit 113; fi\n",
         );
     }
     let new = variant(&v2, false);
@@ -576,25 +578,19 @@ fn a_bun_install_updates_through_bun() {
     // The service Cataly created runs the package's binary, a path the next upgrade keeps.
     let root = hub.root.join("home/.local/share/cataly");
     std::fs::create_dir_all(&root).unwrap();
-    std::fs::write(root.join("service"), "").unwrap();
+    std::fs::write(root.join("service"), service_file(&hub)).unwrap();
     let out = run_with(&hub, &binary, &["service", "refresh"]);
     assert!(out.status.success(), "{}", text(&out));
+    let definition = std::fs::read_to_string(service_file(&hub)).unwrap();
     if cfg!(target_os = "linux") {
-        let unit =
-            std::fs::read_to_string(hub.root.join("config/systemd/user/cataly.service")).unwrap();
         assert!(
-            unit.contains(&format!("ExecStart={} hub\n", binary.display())),
-            "{unit}"
+            definition.contains(&format!("ExecStart={} hub\n", binary.display())),
+            "{definition}"
         );
     } else {
-        let agent = std::fs::read_to_string(
-            hub.root
-                .join("home/Library/LaunchAgents/dev.cataly.hub.plist"),
-        )
-        .unwrap();
         assert!(
-            agent.contains(&format!("<string>{}</string></array>", binary.display())),
-            "{agent}"
+            definition.contains(&format!("<string>{}</string></array>", binary.display())),
+            "{definition}"
         );
     }
     std::fs::remove_file(root.join("service")).unwrap();
@@ -612,6 +608,17 @@ fn a_bun_install_updates_through_bun() {
     assert!(binary.exists(), "the package manager's files are its own");
 }
 
+/// The service definition file of a test hub's home, as `cataly service enable` records it.
+#[cfg(unix)]
+fn service_file(hub: &TestHub) -> String {
+    let file = if cfg!(target_os = "macos") {
+        "home/Library/LaunchAgents/dev.cataly.hub.plist"
+    } else {
+        "config/systemd/user/cataly.service"
+    };
+    hub.root.join(file).display().to_string()
+}
+
 #[cfg(unix)]
 mod update_safety {
     use std::ffi::OsStr;
@@ -627,7 +634,7 @@ mod update_safety {
 
     use serde_json::{Value, json};
 
-    use super::{executable, fake_path, place_package};
+    use super::{executable, fake_path, place_package, service_file};
     use crate::support::discord::FakeDiscord;
     use crate::support::github::FakeGithub;
     use crate::support::release::{
@@ -735,6 +742,42 @@ mod update_safety {
     }
 
     #[test]
+    fn another_service_definition_holds_the_package_update_before_stop_or_install() {
+        let github = FakeGithub::start();
+        let hub = TestHub::new(&format!(
+            "[update]\napi_base = \"{}\"\ncheck = false\n",
+            github.base()
+        ));
+        hub.install_fake("omp");
+        publish_metadata(&github, &hub.root, &bump(V1, 1));
+        let (_, _, binary) = package_layout(&hub);
+        for program in ["npm", "systemctl", "launchctl"] {
+            executable(
+                &hub.root.join("bin").join(program),
+                "#!/bin/sh\necho called >> \"$HOME/calls\"\nexit 1\n",
+            );
+        }
+        let first = Reaped(spawn_hub(&hub, &binary, &[]));
+        hub.until(Duration::from_secs(30), || {
+            (hub_version(&hub).as_deref() == Some(V1)).then_some(())
+        });
+        mark_service(&hub);
+        let other = hub.root.join("other/cataly.service");
+        std::fs::write(
+            hub.root.join("home/.local/share/cataly/service"),
+            other.as_os_str().as_bytes(),
+        )
+        .unwrap();
+        let out = super::run_with(&hub, &binary, &["update"]);
+        assert_eq!(out.status.code(), Some(6), "{}", text(&out));
+        let message = text(&out);
+        assert!(message.contains(other.to_str().unwrap()), "{message}");
+        assert_eq!(hub_pid(&hub), Some(u64::from(first.0.id())));
+        assert!(!hub.root.join("home/calls").exists());
+        stop_hub(&hub);
+    }
+
+    #[test]
     fn a_files_only_update_restarts_without_reinstalling_the_package() {
         let v2 = bump(V1, 1);
         let github = FakeGithub::start();
@@ -803,7 +846,7 @@ mod update_safety {
             .mode(0o700)
             .create(&root)
             .unwrap();
-        std::fs::write(root.join("service"), "").unwrap();
+        std::fs::write(root.join("service"), service_file(hub)).unwrap();
     }
 
     /// Fakes of npm and of the service manager around a new version whose start always fails. Both

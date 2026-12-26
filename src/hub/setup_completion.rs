@@ -13,8 +13,8 @@ use crate::store::{Apply, MemoryWrite};
 use crate::sys::fs::{read_private, write_atomic};
 use crate::sys::now_ms;
 
-const MARKER: &str = "setup-complete";
-const SIGNAL: &[u8] = b"discord\n";
+pub(crate) const MARKER: &str = "setup-complete";
+pub(crate) const SIGNAL: &[u8] = b"discord\n";
 // Job names cannot begin with '@'. This is not the former onboarding consent record.
 const JOB: &str = "@setup";
 

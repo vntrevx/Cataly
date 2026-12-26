@@ -363,6 +363,10 @@ async fn install(p: &Parsed, paths: &Paths, say: Say) -> Outcome {
     } else {
         l
     };
+    #[cfg(unix)]
+    if let Err(e) = crate::sys::service::created(&l) {
+        return Outcome::Held(e);
+    }
     // A foreign file at a link path refuses before anything, the program folder included, exists.
     #[cfg(windows)]
     if let Err(e) = program_separate(&l, paths) {
@@ -680,7 +684,8 @@ async fn ask_stop(
     let deadline = Instant::now() + wait;
     let mut said = String::new();
     loop {
-        let answer = Client::connect(&paths.socket).and_then(|mut c| request_stop(&mut c));
+        let answer =
+            Client::connect(&paths.socket).and_then(|mut c| request_stop(&mut c, method::HUB_STOP));
         let body = match answer {
             Err(ClientError::Remote(body)) if body.code == crate::proto::code::BUSY => body,
             answer => return finish_stop(paths, answer, deadline, margin, say).await,
@@ -697,8 +702,8 @@ async fn ask_stop(
     }
 }
 
-fn request_stop(client: &mut Client) -> Result<crate::proto::Stopping, ClientError> {
-    let reply = client.call(method::HUB_STOP, json!({}), Duration::from_secs(5))?;
+fn request_stop(client: &mut Client, method: &str) -> Result<crate::proto::Stopping, ClientError> {
+    let reply = client.call(method, json!({}), Duration::from_secs(5))?;
     // An older hub answers `null`: no additional wind-down bound.
     Ok(serde_json::from_value(reply).unwrap_or_default())
 }
@@ -951,11 +956,23 @@ async fn preflight(candidate: &Path, paths: &Paths) -> Outcome {
     }
 }
 
+/// On Unix the marker names the definition. Windows keeps its own sign-in registration.
+pub(super) fn has_service(l: &Layout) -> Result<bool, String> {
+    #[cfg(unix)]
+    {
+        crate::sys::service::created(l).map(|path| path.is_some())
+    }
+    #[cfg(windows)]
+    {
+        l.service_marker().try_exists().map_err(|e| e.to_string())
+    }
+}
+
 /// Starts the hub through the user service Cataly created, else detached from the runtime, and
 /// waits for it.
 async fn start_and_wait(l: &Layout, paths: &Paths, version: &str, say: Say) -> Result<(), String> {
     #[cfg(unix)]
-    if l.service_marker().exists() {
+    if has_service(l)? {
         rewrite_service(l, version).await?;
         crate::sys::service::start().await?;
     } else {
@@ -1163,7 +1180,12 @@ async fn update(p: &Parsed, paths: &Paths, say: Say) -> Result<(), Failure> {
         Ok(g) => g,
         Err(o) => return finish(o),
     };
-    finish(update_locked(&l, p, paths, say).await)
+    let outcome = update_locked(&l, p, paths, say).await;
+    finish(if l.package.is_some() {
+        outcome.masked()
+    } else {
+        outcome
+    })
 }
 
 impl Completion {
@@ -1184,8 +1206,13 @@ impl Completion {
 }
 
 async fn update_locked(l: &Layout, p: &Parsed, paths: &Paths, say: Say) -> Outcome {
+    // Even a same-version local update may repair the runtime before deciding to restart.
+    #[cfg(unix)]
+    if let Err(e) = crate::sys::service::created(l) {
+        return Outcome::Held(e);
+    }
     if let Some(package) = &l.package {
-        return package_update(l, package, p, paths, say).await.masked();
+        return package_update(l, package, p, paths, say).await;
     }
     let Some(current) = l.current_version() else {
         return Outcome::Held(say.not_installed());
@@ -1206,16 +1233,21 @@ async fn update_locked(l: &Layout, p: &Parsed, paths: &Paths, say: Say) -> Outco
     if Version::parse(&current).is_some_and(|c| release.version <= c) {
         return update_current(l, paths, &current, restart, Some(&release), say).await;
     }
-    let dir = match download(l, &release).await {
+    let dir = match layout_ops::fresh_staging(l, "download") {
         Ok(d) => d,
         Err(e) => return Outcome::Held(say.nothing_changed(&e)),
     };
-    let source = format!(
-        "https://github.com/{}/releases/tag/{}",
-        release::REPOSITORY,
-        release.tag
-    );
-    let outcome = from_folder(l, paths, &dir, &source, restart, say).await;
+    let outcome = match download(&dir, &release).await {
+        Ok(()) => {
+            let source = format!(
+                "https://github.com/{}/releases/tag/{}",
+                release::REPOSITORY,
+                release.tag
+            );
+            from_folder(l, paths, &dir, &source, restart, say).await
+        }
+        Err(e) => Outcome::Held(say.nothing_changed(&e)),
+    };
     let _ = std::fs::remove_dir_all(&dir);
     outcome
 }
@@ -1554,9 +1586,8 @@ async fn fetch(paths: &Paths, tag: Option<&str>, say: Say) -> Result<release::Re
     }
 }
 
-/// Downloads the four assets this host needs into a fresh staging folder.
-async fn download(l: &Layout, r: &release::Release) -> Result<PathBuf, String> {
-    let dir = layout_ops::fresh_staging(l, "download")?;
+/// The caller owns staging through both download and installation, including partial transfers.
+async fn download(dir: &Path, r: &release::Release) -> Result<(), String> {
     let v = r.version.to_string();
     for (name, cap) in [
         (release::SUMS.to_string(), release::SUMS_MAX),
@@ -1567,7 +1598,7 @@ async fn download(l: &Layout, r: &release::Release) -> Result<PathBuf, String> {
         let url = r.asset(&name)?;
         release::download(url, cap, &dir.join(&name)).await?;
     }
-    Ok(dir)
+    Ok(())
 }
 
 /// `cataly rollback [--expect <version>] [--no-restart]` (IR req. 30).
@@ -1600,6 +1631,10 @@ async fn rollback(p: &Parsed, paths: &Paths, say: Say) -> Outcome {
         && expect.trim_start_matches('v') != previous.version
     {
         return Outcome::Held(say.previous_is(&previous.version, expect));
+    }
+    #[cfg(unix)]
+    if let Err(e) = crate::sys::service::created(&l) {
+        return Outcome::Held(e);
     }
     if let Err(e) = layout_ops::verify_files(&l, &previous) {
         return Outcome::Held(say.nothing_changed(&e));
@@ -1828,13 +1863,13 @@ async fn stop_installed_hub(layout: &Layout, paths: &Paths) -> Result<bool, Outc
     layout_ops::verify_files(layout, &record).map_err(Outcome::Held)?;
     crate::sys::service::hub_identity(hub.pid, &layout.binary_of(&record.version))
         .map_err(Outcome::Held)?;
-    if hub.jobs_running != 0 {
-        return Err(Outcome::Held(
-            "busy: wait for running jobs to finish".into(),
-        ));
-    }
     let deadline = Instant::now() + STOP_WAIT;
-    let answer = match request_stop(&mut client) {
+    let answer = match request_stop(&mut client, method::HUB_STOP_FOR_UNINSTALL) {
+        Err(ClientError::Remote(body)) if body.code == crate::proto::code::UNKNOWN_METHOD => {
+            return Err(Outcome::Held(
+                "stop the older hub before uninstalling Cataly".into(),
+            ));
+        }
         Err(ClientError::Remote(body)) => return Err(Outcome::Held(body.message)),
         // Even an unexpected reply cannot turn Setup's bounded stop into an indefinite wait.
         Ok(stop) if stop.voice_wind_down_s.is_some_and(|seconds| seconds > 90) => {
@@ -1923,6 +1958,10 @@ async fn service(enable: bool, paths: &Paths) -> Outcome {
             "install Cataly first; the service runs the installed command".into(),
         );
     }
+    #[cfg(unix)]
+    if let Err(e) = crate::sys::service::check_enable(&l) {
+        return Outcome::Held(e);
+    }
     let config = match crate::config::load(&paths.config_file) {
         Ok(c) => c,
         Err(e) => {
@@ -1971,8 +2010,10 @@ async fn refresh_service(paths: &Paths) -> Outcome {
         Ok(l) => l,
         Err(e) => return Outcome::Held(e),
     };
-    if !l.service_marker().exists() {
-        return Outcome::Done("no service created by Cataly; nothing changed".into());
+    match has_service(&l) {
+        Ok(true) => {}
+        Ok(false) => return Outcome::Done("no service created by Cataly; nothing changed".into()),
+        Err(e) => return Outcome::Held(e),
     }
     let config = match crate::config::load(&paths.config_file) {
         Ok(c) => c,

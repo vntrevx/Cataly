@@ -210,7 +210,7 @@ logic can move to Rust, leaving the extension as a forwarder.
     answer text is returned unchanged. Timeout: the tool's own wait from its definition (`timeout_ms`: 60 s for
     the background-job tool, 10 s for the report tool, 5 s when none is given), except that an operation the
     daemon lists with its own wait (`op_timeout_ms`) gets that wait: `answer` waits for the messenger's post,
-    up to 150 s; `omp.reset` waits up to 200 s for OMP and cleanup. The daemon records every call
+    up to 150 s; `omp.reset` waits up to 410 s for the inventory check, request and cleanup. The daemon records every call
     by its tool call ID for its run. A duplicate gets the first answer while retained and never
     runs twice. When the answer archive fills, the oldest answers expire, not their IDs. Report
     expired or unreadable answers rather than repeating a call. When the daemon cannot retain a new call,

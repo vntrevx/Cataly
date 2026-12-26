@@ -204,6 +204,17 @@ fn doctor(hub: &TestHub, runtime: &Path, flag: &str) -> String {
 }
 
 #[test]
+fn setup_doctor_negotiates_uninstall_without_breaking_old_readers() {
+    let mut hub = TestHub::new("[update]\ncheck = false\n");
+    let runtime = install_for_wizard(&hub);
+    assert_eq!(doctor(&hub, &runtime, "--diagnose"), "hub-off");
+    hub.env
+        .push(("CATALY_SETUP_CAPABILITIES".into(), "1".into()));
+    assert_eq!(doctor(&hub, &runtime, "--diagnose"), "hub-off uninstall");
+    assert!(!hub.state().join("cataly.db").exists());
+}
+
+#[test]
 fn setup_doctor_refuses_bad_settings_foreign_bridges_and_session_authority() {
     let mut hub = TestHub::new("");
     let runtime = install_for_wizard(&hub);
