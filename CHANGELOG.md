@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- If the hub finds the work session idle and ready before sending a steer, it queues
+  the message with the same request ID. It never resends an unconfirmed steer.
 - Windows Setup now adds Cataly to Start, Control Panel and Installed apps. Run the
   new Setup to add these entries to an existing installation. Uninstall keeps your
   settings and conversations unless you explicitly confirm their permanent removal.

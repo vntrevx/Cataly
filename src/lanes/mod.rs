@@ -2213,12 +2213,17 @@ impl<R: Runtime> Lanes<R> {
             _ => "lead".into(),
         };
         if let Some(id) = id
-            && let Ok(Some(found)) = {
+            && let Some(found) = {
                 let (t, i) = (key.to_string(), id.to_string());
-                self.env.store.read(move |r| r.receipt(&t, &i)).await
+                self.env
+                    .store
+                    .read(move |r| r.receipt(&t, &i))
+                    .await
+                    .map_err(|e| e.to_string())?
             }
         {
-            let digest = if matches!(mode, SendMode::Steer) {
+            // A steer that missed its turn has an ordinary inbox receipt.
+            let digest = if matches!(mode, SendMode::Steer) && found.inbox_id.is_none() {
                 inbox::digest("steer", text)
             } else {
                 inbox::prompt_digest(&sender, text)
@@ -2238,8 +2243,10 @@ impl<R: Runtime> Lanes<R> {
             .session(key)
             .ok_or("the work session is not confirmed live")?;
         self.desk_input(&mut rec, rev).await?;
-        if matches!(mode, SendMode::Steer) {
-            return self.steer(&rec, session.as_ref(), text, id).await;
+        if matches!(mode, SendMode::Steer)
+            && let Some(reply) = self.steer(&rec, session.as_ref(), text, id).await?
+        {
+            return Ok(reply);
         }
         if let SendMode::Workflow(workflow) = mode {
             if !crate::omp::superkit::enabled(&self.env.store).await? {
@@ -2298,18 +2305,22 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// Steers once with a durable receipt. The caller holds the lane's turn (LANE req. 33).
+    /// Only a turn that ended before dispatch lets the caller use the ordinary inbox instead.
     async fn steer(
         &self,
         rec: &Record,
         session: &R::Session,
         text: &str,
         id: Option<&str>,
-    ) -> Result<String, String> {
+    ) -> Result<Option<String>, String> {
         use crate::host::DeliverOutcome;
         use crate::store::host::HostWrite;
 
         let key = rec.key.as_str();
         let snap = session.snapshot();
+        if snap.status == Status::Idle && snap.takes_input() && snap.session_id == rec.session_id {
+            return Ok(None);
+        }
         if snap.status != Status::Working {
             return Err(
                 "steering needs a running turn; send the message again without steer, using the same request ID if supplied".into(),
@@ -2358,7 +2369,7 @@ impl<R: Runtime> Lanes<R> {
                     .map_err(|e| e.to_string())?;
             }
         }
-        Ok(format!("{out:?}"))
+        Ok(steer_reply(&out))
     }
 
     /// The last transcript entries of the lane's session (LANE req. 33).
@@ -2830,6 +2841,12 @@ impl<R: Runtime> Lanes<R> {
     }
 }
 
+/// A fresh timing check precedes the write. Other idle refusals (a paused goal, a
+/// different session, a failed readback) must not turn into a queued instruction.
+fn steer_reply(out: &crate::host::DeliverOutcome) -> Option<String> {
+    (*out != crate::host::DeliverOutcome::wrong_timing(Status::Idle)).then(|| format!("{out:?}"))
+}
+
 /// The thread status for a lane in `state` (DESIGN 12.2 C17); `others` is how many other lanes on
 /// the thread are open. `None` for a closed lane that shares its thread with an open one: done is
 /// refused while a lane is open.
@@ -3117,6 +3134,39 @@ mod tests {
             lanes.session_root(&saved).to_str(),
             Some(r"worker:box:C:\worker\sessions\fix")
         );
+    }
+
+    #[test]
+    fn steer_only_falls_back_on_a_pre_write_turn_end() {
+        use crate::host::DeliverOutcome as Outcome;
+
+        let mut cases = vec![
+            (Outcome::Refused("not current".into()), false),
+            (Outcome::TooLarge("over limit".into()), false),
+            (Outcome::InDoubt("reply lost".into()), false),
+        ];
+        for turn_started in [false, true] {
+            cases.push((
+                Outcome::Delivered {
+                    turn_started,
+                    written: None,
+                },
+                false,
+            ));
+        }
+        for (status, ended) in [
+            (Status::Idle, true),
+            (Status::Working, false),
+            (Status::Blocked, false),
+            (Status::Error, false),
+            (Status::Unknown, false),
+        ] {
+            cases.push((Outcome::wrong_timing(status), ended));
+            cases.push((Outcome::NotReady(status, "no fresh readback".into()), false));
+        }
+        for (out, queue) in cases.iter().chain(cases.iter().rev()) {
+            assert_eq!(steer_reply(out).is_none(), *queue, "{out:?}");
+        }
     }
 
     #[tokio::test]

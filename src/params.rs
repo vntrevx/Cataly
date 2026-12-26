@@ -413,7 +413,7 @@ params! {
     /// A work session's revision.
     REVISION: "revision", Type::Text, "opened:length, the revision the caller saw", [Lead], false;
     /// Steering a message.
-    STEER: "steer", Type::Flag, "steer the work session now instead of queueing the message", [Lead], false;
+    STEER: "steer", Type::Flag, "steer the running turn, or queue normally if the hub finds the session ready and idle before sending", [Lead], false;
     /// How many lines to read.
     COUNT: "count", Type::Int, "how many lines to read; omp.reset with a target requires exactly 1", [Lead], false;
     /// A dialog.

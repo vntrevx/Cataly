@@ -633,9 +633,9 @@ fn steer_request_ids_are_once_only_per_lane() {
     hub.stop();
 }
 
-/// After the turn ends, an explicit steer is not delivered; the same ID can queue one message.
+/// A steer after the turn ends uses the inbox once, even on retries in either mode.
 #[test]
-fn idle_steer_explains_how_to_retry_the_same_id_once() {
+fn idle_steer_queues_once_with_the_original_id() {
     let (mut hub, _) = lane_hub("");
     start(&mut hub);
     let key = "idle-steer";
@@ -645,13 +645,17 @@ fn idle_steer_explains_how_to_retry_the_same_id_once() {
     });
     let text = "Continue with the next sample";
     let mut request = json!({ "key": key, "text": text, "steer": true, "id": "next-sample" });
-    let refused = lane(&hub, "send", &request).unwrap_err();
+    lane(&hub, "send", &request).unwrap();
+    let again = lane(&hub, "send", &request).unwrap();
+    assert!(again.as_str().unwrap().contains("earlier"), "{again}");
+    let mut other = request.clone();
+    other["text"] = json!("different instruction");
     assert!(
-        refused.contains("without steer") && refused.contains("same"),
-        "{refused}"
+        lane(&hub, "send", &other)
+            .unwrap_err()
+            .contains("different")
     );
     request.as_object_mut().unwrap().remove("steer");
-    lane(&hub, "send", &request).unwrap();
     assert!(
         lane(&hub, "send", &request)
             .unwrap()
@@ -673,7 +677,7 @@ fn idle_steer_explains_how_to_retry_the_same_id_once() {
     hub.stop();
 }
 
-/// A readback that is no longer working, or an explicit refusal, leaves the ID retryable.
+/// A turn ending at readback takes the ordinary path. An RPC refusal is not a timing change.
 #[test]
 fn steer_request_id_is_retryable_after_definite_refusal() {
     let (mut hub, _) = lane_hub("");
@@ -683,12 +687,16 @@ fn steer_request_id_is_retryable_after_definite_refusal() {
     let request =
         json!({ "key": "steer-a", "text": "change direction", "steer": true, "id": "retry-id" });
     hub.fixture("omp", "busy", None);
-    let not_ready = lane(&hub, "send", &request).unwrap();
-    assert!(
-        not_ready.as_str().unwrap().starts_with("NotReady"),
-        "{not_ready}"
-    );
-    assert!(!has_steering_receipt(&hub, "steer-a", "retry-id"));
+    let mut race = request.clone();
+    race["id"] = json!("turn-ended");
+    race["text"] = json!("run the next sample");
+    lane(&hub, "send", &race).unwrap();
+    let again = lane(&hub, "send", &race).unwrap();
+    assert!(again.as_str().unwrap().contains("earlier"), "{again}");
+    hub.until(WAIT, || {
+        let log = std::fs::read_to_string(data(&hub).join("prompts")).unwrap_or_default();
+        (log.matches("run the next sample").count() == 1).then_some(())
+    });
     assert_eq!(steering_commands(&hub), [] as [Value; 0]);
     working_for_steering(&hub, "steer-a");
     hub.fixture("omp", "steer-result", Some("refuse"));
@@ -2210,6 +2218,15 @@ fn waiting_lane_gets_the_answer(config: &str) {
         (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
     });
     set_goal_in_a_turn(&hub, &rec, "paused");
+    hub.until(WAIT, || {
+        let view = lane(&hub, "read", &json!({ "key": "w-1" })).unwrap();
+        (view["status"] == "idle" && view["goal"]["status"] == "paused").then_some(())
+    });
+    let steer = json!({"key": "w-1", "text": "change direction", "steer": true, "id": "paused"});
+    let error = lane(&hub, "send", &steer).unwrap_err();
+    assert!(error.contains("running turn"), "{error}");
+    assert!(!has_steering_receipt(&hub, "w-1", "paused"));
+    assert_eq!(goal(&hub, &rec["session_id"]), "paused");
     fake.say(FakeDiscord::message(
         THREAD,
         700_000_000_000_000_001,
