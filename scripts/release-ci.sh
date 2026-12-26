@@ -4,7 +4,7 @@ set -euo pipefail
 
 api="repos/$GITHUB_REPOSITORY/actions"
 required=$(jq -nc '["targets", "cargo deny"] + (["linux-x64", "linux-arm64", "darwin-arm64", "windows-x64"]
-    | map("build (\(.))", "build with voice (\(.))", "release build (\(.))", "contract against OMP (\(.))", "contract against latest OMP (\(.))", "release smoke (\(.))"))')
+    | map("build (\(.))", "release build (\(.))", "contract against OMP (\(.))", "contract against latest OMP (\(.))", "release smoke (\(.))"))')
 runs=$(gh api "$api/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&per_page=100" |
     jq -r --arg sha "$GITHUB_SHA" '.workflow_runs[]
         | select(.head_sha == $sha and ((.event == "push" and .head_branch == "main") or .event == "workflow_dispatch"))

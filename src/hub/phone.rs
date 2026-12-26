@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 use super::Hub;
 use crate::config::Config;
@@ -70,6 +70,8 @@ struct State {
 pub(crate) struct Phone {
     dir: PathBuf,
     state: Mutex<State>,
+    /// Wake the escalation loop when an empty queue gains work.
+    queued: Notify,
     /// One `phone.setup` at a time, from its plan through its reload, so each plans on what the
     /// one before it saved.
     setup_turn: tokio::sync::Mutex<()>,
@@ -194,7 +196,15 @@ impl Drop for CallSlot {
 /// needed). Reconnects with backoff; lets go when the setting turns off.
 async fn line(hub: &Arc<Hub>) {
     let mut backoff = crate::sys::backoff::Backoff::new(Duration::from_secs(5), LINE_BACKOFF_MAX);
+    let mut config = hub.jobs.ctx().config.clone();
     loop {
+        if wants_line(&config.borrow_and_update()).is_none() {
+            hub.phone.state().line_error = None;
+            if config.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
         let started = tokio::time::Instant::now();
         let wait = match hold(hub).await {
             Ok(()) => Duration::from_secs(30),
@@ -220,7 +230,6 @@ async fn hold(hub: &Arc<Hub>) -> Result<(), String> {
     let (kat, from, file) = {
         let config = hub.config();
         let Some(settings) = wants_line(&config) else {
-            hub.phone.state().line_error = None;
             return Ok(());
         };
         let phone::Line::KoreaAiTel(kat) = phone::Line::read(settings, &hub.paths.config_file)?
@@ -531,6 +540,7 @@ impl Phone {
                 pending,
                 ..State::default()
             }),
+            queued: Notify::new(),
             setup_turn: tokio::sync::Mutex::new(()),
         })
     }
@@ -611,6 +621,10 @@ impl Phone {
             () = line(&hub) => {}
             () = async {
                 loop {
+                    if hub.phone.state().pending.is_empty() {
+                        hub.phone.queued.notified().await;
+                        continue;
+                    }
                     tokio::time::sleep(TICK).await;
                     Self::tick(&hub).await;
                 }
@@ -1742,6 +1756,9 @@ async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String> {
         s.pending.push(pending);
         s.pending.clone()
     };
+    if list.len() == 1 {
+        hub.phone.queued.notify_one();
+    }
     hub.phone.save(&list);
     let due_at = jiff::Timestamp::from_millisecond(due)
         .ok()

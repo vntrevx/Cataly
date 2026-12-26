@@ -25,7 +25,6 @@ use crate::config::Language;
 use crate::host::dialogs::DialogKind;
 use crate::host::dialogs::Question;
 use crate::host::{Control, Dialog, DialogOpening, Runtime};
-#[cfg(feature = "ops")]
 use crate::jobs::ops::render::{Action as OpsAction, PanelAction};
 use crate::lanes::LaneDialog;
 use crate::log;
@@ -35,7 +34,6 @@ use crate::store::relay::{QueueRow, RelayWrite};
 use crate::sys::secrets;
 
 mod approval;
-#[cfg(feature = "ops")]
 mod models;
 mod panel;
 mod proof;
@@ -1469,7 +1467,6 @@ impl<T: Runtime> Intake<T> {
     /// A press on the ops panel, or a choice in one of its selects: the owner's is answered by the
     /// panel, anyone else's refused. The watched-channel button and picker also refuse a press from
     /// outside `[discord] guild`.
-    #[cfg(feature = "ops")]
     async fn ops_press(&self, press: &Press, action: OpsAction<'_>) {
         let (lang, guild) = {
             let config = self.jobs.ctx().config.borrow();
@@ -1516,16 +1513,22 @@ impl<T: Runtime> Intake<T> {
     /// else's gets an ephemeral refusal; presses while one is being taken are ignored. Presses on
     /// the ops panel go to the panel.
     pub(super) async fn press(self: Arc<Self>, press: Press) {
+        use crate::jobs::ops::work::Action as WorkAction;
+
         // Proof cards have a Stop control even when there is no live ops panel.
-        if let Some(action) = crate::jobs::ops::work::Action::parse(&press.custom_id) {
+        let panel_enabled = || self.jobs.ctx().config.borrow().ops.destination.is_some();
+        if let Some(action) = WorkAction::parse(&press.custom_id)
+            && (matches!(action, WorkAction::Stop { .. }) || panel_enabled())
+        {
             let lang = self.jobs.ctx().config.borrow().hub.language;
             if !press.by_owner(self.application, &self.owners) {
                 return self.refuse(&press, crate::jobs::ops::refusal(lang)).await;
             }
             return self.work_press(&press, action, lang).await;
         }
-        #[cfg(feature = "ops")]
-        if let Some(action) = OpsAction::parse(&press.custom_id, &press.values, &press.inputs) {
+        if let Some(action) = OpsAction::parse(&press.custom_id, &press.values, &press.inputs)
+            && panel_enabled()
+        {
             return self.ops_press(&press, action).await;
         }
         let words = typed::words(self.language);

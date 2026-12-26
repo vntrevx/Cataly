@@ -29,9 +29,8 @@ use serde_json::Value;
 use support::discord::FakeDiscord;
 use support::github::FakeGithub;
 use support::release::{
-    EDITION, SEED, V1, binary_name, bump, command_link, copy_tree, hub_version, installed_hub,
-    release, root, run, sha256, sign_folder, stop_hub, target, text, trust_test_key, variant,
-    with_env,
+    SEED, V1, binary_name, bump, command_link, copy_tree, hub_version, installed_hub, release,
+    root, run, sha256, sign_folder, stop_hub, target, text, trust_test_key, variant, with_env,
 };
 use support::{ADMISSION, BIN, TestHub};
 
@@ -105,7 +104,6 @@ fn status_install(hub: &TestHub) -> (Output, Value) {
 fn install_sh(hub: &TestHub, folder: &Path) -> Output {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh");
     with_env(hub, Path::new("sh"))
-        .env("CATALY_EDITION", EDITION)
         .arg(script)
         .arg(folder)
         .output()
@@ -137,7 +135,6 @@ fn install_sh_refuses_intel_macos_before_staging_or_downloading() {
         let out = with_env(&hub, Path::new("sh"))
             .env("PATH", &path)
             .env("LOG", &log)
-            .env("CATALY_EDITION", EDITION)
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh"))
             .args(source)
             .output()
@@ -1422,7 +1419,6 @@ fn install_sh_picks_the_newest_stable_cataly_release() {
         with_env(&hub, Path::new("sh"))
             .env("PATH", &path)
             .env("CHUNKED", if chunked { "1" } else { "0" })
-            .env("CATALY_EDITION", EDITION)
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh"))
             .args(tag)
             .output()

@@ -4,13 +4,11 @@
 #
 #   sh scripts/dependency-count.sh [ceilings-file]
 #
-# For the default build and the voice release build (`--features voice`) on each release target,
-# it counts the distinct packages (name and version, so two versions of one crate count twice) of
-# the normal-dependency graph, proc macros included: no build-only or dev-only crates. Each
-# target's graph is read by name, whatever the host is, so any machine counts what CI counts. A
-# count must equal its line exactly: one above means a new dependency, one below a ceiling left
-# too high for the next pull request to fill unnoticed. A missing line or a cargo failure fails
-# too. Separately check that default tests do not build the voice stack through dev-dependencies.
+# Count distinct packages by name and version in each target's normal dependency graph,
+# including proc macros but not build-only or dev-only crates. Explicit triples give the same
+# counts on every host. Require exact counts: one above means a new dependency, one below a
+# ceiling left too high for the next pull request to fill unnoticed. A missing line or a Cargo
+# failure also fails the check.
 #
 # Needs cargo and awk; reads only the locked graph (`cargo tree --locked`).
 set -eu
@@ -31,42 +29,33 @@ error() {
 	failed=1
 }
 
-# check <build> <target> <triple> [cargo feature flags...]
 check() {
-	build=$1 target=$2 triple=$3
-	shift 3
-	max=$(awk -v k="$build $target" '$1 " " $2 == k { print $3; exit }' "$ceilings")
+	target=$1 triple=$2
+	max=$(awk -v k="$target" '$1 == k { print $2; exit }' "$ceilings")
 	case $max in
 	'' | *[!0-9]*)
-		error "$ceilings has no count for the $build build on $target"
+		error "$ceilings has no count for $target"
 		return 0
 		;;
 	esac
 	if ! cargo tree --locked --quiet --manifest-path "$root/Cargo.toml" --target "$triple" \
-		-e normal --prefix none "$@" >"$tmp"; then
-		error "cargo tree failed for the $build build on $target"
+		-e normal --prefix none >"$tmp"; then
+		error "cargo tree failed for $target"
 		return 0
 	fi
 	n=$(sed -e 's/ (\*)$//' -e 's/ (proc-macro)//' "$tmp" | grep -v '^$' | sort -u | wc -l | tr -d ' ')
 	if [ "$n" -eq "$max" ]; then
-		echo "dependency-count: the $build build on $target depends on $n packages"
+		echo "dependency-count: Cataly on $target depends on $n packages"
 	elif [ "$n" -gt "$max" ]; then
-		error "the $build build on $target depends on $n packages, $((n - max)) more than its $max. A pull request that adds a dependency sets \"$build $target $n\" in $ceilings and says why the crate is worth it (DESIGN.md 10.2)."
+		error "Cataly on $target depends on $n packages, $((n - max)) more than its $max. A pull request that adds a dependency sets \"$target $n\" in $ceilings and says why the crate is worth it (DESIGN.md 10.2)."
 	else
-		error "the $build build on $target depends on $n packages, $((max - n)) fewer than its $max: set \"$build $target $n\" in $ceilings, so the room is not filled unnoticed later."
+		error "Cataly on $target depends on $n packages, $((max - n)) fewer than its $max: set \"$target $n\" in $ceilings, so the room is not filled unnoticed later."
 	fi
 }
 
 for t in linux-x64:x86_64-unknown-linux-gnu linux-arm64:aarch64-unknown-linux-gnu \
 	darwin-arm64:aarch64-apple-darwin \
 	windows-x64:x86_64-pc-windows-msvc; do
-	check default "${t%%:*}" "${t#*:}"
-	check voice "${t%%:*}" "${t#*:}" --features voice
-	if ! cargo tree --locked --quiet --manifest-path "$root/Cargo.toml" --target "${t#*:}" \
-		-e normal,build,dev --prefix none >"$tmp"; then
-		error "cargo tree failed for default tests on ${t%%:*}"
-	elif grep -E '^(cataly-voice|audiopus|audiopus_sys|str0m|davey) ' "$tmp"; then
-		error "default tests on ${t%%:*} pull in voice dependencies; gate them behind the voice feature"
-	fi
+	check "${t%%:*}" "${t#*:}"
 done
 [ -z "$failed" ]

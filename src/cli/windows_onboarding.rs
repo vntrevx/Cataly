@@ -12,7 +12,6 @@ use super::install::{block_on, register_onboarding_startup, start_onboarding_hub
 use super::setup::prompt::{Choice, Label, Prompt, Title};
 use super::{Failure, exit, out, owner_only, setup};
 use crate::config;
-#[cfg(any(feature = "ops", feature = "voice"))]
 use crate::config::Config;
 use crate::jobs::owner::health::token_path;
 use crate::sys::paths::Paths;
@@ -347,7 +346,6 @@ pub(super) fn login_chat(
     })
 }
 
-#[cfg(feature = "voice")]
 pub(super) fn prepare_codex(input: &setup::Terminal) -> Result<bool, Failure> {
     use crate::host::voice;
 
@@ -435,32 +433,25 @@ async fn finish(paths: &Paths, sign_in: bool, input: &setup::Terminal) -> Result
             }
         }
     }
-    let (kind, destination) = match cfg.discord.home() {
-        None => {
-            return frame(
-                'W',
-                "Cataly is running. No Discord home channel is configured.",
-            );
-        }
-        #[cfg(feature = "ops")]
-        Some(_) => {
-            out::line("Checking that the status panel was posted in Discord…");
-            ('D', check_panel(paths, &cfg).await)
-        }
-        #[cfg(not(feature = "ops"))]
-        Some(home) => (
-            'H',
-            cfg.discord
-                .guild
-                .map(|guild| format!("https://discord.com/channels/{guild}/{home}"))
-                .ok_or("No Discord server is configured."),
-        ),
+    let Some(home) = cfg.discord.home() else {
+        return frame(
+            'W',
+            "Cataly is running. No Discord home channel is configured.",
+        );
+    };
+    let destination = if cfg.ops.destination.is_some() {
+        out::line("Checking that the status panel was posted in Discord…");
+        check_panel(paths, &cfg).await.map(|url| ('D', url))
+    } else {
+        cfg.discord
+            .guild
+            .map(|guild| ('H', format!("https://discord.com/channels/{guild}/{home}")))
+            .ok_or_else(|| "No Discord server is configured.".to_string())
     };
     doctor::completion(paths, &cfg, input).await?;
-    #[cfg(feature = "voice")]
     check_voice(paths, &cfg).await?;
     match destination {
-        Ok(url) => frame(kind, &url),
+        Ok((kind, url)) => frame(kind, &url),
         Err(reason) => frame(
             'W',
             &crate::sys::secrets::mask(&format!("Cataly is running. {reason}")),
@@ -468,7 +459,6 @@ async fn finish(paths: &Paths, sign_in: bool, input: &setup::Terminal) -> Result
     }
 }
 
-#[cfg(feature = "voice")]
 async fn check_voice(paths: &Paths, cfg: &Config) -> Result<(), Failure> {
     use crate::config::voice::VoiceConfig;
     use crate::proto::method;
@@ -530,7 +520,6 @@ async fn check_voice(paths: &Paths, cfg: &Config) -> Result<(), Failure> {
     frame('N', notice)
 }
 
-#[cfg(feature = "ops")]
 async fn check_panel(paths: &Paths, cfg: &Config) -> Result<String, String> {
     use crate::config::Destination;
     use crate::jobs::ops::recovery::find_panel;

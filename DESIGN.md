@@ -390,8 +390,8 @@ known does a question go to the home channel; an approval is then denied.
 
 ### 5.2 Voice is a separate module
 
-Voice (VOICE-01 to VOICE-24) is the `cataly-voice` crate behind a Cargo feature, so a build without it carries
-no audio code (10.1). It reaches the hub only through its `VoiceHost` trait: Discord voice events from the one
+Voice (VOICE-01 to VOICE-24) lives in the `cataly-voice` crate (10.1). It reaches the hub only
+through its `VoiceHost` trait: Discord voice events from the one
 Gateway connection (VOICE-03), delivery to Cataly with receipt proof (VOICE-15), status reads and note posts.
 Its parts: Discord voice connection with DAVE end-to-end encryption, Opus decode/encode, 24 kHz resampling and
 pacing, a realtime model session with delegated tools, a usage ledger with hard caps, and the playback-proof
@@ -890,7 +890,7 @@ privacy (`pub(crate)` at most) rather than by packages.
 | Crate | Contents | Why it is its own crate |
 | --- | --- | --- |
 | `cataly` (one package, `lib` + `bin` targets) | Modules: `cli`, `hub` (start-up, supervision, socket, dispatcher), `proto` (control and bridge messages), `sys` (paths, modes, atomic writes, locks, peer credentials, host readers, signals, sd_notify, stall detector), `log`, `store`, `omp` (rpc-ui client, launch, overlay, probe, session-file reader, usage and lease parsers), `host` (`Runtime` trait, headless, tern, session actors, deliveries, inboxes), `relay` (trait, pipeline, `http`, `text`, `discord`, `telegram`, `slack`), `jobs` (scheduler, events, routing, job kinds), `lanes` (lifecycle, reports, evidence, done checks, oversight, questions, profile) | The product. The `lib` target exists only so integration tests and the contract suite can call modules directly. |
-| `cataly-voice` (optional dependency behind the `voice` feature) | Discord voice connection, DAVE, Opus, resampling and pacing, realtime model over WebSocket and WebRTC, usage ledger, reply playback queue | (1) **Dependency kept out:** libopus (C), the DAVE/MLS stack and the WebRTC stack compile and link only in voice builds. (2) **Feature gate:** a build without voice contains none of it. (3) **Test seam:** the crate defines a small `VoiceHost` trait (delivery to Cataly with receipt, status read, note post, Gateway voice events in); `cataly` implements it, and voice tests run against a fake host and a fake realtime server. Cargo forbids a dependency cycle, so the narrow trait is enforced by construction. |
+| `cataly-voice` | Discord voice connection, DAVE, Opus, resampling and pacing, realtime model over WebSocket and WebRTC, usage ledger, reply playback queue | The crate defines `VoiceHost` (delivery with receipt, status read, note post, Gateway voice events in). `cataly` implements it; tests use a fake host and realtime server. Cargo forbids a dependency cycle, keeping the voice crate independent of hub internals. |
 | `extension/cataly.ts` | The bridge, at most 600 code lines (non-blank, non-comment), with its own tests | Not Rust; OMP loads TypeScript. |
 
 Removed boundaries, and why nothing is lost: `proto`, `sys`, `store`, `omp`, `host`, `relay`, `jobs` and `lanes`
@@ -920,13 +920,13 @@ the Cargo manifest at release time (IR requirement 6).
 
 Policy: few, well-known crates; each recorded in `docs/third-party.md` with licence and source
 (`docs/provenance.md`); `cargo deny` allows only MIT, Apache-2.0, BSD-2/3-Clause, ISC, Zlib, Unicode-3.0, CDLA-Permissive-2.0 and
-public domain (SQLite); no copyleft in the binary. Default features off; each enabled feature is justified.
+public domain (SQLite), with the hpke-rs exception below. Dependency defaults are off; each enabled feature is justified.
 A crate stays only if writing its job in-house would be large or risky; each row says what it saves.
-CI holds the number of packages each build depends on (proc macros included) on each release target to a checked-in
+CI holds the number of packages Cataly depends on (proc macros included) on each release target to a checked-in
 count (`scripts/dependency-ceilings`), changed only in the pull request that changes the dependencies, with its reason. Licences
 checked on crates.io on 2026-11-25.
 
-| Crate (core) | Licence | What it saves |
+| Crate (`cataly`) | Licence | What it saves |
 | --- | --- | --- |
 | tokio | MIT | An async runtime, child-process pipes, Unix sockets, signal handling and worker standard I/O |
 | serde, serde_json | MIT OR Apache-2.0 | Correct JSON for every wire format and the store's JSON columns |
@@ -949,21 +949,18 @@ checked on crates.io on 2026-11-25.
 
 | Crate (`cataly-voice` only) | Licence | What it saves |
 | --- | --- | --- |
-| davey | MIT | Discord's DAVE end-to-end encryption (MLS); brings openmls and RustCrypto, voice builds only |
+| davey | MIT | Discord's DAVE end-to-end encryption (MLS); brings openmls and RustCrypto |
 | audiopus (bundled libopus) | ISC; libopus BSD-3-Clause | The Opus codec |
-| str0m (`rust-crypto` backend, no default features) | MIT OR Apache-2.0 | Sans-I/O WebRTC (ICE, DTLS, SRTP) for the realtime model's WebRTC transport, with no C crypto |
+| str0m (`rust-crypto` backend, no default features) | MIT OR Apache-2.0 | Sans-I/O WebRTC (ICE, DTLS, SRTP) for the realtime model's WebRTC transport |
+| chacha20poly1305 | Apache-2.0 OR MIT | Discord's XChaCha20 transport mode when a voice server offers no AES-256-GCM |
 
-Voice build note: the voice build pulls in three things this table does not name.
-(1) chacha20poly1305 (Apache-2.0 OR MIT) for Discord's XChaCha20 transport mode, the fallback when a voice
-server offers no AES-256-GCM. (2) str0m's DTLS comes from dimpl, which links AWS-LC (aws-lc-rs/aws-lc-sys,
-ISC and Apache-2.0 family), so "no C crypto" does not hold for the WebRTC transport; every licence is on the
-allow list. (3) davey's MLS stack uses the hpke-rs crates, licensed MPL-2.0 (file-level copyleft), used
-unmodified with their source published; `deny.toml` allows MPL-2.0 for the hpke-rs crates alone. All three
-compile only into voice builds.
+str0m's DTLS comes from dimpl, which links AWS-LC (aws-lc-rs/aws-lc-sys, ISC and Apache-2.0 family).
+davey's MLS stack uses the hpke-rs crates, licensed MPL-2.0 (file-level copyleft), used unmodified
+with their source published; `deny.toml` allows MPL-2.0 for the hpke-rs crates alone.
 
 | Crate (dev only) | Licence | What it saves |
 | --- | --- | --- |
-| hyper (server feature) | MIT | Fake HTTP servers in tests; the client is already a core dependency |
+| hyper (server feature) | MIT | Fake HTTP servers in tests; the client is already a dependency of `cataly` |
 
 Removed from the first draft and written in-house instead: **lexopt** (the CLI grammar is "verb, then flags
 whose value is the next word verbatim", COORD-53, about 150 lines), **tracing / tracing-subscriber** (a `log`
@@ -973,7 +970,7 @@ them), **thiserror** (hand-written `Display` for a few error enums), **sha2 / ge
 (too large; the Discord voice protocol pieces are written in
 `cataly-voice` on tokio, ring, davey and audiopus). The hub lock uses `std::fs::File::try_lock` (stable since
 Rust 1.89.0). Cron parsing, the HTML form reader (DISC-OUT req. 60) and sd_notify (`std` Unix datagram) are
-in-house because the specs define them exactly. The core and voice crates share the strict padded base64 codec in
+in-house because the specs define them exactly. `cataly` and `cataly-voice` share the strict padded base64 codec in
 [`src/sys/base64.rs`](src/sys/base64.rs).
 
 OMP extensions from other projects are dependencies of a second kind: Cataly may install one at run time on
@@ -1006,8 +1003,8 @@ OMP version under test, `biome` for lint and format.
 
 | Workflow | Runners | Contents |
 | --- | --- | --- |
-| Pull request | Linux x64 and arm64 | `targets`, `cargo deny`, format, clippy, default tests, bridge checks, minimum OMP 19.1.1 contracts and separate provenance. `macos` adds Apple Silicon, `windows` adds Windows, and `ci:all` adds both (CONTRIBUTING.md). |
-| Push to `main` or `os=release` dispatch | Linux x64 and arm64, macOS arm64 and Windows x64 | Both feature builds, release size and idle memory limits, signed install smoke, minimum and latest stock OMP contracts verified against `SHA256SUMS.txt`. |
+| Pull request | Linux x64 and arm64 | `targets`, `cargo deny`, format, clippy, workspace tests, bridge checks, minimum OMP 19.1.1 contracts and separate provenance. `macos` adds Apple Silicon, `windows` adds Windows, and `ci:all` adds both (CONTRIBUTING.md). |
+| Push to `main` or `os=release` dispatch | Linux x64 and arm64, macOS arm64 and Windows x64 | Workspace checks, release size and idle memory limits, signed install smoke, minimum and latest stock OMP contracts verified against `SHA256SUMS.txt`. |
 | Nightly | all four targets | Minimum/latest stock-OMP contract jobs (IR-38) |
 | After a nightly or dispatched run on `main` (`omp-follow.yml`) | `ubuntu-latest` | Reads the run's latest-OMP contract jobs. A release newer than `TESTED` that passed on all four targets: a pull request raising `TESTED`, its body linking the run. One that failed: the issue "OMP vX.Y.Z breaks the contract suite" with the failing tests, targets, run link and log excerpts. An open pull request or issue is updated, never duplicated (`scripts/omp-follow.sh`) |
 | Release (tag `v*`) | all four targets | Requires passing CI on the tag commit. It never starts CI itself; then the double build and the artifacts `binary-<target>` with their digests. Signing and publication are `scripts/publish.sh` on the owner's machine (section 11.4) |
@@ -1073,12 +1070,11 @@ implementation). Reused modules meet sections 9 and 10.3 and have the same tests
 
 ### 11.1 Single binary
 
-Each edition is one executable per target: `linux-x64`, `linux-arm64`, `darwin-arm64`
-and `windows-x64` (static musl on Linux, native MSVC on Windows). Full includes Discord voice,
-carrier calls and the operations panel. Core omits those features, not chat, approvals, task
-routing or status. Both use the same extension. The signed asset suffix `-core` distinguishes
-Core throughout installation and update, without changing the platform identifier.
-Release assets include the target binaries, `cataly.ts`, `install.sh`, `install.ps1`, the native
+Cataly ships one executable per target: `linux-x64`, `linux-arm64`, `darwin-arm64`
+and `windows-x64` (static musl on Linux, native MSVC on Windows). Every build includes
+Discord voice, carrier calls and the live Discord panel. Installers, updates and platform
+packages use `cataly-<version>-<target>`. Release assets also include the shared extension
+`cataly-<version>.ts`, `install.sh`, `install.ps1`, the native
 Windows setup wizard, `SHA256SUMS` and `SHA256SUMS.sig` (IR-02, plus 11.4). Windows uses stock OMP headless or in Tern, with an optional
 per-user supervisor at sign-in, and runs on GitHub-hosted `windows-latest`.
 
@@ -1127,6 +1123,16 @@ the lock, the silenced version and the service marker; there is no rollback and 
 rest on the registry's own integrity check, not on the release signature (11.4).
 
 ### 11.3 Update check and rollback
+
+- **Updating from 0.3.0.** Both former editions update to the same binary. The 0.3.0 Core
+  updater requests a `-core` filename (11.4) and expects `"edition":"core"` in the staged
+  candidate's `version --json` reply. Only that compatibility probe needs the field. Normal
+  version reports and new installation records omit it. A retained 0.3.0 version remains
+  available for rollback with its original binary. At the first hub start after a switch
+  from Core, preserve the inactive voice, phone and panel settings, including an implicit
+  `cataly-ops` destination. This follows the retained installation, not an update process
+  that may already have exited. A private completion receipt keeps subsequent opt-ins
+  intact. Upgrading from Full leaves the settings as they were.
 
 - Managed Superkit is opt-in. Without an explicit owner choice the gateway neither fetches nor
   loads it. While enabled, the gateway checks stable releases on startup and every ten minutes
@@ -1242,15 +1248,15 @@ rest on the registry's own integrity check, not on the release signature (11.4).
   checks pass on the tag commit, each target builds twice on its native runner and the two binaries must be identical
   (reproducible build: pinned toolchain, `--locked`, remapped paths, `SOURCE_DATE_EPOCH`, one codegen unit).
   The tag gate requires and links one completed `ci` run on that exact commit from a push to `main`
-  or a dispatch: targets, cargo deny, both feature builds, release build, both OMP contract jobs and
+  or a dispatch: targets, cargo deny, workspace build, release build, both OMP contract jobs and
   signed release smoke on Linux x64 and arm64, macOS arm64 and Windows x64. The run must succeed.
   With no matching run, the gate fails before starting
-  the native builds and never invokes CI itself. Each job uploads both binaries and shared
-  notices as `binary-<target>` and records each final SHA-256 as a check-run annotation named
-  `sha256 <asset>`. By default the Apple Silicon job keeps both reproducible binaries without
+  the native builds and never invokes CI itself. Each job uploads one executable and its notices
+  as `binary-<target>` (plus Setup on Windows) and records each executable's final SHA-256 as a
+  check-run annotation named `sha256 <asset>`. By default the Apple Silicon job keeps the binary without
   Apple Developer ID signing or notarization. The release notes disclose this and possible permission
   prompts. If [Apple credentials](CONTRIBUTING.md#releasing) are configured, the job requires a complete
-  set, signs each edition with Developer ID Application, Hardened Runtime and a secure timestamp,
+  set, signs the binary with Developer ID Application, Hardened Runtime and a secure timestamp,
   verifies `dev.cataly.hub` and the Apple team, and requires accepted notarization before hashing.
   The checksum signature, CI gate and reproducibility check apply either way.
 - The release key stays on the owner's machine (`~/.config/cataly-release`); the public key is compiled into
@@ -1274,11 +1280,12 @@ rest on the registry's own integrity check, not on the release signature (11.4).
 - From then on every update is verified by the running, already-trusted binary, so only the very first download
   rests on HTTPS alone.
 - `scripts/release.sh <version> --setup <windows-setup-exe> --add <target>=<binary>` (all four targets) only signs: clean tree, Cargo
-  version, the key pair in `~/.config/cataly-release` matching `install.sh`. Each full binary must have
-  a sibling at `<binary>-core`. Both must match the target format and carry the version, commit,
-  key and edition in the build stamp. Both Linux x64 reports are checked. Notices must be those of the
-  target's triple. It packs the npm packages with `scripts/npm-pack.sh`, writes `SHA256SUMS`, signs it and
-  verifies the signature.
+  version, the key pair in `~/.config/cataly-release` matching `install.sh`. Each binary must match
+  the target format and carry `cataly-build:<version>:<commit>:<key>`. The Linux x64 version
+  report is checked. Notices must be those of the target's triple. It packs the npm packages with
+  `scripts/npm-pack.sh`. Only the final release package adds `cataly-<version>-<target>-core`
+  for the 0.3.0 updater, byte for byte the same as the canonical executable. Both names have
+  the same digest in `SHA256SUMS`, which the script signs and verifies.
 
 ## 12. Owner decisions, resolved conflicts and open assumptions
 

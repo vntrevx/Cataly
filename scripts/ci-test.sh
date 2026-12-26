@@ -1,8 +1,8 @@
 #!/bin/sh
 # The build job's tests (.github/workflows/ci.yml), the checks of
-# `cargo test --locked --no-fail-fast <options>` in less time:
+# `cargo test --locked --no-fail-fast --workspace` in less time:
 #
-#   sh scripts/ci-test.sh [cargo options such as --workspace --features voice]
+#   sh scripts/ci-test.sh
 #
 # One build of every test target, then one `cargo test` with the same options per target (the
 # libraries' unit tests, the binaries', each integration test file, the doc tests). The unit tests
@@ -13,8 +13,7 @@
 # own tests run in parallel as before. What changes is that binaries cargo would start one after
 # another overlap: most of their time is spent waiting on the hubs, workers and fake servers they
 # start. Many tests time those, so overlap costs reliability once the CPUs are busy: one target per
-# CPU at most. The options must not select targets (`--test`, `--lib` and the like); each run adds
-# its own.
+# CPU at most.
 #
 # CATALY_TEST_JOBS sets how many targets run at once; the default is the CPU count. Every target
 # runs even when another failed; the output is each target's log in turn, failing ones last and
@@ -26,14 +25,15 @@ export LC_ALL=C
 
 # These two binaries account for about 40% of the Apple Silicon test time. Cargo
 # runs the selected binaries serially and fails if a named target disappears.
-# The core shard keeps every other target, including newly added ones.
+# The short shard keeps every other target, including newly added ones.
 long_tests="lanes workers"
 case ${CATALY_TEST_SHARD:-} in
 	long)
+		set -- --workspace
 		for name in $long_tests; do set -- "$@" --test "$name"; done
 		exec cargo test --locked --no-fail-fast "$@"
 		;;
-	core) ;;
+	short) ;;
 	"") long_tests="" ;;
 	*) echo "Unknown CATALY_TEST_SHARD: $CATALY_TEST_SHARD" >&2; exit 1 ;;
 esac
@@ -42,7 +42,7 @@ jobs=${CATALY_TEST_JOBS:-$(getconf _NPROCESSORS_ONLN)}
 work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/ci-test.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
-cargo test --locked --no-run --message-format=json-render-diagnostics "$@" > "$work/build.json"
+cargo test --locked --workspace --no-run --message-format=json-render-diagnostics > "$work/build.json"
 # One selector per line: `--lib` (every selected package's library) first, then `--test <name>`
 # per integration test file by source size, largest first, then `--bins` (their binaries) and
 # `--doc` when there is a library.
@@ -69,16 +69,13 @@ jq -r 'select(.reason == "compiler-artifact" and .profile.test) | .target
 echo "$(wc -l < "$work/targets" | tr -d ' ') test targets, $jobs at once after --lib: $(tr '\n' ' ' < "$work/targets")"
 
 # One run: <n> (its line number) and its selector. It writes <n>.log and, when it fails, <n>.failed.
-CATALY_CI_TEST_OPTIONS="$*"
-CATALY_CI_TEST_WORK="$work"
-export CATALY_CI_TEST_OPTIONS CATALY_CI_TEST_WORK
+export CATALY_CI_TEST_WORK="$work"
 # shellcheck disable=SC2016 # the script expands its own variables when it runs
 run='
 	n=$1
 	shift
 	start=$(date +%s)
-	# The options are plain words (see the header), split here on purpose.
-	if cargo test --locked --no-fail-fast $CATALY_CI_TEST_OPTIONS "$@" > "$CATALY_CI_TEST_WORK/$n.log" 2>&1; then
+	if cargo test --locked --no-fail-fast --workspace "$@" > "$CATALY_CI_TEST_WORK/$n.log" 2>&1; then
 		result=ok
 	else
 		result=FAILED
@@ -102,14 +99,14 @@ while read -r target; do
 		failed="$failed$n "
 		continue
 	fi
-	echo "::group::cargo test $* $target"
+	echo "::group::cargo test --workspace $target"
 	cat "$work/$n.log"
 	echo "::endgroup::"
 done < "$work/targets"
 [ -z "$failed" ] && exit 0
 for n in $failed; do
 	target=$(sed -n "${n}p" "$work/targets")
-	echo "::error::cargo test $* $target failed"
+	echo "::error::cargo test --workspace $target failed"
 	cat "$work/$n.log"
 done
 exit 1

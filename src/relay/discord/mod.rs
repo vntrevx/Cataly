@@ -647,7 +647,6 @@ impl Rest {
     }
 
     /// Sends to a caller-verified text channel, without retrying an uncertain POST.
-    #[cfg(feature = "voice")]
     pub(crate) async fn post_prepared_once(
         &self,
         channel: Snowflake,
@@ -1204,7 +1203,6 @@ impl Rest {
     }
 
     /// Pins a message; refused without the permission to pin.
-    #[cfg(feature = "ops")]
     pub(crate) async fn pin(
         &self,
         channel: Snowflake,

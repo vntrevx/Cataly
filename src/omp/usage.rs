@@ -28,7 +28,6 @@ use crate::worker::Place;
 /// `omp usage --json`: 15 s, 1 MiB (DESIGN 9.4).
 const USAGE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum age of a cached panel answer, in milliseconds.
-#[cfg(any(feature = "ops", all(test, unix)))]
 pub(crate) const CACHE_MS: i64 = 5 * 60 * 1_000;
 /// Least time between periodic reads while the hub rests, in milliseconds.
 const RESTING_MS: i64 = 15 * 60 * 1_000;
@@ -241,7 +240,6 @@ impl AccountNames {
     }
 
     /// The name of a reported account; `None` when its provider has one.
-    #[cfg(feature = "ops")]
     pub(crate) fn of_account(&self, a: &Account) -> Option<&str> {
         self.named(&a.provider, a.ordinal)
     }
@@ -802,7 +800,6 @@ fn parse_chat_models(bytes: &[u8]) -> Vec<String> {
 
 /// Configured chat selectors from OMP on the chosen session's host, in its working directory.
 /// A missing or unreadable OMP setting still permits direct input.
-#[cfg(feature = "ops")]
 pub(crate) async fn model_suggestions(omp: &Path, place: &Place, cwd: &Path) -> Vec<String> {
     async fn setting(
         omp: &Path,

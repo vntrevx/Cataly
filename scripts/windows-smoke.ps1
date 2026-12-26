@@ -1,5 +1,6 @@
 # Runtime only: pwsh -NoProfile -File scripts/windows-smoke.ps1 -Binary target/release/cataly.exe
 # Signed local install and silent Setup: pwsh -NoProfile -File scripts/windows-smoke.ps1 -SignedInstall
+# SignedInstall needs the 0.3.0 commit in the local Git history.
 # Add -SetupWizard to click Install instead of the successful silent run.
 # The pinned stock-OMP contract covers the owner-authorized restart and its Discord reply.
 [CmdletBinding(DefaultParameterSetName = 'Runtime')]
@@ -13,10 +14,7 @@ param(
     [Parameter(ParameterSetName = 'Runtime')]
     [string]$Version,
     [Parameter(ParameterSetName = 'Runtime')]
-    [string]$Commit,
-    [Parameter(ParameterSetName = 'Runtime')]
-    [ValidateSet('core', 'full')]
-    [string]$Edition
+    [string]$Commit
 )
 
 $ErrorActionPreference = 'Stop'
@@ -132,13 +130,12 @@ function Invoke-InstallerSmoke([string]$Stage, [string]$Program, [string[]]$Argu
 }
 
 function Invoke-Bootstrap([string]$Stage, [string]$Script, [string]$Assets, [string]$Prefix, [string]$Key,
-        [switch]$RestrictedSession, [switch]$Core) {
+        [switch]$RestrictedSession) {
     $argv = @(
         '-NoProfile', '-NonInteractive', '-File', $Script, '-From', $Assets, '-Prefix', $Prefix, '-NoPath',
         '-SetupProgress'
     )
     $extra = @{}
-    if ($Core) { $argv += @('-Edition', 'core') }
     if ($RestrictedSession) {
         $argv += '-PrepareOmp'
         $extra.CATALY_LAUNCH = 'not-an-owner'
@@ -177,6 +174,42 @@ function Stop-SandboxHub([string]$Runtime, $Hub) {
     }
 }
 
+function Invoke-HubSmoke([string]$Runtime, [string]$ExpectedVersion) {
+    $hub = Start-SandboxProcess $Runtime @('hub')
+    try {
+        $deadline = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            if ($hub.Process.HasExited) { throw "Hub exited early: $($hub.Stderr.GetAwaiter().GetResult())" }
+            $status = Invoke-Cataly @('status', '--json') -Allowed @(0, 1, 2, 3) -Milliseconds 5000
+            if ($status.Code -eq 0) { break }
+            Start-Sleep -Milliseconds 100
+        } while ($deadline.Elapsed.TotalSeconds -lt 15)
+
+        if ($status.Code -ne 0) {
+            throw "Hub did not answer: $($status.Err)`n$($status.Out)"
+        }
+        $live = $status.Out | ConvertFrom-Json
+        if ($live.pid -ne $hub.Process.Id -or $live.version -ne $ExpectedVersion -or $null -ne $live.config_error) {
+            throw "Status did not come from the new, correctly configured hub: $($status.Out)"
+        }
+        $health = Invoke-Cataly @('health', '--json') -Allowed @(0, 1)
+        $checks = $health.Out | ConvertFrom-Json
+        if (-not $checks.checks.Count -or ($health.Code -eq 1 -and $checks.warn -ne $true)) {
+            throw "The hub did not return a valid health report: $($health.Out) $($health.Err)"
+        }
+        Write-Host "Hub $($live.pid) ($ExpectedVersion) answered status and health ($($checks.checks.Count) checks)."
+        Stop-SandboxHub $Runtime $hub
+    } finally {
+        try {
+            if (-not $hub.Process.HasExited) { $hub.Process.Kill($true) }
+            $result = Complete-Process $hub 5000 'hub cleanup'
+            if ($result.Err) { Write-Host $result.Err }
+        } finally {
+            $hub.Process.Dispose()
+        }
+    }
+}
+
 function Find-OpenSsl {
     $command = Get-Command openssl.exe -CommandType Application -ErrorAction SilentlyContinue |
         Select-Object -First 1
@@ -190,21 +223,123 @@ function Find-OpenSsl {
     throw 'OpenSSL 3 with Ed25519 support is required for signed-install smoke.'
 }
 
-function Assert-Version([string]$ExpectedEdition = $Edition) {
+function Assert-Version {
     $report = (Invoke-Cataly @('version', '--json')).Out | ConvertFrom-Json
     if ($report.target -ne 'windows-x64' -or $report.version -ne $Version -or
-            ($ExpectedEdition -and $report.edition -cne $ExpectedEdition) -or ($Commit -and $report.commit -ne $Commit)) {
-        throw "Wrong version, edition, target or commit from $Binary`: $($report | ConvertTo-Json -Compress)"
+            ($Commit -and $report.commit -ne $Commit) -or 'edition' -in $report.PSObject.Properties.Name) {
+        throw "Unexpected version report from $Binary`: $($report | ConvertTo-Json -Compress)"
     }
     Write-Host "$Binary reports $($report.version) ($($report.target), $($report.commit))"
 }
 
-$hub = $null
+function Build-SmokeBinary([string]$Source, [string]$Revision, [string[]]$Options = @()) {
+    $oldKey = $env:CATALY_RELEASE_KEY
+    $oldCommit = $env:CATALY_COMMIT
+    try {
+        $env:CATALY_RELEASE_KEY = $testKey
+        $env:CATALY_COMMIT = $Revision
+        & cargo build --locked --release --bin cataly @Options --manifest-path (Join-Path $Source 'Cargo.toml') `
+            --target x86_64-pc-windows-msvc --target-dir $target `
+            --config "target.x86_64-pc-windows-msvc.rustflags=['-Ctarget-feature=+crt-static']"
+        if ($LASTEXITCODE -ne 0) { throw "Signed Windows release build failed for $Revision." }
+    } finally {
+        $env:CATALY_RELEASE_KEY = $oldKey
+        $env:CATALY_COMMIT = $oldCommit
+    }
+}
+
+function Write-Bridge([string]$Path) {
+    $extension = (Invoke-Cataly @('extension')).Out
+    if ([string]::IsNullOrWhiteSpace($extension)) { throw 'Cataly produced no extension.' }
+    [IO.File]::WriteAllText($Path, $extension, $utf8)
+}
+
+function New-ManifestSignature([string]$Directory, [string[]]$Names) {
+    $lines = foreach ($name in $Names) {
+        $hash = (Get-FileHash -LiteralPath (Join-Path $Directory $name) -Algorithm SHA256).Hash
+        "$($hash.ToLowerInvariant())  $name`n"
+    }
+    $sums = Join-Path $Directory 'SHA256SUMS'
+    $rawSignature = Join-Path $scratch 'sig.bin'
+    [IO.File]::WriteAllText($sums, ($lines -join ''), $utf8)
+    & $openssl pkeyutl -sign -rawin -inkey $pem -in $sums -out $rawSignature
+    if ($LASTEXITCODE -ne 0) { throw 'Could not sign SHA256SUMS.' }
+    $sig = [IO.File]::ReadAllBytes($rawSignature)
+    if ($sig.Length -ne 64) { throw 'Expected a 64-byte signature.' }
+    return ,$sig
+}
+
+function Invoke-CoreUpgrade([string]$Prefix) {
+    $revision = '8004a1292fe272c5529041147cd19cfb2c83cc3e'
+    $source = Join-Path $scratch 'v0.3.0'
+    $archive = "$source.zip"
+    & git archive --format=zip --output $archive $revision
+    if ($LASTEXITCODE -ne 0) { throw "Could not archive frozen 0.3.0 source at $revision." }
+    [IO.Compression.ZipFile]::ExtractToDirectory($archive, $source)
+
+    # Reuse the candidate's compiled dependencies. Only the pinned historical source has editions.
+    Build-SmokeBinary $source $revision -Options @('--no-default-features')
+    $Binary = $buildOutput
+    $coreHash = (Get-FileHash -LiteralPath $Binary).Hash
+    $oldAssets = Join-Path $scratch '0.3.0 assets'
+    New-PrivateDirectory $oldAssets
+    $name = 'cataly-0.3.0-windows-x64-core'
+    Copy-Item -LiteralPath $Binary -Destination (Join-Path $oldAssets $name)
+    Write-Bridge (Join-Path $oldAssets 'cataly-0.3.0.ts')
+    $sig = New-ManifestSignature $oldAssets @($name, 'cataly-0.3.0.ts')
+    [IO.File]::WriteAllText((Join-Path $oldAssets 'SHA256SUMS.sig'), [Convert]::ToHexString($sig).ToLowerInvariant(), $utf8)
+
+    # Setup embeds a fixed disposable prefix. Set aside the fresh-install fixture and its bridge.
+    Move-Item -LiteralPath $Prefix -Destination (Join-Path $scratch 'fresh setup program')
+    $isolated.PI_CODING_AGENT_DIR = Join-Path $scratch '0.3.0 omp'
+    New-PrivateDirectory $isolated.PI_CODING_AGENT_DIR
+    (Invoke-Cataly @('install', '--from', $oldAssets, '--prefix', $Prefix, '--no-path')).Out | Write-Host
+    $Binary = Join-Path $Prefix 'bin/cataly.exe'
+    $core = Join-Path $Prefix 'versions/0.3.0/cataly.exe'
+    $candidate = Join-Path $Prefix "versions/$Version/cataly.exe"
+    function Assert-Core {
+        $report = (Invoke-Cataly @('version', '--json')).Out | ConvertFrom-Json
+        if ($report.version -cne '0.3.0' -or $report.edition -cne 'core' -or $report.commit -cne $revision -or
+                $report.target -cne 'windows-x64' -or (Get-FileHash -LiteralPath $core).Hash -cne $coreHash) {
+            throw "Expected the original 0.3.0 Core executable: $($report | ConvertTo-Json -Compress)"
+        }
+    }
+    Assert-Core
+    Invoke-HubSmoke $core '0.3.0'
+    $upgrade = Invoke-Setup 'Setup upgrades the frozen 0.3.0 Core installation' $setup $testKey
+    if ($upgrade.Code -ne 0) { throw "Setup upgrade failed: $($upgrade.Err)`n$($upgrade.Out)" }
+    Assert-Version
+    Invoke-HubSmoke $candidate $Version
+
+    # With no delete sharing, the old updater cannot replace this file. It must recognize
+    # the image retained by Setup and reuse it through the real installed command.
+    $held = [IO.File]::Open($candidate, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        (Invoke-Cataly @('rollback', '--expect', '0.3.0', '--prefix', $Prefix)).Out | Write-Host
+        Assert-Core
+        Invoke-HubSmoke $core '0.3.0'
+        (Invoke-Cataly @('update', '--from', $assets, '--prefix', $Prefix)).Out | Write-Host
+        Assert-Version
+        (Invoke-Cataly @('status', '--install', '--prefix', $Prefix)).Out | Write-Host
+    } finally {
+        $held.Dispose()
+    }
+    Invoke-HubSmoke $candidate $Version
+}
+
 $runtime = $Binary
 $target = $null
 try {
     New-PrivateDirectory $scratch
     foreach ($dir in ($isolated.Values | Sort-Object -Unique)) { New-PrivateDirectory $dir }
+    $config = Join-Path $isolated.XDG_CONFIG_HOME 'cataly/config.toml'
+    $configDir = Split-Path -Parent $config
+    New-PrivateDirectory $configDir
+    [IO.File]::WriteAllText($config, "[update]`ncheck = false`n", $utf8)
+    # Match the runtime's owner check even when elevated Windows tokens default to group ownership.
+    $fileAcl = [Security.AccessControl.FileSecurity]::new()
+    $fileAcl.SetSecurityDescriptorSddlForm("O:${sid}D:P(A;;FA;;;$sid)")
+    Set-Acl -LiteralPath $config -AclObject $fileAcl
     Push-Location $root
     try {
         if (-not $Version) {
@@ -228,35 +363,40 @@ try {
             $key = [IO.File]::ReadAllBytes($der)
             if ($key.Length -ne 44) { throw 'Unexpected Ed25519 public key length.' }
             $testKey = [Convert]::ToHexString($key, 12, 32).ToLowerInvariant()
-            $oldKey = $env:CATALY_RELEASE_KEY
-            $oldCommit = $env:CATALY_COMMIT
-            $Edition = 'full'
+            $source = $root
+            if ($Version -eq '0.3.0') {
+                # Before the release bump, build the working sources with a strictly newer
+                # package version. Keep both the checkout and its lockfile untouched.
+                $Version = '0.3.1'
+                $source = Join-Path $scratch 'candidate'
+                New-PrivateDirectory $source
+                Copy-Item -LiteralPath 'Cargo.toml', 'Cargo.lock', 'build.rs', 'src', 'crates', 'assets' `
+                    -Destination $source -Recurse
+                $bridgeSource = Join-Path $source 'extension'
+                New-PrivateDirectory $bridgeSource
+                Copy-Item -LiteralPath 'extension/cataly.ts', 'extension/worker-memory.ts' -Destination $bridgeSource
+                $package = '(?m)^(name = "cataly"\r?\nversion = ")0\.3\.0"(?=\r?$)'
+                foreach ($file in @('Cargo.toml', 'Cargo.lock')) {
+                    $path = Join-Path $source $file
+                    $text = [IO.File]::ReadAllText($path) -creplace $package, ('${1}' + $Version + '"')
+                    [IO.File]::WriteAllText($path, $text, $utf8)
+                }
+            }
             $assets = Join-Path $scratch 'assets'
             [void][IO.Directory]::CreateDirectory($assets)
             $assetName = "cataly-$Version-windows-x64"
-            try {
-                $env:CATALY_RELEASE_KEY = $testKey
-                $env:CATALY_COMMIT = $Commit
-                # Opus's MSBuild tracker appends deep paths. Keep its build root short, while
-                # the separate runtime fixture below still tests directories with spaces.
-                $target = Join-Path $root ('target/ws-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
-                $Binary = Join-Path $target 'x86_64-pc-windows-msvc/release/cataly.exe'
-                foreach ($name in "$assetName-core", $assetName) {
-                    $features = if ($name -eq $assetName) { @('--features', 'voice') } else { '--no-default-features' }
-                    & cargo build --locked --release $features --target x86_64-pc-windows-msvc --target-dir $target `
-                        --config "target.x86_64-pc-windows-msvc.rustflags=['-Ctarget-feature=+crt-static']"
-                    if ($LASTEXITCODE -ne 0) { throw "Signed Windows release build failed for $name." }
-                    Copy-Item -LiteralPath $Binary -Destination (Join-Path $assets $name)
-                }
-            } finally {
-                $env:CATALY_RELEASE_KEY = $oldKey
-                $env:CATALY_COMMIT = $oldCommit
-            }
+            # Opus's MSBuild tracker appends deep paths. Keep its build root short, while
+            # the separate runtime fixture below still tests directories with spaces.
+            $target = Join-Path $root ('target/ws-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+            $buildOutput = Join-Path $target 'x86_64-pc-windows-msvc/release/cataly.exe'
+            Build-SmokeBinary $source $Commit
+            $Binary = $buildOutput
             Assert-Version
+            Copy-Item -LiteralPath $Binary -Destination (Join-Path $assets $assetName)
+            # Match release.sh: one image, both signed download names.
+            [void](New-Item -ItemType HardLink -Path (Join-Path $assets "$assetName-core") -Target (Join-Path $assets $assetName))
             $extensionName = "cataly-$Version.ts"
-            $extension = (Invoke-Cataly @('extension')).Out
-            if ([string]::IsNullOrWhiteSpace($extension)) { throw 'Cataly produced no extension.' }
-            [IO.File]::WriteAllText((Join-Path $assets $extensionName), $extension, $utf8)
+            Write-Bridge (Join-Path $assets $extensionName)
             $bootstrap = Join-Path $scratch 'install.ps1'
             $bootstrapText = [IO.File]::ReadAllText((Join-Path $root 'install.ps1'))
             $trustLine = [regex]::Matches($bootstrapText, '(?m)^\$ReleaseKey = ''[0-9a-f]{64}''(?=\r?$)')
@@ -269,24 +409,12 @@ try {
             $setupPrefix = Join-Path $scratch 'setup program'
             $setup = & (Join-Path $PSScriptRoot 'build-windows-setup.ps1') -Tag "v$Version" `
                 -OutputDirectory $scratch -FixtureBootstrap $bootstrap -FixtureAssets $assets -FixturePrefix $setupPrefix
-            & (Join-Path $PSScriptRoot 'check-windows-runtime.ps1') $setup @(
-                (Join-Path $assets $assetName), (Join-Path $assets "$assetName-core")
-            )
+            & (Join-Path $PSScriptRoot 'check-windows-runtime.ps1') $setup (Join-Path $assets $assetName)
             $setupName = 'cataly-windows-x64-setup.exe'
             $manager = Join-Path $assets $setupName
             Copy-Item -LiteralPath $setup -Destination $manager
-            $lines = foreach ($name in @($assetName, "$assetName-core", $extensionName, $setupName)) {
-                $hash = (Get-FileHash -LiteralPath (Join-Path $assets $name) -Algorithm SHA256).Hash
-                "$($hash.ToLowerInvariant())  $name`n"
-            }
-            $sums = Join-Path $assets 'SHA256SUMS'
             $signature = Join-Path $assets 'SHA256SUMS.sig'
-            $rawSignature = Join-Path $scratch 'sig.bin'
-            [IO.File]::WriteAllText($sums, ($lines -join ''), $utf8)
-            & $openssl pkeyutl -sign -rawin -inkey $pem -in $sums -out $rawSignature
-            if ($LASTEXITCODE -ne 0) { throw 'Could not sign SHA256SUMS.' }
-            $sig = [IO.File]::ReadAllBytes($rawSignature)
-            if ($sig.Length -ne 64) { throw 'Expected a 64-byte signature.' }
+            $sig = New-ManifestSignature $assets @($assetName, "$assetName-core", $extensionName, $setupName)
             $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
             $missing = Invoke-Bootstrap 'bootstrap rejects a missing signature' $bootstrap $assets $program $testKey
             if ($missing.Code -eq 0 -or ($missing.Out + $missing.Err) -notmatch 'SHA256SUMS\.sig' -or
@@ -354,18 +482,12 @@ try {
                     throw "Signed Setup failed: $($goodSetup.Err)`n$($goodSetup.Out)"
                 }
                 Assert-Version
-                $isolated.PI_CODING_AGENT_DIR = Join-Path $scratch 'core omp'
-                New-PrivateDirectory $isolated.PI_CODING_AGENT_DIR
-                # Reuse the fixture's fixed prefix for a separate Core installation.
-                Move-Item -LiteralPath $setupPrefix -Destination (Join-Path $scratch 'full setup program')
-                $core = Invoke-Bootstrap 'bootstrap installs signed core' $bootstrap $assets $setupPrefix $testKey -Core
-                if ($core.Code -ne 0) { throw "Core bootstrap failed: $($core.Err)`n$($core.Out)" }
-                Assert-Version 'core'
-                $keep = Invoke-Setup 'Setup preserves Core without an override' $setup $testKey
-                if ($keep.Code -ne 0) { throw "Core Setup failed: $($keep.Err)`n$($keep.Out)" }
-                Assert-Version 'core'
+                $again = Invoke-Setup 'Setup updates an existing installation' $setup $testKey
+                if ($again.Code -ne 0) { throw "Setup update failed: $($again.Err)`n$($again.Out)" }
+                Assert-Version
                 (Invoke-Cataly @('update', '--from', $assets, '--prefix', $setupPrefix)).Out | Write-Host
-                Assert-Version 'core'
+                Assert-Version
+                Invoke-CoreUpgrade $setupPrefix
             } finally {
                 $isolated.PI_CODING_AGENT_DIR = $oldOmp
                 if ([Environment]::GetEnvironmentVariable('Path', 'User') -cne $userPath) {
@@ -383,47 +505,8 @@ try {
     }
 
     Assert-Version
-    $config = Join-Path $isolated.XDG_CONFIG_HOME 'cataly/config.toml'
-    $configDir = Split-Path -Parent $config
-    New-PrivateDirectory $configDir
-    [IO.File]::WriteAllText($config, "[update]`ncheck = false`n", $utf8)
-    # Match the runtime's owner check even when elevated Windows tokens default to group ownership.
-    $fileAcl = [Security.AccessControl.FileSecurity]::new()
-    $fileAcl.SetSecurityDescriptorSddlForm("O:${sid}D:P(A;;FA;;;$sid)")
-    Set-Acl -LiteralPath $config -AclObject $fileAcl
-    $hub = Start-SandboxProcess $runtime @('hub')
-    $deadline = [Diagnostics.Stopwatch]::StartNew()
-    do {
-        if ($hub.Process.HasExited) { throw "Hub exited early: $($hub.Stderr.GetAwaiter().GetResult())" }
-        $status = Invoke-Cataly @('status', '--json') -Allowed @(0, 1, 2, 3) -Milliseconds 5000
-        if ($status.Code -eq 0) { break }
-        Start-Sleep -Milliseconds 100
-    } while ($deadline.Elapsed.TotalSeconds -lt 15)
-
-    if ($status.Code -ne 0) {
-        throw "Hub did not answer: $($status.Err)`n$($status.Out)"
-    }
-    $live = $status.Out | ConvertFrom-Json
-    if ($live.pid -ne $hub.Process.Id -or $live.version -ne $Version -or $null -ne $live.config_error) {
-        throw "Status did not come from the new, correctly configured hub: $($status.Out)"
-    }
-    $health = Invoke-Cataly @('health', '--json') -Allowed @(0, 1)
-    $checks = $health.Out | ConvertFrom-Json
-    if (-not $checks.checks.Count -or ($health.Code -eq 1 -and $checks.warn -ne $true)) {
-        throw "The hub did not return a valid health report: $($health.Out) $($health.Err)"
-    }
-    Write-Host "Hub $($live.pid) answered status and health ($($checks.checks.Count) checks)."
-    Stop-SandboxHub $runtime $hub
+    Invoke-HubSmoke $runtime $Version
 } finally {
-    if ($hub) {
-        try {
-            if (-not $hub.Process.HasExited) { $hub.Process.Kill($true) }
-            $result = Complete-Process $hub 5000 'hub cleanup'
-            if ($result.Err) { Write-Host $result.Err }
-        } finally {
-            $hub.Process.Dispose()
-        }
-    }
     if ($target -and (Test-Path -LiteralPath $target)) {
         Remove-Item -LiteralPath $target -Recurse -Force
     }

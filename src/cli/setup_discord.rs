@@ -54,15 +54,12 @@ const PERMISSIONS: u64 = (1 << 4)
     | EMBED_LINKS
     | ATTACH_FILES
     | (1 << 16)
-    | if cfg!(feature = "voice") {
-        CONNECT | SPEAK
-    } else {
-        0
-    }
+    | CONNECT
+    | SPEAK
     | (1 << 34)
     | (1 << 35)
     | (1 << 38)
-    | if cfg!(feature = "ops") { 1 << 51 } else { 0 };
+    | (1 << 51);
 const ADMINISTRATOR: u64 = 1 << 3;
 const VIEW_CHANNEL: u64 = 1 << 10;
 const EMBED_LINKS: u64 = 1 << 14;
@@ -423,7 +420,6 @@ impl Flow<'_> {
             self.say(&format!(
                 "Add the bot to your server: open {link}, pick the server, then Authorize."
             ));
-            #[cfg(feature = "ops")]
             self.say(
                 "The link asks for Pin Messages so the ops panel can pin its message; without it the panel still works, unpinned.",
             );
@@ -1049,10 +1045,8 @@ impl Discord {
     ) -> Result<Snowflake, String> {
         let topic = if name == LEAD {
             "Talk with Cataly here."
-        } else if cfg!(feature = "ops") {
-            "Cataly's status panel and alerts."
         } else {
-            "Cataly's job notices."
+            "Cataly's status panel and alerts."
         };
         match self
             .rest
@@ -1729,11 +1723,8 @@ mod tests {
 
     #[test]
     fn invite_permissions_are_the_ones_cataly_uses() {
-        assert_eq!(
-            PERMISSIONS & (CONNECT | SPEAK) != 0,
-            cfg!(feature = "voice")
-        );
-        assert_eq!(PERMISSIONS & (1 << 51) != 0, cfg!(feature = "ops"));
+        assert_eq!(PERMISSIONS & (CONNECT | SPEAK), CONNECT | SPEAK);
+        assert_ne!(PERMISSIONS & (1 << 51), 0);
         assert_eq!(
             PERMISSIONS & (EMBED_LINKS | ATTACH_FILES),
             EMBED_LINKS | ATTACH_FILES

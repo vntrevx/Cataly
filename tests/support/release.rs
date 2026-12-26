@@ -11,12 +11,9 @@ use super::{TestHub, path_without_omp};
 
 pub const SEED: [u8; 32] = [9; 32];
 pub const V1: &str = env!("CARGO_PKG_VERSION");
-pub const CORE: bool = !cfg!(any(feature = "voice", feature = "ops", feature = "phone"));
-pub const EDITION: &str = if CORE { "core" } else { "full" };
 
 pub fn binary_name(version: &str) -> String {
-    let suffix = if CORE { "-core" } else { "" };
-    format!("cataly-{version}-{}{suffix}", target())
+    format!("cataly-{version}-{}", target())
 }
 
 pub fn target() -> &'static str {
@@ -109,10 +106,7 @@ pub fn variant(version: &str, broken: bool) -> PathBuf {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
     let out_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("install-variants");
     std::fs::create_dir_all(&out_dir).unwrap();
-    let name = format!(
-        "cataly-{version}-{EDITION}{}",
-        if broken { "-broken" } else { "" }
-    );
+    let name = format!("cataly-{version}{}", if broken { "-broken" } else { "" });
     let lock = std::fs::File::create(out_dir.join(".lock")).unwrap();
     lock.lock().unwrap();
     let copy = out_dir.join(format!("src-{name}"));
@@ -148,7 +142,6 @@ pub fn variant(version: &str, broken: bool) -> PathBuf {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let built = Command::new(cargo)
         .args(["build", "--offline", "--bin", "cataly"])
-        .args(CORE.then_some("--no-default-features"))
         .current_dir(&copy)
         .env("CARGO_TARGET_DIR", out_dir.join("target"))
         // Without debug info a debug build stays under the 128 MiB binary bound (IR req. 9).

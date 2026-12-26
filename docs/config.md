@@ -183,8 +183,8 @@ asks only what Discord forces, then fills in defaults without asking:
    Portal, your application, **Bot**, **Privileged Gateway Intents**, **Message Content Intent**.
 3. **Invite link**: setup asks the bot to manage channels and threads, view and send messages,
    read message history, add reactions, embed links, attach files and create public threads.
-   Voice builds also request Connect and Speak. Builds with the live ops panel ask for Pin
-   Messages; the panel works unpinned if the permission is refused. Setup
+   It also requests Connect and Speak for voice and Pin Messages for the live ops panel.
+   The panel works unpinned if that permission is refused. Setup
    reads the bot's servers every 3 s until it joins (10 minutes at a terminal; `--wait 5m` in a
    script, none by default). With several servers it asks which (`--guild <id>`).
 
@@ -976,8 +976,8 @@ facts = true
 `[voice]` is the Discord voice assistant. It is off unless `enabled = true`; while off, its other
 keys are not read, but a key that is not in the table below is an error at load time either way.
 When enabled, a missing or invalid setting turns voice off and names the
-field, but the rest of the configuration still applies. A build without the `voice` feature refuses
-`enabled = true` the same way. Voice also needs `[discord] guild` and `[discord] owner`.
+field, but the rest of the configuration still applies. Voice also needs `[discord] guild`
+and `[discord] owner`.
 
 For `openai` and `gemini`, the bot joins `voice_channel` when you join it and leaves when you leave.
 At hub start, after an update, or after you ask Cataly to restart voice, it joins only if the Gateway
@@ -1154,8 +1154,6 @@ No longer used: `[transcribe]` and the `cataly transcribe` command are removed. 
 accepted and ignored, `cataly config check` warns once, and it can be deleted.
 
 ## `[phone]`
-
-Core leaves carrier calls inactive and does not use the saved credentials.
 
 `[phone]` lets Cataly phone you through Twilio or 한국AI통신 and OpenAI's GPT-Live when a blocking question goes
 unanswered. It is off unless `enabled = true`. The guide is [phone.md](phone.md); the usual way to
@@ -1465,6 +1463,14 @@ call defers installation to the next daily check. If an update switches back or 
 attention, that version is not retried automatically. The same applies after a downgrade.
 You can still request an update manually. Remove `auto` before
 rolling back to 0.2.30 or earlier, which rejects it as an unknown setting.
+
+**Updating from 0.3.0 Core.** On the first start after the update, the hub keeps voice,
+phone and the live panel off. It changes saved `enabled = true` settings for voice and
+phone to `false` and sets `[ops] destination = ""` if the panel would start, including
+when a `cataly-ops` Discord destination already exists. Other settings and credentials
+stay in place. You can turn these features on afterward. This applies to manual and
+automatic updates alike. Updating from Full leaves your settings as they were.
+
 After the hub first runs a different version than its previous run, it says once that it was
 updated (or rolled back) and which sessions it resumed; an ordinary restart says nothing. Both go
 out like any job post (no mentions) and are not sent to Cataly as work. Without `destinations`
@@ -1553,8 +1559,6 @@ check = true
 ---
 
 ## `[ops]`
-
-In Core there is no live panel. A job routed to this destination posts an ordinary notice.
 
 The ops room, `#cataly-ops` after setup: one status panel and the few alerts worth a ping, kept
 apart from your talks with Cataly. Events a job routes to this destination are not posted as

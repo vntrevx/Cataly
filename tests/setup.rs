@@ -167,6 +167,8 @@ fn item<'a>(report: &'a Value, name: &str) -> &'a Value {
 
 fn invite_permissions(output: &str) -> bool {
     const VOICE: u64 = (1 << 20) | (1 << 21);
+    const PIN_MESSAGES: u64 = 1 << 51;
+    const REQUIRED: u64 = VOICE | PIN_MESSAGES;
     let Some((_, query)) = output.split_once("permissions=") else {
         return false;
     };
@@ -176,8 +178,7 @@ fn invite_permissions(output: &str) -> bool {
         .unwrap()
         .parse()
         .unwrap();
-    bits & VOICE == if cfg!(feature = "voice") { VOICE } else { 0 }
-        && (bits & (1 << 51) != 0) == cfg!(feature = "ops")
+    bits & REQUIRED == REQUIRED
 }
 
 #[test]
@@ -196,7 +197,6 @@ fn first_run_at_a_terminal_then_a_second_run_changes_nothing() {
                 None
             }),
         ),
-        #[cfg(feature = "voice")]
         ("Discord voice:", Box::new(|| Some("\n".into()))),
         (
             "Apply these changes? [Y/n]",
@@ -1084,7 +1084,6 @@ fn run_with(hub: &TestHub, base: &[String], more: &[&str]) -> (bool, Value, Stri
     json_run(hub, &args)
 }
 
-#[cfg(feature = "voice")]
 /// Saves the voice key where setup looks for it, owner-only.
 fn voice_key(hub: &TestHub) -> PathBuf {
     let secrets = config_dir(hub).join("secrets");
@@ -1095,7 +1094,6 @@ fn voice_key(hub: &TestHub) -> PathBuf {
     key
 }
 
-#[cfg(feature = "voice")]
 fn config_warnings(hub: &TestHub) -> Value {
     let check = hub.cli(&["config", "check", "--json"]);
     assert!(check.status.success(), "{check:?}");
@@ -1104,7 +1102,6 @@ fn config_warnings(hub: &TestHub) -> Value {
     report["warnings"].clone()
 }
 
-#[cfg(feature = "voice")]
 #[test]
 fn terminal_voice_keeps_a_ready_key_idle_and_respects_explicit_flags() {
     let (hub, fake) = sandbox(false);
@@ -1141,7 +1138,6 @@ fn terminal_voice_keeps_a_ready_key_idle_and_respects_explicit_flags() {
     assert!(read(&hub.config_path()).contains("[voice]"));
 }
 
-#[cfg(feature = "voice")]
 #[test]
 fn terminal_voice_api_key_and_channel_wait_for_confirmation() {
     const KEY: &str = "private-test-voice-key";
@@ -1194,7 +1190,6 @@ fn terminal_voice_api_key_and_channel_wait_for_confirmation() {
     }
 }
 
-#[cfg(feature = "voice")]
 #[test]
 fn terminal_voice_codex_defaults_to_manual_without_a_key_or_usd_cap() {
     let (hub, fake) = sandbox(false);
@@ -1235,7 +1230,6 @@ fn terminal_voice_codex_defaults_to_manual_without_a_key_or_usd_cap() {
     assert_eq!(config_warnings(&hub), json!([]));
 }
 
-#[cfg(feature = "voice")]
 #[test]
 fn voice_auto_join_requires_codex_and_tracks_the_saved_provider() {
     let (hub, fake) = sandbox(false);
@@ -1304,7 +1298,6 @@ fn voice_auto_join_requires_codex_and_tracks_the_saved_provider() {
     assert_eq!(config_warnings(&hub), json!([]));
 }
 
-#[cfg(feature = "voice")]
 #[test]
 fn first_discord_setup_enables_voice_only_when_the_key_is_ready() {
     let (hub, fake) = sandbox(false);
@@ -1376,7 +1369,6 @@ fn first_discord_setup_enables_voice_only_when_the_key_is_ready() {
     assert_eq!(again["action"], "keep", "{again}");
 }
 
-#[cfg(feature = "voice")]
 #[test]
 fn first_discord_setup_with_tuning_and_no_default_key_finishes_text_setup() {
     let (hub, fake) = sandbox(false);
@@ -1463,7 +1455,6 @@ fn first_discord_setup_with_tuning_and_no_default_key_finishes_text_setup() {
     assert!(stderr.contains("voice is off; add --voice on"), "{stderr}");
 }
 
-#[cfg(feature = "voice")]
 #[test]
 fn first_discord_setup_keeps_an_explicit_voice_opt_out() {
     let (hub, fake) = sandbox(false);
@@ -1480,7 +1471,6 @@ fn first_discord_setup_keeps_an_explicit_voice_opt_out() {
     assert!(!creates(&fake).iter().any(|name| name == "Cataly"));
 }
 
-#[cfg(feature = "voice")]
 #[test]
 fn voice_on_keeps_the_keys_already_set() {
     let (hub, fake) = sandbox(false);
@@ -1529,7 +1519,6 @@ fn voice_on_keeps_the_keys_already_set() {
 /// `--voice on` after the ops panel's channel picker rewrote `[discord]` through the same writer
 /// (another watched channel as home): setup keeps the picked lines, takes the call's text channel
 /// from the home the picker chose and writes the file owner-only.
-#[cfg(feature = "voice")]
 #[test]
 fn voice_on_follows_the_home_the_channel_picker_wrote() {
     let (hub, fake) = sandbox(false);
@@ -1564,7 +1553,6 @@ fn voice_on_follows_the_home_the_channel_picker_wrote() {
 
 /// `--voice-provider gemini` fills in Gemini's starting values; naming `openai` later moves the
 /// models, voice and prices back and drops what only Gemini takes, keeping the caps.
-#[cfg(feature = "voice")]
 #[test]
 fn voice_provider_gemini_and_back() {
     let (hub, fake) = sandbox(false);
@@ -1674,7 +1662,6 @@ fn voice_off_keeps_the_other_keys() {
     assert_eq!(creates(&fake), ["cataly-ops", "cataly-work"]);
 }
 
-#[cfg(feature = "voice")]
 #[test]
 fn voice_on_stops_when_the_bot_cannot_join() {
     let (hub, fake) = sandbox(false);
@@ -1715,7 +1702,6 @@ fn voice_on_stops_when_the_bot_cannot_join() {
 
 /// A first Discord setup turns voice on by itself only when it can: a key file open to others or a
 /// voice channel the bot may not join is shown, and the text setup still applies.
-#[cfg(feature = "voice")]
 #[test]
 fn first_discord_setup_goes_on_without_voice_when_voice_cannot_start() {
     for loose_key in [true, false] {

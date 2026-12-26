@@ -147,10 +147,8 @@ pub(crate) async fn install(hub: &Arc<Hub>, input: &Value) -> Result<String, Str
 /// message, at once, since no reply is owed. An update that ends while this hub still runs (held
 /// by a busy lane, a failure) is told to the owner through the configured update route.
 pub(crate) fn auto(hub: &Arc<Hub>, latest: &str) -> Result<(), String> {
-    #[cfg(feature = "voice")]
-    if hub.voice.wind_down().is_some() {
-        return Err("busy: a voice call is under way".into());
-    }
+    // Probe only. A visit during download takes priority at the final stop check.
+    drop(hub.voice.calls().try_stop()?);
     let plan = claim(hub, format!("an automatic update to {latest}"), true)?;
     // Pin the checked release. A second "latest" lookup could select a rolled-back version.
     let tag = format!("v{latest}");

@@ -40,7 +40,6 @@ const SWEEP: Duration = Duration::from_secs(30);
 /// time, so that a restart does not check every worker at once.
 const CHECK_FIRST: Duration = Duration::from_secs(30);
 /// A check the owner asks for is not repeated within this time of the last one.
-#[cfg(feature = "ops")]
 const CHECK_FRESH_MS: i64 = 30_000;
 /// `status` answers within this time.
 const STATUS: Duration = Duration::from_secs(5);
@@ -1767,7 +1766,6 @@ impl Workers {
     /// The owner asked about `name`: its check now, unless one is queued or running, it ended within
     /// [`CHECK_FRESH_MS`], a connection to it failed within [`RETRY`], or the hub stops. The handle
     /// ends with the check.
-    #[cfg(feature = "ops")]
     pub(crate) fn check_now(self: &Arc<Self>, name: &str) -> Option<tokio::task::JoinHandle<()>> {
         if self.stopped.load(Ordering::Acquire)
             || !self.config.borrow().workers.contains_key(name)

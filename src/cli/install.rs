@@ -170,7 +170,13 @@ pub(super) fn block_on<T>(work: impl Future<Output = T>) -> T {
 fn version(as_json: bool) {
     let r = release::report();
     if as_json {
-        out::json(&serde_json::to_value(&r).unwrap_or_default());
+        let mut report = serde_json::to_value(&r).unwrap_or_default();
+        if let Some(fields) = report.as_object_mut()
+            && std::env::current_exe().is_ok_and(|exe| layout_ops::legacy_core_probe(&exe))
+        {
+            fields.insert("edition".into(), "core".into());
+        }
+        out::json(&report);
     } else {
         out::line(&format!(
             "cataly {} ({}, commit {}; OMP {} or newer; bridge protocol {})",
@@ -2618,7 +2624,6 @@ mod tests {
                 report: report.clone(),
                 record: layout_ops::Record {
                     version: report.version.clone(),
-                    edition: "full".into(),
                     commit: report.commit.clone(),
                     target: report.target.clone(),
                     binary_sha256: release::sha256(binary.as_bytes()),
@@ -2712,7 +2717,6 @@ mod tests {
             layout
                 .write_record(&layout_ops::Record {
                     version: version.into(),
-                    edition: "full".into(),
                     commit: "c".into(),
                     target: release::TARGET.into(),
                     binary_sha256: release::sha256(binary.as_bytes()),

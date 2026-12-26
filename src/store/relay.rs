@@ -2339,7 +2339,6 @@ impl Reads {
 
     /// Whether an owner message in `room` was admitted after `since_ms`: a phone escalation for a
     /// question asked there is dropped once he answers in that room.
-    #[cfg(feature = "phone")]
     pub(crate) fn owner_spoke_since(
         &self,
         relay: &str,

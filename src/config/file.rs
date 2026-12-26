@@ -49,7 +49,6 @@ impl Snapshot {
     }
 
     /// The same file as it is now, read under the same bound.
-    #[cfg(feature = "phone")]
     pub(crate) fn reread(&self, path: &Path) -> Result<Self, String> {
         snapshot_bounded(path, self.limit)
     }
@@ -248,6 +247,55 @@ fn append_setting(text: &str, section: &str, key: &str, rendered: &str) -> Strin
     }
     let _ = write!(out, "[{section}]{newline}{key} = {rendered}{newline}");
     out
+}
+
+/// Keep a 0.3.0 Core installation's inactive integrations off on first upgrade.
+/// Change only the switches, not credentials, ordinary message routes or other panel settings.
+pub(crate) fn preserve_core_settings(path: &Path) -> Result<(), String> {
+    use std::borrow::Cow;
+
+    let before = snapshot(path)?;
+    let Some(bytes) = &before.bytes else {
+        return Ok(());
+    };
+    let text = std::str::from_utf8(bytes).map_err(|_| "config is not UTF-8")?;
+    let config = parse(text).map_err(|errors| describe(&errors))?;
+    let document = source::document(text)?;
+    let root = document.get_ref();
+    // Even an incomplete setup can have a saved true switch while the parser refuses calls.
+    let enabled = |name: &str| {
+        root.get(name)
+            .and_then(|table| table.get_ref().as_table())
+            .and_then(|settings| settings.get("enabled"))
+            .and_then(|value| text.get(value.span()))
+            == Some("true")
+    };
+    let mut edited = Cow::Borrowed(text);
+    // Use the effective destination: a Discord destination named cataly-ops suffices.
+    if config.ops.destination.is_some() {
+        edited = Cow::Owned(match root.get("ops") {
+            Some(ops) => source::set_table_setting(
+                text,
+                ops.get_ref().as_table().ok_or("[ops] must be a table")?,
+                ops.span(),
+                "destination",
+                "\"\"",
+                "mute",
+            )?,
+            None => append_setting(text, "ops", "destination", "\"\""),
+        });
+    }
+    if enabled("voice") {
+        edited = Cow::Owned(set_voice_setting(&edited, "enabled", "false")?);
+    }
+    if enabled("phone") {
+        edited = Cow::Owned(set_phone_setting(&edited, "enabled", "false")?);
+    }
+    if let Cow::Owned(edited) = edited {
+        parse(&edited).map_err(|errors| describe(&errors))?;
+        publish_in_place(path, &before, edited.as_bytes())?;
+    }
+    Ok(())
 }
 
 /// Pin the executable without duplicating an inline, dotted or quoted OMP table.
@@ -611,7 +659,6 @@ pub(crate) fn set_voice_setting(text: &str, key: &str, rendered: &str) -> Result
 }
 
 /// Sets a `[phone]` key without changing the spelling of its table or keys.
-#[cfg(feature = "phone")]
 pub(crate) fn set_phone_setting(text: &str, key: &str, rendered: &str) -> Result<String, String> {
     let document = source::document(text)?;
     let Some(phone) = document.get_ref().get("phone") else {
@@ -637,6 +684,32 @@ pub(crate) fn set_phone_setting(text: &str, key: &str, rendered: &str) -> Result
 mod tests {
     use super::*;
     use crate::config;
+
+    #[test]
+    fn core_migration_keeps_panel_settings_and_does_not_rewrite_an_inactive_config() {
+        let dir = crate::sys::fs::tests::scratch("core-settings");
+        let path = dir.join("config.toml");
+        let room = "[destinations.cataly-ops]\nkind = 'discord'\nchannel = '100000000000000012'\n";
+        for panel in [
+            "ops = {destination = 'cataly-ops', mute = '2h'} # keep\n",
+            "ops.mute = '2h' # keep\n",
+            "[ops]\nmute = '2h' # keep\n",
+            "[ops.accounts]\nwork = '2h' # keep\n",
+        ] {
+            let original = format!("{panel}{room}").replace('\n', "\r\n");
+            write_atomic(&path, original.as_bytes()).unwrap();
+            preserve_core_settings(&path).unwrap();
+            let saved = std::fs::read_to_string(&path).unwrap();
+            let parsed = config::parse(&saved).unwrap();
+            assert!(parsed.ops.destination.is_none());
+            assert!(saved.contains("'2h'"));
+            assert!(saved.contains("# keep\r\n"));
+            assert!(saved.contains(&room.replace('\n', "\r\n")));
+            let off = snapshot(&path).unwrap();
+            preserve_core_settings(&path).unwrap();
+            assert_eq!(snapshot(&path).unwrap(), off);
+        }
+    }
 
     #[test]
     fn assignment_edits_keep_work_threads_and_other_settings() {
@@ -988,7 +1061,6 @@ mod tests {
         assert_eq!(read_private(&path, FILE_MAX).unwrap().unwrap(), b"[hub]\n");
     }
 
-    #[cfg(feature = "phone")]
     fn ordered<T: Copy>(items: &[T], reverse: bool) -> Vec<T> {
         if reverse {
             items.iter().copied().rev().collect()
@@ -997,7 +1069,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "phone")]
     fn check_phone_table_form(
         (before, marker, comment, canonical_header): (&str, &str, Option<&str>, bool),
         edits: &[(&str, &str)],
@@ -1038,7 +1109,6 @@ mod tests {
         assert_eq!(apply(&out), out, "retry duplicated or shifted settings");
     }
 
-    #[cfg(feature = "phone")]
     #[test]
     fn phone_settings_preserve_all_toml_table_spellings_and_comments() {
         let cases = [

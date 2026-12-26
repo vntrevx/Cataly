@@ -618,7 +618,6 @@ fn telegram_superkit_text_and_caption_examples_do_not_authorize_controls() {
     assert!(hub.stop().success());
 }
 
-#[cfg(feature = "phone")]
 #[test]
 fn telegram_phone_approval_requires_original_text_not_a_formatted_example() {
     let tg = FakeTelegram::start();

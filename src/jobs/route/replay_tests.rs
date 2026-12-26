@@ -129,18 +129,23 @@ async fn uncertain_post_replays_after_reopening_only_if_the_name_still_resolves_
     }
 }
 
-#[cfg(not(feature = "ops"))]
 #[tokio::test]
-async fn an_ops_destination_delivers_the_event_directly_without_a_panel() {
+async fn disabling_the_default_ops_panel_delivers_events_directly() {
     let (base, seen) = canned(vec![
         answer(r#"{"type":0}"#),
         answer(r#"{"channel_id":"10","id":"90"}"#),
     ])
     .await;
-    let config = format!("{}{PANEL}", discord_sink(&base, "10"));
+    let direct = discord_sink(&base, "10").replace("destinations.sink", "destinations.cataly-ops");
+    let config = format!("{direct}[ops]\ndestination = \"\"\n");
     let (ctx, _stop, dir) = ctx_with(&config, "route-plain-ops");
     credential(&dir, BOT);
-    let id = enqueue(&ctx).await;
+    let id = ctx
+        .stream
+        .append(vec![event("j", "run.done", &["cataly-ops"])])
+        .await
+        .unwrap()[0]
+        .id;
     dispatch(&ctx).await;
     settled(&ctx, id, "sent").await;
     let requests = seen.lock().unwrap();
@@ -158,7 +163,6 @@ async fn an_ops_destination_delivers_the_event_directly_without_a_panel() {
 async fn interrupted_attempt_is_not_redirected_by_reusing_a_destination_name() {
     let (base, seen) = canned(vec![answer(r#"{"type":0}"#), answer("{}")]).await;
     let direct = discord_sink(&base, "10");
-    #[cfg(feature = "ops")]
     let panel = format!("{direct}{PANEL}");
     let other = discord_sink(&base, "20");
     let moved = direct.replace("/api\"", "/elsewhere\"");
@@ -167,9 +171,7 @@ async fn interrupted_attempt_is_not_redirected_by_reusing_a_destination_name() {
     for (before, after, token) in [
         (command, direct.as_str(), BOT),
         (telegram, &direct, BOT),
-        #[cfg(feature = "ops")]
         (&panel, &direct, BOT),
-        #[cfg(feature = "ops")]
         (&direct, &panel, BOT),
         (&direct, &other, BOT),
         (&direct, &moved, BOT),

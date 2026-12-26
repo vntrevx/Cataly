@@ -3,19 +3,15 @@
 //!
 //! Phone is off unless `enabled = true`. A wrong phone setting refuses phone alone and names the
 //! field; the rest of the configuration still applies. Unknown keys fail the whole load, as in
-//! every section. Builds without phone still recognize its keys and warn if it was enabled.
+//! every section.
 
-#[cfg(feature = "phone")]
 use std::path::{Path, PathBuf};
-#[cfg(feature = "phone")]
 use std::time::Duration;
 
 use super::{Config, ConfigError, Section};
-#[cfg(feature = "phone")]
 use crate::relay::http::Base;
 
 /// Defaults, in one place for the parser, the docs test and `phone.setup`.
-#[cfg(feature = "phone")]
 pub(crate) mod defaults {
     use std::time::Duration;
 
@@ -82,7 +78,6 @@ const KEYS: [&str; 34] = [
 ];
 
 /// The phone carrier.
-#[cfg(feature = "phone")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Carrier {
     /// Twilio: numbers in many countries; a Korean phone is an international call.
@@ -91,7 +86,6 @@ pub(crate) enum Carrier {
     KoreaAiTel,
 }
 
-#[cfg(feature = "phone")]
 impl Carrier {
     pub(crate) fn name(self) -> &'static str {
         match self {
@@ -102,7 +96,6 @@ impl Carrier {
 }
 
 /// How the carrier reaches the call's local media-stream listener.
-#[cfg(feature = "phone")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TunnelKind {
     /// A `cloudflared` quick tunnel, started for each call and stopped after it.
@@ -111,11 +104,9 @@ pub(crate) enum TunnelKind {
     Loopback,
 }
 
-#[cfg(feature = "phone")]
 pub(crate) use crate::phone::hours::{Hours, Tier, Window};
 
 /// What `[phone]` says, enabled or not: `phone.status` and `phone.setup` read what is set so far.
-#[cfg(feature = "phone")]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct PhoneSettings {
     pub(crate) enabled: bool,
@@ -166,7 +157,6 @@ pub(crate) struct PhoneSettings {
     pub(crate) others_quiet: Vec<Window>,
 }
 
-#[cfg(feature = "phone")]
 impl Default for PhoneSettings {
     fn default() -> Self {
         Self {
@@ -210,12 +200,10 @@ impl Default for PhoneSettings {
 }
 
 /// Never used: the default URLs above parse. Keeps the default free of a panic path.
-#[cfg(feature = "phone")]
 fn fallback_base() -> Base {
     Base::parse("http://127.0.0.1").unwrap_or_else(|_| fallback_base())
 }
 
-#[cfg(feature = "phone")]
 impl PhoneSettings {
     /// The Twilio credentials file.
     pub(crate) fn twilio_path(&self, config_file: &Path) -> PathBuf {
@@ -249,8 +237,7 @@ impl PhoneSettings {
     }
 }
 
-/// `[phone]` as read: the settings, and why phone is refused although enabled.
-#[cfg(feature = "phone")]
+/// `[phone]` as read: the settings and any errors that keep phone off.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct PhoneConfig {
     pub(crate) settings: PhoneSettings,
@@ -258,7 +245,6 @@ pub(crate) struct PhoneConfig {
     pub(crate) refused: Vec<ConfigError>,
 }
 
-#[cfg(feature = "phone")]
 impl PhoneConfig {
     /// The settings when phone is on and valid.
     pub(crate) fn on(&self) -> Option<&PhoneSettings> {
@@ -267,7 +253,6 @@ impl PhoneConfig {
 }
 
 /// An E.164 number: `+`, then 8 to 15 digits, the first not 0.
-#[cfg(feature = "phone")]
 pub(crate) fn e164(text: &str) -> bool {
     let Some(digits) = text.strip_prefix('+') else {
         return false;
@@ -277,7 +262,6 @@ pub(crate) fn e164(text: &str) -> bool {
         && !digits.starts_with('0')
 }
 
-#[cfg(feature = "phone")]
 fn clean_line(text: &str) -> bool {
     !text.chars().any(|c| {
         c.is_control()
@@ -289,7 +273,6 @@ fn clean_line(text: &str) -> bool {
 }
 
 /// A model or voice name: 1 to 100 letters, digits, `.`, `-`, `_` or `/`.
-#[cfg(feature = "phone")]
 fn valid_name(text: &str) -> bool {
     (1..=100).contains(&text.len())
         && !text
@@ -308,44 +291,31 @@ pub(super) fn parse(load: &mut Vec<ConfigError>, root: &mut Section<'_>, config:
                 load.push(s.error(key, "unknown setting"));
             }
         }
-        let enabled = s.bool(&mut refused, "enabled").unwrap_or(false);
-        #[cfg(not(feature = "phone"))]
-        if enabled {
-            config.warnings.push(
-                "phone.enabled: phone calls require a build with phone support (full edition); calls are inactive in this build".into(),
-            );
-        }
-        #[cfg(feature = "phone")]
-        {
-            let out = &mut config.phone.settings;
-            out.enabled = enabled;
-            read(&mut refused, &mut s, out);
-            if enabled {
-                for (key, value) in [("to", &out.to), ("from", &out.from)] {
-                    if value.is_none() {
-                        refused.push(s.error(key, "required when phone is enabled"));
-                    }
+        let out = &mut config.phone.settings;
+        out.enabled = s.bool(&mut refused, "enabled").unwrap_or(false);
+        read(&mut refused, &mut s, out);
+        if out.enabled {
+            for key in ["to", "from"] {
+                if !s.table.contains_key(key) {
+                    refused.push(s.error(key, "required when phone is enabled"));
                 }
-                if out.hours.call.is_none() {
-                    refused.push(s.error(
-                        "call_hours",
-                        "required when phone is enabled: ask the owner when Cataly may call",
-                    ));
-                }
+            }
+            if !s.table.contains_key("call_hours") {
+                refused.push(s.error(
+                    "call_hours",
+                    "required when phone is enabled: ask the owner when Cataly may call",
+                ));
             }
         }
     }
-    #[cfg(feature = "phone")]
-    {
-        config.phone.refused = refused;
+    if !refused.is_empty() {
+        config
+            .warnings
+            .push(format!("phone disabled: {}", super::describe(&refused)));
     }
-    #[cfg(not(feature = "phone"))]
-    config
-        .warnings
-        .extend(refused.iter().map(ToString::to_string));
+    config.phone.refused = refused;
 }
 
-#[cfg(feature = "phone")]
 #[allow(clippy::too_many_lines)]
 fn read(errors: &mut Vec<ConfigError>, s: &mut Section<'_>, out: &mut PhoneSettings) {
     out.inbound = s.bool(errors, "inbound").unwrap_or(false);
@@ -535,24 +505,6 @@ fn read(errors: &mut Vec<ConfigError>, s: &mut Section<'_>, out: &mut PhoneSetti
     }
 }
 
-#[cfg(all(test, not(feature = "phone")))]
-#[test]
-fn inactive_phone_warns_only_when_enabled_and_rejects_unknown_keys() {
-    let saved =
-        "[phone]\nprovider = 'koreaaitel'\ninbound = true\nkey_file = '/private/phone-key'\n";
-    let off = super::parse(saved).unwrap();
-    assert_eq!(off.warnings, Vec::<String>::new());
-    let on = super::parse(&format!("{saved}enabled = true\n")).unwrap();
-    assert!(on.warnings.iter().any(|notice| {
-        notice.contains("phone.enabled")
-            && notice.contains("inactive")
-            && !notice.contains("/private/")
-    }));
-    let errors = super::parse(&format!("{saved}ring_for = '5s'\n")).unwrap_err();
-    assert!(errors.iter().any(|e| e.path == "phone.ring_for"));
-}
-
-#[cfg(feature = "phone")]
 #[cfg(test)]
 mod tests {
     use super::*;

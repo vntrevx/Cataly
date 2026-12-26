@@ -273,7 +273,7 @@ impl Terminal {
             let account = match label {
                 Label::KeepChat(model) => return Ok(ChatChoice::Other(model)),
                 Label::DefaultChat(model) => return Ok(ChatChoice::listed(model)),
-                Label::PanelOnly | Label::LeaveOff => return Ok(ChatChoice::Other(String::new())),
+                Label::PanelOnly => return Ok(ChatChoice::Other(String::new())),
                 Label::Manual => return self.choose_model(&[]).map(ChatChoice::Other),
                 Label::Provider(provider) => {
                     models.retain(|id| belongs(id, &provider));
@@ -493,12 +493,7 @@ fn chat_choices(
     }
     choices.push(Choice(Label::Manual, "manual".into()));
     if saved.is_none() {
-        let skip = if cfg!(feature = "ops") {
-            Label::PanelOnly
-        } else {
-            Label::LeaveOff
-        };
-        choices.push(Choice(skip, "skip".into()));
+        choices.push(Choice(Label::PanelOnly, "skip".into()));
     }
     (title, selected, choices)
 }
@@ -1816,11 +1811,7 @@ mod tests {
             panic!("expected sign-in, manual entry and a way to leave chat off");
         };
         assert_eq!(reply, "skip");
-        if cfg!(feature = "ops") {
-            assert!(matches!(skip, Label::PanelOnly));
-        } else {
-            assert!(matches!(skip, Label::LeaveOff));
-        }
+        assert!(matches!(skip, Label::PanelOnly));
     }
 
     #[test]

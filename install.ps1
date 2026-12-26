@@ -1,11 +1,9 @@
 # Installs Windows x64 Cataly from signed assets and adds its bin folder to the user PATH.
 # Does not write config or register sign-in startup. Only -PrepareOmp opts into OMP preparation.
 # Setup passes -Update for an existing installation to restart a running hub on the new release.
-# -Edition overrides CATALY_EDITION; otherwise keep the active edition.
 # Only -RegisterSetup installs the signed manager, Start shortcut and Installed apps entry.
 #
-#   .\install.ps1                              # newest stable release; keep edition (new: Full)
-#   .\install.ps1 -Edition core                 # no voice, phone or live ops panel
+#   .\install.ps1                              # newest stable release
 #   .\install.ps1 -Tag v1.2.3                   # exact release, including prereleases
 #   .\install.ps1 -From C:\path\to\assets        # signed local folder
 #   .\install.ps1 -Prefix 'C:\path\to\Cataly'    # alternate program folder
@@ -14,7 +12,6 @@
 param(
     [Parameter(ParameterSetName = 'Local', Mandatory = $true)][string] $From,
     [Parameter(ParameterSetName = 'Release')][string] $Tag,
-    [ValidateSet('full', 'core')][string] $Edition,
     [string] $Prefix,
     [switch] $NoPath,
     [switch] $Update,
@@ -37,12 +34,13 @@ function Get-RemainingMs {
 }
 $ReleaseKey = 'b35b95383bf865e896c2bdcc0b5b4580c4c55a23b5cd401fdafc63ead72a3b9d'
 $Repo = 'vntrevx/Cataly'
+$AssetTarget = 'windows-x64'
 $SetupAsset = 'cataly-windows-x64-setup.exe'
 if ($RegisterSetup -and $Prefix) {
     throw '-RegisterSetup requires the default Windows program folder. Omit -Prefix.'
 }
-$CoreVersion = '[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}'
-$VersionPattern = "$CoreVersion(?:-[0-9A-Za-z.]{1,32})?"
+$StableVersion = '[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}'
+$VersionPattern = "$StableVersion(?:-[0-9A-Za-z.]{1,32})?"
 $Arch = $env:PROCESSOR_ARCHITECTURE
 if ($env:PROCESSOR_ARCHITEW6432) { $Arch = $env:PROCESSOR_ARCHITEW6432 }
 if ($env:OS -ne 'Windows_NT' -or $Arch -ne 'AMD64') {
@@ -57,65 +55,6 @@ if ($From) {
         throw '-From must name a local folder of release assets'
     }
     $From = $Local.FullName
-}
-
-# These files only select which signed asset to fetch. The staged CLI checks ownership,
-# hashes and activation under the install lock; never launch an existing program to choose.
-function Read-InstallText([IO.FileInfo] $File, [int] $Limit) {
-    if (-not $File.Exists -or ($File.Attributes -band [IO.FileAttributes]::ReparsePoint) `
-        -or $File.Length -gt $Limit) {
-        throw "Invalid Cataly installation file: $($File.FullName)"
-    }
-    return [IO.File]::ReadAllText($File.FullName)
-}
-
-function Read-InstallRecord([IO.FileInfo] $File) {
-    $Record = (Read-InstallText $File 65536) | ConvertFrom-Json
-    if ($Record.target -cne 'windows-x64' -or $Record.version -cnotmatch "\A$VersionPattern\z" `
-        -or $File.Name -cne "$($Record.version).json") {
-        throw "Invalid Cataly release receipt: $($File.FullName)"
-    }
-    return $Record
-}
-
-function Get-InstalledEdition([string] $Program) {
-    $Pointer = [IO.FileInfo]::new([IO.Path]::Combine($Program, 'current'))
-    $Directory = [IO.Path]::Combine($Program, 'records')
-    if ($Pointer.Exists) {
-        # The pointer takes precedence over roles, which can lag a switch or rollback.
-        $Active = Read-InstallText $Pointer 1024
-        if ($Active -cnotmatch "\A$VersionPattern\z") { throw 'Invalid Cataly version pointer' }
-        $Record = Read-InstallRecord ([IO.FileInfo]::new([IO.Path]::Combine($Directory, "$Active.json")))
-    } elseif ([IO.File]::Exists([IO.Path]::Combine($Program, 'entrypoints.json'))) {
-        # Missing pointer or a directory in its place: mirror the signed CLI's repair selection.
-        $Records = @(Get-ChildItem -LiteralPath $Directory -Filter '*.json' -File |
-            Where-Object { $_.BaseName -cmatch "\A$VersionPattern\z" } |
-            ForEach-Object { Read-InstallRecord $_ })
-        $Selected = @($Records | Where-Object { $_.role -ceq 'current' })
-        if ($Selected.Count -eq 1) { $Record = $Selected[0] }
-        elseif ($Records.Count -eq 1 -and $Records[0].role -ceq 'kept') { $Record = $Records[0] }
-        else { throw 'No unambiguous active Cataly release' }
-    } else {
-        return 'full'
-    }
-    if ($null -ne $Record.edition) { return $Record.edition }
-    # A pre-Core rollback drops edition but preserves the verified binary digest.
-    $Core = [IO.FileInfo]::new([IO.Path]::Combine($Directory, "$($Record.version).core"))
-    if ($Core.Exists -and $Record.binary_sha256 -cmatch '\A[0-9a-f]{64}\z' `
-        -and (Read-InstallText $Core 64) -ceq $Record.binary_sha256) {
-        return 'core'
-    }
-    return 'full'
-}
-
-$Program = if ($Prefix) { $Prefix } else { Join-Path $env:LOCALAPPDATA 'Cataly' }
-if (-not $Edition) {
-    $Edition = if ($env:CATALY_EDITION) { $env:CATALY_EDITION } else { Get-InstalledEdition $Program }
-}
-$AssetTarget = switch ($Edition) {
-    'core' { 'windows-x64-core' }
-    'full' { 'windows-x64' }
-    default { throw 'Cataly edition must be full or core' }
 }
 
 # Windows PowerShell 5.1 has no Ed25519 verifier. This small RFC 8032 verifier uses
@@ -336,7 +275,7 @@ function Get-StableReleaseTag([string] $File) {
                     }
                 }
                 $Reader.ReadEndElement()
-                if ($Draft -or $Prerelease -or $Name -cnotmatch "^v$CoreVersion$") { continue }
+                if ($Draft -or $Prerelease -or $Name -cnotmatch "^v$StableVersion$") { continue }
                 $Number = $Name.Substring(1)
                 if ('SHA256SUMS' -cnotin $Names -or "cataly-$Number-$AssetTarget" -cnotin $Names `
                     -or "cataly-$Number.ts" -cnotin $Names) { continue }
@@ -512,6 +451,7 @@ try {
         Invoke-StagedCataly $Start 'Cataly is installed, but Windows registration (rerun Setup to retry)'
     }
     if (-not $NoPath -and -not $Update) {
+        $Program = if ($Prefix) { $Prefix } else { Join-Path $env:LOCALAPPDATA 'Cataly' }
         $Bin = (Resolve-Path -LiteralPath (Join-Path $Program 'bin')).ProviderPath
         $Command = Join-Path $Bin 'cataly.exe'
         $Discoverable = Get-Command -Name 'cataly.exe' -All -CommandType Application -ErrorAction SilentlyContinue |

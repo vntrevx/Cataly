@@ -165,6 +165,15 @@ pub enum GatewayEvent {
 
 /// Everything voice needs from the hub.
 pub trait VoiceHost: Send + Sync + 'static {
+    /// Keeps an unattended stop out while Discord or the call is active. An accepted stop
+    /// may delay entry; `None` means shutdown won before the call could begin.
+    fn begin_call(
+        &self,
+        _shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> impl Future<Output = Option<impl Send + 'static + use<Self>>> + Send {
+        async { Some(()) }
+    }
+
     /// Opens an authorized, same-user Codex subscription call without an API key.
     fn open_codex(
         &self,

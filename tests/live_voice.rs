@@ -22,9 +22,8 @@
 //! is offered as a reply piece (`session.commentary.append`) and proven spoken. Then a call that
 //! stops at a deliberately low cap (`session.instructions.append`), and it prints the cost it used.
 //!
-//! Run: `cargo test --release --features voice --test live_voice -- --ignored --nocapture`
+//! Run: `cargo test --release --test live_voice -- --ignored --nocapture`
 
-#![cfg(feature = "voice")]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

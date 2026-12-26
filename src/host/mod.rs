@@ -18,7 +18,6 @@ pub(crate) mod startup;
 pub(crate) mod tern;
 #[cfg(test)]
 pub(crate) mod testing;
-#[cfg(feature = "voice")]
 pub(crate) mod voice;
 
 use std::path::PathBuf;
@@ -1005,12 +1004,10 @@ pub(crate) trait Control: Send + Sync + 'static {
         query: &str,
     ) -> impl Future<Output = Result<model::Choices, String>> + Send;
     /// Ranked live suggestions when the runtime exposes OMP's RPC picker.
-    #[cfg(feature = "ops")]
     fn model_picker(&self, _limit: usize) -> impl Future<Output = Vec<model::PickerModel>> + Send {
         std::future::ready(Vec::new())
     }
     /// Resolves a selector against this session's OMP without changing its model or saved pin.
-    #[cfg(feature = "ops")]
     fn resolve_model(
         &self,
         selector: &str,

@@ -1624,7 +1624,6 @@ impl Control for Session {
         super::model::Choices::from_reply(&reply, query)
     }
 
-    #[cfg(feature = "ops")]
     async fn resolve_model(
         &self,
         selector: &str,

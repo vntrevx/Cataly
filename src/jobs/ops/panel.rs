@@ -90,7 +90,6 @@ impl Ops {
         self.wake.notify_one();
     }
 
-    #[cfg(feature = "voice")]
     pub(crate) fn set_voice(&self, voice: VoiceFn) {
         let _ = self.voice.set(voice);
     }
@@ -793,8 +792,8 @@ impl Board for Messages<'_> {
 }
 
 /// The panel task: a pass on every hand-off, every applied config (a room set up or changed is
-/// shown at once) and every 30 s. The first pass waits for the panel's people, so that the first
-/// panel already shows the lead, the lanes and the workers.
+/// shown at once) and every 30 s while configured. The first pass waits for the panel's people,
+/// so that the first panel already shows the lead, the lanes and the workers.
 pub(in crate::jobs) async fn run(ctx: Arc<Ctx>) -> Result<(), JobsError> {
     let mut shutdown = ctx.shutdown.clone();
     let mut config = ctx.config.clone();
@@ -802,7 +801,7 @@ pub(in crate::jobs) async fn run(ctx: Arc<Ctx>) -> Result<(), JobsError> {
         if *shutdown.borrow() {
             return Ok(());
         }
-        config.mark_unchanged();
+        let configured = config.borrow_and_update().ops.destination.is_some();
         match ctx.people.get() {
             Some(people) => pass(&ctx, people).await,
             None => {
@@ -812,7 +811,7 @@ pub(in crate::jobs) async fn run(ctx: Arc<Ctx>) -> Result<(), JobsError> {
         }
         tokio::select! {
             () = ctx.ops.wake.notified() => {}
-            () = tokio::time::sleep(EVERY) => {}
+            () = tokio::time::sleep(EVERY), if configured => {}
             _ = config.changed() => {}
             _ = shutdown.changed() => {}
         }

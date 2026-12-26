@@ -860,7 +860,6 @@ mod tests {
                     version: version.into(),
                     commit: "test".into(),
                     target: TARGET.into(),
-                    edition: "full".into(),
                     binary_sha256: sha256(version.as_bytes()),
                     extension_sha256: sha256(b"bridge"),
                     source: "test".into(),

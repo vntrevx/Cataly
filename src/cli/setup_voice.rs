@@ -68,7 +68,6 @@ pub(super) struct Pending {
 }
 
 /// Both interactive surfaces require a choice, even with a key on disk.
-#[cfg(feature = "voice")]
 fn voice_choice(term: &super::setup::Terminal) -> Result<Option<&'static str>, Failure> {
     use super::setup::prompt::{Choice, Label, Title};
 
@@ -99,7 +98,6 @@ fn voice_choice(term: &super::setup::Terminal) -> Result<Option<&'static str>, F
     }
 }
 
-#[cfg(feature = "voice")]
 fn wizard(
     term: &super::setup::Terminal,
     paths: &Paths,
@@ -210,7 +208,6 @@ fn wizard(
 
 /// A custom endpoint must name its own existing key. Never offer it a retained
 /// provider key. Switching providers removes the old endpoint in `switched`.
-#[cfg(feature = "voice")]
 fn wizard_key(text: &str, default: &Path, provider: &str) -> Result<(PathBuf, bool), Failure> {
     let dedicated = default.with_file_name(format!("voice-key-{provider}"));
     let exists = |p: &Path| p.try_exists().map_err(|e| Failure::Refused(e.to_string()));
@@ -238,11 +235,9 @@ fn wizard_key(text: &str, default: &Path, provider: &str) -> Result<(PathBuf, bo
     Ok((dedicated, found))
 }
 
-#[cfg_attr(not(feature = "voice"), derive(Clone, Copy))]
 enum Mode {
     Tune,
     Enable,
-    #[cfg(feature = "voice")]
     NewKey(PathBuf, String),
 }
 
@@ -268,8 +263,7 @@ pub(super) fn decide(
         .filter(|f| p.value(f).is_some())
         .collect();
     let on = enabled(&text);
-    let first_discord = cfg!(feature = "voice")
-        && discord.is_some()
+    let first_discord = discord.is_some()
         && planned.discord.owner.is_none()
         && planned.discord.guild.is_none()
         && planned.discord.channels.is_empty()
@@ -278,13 +272,7 @@ pub(super) fn decide(
         && (super::out::wizard_active()
             || (first_discord && !p.flag("--yes") && flag.is_none() && tuned.is_empty()))
     {
-        #[cfg(feature = "voice")]
         return wizard(term, paths, planned, text, discord, items);
-        #[cfg(not(feature = "voice"))]
-        {
-            let _ = term;
-            return Ok((text, None));
-        }
     }
     if flag.is_none() && first_discord {
         let selected = provider(p, &table(&text))?;
@@ -399,7 +387,6 @@ fn turn_on(
     let configured = provider_in(&settings);
     let switching = configured != Some(selected);
     let old_codex = configured == Some("codex");
-    let starting = starting_provider(selected)?;
     let Some(d) = discord else {
         return Err(Failure::Refused(
             "voice calls take place in Discord; set Discord up first (`cataly setup`)".into(),
@@ -407,7 +394,6 @@ fn turn_on(
     };
     let before = text.clone();
     let (key, new_key) = match mode {
-        #[cfg(feature = "voice")]
         Mode::NewKey(path, value) => (Some(path.clone()), Some((path, value))),
         _ if codex => (None, None),
         Mode::Enable | Mode::Tune => (
@@ -444,8 +430,10 @@ fn turn_on(
         }
         Channel::Create(name) => Some(name),
     };
-    text = apply_provider_defaults(text, selected, switching, old_codex, fill, starting)
-        .map_err(Failure::Refused)?;
+    if switching || fill {
+        text = apply_provider_defaults(text, selected, switching, old_codex, fill)
+            .map_err(Failure::Refused)?;
+    }
     if let Some(auto_join) = auto_join {
         text = set_voice_setting(&text, "codex_auto_join", &auto_join.to_string())
             .map_err(Failure::Refused)?;
@@ -484,8 +472,8 @@ fn apply_provider_defaults(
     switching: bool,
     old_codex: bool,
     fill: bool,
-    starting: Vec<(&'static str, String)>,
 ) -> Result<String, String> {
+    let starting = starting(selected);
     if switching {
         text = if selected == "codex" {
             switched_to_codex(text)
@@ -915,15 +903,19 @@ fn zone() -> String {
         .to_string()
 }
 
-/// The starting models, voice, prices and caps of `OpenAI` or Gemini, rendered as TOML.
-#[cfg(feature = "voice")]
-#[allow(
-    clippy::unnecessary_wraps,
-    reason = "the same signature as the build without voice, which refuses"
-)]
-fn starting(gemini: bool) -> Result<Vec<(&'static str, String)>, Failure> {
+/// The starting settings for the selected voice provider, rendered as TOML.
+fn starting(selected: &str) -> Vec<(&'static str, String)> {
     use cataly_voice::settings::{defaults, starting as s};
     use cataly_voice::{LivePrices, Prices};
+
+    if selected == "codex" {
+        let minutes = defaults::DAILY_CAP.as_secs() / 60;
+        return vec![
+            ("provider", toml_string("codex")),
+            ("voice", toml_string(CODEX_VOICE)),
+            ("daily_minutes", minutes.to_string()),
+        ];
+    }
     let prices = |p: Prices| {
         format!(
             "{{ input = {:?}, cached_input = {:?}, cache_write = {:?}, output = {:?} }}",
@@ -936,7 +928,7 @@ fn starting(gemini: bool) -> Result<Vec<(&'static str, String)>, Failure> {
             p.text_input, p.audio_input, p.text_output, p.audio_output
         )
     };
-    let mut values = if gemini {
+    let mut values = if selected == "gemini" {
         vec![
             ("provider", toml_string("gemini")),
             ("speech_model", toml_string(s::gemini::SPEECH_MODEL)),
@@ -969,32 +961,10 @@ fn starting(gemini: bool) -> Result<Vec<(&'static str, String)>, Failure> {
         "spending_cap_usd",
         format!("{:?}", defaults::SPENDING_CAP_USD),
     ));
-    Ok(values)
+    values
 }
 
-#[cfg(not(feature = "voice"))]
-fn starting(_gemini: bool) -> Result<Vec<(&'static str, String)>, Failure> {
-    Err(Failure::Refused(
-        "this cataly is built without voice; install a release with voice, then \
-         `cataly setup --voice on`"
-            .into(),
-    ))
-}
-
-fn starting_provider(selected: &str) -> Result<Vec<(&'static str, String)>, Failure> {
-    #[cfg(feature = "voice")]
-    if selected == "codex" {
-        let minutes = cataly_voice::settings::defaults::DAILY_CAP.as_secs() / 60;
-        return Ok(vec![
-            ("provider", toml_string("codex")),
-            ("voice", toml_string(CODEX_VOICE)),
-            ("daily_minutes", minutes.to_string()),
-        ]);
-    }
-    starting(selected == "gemini")
-}
-
-#[cfg(all(test, feature = "voice"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1073,10 +1043,7 @@ text_input = 0.5
             transport = \"webrtc\"\ndaily_minutes = 10\n\n[voice.backend_prices]\ninput = 0.25\n\
             cached_input = 0.025\ncache_write = 0.3\noutput = 2.0\n\n[voice.summary_prices]\n\
             input = 1.0\ncached_input = 1.0\ncache_write = 1.0\noutput = 1.0\n\n[other]\nx = 1\n";
-        let Ok(values) = starting(true) else {
-            panic!("a voice build has starting values");
-        };
-        let out = switched(text.to_string(), true, &values).unwrap();
+        let out = switched(text.to_string(), true, &starting("gemini")).unwrap();
         let parsed: toml::Table = toml::from_str(&out).expect("valid TOML");
         let v = parsed["voice"].as_table().unwrap();
         assert_eq!(v["provider"].as_str(), Some("gemini"));
@@ -1130,8 +1097,8 @@ text_input = 0.5
         ] {
             let header = text.contains("[\"vo\\u0069ce\"]");
             let text = text.replace('\n', "\r\n");
-            let gemini = switched(text, true, &starting(true).ok().unwrap()).unwrap();
-            let openai = switched(gemini.clone(), false, &starting(false).ok().unwrap()).unwrap();
+            let gemini = switched(text, true, &starting("gemini")).unwrap();
+            let openai = switched(gemini.clone(), false, &starting("openai")).unwrap();
             for (out, provider, absent) in [
                 (&gemini, "gemini", OPENAI_ONLY.as_slice()),
                 (&openai, "openai", GEMINI_ONLY.as_slice()),

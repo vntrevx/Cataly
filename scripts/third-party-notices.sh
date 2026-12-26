@@ -1,6 +1,5 @@
 #!/bin/sh
-# Full includes all core dependencies, so one notice file covers both editions: every third-party
-# crate for one target (normal dependencies only; build scripts, proc
+# List every third-party crate for one target (normal dependencies only; build scripts, proc
 # macros and dev-dependencies are not shipped), with its version, its licence expression and the
 # licence text files the crate ships (LICENSE*, LICENCE*, COPYING*, NOTICE*, UNLICENSE*).
 #
@@ -15,7 +14,7 @@ out="${2:-THIRD-PARTY-NOTICES.txt}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
 
 cargo fetch --locked --manifest-path "$root/Cargo.toml" --target "$target" >/dev/null
-meta="$(cargo metadata --locked --offline --format-version 1 --features voice \
+meta="$(cargo metadata --locked --offline --format-version 1 \
 	--filter-platform "$target" --manifest-path "$root/Cargo.toml")"
 
 # The crates reached from the workspace members through normal edges, minus the members. A proc
@@ -47,7 +46,7 @@ crates="$(printf '%s' "$meta" | jq -r '
 tmp="$(mktemp "${out}.XXXXXX")"
 trap 'rm -f "$tmp"' EXIT
 {
-	echo "Third-party software in Cataly (target $target, editions: full and core)"
+	echo "Third-party software in Cataly (target $target)"
 	echo
 	echo "Cataly links the following crates. Each is listed with its version and licence,"
 	echo "followed by the licence and notice files it ships."

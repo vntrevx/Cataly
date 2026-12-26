@@ -2966,7 +2966,6 @@ impl Control for Session {
         super::model::Choices::from_reply(&reply, query)
     }
 
-    #[cfg(feature = "ops")]
     async fn model_picker(&self, limit: usize) -> Vec<super::model::PickerModel> {
         let command = omp_rpc::GetModelPickerCommand {
             query: None,
@@ -2999,7 +2998,6 @@ impl Control for Session {
             .collect()
     }
 
-    #[cfg(feature = "ops")]
     async fn resolve_model(
         &self,
         selector: &str,

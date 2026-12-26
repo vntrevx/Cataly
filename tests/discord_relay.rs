@@ -22,7 +22,6 @@ mod fresh_restart;
 mod lane_questions;
 #[path = "discord_relay/migration.rs"]
 mod migration;
-#[cfg(feature = "phone")]
 #[path = "discord_relay/phone.rs"]
 mod phone;
 #[path = "discord_relay/proof.rs"]
@@ -5539,7 +5538,6 @@ fn an_unconfirmed_press_does_not_reopen_a_locally_answered_question() {
 }
 
 #[test]
-#[cfg(feature = "ops")]
 fn a_delayed_model_acknowledgement_applies_once_in_its_private_reply() {
     use std::os::unix::fs::PermissionsExt as _;
     use support::panel_models::{ModelPanel, original_path, submission_result, target_binding};

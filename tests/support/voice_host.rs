@@ -80,6 +80,7 @@ pub struct Seen {
 
 /// A fake host: loopback network, an in-memory ledger and reply queue, scripted lead outcomes.
 pub struct FakeHost {
+    pub calls: Arc<tokio::sync::RwLock<()>>,
     pub seen: Mutex<Seen>,
     pub outcomes: Mutex<Vec<Passed>>,
     pub day: Mutex<Day>,
@@ -97,6 +98,7 @@ pub type CodexPeer = (WebSocketStream<tokio::io::DuplexStream>, JoinHandle<()>);
 impl FakeHost {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
+            calls: Arc::default(),
             seen: Mutex::default(),
             outcomes: Mutex::default(),
             day: Mutex::new(Day {
@@ -114,6 +116,13 @@ impl FakeHost {
 }
 
 impl VoiceHost for FakeHost {
+    async fn begin_call(
+        &self,
+        _shutdown: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Option<impl Send + 'static + use<>> {
+        Some(Arc::clone(&self.calls).read_owned().await)
+    }
+
     async fn open_codex(
         &self,
         offer: &str,

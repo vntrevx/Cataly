@@ -1,47 +1,87 @@
-//! No edition flag on a rerun: use the active native installation, not the release default.
+//! The 0.3.0 updater probes a staged executable before activation. Its Core build
+//! requires a positive response; its Full build refuses that same response.
+use std::fs;
+
 use super::*;
 
-fn implicit(hub: &TestHub, dir: &Path) -> Output {
-    with_env(hub, Path::new("sh"))
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh"))
-        .arg(dir)
-        .output()
-        .unwrap()
+#[test]
+fn only_a_staged_upgrade_of_an_active_core_install_advertises_core() {
+    let hub = sandbox("");
+    let program = root(&hub);
+    let records = program.join("records");
+    let stage = program.join("staging/stage-12-34");
+    fs::create_dir_all(&records).unwrap();
+    fs::create_dir_all(&stage).unwrap();
+    let binary = stage.join("cataly");
+    fs::copy(BIN, &binary).unwrap();
+    let probe = |path: &Path| {
+        let out = run(&hub, path, &["version", "--json"]);
+        assert!(out.status.success(), "{}", text(&out));
+        let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+        report.get("edition").cloned()
+    };
+    let record = records.join("0.3.0.json");
+    let marker = records.join("0.3.0.core");
+    let pointer = program.join("current");
+    std::os::unix::fs::symlink("versions/0.3.0", &pointer).unwrap();
+    let digest = sha256(b"previous image");
+    let mut old = serde_json::json!({"edition": "core", "binary_sha256": digest});
+    let save = |receipt: &Value| fs::write(&record, receipt.to_string()).unwrap();
+    save(&old);
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(probe(&binary), Some(Value::from("core")));
+    assert_eq!(probe(BIN.as_ref()), None);
+
+    // An older rollback may have dropped the field but kept the digest.
+    fs::write(&marker, &digest).unwrap();
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o600)).unwrap();
+    old["edition"] = "full".into();
+    save(&old);
+    assert_eq!(probe(&binary), None);
+    old.as_object_mut().unwrap().remove("edition");
+    save(&old);
+    assert_eq!(probe(&binary), Some(Value::from("core")));
+    fs::write(&marker, sha256(b"another image")).unwrap();
+    assert_eq!(probe(&binary), None);
+    fs::write(&marker, digest).unwrap();
+    fs::remove_file(&pointer).unwrap();
+    std::os::unix::fs::symlink("versions/0.3.1", pointer).unwrap();
+    assert_eq!(probe(&binary), None, "a previous release is not active");
 }
 
 #[test]
-fn bootstrap_keeps_the_active_edition_on_reinstall_and_upgrade() {
+fn cached_bootstrap_can_supply_the_old_name_only_for_identical_signed_bytes() {
     let hub = sandbox("");
-    let first = release(&hub.root.join("first"), &variant(V1, false), V1);
-    let out = install_sh(&hub, &first);
-    assert!(out.status.success(), "{}", text(&out));
-    assert_eq!(status_install(&hub).1["current"]["edition"], EDITION);
-    let before = snapshot(&hub);
-    let out = implicit(&hub, &first);
-    assert!(out.status.success(), "{}", text(&out));
-    assert_eq!(snapshot(&hub), before);
+    let dir = release(&hub.root.join("assets"), &variant(V1, false), V1);
+    let binary = dir.join(binary_name(V1));
+    let legacy = dir.join(format!("{}-core", binary_name(V1)));
+    let install = || {
+        run(
+            &hub,
+            BIN.as_ref(),
+            &["install", "--from", dir.to_str().unwrap()],
+        )
+    };
+    fs::write(&legacy, b"different signed image").unwrap();
+    sign_folder(&dir, SEED);
+    fs::rename(&binary, &legacy).unwrap();
+    let out = install();
+    assert_eq!(out.status.code(), Some(6), "{}", text(&out));
+    assert!(!command_link(&hub).exists());
 
-    // A pre-Core CLI settling rollback roles omits edition, even for a Core release.
-    let file = root(&hub).join(format!("records/{V1}.json"));
-    let mut record: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    record.as_object_mut().unwrap().remove("edition");
-    std::fs::write(&file, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
-    assert_eq!(status_install(&hub).1["current"]["edition"], EDITION);
-    let before = snapshot(&hub);
-    let out = implicit(&hub, &first);
-    assert!(out.status.success(), "{}", text(&out));
-    assert_eq!(snapshot(&hub), before);
-    let version = bump(V1, 1);
-    let next = release(&hub.root.join("next"), &variant(&version, false), &version);
-    let out = implicit(&hub, &next);
+    // The cached script downloads only the old name, not the canonical one.
+    fs::hard_link(&legacy, &binary).unwrap();
+    sign_folder(&dir, SEED);
+    fs::remove_file(&binary).unwrap();
+    let out = install();
     assert!(out.status.success(), "{}", text(&out));
     let (out, status) = status_install(&hub);
     assert!(out.status.success(), "{}", text(&out));
-    assert_eq!(status["current"]["version"], version);
-    assert_eq!(status["current"]["edition"], EDITION);
-    assert_eq!(status["previous"]["edition"], EDITION);
-    assert_eq!(
-        status["current"]["binary_sha256"],
-        sha256(&std::fs::read(next.join(binary_name(&version))).unwrap())
-    );
+    assert_eq!(status["current"]["version"], V1);
+    assert!(status["current"].get("edition").is_none());
+    let before = snapshot(&hub);
+    fs::rename(&legacy, &binary).unwrap();
+    let out = install_sh(&hub, &dir);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(snapshot(&hub), before);
 }

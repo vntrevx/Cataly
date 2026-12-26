@@ -47,20 +47,12 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
-[features]
-# Keep ordinary local builds compatible; --no-default-features selects the core edition.
-default = ["phone", "ops"]
-phone = []
-ops = []
-# Voice calls (DESIGN 5.2, 10.1): libopus, DAVE/MLS and WebRTC link only into builds with it.
-voice = ["dep:cataly-voice", "dep:audiopus", "dep:str0m"]
-
 [build-dependencies]
 # Embed the release version of the bridge using the existing ZIP codec.
 flate2.workspace = true
 
 [dependencies]
-cataly-voice = { path = "crates/voice", optional = true }
+cataly-voice = { path = "crates/voice" }
 base64.workspace = true
 serde_urlencoded = { version = "0.7.1", default-features = false }
 # SDK wire contracts; all relays share one HTTP transport and delivery policy.
@@ -71,10 +63,6 @@ telers-types = { version = "10.5.1", default-features = false, features = ["serd
 # Upstream OMP v19.8.11. The unrelated crate published under this name is not OMP's SDK.
 omp-rpc = { version = "0.1.0", git = "https://github.com/can1357/oh-my-pi", rev = "6259f6795b7c0f28665ff973957047270044e850" }
 tern-sdk = { version = "1.0.2", default-features = false }
-# The fake servers in tests/voice_hub.rs need these only with voice. Cargo builds
-# unconditional dev-dependencies even when the test file is gated out.
-audiopus = { workspace = true, optional = true }
-str0m = { workspace = true, optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 http-body-util = { version = "0.1.5", default-features = false }
 hyper = { version = "1.12", default-features = false, features = ["client", "http1"] }
@@ -122,6 +110,9 @@ winsafe = { version = "=0.0.29", default-features = false, features = ["advapi",
 process-wrap = { version = "11.1.0", default-features = false, features = ["tokio1", "job-object", "kill-on-drop", "creation-flags"] }
 
 [dev-dependencies]
+# Test peers for Discord audio and realtime calls.
+audiopus.workspace = true
+str0m.workspace = true
 # Dev-only paused time for startup-deadline tests; resolver 3 excludes it from product builds.
 tokio = { version = "1.54.1", default-features = false, features = ["test-util"] }
 hyper = { version = "1.12", default-features = false, features = ["server", "http1"] }

@@ -11,15 +11,16 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{MissedTickBehavior, interval, timeout};
 
 use crate::audio::{EnergyThreshold, LeadIn, bytes};
+use crate::backend::{self, StepDone};
 use crate::host::{GatewayEvent, Posted, VoiceHost};
 use crate::ledger::{self, Caps, Day, Spend};
 use crate::link::Endpoint;
 use crate::playback::Playback;
-use crate::session::{Done, Effect, Session, State};
+use crate::session::{Effect, Session, State, ToolDone};
 use crate::settings::{Provider, Settings};
 
 /// Owner audio this long above the wake level opens a session (VOICE req. 61).
@@ -148,7 +149,9 @@ struct Core<H: VoiceHost> {
     capped: bool,
     failed: Option<String>,
     finishing: Option<JoinHandle<()>>,
-    tools_tx: mpsc::Sender<Done>,
+    tools_tx: mpsc::Sender<ToolDone>,
+    /// Paid requests belong to the call, even after their session and summary end.
+    steps: JoinSet<StepDone>,
 }
 
 /// Runs a call with a given audio side and presence signal.
@@ -174,6 +177,8 @@ pub async fn run_with_audio<H: VoiceHost>(
     let mut tick = interval(Duration::from_millis(20));
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let codex = matches!(core.settings.provider, Provider::Codex);
+    // Discord can leave before the provider closes and its last ledger write settles.
+    let mut activity = None;
     let result = loop {
         tokio::select! {
             _ = shutdown.changed() => break Ok(()),
@@ -181,7 +186,14 @@ pub async fn run_with_audio<H: VoiceHost>(
                 if changed.is_err() {
                     break Err("the voice connection ended".into());
                 }
-                let visit = *presence.borrow_and_update();
+                let mut visit = *presence.borrow_and_update();
+                if visit.is_some() && activity.is_none() {
+                    activity = core.host.begin_call(&mut shutdown).await;
+                    if activity.is_none() {
+                        break Ok(());
+                    }
+                    visit = *presence.borrow_and_update();
+                }
                 if codex && core.visit.is_some() && visit != core.visit {
                     break Ok(());
                 }
@@ -200,9 +212,14 @@ pub async fn run_with_audio<H: VoiceHost>(
                 }
                 core.effects().await;
             }
-            done = tools_rx.recv() => core.done(done).await,
-            // Playback is cleared when the session ends; only its summary may still need
-            // completion checks. Waiting for presence or speech has no periodic work.
+            Some(tool) = tools_rx.recv() => {
+                if let Some(s) = core.session.as_mut() {
+                    s.on_tool(tool, Instant::now());
+                    core.effects().await;
+                }
+            }
+            Some(step) = core.steps.join_next() => core.done(step).await,
+            // Backend completions wake us directly. Only playback and the summary need ticks.
             _ = tick.tick(), if core.session.is_some() || core.finishing.is_some() => {
                 let now = tokio::time::Instant::now().into_std();
                 if let Some(frame) = core.playback.next_frame(now) {
@@ -238,10 +255,15 @@ pub async fn run_with_audio<H: VoiceHost>(
         if codex && core.visit.is_some() && core.session.is_none() {
             break Ok(());
         }
+        if core.can_release() {
+            activity = None;
+        }
     };
     if let Some(s) = core.session.as_mut() {
         s.close(result.as_ref().err().map_or("shutdown", String::as_str));
     }
+    // An explicit stop does not wait for outstanding backend requests.
+    core.steps.detach_all();
     core.settle().await;
     result
 }
@@ -259,7 +281,7 @@ impl<H: VoiceHost> Core<H> {
         key: String,
         host: Arc<H>,
         held: Option<String>,
-        tools_tx: mpsc::Sender<Done>,
+        tools_tx: mpsc::Sender<ToolDone>,
     ) -> Self {
         Self {
             caps: Caps {
@@ -288,7 +310,12 @@ impl<H: VoiceHost> Core<H> {
             failed: None,
             finishing: None,
             tools_tx,
+            steps: JoinSet::new(),
         }
+    }
+
+    fn can_release(&self) -> bool {
+        !self.present && self.session.is_none() && self.finishing.is_none() && self.steps.is_empty()
     }
 
     fn status(&self) -> VoiceStatus {
@@ -489,6 +516,18 @@ impl<H: VoiceHost> Core<H> {
             }
             for e in effects {
                 match e {
+                    Effect::Step {
+                        session,
+                        delegation,
+                        body,
+                    } => {
+                        let host = Arc::clone(&self.host);
+                        let settings = Arc::clone(&self.settings);
+                        let key = self.key.clone();
+                        self.steps.spawn(async move {
+                            backend::step(&host, &settings, &key, session, delegation, body).await
+                        });
+                    }
                     Effect::Record { seconds, spend } => self.record(seconds, spend).await,
                     Effect::Spoken { reply, upto } => {
                         if let Err(e) = self.host.spoken(reply, upto).await {
@@ -504,22 +543,23 @@ impl<H: VoiceHost> Core<H> {
         }
     }
 
-    /// A tool or client-delegation step finished. A backend request is paid for even when its
-    /// session ended meanwhile; one whose usage report cannot be priced holds voice, so no
-    /// unpriced spending goes on, whether or not its session still runs.
-    async fn done(&mut self, done: Option<Done>) {
-        if let Some(Done::Step(step)) = &done {
-            match step.spend {
-                Some(spend) if spend > 0.0 => self.record(0.0, spend).await,
-                Some(_) => {}
-                None => {
-                    self.fail("usage report with cached and written tokens above input")
-                        .await;
-                }
+    /// Account for a backend request even if its session ended. Unpriced usage holds voice.
+    async fn done(&mut self, result: Result<StepDone, tokio::task::JoinError>) {
+        let Ok(step) = result else {
+            self.fail("the backend request task failed").await;
+            self.effects().await;
+            return;
+        };
+        match step.spend {
+            Some(spend) if spend > 0.0 => self.record(0.0, spend).await,
+            Some(_) => {}
+            None => {
+                self.fail("usage report with cached and written tokens above input")
+                    .await;
             }
         }
-        if let (Some(done), Some(s)) = (done, self.session.as_mut()) {
-            s.on_done(done, Instant::now());
+        if let Some(s) = self.session.as_mut() {
+            s.on_step(step, Instant::now());
             self.effects().await;
         }
     }
@@ -545,7 +585,7 @@ impl<H: VoiceHost> Core<H> {
         }
     }
 
-    /// The session is over: accounting is done; the summary runs before the next session may start.
+    /// The session is over; its summary runs before the next session may start.
     fn ended(&mut self) {
         let Some(mut session) = self.session.take() else {
             return;

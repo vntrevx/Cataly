@@ -76,16 +76,11 @@ const AFTER_WORK_MODEL: &str = ", request? or request_file?, origin?, note?, thr
     work.reopen (key, note?, message? to restart while live). Model and lifecycle controls \
     also accept the owner's message delivered directly to that session. \
     work.clean (key, message): remove a closed session's kept worktree including ignored files. \
-    work.queued (key?), work.start (key), work.cancel (key), work.admission (worker?), work.workers.";
-
-const PHONE: &str = if cfg!(feature = "phone") {
-    "\nPhone: phone.status, phone.setup (message, provider?, account_sid?, auth_token?, account_id?, \
+    work.queued (key?), work.start (key), work.cancel (key), work.admission (worker?), work.workers.\n\
+    Phone: phone.status, phone.setup (message, provider?, account_sid?, auth_token?, account_id?, \
     api_key?, openai_key?, to?, from?, call_hours?, avoid_hours?, never_hours?, zone?, escalate_after?, \
     call_for?, skip_for?, inbound?, enabled?). phone.call (question, options?, room, urgent?, reason?, \
-    message?, number?, zone?), phone.cancel (id?)."
-} else {
-    ""
-};
+    message?, number?, zone?), phone.cancel (id?).";
 
 /// The tool as the bridge registers it: name, description and the schema the hub's table declares.
 pub(crate) fn definition(name: &str, has_work_model: bool) -> Value {
@@ -103,7 +98,7 @@ pub(crate) fn definition(name: &str, has_work_model: bool) -> Value {
             "avatar.set": super::avatar::BRIDGE_WAIT_MS, "omp.reset": super::owner::RESET_BRIDGE_WAIT_MS },
         // The op the bridge names when it stops waiting for a call.
         "result_op": CALL_RESULT,
-        "description": format!("{BEFORE_WORK_MODEL}{model}{AFTER_WORK_MODEL}{PHONE}"),
+        "description": format!("{BEFORE_WORK_MODEL}{model}{AFTER_WORK_MODEL}"),
         "parameters": crate::params::parameters(crate::params::Tool::Lead),
     })
 }
@@ -276,7 +271,6 @@ pub(crate) async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String
         "pr.follow" | "pr.unfollow" => super::owner::follow(hub, op, input).await,
         op if super::owner::OPS.contains(&op) => super::owner::act(hub, op, input).await,
         "secret.show" => Box::pin(show_as_is(hub, input)).await,
-        #[cfg(feature = "phone")]
         op if op.starts_with("phone.") => super::phone::op(hub, op, input).await,
         "" => Err("op is required".into()),
         other => Err(format!("unknown op {other}; see the tool description")),

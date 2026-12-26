@@ -4,7 +4,8 @@
 //! and usage.
 //!
 //! The call loop drives it: provider events through [`Session::on_link`], owner audio through
-//! [`Session::input`], finished tools and client-delegation steps through [`Session::on_done`], and a 20 ms [`Session::tick`].
+//! [`Session::input`], finished tools and client-delegation steps through [`Session::on_tool`] and
+//! [`Session::on_step`], and a 20 ms [`Session::tick`].
 //! What the call must act on comes back as [`Effect`]s.
 
 use std::collections::{HashSet, VecDeque};
@@ -79,6 +80,12 @@ impl State {
 /// What the call must do.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Effect {
+    /// Start one client-delegation request and account for its answer.
+    Step {
+        session: u64,
+        delegation: String,
+        body: Value,
+    },
     /// Add usage to the ledger.
     Record { seconds: f64, spend: f64 },
     /// A reply piece was spoken up to this byte offset.
@@ -89,13 +96,6 @@ pub(crate) enum Effect {
     Fail(String),
     /// The session is over.
     Ended,
-}
-
-/// What finishes outside the session: a tool, or a client delegation's backend request.
-#[derive(Debug)]
-pub(crate) enum Done {
-    Tool(ToolDone),
-    Step(StepDone),
 }
 
 /// A finished tool.
@@ -202,9 +202,7 @@ pub(crate) struct Session<H: VoiceHost> {
     delegations: Vec<Delegation>,
     queue: VecDeque<(String, String, Call)>,
     tool_running: bool,
-    tools_tx: mpsc::Sender<Done>,
-    /// The provider key, for client delegation's backend requests.
-    key: String,
+    tools_tx: mpsc::Sender<ToolDone>,
     transcript: Option<backend::Transcript>,
     pub(crate) owner_said: String,
     pub(crate) model_said: String,
@@ -339,7 +337,7 @@ impl<H: VoiceHost> Session<H> {
         greeting: Option<String>,
         lead_in: &[u8],
         replies: Vec<Reply>,
-        tools_tx: mpsc::Sender<Done>,
+        tools_tx: mpsc::Sender<ToolDone>,
     ) -> Result<Self, String> {
         let endpoint = Endpoint::parse(&settings.api_base)?;
         let now = Instant::now();
@@ -379,7 +377,6 @@ impl<H: VoiceHost> Session<H> {
             queue: VecDeque::new(),
             tool_running: false,
             tools_tx,
-            key: key.to_string(),
             transcript: matches!(
                 settings.provider,
                 Provider::OpenAi {
@@ -1183,16 +1180,8 @@ impl<H: VoiceHost> Session<H> {
         );
         tokio::spawn(async move {
             let done = execute(&host, &settings, session, delegation, call_id, call).await;
-            let _ = tx.send(Done::Tool(done)).await;
+            let _ = tx.send(done).await;
         });
-    }
-
-    /// Something finished outside the session.
-    pub(crate) fn on_done(&mut self, done: Done, now: Instant) {
-        match done {
-            Done::Tool(t) => self.on_tool(t, now),
-            Done::Step(s) => self.on_step(s, now),
-        }
     }
 
     /// Client delegation: sends the delegation's next backend request (`input` replaces the
@@ -1234,25 +1223,17 @@ impl<H: VoiceHost> Session<H> {
             return;
         }
         d.responding = true;
-        let body = backend::request(backend_model, reasoning_effort, &d.input);
-        let (host, settings, tx, key, session, delegation) = (
-            Arc::clone(&self.host),
-            Arc::clone(&self.settings),
-            self.tools_tx.clone(),
-            self.key.clone(),
-            self.serial,
-            delegation.to_string(),
-        );
-        tokio::spawn(async move {
-            let done = backend::step(&host, &settings, &key, session, delegation, body).await;
-            let _ = tx.send(Done::Step(done)).await;
+        self.effects.push(Effect::Step {
+            session: self.serial,
+            delegation: delegation.to_string(),
+            body: backend::request(backend_model, reasoning_effort, &d.input),
         });
     }
 
     /// Client delegation: a backend request finished (its spending is already recorded, or voice
     /// held for an unpriced usage report). Its calls run under the session's tool rules; an answer
     /// without calls goes back to GPT-Live for that delegation.
-    fn on_step(&mut self, done: StepDone, now: Instant) {
+    pub(crate) fn on_step(&mut self, done: StepDone, now: Instant) {
         if done.session != self.serial || self.ended {
             return;
         }
@@ -1325,7 +1306,7 @@ impl<H: VoiceHost> Session<H> {
     }
 
     /// A tool finished: its output goes back, and when nothing is left the backend continues.
-    fn on_tool(&mut self, done: ToolDone, now: Instant) {
+    pub(crate) fn on_tool(&mut self, done: ToolDone, now: Instant) {
         if done.session != self.serial {
             return;
         }

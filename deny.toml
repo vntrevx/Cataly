@@ -24,7 +24,7 @@ ignore = [
     { id = "RUSTSEC-2026-0212", reason = "constant-time swap/select is never called on the libcrux-traits -> libcrux-sha3 path" },
     # crypto-bigint 0.5.5 (fixed in 0.7.6; elliptic-curve 0.13 requires ^0.5): timing side channels
     # in P-256 arithmetic of DAVE's per-call MLS keys. Measuring them needs code timing the voice
-    # process on the owner's own machine, which already reads Cataly's state; voice builds only.
+    # process on the owner's own machine, which already reads Cataly's state; voice calls only.
     { id = "RUSTSEC-2026-0387", reason = "local timing side channel on per-call DAVE keys only; no p256 0.13 release uses a fixed crypto-bigint" },
     # curve25519-dalek 4.1.3 (fixed only in 5.1.0; ed25519-dalek 2 and x25519-dalek 2 under
     # openmls/davey require ^4): the faulty AVX-512 backend in 4.x is selected only on a nightly
@@ -49,7 +49,7 @@ allow = [
 confidence-threshold = 0.93
 # The voice exception (docs/third-party.md): DAVE's MLS stack (davey ->
 # openmls_rust_crypto) uses the hpke-rs crates for HPKE. MPL-2.0 is file-level copyleft: the crates
-# are used unmodified from crates.io, in voice builds only, and their source stays available at
+# are used unmodified from crates.io for voice calls, and their source stays available at
 # https://github.com/cryspen/hpke-rs. Nothing else may be MPL-2.0.
 exceptions = [
     # Build-only archive generation for psm, through telers-methods -> serde_stacker.
