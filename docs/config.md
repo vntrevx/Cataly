@@ -714,6 +714,31 @@ Starting and resuming Cataly. These limits are fixed, not settings:
   can proceed; a stale ID or a different kind of hold is refused. Send a new request if you
   still want that work done.
 
+### Optional Bothub sub-lanes
+
+With Bothub stopped, grant the dedicated `cataly` peer just the targets you want, for
+example `bothub peers lead cataly dots modu`. Start Bothub. Use its local peer listener
+directly from Cataly. Leave the generated OMP extension uninstalled to avoid a second
+delegation path. Add this table alongside your existing `[cataly]` settings and restart Cataly.
+
+```toml
+[cataly.bothub]
+home = "/absolute/path/to/bothub-home"  # contains the owner-only peer-cataly.key
+peer_port = 8092                       # optional, 1–65535 except 80
+```
+
+Ask Cataly on Discord to list Bothub lanes or send a specific brief to `bothub/dots`.
+`bothub.lanes` reads current grants and shows configuration and pause state. The name
+`bothub` requests automatic selection within those grants and needs a Bothub worker routing
+policy. An exact name never falls back. Each submission can spend the selected bot's quota.
+
+Only the lead can use these operations. Delegation and cancellation require the original
+Discord owner message. Cataly sends the brief without a workspace, shared thread or earlier
+messages. Jobs live in Bothub. Use `bothub.jobs` for recent jobs and `bothub.result` with
+the job ID for the current state and output. After an uncertain submission, check those
+first. The same owner message and `request_id` identify the same assignment across restarts.
+Cancellation cannot guarantee remote work has stopped. Remove the table before rolling back.
+
 ### Guidance review
 
 Standing instructions grow. Ask Cataly to “review your guidance every Monday at 9” and it sets

@@ -552,6 +552,7 @@ mod tests {
     /// The files whose functions read a tool's input.
     const OP_FILES: &[&str] = &[
         "src/hub/tool.rs",
+        "src/hub/tool/bothub.rs",
         "src/hub/owner.rs",
         "src/hub/guidance.rs",
         "src/hub/persona.rs",

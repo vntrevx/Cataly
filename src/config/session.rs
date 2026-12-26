@@ -201,9 +201,36 @@ pub(crate) struct IdleSleep {
     pub(crate) with_work: bool,
 }
 
+/// The local Bothub peer listener and dedicated Cataly credential.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Bothub {
+    pub(crate) base: crate::relay::http::Base,
+    pub(crate) key: PathBuf,
+}
+
+fn bothub(errors: &mut Vec<ConfigError>, lead: &mut Section<'_>) -> Option<Bothub> {
+    let mut section = lead.table(errors, "bothub")?;
+    let home = section
+        .required_string(errors, "home")
+        .and_then(|v| absolute(errors, &section, "home", v));
+    let port = section
+        .integer(errors, "peer_port", 1, 65535)
+        .unwrap_or(8092);
+    // Bothub requires an explicit port in Host. HTTP normalizes :80 away.
+    if port == 80 {
+        errors.push(section.error("peer_port", "Bothub needs a non-default HTTP port"));
+    }
+    section.finish(errors);
+    Some(Bothub {
+        base: crate::relay::http::Base::parse(&format!("http://127.0.0.1:{port}/peer")).ok()?,
+        key: home?.join("peer-cataly.key"),
+    })
+}
+
 /// `[cataly]`: present means the hub keeps a standing chat session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LeadSettings {
+    pub(crate) bothub: Option<Bothub>,
     /// `provider/id`.
     pub(crate) model: String,
     pub(crate) thinking: Option<String>,
@@ -630,9 +657,11 @@ fn lead_section(
     let categories = categories(errors, &mut l);
     let eval = eval(errors, &mut l);
     let stop_words = stop_words(errors, &mut l);
+    let bothub = bothub(errors, &mut l);
     l.finish(errors);
     let model = model.filter(|m| model_selector(m))?;
     Some(LeadSettings {
+        bothub,
         model,
         thinking,
         cwd,
@@ -705,6 +734,27 @@ pub(super) fn parse(errors: &mut Vec<ConfigError>, root: &mut Section<'_>, confi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bothub_accepts_only_an_explicit_home_and_loopback_port() {
+        let parse =
+            |settings: &str| crate::config::parse(&format!("[cataly]\nmodel = 'p/m'\n{settings}"));
+        assert!(parse("").unwrap().lead.unwrap().bothub.is_none());
+        let home = std::env::temp_dir();
+        let opt = format!("[cataly.bothub]\nhome = '{}'\n", home.display());
+        let peer = parse(&opt).unwrap().lead.unwrap().bothub.unwrap();
+        assert_eq!(peer.base.port(), 8092);
+        assert_eq!(peer.key, home.join("peer-cataly.key"));
+        for extra in [
+            "peer_port = 0",
+            "peer_port = 80",
+            "peer_port = 65536",
+            "host = 'other'",
+        ] {
+            assert!(parse(&format!("{opt}{extra}")).is_err());
+        }
+        assert!(parse("[cataly.bothub]\nhome = '.'").is_err());
+    }
 
     #[test]
     fn worker_memory_requires_mnemopi_and_explicit_lead_opt_in() {

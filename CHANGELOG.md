@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Opt in with `[cataly.bothub]` to delegate Discord requests to a local Bothub or an
+  individually granted bot. Remove that table before rolling back to an older build.
+
 ## 0.3.0 (unreleased candidate)
 
 - A refused reopen no longer cancels recovery. A pending answer survives a slow goal

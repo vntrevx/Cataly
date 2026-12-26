@@ -437,12 +437,7 @@ pub(super) async fn serve(
         hub.links.connect(&handle, role, &key, &hello.session);
     }
     let mut active = true;
-    let mut answer = welcome(
-        &key,
-        &hello,
-        lane_pin.as_ref(),
-        hub.config().lanes.model.is_some(),
-    );
+    let mut answer = welcome(&key, &hello, lane_pin.as_ref(), &hub.config());
     let memory_version = raw.get("memory_version").and_then(Value::as_u64) == Some(1);
     let mut memory_role = if memory_version && !sub {
         sync_role(hub, role, &handle, worker).await
@@ -647,12 +642,7 @@ pub(super) async fn serve(
                     if let Some(port) = &port {
                         port.event(&request.params);
                     }
-                    let mut answer = welcome(
-                        &key,
-                        &hello,
-                        pin.as_ref(),
-                        hub.config().lanes.model.is_some(),
-                    );
+                    let mut answer = welcome(&key, &hello, pin.as_ref(), &hub.config());
                     memory_role = if memory_version && !sub {
                         sync_role(hub, role, &handle, worker).await
                     } else {
@@ -817,7 +807,7 @@ fn welcome(
     key: &str,
     hello: &Hello,
     lane: Option<&crate::lanes::LanePin>,
-    has_work_model: bool,
+    config: &crate::config::Config,
 ) -> Value {
     let sub = hello.agent == "sub";
     let (canonical, legacy) = tool_names(lane.is_some());
@@ -840,11 +830,14 @@ fn welcome(
         }
         (_, false, false) => LEAD_BASE,
     };
-    let guidance = if hello.renamed_tools || sub {
+    let mut guidance = if hello.renamed_tools || sub {
         Cow::Borrowed(guidance)
     } else {
         Cow::Owned(guidance.replace(&format!("`{canonical}` tool"), &format!("`{name}` tool")))
     };
+    if !sub && lane.is_none() && config.lead.as_ref().is_some_and(|l| l.bothub.is_some()) {
+        guidance.to_mut().push_str(super::tool::BOTHUB_GUIDANCE);
+    }
     match lane {
         Some(pin) => json!({
             "role": "lane",
@@ -863,7 +856,7 @@ fn welcome(
             "key": key,
             "guidance": guidance.as_ref(),
             "shell": false,
-            "tools": if sub { json!([]) } else { json!([super::tool::definition(name, has_work_model)]) },
+            "tools": if sub { json!([]) } else { json!([super::tool::definition(name, config.lanes.model.is_some())]) },
             "sub": sub,
             "status": "",
         }),
@@ -1399,12 +1392,13 @@ mod tests {
                     ..Hello::default()
                 },
                 lane,
-                false,
+                &crate::config::Config::default(),
             )["guidance"]
                 .as_str()
                 .map(str::to_string)
         };
         let lead = guidance(None).unwrap();
+        assert!(!lead.contains("bothub.lanes"));
         assert!(lead.starts_with(include_str!("../../assets/lead.md")));
         assert_eq!(lead.contains("phone.setup"), cfg!(feature = "phone"));
         let def = super::super::tool::definition("cataly", true);
@@ -1421,8 +1415,33 @@ mod tests {
             selector: "pin".into(),
             local: true,
         };
-        let lane = guidance(Some(&lane)).unwrap();
-        assert_eq!(lane, include_str!("../../assets/lane.md"));
+        assert_eq!(
+            guidance(Some(&lane)).unwrap(),
+            include_str!("../../assets/lane.md")
+        );
+        let configured = crate::config::parse(&format!(
+            "[cataly]\nmodel = 'p/m'\n[cataly.bothub]\nhome = '{}'",
+            std::env::temp_dir().display()
+        ))
+        .unwrap();
+        for (parent, agent, enabled) in [
+            (None, "main", true),
+            (None, "sub", false),
+            (Some(&lane), "main", false),
+        ] {
+            let hello = Hello {
+                agent: agent.into(),
+                ..Hello::default()
+            };
+            let answer = welcome("k", &hello, parent, &configured);
+            assert_eq!(
+                answer["guidance"]
+                    .as_str()
+                    .unwrap()
+                    .contains("bothub.lanes"),
+                enabled
+            );
+        }
     }
 
     /// A subagent, lead's or lane's, gets the subagent guidance and no tool, whatever its tool names.
@@ -1440,7 +1459,7 @@ mod tests {
                     renamed_tools,
                     ..Hello::default()
                 };
-                let answer = welcome("k", &hello, parent, false);
+                let answer = welcome("k", &hello, parent, &crate::config::Config::default());
                 assert_eq!(
                     answer["guidance"], SUB_GUIDANCE,
                     "{parent:?} {renamed_tools}"
@@ -1448,7 +1467,12 @@ mod tests {
                 assert_eq!(answer["tools"], json!([]), "{parent:?} {renamed_tools}");
                 assert_ne!(answer["local_pin"], true);
             }
-            let main = welcome("k", &Hello::default(), parent, false);
+            let main = welcome(
+                "k",
+                &Hello::default(),
+                parent,
+                &crate::config::Config::default(),
+            );
             assert_ne!(main["guidance"], SUB_GUIDANCE, "{parent:?}");
         }
     }
