@@ -7,6 +7,7 @@ use std::time::Duration;
 use super::Lanes;
 use super::proof::{Standing, owner_items};
 use super::record::{Intent, Record, State, Watch};
+use crate::host::continuation::Continuation;
 use crate::host::dialogs::GoalStatus;
 use crate::host::inbox::LEAD;
 use crate::host::{Control, Role, Runtime, SessionEvent, Snapshot, Status};
@@ -200,18 +201,29 @@ async fn settle_goal<S: Control>(
     }
 }
 
-/// Whether a message is one a waiting lane waits for: the owner's, or the lead's own (`lane.send`,
-/// an objection). Hub notices and reminders carry an identity and resume nothing (OPC-34).
+/// An incoming answer can signal the watcher. A scheduled continuation still
+/// needs its exact conversation and run checked under the lane turn before resume.
 pub(super) fn is_answer(sender: &str, urgent: bool, owner: bool, identity: Option<&str>) -> bool {
     owner
         || (urgent
             && (sender == LEAD || crate::host::inbox::sender_workflow(sender).is_some())
             && identity.is_none())
+        || (urgent
+            && sender == crate::host::inbox::HUB_SENDER
+            && identity.and_then(Continuation::binding).is_some())
 }
 
 /// A pending inbox row that [`is_answer`].
-pub(super) fn answers(row: &InboxRow) -> bool {
-    row.state == "pending" && is_answer(&row.sender, row.urgent, row.owner, row.identity.as_deref())
+pub(super) fn answers(row: &InboxRow, rec: &Record, snap: &Snapshot) -> bool {
+    row.state == "pending"
+        && is_answer(&row.sender, row.urgent, row.owner, row.identity.as_deref())
+        && row
+            .identity
+            .as_deref()
+            .and_then(Continuation::binding)
+            .is_none_or(|binding| {
+                !snap.input_blocked && Continuation::matches_notice(binding, snap, Some(rec))
+            })
 }
 
 impl<R: Runtime> Lanes<R> {
@@ -330,7 +342,7 @@ impl<R: Runtime> Lanes<R> {
 
     /// A headless lane's unheld pause is its own; owner pauses through the hub are recorded
     /// holds. Tern has no pause provenance, so its terminal pauses require explicit resume.
-    /// Only an owner/lead answer resumes an eligible goal, never a notice or reminder.
+    /// Only an owner/lead answer or the owner's bound reset continuation may resume it.
     /// `locked` means the caller holds the lane's turn.
     pub(super) async fn resume_for_answer(
         &self,
@@ -346,14 +358,7 @@ impl<R: Runtime> Lanes<R> {
                 .as_ref()
                 .is_some_and(|g| g.status == GoalStatus::Paused)
         };
-        if !paused()
-            || (!incoming
-                && !self
-                    .mailbox(key)
-                    .list()
-                    .await
-                    .is_ok_and(|rows| rows.iter().any(|(_, row)| answers(row))))
-        {
+        if !paused() {
             return;
         }
         // The turn keeps a hold from landing between the state read and the resume.
@@ -374,6 +379,11 @@ impl<R: Runtime> Lanes<R> {
             || rec.pending_reopen.is_some()
             || rec.runtime != crate::config::session::RuntimeKind::Headless
             || !paused()
+            || (!incoming
+                && !self.mailbox(key).list().await.is_ok_and(|rows| {
+                    let snap = session.snapshot();
+                    rows.iter().any(|(_, row)| answers(row, &rec, &snap))
+                }))
         {
             return;
         }

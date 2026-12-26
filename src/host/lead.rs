@@ -34,6 +34,7 @@ use serde_json::Value;
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, watch};
 
 use self::notice::{Cause, Hold};
+use super::continuation::Continuation;
 use super::inbox::{self, HUB_SENDER, LEAD, Listed, Mailbox, Message, Note, QUOTA_PREFIX, Receipt};
 use super::{Control, Role, Runtime, SessionEvent, Snapshot, StartError, StartSpec, Status};
 use crate::config::Config;
@@ -707,6 +708,7 @@ pub(crate) struct Lead<R: Runtime> {
     pub(crate) handoffs: tokio::sync::RwLock<()>,
     /// The lead tool and direct relay commands must not spend saved resets concurrently.
     pub(crate) reset_in_progress: AsyncMutex<()>,
+    pub(crate) reset_changed: Notify,
     wake: Notify,
     recovered: AtomicBool,
     overlay: OnceLock<PathBuf>,
@@ -755,6 +757,7 @@ impl<R: Runtime> Lead<R> {
             flushing: AsyncMutex::new(()),
             handoffs: tokio::sync::RwLock::new(()),
             reset_in_progress: AsyncMutex::new(()),
+            reset_changed: Notify::new(),
             wake: Notify::new(),
             recovered: AtomicBool::new(false),
             overlay: OnceLock::new(),
@@ -2317,6 +2320,102 @@ impl<R: Runtime> Lead<R> {
         self.current().map(|s| s.snapshot())
     }
 
+    /// A sleeping lead and a scheduled restart still own an exact conversation.
+    /// A manual stop, a hold and a pending rollover do not authorize a wake.
+    pub(super) async fn continuation(
+        &self,
+        send: Option<(&Continuation, &str)>,
+    ) -> Result<Option<Continuation>, String> {
+        let _start = tokio::time::timeout(Duration::from_secs(5), self.starting.lock())
+            .await
+            .map_err(|_| "chat is busy changing sessions")?;
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Err("the hub is stopping".into());
+        }
+        let phase = self.phase().kind;
+        if phase == Phase::Starting {
+            return Err("chat is still starting".into());
+        }
+        let binding = if phase == Phase::Live {
+            let Some(session) = self.current() else {
+                return Ok(None);
+            };
+            let snap = session.snapshot();
+            // The exit watcher needs this same lock to schedule recovery or record a hold.
+            if snap.stop.is_some() || !session.alive() {
+                return Err("chat exit is still being recorded".into());
+            }
+            if snap.reason.is_some() || (self.limits().unpinned && snap.rollover_blocks(false)) {
+                return Ok(None);
+            }
+            let (Some(id), Some(file)) = (&snap.session_id, &snap.session_file) else {
+                return Ok(None);
+            };
+            Continuation::chat(id.clone(), file.clone())
+        } else {
+            if phase == Phase::Held || (phase == Phase::Stopped && self.restart_wait().is_none()) {
+                return Ok(None);
+            }
+            let Some(pin) = self
+                .env
+                .config
+                .borrow()
+                .lead
+                .as_ref()
+                .map(|l| l.session_id.clone())
+            else {
+                return Ok(None);
+            };
+            let unpinned = pin.is_none();
+            let selected = self.resolve(pin).await?;
+            let Ok(Some(row)) = self.resume_source(selected, false, false, None) else {
+                return Ok(None);
+            };
+            let (Some(id), Some(file)) = (row.session_id, row.session_file) else {
+                return Ok(None);
+            };
+            let recoverable = match phase {
+                Phase::Asleep => self.asleep().is_some_and(|s| s.handle == row.handle),
+                Phase::Stopped => self
+                    .restarts()
+                    .due
+                    .as_ref()
+                    .is_some_and(|(_, (old, path))| *old == id && path == Path::new(&file)),
+                Phase::NotStarted => {
+                    !self.rotation_pending()
+                        && (self.wants_autostart()
+                            || row.stop_how.as_deref() == Some(sleep::ASLEEP))
+                }
+                _ => false,
+            };
+            if !recoverable
+                || matches!(row.state.as_str(), "held" | "orphan_held")
+                || rollover::due(&file).is_none_or(|due| unpinned && due)
+                || self
+                    .recovery()
+                    .read()
+                    .await?
+                    .is_some_and(|e| matches!(e.state.as_str(), "held" | "cancelled"))
+            {
+                return Ok(None);
+            }
+            Continuation::chat(id, file)
+        };
+        if let Some((expected, id)) = send {
+            if !expected.matches(&binding) {
+                return Ok(None);
+            }
+            if !Continuation::admitted(&self.deliver(expected.message(id)?).await?) {
+                return Ok(None);
+            }
+            if phase == Phase::Asleep {
+                // Recovery may have found the row already stored but not yet signalled.
+                self.nudge();
+            }
+        }
+        Ok(Some(binding))
+    }
+
     pub(crate) async fn memory_target(&self) -> Option<Arc<Snapshot>> {
         if !self.worker_memory_enabled() || self.mailbox.unconfirmed().await {
             return None;
@@ -2796,6 +2895,59 @@ mod tests {
             plan(Some(&old), None, false, Lease::Free),
             Plan::Refuse(r) if r.reason.contains("runtime 'old'")
         ));
+    }
+
+    #[tokio::test]
+    async fn scheduled_reset_checks_sleeping_chat_at_the_rollover_boundary() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("chat-reset");
+        let path = dir.join("s1.jsonl");
+        let file = std::fs::File::create(&path).unwrap();
+        let mut attempt = row("starting", None, None);
+        attempt.runtime = RuntimeKind::Tern.name().into();
+        attempt.session_id = None;
+        store.host(HostWrite::Record(attempt)).await.unwrap();
+        store
+            .host(HostWrite::BindLead(SessionUpdate {
+                handle: "h".into(),
+                state: Some("stopped".into()),
+                session_id: Some("s1".into()),
+                session_file: Some(path.display().to_string()),
+                stop: Some((sleep::ASLEEP.into(), None)),
+                ..SessionUpdate::default()
+            }))
+            .await
+            .unwrap();
+        let config = crate::config::parse("[cataly]\nmodel = 'p/m'\nautostart = false").unwrap();
+        let (settings, config) = watch::channel(Arc::new(config));
+        let lead = Lead::<crate::host::headless::Headless>::new(Env {
+            config,
+            omp: Omp::new(),
+            bridge_link: Arc::new(|| panic!("no bridge needed")),
+            events: Arc::new(|_| panic!("no session started")),
+            store,
+            state_dir: dir.to_path_buf(),
+            make: Box::new(|_, _, _| panic!("no session started")),
+        });
+        lead.keep_asleep().await;
+        file.set_len(transcript::LEAD_ROLLOVER_BYTES - 1).unwrap();
+        let target = lead.continuation(None).await.unwrap().unwrap();
+        file.set_len(transcript::LEAD_ROLLOVER_BYTES).unwrap();
+        assert!(lead.continuation(None).await.unwrap().is_none());
+        let send = Some((&target, "0123456789abcdef"));
+        assert!(lead.continuation(send).await.unwrap().is_none());
+        assert!(!lead.wants_wake().await);
+
+        settings.send_modify(|cfg| {
+            Arc::make_mut(cfg).lead.as_mut().unwrap().session_id = Some("s1".into());
+        });
+        assert_eq!(
+            lead.continuation(None).await.unwrap().as_ref(),
+            Some(&target)
+        );
+        assert!(lead.stop_asleep().await);
+        assert!(lead.continuation(send).await.unwrap().is_none());
+        lead.shutdown().await;
+        assert!(lead.continuation(send).await.is_err());
     }
 
     #[test]

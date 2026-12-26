@@ -327,7 +327,7 @@ params! {
     /// Include inactive work, or expand watched channels at the owner's request.
     ALL: "all", Type::Flag, "include closed and inactive ones; category.set: watch the category's channels only at the owner's explicit request", [Lead], false;
     /// A message's idempotency key.
-    ID: "id", Type::Text, "work.send: a stable message ID; answer: only the occurrence ID a timer.fired or promise.due event names for that message (each occurrence's follow-up posts once); phone.cancel: the escalation", [Lead], false;
+    ID: "id", Type::Text, "work.send: a stable message ID; answer: only the occurrence ID a timer.fired or promise.due event names for that message (each occurrence's follow-up posts once); phone.cancel: the escalation; omp.reset.cancel: the reset schedule ID", [Lead], false;
     WORKFLOW: "workflow", Type::Choice(crate::host::Workflow::NAMES), "work.open or work.send: one managed Superkit workflow for authorized work; omit for ordinary messages", [Lead], false;
     /// An inbox entry's number.
     INDEX: "index", Type::Int, "inbox.confirm: the entry's number as op inbox lists it", [Lead], false;
@@ -349,7 +349,7 @@ params! {
     /// A name or Discord category ID.
     NAME: "name", Type::Text, "a job, timer, integration or worker name; persona.set: Cataly's name; category.set or category.clear: exact category name or decimal ID; work.model.on_failure: exact linked PR check name only if specified", [Lead, Lane], false;
     /// A one-shot timer or follow-up deadline.
-    AT: "at", Type::Text, "timer.set or promise.set: an instant with its offset (2026-12-06T09:00:00+09:00) or a delay (20m, 1h30m)", [Lead], false;
+    AT: "at", Type::Text, "timer.set, promise.set or omp.reset: an instant with its offset (2026-12-06T09:00:00+09:00) or a delay (20m, 1h30m); immediate omp.reset requires exactly now", [Lead], false;
     /// The period of a follow-up.
     EVERY: "every", Type::Text, "promise.set: the interval between updates, 5m to 12h", [Lead], false;
     /// A repeating timer's schedule.
@@ -415,7 +415,7 @@ params! {
     /// Steering a message.
     STEER: "steer", Type::Flag, "steer the work session now instead of queueing the message", [Lead], false;
     /// How many lines to read.
-    COUNT: "count", Type::Int, "how many lines to read", [Lead], false;
+    COUNT: "count", Type::Int, "how many lines to read; omp.reset with a target requires exactly 1", [Lead], false;
     /// A dialog.
     DIALOG: "dialog", Type::Text, "the dialog ID", [Lead], false;
     /// A non-final owner report.
@@ -480,7 +480,9 @@ params! {
     SKIP_FOR: "skip_for", Type::Texts, "phone.setup: the owner's own lines for what never makes a call", [Lead], false, "phone";
     INBOUND: "inbound", Type::Flag, "phone.setup: 한국AI통신 only: keep the number's line and answer the owner's calls to Cataly", [Lead], false, "phone";
     /// A saved reset.
-    RESET: "reset", Type::Text, "omp.reset: the saved reset to spend, <provider>/<credential id> as listed", [Lead], false;
+    RESET: "reset", Type::Text, "omp.reset: <provider>/<credential id> as listed; requires count: 1 and at", [Lead], false;
+    /// A scheduled reset may continue just one existing task.
+    RESUME: "resume", Type::Text, "scheduled omp.reset only: if asked to continue after confirmed use, chat or work:<key> for the existing local work session", [Lead], false;
     /// Enable or disable phone calls.
     ENABLED: "enabled", Type::Flag, "phone.setup: turn phone calls on or off", [Lead], false, "phone";
 }

@@ -161,8 +161,25 @@ async fn sleep_for(wait: Option<Duration>) {
     }
 }
 
+/// Keep an original relay request answerable after the scheduled wake consumes its document.
+pub(super) async fn keep_message(store: &Store, tag: Option<&str>) -> Result<bool, String> {
+    let Some((relay, room, message)) = tag.and_then(super::owner::cited) else {
+        return Ok(false);
+    };
+    let keep = RelayWrite::Keep {
+        relay: relay.into(),
+        room: room.into(),
+        message: message.into(),
+    };
+    match store.relay(keep).await {
+        Ok(RelayDone::Kept(kept)) => Ok(kept),
+        Ok(_) => Ok(true),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// An instant in this machine's zone, to the second.
-fn when(ms: i64) -> String {
+pub(super) fn when(ms: i64) -> String {
     Timestamp::from_millisecond(ms).map_or_else(
         |_| ms.to_string(),
         |t| {
@@ -568,25 +585,6 @@ impl Timers {
             })
     }
 
-    /// Restarts the retention of the message `timer` answers: `true` while that message can still
-    /// be answered, `false` when it names none or the message is gone, `Err` when the store failed.
-    async fn keep_message(&self, timer: &Timer) -> Result<bool, String> {
-        let Some((relay, room, message)) = timer.message.as_deref().and_then(super::owner::cited)
-        else {
-            return Ok(false);
-        };
-        let keep = RelayWrite::Keep {
-            relay: relay.into(),
-            room: room.into(),
-            message: message.into(),
-        };
-        match self.store.relay(keep).await {
-            Ok(RelayDone::Kept(kept)) => Ok(kept),
-            Ok(_) => Ok(true),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
     /// Fires one due timer: the event commits together with the timer's move to its next occurrence
     /// (kept, `true`) or its removal (`false`). A fire that failed is tried again a minute later.
     async fn fire(&self, entry: &mut Entry, now: i64) -> bool {
@@ -595,7 +593,7 @@ impl Timers {
         // before the event, so a timer whose message could not be kept fires a minute later
         // instead of firing with a message that may go before Cataly answers it. A message gone
         // meanwhile (the relay's state was reset) is told, not offered.
-        let answerable = match self.keep_message(timer).await {
+        let answerable = match keep_message(&self.store, timer.message.as_deref()).await {
             Ok(true) => timer.message.as_deref(),
             Ok(false) => None,
             Err(e) => {

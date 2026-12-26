@@ -157,7 +157,8 @@ limits view and health report of the watch-schedule area (WS-xx), on dialogs and
 36. A cancellation reports the configured policy, not the contents of the dialog.
 37. Terminal sessions show choices in the terminal.
 38. The hub's `omp.reset` and `/usage-reset` share one attempt per requested account and message.
-    OMP owns shell permissions.
+    An owner can schedule one use, list orders or cancel a pending order. The hub never retries
+    an uncertain use or spends on a replacement login. OMP owns shell permissions.
 
 ### F. Backup (OJ-15)
 

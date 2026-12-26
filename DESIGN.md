@@ -709,6 +709,16 @@ handle a payment offer. The controls below are not a provider billing cap:
   nothing. Before starting OMP it records the target and the old message key together in `once_ids`.
   A companion marker distinguishes these writes from older spends with no known target. Those block
   every account, as does a rollback to a message-only reader. A failed attempt stays claimed.
+- The lead supplies `count: 1` and an explicit `at` (`now` or a later time) to use a reset.
+  A future order takes the same claim at reservation, not at wake. The hub checks the
+  original messenger binding, workspace-scoped login, reset kind and optional local
+  destination again within the requested minute. OMP owns the credential store and
+  resolves the numeric ID; do not replace the store while a command is in progress.
+  Cancellation competes with the claim to start OMP. A crash during that call leaves
+  an unknown outcome, never a second spend. Only a confirmed use can enqueue the
+  requested continuation. It stays bound to the original transcript and work run
+  across restarts. Older readers cannot deliver it as ordinary input. Chat follow-ups
+  use the original hand-off. Ordinary timers never redeem.
 - OMP presents billing decisions as ordinary choices. On Discord, a confirmation or selection
   needs a button press or a reply to that card, not an unrelated message. Owner-configured
   `spend_phrases` cancel matching headless dialogs without starting another turn.

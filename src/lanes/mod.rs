@@ -49,6 +49,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, Notify, OnceCell, OwnedMutexGuard, RwLock, watch};
 
 use crate::config::{Config, Language};
+use crate::host::continuation::Continuation;
 use crate::host::inbox::{HUB_SENDER, Mailbox, Message, Note, Receipt, ReceiptState};
 use crate::host::lead::{Events, Factory};
 use crate::host::{Control, DialogOpening, Runtime, Status, Workflow, inbox};
@@ -366,6 +367,16 @@ enum PinMatch<'a> {
 }
 
 impl Record {
+    /// A submitted proof awaits review, not a new instruction to work.
+    pub(crate) fn can_continue(&self) -> bool {
+        self.worker.is_none()
+            && matches!(self.state, State::Running | State::Rejected)
+            && self.intent.is_none()
+            && self.pending_reopen.is_none()
+            && self.model_request.is_none()
+            && self.desk_draft != Some(true)
+    }
+
     fn check_pin<'a>(
         &self,
         facts: &'a Value,
@@ -531,6 +542,86 @@ impl<R: Runtime> Lanes<R> {
             target: key.to_string(),
             store: self.env.store.clone(),
         }
+    }
+
+    /// Keep the run check and admission together, just like work.send. During
+    /// recovery the exact run's watcher flushes the durable row after binding.
+    pub(crate) async fn continuation(
+        &self,
+        key: &str,
+        send: Option<(&Continuation, &str)>,
+    ) -> Result<Option<Continuation>, String> {
+        let turn = self.turn(key).await?;
+        let session = self.live_map().get(key).cloned();
+        if self
+            .starts
+            .stopping
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err("the hub is stopping".into());
+        }
+        let Some((rec, _)) = self.open_row(key).await? else {
+            return Ok(None);
+        };
+        if let Some(live) = &session {
+            let snap = live.snapshot();
+            if rec.handle.as_ref() != Some(&snap.handle)
+                || rec.lost.is_some()
+                || snap.reason.is_some()
+                || snap.session_id != rec.session_id
+                || snap.session_file != rec.session_file
+            {
+                return Ok(None);
+            }
+            // The watcher records the exit and any scheduled retry under this turn.
+            if snap.stop.is_some() || !live.alive() {
+                return Err(format!("work session {key} exit is still being recorded"));
+            }
+        } else {
+            let scheduled = self.starts.scheduled(key, &rec.run_id);
+            if !rec.can_continue()
+                || (!scheduled && self.resumed.get().is_some())
+                || rec
+                    .session_file
+                    .as_deref()
+                    .is_none_or(|file| !Path::new(file).is_file())
+            {
+                return Ok(None);
+            }
+            let target = format!("lane:{key}");
+            let episode = self
+                .env
+                .store
+                .read(move |r| r.startup_episode(&target))
+                .await
+                .map_err(|e| e.to_string())?;
+            if episode.is_some_and(|e| matches!(e.state.as_str(), "held" | "cancelled")) {
+                return Ok(None);
+            }
+        }
+        let Some(binding) = Continuation::work(rec) else {
+            return Ok(None);
+        };
+        if let Some((expected, id)) = send {
+            if !expected.matches(&binding) {
+                return Ok(None);
+            }
+            let (receipt, _, notes) = self
+                .inboxes
+                .deliver(
+                    &self.mailbox(key),
+                    &expected.message(id)?,
+                    session.as_deref(),
+                )
+                .await?;
+            drop(turn);
+            self.noted(key, notes, false).await;
+            self.nudge.notify_one();
+            if !Continuation::admitted(&receipt) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(binding))
     }
 
     fn emit(&self, emit: Emit) {
@@ -3489,6 +3580,81 @@ mod tests {
             }
         }
         assert_eq!(ThreadStatus::named("bug"), None);
+    }
+
+    #[tokio::test]
+    async fn scheduled_reset_distinguishes_work_recovery_from_a_stop_and_hub_shutdown() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("reset-lane-recovery");
+        let (lanes, mut rec) = registration_lane(store, &dir).await;
+        let path = dir.join("session.jsonl");
+        std::fs::write(&path, "{}\n").unwrap();
+        rec.session_file = Some(path.display().to_string());
+        rec.lost = Some("exited".into());
+        let (_, rev) = lanes.load(&rec.key).await.unwrap();
+        lanes.save(&rec, Some(rev), None).await.unwrap();
+        lanes.resumed.set(Vec::new()).unwrap();
+        lanes.starts.schedule(&rec.key, rec.run_id.clone(), None);
+        let target = lanes.continuation(&rec.key, None).await.unwrap().unwrap();
+        let send = Some((&target, "0123456789abcdef"));
+        lanes.starts.unschedule(&rec.key);
+        assert!(lanes.continuation(&rec.key, send).await.unwrap().is_none());
+        lanes.shutdown().await;
+        assert!(lanes.continuation(&rec.key, send).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn scheduled_reset_resumes_only_the_original_unheld_lane_run() {
+        use crate::host::testing::{Fake, spec};
+        use crate::store::tests::open_temp;
+
+        let (store, _writer, dir) = open_temp("reset-lane");
+        let (mut lanes, mut rec) = registration_lane(store, &dir).await;
+        Arc::get_mut(&mut lanes).unwrap().env.events = Arc::new(|event| {
+            assert_eq!(event.kind, EventKind::LaneAlert);
+        });
+        let fake = Fake::start();
+        fake.set(|s| s.goal = Some("paused"));
+        let mut start = spec("handle", None);
+        start.role = crate::host::Role::Lane;
+        start.quota_blocked = Some("synthetic limit".into());
+        let (session, _) = fake.bind(start).await.unwrap();
+        let key = rec.key.clone();
+        let (_, rev) = lanes.load(&key).await.unwrap();
+        rec.runtime = crate::config::session::RuntimeKind::Headless;
+        rec.session_id = Some(fake.session_id());
+        rec.session_file = Some(fake.file().display().to_string());
+        let rev = lanes.save(&rec, Some(rev), None).await.unwrap();
+        lanes.live_map().insert(key.clone(), Arc::clone(&session));
+        let original = lanes.continuation(&key, None).await.unwrap().unwrap();
+        lanes
+            .continuation(&key, Some((&original, "0123456789abcdef")))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // A park/reopen can preserve the transcript. The old notice must
+        // neither resume the new run's paused goal nor join its next prompt.
+        rec.run_id = "new-run".into();
+        let rev = lanes.save(&rec, Some(rev), None).await.unwrap();
+        lanes.flush_answer(&key, &session).await;
+        assert_eq!(fake.seen("goal"), Vec::<Value>::new());
+        assert_eq!(fake.seen("prompt"), Vec::<Value>::new());
+        rec.state = State::Held;
+        let rev = lanes.save(&rec, Some(rev), None).await.unwrap();
+        assert!(lanes.continuation(&key, None).await.unwrap().is_none());
+        rec.state = State::Running;
+        lanes.save(&rec, Some(rev), None).await.unwrap();
+        let current = lanes.continuation(&key, None).await.unwrap().unwrap();
+        lanes
+            .continuation(&key, Some((&current, "fedcba9876543210")))
+            .await
+            .unwrap()
+            .unwrap();
+        lanes.flush_answer(&key, &session).await;
+        let prompts = fake.seen("prompt");
+        assert_eq!(prompts.len(), 1);
+        let text = prompts[0]["message"].as_str().unwrap();
+        assert_eq!(text.matches("[scheduled reset confirmed]").count(), 1);
     }
 
     /// Two flushes of one lane's inbox at once (a turn end and the confirmation beat, a lead's

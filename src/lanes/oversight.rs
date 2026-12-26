@@ -706,11 +706,10 @@ impl<R: Runtime> Lanes<R> {
             || (matches!(
                 snap.goal.as_ref().map(|g| g.status),
                 Some(GoalStatus::Paused | GoalStatus::Blocked)
-            ) && self
-                .mailbox(&rec.key)
-                .list()
-                .await
-                .is_ok_and(|rows| rows.iter().any(|(_, row)| super::life::answers(row))))
+            ) && self.mailbox(&rec.key).list().await.is_ok_and(|rows| {
+                rows.iter()
+                    .any(|(_, row)| super::life::answers(row, rec, snap))
+            }))
         {
             self.inboxes.gate(&rec.key).paused_answer.notify_one();
         }
@@ -734,13 +733,14 @@ impl<R: Runtime> Lanes<R> {
         {
             return None;
         }
+        let snap = session.snapshot();
         let waiting = self
             .mailbox(key)
             .list()
             .await
             .ok()?
             .iter()
-            .filter(|(_, row)| super::life::answers(row))
+            .filter(|(_, row)| super::life::answers(row, &rec, &snap))
             .count();
         let goal = || session.snapshot().goal.as_ref().map(|g| g.status);
         let mut status = goal();

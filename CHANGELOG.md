@@ -55,8 +55,10 @@
   the work key. Completion checks are optional; requested checks still run. Local changes
   and unpushed commits no longer block completion, and worktrees with unsent work stay on disk.
 
-- The owner can use `/usage-reset` to check saved resets without waking a model. Only a
-  request naming one account and an explicit count of `1` uses a reset.
+- The owner can use `/usage-reset` to check saved resets without waking a model. Name one
+  account, a count of `1` and a time to schedule a reset. Ask to continue the original
+  chat or local work session after OMP confirms use. List or cancel pending orders even
+  when the chat is out of quota.
 
 - Ask a work session to switch models once if a submitted command check or a linked PR check
   fails. It keeps taking messages while waiting. You can name a specific PR check or cancel

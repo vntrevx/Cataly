@@ -2020,7 +2020,7 @@ impl<T: Runtime> Core<T> {
             }
             .into();
         }
-        if command.spend() && !stop::fresh(sent_ms, now_ms()) {
+        if command.requires_fresh() && !stop::fresh(sent_ms, now_ms()) {
             return match config.hub.language {
                 Language::English => "No reset: the request is too old or has no send time.",
                 Language::Korean => {
@@ -2031,8 +2031,23 @@ impl<T: Runtime> Core<T> {
         }
         let source = OwnerAdmission {
             identity: format!("omp.reset:{}:{room}/{message}", self.name),
-            admitted_ms: sent_ms.unwrap_or_else(now_ms),
+            // Freshness was checked on the platform clock. Admission and binding
+            // creation use the hub clock (Telegram timestamps omit milliseconds).
+            admitted_ms: now_ms(),
         };
+        if let UsageReset::Scheduled(action) = command {
+            return crate::hub::resets::manage(
+                &self.store,
+                &config,
+                &self.lead,
+                &self.lanes,
+                self.name,
+                source,
+                action,
+            )
+            .await
+            .unwrap_or_else(|why| why);
+        }
         command
             .execute(&self.store, &self.lead.reset_in_progress, &config, source)
             .await

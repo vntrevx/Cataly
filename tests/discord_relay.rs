@@ -31,6 +31,8 @@ mod proof;
 mod restart_safety;
 #[path = "discord_relay/review.rs"]
 mod review;
+#[path = "discord_relay/scheduled_reset.rs"]
+mod scheduled_reset;
 mod support;
 #[path = "discord_relay/thread_owner.rs"]
 mod thread_owner;
@@ -7828,7 +7830,12 @@ fn usage_reset_hub(fake: &FakeDiscord) -> TestHub {
 }
 
 fn assert_reset_notice(text: &str) {
-    for private in ["PRO@example.invalid", "team-id", "spent openai-codex"] {
+    for private in [
+        "PRO@example.invalid",
+        "team@example.invalid",
+        "team-id",
+        "spent openai-codex",
+    ] {
         assert!(!text.contains(private), "{text}");
     }
 }

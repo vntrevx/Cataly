@@ -321,6 +321,46 @@ fn telegram_usage_reset_requires_a_fresh_original_owner_command_to_this_bot() {
 }
 
 #[test]
+fn telegram_usage_reset_schedules_and_cancels_without_a_model_turn() {
+    let tg = FakeTelegram::start();
+    let mut hub = relay_hub(Some(&tg), None, "\n[hub]\nlanguage = \"en\"\n");
+    hub.start();
+    ready(&hub, &["telegram"]);
+    let send = |id, text: &str, stale: bool| {
+        let mut message = FakeTelegram::message(id, FakeTelegram::dm(), 7, text);
+        if stale {
+            message["date"] = json!(message["date"].as_u64().unwrap() - 31 * 60);
+        }
+        tg.push("message", message);
+        let reply = tg.wait(WAIT, |f| tg_replies_to(f, id).pop());
+        reply.body["text"].as_str().unwrap().to_owned()
+    };
+    let set = "/usage_reset@cataly_bot codex/2 1 at 1h";
+    let list = "/usage-reset schedules";
+    assert!(send(100, set, true).contains("too old"));
+    send(101, "/usage-reset codex/2 1 at 05:00", false);
+    send(102, &format!("{set} resume chat extra"), false);
+    assert!(!send(103, list, false).contains("openai-codex/2"));
+
+    let saved = send(104, set, false);
+    let (_, suffix) = saved.split_once("reset-").expect(&saved);
+    let id = format!("reset-{}", &suffix[..16]);
+    let cancel = format!("/usage-reset cancel {id}");
+    assert!(send(105, &cancel, true).contains("too old"));
+    let pending = send(106, list, false);
+    assert!(pending.contains(&id) && pending.contains("openai-codex/2"));
+    send(107, &cancel, false);
+    assert!(!send(108, list, false).contains(&id));
+    assert_eq!(requests(&hub, "[telegram 7/"), Vec::<String>::new());
+    assert!(hub.stop().success());
+    let log = std::fs::read_to_string(hub.root.join("bin/omp-data/resets")).unwrap();
+    assert!(
+        log.lines().all(|line| line == "usage reset --json"),
+        "{log}"
+    );
+}
+
+#[test]
 fn telegram_usage_reset_keeps_reports_and_refuses_spend_captions() {
     let tg = FakeTelegram::start();
     let mut hub = relay_hub(Some(&tg), None, "\n[hub]\nlanguage = \"en\"\n");
@@ -387,6 +427,32 @@ fn slack_usage_reset_keeps_mentioned_reports_but_not_quoted_spend_commands() {
         Vec::<String>::new()
     );
     assert!(!hub.root.join("bin/omp-data/resets").exists());
+
+    // A real owner mention schedules without a model turn; an unfurled cancellation
+    // cannot change the reservation.
+    let (ts, saved) = send("/usage-reset codex/2 1 at 1h", json!({}));
+    let suffix = saved["text"]
+        .as_str()
+        .unwrap()
+        .split_once("reset-")
+        .unwrap()
+        .1;
+    let id = format!("reset-{}", &suffix[..16]);
+    assert_eq!(
+        requests(&hub, &format!("[slack {GEN}/{ts}]")),
+        Vec::<String>::new()
+    );
+    let cancel = format!("/usage-reset cancel {id}");
+    send(&cancel, json!({"attachments":[{"is_msg_unfurl":true}]}));
+    let list = || {
+        send("/usage-reset schedules", json!({})).1["text"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(list().contains(&id));
+    send(&cancel, json!({}));
+    assert!(!list().contains(&id));
     assert!(hub.stop().success());
 }
 

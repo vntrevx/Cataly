@@ -17,6 +17,7 @@ pub(crate) mod owner;
 mod persona;
 #[cfg(feature = "phone")]
 mod phone;
+pub(crate) mod resets;
 pub(crate) mod setup_completion;
 pub(crate) mod socket;
 #[cfg(test)]
@@ -1219,8 +1220,10 @@ async fn panel_people(
     }
 }
 
-/// Events to the lead, a supervised task.
+/// Tasks that outlive any one chat process, including a chat stopped at quota.
 fn spawn_lead_tasks(hub: &Arc<Hub>, supervisor: &Supervisor, shutdown: &watch::Receiver<bool>) {
+    let scheduler = Arc::clone(hub);
+    supervisor.spawn("usage-resets", move || resets::run(Arc::clone(&scheduler)));
     let (hub, stop) = (Arc::clone(hub), shutdown.clone());
     supervisor.spawn("to-lead", move || {
         to_lead::route(Arc::clone(&hub), stop.clone())

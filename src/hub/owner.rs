@@ -23,6 +23,7 @@ use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
 use crate::params as p;
 use crate::proto::{Incoming, method};
+use crate::relay::usage_reset::Scheduled;
 use crate::store::Store;
 use crate::store::lead::{LeadDone, LeadWrite, SuperkitSource};
 use crate::sys::command::{self, KILL_GRACE, Output, Spec};
@@ -52,7 +53,7 @@ const CHILD_OUTPUT: u64 = 8 * 1024;
 
 /// The owner-bound ops besides `update.install` (`hub::updater`).
 /// `pr.follow` and `pr.unfollow` are not among them ([`follow`]).
-pub(crate) const OPS: [&str; 20] = [
+pub(crate) const OPS: [&str; 22] = [
     "hub.restart",
     "chat.restart",
     "config.reload",
@@ -73,6 +74,8 @@ pub(crate) const OPS: [&str; 20] = [
     "guidance.apply",
     "worker.add",
     "omp.reset",
+    "omp.reset.schedules",
+    "omp.reset.cancel",
 ];
 /// How a refused op says what to send instead.
 const CITE: &str = "message: the owner's message that asked for this, as you received it \
@@ -475,7 +478,9 @@ async fn superkit(hub: &Hub, op: &str, input: &Value) -> Result<String, String> 
 pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<String, String> {
     match op {
         "voice.reply" => return voice_reply(hub, input).await,
-        "omp.reset" => return reset(hub, input).await,
+        "omp.reset" | "omp.reset.schedules" | "omp.reset.cancel" => {
+            return Box::pin(reset(hub, op, input)).await;
+        }
         "superkit.enable" | "superkit.disable" => return superkit(hub, op, input).await,
         "review.reserve" | "review.release" | "review.status" => {
             let config = hub.config();
@@ -902,11 +907,69 @@ pub(crate) fn reset_target(raw: &str) -> Result<String, String> {
     Ok(format!("{provider}/{id}"))
 }
 
+/// A misspelled time, a recurrence, or a partial schedule must never become an immediate spend.
+/// OMP can drop null parameters, so immediate use needs a positive, exact "now".
+fn reset_action(op: &str, input: &Value) -> Result<Option<Scheduled>, String> {
+    let fields = input.as_object().ok_or("expected reset arguments")?.len();
+    match op {
+        "omp.reset.schedules" if fields == 2 => Ok(Some(Scheduled::List)),
+        "omp.reset.cancel" if fields == 3 => Ok(Some(Scheduled::Cancel(p::ID.some(input)?.into()))),
+        "omp.reset" if fields == 2 && p::RESET.raw(input).is_none() => Ok(None),
+        "omp.reset" => {
+            let target = p::RESET.some(input)?;
+            let at = p::AT
+                .raw(input)
+                .and_then(Value::as_str)
+                .ok_or("at is required")?;
+            if p::COUNT.raw(input).and_then(Value::as_u64) != Some(1) {
+                return Err("one reset requires count: 1".into());
+            }
+            if at == "now" && fields == 5 {
+                return Ok(None);
+            }
+            let at = at.trim();
+            if matches!(at, "now" | "" | "null") {
+                return Err("use at: now without resume, or schedule a time".into());
+            }
+            let resume = p::RESUME
+                .raw(input)
+                .map(|_| p::RESUME.some(input).map(str::to_owned))
+                .transpose()?;
+            if fields != 5 + usize::from(resume.is_some()) {
+                return Err(
+                    "schedule one reset with message, reset, count: 1, at and optional resume"
+                        .into(),
+                );
+            }
+            Ok(Some(Scheduled::Set {
+                target: reset_target(target)?,
+                at: at.into(),
+                resume,
+            }))
+        }
+        _ => Err("unexpected reset arguments; no reset requested".into()),
+    }
+}
+
 /// The lead resolves the accounts the owner named. Claim each before starting OMP, even
 /// if its answer is later lost. Listing never claims a reset (DESIGN 9.2).
-async fn reset(hub: &Hub, input: &Value) -> Result<String, String> {
+async fn reset(hub: &Hub, op: &str, input: &Value) -> Result<String, String> {
     let word = direct_word(&hub.store, input).await?;
     let config = hub.config();
+    if let Some(action) = reset_action(op, input)? {
+        let result = super::resets::manage(
+            &hub.store,
+            &config,
+            &hub.lead,
+            &hub.lanes,
+            &word.relay,
+            word.admission("omp.reset"),
+            action,
+        )
+        .await?;
+        record(hub, op, &word, "reset schedule request completed", false).await;
+        return Ok(result);
+    }
     let omp = crate::omp::resolve(&config.omp.path)
         .ok_or_else(|| format!("OMP ('{}') is not found", config.omp.path))?;
     let (result, action) = if p::RESET.raw(input).is_none() {
@@ -952,6 +1015,14 @@ pub(crate) async fn spend_reset(
              This does not establish the previous outcome; check the original result and list balances."
         ));
     }
+    use_reserved_reset(omp, target).await
+}
+
+/// Both paths hold the same reset lock and have already committed their one-use claim.
+pub(super) async fn use_reserved_reset(
+    omp: &std::path::Path,
+    target: String,
+) -> Result<String, String> {
     child(&[
         omp.display().to_string(),
         "usage".into(),
@@ -1073,6 +1144,36 @@ mod tests {
     use super::*;
     use crate::store::relay::{OwnerWords, RelayWrite};
     use crate::store::tests::open_temp;
+
+    #[test]
+    fn broken_reset_schedules_never_select_the_immediate_path() {
+        for extra in [
+            json!({}),
+            json!({"count":1}),
+            json!({"at":"now"}),
+            json!({"at":"now","count":null}),
+            json!({"at":"now","count":"null"}),
+            json!({"at":"now","count":"1"}),
+            json!({"at":"now","count":2}),
+            json!({"at":"now","count":1,"resume":"chat"}),
+            json!({"at":"now","count":1,"when":"20m"}),
+            json!({"at":" now ","count":1}),
+            json!({"at":"null","count":1}),
+            json!({"at":null,"count":1}),
+            json!({"at":"20m"}),
+            json!({"at":"20m","count":2}),
+            json!({"at":"20m","count":1,"resume":""}),
+            json!({"at":"20m","count":1,"cron":"*/5 * * * *"}),
+            json!({"resume":"chat"}),
+            json!({"when":"20m"}),
+        ] {
+            let mut call = json!({"op":"omp.reset","message":"discord:1/2","reset":"codex/2"});
+            call.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert!(reset_action("omp.reset", &call).is_err(), "{call}");
+        }
+    }
 
     async fn hand(store: &Store, message: &str, target: &str, own: &str) {
         let write = RelayWrite::Handed {

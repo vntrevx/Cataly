@@ -14,6 +14,13 @@ use crate::store::host::HANDOFF_PREFIX;
 /// Owed replies the handoff names, newest first.
 const HANDOFF_OWED: i64 = 12;
 
+/// Only a regular transcript can be selected offline. A live session can
+/// still be waiting for OMP to create its file, which is not a rollover.
+pub(super) fn due(file: &str) -> Option<bool> {
+    let meta = std::fs::symlink_metadata(file).ok()?;
+    meta.is_file().then_some(meta.len() >= LEAD_ROLLOVER_BYTES)
+}
+
 impl Snapshot {
     /// An unpinned lead cannot hand off until the job finishes. While waiting
     /// for just that job it accepts input, but there is no running turn to steer.
@@ -23,10 +30,7 @@ impl Snapshot {
 
     /// Only the bound local file's metadata, never the transcript contents.
     fn rollover_due(&self) -> bool {
-        self.session_file.as_deref().is_some_and(|file| {
-            std::fs::symlink_metadata(file)
-                .is_ok_and(|meta| meta.is_file() && meta.len() >= LEAD_ROLLOVER_BYTES)
-        })
+        self.session_file.as_deref().and_then(due) == Some(true)
     }
 }
 

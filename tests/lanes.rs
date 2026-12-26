@@ -3909,6 +3909,35 @@ fn assert_reset_listing(listed: &str) {
     assert_eq!(row("Team")["reset"], "openai-codex/2");
 }
 
+fn check_owner_authority(b: &mut Bridge, session: &Value, said: &Cited, ops: &[Value]) {
+    let mut n = 0;
+    for op in ops {
+        for message in [
+            None,
+            Some(&said.stranger),
+            Some(&said.forward),
+            Some(&said.quoted),
+        ] {
+            let mut input = op.clone();
+            if let Some(m) = message {
+                input["message"] = json!(m);
+            }
+            n += 1;
+            let (why, err) = lead_tool(b, session, &format!("no{n}"), input);
+            assert!(err, "{op} ran without the owner's word: {why}");
+        }
+    }
+    // Following a PR needs no word: it reaches the PR job, which this hub lacks.
+    for op in ["pr.follow", "pr.unfollow"] {
+        let input = json!({ "op": op, "pr": "o/r#1" });
+        let (why, err) = lead_tool(b, session, &format!("{op}-free"), input);
+        assert!(
+            err && why.contains("no job of kind pr") && !why.contains("owner's message"),
+            "{op}: {why}"
+        );
+    }
+}
+
 /// Plan §7: on the owner's own message the lead reloads the config, spends the resets he named
 /// (once per account) and restarts the hub in place once its reply is posted, without asking
 /// again; a stranger's message, a forward, a quoted message or no message runs none of them.
@@ -3934,36 +3963,11 @@ fn owner_bound_ops_run_on_the_owners_word_only() {
     hub.write_config(&format!("{text}# changed by the owner\n"));
     let ops = [
         json!({ "op": "config.reload" }),
-        json!({ "op": "omp.reset", "reset": "openai-codex/1" }),
+        json!({ "op": "omp.reset", "reset": "openai-codex/1", "count": 1, "at": "now" }),
         json!({ "op": "hub.restart" }),
     ];
+    check_owner_authority(&mut b, &s, &said, &ops);
     let mut n = 0;
-    for op in &ops {
-        for message in [
-            None,
-            Some(&said.stranger),
-            Some(&said.forward),
-            Some(&said.quoted),
-        ] {
-            let mut input = op.clone();
-            if let Some(m) = message {
-                input["message"] = json!(m);
-            }
-            n += 1;
-            let (why, err) = lead_tool(&mut b, &s, &format!("no{n}"), input);
-            assert!(err, "{op} ran without the owner's word: {why}");
-        }
-    }
-    // Following a PR needs no word (owner decision of 2026-12-07): it reaches the PR job, which
-    // this hub lacks, instead of asking for the owner's message.
-    for op in ["pr.follow", "pr.unfollow"] {
-        let input = json!({ "op": op, "pr": "o/r#1" });
-        let (why, err) = lead_tool(&mut b, &s, &format!("{op}-free"), input);
-        assert!(
-            err && why.contains("no job of kind pr") && !why.contains("owner's message"),
-            "{op}: {why}"
-        );
-    }
     let now = status(&hub).unwrap();
     assert_eq!(
         now["config_digest"], before["config_digest"],
@@ -3984,6 +3988,23 @@ fn owner_bound_ops_run_on_the_owners_word_only() {
         status(&hub).unwrap()["config_digest"],
         before["config_digest"]
     );
+    // Optional nulls may arrive intact or be omitted by OMP. Neither authorizes a spend.
+    for partial in [
+        json!({}),
+        json!({"count":1}),
+        json!({"at":"now"}),
+        json!({"at":null,"count":1}),
+        json!({"at":"now","count":null}),
+        json!({"at":"now","count":1,"resume":"chat"}),
+    ] {
+        let mut input = with(&partial);
+        input["op"] = json!("omp.reset");
+        input["reset"] = json!("openai-codex/1");
+        n += 1;
+        let (why, err) = lead_tool(&mut b, &s, &format!("partial{n}"), input);
+        assert!(err, "{partial} ran: {why}");
+    }
+    assert!(!resets.exists(), "partial inputs must not invoke OMP");
     let (spent, err) = lead_tool(&mut b, &s, "reset1", with(&ops[1]));
     assert!(!err && spent.contains("spent openai-codex/1"), "{spent}");
     let (why, err) = lead_tool(&mut b, &s, "reset2", with(&ops[1]));
@@ -3991,10 +4012,12 @@ fn owner_bound_ops_run_on_the_owners_word_only() {
     let (listed, err) = lead_tool(&mut b, &s, "list", with(&json!({ "op": "omp.reset" })));
     assert!(!err, "{listed}");
     assert_reset_listing(&listed);
-    let team = with(&json!({ "op": "omp.reset", "reset": " CODEX / 002 " }));
+    let mut team = with(&ops[1]);
+    team["reset"] = json!(" CODEX / 002 ");
     let (spent, err) = lead_tool(&mut b, &s, "team", team);
     assert!(!err && spent.contains("spent openai-codex/2"), "{spent}");
-    let alias = with(&json!({ "op": "omp.reset", "reset": "codex/01" }));
+    let mut alias = with(&ops[1]);
+    alias["reset"] = json!("codex/01");
     let (why, err) = lead_tool(&mut b, &s, "alias", alias);
     assert!(err && why.contains("once per owner message"), "{why}");
     assert_eq!(
@@ -4024,7 +4047,10 @@ fn resets_do_not_overlap_or_retry_after_a_lost_result() {
     let (mut b, meta) = lead_bridge(&hub);
     let s = &meta["session"];
     let said = owner_says(&fake, &hub, 800_000_000_000_000_501, "reset Pro then Team");
-    let reset = |id| json!({"op":"omp.reset", "message":said.own, "reset":format!("codex/{id}")});
+    let reset = |id| {
+        json!({"op":"omp.reset", "message":said.own, "reset":format!("codex/{id}"),
+            "count":1, "at":"now"})
+    };
     let hold = data(&hub).join("reset-hold");
     let resets = data(&hub).join("resets");
     std::fs::write(&hold, "").unwrap();

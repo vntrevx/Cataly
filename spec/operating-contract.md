@@ -288,6 +288,9 @@ successful final delivery settles the owed reply. Owner-requested reminders rema
 59. Only the owner may authorize a saved reset for a specific account and amount. `/usage-reset` without
     arguments only lists accounts. The daemon never decides to redeem a coupon, buy credits or enable overage.
     A balance, urgency or another agent's approval is not consent. Compaction is not a quota reset.
+    The owner may specify a one-time use and request continuation of the same chat or local work
+    run. The hub starts within one minute of the requested time or skips it. A quota-blocked
+    session receives that continuation only after OMP confirms use. No other session is resumed.
     Hosted model fallback excludes usage limits; see `DESIGN.md` 9.2 for the limits of these controls.
 
 ### Onboarding

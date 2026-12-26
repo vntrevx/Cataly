@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
+use super::continuation::Continuation;
 use super::{
     Activity, Control, DeliverOutcome, Delivery, Snapshot, Status, TEXT_MAX, Timing, Workflow,
 };
@@ -472,6 +473,14 @@ fn working_binding(s: &Snapshot) -> Option<(&str, &str, &str)> {
     ))
 }
 
+/// A stale binding must retire before batching. Otherwise the first bound row
+/// sets a batch boundary, even if there are more continuations behind it.
+enum Continuations {
+    None,
+    First(usize),
+    Stale(usize),
+}
+
 /// A batch ready to be recorded and written.
 struct Batch {
     delivery: DeliveryRow,
@@ -526,7 +535,14 @@ impl Mailbox {
             .clone()
             .filter(|_| live && self.target == LEAD && req.identity.is_none())
             .map(|rid| (wake_id(&self.target, &rid), rid));
-        let alive = session.filter(|s| s.alive());
+        // A scheduled continuation must pass the same binding check on its first
+        // write as on a later flush. Admit it durably before choosing a batch.
+        let bound = req
+            .identity
+            .as_deref()
+            .and_then(Continuation::binding)
+            .is_some();
+        let alive = session.filter(|s| !bound && s.alive());
         // A running turn can queue more input without a transcript scan per earlier write.
         // Use the same view to choose the batch: this exception must never admit an idle wake.
         let (target, wake) = (self.target.clone(), early.clone());
@@ -571,9 +587,11 @@ impl Mailbox {
                 .await
                 .map_err(|e| e.to_string())?;
             let (receipt, stored) = self.admitted(req, done).await?;
-            let notes = match stored {
-                Some(_) => self.flush_with(session, limits).await,
-                None => Ok(Vec::new()),
+            // A supervisor may have stopped between admission and the first flush.
+            let notes = if stored.is_some() || (bound && receipt.state == ReceiptState::Waiting) {
+                self.flush_with(session, limits).await
+            } else {
+                Ok(Vec::new())
             };
             return Ok((receipt, stored, self.stored_anyway(notes)));
         };
@@ -1011,6 +1029,18 @@ impl Mailbox {
                 }
                 Check::Parked => {}
                 Check::Resend => {
+                    // A parked lane can reopen the very same transcript under a new
+                    // run. Proven absence lets us re-batch unaffected rows separately.
+                    if self.target != LEAD
+                        && let Some(view) = current.as_deref()
+                    {
+                        let id = delivery.id.clone();
+                        let rows = self.store.read(move |r| r.inbox_rows_of(&id)).await?;
+                        if let Continuations::Stale(_) = self.continuations(&rows, view).await? {
+                            self.resolve(&delivery.id, "superseded", None).await?;
+                            continue;
+                        }
+                    }
                     if !blocked
                         && let (Some(session), Some(view)) = (session, current.as_deref())
                         && let Some(note) = self.resend(&delivery, session, view, limits).await?
@@ -1022,21 +1052,7 @@ impl Mailbox {
                 Check::InDoubt(reason) => {
                     notes.push(self.in_doubt(&delivery.id, reason).await?);
                 }
-                Check::Failed(reason) => {
-                    self.resolve(&delivery.id, "failed", Some(reason.clone()))
-                        .await?;
-                    let id = delivery.id.clone();
-                    let rows = self
-                        .store
-                        .read(move |r| Ok(r.inbox_rows_of(&id)?.len()))
-                        .await?;
-                    notes.push(Note::Failed {
-                        delivery: delivery.id.clone(),
-                        rows,
-                        workflow: batch_workflow(&delivery.text),
-                        reason,
-                    });
-                }
+                Check::Failed(reason) => notes.push(self.failed(delivery, reason).await?),
                 Check::Misdelivered(found_session) => {
                     let detail = format!(
                         "misdelivered: meant for session {}, found in session {found_session}",
@@ -1067,6 +1083,22 @@ impl Mailbox {
             notes.push(note);
         }
         Ok(notes)
+    }
+
+    async fn failed(&self, delivery: DeliveryRow, reason: String) -> Result<Note, StoreError> {
+        self.resolve(&delivery.id, "failed", Some(reason.clone()))
+            .await?;
+        let id = delivery.id.clone();
+        let rows = self
+            .store
+            .read(move |r| Ok(r.inbox_rows_of(&id)?.len()))
+            .await?;
+        Ok(Note::Failed {
+            delivery: delivery.id,
+            rows,
+            workflow: batch_workflow(&delivery.text),
+            reason,
+        })
     }
 
     async fn resolve(
@@ -1359,6 +1391,61 @@ impl Mailbox {
         self.write(session, id, outgoing, inbox).await
     }
 
+    /// Ordinary inbox rows follow their mailbox. Only reset notices carry a
+    /// conversation binding; no lane lookup on the ordinary delivery path.
+    async fn continuations(
+        &self,
+        rows: &[InboxRow],
+        snapshot: &Snapshot,
+    ) -> Result<Continuations, StoreError> {
+        let mut lane = None;
+        let mut found = Continuations::None;
+        for (index, row) in rows.iter().enumerate() {
+            let Some(binding) = row.identity.as_deref().and_then(Continuation::binding) else {
+                continue;
+            };
+            if self.target != LEAD && lane.is_none() {
+                let key = self.target.clone();
+                let stored = self.store.read(move |r| r.lane(&key)).await?;
+                let Some(rec) = stored.and_then(|l| serde_json::from_str(&l.record).ok()) else {
+                    return Ok(Continuations::Stale(index));
+                };
+                lane = Some(rec);
+            }
+            if row.sender != HUB_SENDER
+                || !Continuation::matches_notice(binding, snapshot, lane.as_ref())
+            {
+                return Ok(Continuations::Stale(index));
+            }
+            if matches!(found, Continuations::None) {
+                found = Continuations::First(index);
+            }
+        }
+        Ok(found)
+    }
+
+    /// Remove stale notices before deciding whether the queue can wake the session.
+    async fn pending_reset(
+        &self,
+        rows: &mut Vec<InboxRow>,
+        snapshot: &Snapshot,
+    ) -> Result<Option<usize>, StoreError> {
+        loop {
+            match self.continuations(rows, snapshot).await? {
+                Continuations::None => return Ok(None),
+                Continuations::First(index) => return Ok(Some(index)),
+                Continuations::Stale(index) => {
+                    self.store
+                        .host(HostWrite::RetirePending {
+                            target: self.target.clone(),
+                            id: rows.remove(index).id,
+                        })
+                        .await?;
+                }
+            }
+        }
+    }
+
     /// The batch of pending rows, and `extra` (a message being admitted), that may go to `session`
     /// now; `None` when nothing may go. A batch of `extra` alone takes the `early` ID when given.
     /// `pending` is the target's pending rows when the caller has just read them.
@@ -1410,11 +1497,6 @@ impl Mailbox {
         if quota_blocked {
             rows.retain(|r| may_go(r.owner, r.identity.as_deref()));
         }
-        // Quiet notes never wake a session (COORD-10).
-        if !rows.iter().any(|r| r.urgent || r.owner) && !extra.is_some_and(|m| m.urgent || m.owner)
-        {
-            return Ok(None);
-        }
         if let Some(index) = rows.iter().position(|row| {
             row.identity
                 .as_deref()
@@ -1423,11 +1505,20 @@ impl Mailbox {
         {
             prefix.rotate_right(1);
         }
+        let reset = self.pending_reset(&mut rows, snapshot).await?;
+        // Check the whole queue: a reset wakes any quiet prefix ahead of it.
+        if !rows.iter().any(|r| r.urgent || r.owner) && !extra.is_some_and(|m| m.urgent || m.owner)
+        {
+            return Ok(None);
+        }
+        // Bound notices are always admitted before batching. Give each its own
+        // delivery so it cannot inherit an adjacent owner's reply route on replay.
         let now = now_ms();
         let mut parts: Vec<(&str, i64, &str)> = rows
             .iter()
             .map(|r| (r.sender.as_str(), r.created_ms, r.text.as_str()))
             .chain(extra.map(|m| (m.sender.as_str(), now, m.text.as_str())))
+            .take(reset.map_or(usize::MAX, |at| at.max(1)))
             .collect();
         // A selection applies to exactly one brief; it cannot steer or consume adjoining
         // work. Earlier ordinary input still goes first and later input waits behind it.
@@ -1448,7 +1539,11 @@ impl Mailbox {
         Ok(Some(Batch {
             delivery: DeliveryRow {
                 id,
-                target: self.target.clone(),
+                target: if reset == Some(0) {
+                    crate::store::host::reset_target(&self.target)
+                } else {
+                    self.target.clone()
+                },
                 handle: snapshot.handle.clone(),
                 session_id: session_id.clone(),
                 session_file: file.clone(),
@@ -1585,7 +1680,7 @@ fn same_session(d: &DeliveryRow, s: &Snapshot) -> bool {
 }
 
 /// Whether two recorded paths name the same session file: equal, or the same file once resolved.
-fn same_file(a: &str, b: &str) -> bool {
+pub(super) fn same_file(a: &str, b: &str) -> bool {
     a == b || std::fs::canonicalize(a).is_ok_and(|a| std::fs::canonicalize(b).is_ok_and(|b| a == b))
 }
 
@@ -3193,6 +3288,113 @@ mod tests {
         }));
         fake.wait_for(session, |s| s.fresh && s.quota_blocked.is_some())
             .await;
+    }
+
+    #[tokio::test]
+    async fn scheduled_reset_wakes_only_the_resumed_chat_once_through_quota() {
+        let (mailbox, fake, session, _dir) = box_and_session("reset-resume").await;
+        let target = Continuation::chat(fake.session_id(), fake.file().display().to_string());
+        let message = target.message("0123456789abcdef").unwrap();
+        session.close(false).await.unwrap();
+        let (_, ordinary) = mailbox.admit(&automatic("event:42", true)).await.unwrap();
+        mailbox.admit(&message).await.unwrap();
+
+        let (next, live) = resumed(&fake, "h2", true).await;
+        hit_quota(&next, &live).await;
+        // A supervisor recovery can repeat dispatch either side of the first write.
+        mailbox.deliver(&message, Some(&*live)).await.unwrap();
+        mailbox.deliver(&message, Some(&*live)).await.unwrap();
+        let prompts = next.seen("prompt");
+        assert_eq!(prompts.len(), 1);
+        let text = prompts[0]["message"].as_str().unwrap();
+        assert!(text.contains("from cataly\n[scheduled reset confirmed]"));
+        assert!(!text.contains("event:42"));
+        assert_eq!(
+            mailbox.receipt(None, ordinary.unwrap()).await.state,
+            ReceiptState::Waiting
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduled_reset_is_invisible_to_legacy_readers_pending_and_sent() {
+        let (mailbox, fake, session, dir) = box_and_session("reset-rollback").await;
+        let target = Continuation::chat(fake.session_id(), fake.file().display().to_string());
+        let reset = target.message("0123456789abcdef").unwrap();
+        let later = owner("later owner input", Some("later"));
+        mailbox.admit(&reset).await.unwrap();
+        mailbox.admit(&later).await.unwrap();
+
+        // 0.2.32 knows both ordinary and managed mail, but not session bindings.
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        let legacy = || {
+            db.prepare(
+                "SELECT text FROM inbox WHERE target IN ('lead', 'workflow:lead') AND state = 'pending' \
+                 UNION ALL SELECT text FROM deliveries WHERE target IN ('lead', 'workflow:lead') \
+                 AND state = 'sent'",
+            )?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        };
+        assert_eq!(legacy().unwrap(), ["later owner input"]);
+        mailbox.flush(Some(&*session)).await.unwrap();
+        assert_eq!(legacy().unwrap(), ["later owner input"]);
+        let (receipt, stored) = mailbox.admit(&reset).await.unwrap();
+        assert_eq!((receipt.state, stored), (ReceiptState::Sent, None));
+        assert!(mailbox.unconfirmed().await);
+        session.close(false).await.unwrap();
+        let (next, live) = resumed(&fake, "h2", true).await;
+        mailbox.flush(Some(&*live)).await.unwrap();
+        let (receipt, stored, _) = mailbox.deliver(&reset, Some(&*live)).await.unwrap();
+        assert_eq!((receipt.state, stored), (ReceiptState::Delivered, None));
+
+        for (process, message) in [(&fake, &reset), (&next, &later)] {
+            let prompts = process.seen("prompt");
+            assert_eq!(prompts.len(), 1);
+            let text = prompts[0]["message"].as_str().unwrap();
+            assert_eq!(text.split_once('\n').unwrap().1, message.text);
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_reset_wakes_a_quiet_prefix_without_joining_an_owner_batch() {
+        let (mailbox, fake, session, _dir) = box_and_session("reset-ordered").await;
+        let target = Continuation::chat(fake.session_id(), fake.file().display().to_string());
+        let reset = target.message("0123456789abcdef").unwrap();
+        let note = automatic("event:42", false);
+        streaming(&fake, &session).await;
+        mailbox.admit(&note).await.unwrap();
+        mailbox.deliver(&reset, Some(&*session)).await.unwrap();
+        let later = owner("unrelated", Some("later"));
+        mailbox.deliver(&later, Some(&*session)).await.unwrap();
+        mailbox.flush(Some(&*session)).await.unwrap();
+        for message in [note, reset, later] {
+            let text = fake.boundary().unwrap();
+            assert_eq!(text.split_once('\n').unwrap().1, message.text);
+        }
+        assert!(fake.boundary().is_none());
+    }
+
+    #[tokio::test]
+    async fn scheduled_reset_does_not_follow_a_chat_id_to_another_file() {
+        let (mailbox, fake, session, _dir) = box_and_session("reset-stale").await;
+        let target = Continuation::chat(fake.session_id(), fake.file().display().to_string());
+        let message = target.message("0123456789abcdef").unwrap();
+        let (_, id) = mailbox.admit(&message).await.unwrap();
+        session.close(false).await.unwrap();
+
+        let fresh = Fake::start();
+        let (live, _) = fresh.bind(spec("h2", None)).await.unwrap();
+        mailbox.admit(&owner("independent", None)).await.unwrap();
+        mailbox.flush(Some(&*live)).await.unwrap();
+        let prompts = fresh.seen("prompt");
+        assert_eq!(prompts.len(), 1);
+        let text = prompts[0]["message"].as_str().unwrap();
+        assert!(text.ends_with("from owner\nindependent"));
+        assert!(!text.contains("[scheduled reset confirmed]"));
+        assert_eq!(
+            mailbox.receipt(message.request_id, id.unwrap()).await.state,
+            ReceiptState::Failed
+        );
     }
 
     #[tokio::test]

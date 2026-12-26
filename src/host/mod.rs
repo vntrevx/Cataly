@@ -6,6 +6,7 @@
 //! milestone 6 implements the same two traits over the bridge connection instead of rpc-ui.
 
 pub(crate) mod bridge;
+pub(crate) mod continuation;
 pub(crate) mod dialogs;
 pub(crate) mod headless;
 pub(crate) mod hosted;

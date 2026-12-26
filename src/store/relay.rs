@@ -208,9 +208,8 @@ pub(crate) enum RelayWrite {
     },
     /// Forgets all state of a relay (the owner's explicit reset).
     Reset { relay: String },
-    /// Restarts the retention of an owner message's hand-off and its answer's parts from now: a
-    /// timer that names it came due, so Cataly's follow-up to it can still be posted where the
-    /// answer went.
+    /// Restarts retention of an owner message's hand-off and answer before a due timer or
+    /// scheduled reset stops pinning it, so a follow-up can still go where the answer went.
     Keep {
         relay: String,
         room: String,
@@ -1636,9 +1635,10 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
     let category = host::CATEGORY;
     tx.execute(
         &format!("WITH watched(ref) AS (SELECT CASE WHEN json_valid(doc) THEN \
-         CASE WHEN kind = ?2 THEN json_extract(doc, '$.message') ELSE \
-         json_extract(doc, '$.relay') || ':' || json_extract(doc, '$.room') || '/' || \
-         json_extract(doc, '$.message') END END FROM coord WHERE kind IN (?2, ?3)) \
+         CASE kind WHEN ?2 THEN json_extract(doc, '$.message') \
+                   WHEN ?8 THEN json_extract(doc, '$.resume.message') \
+                   ELSE json_extract(doc, '$.relay') || ':' || json_extract(doc, '$.room') || '/' || \
+                        json_extract(doc, '$.message') END END FROM coord WHERE kind IN (?2, ?3, ?8)) \
          DELETE FROM handoffs AS h WHERE h.updated_ms < ?1 AND h.state = 'delivered' \
          AND h.answer <> 'posting' AND (h.answer <> 'waiting' OR (h.target <> ?4 AND NOT ({category}))) \
          AND (h.thread_owner_text IS NULL OR NOT EXISTS (\
@@ -1667,7 +1667,8 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
             inbox::LEAD,
             RESTART_RESULT_SUFFIX,
             PROGRESS_SUFFIX,
-            FINAL_SUFFIX
+            FINAL_SUFFIX,
+            super::coord::USAGE_RESET
         ],
     )?;
     // Routing can outlive the proof. Only a queued 'handed' row can retry.
@@ -4036,6 +4037,89 @@ mod tests {
         store.maintain(later).await.unwrap();
         assert!(row("13").await.unwrap().is_none(), "gone with the timer");
         assert_eq!(parts("13~abcdef012345").await.unwrap(), [] as [PartRow; 0]);
+    }
+
+    #[tokio::test]
+    async fn a_scheduled_reset_keeps_its_reply_route_until_after_the_wake() {
+        use crate::store::coord::{CoordWrite, USAGE_RESET};
+        let (store, _w, dir) = open_temp("relay-keep-reset");
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        db.execute_batch(
+            "INSERT INTO positions (relay, room, position, updated_ms)
+             VALUES ('discord', 'c', 12, 1), ('discord', 'other', 12, 1);
+             INSERT INTO handoffs (relay, room, message, seq, target, request_id, digest, state,
+                                   answer, created_ms, updated_ms)
+             VALUES ('discord', 'c', '12', 12, 'lead', 'a', 'd', 'delivered', 'posted', 1, 1),
+                    ('discord', 'other', '12', 12, 'lead', 'b', 'd', 'delivered', 'posted', 1, 1);
+             INSERT INTO outbox_parts (relay, room, source, idx, text, nonce, destination, state,
+                                       created_ms, updated_ms)
+             VALUES ('discord', 'c', '12', 0, 'answer', 'a', 'thread', 'confirmed', 1, 1),
+                    ('discord', 'c', '12~abcdef012345', 0, 'update', 'b', 'thread', 'confirmed', 1, 1);",
+        )
+        .unwrap();
+        let doc = r#"{"phase":"confirmed","resume":{"message":"discord:c/12"}}"#;
+        for (id, body) in [("reset", doc), ("local", r#"{"resume":{"message":null}}"#)] {
+            store
+                .coord(CoordWrite::Put {
+                    kind: USAGE_RESET.into(),
+                    id: id.into(),
+                    doc: body.into(),
+                    expect: None,
+                })
+                .await
+                .unwrap();
+        }
+        let check = |q: &Reads| {
+            assert!(q.handoff("discord", "other", "12")?.is_none());
+            assert_eq!(q.handoff("discord", "c", "12")?.unwrap().answer, "posted");
+            for source in ["12", "12~abcdef012345"] {
+                assert!(matches!(q.parts("discord", "c", source)?.as_slice(),
+                    [p] if p.state == "confirmed" && p.destination.as_deref() == Some("thread")));
+            }
+            Ok(())
+        };
+        store.maintain(crate::sys::now_ms()).await.unwrap();
+        store.read(check).await.unwrap();
+
+        // The wake refreshes the hand-off before consuming its last pin. Even an
+        // immediate maintenance pass must leave time to post the follow-up.
+        let wake = crate::sys::now_ms();
+        store
+            .relay(RelayWrite::Keep {
+                relay: "discord".into(),
+                room: "c".into(),
+                message: "12".into(),
+            })
+            .await
+            .unwrap();
+        store
+            .coord(CoordWrite::Swap {
+                kind: USAGE_RESET.into(),
+                id: "reset".into(),
+                old: doc.into(),
+                doc: None,
+            })
+            .await
+            .unwrap();
+        store.maintain(wake + KEEP_MS).await.unwrap();
+        store.read(check).await.unwrap();
+        store
+            .maintain(crate::sys::now_ms() + KEEP_MS + 1)
+            .await
+            .unwrap();
+        store
+            .read(|q| {
+                assert!(q.handoff("discord", "c", "12")?.is_none());
+                for source in ["12", "12~abcdef012345"] {
+                    assert_eq!(
+                        q.parts("discord", "c", source)?,
+                        Vec::<super::PartRow>::new()
+                    );
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
