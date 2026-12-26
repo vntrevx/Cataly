@@ -1951,7 +1951,7 @@ mod tests {
                     assert_eq!(expected.next(), Some(account));
                     Ok(match account {
                         ChatAccount::ChatGpt => vec!["openai-codex/old".into()],
-                        ChatAccount::Claude => refreshed.iter().map(|id| id.to_string()).collect(),
+                        ChatAccount::Claude => refreshed.iter().map(ToString::to_string).collect(),
                     })
                 },
             )
