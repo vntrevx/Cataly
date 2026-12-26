@@ -44,7 +44,6 @@ struct Request {
 
 impl Request {
     fn summary(&self, id: &str, en: bool) -> String {
-        let at = timers::when(self.due_ms);
         let state = match (self.phase, en) {
             (Phase::Pending, true) => "scheduled",
             (Phase::Running, true) => "in progress",
@@ -53,15 +52,30 @@ impl Request {
             (Phase::Running, false) => "실행 중",
             (Phase::Confirmed, false) => "사용 확인",
         };
+        self.terms(id, state, en)
+    }
+
+    fn terms(&self, id: &str, state: &str, en: bool) -> String {
+        let at = timers::when(self.due_ms);
         let mut text = if en {
-            format!("{state} {id}: {} x1 at {at}", self.target)
+            format!("{state} {id}: {} x1 at {at}; resume: ", self.target)
         } else {
-            format!("{state} {id}: {} 1장 · {at}", self.target)
+            format!("{state} {id}: {} 1장 · {at} · 재개: ", self.target)
         };
-        if let Some(to) = &self.resume {
-            text.push_str(if en { "; resume " } else { " · 재개: " });
-            text.push_str(&to.label());
+        match &self.resume {
+            Some(to) => text.push_str(&to.label()),
+            None => text.push_str(if en { "none" } else { "없음" }),
         }
+        text
+    }
+
+    fn receipt(&self, id: &str, en: bool) -> String {
+        let mut text = self.summary(id, en);
+        text.push_str(if en {
+            "\nResets run one at a time, earliest due first. If a previous reset delays the start by 60s or more, this order is skipped."
+        } else {
+            "\n예약 시각 순으로 한 건씩 처리합니다. 앞선 초기화 때문에 시작이 60초 이상 늦어지면 이 예약은 실행하지 않습니다."
+        });
         text
     }
 
@@ -125,7 +139,8 @@ async fn entries(store: &Store) -> Result<Vec<Entry>, String> {
             ),
         }
     }
-    entries.sort_by_key(|e| e.request.due_ms);
+    // coord_all already orders by ID, the final tie-breaker for simultaneous orders.
+    entries.sort_by_key(|e| (e.request.due_ms, e.doc.at_ms));
     Ok(entries)
 }
 
@@ -154,11 +169,7 @@ async fn cancel(
     if request.binding != bound || request.phase != Phase::Pending {
         return Err(late.into());
     }
-    let text = if en {
-        format!("cancelled {}", doc.id)
-    } else {
-        format!("예약 취소: {}", doc.id)
-    };
+    let text = request.terms(&doc.id, if en { "cancelled" } else { "예약 취소" }, en);
     if store
         .coord(Entry { doc, request }.remove())
         .await
@@ -287,7 +298,7 @@ pub(crate) async fn manage<T: Runtime>(
                 resume,
                 phase: Phase::Pending,
             };
-            let text = request.summary(&id, en);
+            let text = request.receipt(&id, en);
             let write = LeadWrite::ScheduleReset {
                 doc: request.encode().map_err(|_| unavailable)?,
                 source: ResetSource::Order {

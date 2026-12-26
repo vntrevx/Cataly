@@ -84,7 +84,7 @@ supervision timers, delivery locks) are referenced, not repeated.
 | OPC-60 | Worker brief content: source references, relevant facts only, allowed repo and branch, acceptance, things to preserve, unfinished external effects with receipts, resume point, real deadline only | lead | KEEP | [both] Daemon brief has typed fields; model fills them. |
 | OPC-61 | Follow-ups keep the original scope; paths in a brief grant nothing; conflicts go back to the lead | lanes | KEEP | [prompt] Removed in 0.2.11. |
 | OPC-62 | Check an uncertain external effect by its receipt before repeating it | all | KEEP | [prompt] |
-| OPC-63 | The owner chooses the action and amount; Cataly adds no second confirmation | all | KEEP | [both] `/usage-reset` requires a listed target and count `1` to spend. The lead interprets the owner's request for `omp.reset`. Both share one attempt per account per owner message, one at a time. OMP handles its own shell permissions. |
+| OPC-63 | The owner chooses the action and amount; Cataly adds no second confirmation | all | KEEP | [both] One explicit owner instruction suffices. Standalone `/usage-reset` requires a listed target and count `1` to spend. For `omp.reset` the lead interprets free text; the hub authenticates the author but cannot verify that interpretation. Both share one attempt per account per owner message, one at a time. OMP handles its own shell permissions. |
 | OPC-64 | Quota exhausted: stop model work, keep progress, report, wait; no switching account, provider or model, no retry | all | KEEP | [code] Daemon detects it and suppresses all nudges and reminders. |
 | OPC-65 | The spending paragraph repeated in every prompt and reminder | all | SIMPLIFY | Once in the shared skill, enforced by OPC-63/64. |
 | OPC-66 | Onboarding: one consent question before reading anything; a no is recorded and stays final until the owner brings onboarding up himself | lead | KEEP | [code] Consent state stored by daemon. |
@@ -289,8 +289,14 @@ successful final delivery settles the owed reply. Owner-requested reminders rema
     arguments only lists accounts. The daemon never decides to redeem a coupon, buy credits or enable overage.
     A balance, urgency or another agent's approval is not consent. Compaction is not a quota reset.
     The owner may specify a one-time use and request continuation of the same chat or local work
-    run. The hub starts within one minute of the requested time or skips it. A quota-blocked
-    session receives that continuation only after OMP confirms use. No other session is resumed.
+    run. Check the normalized reservation against the request; use a standalone `/usage-reset`
+    command for exact terms. Overlapping reservations are allowed. The hub processes them in
+    due-time order, breaking ties by earliest storage time, then by stable reservation ID.
+    Only one reset may run at a time, including immediate use. A slow call can exhaust the
+    next order's start window: each order must start before its own due time plus 60 seconds
+    or be marked missed without retry. Space time-critical orders apart.
+    A quota-blocked session receives that continuation only after OMP confirms use.
+    No other session is resumed.
     Hosted model fallback excludes usage limits; see `DESIGN.md` 9.2 for the limits of these controls.
 
 ### Onboarding

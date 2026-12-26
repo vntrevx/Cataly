@@ -467,6 +467,11 @@ reset on December 27 at 5 am Korea time and continue this chat.” To continue a
 specific local work session instead, name it. Cataly gives you a reservation ID,
 not a receipt for use. Without a request to continue, the reset won't start work.
 
+The hub verifies who sent the message, but it can't verify that the model understood
+your wording. Check the account, count, time and continuation in the reservation
+against what you asked for. For exact terms, use a standalone `/usage-reset` command.
+Either way, one explicit instruction is enough.
+
 The hub runs this order even if the chat later hits its limit. A normal reminder
 doesn't do that. If you are already at quota, use a text command without a model turn:
 
@@ -491,8 +496,13 @@ only. The Discord picker is for listing or immediate use; send schedules as text
 - `/usage-reset cancel <id>` cancels a pending reservation. To change it, cancel
   first and send a new order. A cancellation cannot undo an attempt already started.
 
-Reservations survive restarts. The hub must be able to start the reset within one
-minute of the requested time. It checks the same account and usable balance again.
+Reservations survive restarts and can overlap. The hub runs scheduled resets in
+due-time order, one at a time. Immediate resets use the same slot. Each scheduled
+reset must start before 60 seconds have elapsed from its own due time. A slow call
+can use up the next reset's window. The hub marks that reset missed and doesn't
+retry it. Space time-critical orders apart and avoid immediate use near those times.
+
+The hub checks the same account and usable balance again before use.
 Scheduling needs a login that OMP identifies by both email and workspace. If
 you have an older login missing those details, sign in again with OMP before
 scheduling. Immediate use and balance checks don't require a new login.

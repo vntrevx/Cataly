@@ -337,6 +337,63 @@ fn a_closed_run_cannot_authorize_a_reset_even_if_the_same_work_is_reopened() {
 }
 
 #[test]
+fn overlapping_resets_run_one_at_a_time_in_due_order() {
+    let fake = FakeDiscord::start();
+    let mut hub = usage_reset_hub(&fake);
+    let accounts = json!({"accounts":[
+        {"provider":"openai-codex","credentialId":1,"accountId":"one","orgId":"one",
+         "email":"one@example.invalid","availableCount":1,"redeemableCount":1},
+        {"provider":"openai-codex","credentialId":2,"accountId":"two","orgId":"two",
+         "email":"two@example.invalid","availableCount":1,"redeemableCount":1}
+    ]});
+    hub.fixture("omp", "reset-accounts.json", Some(&accounts.to_string()));
+    hub.fixture("omp", "reset-hold", Some(""));
+    let base = id_now(0);
+    let later = direct(&fake, base, "/usage-reset codex/1 1 at 1810s");
+    assert!(later.contains("openai-codex/1"), "{later}");
+    let earlier = direct(&fake, base + 1, "/usage-reset codex/2 1 at 1800s");
+    let first = schedule_id(&earlier);
+    assert!(
+        earlier.contains("one at a time") && earlier.contains("60s"),
+        "{earlier}"
+    );
+
+    // Restart ten seconds into the first window, just as the second opens.
+    assert!(hub.stop().success());
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    let changed = db
+        .execute(
+            "UPDATE coord SET doc = json_set(doc, '$.due_ms', ?1 - CASE WHEN id = ?2 THEN 10000 ELSE 0 END) \
+             WHERE kind = 'usage_reset'",
+            rusqlite::params![jiff::Timestamp::now().as_millisecond(), first],
+        )
+        .unwrap();
+    assert_eq!(changed, 2);
+    hub.start();
+    hub.until(WAIT, || (!attempts(&hub).is_empty()).then_some(()));
+    let phase = |target| {
+        db.query_row(
+            "SELECT json_extract(doc, '$.phase') FROM coord \
+             WHERE kind = 'usage_reset' AND json_extract(doc, '$.target') = ?1",
+            [target],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(phase(ACCOUNT), "running");
+    assert_eq!(phase("openai-codex/1"), "pending");
+    assert_eq!(attempts(&hub), ["usage reset openai-codex/2"]);
+
+    hub.fixture("omp", "reset-hold", None);
+    finished(&hub);
+    assert!(hub.stop().success());
+    assert_eq!(
+        attempts(&hub),
+        ["usage reset openai-codex/2", "usage reset openai-codex/1"]
+    );
+}
+
+#[test]
 fn a_crash_during_redemption_never_starts_a_second_child() {
     let fake = FakeDiscord::start();
     let mut hub = usage_reset_hub(&fake);
