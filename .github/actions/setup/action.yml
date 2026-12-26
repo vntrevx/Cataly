@@ -9,9 +9,6 @@ inputs:
   target:
     description: The release target this job builds (linux-x64, linux-arm64, darwin-arm64, windows-x64).
     required: true
-  variant:
-    description: Set by jobs of one name that build differently (`voice`); added to the cache key.
-    default: ""
   bun:
     description: Whether the job needs Bun.
     default: "true"
@@ -37,13 +34,13 @@ runs:
         flock "$HOME/.cache/cataly-ci/rustup.lock" sh -c 'rustup show active-toolchain || rustup toolchain install'
     # Downloaded crates and compiled dependencies only (the workspace's own crates are always
     # rebuilt); every build and test step runs as it would without the cache. The action keys on
-    # the job, the OS, the CPU, rustc and Cargo.lock; the target and variant are added here.
+    # the job, the OS, the CPU, rustc and Cargo.lock; the target is added here.
     - if: runner.environment != 'self-hosted'
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
-        key: ${{ inputs.target }}${{ inputs.variant && '-' || '' }}${{ inputs.variant }}
+        key: ${{ inputs.target }}
     # A self-hosted runner keeps `target` on its own disk: one folder per runner, then per job,
-    # target, variant, and Cargo.lock with rust-toolchain.toml, so the runners sharing the machine
+    # target, and Cargo.lock with rust-toolchain.toml, so the runners sharing the machine
     # never share a folder, and a runner runs one job at a time in it. Every branch builds in the
     # same folder: Cargo's fingerprints rebuild what a branch changed, as on a developer's machine,
     # and a new branch starts from the dependencies already built (a folder per branch started every
@@ -53,19 +50,14 @@ runs:
     # moved, since its binaries hold that path. `target` in the checkout is a link to it for the
     # workflow's own `target/release/cataly` (checkout's clean removes the link, not the folder);
     # ~/.cargo keeps the downloaded crates. A runner keeps its 5 most recently used folders (build,
-    # build with voice and cargo deny, with room for a changed Cargo.lock); folders unused for 7
-    # days go; and while less than 16 GiB is free, the least recently used folders go first, never
-    # another runner's folder used in the last 3 hours (its job may be in it). 16 GiB is what three
-    # jobs starting together after a Cargo.lock change fill (a build with voice reaches 4.8 GiB, a
-    # build 4.0 GiB), with the test runs writing to /tmp beside them. A higher floor evicted the
-    # folders the next jobs needed: the system takes 17 GiB of the cue machine's 72 GiB disk and
-    # each runner's two build folders 8.8 GiB, so with a 30 GiB floor most jobs started from nothing.
+    # cargo deny and room for a changed Cargo.lock); folders unused for 7 days go. Keep 16 GiB
+    # free for three concurrent builds and their tests, evicting the least recently used folders
+    # first but never another runner's folder used in the last 3 hours (its job may be in it).
     - if: runner.environment == 'self-hosted'
       name: Target folder kept on the self-hosted runner
       shell: bash
       env:
-        TARGET: ${{ inputs.target }}${{ inputs.variant && '-' || '' }}${{ inputs.variant }}
-        BRANCH: ${{ github.head_ref || github.ref_name }}
+        TARGET: ${{ inputs.target }}
       run: |
         set -euo pipefail
         root="$HOME/.cache/cataly-ci/targets"

@@ -61,7 +61,6 @@ pub(crate) struct QueuedOp {
     revoked: Option<futures_util::future::BoxFuture<'static, ()>>,
 }
 
-#[cfg(any(feature = "voice", test))]
 impl QueuedOp {
     pub(crate) fn voice(
         guild: u64,

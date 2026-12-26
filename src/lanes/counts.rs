@@ -83,7 +83,6 @@ impl<R: Runtime> Lanes<R> {
 
     /// Voice's lane status read (VOICE req. 69): every open lane with its live state and since
     /// when, then the sessions that are not lanes (`others`).
-    #[cfg_attr(not(feature = "voice"), allow(dead_code))]
     pub(crate) async fn status_lines(&self, others: &[String]) -> Result<String, String> {
         let rows = self
             .env
@@ -130,7 +129,6 @@ impl<R: Runtime> Lanes<R> {
 
     /// Voice's report read (VOICE req. 69): the newest current-run report of up to `count` open
     /// lanes, newest first, each cut to `each` characters.
-    #[cfg_attr(not(feature = "voice"), allow(dead_code))]
     pub(crate) async fn newest_reports(&self, count: usize, each: usize) -> Result<String, String> {
         let newest = self
             .env

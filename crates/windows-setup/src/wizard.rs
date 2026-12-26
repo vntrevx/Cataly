@@ -1469,7 +1469,7 @@ impl Wizard {
                     changed = true;
                 }
                 Ok(Event::Completion(completion)) if connecting => {
-                    // Core already has a home-channel button instead of a panel link.
+                    // With the panel disabled, the primary button already opens home.
                     if matches!(completion, Completion::Home(_)) {
                         self.home = None;
                     }

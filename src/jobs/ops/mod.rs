@@ -1,16 +1,11 @@
 //! Operations shared by CLI status, owner-directed category changes and the optional live panel.
 
 pub(crate) mod category;
-#[cfg(feature = "ops")]
 pub(crate) mod media;
-#[cfg(feature = "ops")]
 pub(crate) mod panel;
-#[cfg(feature = "ops")]
 pub(crate) mod recovery;
-#[cfg(feature = "ops")]
 pub(crate) mod render;
 pub(crate) mod status;
-#[cfg(any(feature = "ops", feature = "voice"))]
 pub(crate) mod voice;
 pub(crate) mod work;
 
@@ -34,7 +29,6 @@ pub(crate) type PeopleFn = Arc<dyn Fn() -> BoxFut<'static, People> + Send + Sync
 impl Ctx {
     pub(crate) fn set_people(&self, people: PeopleFn) {
         let _ = self.people.set(people);
-        #[cfg(feature = "ops")]
         self.ops.wake.notify_one();
     }
 
@@ -62,7 +56,7 @@ fn same_model_panel(config: &Config, disk: &Config) -> bool {
 
 impl Jobs {
     /// Apply a confirmed switch to the selected lead and its start settings. The CLI also
-    /// completes interrupted switches, even when this build has no live panel.
+    /// completes interrupted switches, even when no live panel is configured.
     pub(crate) async fn change_panel_lead<R: Runtime>(
         &self,
         lead: &Lead<R>,

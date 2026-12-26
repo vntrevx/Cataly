@@ -108,13 +108,12 @@ pub(crate) struct Config {
     pub(crate) jobs: BTreeMap<String, Arc<Job>>,
     pub(crate) voice: voice::VoiceConfig,
     /// `[phone]`: calls to the owner's phone.
-    #[cfg(feature = "phone")]
     pub(crate) phone: phone::PhoneConfig,
     /// `[workers.<name>]`: machines that run lanes for this hub.
     pub(crate) workers: BTreeMap<String, workers::WorkerSettings>,
     /// Settings of removed features still in the file, by path: accepted and ignored.
     pub(crate) retired: Vec<String>,
-    /// Compatibility and build notices shown on config check and on publication.
+    /// Compatibility notices shown on config check and on publication.
     pub(crate) warnings: Vec<String>,
 }
 
@@ -149,7 +148,6 @@ impl Default for Config {
             destinations: BTreeMap::new(),
             jobs: BTreeMap::new(),
             voice: voice::VoiceConfig::default(),
-            #[cfg(feature = "phone")]
             phone: phone::PhoneConfig::default(),
             retired: Vec::new(),
             warnings: Vec::new(),
@@ -633,18 +631,6 @@ pub(crate) fn parse(text: &str) -> Result<Config, Vec<ConfigError>> {
         &config.destinations,
         &mut config.ops,
     );
-    #[cfg(not(feature = "ops"))]
-    if let Some(ops) = table.get("ops").and_then(Value::as_table)
-        && ops.keys().any(|key| match key.as_str() {
-            "accounts" => false,
-            "destination" => config.ops.destination.is_some(),
-            _ => true,
-        })
-    {
-        config.warnings.push(
-            "[ops] panel settings are inactive in this build; ordinary destination messages still work".into(),
-        );
-    }
     config.decisions = decisions::parse(&mut errors, &mut root, &config.destinations);
     for name in config.update.destinations.iter().flatten() {
         if !config.destinations.contains_key(name) {
@@ -1791,27 +1777,6 @@ dry_run = true
         ] {
             let config = parse(text).unwrap();
             assert_eq!(config.retired, ["limits"]);
-        }
-    }
-
-    #[cfg(not(feature = "ops"))]
-    #[test]
-    fn panel_warning_distinguishes_explicit_settings_from_account_names_and_destinations() {
-        let room = "[destinations.cataly-ops]\nkind = 'discord'\nchannel = '100000000000000012'\n";
-        for settings in ["", "[ops.accounts]\na = 'work'", "[ops]\ndestination = ''"] {
-            let config = parse(&format!("{room}{settings}")).unwrap();
-            assert!(config.warnings.is_empty(), "{settings}");
-        }
-        for settings in [
-            "destination = 'cataly-ops'",
-            "mute = '5m'",
-            "alerts.quota = false",
-        ] {
-            let config = parse(&format!("{room}[ops]\n{settings}")).unwrap();
-            assert!(
-                config.warnings.iter().any(|w| w.contains("[ops]")),
-                "{settings}"
-            );
         }
     }
 

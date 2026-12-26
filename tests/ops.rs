@@ -2,7 +2,6 @@
 //! created with its banner and pinned; its buttons answer the owner only; events routed to the
 //! room are never posted as plain lines.
 
-#![cfg(feature = "ops")]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -1092,6 +1091,30 @@ fn a_panel_created_before_a_crash_is_found_and_edited_without_a_duplicate() {
         1,
         "recovery edits the original panel"
     );
+    assert!(hub.stop().success());
+}
+
+#[test]
+#[cfg(unix)]
+fn disabling_the_panel_closes_the_work_list_but_keeps_proof_stop() {
+    let fake = FakeDiscord::start();
+    let mut hub = model_hub(&fake);
+    let panel = live_model_panel(&hub, &fake);
+    let lane = stored_lane(&hub);
+    let stop = format!("ops:stop:{}:{LANE}", lane["run_id"].as_str().unwrap());
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!("{config}\n[ops]\ndestination = \"\"\n"));
+    let reload = hub.cli(&["config", "reload"]);
+    assert!(reload.status.success(), "{reload:?}");
+
+    let closed = press(&fake, OWNER, &panel, "ops:work:0");
+    assert_eq!(closed["type"], 4, "{closed}");
+    assert_private(&closed["data"]);
+    let accepted = callback(&fake, || fake.press(OWNER, CH, "700000000000000001", &stop));
+    assert_eq!(accepted.body["type"], 5);
+    hub.until(WAIT, || {
+        (stored_lane(&hub)["state"] == "closed").then_some(())
+    });
     assert!(hub.stop().success());
 }
 

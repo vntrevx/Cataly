@@ -12,10 +12,10 @@
 #      existing folder from an earlier run is kept and checked instead: both installers as in this
 #      checkout, every file listed in SHA256SUMS with its hash, the signature against the key in
 #      install.sh, each executable with its reported SHA-256, and all five npm tarballs.
-#   3. Installs under `env -i` with separate temporary HOME and XDG_* folders: both editions via
-#      install.sh, then `cataly status --install`; and the newest earlier stable release, its
-#      hub started and stopped with a minimal config, `cataly update --from` the folder, the hub
-#      started again and reporting this version.
+#   3. Installs under `env -i` with separate temporary HOME and XDG_* folders: install.sh, then
+#      `cataly status --install`; and upgrades from the newest earlier stable release and from
+#      both 0.3.0 binaries when available. Each old hub starts and stops with a minimal config,
+#      then `cataly update --from` the folder must leave a working hub reporting this version.
 #   4. The GitHub release: a draft is created (notes from release-notes/v<version>.md or
 #      --notes <file>) unless the release exists, in which case it is continued. Only missing assets
 #      are uploaded; an asset already there is never replaced, and a published release gets
@@ -100,9 +100,7 @@ gh auth status >/dev/null 2>&1 || fail "gh is not logged in; run gh auth login"
 npm whoami >/dev/null 2>&1 || fail "npm is not logged in; run npm login"
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/cataly-publish.XXXXXX") || fail "no temporary folder"
-case "$work" in
-*[[:space:]]*) fail "the temporary folder $work holds white space; set TMPDIR to a plain path" ;;
-esac
+runtime_root=""
 hub=""
 cleanup() {
 	if [ -n "$hub" ]; then
@@ -111,10 +109,13 @@ cleanup() {
 	fi
 	# Installed versions are read-only folders.
 	chmod -R u+w "$work" 2>/dev/null || true
-	rm -rf "$work"
+	rm -rf "$work" ${runtime_root:+"$runtime_root"}
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
+case "$work" in
+*[[:space:]]*) fail "the temporary folder $work holds white space; set TMPDIR to a plain path" ;;
+esac
 
 # Runs a command that changes GitHub or npm, or with --dry-run prints it.
 act() {
@@ -192,11 +193,9 @@ for target in $targets; do
 	job=$(raw "$jobs" | jq -r --arg n "build twice ($target)" '[.jobs[] | select(.name == $n and .conclusion == "success") | .id] | first // empty')
 	[ -n "$job" ] || fail "the release run $run_url has no successful job 'build twice ($target)'"
 	annotations=$(gh api "repos/$repo_slug/check-runs/$job/annotations") || fail "the annotations of the $target build job could not be read"
-	for asset in "$target" "$target-core"; do
-		hash=$(annotated_digest "cataly-$version-$asset")
-		digests="$digests $asset=$hash"
-		say "  $asset: $hash"
-	done
+	hash=$(annotated_digest "cataly-$version-$target")
+	digests="$digests $target=$hash"
+	say "  $target: $hash"
 	if [ "$target" = windows-x64 ]; then
 		setup_digest=$(annotated_digest "$setup")
 		say "  $setup: $setup_digest"
@@ -212,15 +211,14 @@ else
 	for target in $targets; do
 		gh run download "$run_id" -R "$repo_slug" -n "binary-$target" --dir "$work/$target" >/dev/null ||
 			fail "the artifact binary-$target of $run_url could not be downloaded (artifacts expire after 90 days)"
-		for asset in "$target" "$target-core"; do
-			binary="$work/$target/cataly-$version-$asset"
-			[ -f "$binary" ] || fail "the artifact binary-$target holds no cataly-$version-$asset"
-			got=$(sha256 "$binary")
-			expected=$(digest "$asset")
-			[ "$got" = "$expected" ] ||
-				fail "cataly-$version-$asset from $run_url has SHA-256 $got; its build job reported $expected"
-		done
-		set -- "$@" --add "$target=$work/$target/cataly-$version-$target"
+		asset="cataly-$version-$target"
+		binary="$work/$target/$asset"
+		[ -f "$binary" ] || fail "the artifact binary-$target holds no $asset"
+		got=$(sha256 "$binary")
+		expected=$(digest "$target")
+		[ "$got" = "$expected" ] ||
+			fail "$asset from $run_url has SHA-256 $got; its build job reported $expected"
+		set -- "$@" --add "$target=$binary"
 	done
 	[ -f "$work/windows-x64/$setup" ] || fail "the artifact binary-windows-x64 holds no $setup"
 	got=$(sha256 "$work/windows-x64/$setup")
@@ -242,14 +240,14 @@ verify_signature "$out/SHA256SUMS" "$out/SHA256SUMS.sig"
 # A reused folder can have a valid signature but belong to a different set of targets.
 set -- LICENSE install.sh install.ps1 "$setup" "cataly-$version.ts"
 for target in $targets; do
-	set -- "$@" "THIRD-PARTY-NOTICES-$target.txt"
-	for asset in "$target" "$target-core"; do
-		set -- "$@" "cataly-$version-$asset"
-		[ "$(sha256 "$out/cataly-$version-$asset")" = "$(digest "$asset")" ] ||
-			fail "$out/cataly-$version-$asset is not the binary the $target build job reported"
-	done
+	asset="cataly-$version-$target"
+	set -- "$@" "THIRD-PARTY-NOTICES-$target.txt" "$asset" "$asset-core"
+	grep -Fxq "$(digest "$target")  $asset" "$out/SHA256SUMS" ||
+		fail "$out/$asset is not the binary the $target build job reported"
+	cmp -s "$out/$asset" "$out/$asset-core" ||
+		fail "$out/$asset-core is not identical to $asset"
 done
-if [ ! -f "$out/$setup" ] || [ "$(sha256 "$out/$setup")" != "$setup_digest" ]; then
+if ! grep -Fxq "$setup_digest  $setup" "$out/SHA256SUMS"; then
 	fail "$out/$setup is not the Setup executable the windows-x64 build job reported"
 fi
 for package in $packages; do
@@ -263,24 +261,29 @@ say "  signed by $key; every file matches"
 
 # A sandbox for one install: its own HOME and XDG_* folders, nothing else from this environment
 # but PATH.
-sandbox=""
+# A long TMPDIR or asset name would send hub.sock to the user's fallback runtime directory.
+runtime_root=$(mktemp -d /tmp/cataly-smoke.XXXXXX) || fail "no temporary runtime folder"
+sandbox_id=0
 new_sandbox() {
 	sandbox="$work/$1"
-	mkdir -p "$sandbox/home" "$sandbox/config/cataly" "$sandbox/state" "$sandbox/data" "$sandbox/cache" "$sandbox/run" "$sandbox/tmp"
-	chmod 700 "$sandbox/run"
+	sandbox_id=$((sandbox_id + 1))
+	runtime="$runtime_root/$sandbox_id"
+	c="$sandbox/home/.local/bin/cataly"
+	mkdir -p "$sandbox/home" "$sandbox/config/cataly" "$sandbox/state" "$sandbox/data" "$sandbox/cache" "$runtime" "$sandbox/tmp"
+	chmod 700 "$runtime"
 }
 # isolated <command>...: runs it in the sandbox. Call it in a subshell: it replaces the shell.
 isolated() {
 	exec env -i PATH="$PATH" HOME="$sandbox/home" XDG_CONFIG_HOME="$sandbox/config" \
 		XDG_STATE_HOME="$sandbox/state" XDG_DATA_HOME="$sandbox/data" XDG_CACHE_HOME="$sandbox/cache" \
-		XDG_RUNTIME_DIR="$sandbox/run" TMPDIR="$sandbox/tmp" "$@"
+		XDG_RUNTIME_DIR="$runtime" TMPDIR="$sandbox/tmp" "$@"
 }
 # hub_start <name>: the sandbox's hub, until it answers (10 s at most).
 hub_start() {
-	(isolated "$sandbox/home/.local/bin/cataly" hub 2>"$sandbox/hub-$1.err") &
+	(isolated "$c" hub 2>"$sandbox/hub-$1.err") &
 	hub=$!
 	tries=0
-	until (isolated "$sandbox/home/.local/bin/cataly" status >/dev/null 2>&1); do
+	until (isolated "$c" status >/dev/null 2>&1); do
 		if ! kill -0 "$hub" 2>/dev/null; then
 			cat "$sandbox/hub-$1.err" >&2
 			hub=""
@@ -298,74 +301,87 @@ hub_stop() {
 }
 # hub_status <name>: the hub's status, which must name <version> and no config error.
 hub_status() {
-	(isolated "$sandbox/home/.local/bin/cataly" status --json) >"$sandbox/status-$1.json" ||
+	(isolated "$c" status --json) >"$sandbox/status-$1.json" ||
 		fail "cataly status --json failed against the $1 hub"
 	jq -e --arg v "$2" '.version == $v and .config_error == null' "$sandbox/status-$1.json" >/dev/null ||
 		fail "the $1 hub does not report version $2 without a config error: $(cat "$sandbox/status-$1.json")"
 }
 
+check_installed() {
+	(isolated "$c" version --json) | jq -e --arg v "$version" --arg c "$commit" \
+		'.version == $v and .commit == $c and .target == "linux-x64" and (has("edition") | not)' >/dev/null ||
+		fail "$c did not report the installed release $tag"
+}
+
+# upgrade <old asset> [installer environment]: verify the starting binary as well as the result.
+upgrade() {
+	old=$1
+	shift
+	new_sandbox "upgrade-$old"
+	(isolated "$@" sh "$prev_dir/install.sh" "$prev_dir") || fail "install.sh of $previous failed for $old"
+	cmp -s "$c" "$prev_dir/$old" || fail "install.sh of $previous did not install $old"
+	printf '[update]\ncheck = false\n\n[omp]\npath = "%s"\n' "$sandbox/no-omp" >"$sandbox/config/cataly/config.toml"
+	chmod 600 "$sandbox/config/cataly/config.toml"
+	hub_start "$previous"
+	hub_status "$previous" "$prev"
+	hub_stop
+	(isolated "$c" update --from "$out") || fail "cataly update --from $out failed over $old"
+	check_installed
+	hub_start "$tag"
+	hub_status "$tag" "$version"
+	hub_stop
+}
+
 say "3/6 installs in empty homes"
-for edition in full core; do
-	new_sandbox "$edition"
-	(isolated env CATALY_EDITION="$edition" sh "$out/install.sh" "$out") || fail "install.sh failed for $edition"
-	c="$sandbox/home/.local/bin/cataly"
-	(isolated "$c" status --install) || fail "cataly status --install failed for $edition"
-	(isolated "$c" version --json) | jq -e --arg e "$edition" '.edition == $e' >/dev/null ||
-		fail "install.sh did not install $edition"
-done
+new_sandbox fresh
+(isolated sh "$out/install.sh" "$out") || fail "install.sh failed"
+(isolated "$c" status --install) || fail "cataly status --install failed"
+check_installed
 releases=$(gh api --paginate "repos/$repo_slug/releases?per_page=100") || fail "the release list could not be read"
-previous=$(raw "$releases" | jq -sr --arg v "${version%%-*}" --argjson pre "$pre" '
+# Only 0.3.0 shipped distinct binaries. Newer releases carry a second filename, not a second build.
+upgrades=$(raw "$releases" | jq -sr --arg v "${version%%-*}" --argjson pre "$pre" '
 	def components: split(".") | map(tonumber);
 	($v | components) as $this
 	| [.[][] | select((.draft | not) and (.prerelease | not) and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")))
 	  | (.tag_name | ltrimstr("v")) as $version
 	  | select(any(.assets[]?; .name == "SHA256SUMS")
 	           and any(.assets[]?; .name == "cataly-\($version).ts"))
-	  | {tag: .tag_name, n: ($version | components)}]
+	  | {tag: .tag_name, n: ($version | components),
+	     legacy: ($version == "0.3.0" and any(.assets[]?; .name == "cataly-0.3.0-linux-x64-core"))}]
 	| sort_by(.n)
 	| if ($pre | not) and (.[-1].n > $this) then error("newer stable release \(.[-1].tag) is already published")
-	  else map(select(.n < $this)) | .[-1].tag // empty end')
-if [ -z "$previous" ]; then
+	  else map(select(.n < $this)) end
+	| .[-1].tag as $latest
+	| .[] | select(.tag == $latest or .legacy) | [.tag, .legacy] | @tsv')
+if [ -z "$upgrades" ]; then
 	say "  no earlier stable release: the upgrade check starts with the second release"
-else
+fi
+while read -r previous legacy <&3 && [ -n "$previous" ]; do
 	say "  upgrade from $previous"
 	prev=${previous#v}
-	editions=full
-	set -- --pattern "cataly-$prev-linux-x64"
-	core="cataly-$prev-linux-x64-core"
-	if raw "$releases" | jq -se --arg tag "$previous" --arg core "$core" \
-		'any(.[][] | select(.tag_name == $tag) | .assets[]?; .name == $core)' >/dev/null; then
-		editions="full core"
-		set -- "$@" --pattern "$core"
+	prev_dir="$work/$previous"
+	asset="cataly-$prev-linux-x64"
+	set -- --pattern "$asset"
+	if [ "$legacy" = true ]; then
+		set -- "$@" --pattern "$asset-core"
 	fi
-	gh release download "$previous" -R "$repo_slug" --dir "$work/prev" --pattern SHA256SUMS --pattern SHA256SUMS.sig \
+	gh release download "$previous" -R "$repo_slug" --dir "$prev_dir" --pattern SHA256SUMS --pattern SHA256SUMS.sig \
 		--pattern install.sh "$@" --pattern "cataly-$prev.ts" >/dev/null ||
 		fail "release $previous could not be downloaded"
-	verify_signature "$work/prev/SHA256SUMS" "$work/prev/SHA256SUMS.sig"
+	verify_signature "$prev_dir/SHA256SUMS" "$prev_dir/SHA256SUMS.sig"
 	# The previous installer itself runs here. Check the downloaded subset before executing it.
-	for name in $(names "$work/prev"); do
+	for name in $(names "$prev_dir"); do
 		case "$name" in SHA256SUMS | SHA256SUMS.sig) continue ;; esac
-		grep -Fxq "$(sha256 "$work/prev/$name")  $name" "$work/prev/SHA256SUMS" ||
+		grep -Fxq "$(sha256 "$prev_dir/$name")  $name" "$prev_dir/SHA256SUMS" ||
 			fail "$name of $previous does not match its signed SHA256SUMS"
 	done
-	for edition in $editions; do
-		new_sandbox "upgrade-$edition"
-		(isolated env CATALY_EDITION="$edition" sh "$work/prev/install.sh" "$work/prev") ||
-			fail "install.sh of $previous failed for $edition"
-		printf '[update]\ncheck = false\n\n[omp]\npath = "%s"\n' "$sandbox/no-omp" >"$sandbox/config/cataly/config.toml"
-		chmod 600 "$sandbox/config/cataly/config.toml"
-		hub_start "$previous"
-		hub_status "$previous" "$prev"
-		hub_stop
-		c="$sandbox/home/.local/bin/cataly"
-		(isolated "$c" update --from "$out") || fail "cataly update --from $out failed over $previous ($edition)"
-		(isolated "$c" version --json) | jq -e --arg e "$edition" '.edition == $e' >/dev/null ||
-			fail "cataly update changed edition from $edition"
-		hub_start "$tag"
-		hub_status "$tag" "$version"
-		hub_stop
-	done
-fi
+	upgrade "$asset"
+	if [ "$legacy" = true ]; then
+		upgrade "$asset-core" CATALY_EDITION=core
+	fi
+done 3<<EOF
+$upgrades
+EOF
 
 say "4/6 the GitHub release $tag"
 if view=$(gh release view "$tag" -R "$repo_slug" --json isDraft,isPrerelease,assets 2>"$work/view.err"); then

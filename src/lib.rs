@@ -13,7 +13,6 @@ mod lanes;
 mod log;
 mod omp;
 mod params;
-#[cfg(feature = "phone")]
 mod phone;
 mod proto;
 mod relay;

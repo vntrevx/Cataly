@@ -125,7 +125,6 @@ pub(crate) struct Ctx {
     /// Serializes category changes and panel configuration edits through reload.
     config_edit: AsyncMutex<()>,
     people: OnceLock<ops::PeopleFn>,
-    #[cfg(feature = "ops")]
     pub(crate) ops: ops::panel::Ops,
 }
 
@@ -180,7 +179,6 @@ impl Ctx {
             route_wake,
             config_edit: AsyncMutex::new(()),
             people: OnceLock::new(),
-            #[cfg(feature = "ops")]
             ops: ops::panel::Ops::default(),
         })
     }
@@ -315,11 +313,8 @@ impl Jobs {
         supervisor.spawn("scheduler", move || schedule::scheduler(Arc::clone(&sched)));
         let router = Arc::clone(&ctx);
         supervisor.spawn("router", move || route::router(Arc::clone(&router)));
-        #[cfg(feature = "ops")]
-        {
-            let panel = Arc::clone(&ctx);
-            supervisor.spawn("ops", move || ops::panel::run(Arc::clone(&panel)));
-        }
+        let panel = Arc::clone(&ctx);
+        supervisor.spawn("ops", move || ops::panel::run(Arc::clone(&panel)));
         Ok(Self { ctx })
     }
 

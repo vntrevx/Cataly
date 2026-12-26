@@ -49,7 +49,6 @@ impl Snapshot {
     }
 
     /// The same file as it is now, read under the same bound.
-    #[cfg(feature = "phone")]
     pub(crate) fn reread(&self, path: &Path) -> Result<Self, String> {
         snapshot_bounded(path, self.limit)
     }
@@ -611,7 +610,6 @@ pub(crate) fn set_voice_setting(text: &str, key: &str, rendered: &str) -> Result
 }
 
 /// Sets a `[phone]` key without changing the spelling of its table or keys.
-#[cfg(feature = "phone")]
 pub(crate) fn set_phone_setting(text: &str, key: &str, rendered: &str) -> Result<String, String> {
     let document = source::document(text)?;
     let Some(phone) = document.get_ref().get("phone") else {
@@ -988,7 +986,6 @@ mod tests {
         assert_eq!(read_private(&path, FILE_MAX).unwrap().unwrap(), b"[hub]\n");
     }
 
-    #[cfg(feature = "phone")]
     fn ordered<T: Copy>(items: &[T], reverse: bool) -> Vec<T> {
         if reverse {
             items.iter().copied().rev().collect()
@@ -997,7 +994,6 @@ mod tests {
         }
     }
 
-    #[cfg(feature = "phone")]
     fn check_phone_table_form(
         (before, marker, comment, canonical_header): (&str, &str, Option<&str>, bool),
         edits: &[(&str, &str)],
@@ -1038,7 +1034,6 @@ mod tests {
         assert_eq!(apply(&out), out, "retry duplicated or shifted settings");
     }
 
-    #[cfg(feature = "phone")]
     #[test]
     fn phone_settings_preserve_all_toml_table_spellings_and_comments() {
         let cases = [

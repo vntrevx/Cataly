@@ -1,6 +1,6 @@
 # Installing, updating and releasing: behaviour spec
 
-Behaviour spec written for Cataly 0.2.0 and edited up to 0.2.10; for what changed in 0.2.11, see `CHANGELOG.md`. Origin: `docs/provenance.md`.
+This spec describes the next release. For published versions, see `CHANGELOG.md`. Origin: `docs/provenance.md`.
 
 ## Purpose
 
@@ -19,15 +19,20 @@ updated by the owner with OMP's own tools.
 
 On Windows the per-user setup wizard embeds `install.ps1`, which also works on its own for scripts.
 It verifies the signed release and adds the installed command directory to the user PATH by default.
-GUI installs also provide a verified Start menu entry for setup and maintenance, and removal
-through Installed apps. The installer switches a write-through `current` record instead of using
+GUI installs also register a verified copy of Setup for Start menu maintenance and removal
+through Control Panel and Installed apps. Scripted installs do this only with `-RegisterSetup`,
+which requires the default program folder. Opening Cataly from Start checks the installation,
+hub and chat without changing settings. Recovery requires confirmation and may resume chat
+with pending messages. The installer switches a write-through `current` record instead of using
 symlinks and reconciles the private bridge file on recovery. The optional user sign-in entry
 starts and supervises the hub.
 
 File installation alone never starts the daemon or connects an account. Windows Setup can
 prepare a verified stock OMP if requested without replacing an existing copy. In a separate
-connection step the owner can sign in to ChatGPT and Claude through OMP, select a model and
-approve configuration and startup. Configuration writing belongs to the setup capability in the
+connection step the owner can sign in to Claude (Anthropic), ChatGPT or both through OMP,
+choose which account and model reply in Discord, or set up just the panel without chat.
+Voice and phone calls are off by default. The owner approves configuration and startup.
+Configuration writing belongs to the setup capability in the
 coordination area (COORD-51); session start and health belong to the session-host area (HOST-03, HOST-35); the
 extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 
@@ -86,20 +91,23 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 1. A release is a GitHub release on the product's canonical repository, tagged `v` followed by the product version
    (`MAJOR.MINOR.PATCH`). A tag with a semver pre-release suffix (for example `-rc.1`) is published as a GitHub
    prerelease; any other tag as a normal release.
-2. Release assets: a full executable `cataly-<version>-<target>` and a core executable
-   `cataly-<version>-<target>-core` for each of `linux-x64`, `linux-arm64`, `darwin-arm64`
-   and `windows-x64`, one shared extension file
+2. Release assets: one native executable `cataly-<version>-<target>` for each of
+   `linux-x64`, `linux-arm64`, `darwin-arm64` and `windows-x64` (including Discord voice,
+   carrier calls and the live Discord panel), one shared extension file
    (`cataly-<version>.ts`), the bootstrap installers (`install.sh` for the three POSIX targets, `install.ps1`
    and `cataly-windows-x64-setup.exe` for Windows x64), `LICENSE` and per-target third-party notices
    (`THIRD-PARTY-NOTICES-<target>.txt`), the five npm/Bun tarballs (`cataly-<version>.tgz` and
    `cataly-<target>-<version>.tgz`), the checksum list (`SHA256SUMS`), and its detached Ed25519 signature
    (`SHA256SUMS.sig`).
+   Only the final signed package also names each executable `cataly-<version>-<target>-core`
+   for the 0.3.0 Core updater (requirement 46).
 3. The checksum list has one line per other asset: lowercase hex SHA-256, two spaces, asset name, in name order,
    in the format `sha256sum --check` and `shasum -a 256 --check` accept.
 4. The extension file is a single self-contained TypeScript file importing only OMP's public extension API. It is the
    same file for all four targets.
 5. The binary reports, on a machine-readable version command that needs no configuration and starts nothing: product
-   version, commit, target, edition, minimum supported OMP version, and extension protocol version. The extension file carries
+   version, commit, target, minimum supported OMP version, extension protocol version and store reader version.
+   The report omits `edition` except for the staging probe in requirement 23. The extension file carries
    the same product version and protocol version as constants.
 6. The version in the Rust package manifest is the single source of the product version. The extension's version
    constant is generated from it at build time, never edited by hand.
@@ -114,10 +122,9 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
    (excluding prereleases and drafts). An exact tag selects that release including
    prereleases; a local folder selects the assets in it. If no stable release exists yet, the script says so
    and suggests an exact tag.
-   `CATALY_EDITION=core` (shell) or `-Edition core` (PowerShell) selects Core. Fresh installs default
-   to Full, as do records predating Core. Unless explicitly overridden, both scripts and graphical
-   Setup follow the active installation's edition. npm and Bun install Full. A missing matching
-   asset is not permission to silently switch editions.
+   Current scripts, Windows Setup, updates and npm/Bun packaging request only `cataly-<version>-<target>`.
+   A cached 0.3.0 bootstrap can hand the installer a folder containing only the `-core` download.
+   Accept it only if the signed manifest gives both names the same digest and the bytes match.
 9. Downloads use HTTPS only, follow redirects only to HTTPS, and have bounds: 10 s to connect, 120 s per asset,
    checksum list at most 64 KiB, extension at most 1 MiB, binary at most 128 MiB. Exceeding any bound fails the
    install with the asset named.
@@ -152,14 +159,17 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
     OMP sessions already running keep the extension they loaded; new sessions get the new one.
 18. Per-version record (survives restart): version, commit, target, SHA-256 of the binary and of the extension,
     where it came from (release URL or local folder), install time, and whether it is current or previous. It holds no
-    secrets.
+    secrets. New records omit `edition`. Accept existing 0.3.0 records for both update and rollback.
+    On Windows, an upgrade from 0.3.0 Core preserves the executable digest beside the new record so
+    that after rollback the old updater can reuse the retained image without replacing a running file.
 19. The daemon and the extension find each other only through the daemon socket (session-host rule 71); neither
     searches for the other's files. The binary path the daemon uses for helpers is its own executable path.
     Version skew (an OMP session started before a switch, talking to a daemon started after it) is caught by the
     extension's hello (EXT-01, requirement 3 there): a different extension protocol version gets role "none" plus
     one owner notice naming the session and asking for it to be restarted. Equal protocol versions work together.
-20. Install never creates configuration, state, a service, or any file outside the program folder, the command link
-    and the extension link.
+20. Installing program files never configures accounts or starts a service. On POSIX it writes only the
+    program folder, command link and extension link. On Windows it may also update the user PATH and,
+    when desktop registration is requested, install the verified Setup shortcut and uninstall entry.
 21. Collisions: if the command link or the extension link path exists and is not a link into this program folder,
     install refuses, names the path, and changes nothing. It never deletes, renames or overwrites a file it did not
     create.
@@ -173,6 +183,8 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
     executable for this host (ELF 64-bit x86-64 or ARM aarch64 on Linux, Mach-O 64-bit arm64 on macOS,
     PE32+ x86-64 on Windows); the candidate binary's version report (requirement 5, run with a 5 s limit and 64 KiB
     output cap) states the expected version and this target.
+    For the 0.3.0 Core updater's staged `version --json` probe, the candidate also replies
+    with `"edition":"core"`. This does not select a different executable or change its installed report.
 24. Staging: assets are written into a fresh folder under the staging folder (same file system as the version
     folders) and hashed while writing. On Unix the folder is renamed into place. On Windows a reader may still
     hold the checked program open, so a new version is prepared in its own private folder without moving the
@@ -199,6 +211,7 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 30. Rollback switches to the previous version after re-checking its two hashes against its record, and makes the
     version rolled back from the new previous. An optional expected version must match the previous version or the
     rollback is held. Rollback when there is no previous version is refused.
+    If the previous version is 0.3.0, restore the retained executable as installed, whether Core or Full.
 31. Status prints current and previous version, commit, source and install time, checks that the active link,
     command link and extension link point where they should, and re-hashes the current version's two files. Any
     disagreement is reported with the path and the exact repair command; status itself changes only the records
@@ -292,23 +305,28 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
     their native GitHub-hosted runners from a clean checkout of the tagged commit: pinned compiler version from
     `rust-toolchain.toml`, locked dependencies, no user or runner build configuration, build paths remapped to fixed
     prefixes, fixed timestamp (`SOURCE_DATE_EPOCH`), incremental compilation off, single codegen unit. The Windows
-    job also builds `cataly-windows-x64-setup.exe`, and every target generates `THIRD-PARTY-NOTICES-<target>.txt`.
-44. Each runner builds both editions twice in separate fresh folders and compares each pair byte for byte. A difference
+    job also builds `cataly-windows-x64-setup.exe`. Both Windows executables link the C runtime statically;
+    reject imports that would require a separate Visual C++ redistributable or external Opus DLL.
+    Every target generates `THIRD-PARTY-NOTICES-<target>.txt`.
+44. Each runner builds Cataly twice in separate fresh folders and compares the executables byte for byte. A difference
     fails the release. The runner also checks the executable format (requirement 23) and runs the version report.
     On macOS the runner signs after the comparison with Developer ID Application, Hardened Runtime
     and a secure timestamp, verifies the fixed identifier and team, and requires Apple to accept
     notarization before measuring the executable digest for distribution. Only when no Apple signing
-    setting is configured does it instead warn that both macOS builds lack a Developer ID signature and
+    setting is configured does it instead warn that the macOS binary lacks a Developer ID signature and
     Apple notarization and keep the compared build, which the release notes must disclose; any Apple
     setting requires all of them, and an incomplete setting or failed signing or notarization fails the release.
-45. Each of the four build jobs uploads `binary-<target>` and records the SHA-256 of both binaries (and, on Windows,
+45. Each of the four build jobs uploads `binary-<target>` with one Cataly executable and its notices.
+    It records the SHA-256 of that executable (and, on Windows, also uploads and records the SHA-256 of
     `cataly-windows-x64-setup.exe`) as a `sha256 <asset>` check-run annotation and job output for the workflow
     summary. The maintainer runs `sh scripts/publish.sh <version>` on Linux x64 in a clean checkout of the tag,
     which verifies the completed release run, downloads all four artifacts, and recomputes every digest against the
     check-run annotations before signing.
 46. The maintainer keeps the Ed25519 signing key offline (`~/.config/cataly-release`). `scripts/publish.sh` runs
-    `scripts/release.sh` to verify formats and build stamps, write `cataly-<version>.ts`, pack the five npm/Bun
-    tarballs, and write and sign `SHA256SUMS` (`SHA256SUMS.sig`), checks that every asset and tarball is present,
+    `scripts/release.sh` to verify formats and build stamps (`cataly-build:<version>:<commit>:<key>`),
+    write `cataly-<version>.ts` and pack the five npm/Bun tarballs. Only here, before signing `SHA256SUMS`,
+    add the `-core` filename with identical bytes and checksum for each target. It has no separate workflow
+    artifact or digest annotation. The publisher checks that every asset and tarball is present,
     runs isolated fresh-install and upgrade smoke checks, then creates or continues the GitHub draft release,
     uploads missing assets and verifies the downloaded hashes, count and signature. Publish and verify
     each npm platform package before the `cataly` launcher. Only after the registry serves the signed
@@ -348,6 +366,7 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
     rename and record) is repaired by status.
 55. Upgrade from the previous published release: install the last published release, run its setup with a fixture
     configuration, update to the candidate, and confirm the daemon starts and reads that configuration and state.
+    Upgrades from 0.3.0 Core and Full must both reach the same candidate without manual selection.
 
 ## Third-party interfaces used
 

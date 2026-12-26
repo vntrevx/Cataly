@@ -65,7 +65,6 @@ fn intake_ready(hub: &TestHub) {
     });
 }
 
-#[cfg(feature = "ops")]
 fn ready(hub: &TestHub, fake: &FakeDiscord) -> String {
     intake_ready(hub);
     fake.wait(WAIT, |f| {
@@ -94,7 +93,6 @@ fn dispatch_barrier(fake: &FakeDiscord) {
     assert_eq!(next_answer(fake, before)["type"], 4);
 }
 
-#[cfg(feature = "ops")]
 fn press(fake: &FakeDiscord, user: &str, panel: &str) -> Value {
     let before = answers(fake).len();
     fake.press(user, OPS, panel, "ops:watch");
@@ -138,26 +136,6 @@ fn fresh(n: u64) -> u64 {
         .unwrap()
         .as_millis();
     ((u64::try_from(ms).unwrap() - 1_420_070_400_000) << 22) + n
-}
-
-/// A panel left behind by a different build cannot change the running relay's watches.
-#[cfg(not(feature = "ops"))]
-#[test]
-fn stale_panel_picker_cannot_replace_watches_without_ops() {
-    let fake = FakeDiscord::start();
-    let mut hub = hub(&fake, &[CH], "");
-    hub.start();
-    intake_ready(&hub);
-    let before = config_text(&hub);
-    let refused = pick(&fake, GUILD, OWNER, "700000000000000001", &[NEW]);
-    assert_eq!(refused["type"], 4, "{refused}");
-    assert_eq!(refused["data"]["flags"], 64);
-    assert_eq!(config_text(&hub), before);
-    let id = fresh(1);
-    fake.say(FakeDiscord::message(CH, id, OWNER, "still here"));
-    answered(&fake, CH, id);
-    assert_eq!(fake.bot_messages(OPS), Vec::<Value>::new());
-    assert!(hub.stop().success());
 }
 
 /// A real owner hand-off authorizes assignment without making an ordinary task or
@@ -243,7 +221,6 @@ fn category_assignment_by_name_survives_restart_and_clears() {
 }
 
 #[test]
-#[cfg(feature = "ops")]
 fn category_panel_assigns_only_for_owner_and_rejects_stale_choices() {
     use support::panel_models::{assert_private, callback, original_edit};
     let fake = FakeDiscord::start();
@@ -320,7 +297,6 @@ fn category_panel_assigns_only_for_owner_and_rejects_stale_choices() {
 /// The strict fake rejects an archived-thread limit of 1 with Discord's 400/50035; keep this
 /// picker in Korean so a regression reports the same failure the owner saw.
 #[test]
-#[cfg(feature = "ops")]
 fn owner_adds_a_channel_then_drops_one() {
     let fake = FakeDiscord::start();
     let mut hub = hub(&fake, &[CH], &format!("others = [\"{CH}\"]\n"));
@@ -462,11 +438,34 @@ fn discord_page_limits_match_the_api() {
     }
 }
 
+#[test]
+fn disabling_the_panel_closes_an_open_watched_channel_picker() {
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH], "");
+    hub.start();
+    let panel = ready(&hub, &fake);
+    let picker = press(&fake, OWNER, &panel);
+    assert_eq!(
+        picker["data"]["components"][0]["components"][0]["custom_id"],
+        "ops:watched"
+    );
+
+    let disabled = format!("{}\n[ops]\ndestination = \"\"\n", config_text(&hub));
+    hub.write_config(&disabled);
+    let reload = hub.cli(&["config", "reload"]);
+    assert!(reload.status.success(), "{reload:?}");
+    let refused = pick(&fake, GUILD, OWNER, &panel, &[CH, NEW]);
+    assert_eq!(refused["type"], 4, "{refused}");
+    assert_eq!(refused["data"]["flags"], 64);
+    assert_eq!(config_text(&hub), disabled);
+    assert!(press(&fake, OWNER, &panel)["data"]["components"].is_null());
+    assert!(hub.stop().success());
+}
+
 /// Someone else's press or pick, or one from another server, is refused and changes nothing; so
 /// is a pick of a channel the bot cannot read, naming the channel and the missing permission; an
 /// invalid result (the file as it is at submit time) is reported and the running config stays.
 #[test]
-#[cfg(feature = "ops")]
 fn refused_or_invalid_picks_change_nothing() {
     let fake = FakeDiscord::start();
     let mut hub = hub(&fake, &[CH], "");
@@ -656,10 +655,7 @@ fn a_new_watch_recovers_after_reloading_to_zero_jobs() {
     let old = fresh(1);
     fake.put(FakeDiscord::message(NEW, old, OWNER, "before the watch"));
     hub.start();
-    #[cfg(feature = "ops")]
     let panel = ready(&hub, &fake);
-    #[cfg(not(feature = "ops"))]
-    intake_ready(&hub);
     let first = fresh(2);
     fake.say(FakeDiscord::message(CH, first, OWNER, "original watch"));
     answered(&fake, CH, first);
@@ -686,13 +682,8 @@ fn a_new_watch_recovers_after_reloading_to_zero_jobs() {
     assert!(replies_to(&fake, CH, dropped).is_empty());
 
     // A deliberate re-add must not resume from CH's old position across the unwatched gap.
-    #[cfg(feature = "ops")]
-    {
-        let done = pick(&fake, GUILD, OWNER, &panel, &[NEW, CH]);
-        assert_eq!(done["type"], 7, "{done}");
-    }
-    #[cfg(not(feature = "ops"))]
-    reload_without_jobs(&hub, &[NEW, CH]);
+    let done = pick(&fake, GUILD, OWNER, &panel, &[NEW, CH]);
+    assert_eq!(done["type"], 7, "{done}");
     let back = fresh(5);
     fake.say(FakeDiscord::message(CH, back, OWNER, "watched again"));
     answered(&fake, CH, back);
@@ -1440,7 +1431,6 @@ fn a_category_is_not_a_readable_message_channel() {
 /// With 30 watched channels the picker shows the first 25 and says so; channels it could not show
 /// stay watched after a pick.
 #[test]
-#[cfg(feature = "ops")]
 fn channels_past_the_picker_are_kept() {
     let fake = FakeDiscord::start();
     let many: Vec<String> = (0..30)
@@ -1489,7 +1479,6 @@ fn channels_past_the_picker_are_kept() {
 /// interaction is not a message for the lead. The owner's first message in the channel picked then
 /// wakes it on the same session and is answered there.
 #[test]
-#[cfg(feature = "ops")]
 fn a_pick_while_the_lead_sleeps_leaves_it_asleep_until_a_message_in_the_new_channel() {
     let fake = FakeDiscord::start();
     let mut hub = hub(&fake, &[CH], "");

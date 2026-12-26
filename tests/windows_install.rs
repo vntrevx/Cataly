@@ -19,7 +19,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-#[cfg(debug_assertions)]
 use serde_json::Value;
 
 use support::discord::{FakeDiscord, GUILD};
@@ -277,16 +276,10 @@ fn setup_doctor_waits_for_consent_and_reloads_without_restarting() {
 #[derive(Clone, Copy)]
 enum WizardAction {
     StopAtInvite,
-    Login {
-        chatgpt_first: bool,
-        manual: bool,
-    },
-    #[cfg(feature = "voice")]
+    Login { chatgpt_first: bool, manual: bool },
     DownloadOmp,
     StartAtSignIn,
-    #[cfg(feature = "voice")]
     DeclineVoice,
-    #[cfg(feature = "voice")]
     Codex(&'static str),
     Apply(&'static str),
 }
@@ -310,12 +303,9 @@ impl WizardAction {
         match self {
             Self::Apply(voice) => (voice, "", true),
             Self::StopAtInvite | Self::Login { .. } => ("", "", false),
-            #[cfg(feature = "voice")]
             Self::DownloadOmp => ("Codex", "off", true),
             Self::StartAtSignIn => ("", "", true),
-            #[cfg(feature = "voice")]
             Self::DeclineVoice => ("OpenAI", "", false),
-            #[cfg(feature = "voice")]
             Self::Codex(join) => ("Codex", join, true),
         }
     }
@@ -369,10 +359,7 @@ fn reply_to_prompt(
                         (true, Label::UseOmp) | (false, Label::SkipOmp)
                     ),
                     Title::Chat | Title::NoAccounts if saved => matches!(label, Label::KeepChat(_)),
-                    Title::Chat | Title::NoAccounts if tools => matches!(
-                        (cfg!(feature = "ops"), label),
-                        (true, Label::PanelOnly) | (false, Label::LeaveOff)
-                    ),
+                    Title::Chat | Title::NoAccounts if tools => matches!(label, Label::PanelOnly),
                     Title::Chat | Title::NoAccounts => {
                         matches!(label, Label::Provider(name) if name == "fake")
                     }
@@ -417,10 +404,7 @@ fn reply_to_prompt(
 // Drive the same pipe protocol as the GUI, through the signed version that was just installed.
 fn run_wizard(hub: &TestHub, runtime: &Path, action: WizardAction) -> Vec<String> {
     let stop_at_invite = matches!(action, WizardAction::StopAtInvite);
-    #[cfg(feature = "voice")]
     let tools = matches!(action, WizardAction::DownloadOmp);
-    #[cfg(not(feature = "voice"))]
-    let tools = false;
     let (_, _, apply) = action.answers();
     let mut child = start_wizard(hub, runtime, action);
     let mut input = child.stdin.take();
@@ -560,12 +544,6 @@ fn bootstrap_selects_the_highest_stable_release_after_large_release_notes() {
     .unwrap();
     drop(file);
 
-    let result = bootstrap_selector(&hub, &list).output().unwrap();
-    assert!(result.status.success(), "{}", text(&result));
-    assert_eq!(String::from_utf8(result.stdout).unwrap().trim(), "v1.10.0");
-}
-
-fn bootstrap_selector(hub: &TestHub, list: &Path) -> Command {
     // Load the bootstrap's functions without entering the network or activation stages.
     let (functions, _) = include_str!("../install.ps1")
         .split_once("$Tmp = Join-Path")
@@ -578,8 +556,8 @@ fn bootstrap_selector(hub: &TestHub, list: &Path) -> Command {
     .unwrap();
     let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
         .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let mut command = hub.sandboxed(shell);
-    command
+    let result = hub
+        .sandboxed(shell)
         .env("OS", "Windows_NT")
         .env("PROCESSOR_ARCHITECTURE", "AMD64")
         .env("BOOTSTRAP", bootstrap)
@@ -588,73 +566,12 @@ fn bootstrap_selector(hub: &TestHub, list: &Path) -> Command {
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            r"$options = @{}
-              if ($env:TEST_PREFIX) { $options.Prefix = $env:TEST_PREFIX }
-              if ($env:TEST_EDITION) { $options.Edition = $env:TEST_EDITION }
-              & ([ScriptBlock]::Create([IO.File]::ReadAllText($env:BOOTSTRAP))) @options",
-        ]);
-    command
-}
-
-#[test]
-fn bootstrap_uses_the_selected_receipt_unless_the_owner_chooses_an_edition() {
-    let hub = TestHub::new("");
-    let list = hub.root.join("releases.json");
-    std::fs::write(
-        &list,
-        br#"[{"tag_name":"v1.0.0","assets":[{"name":"SHA256SUMS"},
-              {"name":"cataly-1.0.0-windows-x64"},{"name":"cataly-1.0.0.ts"}]},
-             {"tag_name":"v2.0.0","assets":[{"name":"SHA256SUMS"},
-              {"name":"cataly-2.0.0-windows-x64-core"},{"name":"cataly-2.0.0.ts"}]}]"#,
-    )
-    .unwrap();
-    let prefix = hub.root.join("alternate program");
-    let records = prefix.join("records");
-    std::fs::create_dir_all(&records).unwrap();
-    let current = prefix.join("current");
-    let mut select = bootstrap_selector(&hub, &list);
-    select.env("TEST_PREFIX", &prefix);
-    let selected = |cmd: &mut Command| {
-        let result = cmd.output().unwrap();
-        assert!(result.status.success(), "{}", text(&result));
-        String::from_utf8(result.stdout).unwrap().trim().to_owned()
-    };
-    assert_eq!(selected(&mut select), "v1.0.0");
-    std::fs::write(
-        records.join("1.0.0.json"),
-        br#"{"version":"1.0.0","target":"windows-x64","role":"previous"}"#,
-    )
-    .unwrap();
-    std::fs::write(
-        records.join("2.0.0.json"),
-        br#"{"version":"2.0.0","target":"windows-x64","role":"current","edition":"core"}"#,
-    )
-    .unwrap();
-    std::fs::write(prefix.join("entrypoints.json"), b"{}").unwrap();
-    std::fs::write(&current, "2.0.0").unwrap();
-    assert_eq!(selected(&mut select), "v2.0.0");
-    // A pre-Core CLI drops edition on rollback. A stale digest must not select Core.
-    let digest = "a".repeat(64);
-    let marker = records.join("2.0.0.core");
-    std::fs::write(
-        records.join("2.0.0.json"),
-        format!(
-            r#"{{"version":"2.0.0","target":"windows-x64","role":"current","binary_sha256":"{digest}"}}"#
-        ),
-    )
-    .unwrap();
-    std::fs::write(&marker, "b".repeat(64)).unwrap();
-    assert_eq!(selected(&mut select), "v1.0.0");
-    std::fs::write(marker, digest).unwrap();
-    assert_eq!(selected(&mut select), "v2.0.0");
-    // The rollback pointer wins even before roles are settled. A legacy release is Full.
-    std::fs::write(&current, "1.0.0").unwrap();
-    assert_eq!(selected(&mut select), "v1.0.0");
-    std::fs::remove_file(&current).unwrap();
-    std::fs::create_dir(&current).unwrap();
-    assert_eq!(selected(&mut select), "v2.0.0");
-    assert_eq!(selected(select.env("CATALY_EDITION", "full")), "v1.0.0");
-    assert_eq!(selected(select.env("TEST_EDITION", "core")), "v2.0.0");
+            "& ([ScriptBlock]::Create([IO.File]::ReadAllText($env:BOOTSTRAP)))",
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{}", text(&result));
+    assert_eq!(String::from_utf8(result.stdout).unwrap().trim(), "v1.10.0");
 }
 
 #[test]
@@ -664,6 +581,12 @@ fn setup_updates_a_running_native_hub_and_keeps_its_settings() {
     let mut hub = TestHub::new("[update]\ncheck = false\n# keep my settings\n");
     let saved = std::fs::read(hub.config_path()).unwrap();
     let runtime = install_for_wizard(&hub);
+    // A 0.3.0 receipt must not redirect Setup away from the canonical signed asset.
+    let records = hub.root.join("local/Cataly/records");
+    let receipt = records.join(format!("{V1}.json"));
+    let mut old: Value = serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
+    old["edition"] = "core".into();
+    std::fs::write(receipt, serde_json::to_vec(&old).unwrap()).unwrap();
     let version = bump(V1, 1);
     let assets = release(
         &hub.root.join("new release"),
@@ -707,13 +630,16 @@ fn setup_updates_a_running_native_hub_and_keeps_its_settings() {
     let new = hub.json(&["status", "--json"]);
     assert_ne!(new["pid"], old);
     assert_eq!(new["version"], version);
+    let receipt = std::fs::read(records.join(format!("{version}.json"))).unwrap();
+    let record: Value = serde_json::from_slice(&receipt).unwrap();
+    assert!(record.get("edition").is_none());
     assert_eq!(std::fs::read(hub.config_path()).unwrap(), saved);
     assert!(runtime.is_file(), "rollback image must remain installed");
     stop_installed_hub(&hub);
 }
 
 #[test]
-fn native_onboarding_saves_the_token_and_opens_the_panel_or_home() {
+fn native_onboarding_saves_the_token_and_opens_the_panel() {
     const OPS: &str = "500000000000000011";
     let fake = FakeDiscord::start();
     fake.set_token(TEST_BOT_TOKEN);
@@ -767,19 +693,14 @@ fn native_onboarding_saves_the_token_and_opens_the_panel_or_home() {
         "{first:?}"
     );
     let posts = fake.bot_messages(OPS);
-    let url = if cfg!(feature = "ops") {
-        let panel = posts
-            .iter()
-            .find(|post| post["components"].is_array())
-            .unwrap();
-        format!(
-            "\x1eD https://discord.com/channels/{GUILD}/{OPS}/{}",
-            panel["id"].as_str().unwrap()
-        )
-    } else {
-        assert!(posts.iter().all(|post| !post["components"].is_array()));
-        format!("\x1eH https://discord.com/channels/{GUILD}/500000000000000010")
-    };
+    let panel = posts
+        .iter()
+        .find(|post| post["components"].is_array())
+        .unwrap();
+    let url = format!(
+        "\x1eD https://discord.com/channels/{GUILD}/{OPS}/{}",
+        panel["id"].as_str().unwrap()
+    );
     assert!(first.contains(&url), "{}", first.join("\n"));
     let mut saved = std::fs::read(hub.config_path()).unwrap();
     assert!(String::from_utf8_lossy(&saved).contains("owner = \"U0123ABCD\""));
@@ -862,7 +783,6 @@ fn verify_sign_in_recovery(hub: &TestHub, runtime: &Path) {
 }
 
 #[test]
-#[cfg(feature = "voice")]
 fn windows_setup_installs_only_omp_and_keeps_codex_manual() {
     // Like the stock OMP contract tests, this explicitly opts into external downloads.
     if std::env::var("CATALY_CONTRACT_WINDOWS_OMP_INSTALL").as_deref() != Ok("1") {
@@ -887,12 +807,7 @@ fn windows_setup_installs_only_omp_and_keeps_codex_manual() {
             .iter()
             .any(|s| s.contains("Downloading and verifying OMP"))
     );
-    let link = if cfg!(feature = "ops") {
-        "\x1eD "
-    } else {
-        "\x1eH "
-    };
-    assert!(first.iter().any(|s| s.starts_with(link)));
+    assert!(first.iter().any(|s| s.starts_with("\x1eD ")));
     let omp = hub.root.join("local/CatalyTools/omp-19.6.0/omp.exe");
     assert!(omp.with_file_name("cataly-omp").is_file());
     assert!(!hub.root.join("local/omp/omp.exe").exists());
@@ -933,7 +848,6 @@ fn windows_setup_installs_only_omp_and_keeps_codex_manual() {
     stop_installed_hub(&hub);
 }
 
-#[cfg(feature = "voice")]
 fn verify_codex_sign_in(hub: &TestHub, runtime: &Path) {
     let codex = hub.root.join("local/Programs/OpenAI/Codex/bin/codex.exe");
     assert!(!codex.exists(), "API voice must not install Codex");
@@ -986,7 +900,6 @@ fn verify_codex_sign_in(hub: &TestHub, runtime: &Path) {
 }
 
 #[test]
-#[cfg(feature = "voice")]
 fn native_voice_setup_requires_opt_in_and_keeps_separate_provider_keys() {
     let fake = FakeDiscord::start();
     fake.set_token(TEST_BOT_TOKEN);
@@ -1085,6 +998,29 @@ fn native_voice_setup_requires_opt_in_and_keeps_separate_provider_keys() {
     run_wizard(&hub, &runtime, WizardAction::Apply("Off"));
     assert_eq!(config()["voice"]["enabled"].as_bool(), Some(false));
     stop_installed_hub(&hub);
+}
+
+#[test]
+fn native_onboarding_opens_home_when_the_panel_is_disabled() {
+    const HOME: &str = "500000000000000010";
+    const OPS: &str = "500000000000000011";
+    let fake = FakeDiscord::start();
+    fake.set_token(TEST_BOT_TOKEN);
+    fake.join(GUILD, "Onboarding test server");
+    fake.named(HOME, "cataly", 0, GUILD);
+    fake.named(OPS, "cataly-ops", 0, GUILD);
+    fake.forum("500000000000000013", "cataly-work", &[]);
+    let hub = TestHub::new(&format!(
+        "[ops]\ndestination = \"\"\n[discord]\napi_base = \"{}\"\n",
+        fake.base()
+    ));
+    let runtime = install_for_wizard(&hub);
+    let lines = run_wizard(&hub, &runtime, WizardAction::Apply(""));
+    stop_installed_hub(&hub);
+    let url = format!("\x1eH https://discord.com/channels/{GUILD}/{HOME}");
+    assert!(lines.contains(&url), "{}", lines.join("\n"));
+    assert!(!lines.iter().any(|line| line.starts_with("\x1eW ")));
+    assert_eq!(fake.bot_messages(OPS), [] as [serde_json::Value; 0]);
 }
 
 #[test]

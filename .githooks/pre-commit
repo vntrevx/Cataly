@@ -3,6 +3,5 @@
 # Enable it once per clone with `git config core.hooksPath .githooks`.
 set -eu
 
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo clippy --locked --workspace --all-targets --features voice -- -D warnings
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings

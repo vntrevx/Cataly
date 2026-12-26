@@ -6,19 +6,13 @@ use crate::lanes::ThreadStatus;
 use serde_json::{Value, json};
 
 const STOP: &str = "ops:stop:";
-#[cfg(feature = "ops")]
 pub(super) const LIST: &str = "ops:work:";
 
 #[derive(Clone, Copy)]
 pub(crate) enum Action<'a> {
-    Stop {
-        run: &'a str,
-        key: &'a str,
-    },
-    #[cfg(feature = "ops")]
+    Stop { run: &'a str, key: &'a str },
     Page(usize),
     InvalidStop,
-    #[cfg(feature = "ops")]
     InvalidPage,
 }
 
@@ -30,7 +24,6 @@ impl<'a> Action<'a> {
                 _ => Self::InvalidStop,
             });
         }
-        #[cfg(feature = "ops")]
         if let Some(offset) = id.strip_prefix(LIST) {
             return Some(offset.parse().map_or(Self::InvalidPage, Self::Page));
         }

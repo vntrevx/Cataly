@@ -39,22 +39,14 @@ pub(crate) const HELLO: &str = "bridge.hello";
 const HEARTBEAT: Duration = Duration::from_secs(15);
 const SILENT: Duration = Duration::from_secs(45);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-// The unextended guide is the prefix before the optional skill. Do not include phone
-// setup instructions or credentials in the prompt of a build without the phone tool.
-macro_rules! lead_text {
-    ($phone:expr) => {
-        const LEAD_GUIDANCE: &str = concat!(
-            include_str!("../../assets/lead.md"),
-            $phone,
-            "\n\n",
-            include_str!("../../assets/skills/superkit-lead/SKILL.md"),
-        );
-    };
-}
-#[cfg(feature = "phone")]
-lead_text!(concat!("\n", include_str!("../../assets/phone.md")));
-#[cfg(not(feature = "phone"))]
-lead_text!("");
+const LEAD_GUIDANCE: &str = concat!(
+    include_str!("../../assets/lead.md"),
+    "\n",
+    include_str!("../../assets/phone.md"),
+    "\n\n",
+    include_str!("../../assets/skills/superkit-lead/SKILL.md"),
+);
+// The unextended guide is the prefix before the optional skill.
 const LEAD_BASE: &str = LEAD_GUIDANCE
     .split_at(
         LEAD_GUIDANCE.len() - include_str!("../../assets/skills/superkit-lead/SKILL.md").len() - 2,
@@ -1406,16 +1398,10 @@ mod tests {
         };
         let lead = guidance(None).unwrap();
         assert!(lead.starts_with(include_str!("../../assets/lead.md")));
-        assert_eq!(lead.contains("phone.setup"), cfg!(feature = "phone"));
+        assert!(lead.contains("phone.setup"));
         let def = super::super::tool::definition("cataly", true);
-        assert_eq!(
-            def["description"].as_str().unwrap().contains("phone.setup"),
-            cfg!(feature = "phone")
-        );
-        assert_eq!(
-            def["parameters"]["properties"]["auth_token"].is_object(),
-            cfg!(feature = "phone")
-        );
+        assert!(def["description"].as_str().unwrap().contains("phone.setup"));
+        assert!(def["parameters"]["properties"]["auth_token"].is_object());
         let lane = crate::lanes::LanePin {
             key: "a".into(),
             selector: "pin".into(),

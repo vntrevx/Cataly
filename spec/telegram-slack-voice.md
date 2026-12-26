@@ -99,7 +99,7 @@ every credential and connection. Discord text intake and output have their own s
 | VOICE-20 | Hold after any provider or safety failure; no paid retry | owner | KEEP | Fail closed on money. |
 | VOICE-21 | End-of-session summary posted to a text channel | owner | KEEP | Written trail. |
 | VOICE-22 | Model instructions with delivery-honesty rules | voice model | KEEP | Prevents false "done" claims; text must be newly written. |
-| VOICE-23 | Lazy loading of optional native codec packages | install | DROP | The Rust build links them behind a build feature. |
+| VOICE-23 | Lazy loading of optional native codec packages | install | DROP | Cataly links libopus statically. |
 | VOICE-24 | Transcribe an audio file or URL on request | lead | SIMPLIFY | Keep command and size cap; trim deep container inspection. |
 
 Totals: KEEP 36, SIMPLIFY 12, MERGE 3, DROP 11 (62 capabilities).

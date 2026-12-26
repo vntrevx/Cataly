@@ -28,7 +28,6 @@ use support::model::{FakeModel, models_yml};
 const WAIT: Duration = Duration::from_secs(120);
 const OWNER: &str = "400000000000000001";
 const CH: &str = "600000000000000001";
-#[cfg(feature = "ops")]
 const OPS: &str = "600000000000000002";
 const FLAGS: &str = "extra_flags = [\"--no-skills\", \"--no-rules\", \"--no-context-files\"]\n";
 
@@ -268,7 +267,6 @@ fn kill(pid: u64) {
 /// The operator can change OMP's model at the terminal while the Discord target picker is open.
 /// Selecting the session afterwards must show the new model without a conversational turn.
 #[test]
-#[cfg(feature = "ops")]
 fn model_picker_reads_a_terminal_side_change_in_stock_omp() {
     use support::panel_models::{ModelPanel, target_binding};
     const ROUTED: &str = "openrouter/cataly-contract/panel-routed@cerebras";

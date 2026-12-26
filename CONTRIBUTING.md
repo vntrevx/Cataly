@@ -4,30 +4,25 @@ This repository holds Cataly's source, its releases and its front page (`README.
 
 ## Build from source
 
-You need the Rust toolchain from `rust-toolchain.toml` and [Bun](https://bun.sh) for the OMP
-extension in `extension/`.
+You need the Rust toolchain from `rust-toolchain.toml`, a C toolchain and CMake for the
+bundled native libraries, and [Bun](https://bun.sh) for the OMP extension in `extension/`.
 
 ```sh
-cargo build --release                        # phone and the Discord operations panel
-cargo build --release --features voice       # full release
-cargo build --release --no-default-features  # core release; add --features voice,phone,ops as needed
+cargo build --release
 ```
 
-The binary lands in `target/release/cataly`. `sh scripts/third-party-notices.sh` writes the
+The binary in `target/release/cataly` includes Discord voice, carrier calls and the live
+Discord panel. `sh scripts/third-party-notices.sh` writes the
 third-party licences, `THIRD-PARTY-NOTICES.txt`, that every release ships per target as
 `THIRD-PARTY-NOTICES-<target>.txt`.
 
 ## Build and test
 
-You need the Rust toolchain from `rust-toolchain.toml` and [Bun](https://bun.sh) for the OMP
-extension.
-
 ```sh
 cargo build
-cargo fmt --check
-cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked --no-fail-fast
-cargo test --locked --no-fail-fast --workspace --features voice   # the voice build
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --no-fail-fast --workspace
 cd extension && bun install --frozen-lockfile && bun run typecheck && bun test
 cd extension && bun run model            # needs Node 22 or later on PATH
 ```
@@ -50,7 +45,7 @@ directly.
 dependency is recorded in `docs/third-party.md` with its licence and source. Read
 `docs/provenance.md` ("How new code stays clean") and `docs/principles.md` before you write code.
 
-An optional pre-commit hook runs the format check and both clippy builds before each commit:
+An optional pre-commit hook runs the format check and clippy before each commit:
 
 ```sh
 git config core.hooksPath .githooks
@@ -63,7 +58,7 @@ manual dispatch, on the four release targets: `linux-x64` (`ubuntu-latest`), `li
 (`ubuntu-24.04-arm`), `darwin-arm64` (`macos-latest`) and
 `windows-x64` (`windows-latest`).
 
-- Pull requests default to `targets`, `cargo deny`, and the default build and minimum OMP
+- Pull requests default to `targets`, `cargo deny`, and the workspace build and minimum OMP
   contract on both Linux architectures. `provenance` runs separately. Add `windows` or `macos`
   for extended checks on Linux and Windows or Apple Silicon respectively. `ci:all`
   runs all four targets.
@@ -76,25 +71,21 @@ manual dispatch, on the four release targets: `linux-x64` (`ubuntu-latest`), `li
 Every job sets up through `.github/actions/setup`: the toolchain from `rust-toolchain.toml`, the
 Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `extension/bun.lock`.
 
-- `build (<target>)`: the format check, clippy and the tests without voice, the Bun tests and
-  type check of the extension. `build with voice (<target>)`, beside it: clippy and the tests of
-  the workspace with voice. `scripts/ci-test.sh` runs one test target per CPU at once on GitHub's
+- `build (<target>)`: the workspace format check, clippy and tests, plus the Bun tests and
+  type check of the extension. `scripts/ci-test.sh` runs one test target per CPU at once on GitHub's
   Linux runners, three at once on the self-hosted runners below (which share one machine) and
-  one at a time per macOS runner. On Apple Silicon, `lanes` and `workers` run after the OMP
-  contracts on the same runners: the minimum OMP job takes the default tests and the latest
-  OMP job takes the voice tests. Nightly runs still check only the OMP contracts.
-  The Linux ARM default build also runs `python3 scripts/ci-docs-check.py` (UTF-8, relative
+  one at a time per macOS runner. On Apple Silicon, `lanes` and `workers` run once in the
+  minimum OMP job after the contracts. Nightly runs check only the OMP contracts.
+  The Linux ARM build also runs `python3 scripts/ci-docs-check.py` (UTF-8, relative
   links, changelog and release notes), ShellCheck, the npm launcher syntax check,
-  `bun audit --audit-level=critical` and, on Node 24, `bun run model` in `extension/`. Its voice
-  build checks the workspace documentation with `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --workspace --features voice`.
-  The default Windows build parses the PowerShell scripts under PowerShell 5.1 and 7.
-- `release build (<target>)`: both release builds, binary size and idle memory, beside `build`.
+  `bun audit --audit-level=critical` and, on Node 24, `bun run model` in `extension/`. It checks
+  workspace documentation with `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --workspace`.
+  The Windows build parses the PowerShell scripts under PowerShell 5.1 and 7.
+- `release build (<target>)`: builds Cataly and checks binary size and idle memory.
 - `cargo deny`: advisories, bans, licences and sources (cargo-deny 0.22.1, checked against its
-  published SHA-256), then `scripts/dependency-count.sh`: the packages the default and the voice
-  release build depend on (proc macros included) on each of the four release targets, each equal
-  to its line in `scripts/dependency-ceilings`. A pull request that changes a count sets it there,
-  and one that adds a dependency says why. The script also checks that default tests on each
-  target keep the voice stack out of their dependency graph.
+  published SHA-256), then `scripts/dependency-count.sh`: the number of release dependencies
+  (proc macros included) on each target must match its line in `scripts/dependency-ceilings`.
+  A pull request that changes a count sets it there, and one that adds a dependency says why.
 - `contract against OMP (<target>)`: every `contract*` test against stock OMP 19.1.1, the
   minimum supported release.
 - `contract against latest OMP (<target>)`: the same tests against the latest stock release,
@@ -105,7 +96,7 @@ Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `ex
   with a throwaway key and installed from a signed local folder via the platform installer.
   Linux checks both static musl builds, including packed relative relocations on x64.
   Unix checks `cataly version`, hub status and health. On Apple Silicon this is a required step of
-  `release build (darwin-arm64)` rather than a sixth macOS job. Release builds wait for
+  `release build (darwin-arm64)` rather than a separate macOS job. Release builds wait for
   `cargo deny` to finish so the longer builds and contracts can queue first.
 
 A newer push to a pull request or to `main` cancels the older run's checks, so on `main` only the
@@ -119,8 +110,8 @@ tables only (`CARGO_PROFILE_DEV_DEBUG=line-tables-only`): panics keep their file
 half the build size. The Windows x64 target always uses GitHub-hosted `windows-latest` and
 `x86_64-pc-windows-msvc`; don't register a personal Windows PC as a runner.
 
-With the repository variable `CUE_RUNNER` set to `on`, `targets`, `cargo deny` and the two
-`linux-x64` build jobs run on the owner's self-hosted runners (labels `self-hosted`, `linux`,
+With the repository variable `CUE_RUNNER` set to `on`, `targets`, `cargo deny` and
+`build (linux-x64)` run on the owner's self-hosted runners (labels `self-hosted`, `linux`,
 `x64`, `cue`; several instances on one machine) instead of `ubuntu-latest`, for pushes and for
 pull requests from branches of this repository. The `linux-x64` release build, release smoke and
 contract jobs stay on `ubuntu-latest`, where they take about half as long. A fork's pull request
@@ -199,7 +190,7 @@ and run `cargo test --release --test soak -- --ignored --nocapture --test-thread
 ## Releasing
 
 Apple signing and notarization are optional. Leave the six Apple settings unset to ship
-both Apple Silicon editions with Cataly's signed checksums alone. If your distribution
+the Apple Silicon binary with Cataly's signed checksums alone. If your distribution
 requires Apple signing, configure the `CATALY_MACOS_TEAM_ID` Actions repository variable with the
 10-character Apple Team ID. Set `CATALY_MACOS_CERTIFICATE` (base64 Developer ID Application
 PKCS#12 containing the private key) and `CATALY_MACOS_CERTIFICATE_PASSWORD` as Actions secrets.
@@ -220,15 +211,17 @@ reproducibility comparison apply either way.
    pass, then rerun the failed release jobs. Do not dispatch another CI while one is running.
 2. Tag that commit `v<version>` and push the tag. `.github/workflows/release.yml` checks the tag
    and that the commit is on `main`, and links to the CI run that passed the required checks.
-   Without that run it fails before starting the builds. It builds each target twice
-   and compares the builds, signs and notarizes the macOS builds when Apple signing is configured,
-   and uploads `binary-<target>` with each binary's SHA-256. Its summary lists the digests and the
-   next command.
+   Without that run it fails before starting the builds. It builds each target twice and
+   compares the results byte for byte. If configured, Apple signing and notarization follow
+   the comparison. Each `binary-<target>` artifact contains one Cataly executable, its notices
+   and, on Windows, the Setup wizard. The summary lists the executable digests and the next command.
 3. In a clean checkout of the tag, on Linux x64, with `gh` and `npm` logged in and the release key
    in `~/.config/cataly-release`: `sh scripts/publish.sh <version>` (add `--prerelease` for a
    version such as `1.2.0-rc.1`, `--notes <file>` for notes kept elsewhere). It checks the run and
-   the digests, signs with `scripts/release.sh` into `release-local/v<version>`, checks all npm
-   tarballs are present before publishing anything, installs and
+   the digests, then signs with `scripts/release.sh` into `release-local/v<version>`. Only this
+   final package adds the `-core` filename required by the 0.3.0 updater, with identical bytes
+   and a matching line in the signed checksums. The publisher checks all npm tarballs are
+   present before publishing anything, installs and
    upgrades in empty homes, then uploads and reads back the GitHub draft. It publishes and
    verifies the platform packages before the launcher on npm, then publishes the GitHub release.
    Fix a failed step and run the same command again; it continues

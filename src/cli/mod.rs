@@ -577,7 +577,6 @@ fn config_check(file: Option<&Path>, default_file: &Path, as_json: bool) -> Resu
             soon.extend(c.sessions.limit_warning());
             // A panel image the hub cannot use falls back to the embedded one; the file is still
             // valid configuration.
-            #[cfg(feature = "ops")]
             soon.extend(crate::jobs::ops::media::warnings(&c.ops));
             if let config::voice::VoiceConfig::Refused(errors) = &c.voice {
                 soon.push(format!("voice stays off: {}", config::describe(errors)));

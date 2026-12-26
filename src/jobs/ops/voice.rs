@@ -2,10 +2,6 @@
 
 use crate::config::Language;
 
-#[cfg_attr(
-    not(feature = "voice"),
-    expect(dead_code, reason = "only voice builds produce connection states")
-)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Voice {
     Waiting(u64),

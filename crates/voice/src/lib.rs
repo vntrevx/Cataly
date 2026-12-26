@@ -3,8 +3,7 @@
 //! behind one [`link::RealtimeLink`] seam, the usage ledger with hard caps, and the playback-proof
 //! queue for lead replies.
 //!
-//! The crate reaches the hub only through [`VoiceHost`]; the hub implements it. Everything here is
-//! compiled only in builds with the `voice` feature of `cataly`.
+//! The crate reaches the hub only through [`VoiceHost`]; the hub implements it.
 
 mod audio;
 mod backend;

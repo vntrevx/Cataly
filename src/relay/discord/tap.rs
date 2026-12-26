@@ -1,6 +1,5 @@
 //! What the one Gateway connection shares with voice (VOICE-03, VOICE req. 51): the extra intents,
-//! the dispatches voice reads and the frames voice sends (op 4). The relay knows no voice types; the
-//! hub's voice task supplies the callbacks, so a build without voice carries none of it.
+//! the dispatches voice reads and the frames voice sends (op 4). The hub supplies the callbacks.
 
 use serde_json::Value;
 
@@ -19,8 +18,7 @@ pub(crate) const DISPATCHES: [&str; 7] = [
     "VOICE_SERVER_UPDATE",
 ];
 
-/// A Gateway fact for the tap. Only a voice build reads them.
-#[cfg_attr(not(feature = "voice"), allow(dead_code))]
+/// A Gateway fact for the tap.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Seen<'a> {
     /// READY or RESUMED: the bot's user ID and whether voice states were resumed.
@@ -41,7 +39,6 @@ pub(crate) enum VoiceCommand {
 
 /// A reserved voice command in owner intake. Only a live, exact channel message carries an action.
 #[derive(Clone, Copy)]
-#[cfg_attr(not(feature = "voice"), allow(dead_code))]
 pub(crate) struct OwnerVoiceCommand {
     pub(crate) guild: Option<Snowflake>,
     pub(crate) room: Snowflake,
@@ -52,11 +49,16 @@ pub(crate) struct OwnerVoiceCommand {
 
 /// The tap on the Gateway connection.
 pub(crate) struct Tap {
-    /// Whether the config wants the tap: voice intents are requested only then.
-    pub(crate) wanted: Box<dyn Fn(&Config) -> bool + Send + Sync>,
     pub(crate) seen: Box<dyn Fn(Seen<'_>) + Send + Sync>,
     /// True when the control belongs to voice and must not go to ordinary text intake.
     pub(crate) command: Box<dyn Fn(OwnerVoiceCommand) -> bool + Send + Sync>,
     /// Frames to send once the connection is established.
     pub(crate) ops: Ops,
+}
+
+impl Tap {
+    /// Only enabled voice needs the extra Gateway intents.
+    pub(super) fn wanted(config: &Config) -> bool {
+        matches!(config.voice, crate::config::voice::VoiceConfig::On(_))
+    }
 }

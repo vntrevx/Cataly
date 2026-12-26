@@ -174,6 +174,8 @@ pub async fn run_with_audio<H: VoiceHost>(
     let mut tick = interval(Duration::from_millis(20));
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let codex = matches!(core.settings.provider, Provider::Codex);
+    // Discord can leave before the provider closes and its last ledger write settles.
+    let mut activity = None;
     let result = loop {
         tokio::select! {
             _ = shutdown.changed() => break Ok(()),
@@ -181,7 +183,14 @@ pub async fn run_with_audio<H: VoiceHost>(
                 if changed.is_err() {
                     break Err("the voice connection ended".into());
                 }
-                let visit = *presence.borrow_and_update();
+                let mut visit = *presence.borrow_and_update();
+                if visit.is_some() && activity.is_none() {
+                    activity = core.host.begin_call(&mut shutdown).await;
+                    if activity.is_none() {
+                        break Ok(());
+                    }
+                    visit = *presence.borrow_and_update();
+                }
                 if codex && core.visit.is_some() && visit != core.visit {
                     break Ok(());
                 }
@@ -237,6 +246,9 @@ pub async fn run_with_audio<H: VoiceHost>(
         }
         if codex && core.visit.is_some() && core.session.is_none() {
             break Ok(());
+        }
+        if !core.present && core.session.is_none() && core.finishing.is_none() {
+            activity = None;
         }
     };
     if let Some(s) = core.session.as_mut() {

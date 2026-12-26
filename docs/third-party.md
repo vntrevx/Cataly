@@ -55,10 +55,10 @@ The Telegram SDK's `serde_stacker` dependency uses `psm`, built using
 [ar_archive_writer 0.5.5](https://crates.io/crates/ar_archive_writer/0.5.5) (Apache-2.0 WITH
 LLVM-exception). This build dependency is not linked into Cataly.
 
-## Voice build only (`cataly-voice`, feature `voice`)
+## Voice (`cataly-voice`)
 
-These link only into builds with the `voice` feature (`DESIGN.md` 10.1); a build without it carries
-none of them. All are used unmodified from crates.io.
+Every Cataly binary links `cataly-voice` (`DESIGN.md` 10.1). The following dependencies
+are used unmodified from crates.io.
 
 | Crate | Version | Licence | Source | Features enabled and why |
 | --- | --- | --- | --- | --- |
@@ -71,8 +71,7 @@ none of them. All are used unmodified from crates.io.
 | chacha20poly1305 | 0.10.1 | Apache-2.0 OR MIT | https://crates.io/crates/chacha20poly1305 | `alloc`, defaults off: Discord's `aead_xchacha20_poly1305_rtpsize` transport mode, the fallback when a voice server offers no AES-GCM (AES-256-GCM comes from ring) |
 
 The fake servers in `tests/voice_hub.rs` use the same audiopus and str0m dependencies as
-`cataly-voice`. The hub enables both through `voice` so default tests build neither.
-`cataly-voice` selects static linking for audiopus_sys.
+`cataly-voice`, which selects static linking for audiopus_sys.
 
 ## Dev-dependencies
 
@@ -109,9 +108,9 @@ here: name, pinned commit, licence, source, and what it gives the hosted session
 ## Notices shipped with a release
 
 `scripts/third-party-notices.sh [target-triple] [output-file]` writes `THIRD-PARTY-NOTICES.txt` from
-`cargo metadata --locked --features voice` for one target: the full build covers the dependencies
-of both editions (normal dependencies, not build scripts, proc macros or dev-dependencies), each version and
-licence, and the licence and notice files the crate ships. It needs cargo and jq. The release
+`cargo metadata --locked` for one target. It lists normal dependencies (not build scripts,
+proc macros or dev-dependencies), each version and licence, and the licence and notice files
+the crate ships. It needs cargo and jq. The release
 workflow's build job runs it once per target with that target's Rust triple and ships the file
 beside the binary as `THIRD-PARTY-NOTICES-<target>.txt` (`linux-x64`, `linux-arm64`, `darwin-arm64`,
 `windows-x64`) in the artifact `binary-<target>`. `scripts/release.sh` takes each file from beside its

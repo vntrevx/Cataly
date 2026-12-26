@@ -299,10 +299,9 @@ pub(crate) const SIGNAL_KINDS: &[&str] = &["command", "owner"];
 
 /// Declares the parameters: name, JSON type, description, tools, and whether it is required.
 macro_rules! params {
-    ($($(#[$doc:meta])* $const:ident: $key:literal, $ty:expr, $about:literal, [$($tool:ident),*], $req:literal $(, $feature:literal)?;)*) => {
+    ($($(#[$doc:meta])* $const:ident: $key:literal, $ty:expr, $about:literal, [$($tool:ident),*], $req:literal;)*) => {
         $(
             $(#[$doc])*
-            $(#[cfg(feature = $feature)])?
             pub(crate) const $const: Param = Param {
                 name: $key,
                 ty: $ty,
@@ -313,11 +312,11 @@ macro_rules! params {
         )*
 
         /// Every parameter of both tools, in declaration order.
-        pub(crate) const PARAMS: &[&Param] = &[$( $(#[cfg(feature = $feature)])? &$const ),*];
+        pub(crate) const PARAMS: &[&Param] = &[$( &$const ),*];
 
         /// Every parameter by the name the operations call it, for the tests that walk them.
         #[cfg(test)]
-        pub(crate) const BY_NAME: &[(&str, &Param)] = &[$( $(#[cfg(feature = $feature)])? (stringify!($const), &$const) ),*];
+        pub(crate) const BY_NAME: &[(&str, &Param)] = &[$( (stringify!($const), &$const) ),*];
     };
 }
 
@@ -443,48 +442,48 @@ params! {
     /// Resolve the worker through Tailscale.
     TAILSCALE: "tailscale", Type::Flag, "worker.add: resolve the host with tailscale ip", [Lead], false;
     /// A phone call's question.
-    QUESTION: "question", Type::Text, "phone.call: the question and the few facts Cataly needs on the phone", [Lead], false, "phone";
+    QUESTION: "question", Type::Text, "phone.call: the question and the few facts Cataly needs on the phone", [Lead], false;
     /// Someone else's number, for a call on the owner's request.
-    NUMBER: "number", Type::Text, "phone.call: someone else's number, matching the cited owner's APPROVE PHONE message and exact purpose in question", [Lead], false, "phone";
+    NUMBER: "number", Type::Text, "phone.call: someone else's number, matching the cited owner's APPROVE PHONE message and exact purpose in question", [Lead], false;
     /// A phone call's options.
-    OPTIONS: "options", Type::Texts, "phone.call: numbered options such as \"1 ship now\", at most 9", [Lead], false, "phone";
+    OPTIONS: "options", Type::Texts, "phone.call: numbered options such as \"1 ship now\", at most 9", [Lead], false;
     /// An urgent call in avoid hours.
-    URGENT: "urgent", Type::Flag, "phone.call: truly urgent; needs reason (what is lost by waiting)", [Lead], false, "phone";
+    URGENT: "urgent", Type::Flag, "phone.call: truly urgent; needs reason (what is lost by waiting)", [Lead], false;
     /// The phone carrier.
-    PROVIDER: "provider", Type::Text, "phone.setup: the carrier, twilio or koreaaitel (한국AI통신, Korean 070 numbers)", [Lead], false, "phone";
+    PROVIDER: "provider", Type::Text, "phone.setup: the carrier, twilio or koreaaitel (한국AI통신, Korean 070 numbers)", [Lead], false;
     /// 한국AI통신's account ID.
-    ACCOUNT_ID: "account_id", Type::Text, "phone.setup: the 한국AI통신 Account ID (console, Developer, API keys)", [Lead], false, "phone";
+    ACCOUNT_ID: "account_id", Type::Text, "phone.setup: the 한국AI통신 Account ID (console, Developer, API keys)", [Lead], false;
     /// 한국AI통신's API key.
-    API_KEY: "api_key", Type::Text, "phone.setup: the 한국AI통신 API key", [Lead], false, "phone";
+    API_KEY: "api_key", Type::Text, "phone.setup: the 한국AI통신 API key", [Lead], false;
     /// Twilio's account SID.
-    ACCOUNT_SID: "account_sid", Type::Text, "phone.setup: the Twilio Account SID (AC…)", [Lead], false, "phone";
+    ACCOUNT_SID: "account_sid", Type::Text, "phone.setup: the Twilio Account SID (AC…)", [Lead], false;
     /// Twilio's auth token.
-    AUTH_TOKEN: "auth_token", Type::Text, "phone.setup: the Twilio Auth Token", [Lead], false, "phone";
+    AUTH_TOKEN: "auth_token", Type::Text, "phone.setup: the Twilio Auth Token", [Lead], false;
     /// The `OpenAI` key of phone calls.
-    OPENAI_KEY: "openai_key", Type::Text, "phone.setup: the OpenAI API key (sk-…)", [Lead], false, "phone";
+    OPENAI_KEY: "openai_key", Type::Text, "phone.setup: the OpenAI API key (sk-…)", [Lead], false;
     /// The owner's phone.
-    TO: "to", Type::Text, "phone.setup: the owner's phone number with its country code", [Lead], false, "phone";
+    TO: "to", Type::Text, "phone.setup: the owner's phone number with its country code", [Lead], false;
     /// The Twilio number.
-    FROM: "from", Type::Text, "phone.setup: the carrier number Cataly calls from (Twilio number or 한국AI통신 070)", [Lead], false, "phone";
+    FROM: "from", Type::Text, "phone.setup: the carrier number Cataly calls from (Twilio number or 한국AI통신 070)", [Lead], false;
     /// Hours Cataly may call.
-    CALL_HOURS: "call_hours", Type::Texts, "phone.setup: windows Cataly may call, such as \"mon-fri 09:00-21:00\"", [Lead], false, "phone";
+    CALL_HOURS: "call_hours", Type::Texts, "phone.setup: windows Cataly may call, such as \"mon-fri 09:00-21:00\"", [Lead], false;
     /// Hours to avoid.
-    AVOID_HOURS: "avoid_hours", Type::Texts, "phone.setup: windows only for truly urgent calls", [Lead], false, "phone";
+    AVOID_HOURS: "avoid_hours", Type::Texts, "phone.setup: windows only for truly urgent calls", [Lead], false;
     /// Hours never to call.
-    NEVER_HOURS: "never_hours", Type::Texts, "phone.setup: windows Cataly never calls", [Lead], false, "phone";
+    NEVER_HOURS: "never_hours", Type::Texts, "phone.setup: windows Cataly never calls", [Lead], false;
     /// How long a question waits before the call.
-    ESCALATE_AFTER: "escalate_after", Type::Text, "phone.setup: how long a channel question waits before the call (30m, 1h, 0s)", [Lead], false, "phone";
+    ESCALATE_AFTER: "escalate_after", Type::Text, "phone.setup: how long a channel question waits before the call (30m, 1h, 0s)", [Lead], false;
     /// When to call.
-    CALL_FOR: "call_for", Type::Texts, "phone.setup: the owner's own lines for when to call", [Lead], false, "phone";
+    CALL_FOR: "call_for", Type::Texts, "phone.setup: the owner's own lines for when to call", [Lead], false;
     /// When never to call.
-    SKIP_FOR: "skip_for", Type::Texts, "phone.setup: the owner's own lines for what never makes a call", [Lead], false, "phone";
-    INBOUND: "inbound", Type::Flag, "phone.setup: 한국AI통신 only: keep the number's line and answer the owner's calls to Cataly", [Lead], false, "phone";
+    SKIP_FOR: "skip_for", Type::Texts, "phone.setup: the owner's own lines for what never makes a call", [Lead], false;
+    INBOUND: "inbound", Type::Flag, "phone.setup: 한국AI통신 only: keep the number's line and answer the owner's calls to Cataly", [Lead], false;
     /// A saved reset.
     RESET: "reset", Type::Text, "omp.reset: <provider>/<credential id> as listed; requires count: 1 and at", [Lead], false;
     /// A scheduled reset may continue just one existing task.
     RESUME: "resume", Type::Text, "scheduled omp.reset only: if asked to continue after confirmed use, chat or work:<key> for the existing local work session", [Lead], false;
     /// Enable or disable phone calls.
-    ENABLED: "enabled", Type::Flag, "phone.setup: turn phone calls on or off", [Lead], false, "phone";
+    ENABLED: "enabled", Type::Flag, "phone.setup: turn phone calls on or off", [Lead], false;
 }
 
 /// The `parameters` object of one tool's schema.
@@ -963,9 +962,6 @@ mod tests {
             let Some(found) = index.iter().find(|f| f.key() == key) else {
                 panic!("{tool:?}: no function {} in {}", key.1, key.0);
             };
-            if !cfg!(feature = "phone") && found.file == "src/hub/phone.rs" {
-                continue;
-            }
             for callee in scan(found.file, &found.body, &mut reads) {
                 let candidates: Vec<&Func> = index
                     .iter()

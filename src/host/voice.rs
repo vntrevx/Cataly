@@ -140,6 +140,30 @@ impl CodexCall {
     }
 }
 
+/// Discord and the provider each hold a share of the visit. The last share leaves
+/// only after disconnect and accounting, regardless of which finishes first.
+#[derive(Clone, Default)]
+pub(crate) struct Calls(Arc<tokio::sync::RwLock<()>>);
+
+impl Calls {
+    pub(crate) async fn enter(
+        &self,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stop| *stop) => None,
+            guard = Arc::clone(&self.0).read_owned() => Some(guard),
+        }
+    }
+
+    pub(crate) fn try_stop(&self) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, String> {
+        Arc::clone(&self.0)
+            .try_write_owned()
+            .map_err(|_| "busy: a voice call is under way".into())
+    }
+}
+
 /// What `VoiceHost` needs from the hub.
 pub(crate) struct HubVoice<R: Runtime> {
     pub(crate) store: Store,
@@ -150,6 +174,7 @@ pub(crate) struct HubVoice<R: Runtime> {
     /// Frames for the Gateway connection.
     pub(crate) ops: mpsc::Sender<crate::relay::discord::gateway::QueuedOp>,
     pub(crate) codex_call: Option<Arc<CodexCall>>,
+    pub(crate) calls: Calls,
 }
 
 /// Today's date in `zone`, `YYYY-MM-DD`.
@@ -171,6 +196,7 @@ impl<R: Runtime> HubVoice<R> {
     pub(crate) fn with_codex_call(&self, call: Arc<CodexCall>) -> Self {
         Self {
             codex_call: Some(call),
+            calls: self.calls.clone(),
             store: self.store.clone(),
             lead: Arc::clone(&self.lead),
             lanes: Arc::clone(&self.lanes),
@@ -532,6 +558,13 @@ impl<R: Runtime> HubVoice<R> {
 }
 
 impl<R: Runtime> VoiceHost for HubVoice<R> {
+    async fn begin_call(
+        &self,
+        shutdown: &mut watch::Receiver<bool>,
+    ) -> Option<impl Send + 'static + use<R>> {
+        self.calls.enter(shutdown).await
+    }
+
     async fn open_codex(
         &self,
         offer: &str,

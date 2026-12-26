@@ -15,7 +15,6 @@ mod maintenance_tests;
 mod memory;
 pub(crate) mod owner;
 mod persona;
-#[cfg(feature = "phone")]
 mod phone;
 pub(crate) mod resets;
 pub(crate) mod setup_completion;
@@ -28,7 +27,6 @@ pub(crate) mod timers;
 mod to_lead;
 mod tool;
 mod updater;
-#[cfg(feature = "voice")]
 pub(crate) mod voice;
 
 use std::path::Path;
@@ -99,9 +97,7 @@ pub(crate) struct Hub {
     timers: Arc<timers::Timers>,
     decisions: Arc<decisions::Decisions>,
     guidance: tokio::sync::Mutex<Vec<guidance::Proposal>>,
-    #[cfg(feature = "phone")]
     phone: Arc<phone::Phone>,
-    #[cfg(feature = "voice")]
     pub(crate) voice: Arc<voice::Voice<Hosted>>,
     /// The one op waiting to end the hub (an update, a hub restart).
     ending: owner::Ending,
@@ -293,11 +289,6 @@ impl Hub {
     /// sessions are never stopped. An accepted stop begins with [`Hub::stop`]. The refusal names
     /// the sessions in the owner's language: `cataly update` shows it to him as it is.
     fn may_stop(&self) -> Result<(), String> {
-        // A call may have started while an unattended update was downloading.
-        #[cfg(feature = "voice")]
-        if self.ending.automatic() && self.voice.wind_down().is_some() {
-            return Err("busy: a voice call is under way".into());
-        }
         let language = self.config().hub.language;
         let mut busy: Vec<String> = self
             .lead
@@ -312,7 +303,7 @@ impl Hub {
                 .map(|(key, why)| busy_session(language, Some(&key), why)),
         );
         if busy.is_empty() {
-            Ok(())
+            self.ending.reserve_voice_stop(self.voice.calls())
         } else {
             Err(format!("busy: {}", busy.join("; ")))
         }
@@ -320,13 +311,10 @@ impl Hub {
 
     /// What an accepted stop tells its caller: how long a running voice call may take to wind
     /// down before the hub ends (`serve` waits for it), so `cataly update` waits that long too.
-    #[cfg_attr(not(feature = "voice"), allow(clippy::unused_self))]
     fn stopping(&self) -> crate::proto::Stopping {
-        #[cfg(feature = "voice")]
-        let voice_wind_down_s = self.voice.wind_down().map(|d| d.as_secs());
-        #[cfg(not(feature = "voice"))]
-        let voice_wind_down_s = None;
-        crate::proto::Stopping { voice_wind_down_s }
+        crate::proto::Stopping {
+            voice_wind_down_s: self.voice.wind_down().map(|d| d.as_secs()),
+        }
     }
 
     /// Begins the orderly stop `hub.stop` accepted. The control connection calls it only once the
@@ -433,11 +421,6 @@ pub(crate) fn run(paths: &Paths) -> ExitCode {
     };
     log::set_level(config.hub.log_level);
     crate::sys::secrets::learn_env(std::env::vars_os());
-    // A voice build's voice task reports this itself, with the missing key named too.
-    #[cfg(not(feature = "voice"))]
-    if let Some(why) = config.voice.refusal() {
-        log::warn("voice is off", &[("reason", &why)]);
-    }
     let (store, writer) = match Store::open(&paths.db_file(), &paths.backup_dir) {
         Ok(opened) => opened,
         Err(e) => {
@@ -731,7 +714,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     release_doubt_holds(&store).await;
     // Debug builds only: the hub wires the panel's people once the panel waits for them, as a
     // loaded host may.
-    #[cfg(all(feature = "ops", debug_assertions))]
+    #[cfg(debug_assertions)]
     if crate::sys::fault::named("people_late") {
         jobs.ctx().ops.asked().await;
     }
@@ -783,9 +766,7 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
         timers,
         decisions,
         guidance: tokio::sync::Mutex::new(Vec::new()),
-        #[cfg(feature = "phone")]
         phone: phone::Phone::new(&paths.state_dir),
-        #[cfg(feature = "voice")]
         voice: relays.voice,
         ending: owner::Ending::default(),
         setup_completion: setup_completion::Completion::default(),
@@ -808,7 +789,6 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
             socket::serve(Arc::clone(&hub), Arc::clone(&listener))
         });
     }
-    #[cfg(feature = "phone")]
     {
         let (hub, stop) = (Arc::clone(&hub), shutdown_rx.clone());
         supervisor.spawn("phone", move || {
@@ -865,7 +845,6 @@ async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
     // Running job children get TERM, then KILL after the grace; their real end is recorded.
     jobs.drain(KILL_GRACE * 2 + Duration::from_secs(2)).await;
     // A voice call, told to stop with the rest, finishes its accounting while the store is open.
-    #[cfg(feature = "voice")]
     hub.voice.wound_down().await;
     code
 }
@@ -899,7 +878,6 @@ pub(crate) struct RelayShares {
     discord: Arc<crate::relay::intake::Shared>,
     telegram: Arc<crate::relay::intake::Shared>,
     slack: Arc<crate::relay::intake::Shared>,
-    #[cfg(feature = "voice")]
     voice: Arc<voice::Voice<Hosted>>,
 }
 
@@ -961,7 +939,6 @@ fn sessions(
             Arc::clone(&lanes).run(stop.clone(), restart_notice)
         });
     }
-    #[cfg(feature = "voice")]
     let (voice, tap) = voice_task(
         paths,
         jobs,
@@ -971,8 +948,6 @@ fn sessions(
         supervisor,
         shutdown,
     );
-    #[cfg(not(feature = "voice"))]
-    let tap = None;
     // The panel's last fact: its first pass waits for these, after the voice's.
     ops_people(jobs, &lead, &lanes, workers);
     let discord = discord(
@@ -1016,14 +991,12 @@ fn sessions(
             discord,
             telegram,
             slack,
-            #[cfg(feature = "voice")]
             voice,
         },
     )
 }
 
 /// The voice task and its tap on the Discord Gateway connection (DESIGN 5.2).
-#[cfg(feature = "voice")]
 fn voice_task(
     paths: &Paths,
     jobs: &Jobs,
@@ -1034,7 +1007,7 @@ fn voice_task(
     shutdown: &watch::Receiver<bool>,
 ) -> (
     Arc<voice::Voice<Hosted>>,
-    Option<Arc<crate::relay::discord::tap::Tap>>,
+    Arc<crate::relay::discord::tap::Tap>,
 ) {
     let (ops_tx, ops) = mpsc::channel(16);
     let (rest_jobs, rest_config) = (jobs.clone(), config.clone());
@@ -1049,20 +1022,18 @@ fn voice_task(
             rest: Arc::new(move || rest_jobs.ctx().discord(&rest_config.borrow())),
             ops: ops_tx,
             codex_call: None,
+            calls: crate::host::voice::Calls::default(),
         },
     );
     let tap = voice.tap(ops);
-    #[cfg(feature = "ops")]
-    {
-        let panel_voice = Arc::clone(&voice);
-        jobs.ctx().ops.set_voice(Arc::new(move || {
-            let voice = Arc::clone(&panel_voice);
-            Box::pin(async move { voice.summary().await })
-        }));
-    }
+    let panel_voice = Arc::clone(&voice);
+    jobs.ctx().ops.set_voice(Arc::new(move || {
+        let voice = Arc::clone(&panel_voice);
+        Box::pin(async move { voice.summary().await })
+    }));
     let (task, stop) = (Arc::clone(&voice), shutdown.clone());
     supervisor.spawn("voice", move || Arc::clone(&task).run(stop.clone()));
-    (voice, Some(tap))
+    (voice, tap)
 }
 
 /// How the hub starts a session (DESIGN 4.1-4.3); the lead and every lane use it. A new session
@@ -1276,7 +1247,7 @@ fn discord(
     events: &Events,
     config: &watch::Receiver<Arc<Config>>,
     store: &Store,
-    (supervisor, tap): (&Supervisor, Option<Arc<crate::relay::discord::tap::Tap>>),
+    (supervisor, tap): (&Supervisor, Arc<crate::relay::discord::tap::Tap>),
     shutdown: &watch::Receiver<bool>,
 ) -> Arc<crate::relay::intake::Shared> {
     use crate::relay::discord::intake::{Env, run};

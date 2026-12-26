@@ -1,22 +1,20 @@
 #!/bin/sh
-# Signs the release assets of one Cataly version on this Linux x64 host. Both editions come from the
-# release workflow's verified builds (artifacts binary-<target>; scripts/publish.sh downloads them
-# and runs this):
+# Signs the release assets of one Cataly version on this Linux x64 host. scripts/publish.sh
+# downloads the release workflow's verified artifacts binary-<target> and runs this:
 #
 #   sh scripts/release.sh <version> --add linux-x64=<binary> --add linux-arm64=<binary> \
 #     --add darwin-arm64=<binary> --add windows-x64=<binary> \
 #     --setup <windows-setup-exe>
 #
 # It refuses a working tree with uncommitted changes and a <version> other than Cargo.toml's, and
-# needs all four targets. Each --add names the full binary with its -core sibling. `file` checks
-# each executable format; the build stamp `cataly-build:<version>:<commit>:<key>:<edition>`
-# must match this version, HEAD, the installers' key and the expected edition. Both linux-x64
-# editions run here to verify their version reports. Full writes the common extension.
-# Beside each pair lies THIRD-PARTY-NOTICES-<target>.txt,
-# written by the same build job for that target's Rust triple. Into release-local/v<version>, next
-# to the repository, it writes:
+# needs all four targets. `file` checks each executable format; the build stamp
+# `cataly-build:<version>:<commit>:<key>` must match this version, HEAD and the installers' key.
+# The linux-x64 binary runs here to verify its version report and write the common extension.
+# Beside each binary lies THIRD-PARTY-NOTICES-<target>.txt, written by the same build job for
+# that target's Rust triple. Into release-local/v<version>, next to the repository, it writes:
 #
-#   cataly-<version>-<target>[-core]          both editions of every target
+#   cataly-<version>-<target>                 one binary per target
+#   cataly-<version>-<target>-core            the same bytes for the 0.3.0 Core updater
 #   cataly-<version>.ts                       the OMP extension (`cataly extension`), one for all
 #   install.sh, install.ps1                   the bootstraps, which must already hold the release key
 #   cataly-windows-x64-setup.exe              the graphical launcher from binary-windows-x64
@@ -110,6 +108,7 @@ pem_key=$(openssl pkey -in "$keys/release.pem" -pubout -outform DER | tail -c 32
 grep -q "^RELEASE_KEY=\"$key\"\$" install.sh || fail "install.sh does not hold the key in $keys/release.pub"
 grep -Fxq "\$ReleaseKey = '$key'" install.ps1 || fail "install.ps1 does not hold the key in $keys/release.pub"
 commit=$(git rev-parse HEAD)
+stamp="cataly-build:$version:$commit:$key"
 
 # check <target> <binary>: the format of <target>, the build stamp of this version, commit and key
 # inside (src/sys/release.rs, BUILD_STAMP), and the notices the build job wrote beside it for the
@@ -121,16 +120,14 @@ check() {
 	darwin-arm64) format="Mach-O 64-bit.*arm64" triple=aarch64-apple-darwin ;;
 	windows-x64) format="PE32\+ executable.*x86-64" triple=x86_64-pc-windows-msvc ;;
 	esac
-	for edition in full core; do
-		path=$2
-		if [ "$edition" = core ]; then path="$2-core"; fi
-		file -b "$path" | grep -Eq "$format" || fail "$path is not a $1 executable: $(file -b "$path")"
-		stamp="cataly-build:$version:$commit:$key:$edition"
-		grep -aqF "$stamp" "$path" || fail "$path lacks the build stamp $stamp"
-	done
+	file -b "$2" | grep -Eq "$format" || fail "$2 is not a $1 executable: $(file -b "$2")"
+	# The old, longer stamp has the same prefix.
+	if ! grep -aqF "$stamp" "$2" || grep -aqF "$stamp:" "$2"; then
+		fail "$2 lacks the build stamp $stamp"
+	fi
 	notices="$(dirname "$2")/THIRD-PARTY-NOTICES-$1.txt"
 	[ -f "$notices" ] || fail "$notices is missing; it comes with the binary in the artifact binary-$1"
-	[ "$(head -n 1 "$notices")" = "Third-party software in Cataly (target $triple, editions: full and core)" ] ||
+	[ "$(head -n 1 "$notices")" = "Third-party software in Cataly (target $triple)" ] ||
 		fail "$notices is not the notices of $triple"
 }
 
@@ -148,33 +145,29 @@ mkdir -p "$part"
 work=$(mktemp -d "${TMPDIR:-/tmp}/cataly-release.XXXXXX") || fail "no temporary folder"
 trap 'rm -rf "$work"' EXIT INT TERM
 
-packs=""
+set --
 for pair in $added; do
 	target=${pair%%=*}
 	binary="$part/cataly-$version-$target"
 	cp "${pair#*=}" "$binary"
-	cp "${pair#*=}-core" "$binary-core"
-	chmod 755 "$binary" "$binary-core"
+	chmod 755 "$binary"
+	# 0.3.0 Core requests this signed filename even when skipping releases.
+	ln "$binary" "$binary-core"
 	cp "$(dirname "${pair#*=}")/THIRD-PARTY-NOTICES-$target.txt" "$part/"
 	chmod 644 "$part/THIRD-PARTY-NOTICES-$target.txt"
-	packs="$packs $target=$binary"
+	set -- "$@" "$target=$binary"
 done
 
 bin="$part/cataly-$version-linux-x64"
-for edition in full core; do
-	path=$bin
-	if [ "$edition" = core ]; then path="$bin-core"; fi
-	report=$("$path" version --json) || fail "$path gave no version report"
-	printf '%s\n' "$report" | jq -e --arg v "$version" --arg c "$commit" --arg e "$edition" \
-		'.version == $v and .commit == $c and .target == "linux-x64" and .edition == $e' >/dev/null ||
-		fail "$path gave an unexpected version report: $report"
-done
+report=$("$bin" version --json) || fail "$bin gave no version report"
+printf '%s\n' "$report" | jq -e --arg v "$version" --arg c "$commit" \
+	'.version == $v and .commit == $c and .target == "linux-x64" and (has("edition") | not)' >/dev/null ||
+	fail "$bin gave an unexpected version report: $report"
 "$bin" extension >"$part/cataly-$version.ts" || fail "the linux-x64 binary wrote no extension"
 cp install.sh install.ps1 "$part/"
 cp "$setup" "$part/cataly-windows-x64-setup.exe"
 cp LICENSE "$part/"
-# shellcheck disable=SC2086 # one word per target; release paths hold no white space
-sh scripts/npm-pack.sh "$version" "$part" $packs
+sh scripts/npm-pack.sh "$version" "$part" "$@"
 
 (
 	cd "$part"

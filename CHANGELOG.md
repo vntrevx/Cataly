@@ -2,11 +2,22 @@
 
 ## Unreleased
 
+- Every Cataly install now includes Discord voice, carrier calls and the live Discord
+  panel. Voice and calls are off by default. To turn off the panel, set `destination = ""`
+  under `[ops]`. Run `cataly update` as usual from either Core or Full 0.3.0. You can
+  still roll back to your retained 0.3.0 installation. If you used Core, check any
+  saved voice and phone settings before updating: Cataly now honours them.
 - Windows Setup now adds Cataly to Start, Control Panel and Installed apps. Run the
-  new Setup to add these entries to an existing installation. Uninstall keeps your
-  settings and conversations unless you explicitly confirm their permanent removal.
+  new Setup to add these entries to an existing installation, or use
+  `.\install.ps1 -RegisterSetup` at the default location. Open Cataly from Start to
+  check or repair your installation, update it or open your Discord chat.
+  Uninstall keeps your settings and conversations for reinstallation unless you
+  explicitly confirm their permanent removal.
 - In Windows Setup, sign in to Claude (Anthropic), ChatGPT or both, then choose
   the account and model that will reply in Discord.
+- `cargo build --release` includes all integrations. Remove any edition selection
+  from install scripts and any Cataly feature flags from build commands.
+  `cataly version --json` and new installation records no longer include `edition`.
 
 ## 0.3.0 (2026-12-26)
 

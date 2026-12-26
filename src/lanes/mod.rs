@@ -9,7 +9,6 @@
 
 mod alerts;
 pub(crate) mod attach;
-#[cfg(feature = "ops")]
 pub(crate) mod board;
 pub(crate) mod checks;
 mod cleanup;

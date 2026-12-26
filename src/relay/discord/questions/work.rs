@@ -24,7 +24,6 @@ impl<T: Runtime> Intake<T> {
             match action {
                 Action::Stop { run, key } => {
                     let result = self.lanes.stop(key, Some(run), "owner pressed Stop").await;
-                    #[cfg(feature = "ops")]
                     self.jobs.wake_ops_panel();
                     self.lanes.approvals.notify_one();
                     let text = match result {
@@ -40,7 +39,6 @@ impl<T: Runtime> Intake<T> {
                 };
                     json!({"content": text})
                 }
-                #[cfg(feature = "ops")]
                 Action::Page(offset) => {
                     let counts = self.lanes.ops_counts().await;
                     match counts.work_error {
@@ -52,7 +50,6 @@ impl<T: Runtime> Intake<T> {
                     Language::Korean => "이 중지 버튼은 유효하지 않습니다.",
                     Language::English => "This stop button is invalid.",
                 }}),
-                #[cfg(feature = "ops")]
                 Action::InvalidPage => json!({"content": match lang {
                     Language::Korean => "이 작업 세션 페이지는 유효하지 않습니다.",
                     Language::English => "This work-session page is invalid.",

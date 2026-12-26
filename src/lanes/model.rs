@@ -217,7 +217,6 @@ fn selection(model: String, thinking: Option<String>) -> String {
 
 impl<R: Runtime> Lanes<R> {
     /// The live processes the ops panel can select, with each lane's key and process handle.
-    #[cfg(feature = "ops")]
     pub(crate) fn live_model_sessions(&self) -> Vec<(String, Arc<Snapshot>)> {
         self.live_map()
             .iter()
@@ -508,7 +507,6 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// Changes the live conversation the owner selected and saves its verified pin for restarts.
-    #[cfg(feature = "ops")]
     pub(crate) async fn change_panel_model(
         self: &Arc<Self>,
         key: &str,

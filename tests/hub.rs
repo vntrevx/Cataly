@@ -397,6 +397,29 @@ fn reload_keeps_the_running_config_during_replacement_but_accepts_zero_jobs() {
 }
 
 #[test]
+fn config_check_warns_when_only_phone_is_invalid() {
+    let hub = TestHub::new("[hub]\nlog_level = 'info'\n[phone]\nenabled = 'true'\n");
+    let check = hub.json(&["config", "check", "--json"]);
+    assert_eq!(check["valid"], true);
+    assert_eq!(
+        check["warnings"],
+        serde_json::json!(["phone disabled: phone.enabled: expected true or false"])
+    );
+
+    let hub = TestHub::new(
+        "[phone]\nenabled = true\nto = 'private-value'\nfrom = '+15555550111'\ncall_hours = []\n",
+    );
+    let check = hub.json(&["config", "check", "--json"]);
+    assert_eq!(check["valid"], true);
+    let warnings = check["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 1);
+    let warning = warnings[0].as_str().unwrap();
+    assert!(warning.contains("phone.to: expected an E.164 number"));
+    assert_eq!(warning.matches("phone.to").count(), 1);
+    assert!(!warning.contains("private-value"));
+}
+
+#[test]
 fn config_check_reads_a_given_file() {
     let hub = TestHub::new("");
     let default_file = hub.config_path();
@@ -462,8 +485,7 @@ fn config_check_reads_a_given_file() {
 
 /// The owner's 0.2.6 config, copied with identities, paths and names replaced (it holds no secret:
 /// tokens and keys live in their own files), still passes `config check` with exit 0. It warns about
-/// the pressure job's load and session settings, which are ignored now, and, without voice built
-/// in, that voice stays off (plan §5 release rules).
+/// the pressure job's ignored load and session settings and the deprecated lead section.
 #[test]
 fn a_real_0_2_6_config_still_passes_config_check() {
     let config = include_str!("support/config-0.2.6.toml");
@@ -481,17 +503,12 @@ fn a_real_0_2_6_config_still_passes_config_check() {
         .iter()
         .map(|w| w.as_str().unwrap())
         .collect();
-    let mut want = vec![
+    let want = [
         "jobs.pressure.alert_load belongs to a removed feature: it is ignored and can be deleted",
         "jobs.pressure.ready_load belongs to a removed feature: it is ignored and can be deleted",
         "jobs.pressure.max_sessions belongs to a removed feature: it is ignored and can be deleted",
         "lead is deprecated; use cataly",
     ];
-    if !cfg!(feature = "voice") {
-        want.push(
-            "voice stays off: voice.enabled: this build has no voice support (build with the `voice` feature)",
-        );
-    }
     assert_eq!(warnings, want);
 }
 

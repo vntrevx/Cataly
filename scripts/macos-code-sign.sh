@@ -16,7 +16,7 @@ unset CATALY_MACOS_CERTIFICATE CATALY_MACOS_CERTIFICATE_PASSWORD CATALY_MACOS_NO
 # Any Apple setting means signing is intended: it must be complete, and every Apple step must pass.
 if [[ ${GITHUB_REF:-} == refs/tags/v* &&
     -z $team$certificate$password$notary_key$notary_key_id$notary_issuer ]]; then
-    printf '::warning::Apple signing is not configured: both macOS builds of Cataly %s lack a Developer ID signature and Apple notarization. Say so in the release notes; macOS may require approval or renewed privacy permissions.\n' "${GITHUB_REF#refs/tags/}"
+    printf '::warning::Apple signing is not configured: the macOS build of Cataly %s lacks a Developer ID signature and Apple notarization. Say so in the release notes; macOS may require approval or renewed privacy permissions.\n' "${GITHUB_REF#refs/tags/}"
     exit 0
 fi
 [[ $team =~ ^[A-Z0-9]{10}$ && -n $certificate ]] || fail 'configure the 10-character team ID and PKCS#12 certificate together'

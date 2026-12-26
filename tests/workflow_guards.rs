@@ -250,10 +250,7 @@ fn ci_preserves_protected_check_names_and_release_gates() {
     for (id, name) in [
         ("targets", "targets"),
         ("deny", "cargo deny"),
-        (
-            "build",
-            "${{ matrix.voice && 'build with voice' || 'build' }} (${{ matrix.target }})",
-        ),
+        ("build", "build (${{ matrix.target }})"),
         (
             "contract",
             "contract against ${{ matrix.omp_name }} (${{ matrix.target }})",

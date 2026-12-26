@@ -112,14 +112,14 @@ fn refuses_to_sign(git_ref: &str, apple: &[(&str, &str)], text: &str) {
 }
 
 #[test]
-fn a_release_without_any_apple_setting_ships_unsigned_macos_builds_and_says_so() {
+fn a_release_without_any_apple_setting_ships_an_unsigned_macos_build_and_says_so() {
     for tag in ["v0.2.26", "v0.2.27", "v1.0.0"] {
         let (out, exe) = sign(&format!("refs/tags/{tag}"), &[]);
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success(), "{tag}: {out:?}");
         assert!(
             stdout.starts_with(&format!(
-                "::warning::Apple signing is not configured: both macOS builds of Cataly {tag} lack a Developer ID signature and Apple notarization."
+                "::warning::Apple signing is not configured: the macOS build of Cataly {tag} lacks a Developer ID signature and Apple notarization."
             )),
             "{stdout}"
         );
@@ -161,7 +161,6 @@ fn full_jobs() -> Vec<Value> {
     for target in ["linux-x64", "linux-arm64", "darwin-arm64", "windows-x64"] {
         for name in [
             "build",
-            "build with voice",
             "release build",
             "contract against OMP",
             "contract against latest OMP",

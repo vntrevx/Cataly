@@ -13,10 +13,7 @@ param(
     [Parameter(ParameterSetName = 'Runtime')]
     [string]$Version,
     [Parameter(ParameterSetName = 'Runtime')]
-    [string]$Commit,
-    [Parameter(ParameterSetName = 'Runtime')]
-    [ValidateSet('core', 'full')]
-    [string]$Edition
+    [string]$Commit
 )
 
 $ErrorActionPreference = 'Stop'
@@ -132,13 +129,12 @@ function Invoke-InstallerSmoke([string]$Stage, [string]$Program, [string[]]$Argu
 }
 
 function Invoke-Bootstrap([string]$Stage, [string]$Script, [string]$Assets, [string]$Prefix, [string]$Key,
-        [switch]$RestrictedSession, [switch]$Core) {
+        [switch]$RestrictedSession) {
     $argv = @(
         '-NoProfile', '-NonInteractive', '-File', $Script, '-From', $Assets, '-Prefix', $Prefix, '-NoPath',
         '-SetupProgress'
     )
     $extra = @{}
-    if ($Core) { $argv += @('-Edition', 'core') }
     if ($RestrictedSession) {
         $argv += '-PrepareOmp'
         $extra.CATALY_LAUNCH = 'not-an-owner'
@@ -190,11 +186,11 @@ function Find-OpenSsl {
     throw 'OpenSSL 3 with Ed25519 support is required for signed-install smoke.'
 }
 
-function Assert-Version([string]$ExpectedEdition = $Edition) {
+function Assert-Version {
     $report = (Invoke-Cataly @('version', '--json')).Out | ConvertFrom-Json
     if ($report.target -ne 'windows-x64' -or $report.version -ne $Version -or
-            ($ExpectedEdition -and $report.edition -cne $ExpectedEdition) -or ($Commit -and $report.commit -ne $Commit)) {
-        throw "Wrong version, edition, target or commit from $Binary`: $($report | ConvertTo-Json -Compress)"
+            ($Commit -and $report.commit -ne $Commit) -or 'edition' -in $report.PSObject.Properties.Name) {
+        throw "Unexpected version report from $Binary`: $($report | ConvertTo-Json -Compress)"
     }
     Write-Host "$Binary reports $($report.version) ($($report.target), $($report.commit))"
 }
@@ -230,7 +226,6 @@ try {
             $testKey = [Convert]::ToHexString($key, 12, 32).ToLowerInvariant()
             $oldKey = $env:CATALY_RELEASE_KEY
             $oldCommit = $env:CATALY_COMMIT
-            $Edition = 'full'
             $assets = Join-Path $scratch 'assets'
             [void][IO.Directory]::CreateDirectory($assets)
             $assetName = "cataly-$Version-windows-x64"
@@ -241,13 +236,10 @@ try {
                 # the separate runtime fixture below still tests directories with spaces.
                 $target = Join-Path $root ('target/ws-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
                 $Binary = Join-Path $target 'x86_64-pc-windows-msvc/release/cataly.exe'
-                foreach ($name in "$assetName-core", $assetName) {
-                    $features = if ($name -eq $assetName) { @('--features', 'voice') } else { '--no-default-features' }
-                    & cargo build --locked --release $features --target x86_64-pc-windows-msvc --target-dir $target `
-                        --config "target.x86_64-pc-windows-msvc.rustflags=['-Ctarget-feature=+crt-static']"
-                    if ($LASTEXITCODE -ne 0) { throw "Signed Windows release build failed for $name." }
-                    Copy-Item -LiteralPath $Binary -Destination (Join-Path $assets $name)
-                }
+                & cargo build --locked --release --target x86_64-pc-windows-msvc --target-dir $target `
+                    --config "target.x86_64-pc-windows-msvc.rustflags=['-Ctarget-feature=+crt-static']"
+                if ($LASTEXITCODE -ne 0) { throw "Signed Windows release build failed for $assetName." }
+                Copy-Item -LiteralPath $Binary -Destination (Join-Path $assets $assetName)
             } finally {
                 $env:CATALY_RELEASE_KEY = $oldKey
                 $env:CATALY_COMMIT = $oldCommit
@@ -269,13 +261,11 @@ try {
             $setupPrefix = Join-Path $scratch 'setup program'
             $setup = & (Join-Path $PSScriptRoot 'build-windows-setup.ps1') -Tag "v$Version" `
                 -OutputDirectory $scratch -FixtureBootstrap $bootstrap -FixtureAssets $assets -FixturePrefix $setupPrefix
-            & (Join-Path $PSScriptRoot 'check-windows-runtime.ps1') $setup @(
-                (Join-Path $assets $assetName), (Join-Path $assets "$assetName-core")
-            )
+            & (Join-Path $PSScriptRoot 'check-windows-runtime.ps1') $setup (Join-Path $assets $assetName)
             $setupName = 'cataly-windows-x64-setup.exe'
             $manager = Join-Path $assets $setupName
             Copy-Item -LiteralPath $setup -Destination $manager
-            $lines = foreach ($name in @($assetName, "$assetName-core", $extensionName, $setupName)) {
+            $lines = foreach ($name in @($assetName, $extensionName, $setupName)) {
                 $hash = (Get-FileHash -LiteralPath (Join-Path $assets $name) -Algorithm SHA256).Hash
                 "$($hash.ToLowerInvariant())  $name`n"
             }
@@ -354,18 +344,11 @@ try {
                     throw "Signed Setup failed: $($goodSetup.Err)`n$($goodSetup.Out)"
                 }
                 Assert-Version
-                $isolated.PI_CODING_AGENT_DIR = Join-Path $scratch 'core omp'
-                New-PrivateDirectory $isolated.PI_CODING_AGENT_DIR
-                # Reuse the fixture's fixed prefix for a separate Core installation.
-                Move-Item -LiteralPath $setupPrefix -Destination (Join-Path $scratch 'full setup program')
-                $core = Invoke-Bootstrap 'bootstrap installs signed core' $bootstrap $assets $setupPrefix $testKey -Core
-                if ($core.Code -ne 0) { throw "Core bootstrap failed: $($core.Err)`n$($core.Out)" }
-                Assert-Version 'core'
-                $keep = Invoke-Setup 'Setup preserves Core without an override' $setup $testKey
-                if ($keep.Code -ne 0) { throw "Core Setup failed: $($keep.Err)`n$($keep.Out)" }
-                Assert-Version 'core'
+                $again = Invoke-Setup 'Setup updates an existing installation' $setup $testKey
+                if ($again.Code -ne 0) { throw "Setup update failed: $($again.Err)`n$($again.Out)" }
+                Assert-Version
                 (Invoke-Cataly @('update', '--from', $assets, '--prefix', $setupPrefix)).Out | Write-Host
-                Assert-Version 'core'
+                Assert-Version
             } finally {
                 $isolated.PI_CODING_AGENT_DIR = $oldOmp
                 if ([Environment]::GetEnvironmentVariable('Path', 'User') -cne $userPath) {

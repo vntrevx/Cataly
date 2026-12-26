@@ -1,13 +1,10 @@
 //! `[voice]` (VOICE-01, VOICE req. 49-50).
 //!
 //! Voice is off unless `enabled = true`. Any missing or invalid voice setting refuses voice alone
-//! and names the field; the rest of the configuration still applies. A build without the `voice`
-//! feature refuses `enabled = true` the same way.
+//! and names the field; the rest of the configuration still applies.
 
-#[cfg(feature = "voice")]
 use std::path::PathBuf;
 
-#[cfg(feature = "voice")]
 use toml::Value;
 
 use super::{ConfigError, Section};
@@ -36,24 +33,10 @@ pub(crate) enum VoiceConfig {
     Off,
     /// Enabled but invalid: voice stays off and these name the fields.
     Refused(Vec<ConfigError>),
-    #[cfg(feature = "voice")]
     On(Box<VoiceOn>),
 }
 
-impl VoiceConfig {
-    /// Why voice is off although enabled, naming each field. A voice build's voice task reports
-    /// this itself.
-    #[cfg(not(feature = "voice"))]
-    pub(crate) fn refusal(&self) -> Option<String> {
-        match self {
-            Self::Refused(errors) => Some(super::describe(errors)),
-            Self::Off => None,
-        }
-    }
-}
-
 /// Valid voice settings and where the provider key lives.
-#[cfg(feature = "voice")]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct VoiceOn {
     pub(crate) settings: cataly_voice::Settings,
@@ -121,27 +104,12 @@ pub(super) fn parse(
     }
     let on = enabled(&mut errors, &mut v, discord);
     match on {
-        #[cfg(feature = "voice")]
         Some(on) if errors.is_empty() => VoiceConfig::On(on),
         _ => VoiceConfig::Refused(errors),
     }
 }
 
-#[cfg(not(feature = "voice"))]
-fn enabled(
-    errors: &mut Vec<ConfigError>,
-    v: &mut Section<'_>,
-    _discord: &super::DiscordSettings,
-) -> Option<Box<()>> {
-    errors.push(v.error(
-        "enabled",
-        "this build has no voice support (build with the `voice` feature)",
-    ));
-    None
-}
-
 /// A number (integer or float) that `ok` accepts.
-#[cfg(feature = "voice")]
 fn number(
     errors: &mut Vec<ConfigError>,
     s: &mut Section<'_>,
@@ -167,7 +135,6 @@ fn number(
     }
 }
 
-#[cfg(feature = "voice")]
 fn required<T>(
     v: Option<T>,
     errors: &mut Vec<ConfigError>,
@@ -180,7 +147,6 @@ fn required<T>(
     v
 }
 
-#[cfg(feature = "voice")]
 fn prices(
     errors: &mut Vec<ConfigError>,
     s: &mut Section<'_>,
@@ -207,7 +173,6 @@ fn prices(
     })
 }
 
-#[cfg(feature = "voice")]
 #[allow(clippy::too_many_lines)]
 fn enabled(
     errors: &mut Vec<ConfigError>,
@@ -533,7 +498,6 @@ fn enabled(
 }
 
 /// `live_prices`: Gemini's per-million-token prices by modality, all four required.
-#[cfg(feature = "voice")]
 fn live_prices(
     errors: &mut Vec<ConfigError>,
     s: &mut Section<'_>,
@@ -591,22 +555,17 @@ mod tests {
             panic!("refused expected");
         };
         let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();
-        if cfg!(feature = "voice") {
-            for field in [
-                "voice.voice_channel",
-                "voice.speech_model",
-                "voice.backend_prices",
-                "voice.search_price",
-                "discord.guild",
-            ] {
-                assert!(paths.contains(&field), "{field} in {paths:?}");
-            }
-        } else {
-            assert_eq!(paths, vec!["voice.enabled"]);
+        for field in [
+            "voice.voice_channel",
+            "voice.speech_model",
+            "voice.backend_prices",
+            "voice.search_price",
+            "discord.guild",
+        ] {
+            assert!(paths.contains(&field), "{field} in {paths:?}");
         }
     }
 
-    #[cfg(feature = "voice")]
     #[test]
     fn codex_voice_uses_the_subscription_without_api_settings() {
         let base = r#"
@@ -652,7 +611,6 @@ total_minutes = 40
         }
     }
 
-    #[cfg(feature = "voice")]
     #[test]
     fn full_settings_and_bad_values() {
         let base = r#"
@@ -729,7 +687,6 @@ summary_prices = { input = 0.1, cached_input = 0.01, cache_write = 0.125, output
         );
     }
 
-    #[cfg(feature = "voice")]
     #[test]
     fn gemini_settings_and_keys_of_the_other_provider() {
         let base = r#"
@@ -800,7 +757,6 @@ summary_prices = { input = 0.3, cached_input = 0.3, cache_write = 0.3, output = 
         assert!(errors.iter().any(|e| e.path == "voice.live_prices"));
     }
 
-    #[cfg(feature = "voice")]
     #[test]
     fn voice_string_settings_trim_whitespace_and_normalize_keywords() {
         let abs_key = format!("{}/voice-key ", crate::config::tests::PATH_PREFIX);

@@ -388,7 +388,7 @@ pub(crate) struct Voice<R: Runtime> {
     control: Mutex<Option<mpsc::Sender<Control>>>,
     state: Mutex<State>,
     wake: Notify,
-    /// A call runs: the hub's stop waits for it to wind down.
+    /// The runner, including an idle listener. Manual shutdown waits for the whole task.
     calling: watch::Sender<bool>,
 }
 
@@ -483,7 +483,6 @@ impl<R: Runtime> Voice<R> {
         let me = Arc::clone(self);
         let commands = Arc::clone(self);
         Arc::new(Tap {
-            wanted: Box::new(|c: &Config| matches!(c.voice, VoiceConfig::On(_))),
             seen: Box::new(move |s| me.seen(s)),
             command: Box::new(move |c| commands.command(c)),
             ops: Arc::new(tokio::sync::Mutex::new(ops)),
@@ -566,6 +565,11 @@ impl<R: Runtime> Voice<R> {
         let key =
             crate::relay::intake::read_secret(&path).map_err(|e| format!("voice.key_file: {e}"))?;
         Ok((on, key))
+    }
+
+    /// Only a Discord visit or unsettled provider work blocks an unattended update.
+    pub(super) fn calls(&self) -> &crate::host::voice::Calls {
+        &self.host.calls
     }
 
     /// Waits until no call runs. Told to stop, a call winds down (its accounting and summary)
@@ -901,6 +905,42 @@ mod tests {
             ),
         );
         gate
+    }
+
+    #[tokio::test]
+    async fn automatic_stop_waits_for_both_voice_disconnect_and_accounting() {
+        let calls = crate::host::voice::Calls::default();
+        let ending = crate::hub::owner::Ending::default();
+        let (stop, mut shutdown) = watch::channel(false);
+        // An empty room permits a download, not a reservation against the next visit.
+        drop(calls.try_stop().unwrap());
+        ending.take("automatic update".into(), true).unwrap();
+        let discord = calls.enter(&mut shutdown).await.unwrap();
+        assert!(calls.try_stop().is_err());
+        assert!(ending.reserve_voice_stop(&calls).is_err());
+        let provider = calls.enter(&mut shutdown).await.unwrap();
+        drop(discord);
+        assert!(ending.reserve_voice_stop(&calls).is_err());
+        drop(provider);
+        ending.reserve_voice_stop(&calls).unwrap();
+
+        // A late join waits for a failed update, but never delays a successful shutdown.
+        let join = calls.enter(&mut shutdown);
+        tokio::pin!(join);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(join.as_mut().poll(&mut cx).is_pending());
+        ending.clear();
+        let resumed = join.await.unwrap();
+        ending.take("owner update".into(), false).unwrap();
+        ending.reserve_voice_stop(&calls).unwrap();
+        ending.clear();
+        drop(resumed);
+
+        ending.take("automatic update".into(), true).unwrap();
+        ending.reserve_voice_stop(&calls).unwrap();
+        stop.send(true).unwrap();
+        let mut stopped = stop.subscribe();
+        assert!(calls.enter(&mut stopped).await.is_none());
     }
 
     #[test]

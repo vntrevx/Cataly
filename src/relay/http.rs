@@ -451,12 +451,9 @@ fn loopback(host: &str) -> bool {
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// A connected byte stream, plain (loopback only) or TLS. A voice build can hand
-/// the same stream directly to the voice SDK without a second allocation.
-#[cfg(feature = "voice")]
+/// A connected byte stream, plain (loopback only) or TLS. The voice SDK can use
+/// the same stream without a second allocation.
 pub(crate) trait Io: cataly_voice::Io {}
-#[cfg(not(feature = "voice"))]
-pub(crate) trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 /// Opens a TCP connection (5 s) and, for `tls`, a TLS session (5 s) under the shared client setup.
@@ -620,7 +617,6 @@ async fn send_with_retries(
 
 /// `GET path` from `host` over TLS on port 443 at the address `ip`, past the system resolver (a
 /// name it has not learnt yet); the answer's status. Bounded by the connect and attempt deadlines.
-#[cfg(feature = "phone")]
 pub(crate) async fn status_at(ip: IpAddr, host: &str, path: &str) -> Result<u16, String> {
     // A fresh endpoint never shares a connection with the system-resolved host.
     // Pin only the TCP address; TLS still authenticates the original hostname.

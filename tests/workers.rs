@@ -48,7 +48,6 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use support::discord::{FakeDiscord, Gw};
-#[cfg(feature = "ops")]
 use support::panel_models::{ModelPanel, component, target_binding};
 use support::{BIN, TestHub, path_without_omp};
 
@@ -2269,7 +2268,6 @@ fn mixed_runtime_unknown_worker_and_worker_cap_are_enforced() {
 }
 
 #[test]
-#[cfg(feature = "ops")]
 fn model_picker_uses_omp_settings_from_the_chosen_host() {
     let fake = FakeDiscord::start();
     let (mut hub, repo) = lane_hub("");

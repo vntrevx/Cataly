@@ -1064,28 +1064,46 @@ async fn child(argv: &[String]) -> Result<String, String> {
     }
 }
 
-/// The one waiting op that ends the hub: its description and whether it is unattended.
+/// The one waiting op that ends the hub.
 #[derive(Default)]
-pub(crate) struct Ending(Mutex<Option<(String, bool)>>);
+pub(crate) struct Ending(Mutex<Option<Operation>>);
+
+struct Operation {
+    what: String,
+    automatic: bool,
+    /// Only after an unattended stop is accepted, until shutdown or a failed update.
+    voice_stop: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+}
 
 impl Ending {
     /// Claims the slot for `what`, or says which op holds it.
     pub(crate) fn take(&self, what: String, automatic: bool) -> Result<(), String> {
         let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((held, _)) = &*slot {
-            return Err(format!("{held} is already under way; it runs once"));
+        if let Some(held) = &*slot {
+            return Err(format!("{} is already under way; it runs once", held.what));
         }
-        *slot = Some((what, automatic));
+        *slot = Some(Operation {
+            what,
+            automatic,
+            voice_stop: None,
+        });
         Ok(())
     }
 
-    #[cfg(feature = "voice")]
-    pub(super) fn automatic(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .is_some_and(|(_, automatic)| *automatic)
+    /// A visit can start during download. Reserve the empty room only at the last stop
+    /// check, so another visit cannot start between replying to `hub.stop` and shutdown.
+    pub(super) fn reserve_voice_stop(
+        &self,
+        calls: &crate::host::voice::Calls,
+    ) -> Result<(), String> {
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(op) = &mut *slot
+            && op.automatic
+            && op.voice_stop.is_none()
+        {
+            op.voice_stop = Some(calls.try_stop()?);
+        }
+        Ok(())
     }
 
     /// Frees the slot once the op ended without ending the hub.

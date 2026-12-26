@@ -78,8 +78,8 @@ pub(crate) struct Env<T: Runtime> {
     /// The job engine, including the current configuration for interaction authorization.
     pub(crate) jobs: crate::jobs::Jobs,
     pub(crate) spill_dir: std::path::PathBuf,
-    /// Voice's tap on the Gateway connection (voice builds only).
-    pub(crate) tap: Option<Arc<Tap>>,
+    /// Voice's tap on the Gateway connection.
+    pub(crate) tap: Arc<Tap>,
 }
 
 /// The Discord side of the relay trait.
@@ -580,8 +580,9 @@ pub(crate) struct Intake<T: Runtime> {
     catch_up_backoff: Mutex<(Backoff, Option<Instant>)>,
     pub(super) cards: Cards,
     pub(super) events: Events,
-    /// Voice's tap and whether the config wanted it at start.
-    tap: (Option<Arc<Tap>>, bool),
+    tap: Arc<Tap>,
+    /// Whether this Gateway connection requested voice intents.
+    voice: bool,
     /// An aborted Gateway must not report READY or a command after its final Down.
     tap_retired: Mutex<bool>,
 }
@@ -601,7 +602,7 @@ impl Drop for RetireTap<'_> {
 
 impl<T: Runtime> Intake<T> {
     fn active_tap(&self) -> Option<&Tap> {
-        self.tap.0.as_deref().filter(|_| self.tap.1)
+        self.voice.then_some(&self.tap)
     }
 
     fn tap_seen(&self, seen: Seen<'_>) {
@@ -678,10 +679,11 @@ impl<T: Runtime> Intake<T> {
             h.buttons = buttons;
             h.reason = None;
         });
-        let voice = env.tap.as_ref().is_some_and(|t| (t.wanted)(config));
+        let voice = Tap::wanted(config);
         let intake = Arc::new(Self {
             intents: gateway::intents(settings.follow_threads, voice),
-            tap: (env.tap.clone(), voice),
+            tap: Arc::clone(&env.tap),
+            voice,
             tap_retired: Mutex::new(false),
             events: Arc::clone(&env.events),
             settings: Mutex::new(settings.clone()),
@@ -1104,8 +1106,7 @@ impl<T: Runtime> Intake<T> {
                 () = self.shared.kick.notified() => break Stop::Again,
                 _ = config.changed() => {
                     let config = Arc::clone(&config.borrow_and_update());
-                    let voice = self.tap.0.as_ref().is_some_and(|t| (t.wanted)(&config));
-                    if voice != self.tap.1 || !self.rooms_only(&config.discord) {
+                    if Tap::wanted(&config) != self.voice || !self.rooms_only(&config.discord) {
                         break Stop::Again;
                     }
                     if let Err(stop) = self.rewatch(&config.discord, config.applied_ms).await {
@@ -1634,7 +1635,6 @@ impl<T: Runtime> Intake<T> {
         let gate = types::gate(raw, &self.owners);
         // Voice follows `owner` alone: its route binds one user.
         if gate == Gate::Owner
-            && let Some(tap) = &self.tap.0
             && types::gate(raw, &[self.owner]) == Gate::Owner
             && let Some(mut command) = types::voice_command(raw, self.owner, live)
         {
@@ -1646,7 +1646,7 @@ impl<T: Runtime> Intake<T> {
                 command.action.is_some()
                     && !*retired
                     && parent.is_none()
-                    && self.tap.1
+                    && self.voice
                     && self.rooms_only(&self.jobs.ctx().config.borrow().discord)
                     && self.scope().listed.get(&room).is_some_and(|l| {
                         l.kind == ChannelType::GuildText && l.guild == command.guild
@@ -1654,7 +1654,7 @@ impl<T: Runtime> Intake<T> {
             if !listed {
                 command.action = None;
             }
-            if (tap.command)(command) {
+            if (self.tap.command)(command) {
                 return Gate::Pass;
             }
         }

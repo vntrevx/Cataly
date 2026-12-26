@@ -71,7 +71,6 @@ impl Choices {
 }
 
 /// A live picker entry. Efforts are display hints, never appended to literal catalog IDs.
-#[cfg(feature = "ops")]
 pub(crate) struct PickerModel {
     pub(crate) selector: String,
     pub(crate) thinking: Vec<String>,

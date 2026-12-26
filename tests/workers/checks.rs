@@ -27,7 +27,6 @@ fn ops_hub(fake: &FakeDiscord) -> (TestHub, WorkerBox) {
 }
 
 /// Every text of the panel message as it is now.
-#[cfg(feature = "ops")]
 fn panel_text(fake: &FakeDiscord) -> String {
     fn walk(v: &Value, out: &mut String) {
         match v {
@@ -64,7 +63,6 @@ fn connections(hub: &TestHub) -> usize {
 }
 
 /// The owner's press of `box`'s details button; its answer.
-#[cfg(feature = "ops")]
 fn details(fake: &FakeDiscord) -> Value {
     let message = fake.bot_messages(OPS)[0]["id"]
         .as_str()
@@ -79,7 +77,6 @@ fn details(fake: &FakeDiscord) -> Value {
     })
 }
 
-#[cfg(feature = "ops")]
 fn details_text(answer: &Value) -> &str {
     answer["data"]["components"][0]["components"][2]["content"]
         .as_str()
@@ -112,37 +109,29 @@ fn an_idle_worker_is_checked_and_shown_on_the_panel() {
         "a check starts no OMP session"
     );
 
-    #[cfg(feature = "ops")]
-    {
-        let line =
-            format!("🛰️ box ⚪ 쉬는 중 (연결 가능) · Cataly {version} · 작업 세션 0/1 · 부하 ");
-        hub.until(CHECKED, || panel_text(&fake).contains(&line).then_some(()));
-        // The owner's press shows what the hub knows and checks again, once the last check is 30 s old.
-        std::thread::sleep(Duration::from_secs(31));
-        let answer = details(&fake);
-        let facts = details_text(&answer);
-        assert!(
-            facts.starts_with(&format!(
-                "상태: ⚪ 쉬는 중 (연결 가능)\nCataly: {version}\n"
-            )),
-            "{facts}"
-        );
-        assert!(facts.contains("\n부하: `"), "{facts}");
-        assert!(
-            facts.ends_with("\n🔄 지금 확인하고 있어요. 끝나면 상황판에 반영돼요."),
-            "{facts}"
-        );
-        let again = hub.until(WAIT, || {
-            let v = listed(&hub);
-            (v["checked_ms"].as_i64() > checked["checked_ms"].as_i64()).then_some(v)
-        });
-        assert_eq!(again["state"], "idle", "{again}");
-        assert_eq!(connections(&hub), enrolled + 2);
-        // A second press within the 30 s asks nothing more.
-        let soon = details(&fake);
-        assert!(!details_text(&soon).contains("🔄"), "{soon}");
-        assert_eq!(connections(&hub), enrolled + 2);
-    }
+    let line = format!("🛰️ box ⚪ 쉬는 중 (연결 가능) · Cataly {version} · 작업 세션 0/1 · 부하 ");
+    hub.until(CHECKED, || panel_text(&fake).contains(&line).then_some(()));
+    // The owner's press shows what the hub knows and checks again, once the last check is 30 s old.
+    std::thread::sleep(Duration::from_secs(31));
+    let answer = details(&fake);
+    let facts = details_text(&answer);
+    let prefix = format!("상태: ⚪ 쉬는 중 (연결 가능)\nCataly: {version}\n");
+    assert!(facts.starts_with(&prefix), "{facts}");
+    assert!(facts.contains("\n부하: `"), "{facts}");
+    assert!(
+        facts.ends_with("\n🔄 지금 확인하고 있어요. 끝나면 상황판에 반영돼요."),
+        "{facts}"
+    );
+    let again = hub.until(WAIT, || {
+        let v = listed(&hub);
+        (v["checked_ms"].as_i64() > checked["checked_ms"].as_i64()).then_some(v)
+    });
+    assert_eq!(again["state"], "idle", "{again}");
+    assert_eq!(connections(&hub), enrolled + 2);
+    // A second press within the 30 s asks nothing more.
+    let soon = details(&fake);
+    assert!(!details_text(&soon).contains("🔄"), "{soon}");
+    assert_eq!(connections(&hub), enrolled + 2);
     assert!(hub.stop().success());
 }
 
@@ -166,20 +155,17 @@ fn a_failed_check_shows_the_worker_offline() {
             .contains("connect to host box"),
         "{failed}"
     );
-    #[cfg(feature = "ops")]
-    {
-        hub.until(CHECKED, || {
-            panel_text(&fake)
-                .contains("🛰️ box 🔴 연결 끊김 · 작업 세션 0/1\n")
-                .then_some(())
-        });
-        let tries = connections(&hub);
-        let answer = details(&fake);
-        let facts = details_text(&answer);
-        assert!(facts.starts_with("상태: 🔴 연결 끊김\n"), "{facts}");
-        assert!(!facts.contains("🔄"), "{facts}");
-        assert_eq!(connections(&hub), tries);
-    }
+    hub.until(CHECKED, || {
+        panel_text(&fake)
+            .contains("🛰️ box 🔴 연결 끊김 · 작업 세션 0/1\n")
+            .then_some(())
+    });
+    let tries = connections(&hub);
+    let answer = details(&fake);
+    let facts = details_text(&answer);
+    assert!(facts.starts_with("상태: 🔴 연결 끊김\n"), "{facts}");
+    assert!(!facts.contains("🔄"), "{facts}");
+    assert_eq!(connections(&hub), tries);
     // The event is recorded after the state the panel shows: wait for it, then count.
     let kinds = hub.until(WAIT, || {
         let kinds = hub.event_kinds();

@@ -6,7 +6,6 @@
 //! pacing, barge-in), 4 and 8 (pass-to-lead outcomes, transports agree), 5 (reply proof) and 6
 //! (holds).
 
-#![cfg(feature = "voice")]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -480,7 +479,6 @@ fn a_fresh_gateway_snapshot_replaces_presence_before_rejoining() {
 }
 
 #[test]
-#[cfg(feature = "ops")]
 fn ops_panel_reports_waiting_from_the_same_voice_state() {
     let mut call = Call::launch("websocket", Script::default(), 0, "", false);
     let ops = "600000000000000002";
@@ -1069,7 +1067,7 @@ fn usage(pid: u32) -> (u64, u64) {
 /// Milestone 5 measures (`docs/measurements.md`, "Milestone 5: voice"): the hub's RSS with voice
 /// off, then its peak RSS and CPU during a 20 s fake call per transport. Run in a release build on
 /// Linux:
-/// `cargo test --release --features voice --test voice_hub measure -- --ignored --nocapture`.
+/// `cargo test --release --test voice_hub measure -- --ignored --nocapture`.
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "measurement; run on demand in a release build"]

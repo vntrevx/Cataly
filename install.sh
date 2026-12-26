@@ -4,8 +4,7 @@
 # key compiled into it, checks the executable format and the binary's version report, and only then
 # switches. Nothing is started, no configuration is written, no service is enabled.
 #
-#   sh install.sh             newest stable release; keeps the installed edition (new: Full)
-#   CATALY_EDITION=core sh install.sh  without voice, phone or the live ops panel
+#   sh install.sh             newest stable release
 #   sh install.sh v1.2.3      that release (prereleases included)
 #   sh install.sh <folder>    release assets already in a local folder
 #
@@ -36,31 +35,6 @@ case "${XDG_DATA_HOME:-}" in
 *) root="${HOME:-}/.local/share/cataly" ;;
 esac
 installed="$root/current/cataly"
-edition=${CATALY_EDITION:-}
-if [ -z "$edition" ] && [ -L "$root/current" ]; then
-	# Follow the selected version, not a role which may lag a switch or rollback.
-	active=$(readlink "$root/current")
-	if [ "$active" = "versions/${active##*/}" ]; then
-		receipt="$root/records/${active##*/}.json"
-		if [ -f "$receipt" ]; then
-			# Pre-Core rollback rewrites the flat receipt without edition. Only a
-			# matching binary digest distinguishes that rewrite from a legacy Full.
-			edition=$(LC_ALL=C sed -n 's/.*"edition"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$receipt")
-			core="${receipt%.json}.core"
-			if [ -z "$edition" ] && [ -f "$core" ] && [ ! -L "$core" ]; then
-				digest=$(LC_ALL=C sed -n 's/.*"binary_sha256"[[:space:]]*:[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p' "$receipt")
-				if [ -n "$digest" ] && printf '%s' "$digest" | cmp -s - "$core"; then
-					edition=core
-				fi
-			fi
-		fi
-	fi
-fi
-case "${edition:-full}" in
-full) ;;
-core) target="$target-core" ;;
-*) fail "CATALY_EDITION must be full or core" ;;
-esac
 
 if command -v sha256sum >/dev/null 2>&1; then
 	hash_of() { sha256sum "$1" | cut -d' ' -f1; }

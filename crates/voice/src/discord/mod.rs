@@ -81,6 +81,18 @@ impl<H: VoiceHost> Voice<H> {
         self.gateway_up && self.bot_in && self.conn_ready
     }
 
+    fn next_wake(&self) -> Option<tokio::time::Instant> {
+        [
+            self.not_ready_since.map(|t| conn::deadline(t, READY)),
+            self.down_since.map(|t| conn::deadline(t, DOWN)),
+            self.retry_at.map(|t| conn::deadline(t, Duration::ZERO)),
+            self.rejoin_at.map(|t| conn::deadline(t, Duration::ZERO)),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
     /// Runs until shutdown; an error stops voice (VOICE req. 52-53).
     pub(crate) async fn run(
         mut self,
@@ -91,21 +103,23 @@ impl<H: VoiceHost> Voice<H> {
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), String> {
         let (events_tx, mut events) = mpsc::channel::<ConnEvent>(256);
+        let mut visit = None;
         let result = loop {
-            let wake = [
-                self.not_ready_since.map(|t| conn::deadline(t, READY)),
-                self.down_since.map(|t| conn::deadline(t, DOWN)),
-                self.retry_at.map(|t| conn::deadline(t, Duration::ZERO)),
-                self.rejoin_at.map(|t| conn::deadline(t, Duration::ZERO)),
-            ]
-            .into_iter()
-            .flatten()
-            .min();
+            let wake = self.next_wake();
             tokio::select! {
                 biased;
                 () = async { drop(shutdown.wait_for(|stop| *stop).await); } => break Ok(()),
                 g = gateway.recv() => {
                     let Some(g) = g else { break Err("the Gateway feed ended".to_string()) };
+                    // Reserve the visit before sending a join, including during reconnects.
+                    if visit.is_none() && matches!(g, GatewayEvent::Owner(true)
+                        | GatewayEvent::Guild { owner_in: Some(true), .. })
+                    {
+                        visit = self.host.begin_call(&mut shutdown).await;
+                        if visit.is_none() {
+                            break Ok(());
+                        }
+                    }
                     if let Err(e) = self.on_gateway(g, &events_tx).await {
                         break Err(e);
                     }
@@ -181,6 +195,9 @@ impl<H: VoiceHost> Voice<H> {
                 *p = present;
                 changed
             });
+            if !self.owner_in {
+                visit = None;
+            }
         };
         self.teardown().await;
         let _ = presence.send(None);

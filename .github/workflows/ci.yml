@@ -47,7 +47,7 @@ env:
 # in this repository, and is not affected.
 #
 # The owner's self-hosted runners (labels self-hosted, linux, x64 and cue) take `targets`, `cargo
-# deny` and the two linux-x64 build jobs while the repository variable CUE_RUNNER is `on`, and then
+# deny` and the linux-x64 build job while the repository variable CUE_RUNNER is `on`, and then
 # only for this repository's own code in this workflow's own runs: a push, or a pull request from one
 # of its branches. A fork's pull request always runs on GitHub's runners.
 # The condition is written once, in `targets`' runs-on; the other jobs follow where
@@ -62,8 +62,8 @@ env:
 jobs:
   # Main and the default dispatch cover the four targets required by release-ci.sh.
   # `patience` stretches the tests' waits (CATALY_TEST_PATIENCE) on the slower macOS
-  # runners; what a test checks is the same everywhere. The release job reports binary sizes
-  # with and without voice. The idle hub's resident memory limit (`max_idle_kb`) is 8 %
+  # runners; what a test checks is the same everywhere. The release job reports binary size.
+  # The idle hub's resident memory limit (`max_idle_kb`) is 8 %
   # above the higher of two 0.2.9 runs. `max_idle_anon_kb` is the part of that memory that is the
   # hub's own data, which Linux tells apart: half again above the first figures printed
   # (linux-x64 3,140 kB, linux-arm64 3,488 kB; eight local runs ranged from 2,828 to 3,616), since
@@ -146,9 +146,8 @@ jobs:
               ($event != "pull_request" or .family == "windows" or (.family == "linux" and ($head | startswith("release/")))))]}')
           echo "smoke_matrix=$smoke_matrix" >> "$GITHUB_OUTPUT"
           echo "has_smoke=$(jq -r '.include | length > 0' <<< "$smoke_matrix")" >> "$GITHUB_OUTPUT"
-          build_matrix=$(echo "$matrix" | jq -c --argjson cue "$CUE" --argjson linux "$linux_runner" --argjson essentials "$essentials" '{include: [.include[] |
-            if .target == "linux-x64" and $cue then . + {runs_on: $linux, test_jobs: "3", patience: 2} else . end |
-            . + {voice: false}, (select($essentials | not) + {voice: true})]}')
+          build_matrix=$(echo "$matrix" | jq -c --argjson cue "$CUE" --argjson linux "$linux_runner" '
+            .include[] |= (if .target == "linux-x64" and $cue then . + {runs_on: $linux, test_jobs: "3", patience: 2} else . end)')
           echo "$build_matrix"
           echo "build_matrix=$build_matrix" >> "$GITHUB_OUTPUT"
           latest=""
@@ -157,20 +156,18 @@ jobs:
             echo "OMP latest release: $latest"
           fi
           contract_matrix=$(echo "$matrix" | jq -c --arg latest "$latest" '{include: [.include[] |
-            . + {omp: "v19.1.1", omp_name: "OMP", voice: false},
-            (select($latest != "") + {omp: $latest, omp_name: "latest OMP", voice: true})]}')
+            . + {omp: "v19.1.1", omp_name: "OMP"},
+            (select($latest != "") + {omp: $latest, omp_name: "latest OMP"})]}')
           echo "contract_matrix=$contract_matrix" >> "$GITHUB_OUTPUT"
 
-  # The checks of one feature set, without and with voice, each its own job so the two run at once.
-  # The voice build adds the `cataly-voice` workspace crate; `--workspace` also lints and tests its
-  # own targets, which a build of the root package alone leaves out. The tests run through
+  # Lint and test the entire workspace, including the voice and Setup crates. Unix tests run through
   # scripts/ci-test.sh: every test target of `cargo test`, the same tests and the same build, each
   # binary started as cargo starts it, CATALY_TEST_JOBS (`test_jobs`, by default one per CPU) at
   # once. The macOS runners run them one at a time, as `cargo test` does: with several at once,
   # tests that time the hub failed there (3 and 4 CPUs, ci/speed pull request #447). Apple
   # Silicon shares the work with the existing contract runners instead of queuing more Macs.
   build:
-    name: ${{ matrix.voice && 'build with voice' || 'build' }} (${{ matrix.target }})
+    name: build (${{ matrix.target }})
     if: github.event_name != 'schedule'
     needs: targets
     strategy:
@@ -181,7 +178,6 @@ jobs:
     env:
       CATALY_TEST_PATIENCE: ${{ matrix.patience }}
       CATALY_TEST_JOBS: ${{ matrix.test_jobs }}
-      FEATURES: ${{ matrix.voice && '--workspace --features voice' || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -189,87 +185,63 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           target: ${{ matrix.target }}
-          variant: ${{ matrix.voice && 'voice' || '' }}
       - name: Format
-        if: ${{ !matrix.voice }}
         run: cargo fmt --all -- --check
       - name: Clippy
-        run: |
-          read -ra args <<< "$FEATURES"
-          cargo clippy --locked "${args[@]}" --all-targets -- -D warnings
-      - name: Core build without optional integrations
-        if: ${{ !matrix.voice }}
-        run: |
-          cargo clippy --locked --no-default-features --lib --bin cataly -- -D warnings
-          cargo test --locked --no-default-features --lib -- config:: hub::bridge:: params:: sys::release::
-      - name: Independent integrations
-        if: ${{ matrix.target == 'linux-x64' && matrix.voice }}
-        run: |
-          for feature in voice phone ops; do
-            cargo check --locked --no-default-features --features "$feature"
-          done
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
         if: runner.os != 'Windows'
         env:
-          CATALY_TEST_SHARD: ${{ matrix.target == 'darwin-arm64' && 'core' || '' }}
-        run: |
-          read -ra args <<< "$FEATURES"
-          sh scripts/ci-test.sh "${args[@]}"
-      - name: Test signed Windows onboarding and the Setup protocol
-        if: ${{ runner.os == 'Windows' && !matrix.voice }}
-        run: |
-          cargo test --locked --test windows_install
-          cargo test --locked -p cataly-windows-setup
-      - name: Test (native Windows)
+          CATALY_TEST_SHARD: ${{ matrix.target == 'darwin-arm64' && 'short' || '' }}
+        run: sh scripts/ci-test.sh
+      - name: Test (native Windows, including signed onboarding and the Setup protocol)
         if: runner.os == 'Windows'
         env:
-          CATALY_CONTRACT_WINDOWS_OMP_INSTALL: ${{ matrix.voice && '1' || '' }}
-        run: |
-          read -ra args <<< "$FEATURES"
-          cargo test --locked --no-fail-fast "${args[@]}"
+          CATALY_CONTRACT_WINDOWS_OMP_INSTALL: "1"
+        run: cargo test --locked --no-fail-fast --workspace
       # The later steps run even when an earlier one failed, so one run shows every failure.
       - name: Bridge dependencies (Bun, OMP's types for the type check)
-        if: ${{ !cancelled() && !matrix.voice }}
+        if: ${{ !cancelled() }}
         working-directory: extension
         run: bun install --frozen-lockfile
       - name: Bridge tests (Bun)
-        if: ${{ !cancelled() && !matrix.voice }}
+        if: ${{ !cancelled() }}
         working-directory: extension
         run: bun test
       - name: Bridge type check (Bun)
-        if: ${{ !cancelled() && !matrix.voice }}
+        if: ${{ !cancelled() }}
         working-directory: extension
         run: bun run typecheck
       - name: Audit bridge dependencies for critical advisories
-        if: ${{ !cancelled() && matrix.target == 'linux-arm64' && !matrix.voice }}
+        if: ${{ !cancelled() && matrix.target == 'linux-arm64' }}
         working-directory: extension
         run: bun audit --audit-level=critical
       # TLA-ts refuses to run under Bun; it needs Node, pinned here so the image's default cannot drift.
       - name: Node for the model checker
-        if: ${{ !cancelled() && matrix.target == 'linux-arm64' && !matrix.voice }}
+        if: ${{ !cancelled() && matrix.target == 'linux-arm64' }}
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
       - name: Model check the proof of a work session (spec/models)
-        if: ${{ !cancelled() && matrix.target == 'linux-arm64' && !matrix.voice }}
+        if: ${{ !cancelled() && matrix.target == 'linux-arm64' }}
         working-directory: extension
         run: bun run model
       # The Linux ARM runner is always GitHub-hosted, with ShellCheck, Node and Python.
       - name: Check documentation and release notes
-        if: ${{ !cancelled() && matrix.target == 'linux-arm64' && !matrix.voice }}
+        if: ${{ !cancelled() && matrix.target == 'linux-arm64' }}
         run: python3 scripts/ci-docs-check.py
       - name: Check shell scripts and npm launcher
-        if: ${{ !cancelled() && matrix.target == 'linux-arm64' && !matrix.voice }}
+        if: ${{ !cancelled() && matrix.target == 'linux-arm64' }}
         run: |
           shellcheck -x install.sh .githooks/pre-commit scripts/*.sh
           node --check npm/cataly/bin/cataly.js
-      - name: Rustdoc (workspace with voice)
-        if: ${{ !cancelled() && matrix.target == 'linux-arm64' && matrix.voice }}
+      - name: Rustdoc (workspace)
+        if: ${{ !cancelled() && matrix.target == 'linux-arm64' }}
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --locked --no-deps --workspace --features voice
+        run: cargo doc --locked --no-deps --workspace
       - name: Parse Windows scripts (PowerShell 5.1)
-        if: ${{ !cancelled() && runner.os == 'Windows' && !matrix.voice }}
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: powershell
         run: &parse-powershell |
           $ErrorActionPreference = 'Stop'
@@ -282,11 +254,11 @@ jobs:
             }
           }
       - name: Parse Windows scripts (PowerShell 7)
-        if: ${{ !cancelled() && runner.os == 'Windows' && !matrix.voice }}
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
         shell: pwsh
         run: *parse-powershell
 
-  # Queue the four long Apple Silicon build/contract jobs first. Release builds
+  # Queue the three long Apple Silicon build/contract jobs first. Release builds
   # follow the short deny job, even if it failed, without waiting for the tests.
   release:
     name: release build (${{ matrix.target }})
@@ -307,22 +279,19 @@ jobs:
         with:
           target: ${{ matrix.target }}
           bun: "false"
-      - name: Release build (voice)
-        run: cargo build --locked --release --features voice
-      - name: Binary size (voice)
+      - name: Release build
         if: runner.os != 'Windows'
-        shell: bash
-        run: |
-          n=$(wc -c < target/release/cataly | tr -d ' ')
-          echo "release binary bytes with voice: $n"
-      - name: Windows full release runtime and size
+        run: cargo build --locked --release
+      - name: Windows release build, runtime and size
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Write-Output "release binary bytes with voice $((Get-Item target/release/cataly.exe).Length)"
-          ./scripts/windows-smoke.ps1 -Binary ./target/release/cataly.exe -Edition full
-      - name: Release build (core)
-        run: cargo build --locked --release --no-default-features
+          cargo build --locked --release --target x86_64-pc-windows-msvc `
+            --config "target.x86_64-pc-windows-msvc.rustflags=['-Ctarget-feature=+crt-static']"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $binary = Get-Item target/x86_64-pc-windows-msvc/release/cataly.exe
+          Write-Output "release binary bytes $($binary.Length)"
+          ./scripts/windows-smoke.ps1 -Binary $binary.FullName
       - name: Binary size and idle memory
         if: runner.os != 'Windows'
         shell: bash
@@ -352,10 +321,6 @@ jobs:
           wait "$P"
           [ "$kb" -le "$MAX_IDLE_KB" ] || { echo "::error::the idle hub's memory grew past its limit"; exit 1; }
           [ -z "$anon" ] || [ "$anon" -le "$MAX_IDLE_ANON_KB" ] || { echo "::error::the idle hub's own data grew past its limit"; exit 1; }
-      - name: Windows core release runtime
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./scripts/windows-smoke.ps1 -Binary ./target/release/cataly.exe -Edition core
       # Keep the normal size and RSS measurements above independent of the
       # throwaway key. The release gate checks this step's conclusion by name.
       - name: release smoke (darwin-arm64)
@@ -458,17 +423,16 @@ jobs:
         run: >-
           cargo test --locked --test contract_session -- --nocapture --exact
           lead_sleeps_and_wakes_against_stock_omp
-      # These are ordinary integration tests, not stock OMP contracts. The minimum
-      # runner takes the default build, the latest runner takes the voice build.
-      - name: Integration tests (${{ matrix.voice && 'with voice' || 'default' }})
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && matrix.target == 'darwin-arm64' && github.event_name != 'schedule' }}
+      # These are ordinary integration tests, not stock OMP contracts. Run them once.
+      - name: Long integration tests
+        if: >-
+          !cancelled() && steps.setup.outcome == 'success' && matrix.target == 'darwin-arm64' &&
+          matrix.omp_name == 'OMP' && github.event_name != 'schedule'
         env:
           CATALY_TEST_SHARD: long
-          FEATURES: ${{ matrix.voice && '--workspace --features voice' || '' }}
         run: |
           unset CATALY_CONTRACT_OMP_PATH
-          read -ra args <<< "$FEATURES"
-          sh scripts/ci-test.sh "${args[@]}"
+          sh scripts/ci-test.sh
 
   # Standalone signed installs for the other targets. Apple Silicon shares its release runner.
   smoke:
