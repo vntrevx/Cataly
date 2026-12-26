@@ -463,6 +463,19 @@ fn load_locked_config(paths: &Paths) -> Result<Config, String> {
         .map_err(|error| format!("install: {error}"))?;
     #[cfg(windows)]
     crate::sys::service::check_activation()?;
+    let log = paths.logs_dir.join("update.log");
+    if crate::sys::install::attempt::directory(&log)
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        let attempt = std::env::var(crate::sys::install::attempt::ENV).ok();
+        Layout::of_running()?.migrate_core_update(
+            crate::sys::release::VERSION,
+            &log,
+            attempt.as_deref(),
+            &paths.config_file,
+        )?;
+    }
     config::session::profile_migration::load(&paths.state_dir, &paths.config_file)
         .map_err(|error| format!("config {error}"))
 }

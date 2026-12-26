@@ -221,8 +221,9 @@ reproducibility comparison apply either way.
    the digests, then signs with `scripts/release.sh` into `release-local/v<version>`. Only this
    final package adds the `-core` filename required by the 0.3.0 updater, with identical bytes
    and a matching line in the signed checksums. The publisher checks all npm tarballs are
-   present before publishing anything, installs and
-   upgrades in empty homes, then uploads and reads back the GitHub draft. It publishes and
+   present before publishing anything. In empty homes it checks fresh installs and upgrades,
+   including rollback to the original 0.3.0 executables and another upgrade from each.
+   It then uploads and reads back the GitHub draft. It publishes and
    verifies the platform packages before the launcher on npm, then publishes the GitHub release.
    Fix a failed step and run the same command again; it continues
    where it stopped. `--dry-run` shows every change to GitHub and npm without making it, and

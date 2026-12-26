@@ -173,8 +173,9 @@ Every install includes Discord voice, [phone calls](docs/phone.md) and the
 To turn off the panel, set `destination = ""` under `[ops]`.
 
 If you're on 0.3.0, run `cataly update` when the next release is available. No reinstall
-is needed. If you used 0.3.0 Core, review any saved voice and phone settings first:
-Cataly will now use them.
+is needed. Before a manual update from 0.3.0 Core, review your voice, phone and panel
+settings: the new hub uses them. An automatic update from Core keeps those features
+off until you enable them.
 
 **macOS:** Use a native arm64 terminal and, for npm or Bun, an arm64 runtime. Intel Macs
 can stay on [0.2.32](https://github.com/vntrevx/Cataly/releases/tag/v0.2.32); there is no Intel

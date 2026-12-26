@@ -1463,6 +1463,14 @@ call defers installation to the next daily check. If an update switches back or 
 attention, that version is not retried automatically. The same applies after a downgrade.
 You can still request an update manually. Remove `auto` before
 rolling back to 0.2.30 or earlier, which rejects it as an unknown setting.
+
+**Automatic updates from 0.3.0 Core.** The first unattended upgrade keeps voice, phone
+and the live panel off. It changes saved `enabled = true` settings for voice and phone
+to `false` and sets `[ops] destination = ""` if the panel would start, including when
+a `cataly-ops` Discord destination already exists. Other settings and credentials stay
+in place. You can turn these features on afterward. A manual update uses your saved
+settings without changing them.
+
 After the hub first runs a different version than its previous run, it says once that it was
 updated (or rolled back) and which sessions it resumed; an ordinary restart says nothing. Both go
 out like any job post (no mentions) and are not sent to Cataly as work. Without `destinations`

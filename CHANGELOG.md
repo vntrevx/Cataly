@@ -5,8 +5,11 @@
 - Every Cataly install now includes Discord voice, carrier calls and the live Discord
   panel. Voice and calls are off by default. To turn off the panel, set `destination = ""`
   under `[ops]`. Run `cataly update` as usual from either Core or Full 0.3.0. You can
-  still roll back to your retained 0.3.0 installation. If you used Core, check any
-  saved voice and phone settings before updating: Cataly now honours them.
+  still roll back to your retained 0.3.0 installation. An automatic update from
+  Core keeps these features off. Before a manual update from Core, review your
+  voice, phone and panel settings: the new hub uses them.
+- An idle voice listener no longer holds up automatic updates. After a call ends,
+  the hub waits for the last delegated response to be accounted for before updating.
 - Windows Setup now adds Cataly to Start, Control Panel and Installed apps. Run the
   new Setup to add these entries to an existing installation, or use
   `.\install.ps1 -RegisterSetup` at the default location. Open Cataly from Start to

@@ -2,7 +2,7 @@
 //! `gh` and `npm`, running `scripts/release.sh` for real. A throwaway ed25519 key in a temporary
 //! `~/.config/cataly-release`, one stamped binary per target (linux-x64 executes
 //! `tests/support/fake-cataly`), a graphical Windows Setup, a release run whose build jobs
-//! report their digests, and earlier releases to upgrade from. Checked:
+//! report their digests, and earlier releases to upgrade from and roll back to. Checked:
 //! signed assets, registry availability before GitHub publication, interrupted and stale releases,
 //! and refusal to replace a published artifact. Nothing contacts GitHub or npm; every process runs
 //! with a temporary HOME and XDG_* folders.
@@ -719,6 +719,23 @@ exec "$binary" install --from "$1"
                          {"name": format!("cataly-{PREV}-linux-x64-core")}] }
         ]),
     );
+    // The publisher's own install, hub, config and state must stay outside every smoke home.
+    let owner = [
+        "home/.local/bin/cataly",
+        "xdg/data/cataly/current/cataly",
+        "xdg/run/fake-hub",
+        "xdg/config/cataly/config.toml",
+        "xdg/state/cataly/cataly.db",
+    ];
+    for path in owner {
+        write_mode(&s.root.join(path), b"owner", 0o600);
+    }
+    let check_owner = || {
+        for path in owner {
+            let bytes = std::fs::read(s.root.join(path)).unwrap();
+            assert_eq!(bytes, b"owner", "{path}");
+        }
+    };
     let fakes = s.root.join("fakes");
     for suffix in ["", "-core"] {
         let refuse = fakes.join(format!("cataly-0.3.0{suffix}.refuse-update"));
@@ -731,9 +748,50 @@ exec "$binary" install --from "$1"
         assert!(Setup::dry_runs(&out).is_empty(), "{out}");
         std::fs::remove_file(refuse).unwrap();
     }
+
+    // A failed rollback and a successful one that restores different but still runnable
+    // bytes must both stop a real (non-dry) attempt before the first remote write.
+    for (fault, error) in [
+        (
+            "cataly-9.9.9.refuse-rollback",
+            "cataly rollback to cataly-0.3.0-linux-x64 failed",
+        ),
+        (
+            "cataly-0.3.0-core.damage-previous",
+            "cataly rollback did not restore cataly-0.3.0-linux-x64-core",
+        ),
+    ] {
+        let path = fakes.join(fault);
+        std::fs::write(&path, "").unwrap();
+        let (ok, out) = s.invoke(&[]);
+        assert!(!ok && out.contains(error), "{out}");
+        let ops = s.operations();
+        for write in [
+            "gh release create",
+            "gh release upload",
+            "gh release edit",
+            "npm publish ",
+            "npm dist-tag add",
+        ] {
+            assert!(!ops.contains(write), "{ops}");
+        }
+        check_owner();
+        std::fs::remove_file(path).unwrap();
+    }
+
     let (ok, out) = s.publish();
     assert!(ok, "{out}");
     assert!(out.contains("upgrade from v9.9.8\n"), "{out}");
+    check_owner();
+    let mut smoke = out
+        .lines()
+        .filter_map(|line| line.strip_prefix("smoke: ")?.split_once(' '));
+    for old in ["0.3.0", "0.3.0", "0.3.0-core", "0.3.0-core", PREV] {
+        assert_eq!(smoke.next(), Some((old, "hub")), "{out}");
+        assert_eq!(smoke.next(), Some((old, "update")), "{out}");
+        assert_eq!(smoke.next(), Some((V, "hub")), "{out}");
+    }
+    assert_eq!(smoke.next(), None, "{out}");
 }
 
 #[test]

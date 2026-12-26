@@ -16,6 +16,7 @@
 #      `cataly status --install`; and upgrades from the newest earlier stable release and from
 #      both 0.3.0 binaries when available. Each old hub starts and stops with a minimal config,
 #      then `cataly update --from` the folder must leave a working hub reporting this version.
+#      For 0.3.0, roll back to the exact original executable and repeat the whole hub/update check.
 #   4. The GitHub release: a draft is created (notes from release-notes/v<version>.md or
 #      --notes <file>) unless the release exists, in which case it is continued. Only missing assets
 #      are uploaded; an asset already there is never replaced, and a published release gets
@@ -308,9 +309,22 @@ hub_status() {
 }
 
 check_installed() {
+	cmp -s "$c" "$out/cataly-$version-linux-x64" || fail "$c differs from the signed $tag binary"
 	(isolated "$c" version --json) | jq -e --arg v "$version" --arg c "$commit" \
 		'.version == $v and .commit == $c and .target == "linux-x64" and (has("edition") | not)' >/dev/null ||
 		fail "$c did not report the installed release $tag"
+}
+
+# Exercise the installed updater, with a working hub on both sides of the switch.
+update_and_check() {
+	hub_start "$previous"
+	hub_status "$previous" "$prev"
+	hub_stop
+	(isolated "$c" update --from "$out") || fail "cataly update --from $out failed over $old"
+	check_installed
+	hub_start "$tag"
+	hub_status "$tag" "$version"
+	hub_stop
 }
 
 # upgrade <old asset> [installer environment]: verify the starting binary as well as the result.
@@ -322,14 +336,13 @@ upgrade() {
 	cmp -s "$c" "$prev_dir/$old" || fail "install.sh of $previous did not install $old"
 	printf '[update]\ncheck = false\n\n[omp]\npath = "%s"\n' "$sandbox/no-omp" >"$sandbox/config/cataly/config.toml"
 	chmod 600 "$sandbox/config/cataly/config.toml"
-	hub_start "$previous"
-	hub_status "$previous" "$prev"
-	hub_stop
-	(isolated "$c" update --from "$out") || fail "cataly update --from $out failed over $old"
-	check_installed
-	hub_start "$tag"
-	hub_status "$tag" "$version"
-	hub_stop
+	update_and_check
+	if [ "$legacy" = true ]; then
+		say "  roll back to $old and upgrade again"
+		(isolated "$c" rollback) || fail "cataly rollback to $old failed"
+		cmp -s "$c" "$prev_dir/$old" || fail "cataly rollback did not restore $old"
+		update_and_check
+	fi
 }
 
 say "3/6 installs in empty homes"

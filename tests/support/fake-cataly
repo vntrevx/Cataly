@@ -2,6 +2,7 @@
 # A fake `cataly` of version @VERSION@ and commit @COMMIT@, for the publish tests: a release binary
 # (a tiny ELF that executes this script) answers what scripts/release.sh, install.sh and
 # scripts/publish.sh ask of it. Its hub only marks itself as running in XDG_RUNTIME_DIR.
+set -e
 data="${XDG_DATA_HOME:-$HOME/.local/share}/cataly"
 marker="${XDG_RUNTIME_DIR:-/nonexistent}/fake-hub"
 case "$1" in
@@ -26,22 +27,34 @@ case "$1 ${2:-}" in
     ;;
 "install --preflight")
     ;;
-"install --from" | "update --from")
-    if [ "$1" = update ] && [ -f "$0.refuse-update" ]; then exit 1; fi
+"install --from")
     take "$3"
+    ;;
+"update --from")
+    [ ! -f "$marker" ] && [ ! -f "$0.refuse-update" ] || exit 1
+    # $0 names this script, not the installed ELF that launched it.
+    cp "$data/current/cataly" "$data/previous"
+    if [ -f "$0.damage-previous" ]; then printf 'changed' >>"$data/previous"; fi
+    echo "smoke: @VERSION@@SUFFIX@ update" >&2
+    take "$3"
+    ;;
+"rollback ")
+    [ ! -f "$marker" ] && [ ! -f "$0.refuse-rollback" ] || exit 1
+    mv "$data/previous" "$data/current/cataly"
     ;;
 "status --install")
     [ -x "$data/current/cataly" ]
     ;;
 "status "*)
-    [ -f "$marker" ] || { echo "no hub" >&2; exit 1; }
+    [ "$(cat "$marker")" = "@VERSION@@SUFFIX@" ] || { echo "no matching hub" >&2; exit 1; }
+    if [ "${2:-}" = --json ]; then echo "smoke: @VERSION@@SUFFIX@ hub" >&2; fi
     printf '{"version":"@VERSION@","config_error":null}\n'
     ;;
 "hub "*)
-    : >"$marker"
-    trap 'kill "$pause"; rm -f "$marker"; exit 0' TERM
     sleep 3600 &
     pause=$!
+    trap 'kill "$pause"; rm -f "$marker"; exit 0' TERM
+    echo "@VERSION@@SUFFIX@" >"$marker"
     wait "$pause"
     ;;
 *)

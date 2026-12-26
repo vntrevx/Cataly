@@ -1077,8 +1077,7 @@ fn client_mode(s: &mut Settings) {
     };
 }
 
-/// Client delegation: a backend request that answers after its session ended is still paid for,
-/// so its tokens reach the ledger.
+/// Client delegation: an unattended stop must wait for the last paid answer, not just the summary.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_backend_answer_after_the_session_ended_is_still_recorded() {
     let gate = Arc::new(tokio::sync::Notify::new());
@@ -1133,14 +1132,31 @@ async fn a_backend_answer_after_the_session_ended_is_still_recorded() {
             .map(|r| r.2)
             .sum()
     };
+    // Wait for the call loop to reap the summary, not merely for its post to appear.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            h.control.send(Control::Status(tx)).await.unwrap();
+            if rx.await.unwrap().state == "waiting" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(host.calls.try_write().is_err(), "backend still pending");
     let before = spent(&h);
     gate.notify_one();
+    // No further input, presence or control events should be needed to release the call.
+    let _stop = tokio::time::timeout(Duration::from_secs(5), host.calls.write())
+        .await
+        .unwrap();
     // One request of 800 input, 200 cached and 100 output tokens.
     let step = (800.0 * 0.2 + 200.0 * 0.02 + 100.0 * 1.2) / 1e6;
     assert!(
-        h.until(Duration::from_secs(5), |h| spent(h) >= before + step - 1e-9)
-            .await,
-        "the late answer's tokens were recorded"
+        (spent(&h) - before - step).abs() < 1e-9,
+        "the late answer's tokens must be recorded before stop is allowed"
     );
     assert_eq!(
         h.server.log.lock().unwrap().backend.len(),
