@@ -995,8 +995,10 @@ fn removal_plan(layout: &Layout) -> Result<(Entries, String, bool), String> {
             layout.root.display()
         ));
     }
-    let token =
-        token.unwrap_or_else(|| format!("{}-{}", std::process::id(), crate::sys::unique_stem()));
+    let token = match token {
+        Some(token) => token,
+        None => retire::new_token(&layout.root, &crate::sys::unique_stem())?,
+    };
     stack.push(token);
     stack.reverse();
     let plan = stack.join("|");
@@ -1212,11 +1214,77 @@ mod tests {
         fs::remove_dir(retired.join("bin")).unwrap();
     }
 
+    fn moved_with_only_marker(root: &Path) -> (String, PathBuf) {
+        ensure_private_dir(root).unwrap();
+        let token = retire::new_token(root, &crate::sys::unique_stem()).unwrap();
+        let retired = retire::destination(root, &token).unwrap();
+        write_atomic(&root.join("uninstalling"), token.as_bytes()).unwrap();
+        write_atomic(&root.with_added_extension("uninstalling"), token.as_bytes()).unwrap();
+        fs::rename(root, &retired).unwrap();
+        (token, retired)
+    }
+
+    #[test]
+    fn cleanup_resumes_after_deleting_the_last_marker_before_the_directory() {
+        let dir = scratch("retired-last-marker");
+        let root = dir.join("Cataly");
+        let (token, retired) = moved_with_only_marker(&root);
+        fs::remove_file(retired.join("uninstalling")).unwrap();
+        ensure_private_dir(&root).unwrap();
+        write_atomic(&root.join("current"), b"replacement").unwrap();
+
+        let (plan, moved) = retire::pending(&root).unwrap().unwrap();
+        assert!(moved);
+        assert_eq!(plan, token);
+        let status = retire::command(&root, &plan, true, false)
+            .unwrap()
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(!retired.exists() && !root.with_added_extension("uninstalling").exists());
+        assert_eq!(fs::read(root.join("current")).unwrap(), b"replacement");
+    }
+
+    #[test]
+    fn cleanup_requires_the_original_empty_directory_and_exhausted_ticket_without_a_marker() {
+        let dir = scratch("retired-unmarked");
+        let root = dir.join("Cataly");
+        let (token, retired) = moved_with_only_marker(&root);
+        let ticket = root.with_added_extension("uninstalling");
+        let marker = retired.join("uninstalling");
+        let refused = |plan: &str, helper: &mut std::process::Command| {
+            assert!(retire::pending(&root).is_err());
+            assert!(!helper.status().unwrap().success());
+            assert!(retired.is_dir() && !marker.exists());
+            assert_eq!(fs::read(&ticket).unwrap(), plan.as_bytes());
+        };
+
+        let unfinished = format!("{token}|current");
+        write_atomic(&ticket, unfinished.as_bytes()).unwrap();
+        let mut helper = retire::command(&root, &unfinished, true, false).unwrap();
+        fs::remove_file(&marker).unwrap();
+        refused(&unfinished, helper.arg("1"));
+
+        // Even a helper prepared before the change must recheck the directory.
+        write_atomic(&ticket, token.as_bytes()).unwrap();
+        let mut retry = retire::command(&root, &token, true, false).unwrap();
+        retry.arg("1");
+        let late = retired.join("notes.txt");
+        write_atomic(&late, b"keep").unwrap();
+        refused(&token, &mut retry);
+        assert_eq!(fs::read(&late).unwrap(), b"keep");
+        fs::remove_file(late).unwrap();
+
+        fs::rename(&retired, dir.join("original")).unwrap();
+        ensure_private_dir(&retired).unwrap();
+        refused(&token, &mut retry);
+    }
+
     #[test]
     fn cleanup_finishes_an_exhausted_ticket_before_or_after_a_reinstall() {
         let dir = scratch("retired-finished");
         let root = dir.join("program");
-        let token = "123-1700000000000-0";
+        let token = "1700000000000-0-123-42";
         let retired = retire::destination(&root, token).unwrap();
         let ticket = root.with_added_extension("uninstalling");
         write_atomic(&ticket, token.as_bytes()).unwrap();
@@ -1236,11 +1304,11 @@ mod tests {
     fn cleanup_preserves_an_active_ticket_and_a_concurrent_replacement_removal() {
         let dir = scratch("retired-concurrent");
         let root = dir.join("Cataly");
-        let token = "123-1700000000000-0";
-        let ticket = root.with_added_extension("uninstalling");
-        let retired = retire::destination(&root, token).unwrap();
-        write_atomic(&ticket, token.as_bytes()).unwrap();
         ensure_private_dir(&root).unwrap();
+        let token = retire::new_token(&root, &crate::sys::unique_stem()).unwrap();
+        let ticket = root.with_added_extension("uninstalling");
+        let retired = retire::destination(&root, &token).unwrap();
+        write_atomic(&ticket, token.as_bytes()).unwrap();
         write_atomic(&root.join("uninstalling"), token.as_bytes()).unwrap();
         let (active, moved) = retire::pending(&root).unwrap().unwrap();
         assert!(!moved);

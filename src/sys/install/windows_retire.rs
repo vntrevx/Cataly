@@ -2,13 +2,16 @@
 //! without running an image out of a half-removed folder or inspecting a new installation.
 
 use std::fs;
-use std::io::{ErrorKind, Read as _};
-use std::os::windows::fs::OpenOptionsExt as _;
+use std::io::{ErrorKind, Read as _, Write as _};
+use std::os::windows::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use cigar_windows_ipc::{PrivateStorageDirectory, open_owner_only_credential_file};
+use cigar_windows_ipc::{
+    PrivateStorageDirectory, create_owner_only_credential_file, open_owner_only_credential_file,
+};
+use winsafe::{HFILE, co};
 
 pub(super) const PLAN_MAX: u64 = 32_000;
 
@@ -27,47 +30,104 @@ pub(super) fn destination(root: &Path, plan: &str) -> Result<PathBuf, String> {
     Ok(dest)
 }
 
-// Without the retired directory's matching marker, recognize only an exhausted
-// stack in the exact pid-timestamp-counter format produced by removal_plan.
-fn exhausted(plan: &str) -> bool {
-    let Some((pid, stem)) = plan.split_once('-') else {
-        return false;
-    };
-    let Some((millis, counter)) = stem.split_once('-') else {
-        return false;
-    };
-    pid.parse::<u32>().is_ok_and(|p| p != 0)
-        && millis.parse::<i64>().is_ok()
-        && counter.parse::<u64>().is_ok()
+// Moving a directory on this NTFS volume preserves its file ID. Keep it in the
+// token so the very last delete can be resumed without trusting a reused name.
+pub(super) fn new_token(root: &Path, stem: &str) -> Result<String, String> {
+    let (handle, _) = HFILE::CreateFile(
+        root.to_str().ok_or("Invalid program directory name")?,
+        co::GENERIC::READ,
+        Some(co::FILE_SHARE::READ | co::FILE_SHARE::WRITE | co::FILE_SHARE::DELETE),
+        None,
+        co::DISPOSITION::OPEN_EXISTING,
+        co::FILE_ATTRIBUTE::NORMAL,
+        Some(co::FILE_FLAG::BACKUP_SEMANTICS | co::FILE_FLAG::OPEN_REPARSE_POINT),
+        None,
+        None,
+    )
+    .map_err(|e| e.to_string())?;
+    let info = handle
+        .GetFileInformationByHandle()
+        .map_err(|e| e.to_string())?;
+    Ok(format!(
+        "{stem}-{}-{}",
+        info.dwVolumeSerialNumber,
+        info.nFileIndex()
+    ))
+}
+
+// A non-empty stack still contains '|' and cannot match this token.
+fn exhausted_stem(plan: &str) -> Option<&str> {
+    let (prefix, index) = plan.rsplit_once('-')?;
+    let (stem, volume) = prefix.rsplit_once('-')?;
+    let (millis, counter) = stem.split_once('-')?;
+    millis.parse::<i64>().ok()?;
+    counter.parse::<u64>().ok()?;
+    volume.parse::<u32>().ok()?;
+    index.parse::<u64>().ok()?;
+    Some(stem)
+}
+
+fn verify_retired(path: &Path, plan: &str) -> Result<(), String> {
+    let directory = PrivateStorageDirectory::open(path, false).map_err(|e| e.to_string())?;
+    let marker = directory.path().join("uninstalling");
+    if fs::symlink_metadata(&marker).is_err_and(|e| e.kind() == ErrorKind::NotFound)
+        && let Some(stem) = exhausted_stem(plan)
+        && new_token(directory.path(), stem)? == plan
+        && fs::read_dir(directory.path())
+            .map_err(|e| e.to_string())?
+            .next()
+            .is_none()
+    {
+        // Killed after deleting the marker, before removing the directory. Restore
+        // only the original empty directory's marker while its identity is pinned.
+        return create_owner_only_credential_file(&marker)
+            .and_then(|mut file| file.write_all(plan.as_bytes()))
+            .map_err(|e| e.to_string());
+    }
+    let marker = read_receipt(&marker, 256)?;
+    if plan.split('|').next() != Some(marker.as_str()) {
+        return Err("The retired program folder does not match its receipt.".into());
+    }
+    Ok(())
+}
+
+fn read_receipt(path: &Path, limit: u64) -> Result<String, String> {
+    let mut text = String::new();
+    open_owner_only_credential_file(path)
+        .and_then(|file| file.take(limit + 1).read_to_string(&mut text))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if text.len() as u64 > limit {
+        return Err(format!("{} is not an uninstall receipt", path.display()));
+    }
+    Ok(text)
 }
 
 // Never search for old installations. Only the private ticket for this exact prefix
 // and a second, matching private tombstone can authorize a post-move retry.
 pub(super) fn pending(root: &Path) -> Result<Option<(String, bool)>, String> {
-    let read = |path: &Path, limit| {
-        let mut text = String::new();
-        open_owner_only_credential_file(path)
-            .and_then(|file| file.take(limit + 1).read_to_string(&mut text))
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        if text.len() as u64 > limit {
-            return Err(format!("{} is not an uninstall receipt", path.display()));
-        }
-        Ok(text)
-    };
     let ticket = root.with_added_extension("uninstalling");
     if fs::symlink_metadata(&ticket).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
         return Ok(None);
     }
-    let plan = read(&ticket, PLAN_MAX)?;
+    // The ACL reader requires a canonical parent, including the verbatim drive
+    // prefix and expanded 8.3 names. Never resolve a junction or the ticket itself.
+    let parent = ticket.parent().ok_or("the install has no parent folder")?;
+    for dir in parent.ancestors() {
+        let meta = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err(format!("{} is a Windows reparse point", dir.display()));
+        }
+    }
+    let ticket = parent
+        .canonicalize()
+        .map_err(|e| e.to_string())?
+        .join(ticket.file_name().ok_or("missing removal ticket name")?);
+    let plan = read_receipt(&ticket, PLAN_MAX)?;
     let dest = destination(root, &plan)?;
     let moved = !fs::symlink_metadata(&dest).is_err_and(|e| e.kind() == ErrorKind::NotFound);
     if moved {
-        let directory = PrivateStorageDirectory::open(&dest, false).map_err(|e| e.to_string())?;
-        let marker = read(&directory.path().join("uninstalling"), 256)?;
-        if plan.split('|').next() != Some(marker.as_str()) {
-            return Err("The retired program folder does not match its receipt.".into());
-        }
-    } else if exhausted(&plan)
+        verify_retired(&dest, &plan)?;
+    } else if exhausted_stem(&plan).is_some()
         && fs::symlink_metadata(root.join("uninstalling"))
             .is_err_and(|e| e.kind() == ErrorKind::NotFound)
     {
@@ -84,7 +144,7 @@ pub(super) fn pending(root: &Path) -> Result<Option<(String, bool)>, String> {
         if fs::symlink_metadata(&ticket).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
             return Ok(None);
         }
-        if read(&ticket, 256)? != plan {
+        if read_receipt(&ticket, 256)? != plan {
             return Err("The Windows removal receipt changed during cleanup.".into());
         }
         fs::remove_file(&ticket).map_err(|e| format!("{}: {e}", ticket.display()))?;
