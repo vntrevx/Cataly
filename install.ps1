@@ -2,6 +2,7 @@
 # Does not write config or register sign-in startup. Only -PrepareOmp opts into OMP preparation.
 # Setup passes -Update for an existing installation to restart a running hub on the new release.
 # -Edition overrides CATALY_EDITION; otherwise keep the active edition.
+# Only -RegisterSetup installs the signed manager, Start shortcut and Installed apps entry.
 #
 #   .\install.ps1                              # newest stable release; keep edition (new: Full)
 #   .\install.ps1 -Edition core                 # no voice, phone or live ops panel
@@ -18,7 +19,8 @@ param(
     [switch] $NoPath,
     [switch] $Update,
     [switch] $SetupProgress,
-    [switch] $PrepareOmp
+    [switch] $PrepareOmp,
+    [switch] $RegisterSetup
 )
 
 $ErrorActionPreference = 'Stop'
@@ -35,6 +37,10 @@ function Get-RemainingMs {
 }
 $ReleaseKey = 'b35b95383bf865e896c2bdcc0b5b4580c4c55a23b5cd401fdafc63ead72a3b9d'
 $Repo = 'vntrevx/Cataly'
+$SetupAsset = 'cataly-windows-x64-setup.exe'
+if ($RegisterSetup -and $Prefix) {
+    throw '-RegisterSetup requires the default Windows program folder. Omit -Prefix.'
+}
 $CoreVersion = '[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}'
 $VersionPattern = "$CoreVersion(?:-[0-9A-Za-z.]{1,32})?"
 $Arch = $env:PROCESSOR_ARCHITECTURE
@@ -334,6 +340,7 @@ function Get-StableReleaseTag([string] $File) {
                 $Number = $Name.Substring(1)
                 if ('SHA256SUMS' -cnotin $Names -or "cataly-$Number-$AssetTarget" -cnotin $Names `
                     -or "cataly-$Number.ts" -cnotin $Names) { continue }
+                if ($RegisterSetup -and ($SetupAsset -cnotin $Names -or 'SHA256SUMS.sig' -cnotin $Names)) { continue }
                 $Version = [version]$Number
                 if ($null -eq $Best -or $Version -gt $Best) {
                     $Best = $Version
@@ -353,7 +360,9 @@ function Read-Asset([string] $Name, [long] $Cap) {
         try {
             Copy-Bounded (Join-Path $From $Name) $Destination $Cap
         } catch [IO.FileNotFoundException] {
-            throw "Missing $Name in $From. Run cataly-windows-x64-setup.exe from GitHub Releases, or point -From at a complete signed release folder: SHA256SUMS, SHA256SUMS.sig, cataly-<version>-windows-x64 and cataly-<version>.ts from the same release."
+            $Required = @('SHA256SUMS', 'SHA256SUMS.sig', "cataly-<version>-$AssetTarget", 'cataly-<version>.ts')
+            if ($RegisterSetup) { $Required += $SetupAsset }
+            throw "Missing $Name in $From. Run $SetupAsset from GitHub Releases, or point -From at a complete signed release folder: $($Required -join ', ') from the same release."
         }
     } else {
         Get-ReleaseFile "https://github.com/$Repo/releases/download/$Tag/$Name" $Destination 120 $Cap
@@ -434,14 +443,18 @@ try {
     $Version = $Binary.Substring(7, $Binary.Length - 8 - $AssetTarget.Length)
     if ($Tag -and $Tag.Substring(1) -cne $Version) { throw "The signed manifest is for $Version, not $Tag" }
     $Extension = "cataly-$Version.ts"
-    foreach ($Name in @($Binary, $Extension)) {
+    $Assets = @($Binary, $Extension)
+    if ($RegisterSetup) { $Assets += $SetupAsset }
+    foreach ($Name in $Assets) {
         if (-not $Entries.ContainsKey($Name)) { throw "The signed manifest lacks $Name" }
         if ($Name -ceq $Binary) {
             Write-SetupProgress 'binary'
             $Cap = 134217728
-        } else {
+        } elseif ($Name -ceq $Extension) {
             Write-SetupProgress 'bridge'
             $Cap = 1048576
+        } else {
+            $Cap = 16777216
         }
         Read-Asset $Name $Cap
         if ((Get-FileHash -LiteralPath (Join-Path $Tmp $Name) -Algorithm SHA256).Hash -ine $Entries[$Name]) {
@@ -491,6 +504,13 @@ try {
     Write-SetupProgress 'activate'
     Invoke-StagedCataly $Start 'Cataly installer'
     Write-SetupProgress 'finishing'
+    if ($RegisterSetup) {
+        # Run only the verified staged CLI. It rechecks the signed Setup asset against
+        # the active version under the install lock; no caller can supply a shortcut target.
+        $Start.Arguments = '--internal-windows-onboarding --register-setup'
+        if ($Update -and -not $NoPath) { $Start.Arguments += '-with-path-repair' }
+        Invoke-StagedCataly $Start 'Cataly is installed, but Windows registration (rerun Setup to retry)'
+    }
     if (-not $NoPath -and -not $Update) {
         $Bin = (Resolve-Path -LiteralPath (Join-Path $Program 'bin')).ProviderPath
         $Command = Join-Path $Bin 'cataly.exe'

@@ -149,7 +149,7 @@ jobs:
                 CARGO_ENCODED_RUSTFLAGS=$(map_path "$root" /cataly
                   map_path "$CARGO_HOME_REMAP" /cargo
                   map_path "$rustc_sysroot" /rustc
-                  printf '%s\x1f%s' '-C' 'link-arg=/Brepro')
+                  printf '%s\x1f%s' '-Ctarget-feature=+crt-static' '-Clink-arg=/Brepro')
                 export CARGO_ENCODED_RUSTFLAGS
               elif [ "$RUNNER_OS" = macOS ]; then
                 export RUSTFLAGS="--remap-path-prefix=$dir=/cataly --remap-path-prefix=$CARGO_HOME_REMAP=/cargo --remap-path-prefix=$rustc_sysroot=/rustc"
@@ -219,7 +219,12 @@ jobs:
         shell: pwsh
         env:
           VERSION: ${{ needs.gate.outputs.version }}
-        run: ./scripts/build-windows-setup.ps1 -Tag "v$env:VERSION" -OutputDirectory out
+        run: |
+          $setup = ./scripts/build-windows-setup.ps1 -Tag "v$env:VERSION" -OutputDirectory out
+          ./scripts/check-windows-runtime.ps1 $setup @(
+            (Join-Path $env:RUNNER_TEMP 'cataly-full-1.exe'),
+            (Join-Path $env:RUNNER_TEMP 'cataly-core-1.exe')
+          )
       # The notices list the crates linked for this target (docs/third-party.md); the script takes the
       # Rust target triple. Each target ships its own file beside its binary.
       - name: Third-party notices

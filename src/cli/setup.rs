@@ -61,6 +61,29 @@ const JOBS: [&str; 2] = ["health", "pressure"];
 /// How long one question waits for its answer.
 const ANSWER_WAIT: Duration = Duration::from_mins(30);
 
+/// Only OMP's subscription logins, never the corresponding API providers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChatAccount {
+    ChatGpt,
+    Claude,
+}
+
+impl ChatAccount {
+    pub(super) fn provider(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "openai-codex",
+            Self::Claude => "anthropic",
+        }
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::ChatGpt => "ChatGPT",
+            Self::Claude => "Claude",
+        }
+    }
+}
+
 /// The owner's terminal. Answers are read on their own thread, so every wait for one is bounded.
 pub(super) struct Terminal {
     lines: mpsc::Receiver<String>,
@@ -105,13 +128,27 @@ impl Terminal {
         }
     }
 
+    /// Also wake on a line while an OMP browser callback races a manual answer. Never
+    /// leave a blocked reader behind to swallow the answer to the next question.
+    #[cfg(windows)]
+    pub(super) async fn wizard_answer(&self) -> Option<String> {
+        let mut input = self.wizard.clone()?;
+        loop {
+            match self.lines.try_recv() {
+                Ok(answer) => return Some(answer),
+                Err(mpsc::TryRecvError::Disconnected) => return None,
+                Err(mpsc::TryRecvError::Empty) => input.changed().await.ok()?,
+            }
+        }
+    }
+
     fn reader(#[cfg(windows)] wizard: bool) -> Self {
         let stdin = std::io::stdin();
         let (tx, lines) = mpsc::channel();
         #[cfg(windows)]
         let (read, requests) = mpsc::channel();
         #[cfg(windows)]
-        let (notify_closed, closed) = wizard.then(|| watch::channel(false)).unzip();
+        let (notify, closed) = wizard.then(|| watch::channel(false)).unzip();
         std::thread::spawn(move || {
             let input = stdin.lock().lines();
             // A Windows console read must start after the prompt sets its echo mode.
@@ -130,10 +167,14 @@ impl Terminal {
                 if tx.send(line).is_err() {
                     break;
                 }
+                #[cfg(windows)]
+                if let Some(input) = &notify {
+                    input.send_replace(false);
+                }
             }
             #[cfg(windows)]
-            if let Some(closed) = notify_closed {
-                closed.send_replace(true);
+            if let Some(input) = notify {
+                input.send_replace(true);
             }
         });
         Self {
@@ -212,37 +253,57 @@ impl Terminal {
         mut models: Vec<String>,
         saved: Option<&str>,
         default: Option<&str>,
-        login: impl FnOnce() -> Result<Vec<String>, Failure>,
+        accounts: bool,
+        mut login: impl FnMut(ChatAccount) -> Result<Vec<String>, Failure>,
     ) -> Result<ChatChoice, Failure> {
-        let (title, selected, choices) = chat_choices(&models, saved, default);
         let cancelled = || Failure::Refused("Chat setup cancelled.".into());
-        let answer = self
-            .menu(title, selected, &choices, "Chat account:")
-            .ok_or_else(cancelled)?;
-        let Choice(label, _) = choices
-            .into_iter()
-            .find(|choice| choice.1 == answer)
-            .ok_or_else(cancelled)?;
-        match label {
-            Label::KeepChat(model) => return Ok(ChatChoice::Other(model)),
-            Label::DefaultChat(model) => return Ok(ChatChoice::listed(model)),
-            Label::PanelOnly | Label::LeaveOff => return Ok(ChatChoice::Other(String::new())),
-            Label::Manual => return self.choose_model(&[]).map(ChatChoice::Other),
-            Label::Login => {
-                models = login()?;
-                models.retain(|id| id.starts_with("openai-codex/"));
-                if models.is_empty() {
-                    return Err(Failure::Refused(
-                        "OMP did not list ChatGPT models after sign-in. Choose Retry to check your account.".into(),
-                    ));
+        let belongs =
+            |model: &str, provider: &str| model.split_once('/').is_some_and(|(p, _)| p == provider);
+        let mut signed_in = None;
+        loop {
+            let (title, selected, choices) =
+                chat_choices(&models, saved, default, accounts, signed_in);
+            let answer = self
+                .menu(title, selected, &choices, "Chat account:")
+                .ok_or_else(cancelled)?;
+            let Choice(label, _) = choices
+                .into_iter()
+                .find(|choice| choice.1 == answer)
+                .ok_or_else(cancelled)?;
+            let account = match label {
+                Label::KeepChat(model) => return Ok(ChatChoice::Other(model)),
+                Label::DefaultChat(model) => return Ok(ChatChoice::listed(model)),
+                Label::PanelOnly | Label::LeaveOff => return Ok(ChatChoice::Other(String::new())),
+                Label::Manual => return self.choose_model(&[]).map(ChatChoice::Other),
+                Label::Provider(provider) => {
+                    models.retain(|id| belongs(id, &provider));
+                    break;
                 }
+                Label::Login => ChatAccount::ChatGpt,
+                Label::LoginClaude => ChatAccount::Claude,
+                _ => return Err(cancelled()),
+            };
+            models = login(account)?;
+            if !models.iter().any(|id| belongs(id, account.provider())) {
+                return Err(Failure::Refused(format!(
+                    "OMP did not list {} models after sign-in. Choose Retry to check your account.",
+                    account.name()
+                )));
             }
-            Label::Provider(provider) => {
-                models.retain(|id| id.split_once('/').is_some_and(|(p, _)| p == provider));
+            if !accounts {
+                // Earlier Setup versions expect the model list immediately after login.
+                models.retain(|id| belongs(id, account.provider()));
+                break;
             }
-            _ => return Err(cancelled()),
+            signed_in = Some(account);
         }
-        self.choose_model(&models).map(ChatChoice::listed)
+        let selected = self.choose_model(&models)?;
+        if !models.contains(&selected) {
+            return Err(Failure::Refused(
+                "Choose a model from the selected OMP account.".into(),
+            ));
+        }
+        Ok(ChatChoice::listed(selected))
     }
 
     fn choose_model(&self, models: &[String]) -> Result<String, Failure> {
@@ -265,13 +326,7 @@ impl Terminal {
                 title: Title::Model,
                 selected: recommended_index(models).or_else(|| (models.len() == 1).then_some(0)),
             };
-            let answer = self.ask(prompt, "Chat model:").ok_or_else(cancelled)?;
-            if !models.contains(&answer) {
-                return Err(Failure::Refused(
-                    "Choose a model from the selected OMP account.".into(),
-                ));
-            }
-            return Ok(answer);
+            return self.ask(prompt, "Chat model:").ok_or_else(cancelled);
         }
         // Only a text terminal needs numbered pages.
         let page = 10;
@@ -380,22 +435,47 @@ fn chat_choices(
     models: &[String],
     saved: Option<&str>,
     default: Option<&str>,
+    accounts: bool,
+    signed_in: Option<ChatAccount>,
 ) -> (Title, Option<usize>, Vec<Choice<String>>) {
     let mut choices = Vec::new();
     if let Some(model) = saved {
         choices.push(Choice(Label::KeepChat(model.into()), "keep".into()));
-    } else if let Some(model) = default.filter(|id| models.iter().any(|model| model == id)) {
-        choices.push(Choice(Label::DefaultChat(model.into()), "default".into()));
+    } else {
+        // A login may have made the recommendation available or removed a prior default.
+        let offered = if signed_in.is_some() && recommended_index(models).is_some() {
+            Some(RECOMMENDED_CHAT)
+        } else {
+            default.filter(|id| models.iter().any(|model| model == id))
+        };
+        if let Some(model) = offered {
+            choices.push(Choice(Label::DefaultChat(model.into()), "default".into()));
+        }
     }
+    // Keep both subscription providers and sign-ins on the first five-card page.
+    // Put the newly connected account first without reordering its catalog.
+    let first_provider = choices.len();
+    let mut login_at = first_provider;
     let mut providers = std::collections::BTreeSet::new();
     for model in models {
         if let Some((provider, _)) = model.split_once('/')
             && providers.insert(provider)
         {
-            choices.push(Choice(
+            let choice = Choice(
                 Label::Provider(provider.into()),
                 format!("provider:{provider}"),
-            ));
+            );
+            if !accounts || matches!(provider, "openai-codex" | "anthropic") {
+                let index = if signed_in.map(ChatAccount::provider) == Some(provider) {
+                    first_provider
+                } else {
+                    login_at
+                };
+                choices.insert(index, choice);
+                login_at += 1;
+            } else {
+                choices.push(choice);
+            }
         }
     }
     let title = if choices.is_empty() {
@@ -404,7 +484,13 @@ fn chat_choices(
         Title::Chat
     };
     let selected = (!matches!(choices.first(), Some(Choice(Label::Provider(_), _)))).then_some(0);
-    choices.push(Choice(Label::Login, "login".into()));
+    choices.insert(login_at, Choice(Label::Login, "login".into()));
+    if accounts {
+        choices.insert(
+            login_at + 1,
+            Choice(Label::LoginClaude, "login:anthropic".into()),
+        );
+    }
     choices.push(Choice(Label::Manual, "manual".into()));
     if saved.is_none() {
         let skip = if cfg!(feature = "ops") {
@@ -1044,9 +1130,12 @@ fn chat_model(
         return Ok(default);
     };
     let offered = default.as_ref().map(ChatChoice::model);
-    let choice = input.choose_chat(models, saved, offered, || {
+    let accounts = cfg!(windows) && std::env::var("CATALY_SETUP_CHAT_LOGIN").as_deref() == Ok("2");
+    let choice = input.choose_chat(models, saved, offered, accounts, |account| {
         #[cfg(windows)]
-        return super::windows_onboarding::login_chat(input, path);
+        return super::windows_onboarding::login_chat(input, path, account);
+        #[cfg(not(windows))]
+        let _ = account;
         #[cfg(not(windows))]
         Err(Failure::Refused(
             "Browser sign-in needs Windows Setup.".into(),
@@ -1680,7 +1769,7 @@ mod tests {
     fn wizard_offers_only_applicable_account_actions() {
         let models = ["a/one", "a/two", "b/one"].map(String::from);
         let offered = |saved, default| {
-            let (title, selected, choices) = chat_choices(&models, saved, default);
+            let (title, selected, choices) = chat_choices(&models, saved, default, false, None);
             assert!(matches!(title, Title::Chat));
             (
                 selected,
@@ -1715,7 +1804,7 @@ mod tests {
             choices,
             ["provider:a", "provider:b", "login", "manual", "skip"]
         );
-        let (title, selected, choices) = chat_choices(&[], None, None);
+        let (title, selected, choices) = chat_choices(&[], None, None, false, None);
         assert!(matches!(title, Title::NoAccounts));
         assert_eq!(selected, Some(0));
         let [
@@ -1734,6 +1823,66 @@ mod tests {
         }
     }
 
+    #[test]
+    fn both_sign_ins_and_subscription_providers_fit_the_first_page() {
+        let (title, _, fresh) = chat_choices(&[], None, None, true, None);
+        assert!(matches!(title, Title::NoAccounts));
+        assert!(matches!(fresh[0].0, Label::Login));
+        assert!(matches!(fresh[1].0, Label::LoginClaude));
+        assert_eq!(fresh[1].1, "login:anthropic");
+
+        let models = [
+            "a/one",
+            "anthropic-api/one",
+            "openai/one",
+            RECOMMENDED_CHAT,
+            "anthropic/chat",
+            "anthropic/other",
+        ]
+        .map(String::from);
+        let (title, selected, choices) = chat_choices(
+            &models,
+            Some("a/one"),
+            None,
+            true,
+            Some(ChatAccount::Claude),
+        );
+        assert!(matches!(title, Title::Chat));
+        assert_eq!(selected, Some(0));
+        assert_eq!(
+            choices.iter().map(|c| c.1.as_str()).collect::<Vec<_>>(),
+            [
+                "keep",
+                "provider:anthropic",
+                "provider:openai-codex",
+                "login",
+                "login:anthropic",
+                "provider:a",
+                "provider:anthropic-api",
+                "provider:openai",
+                "manual",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_empty_profile_can_sign_in_to_claude_alone() {
+        let (send, lines) = mpsc::channel();
+        for answer in ["login:anthropic", "provider:anthropic", "1"] {
+            send.send(answer.into()).unwrap();
+        }
+        drop(send);
+        let result = Terminal { lines }.choose_chat(Vec::new(), None, None, true, |account| {
+            assert_eq!(account, ChatAccount::Claude);
+            Ok(vec!["anthropic/chat".into()])
+        });
+        assert_eq!(
+            result.ok(),
+            Some(ChatChoice::Other("anthropic/chat".into()))
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn wizard_never_silently_uses_a_default_or_another_providers_model() {
@@ -1747,7 +1896,9 @@ mod tests {
                 vec!["anthropic/one".into(), "openai-codex/two".into()],
                 None,
                 Some(default),
-                || {
+                false,
+                |account| {
+                    assert_eq!(account, ChatAccount::ChatGpt);
                     assert_eq!(answers.first(), Some(&"login"));
                     Ok(vec![
                         "another/one".into(),
@@ -1768,6 +1919,7 @@ mod tests {
             other("openai-codex/two")
         );
         assert!(choose(&["provider:openai"], id).is_err());
+        assert!(choose(&["login:anthropic"], id).is_err());
         assert_eq!(choose(&["login", "1"], id).ok(), other("openai-codex/new"));
         assert!(choose(&["login"], id).is_err());
         assert_eq!(
@@ -1777,6 +1929,67 @@ mod tests {
         assert_eq!(
             choose(&["manual", RECOMMENDED_CHAT], id).ok(),
             other(RECOMMENDED_CHAT)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn account_selection_refreshes_after_each_login_and_rejects_stale_models() {
+        let choose = |answers: &[&str], refreshed: &[&str]| {
+            let (send, lines) = mpsc::channel();
+            for answer in answers {
+                send.send(answer.to_string()).unwrap();
+            }
+            drop(send);
+            let mut expected = [ChatAccount::ChatGpt, ChatAccount::Claude].into_iter();
+            Terminal { lines }.choose_chat(
+                Vec::new(),
+                None,
+                Some("openai-codex/old"),
+                true,
+                |account| {
+                    assert_eq!(expected.next(), Some(account));
+                    Ok(match account {
+                        ChatAccount::ChatGpt => vec!["openai-codex/old".into()],
+                        ChatAccount::Claude => refreshed.iter().map(|id| id.to_string()).collect(),
+                    })
+                },
+            )
+        };
+        let models = ["openai-codex/new", "anthropic/chat", "anthropic-api/other"];
+        for (provider, id) in [
+            ("provider:anthropic", "anthropic/chat"),
+            ("provider:openai-codex", "openai-codex/new"),
+        ] {
+            assert_eq!(
+                choose(&["login", "login:anthropic", provider, "1"], &models).ok(),
+                Some(ChatChoice::Other(id.into()))
+            );
+        }
+        for answer in ["openai-codex/new", "anthropic-api/other", "anthropic/old"] {
+            assert!(
+                choose(
+                    &["login", "login:anthropic", "provider:anthropic", answer],
+                    &models
+                )
+                .is_err()
+            );
+        }
+        assert!(choose(&["login", "login:anthropic", "default"], &models).is_err());
+        assert_eq!(
+            choose(
+                &["login", "login:anthropic", "default"],
+                &["anthropic/chat", RECOMMENDED_CHAT]
+            )
+            .ok(),
+            Some(ChatChoice::Recommended)
+        );
+        assert!(
+            choose(
+                &["login", "login:anthropic", "skip"],
+                &["anthropic-api/other"]
+            )
+            .is_err()
         );
     }
 

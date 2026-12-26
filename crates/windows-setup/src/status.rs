@@ -98,23 +98,33 @@ impl Progress {
         if korean { ko } else { en }
     }
 
-    /// Equal weight per completed step. The only fractional step is the pinned OMP download.
-    /// The parent process, not a child status line, owns the last 100%.
+    /// The optional 331 MB download dominates the transfer. Reserve most of the bar
+    /// for actual bytes when selected, and never equate a full download with success.
     pub(crate) fn installation(self, with_omp: bool) -> Option<u32> {
-        let extra = u32::from(with_omp);
-        let completed = match self {
+        Some(match self {
             Self::Manifest => 0,
-            Self::Signature => 100,
-            Self::Binary => 200,
-            Self::Bridge => 300,
-            Self::OmpCheck if with_omp => 400,
-            Self::Download(n) if with_omp => 400 + n,
-            Self::Verify | Self::OmpReady if with_omp => 500,
-            Self::Activate => 400 + extra * 100,
-            Self::Finishing => 500 + extra * 100,
+            Self::Signature => 2,
+            Self::Binary => 4,
+            Self::Bridge => {
+                if with_omp {
+                    12
+                } else {
+                    65
+                }
+            }
+            Self::OmpCheck if with_omp => 14,
+            Self::Download(n) if with_omp => 14 + n * 3 / 4,
+            Self::Verify | Self::OmpReady if with_omp => 89,
+            Self::Activate => {
+                if with_omp {
+                    90
+                } else {
+                    75
+                }
+            }
+            Self::Finishing => 97,
             _ => return None,
-        };
-        Some(completed / (6 + extra))
+        })
     }
 }
 
@@ -138,10 +148,12 @@ pub(crate) enum Report {
     Failed,
     Legacy,
     Damaged,
+    Retiring,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Action {
+    Remove,
     Recover,
     Configure,
     Install,
@@ -176,6 +188,7 @@ impl Report {
             Self::Stale | Self::Bridge | Self::HubOff | Self::ChatOff => Action::Recover,
             Self::Setup | Self::Omp | Self::Discord => Action::Configure,
             Self::Legacy | Self::Damaged => Action::Install,
+            Self::Retiring => Action::Remove,
             _ => Action::Recheck,
         }
     }
@@ -190,6 +203,10 @@ impl Report {
 
     fn korean(self) -> (&'static str, &'static str) {
         match self {
+            Self::Retiring => (
+                "제거가 아직 끝나지 않았어요",
+                "다른 Cataly 창을 닫은 뒤 다시 검사하세요.\n계속 이 화면이 보이면 제거를 마친 뒤 재설치하세요.",
+            ),
             Self::Ready => (
                 "채팅할 준비가 됐어요",
                 "대화방(보통 #cataly)에 말을 걸어 보세요.\n설치 프로그램은 확인용 메시지를 보내지 않았어요.",
@@ -267,6 +284,10 @@ impl Report {
 
     fn english(self) -> (&'static str, &'static str) {
         match self {
+            Self::Retiring => (
+                "Removal is pending",
+                "Close other Cataly windows and check again.\nIf this persists, finish removal before reinstalling.",
+            ),
             Self::Ready => (
                 "Chat is ready",
                 "Try your home channel (usually #cataly).\nSetup didn’t send a test message.",
@@ -370,15 +391,22 @@ mod tests {
                 .collect();
             assert!(values.is_sorted());
             assert!(values.last().is_some_and(|n| *n < 100));
-            assert_eq!(
-                Progress::Download(57).installation(with_omp),
-                with_omp.then_some(65)
-            );
+            if with_omp {
+                let start = Progress::Download(0).installation(true).unwrap();
+                let end = Progress::Download(100).installation(true).unwrap();
+                assert!(end - start > 50);
+                assert!(end < Progress::Finishing.installation(true).unwrap());
+            } else {
+                assert!(Progress::Download(57).installation(false).is_none());
+            }
         }
     }
 
     #[test]
     fn invalid_records_cannot_signal_success_or_auto_resume() {
+        // Only the local uninstall marker may offer this action, never a child record.
+        assert_eq!(Report::parse("retiring"), None);
+        assert_eq!(Report::Retiring.action(), Action::Remove);
         for token in [
             "omp-download 101",
             "omp-download +1",

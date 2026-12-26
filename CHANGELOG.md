@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Windows Setup now adds Cataly to Start, Control Panel and Installed apps. Run the
+  new Setup to add these entries to an existing installation. Uninstall keeps your
+  settings and conversations unless you explicitly confirm their permanent removal.
+- In Windows Setup, sign in to Claude (Anthropic), ChatGPT or both, then choose
+  the account and model that will reply in Discord.
+
 ## 0.3.0 (2026-12-26)
 
 - Releases now cover Linux x64 and arm64, macOS on Apple Silicon, and Windows x64.

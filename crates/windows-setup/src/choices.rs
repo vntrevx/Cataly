@@ -38,8 +38,10 @@ pub(super) fn decode_prompt(text: &str) -> Option<Prompt<String>> {
     let ok = match &prompt {
         Prompt::Apply { yes, no, .. } => valid(yes) && valid(no),
         Prompt::CodexRequired { retry, skip } => valid(retry) && valid(skip),
-        Prompt::CodexSignIn(value) | Prompt::MessageContent(value) => valid(value),
-        Prompt::Menu { .. } | Prompt::Field(_) | Prompt::Secret(_) => true,
+        Prompt::CodexSignIn(value)
+        | Prompt::ClaudeComplete(value)
+        | Prompt::MessageContent(value) => valid(value),
+        Prompt::Menu { .. } | Prompt::Field(_) | Prompt::Secret(_) | Prompt::ClaudeCode => true,
     };
     ok.then_some(prompt)
 }
@@ -92,6 +94,11 @@ pub(super) fn localize(Choice(label, value): Choice<String>, korean: bool) -> (S
         Label::Login => tr(
             "Sign in to ChatGPT\nOpen your browser to sign in with your ChatGPT account.",
             "ChatGPT 로그인\n브라우저에서 ChatGPT 계정으로 로그인하세요.",
+        )
+        .into(),
+        Label::LoginClaude => tr(
+            "Sign in to Claude\nOpen your browser to sign in with your Claude (Anthropic) account.",
+            "Claude 로그인\n브라우저에서 Claude(Anthropic) 계정으로 로그인하세요.",
         )
         .into(),
         Label::Manual => tr(
@@ -211,6 +218,56 @@ mod tests {
     }
 
     #[test]
+    fn both_sign_ins_and_connected_accounts_fit_the_first_page() -> Result<(), &'static str> {
+        let chat_menu = |prompt: &str, providers: &[&str], korean| {
+            let mut questions = crate::protocol::Questions::default();
+            let mut menu = Menu::new();
+            let mut add = |choice| menu.push(localize(choice, korean));
+            for model in providers {
+                questions.decode("M", model, &mut add)?;
+            }
+            questions.decode("P", prompt, add)?;
+            Ok::<_, &'static str>(menu)
+        };
+        let providers = [
+            "a/1",
+            "anthropic-api/2",
+            "openai/3",
+            "d/4",
+            "e/5",
+            "anthropic/6",
+            "openai-codex/7",
+        ];
+        for korean in [true, false] {
+            let fresh = chat_menu("Chat accounts: OMP chat: ", &[], korean)?;
+            assert_eq!(fresh[0].1, "login");
+            assert_eq!(fresh[1].1, "login:anthropic");
+            assert_eq!(fresh[2].1, "manual");
+            assert_eq!(fresh[3].1, "skip");
+            let saved = chat_menu("Chat accounts: Current chat: a/1", &providers, korean)?;
+            let first = &saved[page_range(saved.len(), 0)];
+            assert_eq!(first[0].1, "keep");
+            assert_eq!(first[1].1, "provider:anthropic");
+            assert_eq!(first[2].1, "provider:openai-codex");
+            assert_eq!(first[3].1, "login");
+            assert_eq!(first[4].1, "login:anthropic");
+            assert!(saved.iter().any(|(_, reply)| reply == "provider:openai"));
+            assert!(!saved.iter().any(|(_, reply)| reply == "skip"));
+            let legacy = chat_menu("OMP chat: a/1", &providers, korean)?;
+            assert!(!legacy.iter().any(|(_, reply)| reply == "login:anthropic"));
+            let second = &legacy[page_range(legacy.len(), 1)];
+            assert_eq!(second[0].1, "provider:e");
+            assert_eq!(second[3].1, "login");
+            let no_default = chat_menu("OMP chat: ", &providers, korean)?;
+            let second = &no_default[page_range(no_default.len(), 1)];
+            assert_eq!(second[0].1, "provider:anthropic");
+            assert_eq!(second[2].1, "login");
+            assert_eq!(second[4].1, "skip");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn account_cards_distinguish_api_charges_from_browser_login() {
         for (korean, warning) in [(true, "별도 요금"), (false, "Extra charges")] {
             let options = [
@@ -229,6 +286,7 @@ mod tests {
                 ),
                 Choice(Label::Provider("openai".into()), "provider:openai".into()),
                 Choice(Label::Login, "login".into()),
+                decode_choice(r#"["LoginClaude","login:anthropic"]"#).unwrap(),
             ]
             .map(|choice| localize(choice, korean));
             let card = |reply: &str| {
@@ -249,6 +307,15 @@ mod tests {
                 assert!(hint.contains(warning));
             }
             assert!(!card("login").1.contains(warning));
+            let (title, hint) = card("login:anthropic");
+            let login = if korean {
+                "Claude 로그인"
+            } else {
+                "Sign in to Claude"
+            };
+            assert_eq!(title, login);
+            assert!(hint.contains("Anthropic"));
+            assert!(!hint.contains(warning));
         }
     }
 }

@@ -243,7 +243,8 @@ try {
                 $Binary = Join-Path $target 'x86_64-pc-windows-msvc/release/cataly.exe'
                 foreach ($name in "$assetName-core", $assetName) {
                     $features = if ($name -eq $assetName) { @('--features', 'voice') } else { '--no-default-features' }
-                    & cargo build --locked --release $features --target x86_64-pc-windows-msvc --target-dir $target
+                    & cargo build --locked --release $features --target x86_64-pc-windows-msvc --target-dir $target `
+                        --config "target.x86_64-pc-windows-msvc.rustflags=['-Ctarget-feature=+crt-static']"
                     if ($LASTEXITCODE -ne 0) { throw "Signed Windows release build failed for $name." }
                     Copy-Item -LiteralPath $Binary -Destination (Join-Path $assets $name)
                 }
@@ -256,18 +257,6 @@ try {
             $extension = (Invoke-Cataly @('extension')).Out
             if ([string]::IsNullOrWhiteSpace($extension)) { throw 'Cataly produced no extension.' }
             [IO.File]::WriteAllText((Join-Path $assets $extensionName), $extension, $utf8)
-            $lines = foreach ($name in @($assetName, "$assetName-core", $extensionName)) {
-                $hash = (Get-FileHash -LiteralPath (Join-Path $assets $name) -Algorithm SHA256).Hash
-                "$($hash.ToLowerInvariant())  $name`n"
-            }
-            $sums = Join-Path $assets 'SHA256SUMS'
-            $signature = Join-Path $assets 'SHA256SUMS.sig'
-            $rawSignature = Join-Path $scratch 'sig.bin'
-            [IO.File]::WriteAllText($sums, ($lines -join ''), $utf8)
-            & $openssl pkeyutl -sign -rawin -inkey $pem -in $sums -out $rawSignature
-            if ($LASTEXITCODE -ne 0) { throw 'Could not sign SHA256SUMS.' }
-            $sig = [IO.File]::ReadAllBytes($rawSignature)
-            if ($sig.Length -ne 64) { throw 'Expected a 64-byte signature.' }
             $bootstrap = Join-Path $scratch 'install.ps1'
             $bootstrapText = [IO.File]::ReadAllText((Join-Path $root 'install.ps1'))
             $trustLine = [regex]::Matches($bootstrapText, '(?m)^\$ReleaseKey = ''[0-9a-f]{64}''(?=\r?$)')
@@ -280,6 +269,24 @@ try {
             $setupPrefix = Join-Path $scratch 'setup program'
             $setup = & (Join-Path $PSScriptRoot 'build-windows-setup.ps1') -Tag "v$Version" `
                 -OutputDirectory $scratch -FixtureBootstrap $bootstrap -FixtureAssets $assets -FixturePrefix $setupPrefix
+            & (Join-Path $PSScriptRoot 'check-windows-runtime.ps1') $setup @(
+                (Join-Path $assets $assetName), (Join-Path $assets "$assetName-core")
+            )
+            $setupName = 'cataly-windows-x64-setup.exe'
+            $manager = Join-Path $assets $setupName
+            Copy-Item -LiteralPath $setup -Destination $manager
+            $lines = foreach ($name in @($assetName, "$assetName-core", $extensionName, $setupName)) {
+                $hash = (Get-FileHash -LiteralPath (Join-Path $assets $name) -Algorithm SHA256).Hash
+                "$($hash.ToLowerInvariant())  $name`n"
+            }
+            $sums = Join-Path $assets 'SHA256SUMS'
+            $signature = Join-Path $assets 'SHA256SUMS.sig'
+            $rawSignature = Join-Path $scratch 'sig.bin'
+            [IO.File]::WriteAllText($sums, ($lines -join ''), $utf8)
+            & $openssl pkeyutl -sign -rawin -inkey $pem -in $sums -out $rawSignature
+            if ($LASTEXITCODE -ne 0) { throw 'Could not sign SHA256SUMS.' }
+            $sig = [IO.File]::ReadAllBytes($rawSignature)
+            if ($sig.Length -ne 64) { throw 'Expected a 64-byte signature.' }
             $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
             $missing = Invoke-Bootstrap 'bootstrap rejects a missing signature' $bootstrap $assets $program $testKey
             if ($missing.Code -eq 0 -or ($missing.Out + $missing.Err) -notmatch 'SHA256SUMS\.sig' -or
@@ -307,6 +314,20 @@ try {
             }
             $sig[0] = $sig[0] -bxor 1
             [IO.File]::WriteAllText($signature, [Convert]::ToHexString($sig).ToLowerInvariant(), $utf8)
+            # A registered launcher is executable code, not an optional decoration. Reject
+            # incomplete and modified copies before any PATH or desktop registration.
+            Remove-Item -LiteralPath $manager
+            foreach ($fault in @('missing', 'modified')) {
+                if ($fault -eq 'modified') { [IO.File]::WriteAllBytes($manager, [byte[]](1,2,3)) }
+                $argv = @('-NoProfile', '-NonInteractive', '-File', $bootstrap,
+                    '-From', $assets, '-NoPath', '-RegisterSetup')
+                $failure = Invoke-InstallerSmoke "$fault desktop installer" (Join-Path $PSHOME 'pwsh.exe') $argv 120000 $testKey
+                if ($failure.Code -eq 0 -or ($failure.Err + $failure.Out) -notmatch [regex]::Escape($setupName) -or
+                        (Test-Path -LiteralPath $installed)) {
+                    throw "Did not reject $fault desktop installer before activation: $($failure.Err)"
+                }
+            }
+            Copy-Item -LiteralPath $setup -Destination $manager -Force
             $refused = Invoke-Bootstrap 'OMP preparation refuses a session before activation' `
                 $bootstrap $assets $program $testKey -RestrictedSession
             if ($refused.Code -eq 0 -or $refused.Err -notmatch 'OMP preparation failed' -or

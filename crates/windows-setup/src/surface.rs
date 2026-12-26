@@ -73,31 +73,43 @@ fn text(
     dc: &win::HDC,
     value: &str,
     mut bounds: win::RECT,
-    size: i32,
+    mut size: i32,
     color: Color,
     format: co::DT,
 ) -> win::SysResult<()> {
     if value.is_empty() {
         return Ok(());
     }
-    let mut lf = win::LOGFONT::new_face(-px(size.abs()), tr("Segoe UI", "Malgun Gothic"));
-    lf.lfCharSet = if *super::KOREAN {
-        co::CHARSET::HANGUL
-    } else {
-        co::CHARSET::DEFAULT
-    };
-    if size < 0 {
-        lf.lfWeight = co::FW::BOLD;
+    loop {
+        let mut lf = win::LOGFONT::new_face(-px(size.abs()), tr("Segoe UI", "Malgun Gothic"));
+        lf.lfCharSet = if *super::KOREAN {
+            co::CHARSET::HANGUL
+        } else {
+            co::CHARSET::DEFAULT
+        };
+        if size < 0 {
+            lf.lfWeight = co::FW::BOLD;
+        }
+        let font = win::HFONT::CreateFontIndirect(&lf)?;
+        let _font = dc.SelectObject(&*font)?;
+        // GDI can wrap an explicit two-line hint onto a third line, especially with
+        // Korean fallback fonts. Measure with the selected font and actual DPI.
+        if size > 13 && format.has(co::DT::WORDBREAK) {
+            let mut needed = bounds;
+            dc.DrawText(value, &mut needed, format | co::DT::CALCRECT)?;
+            if needed.bottom > bounds.bottom || needed.right > bounds.right {
+                size -= 1;
+                continue;
+            }
+        }
+        let old_mode = dc.SetBkMode(co::BKMODE::TRANSPARENT)?;
+        let old_color = dc.SetTextColor(color)?;
+        let result = dc.DrawText(value, &mut bounds, format | co::DT::END_ELLIPSIS);
+        dc.SetTextColor(old_color)?;
+        dc.SetBkMode(old_mode)?;
+        result?;
+        return Ok(());
     }
-    let font = win::HFONT::CreateFontIndirect(&lf)?;
-    let _font = dc.SelectObject(&*font)?;
-    let old_mode = dc.SetBkMode(co::BKMODE::TRANSPARENT)?;
-    let old_color = dc.SetTextColor(color)?;
-    let result = dc.DrawText(value, &mut bounds, format | co::DT::END_ELLIPSIS);
-    dc.SetTextColor(old_color)?;
-    dc.SetBkMode(old_mode)?;
-    result?;
-    Ok(())
 }
 
 fn single() -> co::DT {
@@ -187,6 +199,15 @@ impl Label {
                 }
                 let mut name = bounds;
                 name.left += px(34);
+                if step < 3 {
+                    // The connector disappears with its step on maintenance screens.
+                    name.right -= px(53);
+                    let mut connector = bounds;
+                    connector.left = name.right;
+                    connector.top = px(17);
+                    connector.bottom = connector.top + px(1);
+                    fill(dc, connector, EDGE)?;
+                }
                 text(
                     dc,
                     title.trim_start_matches(['•', '✓', ' ']),
@@ -319,9 +340,6 @@ pub(super) fn brand(window: &gui::WindowMain) {
         for y in [68, super::FOOTER - 14] {
             fill(&dc, rect(0, y, WIDTH, 1), EDGE)?;
         }
-        for x in [300, 486] {
-            fill(&dc, rect(x, 34, 53, 1), EDGE)?;
-        }
         Ok(0)
     });
 }
@@ -353,20 +371,20 @@ fn draw_button(
             WHITE
         };
         panel(dc, bounds, bg, edge, 16)?;
-        let r = rect(16, 16, 18, 18);
+        let r = rect(16, 15, 18, 18);
         panel(dc, r, WHITE, if checked { ACCENT } else { MUTED }, 18)?;
         if checked {
-            panel(dc, rect(20, 20, 10, 10), ACCENT, ACCENT, 10)?;
+            panel(dc, rect(20, 19, 10, 10), ACCENT, ACCENT, 10)?;
         }
         let (heading, hint) = title.split_once('\n').unwrap_or((&title, ""));
         bounds.left += px(48);
         bounds.right -= px(12);
         let mut top = bounds;
         if !hint.is_empty() {
-            top.top += px(3);
-            top.bottom = px(25);
-            bounds.top += px(23);
-            bounds.bottom -= px(3);
+            top.top += px(2);
+            top.bottom = bounds.top.midpoint(bounds.bottom);
+            bounds.top = top.bottom;
+            bounds.bottom -= px(2);
             text(dc, hint, bounds, 14, MUTED, single())?;
         }
         text(
@@ -410,8 +428,8 @@ fn draw_button(
         let mut ring = draw.rc;
         ring.left += px(4);
         ring.right -= px(4);
-        ring.top += px(4);
-        ring.bottom -= px(4);
+        ring.top += px(3);
+        ring.bottom -= px(3);
         dc.DrawFocusRect(ring)?;
     }
     Ok(co::CDRF::SKIPDEFAULT)

@@ -34,6 +34,7 @@ impl Questions {
             "P" => return self.plain(text, offer).map(Some).ok_or(INVALID),
             "S" if self.models.is_empty() => {
                 let key = match text {
+                    "Claude sign-in code:" => return Ok(Some(Prompt::ClaudeCode)),
                     "Paste your Discord bot token:" | "Bot token (not shown):" => {
                         Credential::DiscordToken {
                             rejected: std::mem::replace(&mut self.asked_token, true),
@@ -72,8 +73,10 @@ impl Questions {
                 selected,
             });
         }
-        let saved = text.strip_prefix("Current chat: ");
-        if let Some(model) = saved.or_else(|| text.strip_prefix("OMP chat: ")) {
+        let accounts = text.strip_prefix("Chat accounts: ");
+        let chat = accounts.unwrap_or(text);
+        let saved = chat.strip_prefix("Current chat: ");
+        if let Some(model) = saved.or_else(|| chat.strip_prefix("OMP chat: ")) {
             let mut title = Title::Chat;
             let mut selected = Some(0);
             if !model.is_empty() {
@@ -89,18 +92,36 @@ impl Questions {
                 return None;
             } else if self.models.is_empty() {
                 title = Title::NoAccounts;
+                selected = accounts.is_none().then_some(0);
             } else {
                 selected = None;
             }
-            // The old CLI sends one representative model per provider, not a catalog.
-            for model in self.models.drain(..) {
-                let (provider, _) = model.split_once('/')?;
-                offer(Choice(
+            // M names one model per provider. Keep both browser sign-ins and their
+            // connected accounts on page one when the legacy CLI offers both.
+            let providers = self
+                .models
+                .iter()
+                .filter_map(|model| model.split_once('/').map(|(provider, _)| provider));
+            let first = |provider: &&str| {
+                accounts.is_none() || matches!(*provider, "openai-codex" | "anthropic")
+            };
+            let card = |provider: &str| {
+                Choice(
                     Label::Provider(provider.into()),
                     format!("provider:{provider}"),
-                ));
+                )
+            };
+            for provider in providers.clone().filter(first) {
+                offer(card(provider));
             }
             offer(Choice(Label::Login, "login".into()));
+            if accounts.is_some() {
+                offer(Choice(Label::LoginClaude, "login:anthropic".into()));
+                for provider in providers.filter(|provider| !first(provider)) {
+                    offer(card(provider));
+                }
+            }
+            self.models.clear();
             offer(Choice(Label::Manual, "manual".into()));
             if saved.is_none() {
                 offer(Choice(Label::PanelOnly, "skip".into()));
@@ -173,6 +194,7 @@ fn legacy_input(text: &str, mut add: impl FnMut(Label<String>, &str)) -> Option<
             skip: "skip".into(),
         },
         s if s.starts_with("Codex sign-in:") => Prompt::CodexSignIn(String::new()),
+        "Claude sign-in complete." => Prompt::ClaudeComplete("continue".into()),
         "Enter a chat model (provider/id) or leave blank to skip:" => {
             Prompt::Field(Field::ChatModel)
         }
@@ -211,21 +233,30 @@ pub(super) struct Link<'a> {
     pub(super) button: &'static str,
 }
 
+const DISCORD: &str = "https://discord.com/channels/";
+
+fn discord_id(value: &str) -> bool {
+    value.bytes().all(|byte| byte.is_ascii_digit()) && value.parse::<u64>().is_ok_and(|id| id > 0)
+}
+
+// A ready chat's IDs are independent of the final panel or home-channel URL.
+pub(super) fn chat_link(path: &str) -> Option<String> {
+    let (guild, home) = path.split_once('/')?;
+    (discord_id(guild) && discord_id(home)).then(|| format!("{DISCORD}{path}"))
+}
+
 impl Completion {
     pub(super) fn parse(kind: &str, text: &str) -> Option<Self> {
         if kind == "W" && !text.trim().is_empty() {
             return Some(Self::Unconfirmed(text.into()));
         }
-        let mut parts = text
-            .strip_prefix("https://discord.com/channels/")?
-            .split('/');
-        let id = |p: &str| !p.is_empty() && p.bytes().all(|byte| byte.is_ascii_digit());
-        if !id(parts.next()?) || !id(parts.next()?) {
+        let mut parts = text.strip_prefix(DISCORD)?.split('/');
+        if !discord_id(parts.next()?) || !discord_id(parts.next()?) {
             return None;
         }
         match (kind, parts.next()) {
             ("H", None) => Some(Self::Home(text.into())),
-            ("D", Some(message)) if id(message) && parts.next().is_none() => {
+            ("D", Some(message)) if discord_id(message) && parts.next().is_none() => {
                 Some(Self::Panel(text.into()))
             }
             _ => None,
@@ -362,6 +393,7 @@ mod tests {
             ("P", token),
             ("P", key),
             ("S", "Apply these changes? [Y/n]"),
+            ("M", "invalid"),
             ("M", "account/model\nstart"),
             ("P", "Current chat: a/b\tstart"),
             ("Q", "Apply these changes? [Y/n]"),
@@ -375,6 +407,54 @@ mod tests {
         ));
         assert!(typed.decode("S", token, |_| {}).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn claude_callback_stays_in_the_selected_protocol() -> Result<(), &'static str> {
+        let code = r#""ClaudeCode""#;
+        let complete = r#"{"ClaudeComplete":"continue"}"#;
+        let legacy = "Claude sign-in complete.";
+        for (start, prompt, end, ack) in [
+            ("S", "Claude sign-in code:", "P", legacy),
+            ("Q", code, "Q", complete),
+        ] {
+            let mut questions = Questions::default();
+            assert!(matches!(
+                questions.decode(start, prompt, |_| {})?,
+                Some(Prompt::ClaudeCode)
+            ));
+            assert!(matches!(
+                questions.decode(end, ack, |_| {})?,
+                Some(Prompt::ClaudeComplete(reply)) if reply == "continue"
+            ));
+        }
+        let mut questions = Questions::default();
+        questions.decode("Q", code, |_| {})?;
+        assert!(questions.decode("P", legacy, |_| {}).is_err());
+        assert!(
+            questions
+                .decode("Q", r#"{"ClaudeComplete":"continue\nstart"}"#, |_| {})
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn chat_opens_only_the_reported_discord_home_channel() {
+        assert_eq!(
+            chat_link("123/456").as_deref(),
+            Some("https://discord.com/channels/123/456")
+        );
+        for invalid in [
+            "0/1",
+            "123/4/5",
+            "123/456?redirect",
+            "https://example.org",
+            "1/+1",
+            "1/18446744073709551616",
+        ] {
+            assert!(chat_link(invalid).is_none());
+        }
     }
 
     #[test]

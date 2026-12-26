@@ -273,7 +273,7 @@ jobs:
         shell: powershell
         run: &parse-powershell |
           $ErrorActionPreference = 'Stop'
-          foreach ($file in @('install.ps1', 'scripts/build-windows-setup.ps1', 'scripts/windows-smoke.ps1')) {
+          foreach ($file in @('install.ps1', 'scripts/build-windows-setup.ps1', 'scripts/windows-smoke.ps1', 'scripts/check-windows-runtime.ps1')) {
             $tokens = $null
             $errors = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $file).Path, [ref]$tokens, [ref]$errors)
@@ -315,10 +315,12 @@ jobs:
         run: |
           n=$(wc -c < target/release/cataly | tr -d ' ')
           echo "release binary bytes with voice: $n"
-      - name: Report Windows voice binary size
+      - name: Windows full release runtime and size
         if: runner.os == 'Windows'
         shell: pwsh
-        run: Write-Output "release binary bytes with voice $((Get-Item target/release/cataly.exe).Length)"
+        run: |
+          Write-Output "release binary bytes with voice $((Get-Item target/release/cataly.exe).Length)"
+          ./scripts/windows-smoke.ps1 -Binary ./target/release/cataly.exe -Edition full
       - name: Release build (core)
         run: cargo build --locked --release --no-default-features
       - name: Binary size and idle memory
@@ -350,10 +352,10 @@ jobs:
           wait "$P"
           [ "$kb" -le "$MAX_IDLE_KB" ] || { echo "::error::the idle hub's memory grew past its limit"; exit 1; }
           [ -z "$anon" ] || [ "$anon" -le "$MAX_IDLE_ANON_KB" ] || { echo "::error::the idle hub's own data grew past its limit"; exit 1; }
-      - name: Windows release runtime
+      - name: Windows core release runtime
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./scripts/windows-smoke.ps1 -Binary ./target/release/cataly.exe
+        run: ./scripts/windows-smoke.ps1 -Binary ./target/release/cataly.exe -Edition core
       # Keep the normal size and RSS measurements above independent of the
       # throwaway key. The release gate checks this step's conclusion by name.
       - name: release smoke (darwin-arm64)

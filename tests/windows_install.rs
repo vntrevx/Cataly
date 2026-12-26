@@ -3,6 +3,8 @@
 #![cfg(windows)]
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
+#[path = "windows_install/maintenance.rs"]
+mod maintenance;
 #[path = "windows_install/omp.rs"]
 mod omp;
 #[path = "../src/cli/windows_onboarding/prompt.rs"]
@@ -275,6 +277,10 @@ fn setup_doctor_waits_for_consent_and_reloads_without_restarting() {
 #[derive(Clone, Copy)]
 enum WizardAction {
     StopAtInvite,
+    Login {
+        chatgpt_first: bool,
+        manual: bool,
+    },
     #[cfg(feature = "voice")]
     DownloadOmp,
     StartAtSignIn,
@@ -286,10 +292,24 @@ enum WizardAction {
 }
 
 impl WizardAction {
+    fn accounts(self) -> impl Iterator<Item = &'static str> {
+        let chatgpt_first = matches!(
+            self,
+            Self::Login {
+                chatgpt_first: true,
+                ..
+            }
+        );
+        chatgpt_first
+            .then_some("login")
+            .into_iter()
+            .chain(["login:anthropic", "provider:anthropic"])
+    }
+
     fn answers(self) -> (&'static str, &'static str, bool) {
         match self {
             Self::Apply(voice) => (voice, "", true),
-            Self::StopAtInvite => ("", "", false),
+            Self::StopAtInvite | Self::Login { .. } => ("", "", false),
             #[cfg(feature = "voice")]
             Self::DownloadOmp => ("Codex", "off", true),
             Self::StartAtSignIn => ("", "", true),
@@ -375,6 +395,7 @@ fn reply_to_prompt(
             }
         }
         Prompt::CodexSignIn(value) | Prompt::MessageContent(value) => value,
+        Prompt::ClaudeCode | Prompt::ClaudeComplete(_) => unreachable!("unexpected Claude sign-in"),
         Prompt::Field(Field::VoiceChannel) => "Lounge".into(),
         Prompt::Field(Field::DailyMinutes) => "12".into(),
         Prompt::Field(Field::DailySpending) => "0.75".into(),
@@ -415,6 +436,7 @@ fn run_wizard(hub: &TestHub, runtime: &Path, action: WizardAction) -> Vec<String
     let reader = std::thread::spawn(move || {
         let mut rechecked = false;
         let mut choices = Vec::new();
+        let mut accounts = action.accounts();
         for line in output.lines() {
             let line = line.unwrap();
             if stop_at_invite && line.starts_with("\x1eL https://discord.com/oauth2/") {
@@ -423,8 +445,19 @@ fn run_wizard(hub: &TestHub, runtime: &Path, action: WizardAction) -> Vec<String
             if let Some(choice) = option_record(&line) {
                 choices.push(choice);
             }
-            let reply = question(&line)
-                .map(|prompt| reply_to_prompt(prompt, action, tools, &mut choices, &mut rechecked));
+            let reply = question(&line).and_then(|prompt| {
+                if let WizardAction::Login { manual, .. } = action {
+                    omp::reply(prompt, manual, &mut accounts, &mut choices, &mut input)
+                } else {
+                    Some(reply_to_prompt(
+                        prompt,
+                        action,
+                        tools,
+                        &mut choices,
+                        &mut rechecked,
+                    ))
+                }
+            });
             if tx.send(line).is_err() {
                 break;
             }
@@ -475,16 +508,20 @@ fn run_wizard(hub: &TestHub, runtime: &Path, action: WizardAction) -> Vec<String
         "{status}: {stderr}\n{}",
         lines.join("\n")
     );
-    assert!(!stderr.contains(TEST_BOT_TOKEN));
-    assert!(lines.iter().all(|line| !line.contains(TEST_BOT_TOKEN)));
-    assert!(!stderr.contains(VOICE_KEY));
-    assert!(lines.iter().all(|line| !line.contains(VOICE_KEY)));
-    if stop_at_invite {
+    check_wizard_output(action, &lines, &stderr);
+    lines
+}
+
+fn check_wizard_output(action: WizardAction, lines: &[String], stderr: &str) {
+    for secret in [TEST_BOT_TOKEN, VOICE_KEY, "private-login"] {
+        assert!(!stderr.contains(secret));
+        assert!(lines.iter().all(|line| !line.contains(secret)));
+    }
+    if matches!(action, WizardAction::StopAtInvite) {
         assert!(stderr.contains("Discord setup was stopped."), "{stderr}");
-    } else if !apply {
+    } else if !matches!(action, WizardAction::Login { .. }) && !action.answers().2 {
         assert!(stderr.contains("Settings were not applied."), "{stderr}");
     }
-    lines
 }
 
 // Setup detaches the installed hub. Its lock is dropped before Windows unmaps
@@ -714,6 +751,11 @@ fn native_onboarding_saves_the_token_and_opens_the_panel_or_home() {
     );
     assert!(!hub.root.join("local/omp/omp.exe").exists());
     assert!(
+        !hub.root
+            .join("local/CatalyTools/omp-19.6.0/omp.exe")
+            .exists()
+    );
+    assert!(
         first
             .iter()
             .any(|line| matches!(question(line), Some(Prompt::Apply { .. })))
@@ -851,7 +893,9 @@ fn windows_setup_installs_only_omp_and_keeps_codex_manual() {
         "\x1eH "
     };
     assert!(first.iter().any(|s| s.starts_with(link)));
-    let omp = hub.root.join("local/omp/omp.exe");
+    let omp = hub.root.join("local/CatalyTools/omp-19.6.0/omp.exe");
+    assert!(omp.with_file_name("cataly-omp").is_file());
+    assert!(!hub.root.join("local/omp/omp.exe").exists());
     let codex = hub.root.join("local/Programs/OpenAI/Codex/bin/codex.exe");
     let stamp = || std::fs::metadata(&omp).unwrap().modified().unwrap();
     let original = stamp();
@@ -1110,18 +1154,7 @@ fn native_onboarding_finds_stock_omp_outside_path_and_answers_in_the_home_channe
         )),
         "{lines:?}"
     );
-    let saved: toml::Table = std::fs::read_to_string(hub.config_path())
-        .unwrap()
-        .parse()
-        .unwrap();
-    assert_eq!(Path::new(saved["omp"]["path"].as_str().unwrap()), exe);
-    assert_eq!(saved["cataly"]["model"].as_str(), Some("fake/primary"));
-    assert!(
-        saved
-            .get("work")
-            .and_then(|work| work.get("model"))
-            .is_none()
-    );
+    verify_selected_model(&hub, &exe);
     assert!(!lines.iter().any(|s| matches!(
         option_record(s),
         Some(Choice(Label::Model, model) | Choice(Label::DefaultChat(model), _))
@@ -1146,7 +1179,43 @@ fn native_onboarding_finds_stock_omp_outside_path_and_answers_in_the_home_channe
     );
     // A new OMP transcript may not exist on disk until its first turn.
     verify_chat_recovery(&hub, &runtime, wait);
+    verify_home_link(&hub, &runtime, HOME);
     stop_installed_hub(&hub);
+}
+
+fn verify_selected_model(hub: &TestHub, exe: &Path) {
+    let saved: toml::Table = std::fs::read_to_string(hub.config_path())
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_eq!(Path::new(saved["omp"]["path"].as_str().unwrap()), exe);
+    assert_eq!(saved["cataly"]["model"].as_str(), Some("fake/primary"));
+    assert!(
+        saved
+            .get("work")
+            .and_then(|work| work.get("model"))
+            .is_none()
+    );
+}
+
+fn verify_home_link(hub: &TestHub, runtime: &Path, channel: &str) {
+    let reopened = hub
+        .sandboxed(runtime)
+        .env("CATALY_RELEASE_KEY", key_hex())
+        .env("CATALY_SETUP_HOME_LINK", "1")
+        .env("PATH", "")
+        .args(["--internal-windows-onboarding", "--diagnose"])
+        .creation_flags(NO_WINDOW)
+        .output()
+        .unwrap();
+    assert!(reopened.status.success(), "{}", text(&reopened));
+    let home = format!("\x1eH {GUILD}/{channel}");
+    assert!(
+        String::from_utf8(reopened.stdout)
+            .unwrap()
+            .lines()
+            .any(|line| line == home)
+    );
 }
 
 fn verify_chat_recovery(hub: &TestHub, runtime: &Path, wait: Duration) {

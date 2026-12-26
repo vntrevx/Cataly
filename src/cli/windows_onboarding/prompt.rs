@@ -18,6 +18,7 @@ pub(crate) enum Label<T> {
     DefaultChat(T),
     Provider(T),
     Login,
+    LoginClaude,
     Manual,
     PanelOnly,
     Model,
@@ -70,6 +71,9 @@ pub(crate) enum Prompt<T> {
     },
     Field(Field),
     Secret(Credential),
+    // The browser callback can finish without a reply to the optional secret field.
+    ClaudeCode,
+    ClaudeComplete(T),
     Apply {
         yes: T,
         no: T,

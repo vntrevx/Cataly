@@ -20,15 +20,23 @@ use crate::sys::fs::{
     create_private_dir, open_checked_private, pin_workspace_dir, read_private, write_atomic,
 };
 use crate::sys::lock::{self, LockOutcome};
+use crate::sys::paths::Paths;
 use crate::sys::release::{self, BINARY_MAX, EXTENSION_MAX, TARGET};
 use crate::sys::tree::make_writable_and_remove;
+
+#[path = "windows_desktop.rs"]
+mod desktop;
+#[path = "windows_purge.rs"]
+mod purge;
+
+pub(crate) use desktop::register_setup;
 
 const ENTRIES: &str = "entrypoints.json";
 const NATIVE_ROOT: &str = "cataly-install";
 const NATIVE_MAGIC: &[u8] = b"Cataly Windows program folder v1\n";
 const RETIRING: &str = "uninstalling";
 const ENTRY_MAX: u64 = 64 * 1024;
-const PROGRAM_ENTRIES: [&str; 12] = [
+const PROGRAM_ENTRIES: [&str; 13] = [
     "bin",
     "versions",
     "records",
@@ -41,6 +49,7 @@ const PROGRAM_ENTRIES: [&str; 12] = [
     NATIVE_ROOT,
     RETIRING,
     windows_path::RECEIPT,
+    desktop::RECEIPT,
 ];
 
 #[derive(Deserialize, Serialize)]
@@ -286,7 +295,7 @@ pub(super) fn hash_if_present(path: &Path, cap: u64) -> Result<Option<String>, S
         .transpose()
 }
 
-fn hash_file(path: &Path, file: fs::File, cap: u64) -> Result<String, String> {
+fn hash_file(path: &Path, file: impl Read, cap: u64) -> Result<String, String> {
     let mut reader = file.take(cap + 1);
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     let mut buf = vec![0; 64 * 1024];
@@ -890,16 +899,13 @@ pub(crate) fn dispatch_windows_entrypoint() -> Option<ExitCode> {
     }))
 }
 
-/// Windows cannot remove an executable while it is mapped into an installed invocation (or
-/// its facade). Commit a durable tombstone under the install lock, then let a Windows inbox
-/// process retire the folder as soon as those images exit. It is safe to retry; a new install
-/// cannot proceed while the tombstone exists, and deletion targets a unique retired folder.
-pub(crate) fn remove_all(layout: &Layout) -> Result<(), String> {
+fn removal_entries(layout: &Layout, approve: &mut dyn FnMut(&[&str])) -> Result<Entries, String> {
     if !native_root(layout, false)? {
         return Err("no native installation was found".into());
     }
     current(layout)?;
     let e = entries(layout)?.ok_or("no native installation was found")?;
+    let records = layout.read_records();
     // A user-supplied prefix never authorizes recursive deletion of a folder holding
     // unrelated files. The receipt owns only these program entries and our atomic temporaries.
     for entry in fs::read_dir(&layout.root).map_err(|e| e.to_string())? {
@@ -908,20 +914,136 @@ pub(crate) fn remove_all(layout: &Layout) -> Result<(), String> {
         let name = name
             .to_str()
             .ok_or("the program folder has an unrelated entry")?;
-        if !PROGRAM_ENTRIES.contains(&name)
-            && !PROGRAM_ENTRIES
-                .iter()
-                .any(|prefix| atomic_temp(prefix, name))
-        {
-            return Err(format!(
-                "{} is not part of this installation; move it away before uninstalling",
-                entry.path().display()
-            ));
+        match name {
+            "bin" => desktop::check_bin(layout, approve)?,
+            "versions" | "records" | "staging" => {
+                check_program_dir(&entry.path(), name, &records, approve)?;
+            }
+            RETIRING => {
+                retirement_token(&entry.path())?;
+            }
+            _ if PROGRAM_ENTRIES.contains(&name)
+                || PROGRAM_ENTRIES
+                    .iter()
+                    .any(|prefix| atomic_temp(prefix, name)) =>
+            {
+                check_file(&entry.path())?;
+            }
+            _ => return Err(unrelated(&entry.path())),
         }
+        approve(&[name]);
     }
     if hash_if_present(&layout.command, BINARY_MAX)?.is_some_and(|hash| hash != e.launcher_sha256) {
         return Err(foreign(&layout.command));
     }
+    Ok(e)
+}
+
+fn unrelated(path: &Path) -> String {
+    format!(
+        "{} is not part of this installation; move it away before uninstalling",
+        path.display()
+    )
+}
+
+fn check_program_dir(
+    dir: &Path,
+    kind: &str,
+    records: &[Record],
+    approve: &mut dyn FnMut(&[&str]),
+) -> Result<(), String> {
+    check_private_dir(dir).map_err(|e| e.to_string())?;
+    let known = |name: &str| {
+        records
+            .iter()
+            .find(|r| r.version == name && r.target == TARGET)
+    };
+    for entry in fs::read_dir(dir).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let name = entry.file_name();
+        let name = name.to_str().ok_or_else(|| unrelated(&entry.path()))?;
+        match kind {
+            "versions" => {
+                let path = entry.path();
+                let record = known(name).ok_or_else(|| unrelated(&path))?;
+                let (_pin, _) = release_folder(&path)?;
+                for (leaf, want, cap) in record.files() {
+                    let file = path.join(leaf);
+                    if let Some(hash) = hash_if_present(&file, cap)? {
+                        if hash != want {
+                            return Err(unrelated(&file));
+                        }
+                        approve(&[kind, name, leaf]);
+                    }
+                }
+            }
+            "records" if name.strip_suffix(".json").and_then(known).is_some() => {}
+            // A switch back to Full can leave the prior Core digest beside its receipt.
+            "records" => {
+                let path = entry.path();
+                let record = name
+                    .strip_suffix(".core")
+                    .and_then(known)
+                    .ok_or_else(|| unrelated(&path))?;
+                let digest = read_private(&path, 64).map_err(|e| e.to_string())?;
+                if !digest.is_some_and(|d| {
+                    d.len() == 64
+                        && d.iter().all(u8::is_ascii_hexdigit)
+                        && (record.edition == "full" || d == record.binary_sha256.as_bytes())
+                }) {
+                    return Err(unrelated(&path));
+                }
+            }
+            // An interrupted stage can include incomplete files with no receipt. Don't
+            // recursively erase an unknown tree; signed install can clear stale staging.
+            _ => return Err(unrelated(&entry.path())),
+        }
+        approve(&[kind, name]);
+    }
+    Ok(())
+}
+
+fn retirement_token(marker: &Path) -> Result<Option<String>, String> {
+    let Some(bytes) = read_private(marker, 256).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
+    let token = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
+        return Err(format!("{} is not an uninstall receipt", marker.display()));
+    }
+    Ok(Some(token))
+}
+
+/// Under the install lock, before stopping a hub or disabling sign-in startup.
+pub(crate) fn preflight_remove(layout: &Layout, purge: Option<&Paths>) -> Result<(), String> {
+    removal_entries(layout, &mut |_| {})?;
+    if let Some(paths) = purge {
+        purge::check(layout, paths)?;
+    }
+    desktop::unregister(layout, false)
+}
+
+/// Windows cannot remove an executable while it is mapped into an installed invocation (or
+/// its facade). Commit a durable tombstone under the install lock, then let a Windows inbox
+/// process retire the folder as soon as those images exit. It is safe to retry; a new install
+/// cannot proceed while the tombstone exists, and deletion targets a unique retired folder.
+pub(crate) fn remove_all(
+    layout: &Layout,
+    purge: Option<&Paths>,
+    release_startup_locks: impl FnOnce(),
+) -> Result<(), String> {
+    // Only retire names checked under the install lock. An unrelated file may arrive
+    // while Windows waits for the mapped images to exit. '|' cannot occur in a Win32 name.
+    let mut approved = String::from(RETIRING);
+    let e = removal_entries(layout, &mut |parts| {
+        approved.push('|');
+        let mut separator = "";
+        for part in parts {
+            approved.push_str(separator);
+            approved.push_str(part);
+            separator = "\\";
+        }
+    })?;
     windows_path::remove_user_path(layout)?;
     if hash_if_present(&e.extension, EXTENSION_MAX)
         .ok()
@@ -936,17 +1058,21 @@ pub(crate) fn remove_all(layout: &Layout) -> Result<(), String> {
         .parent()
         .ok_or("the install has no parent folder")?;
     let marker = layout.root.join(RETIRING);
-    let token = match read_private(&marker, 256).map_err(|e| e.to_string())? {
-        Some(bytes) => String::from_utf8(bytes).map_err(|e| e.to_string())?,
-        None => format!("{}-{}", std::process::id(), crate::sys::unique_stem()),
-    };
-    if token.is_empty() || !token.bytes().all(|b| b.is_ascii_digit() || b == b'-') {
-        return Err(format!("{} is not an uninstall receipt", marker.display()));
-    }
+    let token = retirement_token(&marker)?
+        .unwrap_or_else(|| format!("{}-{}", std::process::id(), crate::sys::unique_stem()));
     let retired = parent.join(format!(".cataly-retired-{token}"));
     let system = PathBuf::from(winsafe::GetSystemDirectory().map_err(|e| e.to_string())?);
     let powershell = system.join(r"WindowsPowerShell\v1.0\powershell.exe");
     write_atomic(&marker, token.as_bytes()).map_err(|e| e.to_string())?;
+    if let Some(paths) = purge {
+        // Keep the state and startup locks through deletion. Once the tombstone
+        // excludes all new starts, unlink only the two guards and empty parents.
+        purge::remove(layout, paths)?;
+        release_startup_locks();
+        purge::finish(layout, paths)?;
+    }
+    desktop::unregister(layout, true)?;
+    let notify = std::env::var_os("CATALY_SETUP_REMOVAL").as_deref() == Some(OsStr::new("1"));
     Command::new(&powershell)
         .args([
             "-NoLogo",
@@ -965,6 +1091,8 @@ pub(crate) fn remove_all(layout: &Layout) -> Result<(), String> {
         .env("CATALY_RETIRE_ROOT", &layout.root)
         .env("CATALY_RETIRE_DEST", retired)
         .env("CATALY_RETIRE_TOKEN", token)
+        .env("CATALY_RETIRE_NAMES", approved)
+        .env("CATALY_NOTIFY_REMOVAL", if notify { "1" } else { "0" })
         .current_dir(parent)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -975,27 +1103,76 @@ pub(crate) fn remove_all(layout: &Layout) -> Result<(), String> {
         .map_err(|e| format!("could not start Windows cleanup: {e}; retry `cataly uninstall`"))
 }
 
+// A directory rename may succeed even when one of its files is locked. Don't strand a
+// partly deleted tree there: probe the images (including Setup) and the install lock first.
+// On timeout, the original layout and its tombstone remain available for a retry.
 const RETIRE_SCRIPT: &str = r"
-$root = $env:CATALY_RETIRE_ROOT
-$dest = $env:CATALY_RETIRE_DEST
-$marker = [IO.Path]::Combine($root, 'uninstalling')
-$moved = $false
-for ($i = 0; $i -lt 80; $i++) {
-    try {
-        if (-not $moved) {
-            if ([IO.File]::ReadAllText($marker) -cne $env:CATALY_RETIRE_TOKEN) { exit 0 }
-            [IO.Directory]::Move($root, $dest)
-            $moved = $true
+$ErrorActionPreference = 'Stop'
+function Assert-Unlocked([string] $folder) {
+    foreach ($path in [IO.Directory]::EnumerateFileSystemEntries($folder)) {
+        $relative = $path.Substring($root.Length + 1)
+        if (-not $allowed.Contains($relative)) { throw 'Unexpected program entry' }
+        $attributes = [IO.File]::GetAttributes($path)
+        if ($attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected link' }
+        if ($attributes -band [IO.FileAttributes]::Directory) {
+            Assert-Unlocked $path
+        } else {
+            [IO.File]::Open($path, 'Open', 'ReadWrite', 'None').Dispose()
         }
-        [IO.Directory]::Delete($dest, $true)
-        exit 0
-    } catch [IO.IOException] {
-        [Threading.Thread]::Sleep(250)
-    } catch [UnauthorizedAccessException] {
-        [Threading.Thread]::Sleep(250)
+        $entries.Add($relative)
     }
 }
-exit 1
+function Remove-Program {
+    $root = $env:CATALY_RETIRE_ROOT.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+    $allowed = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $allowed.UnionWith($env:CATALY_RETIRE_NAMES.Split('|'))
+    $entries = [Collections.Generic.List[string]]::new()
+    $dest = $env:CATALY_RETIRE_DEST
+    $marker = [IO.Path]::Combine($root, 'uninstalling')
+    $moved = $false
+    for ($i = 0; $i -lt 80; $i++) {
+        try {
+            if (-not $moved) {
+                if ([IO.File]::GetAttributes($root) -band [IO.FileAttributes]::ReparsePoint) { return $false }
+                if ([IO.File]::ReadAllText($marker) -cne $env:CATALY_RETIRE_TOKEN) { return $false }
+                $entries.Clear()
+                Assert-Unlocked $root
+                if ([IO.File]::ReadAllText($marker) -cne $env:CATALY_RETIRE_TOKEN) { return $false }
+                [IO.Directory]::Move($root, $dest)
+                $moved = $true
+            }
+            # Children precede parents. Do not recursively sweep up a later arrival.
+            foreach ($relative in $entries) {
+                $path = [IO.Path]::Combine($dest, $relative)
+                if ([IO.Directory]::Exists($path)) { [IO.Directory]::Delete($path) }
+                else { [IO.File]::Delete($path) }
+            }
+            [IO.Directory]::Delete($dest)
+            return $true
+        } catch [IO.IOException] {
+            [Threading.Thread]::Sleep(250)
+        } catch [UnauthorizedAccessException] {
+            [Threading.Thread]::Sleep(250)
+        }
+    }
+    return $false
+}
+$ok = $false
+try { $ok = Remove-Program } catch { $ok = $false }
+if ($env:CATALY_NOTIFY_REMOVAL -eq '1') {
+    $ko = [Globalization.CultureInfo]::CurrentCulture.TwoLetterISOLanguageName -eq 'ko'
+    if ($ok) {
+        $message = if ($ko) { 'Cataly를 제거했어요.' } else { 'Cataly has been uninstalled.' }
+        $icon = 64
+    } else {
+        $message = if ($ko) { '제거가 끝나지 않았어요. 다른 Cataly 창을 닫고 다운로드한 설치 파일을 다시 열어 제거를 마치세요.' }
+                   else { 'Removal did not finish. Close other Cataly windows and reopen the downloaded Setup to finish removal.' }
+        $icon = 48
+    }
+    $shell = [Activator]::CreateInstance([type]::GetTypeFromProgID('WScript.Shell'))
+    [void]$shell.Popup($message, 60, 'Cataly', $icon)
+}
+if (-not $ok) { exit 1 }
 ";
 
 #[cfg(test)]
@@ -1004,13 +1181,79 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        BINARY, EXTENSION, Layout, Record, TARGET, claim_native_root, current, fs, switch,
-        sync_runtime, write_atomic,
+        BINARY, EXTENSION, Layout, Record, TARGET, check_program_dir, claim_native_root, current,
+        fs, switch, sync_runtime, write_atomic,
     };
     use crate::sys::fs::ensure_private_dir;
     use crate::sys::fs::tests::scratch;
     use crate::sys::install::{Staged, clear_staging, fresh_staging, settle_records};
     use crate::sys::release::{self, Sums, sha256};
+
+    #[test]
+    fn cleanup_rejects_late_arrivals_and_a_replaced_tombstone_before_moving_anything() {
+        let dir = scratch("late-uninstall");
+        let root = dir.join("Cataly");
+        let retired = dir.join("retired");
+        let marker = root.join("uninstalling");
+        let exe = root.join("bin/cataly.exe");
+        let note = root.join("bin/notes.txt");
+        ensure_private_dir(exe.parent().unwrap()).unwrap();
+        write_atomic(&exe, b"program").unwrap();
+        write_atomic(&marker, b"1-2").unwrap();
+        write_atomic(&note, b"keep").unwrap();
+        let cleanup = || {
+            let system = std::path::PathBuf::from(winsafe::GetSystemDirectory().unwrap());
+            std::process::Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"))
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    super::RETIRE_SCRIPT,
+                ])
+                .env("CATALY_RETIRE_ROOT", &root)
+                .env("CATALY_RETIRE_DEST", &retired)
+                .env("CATALY_RETIRE_NAMES", r"uninstalling|bin|bin\cataly.exe")
+                .env("CATALY_RETIRE_TOKEN", "1-2")
+                .env("CATALY_NOTIFY_REMOVAL", "0")
+                .status()
+                .unwrap()
+        };
+        assert!(!cleanup().success());
+        assert_eq!(fs::read(&note).unwrap(), b"keep");
+        assert!(exe.exists() && !retired.exists());
+        fs::remove_file(note).unwrap();
+        write_atomic(&marker, b"3-4").unwrap();
+        assert!(!cleanup().success());
+        assert!(exe.exists() && !retired.exists());
+        write_atomic(&marker, b"1-2").unwrap();
+        assert!(cleanup().success());
+        assert!(!root.exists() && !retired.exists());
+    }
+
+    #[test]
+    fn removal_does_not_claim_an_unrecorded_folder_even_if_the_names_match() {
+        let dir = scratch("windows-unknown-version");
+        let versions = dir.join("versions");
+        let misplaced = versions.join("1.0.0");
+        ensure_private_dir(&misplaced).unwrap();
+        let exe = misplaced.join(BINARY);
+        write_atomic(&exe, b"another program").unwrap();
+        let error = check_program_dir(&versions, "versions", &[], &mut |_| {}).unwrap_err();
+        assert!(error.contains("1.0.0"), "{error}");
+        assert_eq!(fs::read(&exe).unwrap(), b"another program");
+    }
+
+    #[test]
+    fn removal_accepts_core_receipts_but_not_unrelated_markers() {
+        let dir = scratch("windows-core-removal");
+        let layout = two_releases(&dir);
+        switch(&layout, "2.0.0").unwrap();
+        super::preflight_remove(&layout, None).unwrap();
+        let marker = layout.records().join("1.0.0.core");
+        write_atomic(&marker, b"personal notes").unwrap();
+        assert!(super::preflight_remove(&layout, None).is_err());
+        assert_eq!(fs::read(marker).unwrap(), b"personal notes");
+    }
 
     const FULL: &[u8] = b"binary 2.0.0";
 

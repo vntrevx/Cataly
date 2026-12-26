@@ -17,14 +17,17 @@ Release targets are linux-x64, linux-arm64, darwin-arm64 and windows-x64. There 
 no bundled script runtime and no dependency cache: OMP is installed and
 updated by the owner with OMP's own tools.
 
-On Windows the native setup wizard embeds `install.ps1`, which also works on its own for scripts.
-It verifies the same signed manifest before invoking `cataly.exe install`; the default adds
-the installed command directory to the user PATH. The installer switches a write-through `current` record instead of using
+On Windows the per-user setup wizard embeds `install.ps1`, which also works on its own for scripts.
+It verifies the signed release and adds the installed command directory to the user PATH by default.
+GUI installs also provide a verified Start menu entry for setup and maintenance, and removal
+through Installed apps. The installer switches a write-through `current` record instead of using
 symlinks and reconciles the private bridge file on recovery. The optional user sign-in entry
-starts the hub but does not supervise it.
+starts and supervises the hub.
 
-Installing never starts anything. It does not start the daemon, write configuration, enable a service, touch OMP's
-configuration or executable, or contact a messenger. Configuration writing belongs to the setup capability in the
+File installation alone never starts the daemon or connects an account. Windows Setup can
+prepare a verified stock OMP if requested without replacing an existing copy. In a separate
+connection step the owner can sign in to ChatGPT and Claude through OMP, select a model and
+approve configuration and startup. Configuration writing belongs to the setup capability in the
 coordination area (COORD-51); session start and health belong to the session-host area (HOST-03, HOST-35); the
 extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 
@@ -226,7 +229,12 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 34. Outcomes are distinct exit statuses: done; held (nothing changed, reason given); switched back (the system is as
     before); needs attention (state differs from both before and after). Messages never contain secrets.
 35. Uninstall removes the command link, the extension link and the program folder, and stops a user service it
-    created. It never touches configuration, state, sessions or OMP. It is held while the daemon runs.
+    created. It preserves configuration, state, sessions and OMP by default. It is held while the
+    daemon runs, unless the Windows owner explicitly requests an orderly stop with removal. Busy
+    work is not interrupted. Control Panel and Installed apps open the same per-user confirmation.
+    Delete local data and the installer's own private OMP copy only on a separate, explicit request.
+    Refuse redirected or nonstandard data roots. Never remove shared OMP logins. Reinstallation
+    detects saved settings and checks them before offering to start again.
 
 ### E. Update notice (IR-21, IR-22)
 

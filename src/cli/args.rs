@@ -140,9 +140,17 @@ pub(crate) const COMMANDS: [Spec; 45] = [
     Spec {
         path: &["uninstall"],
         args: &[],
-        flags: &[],
+        flags: if cfg!(windows) {
+            &["--stop", "--purge"]
+        } else {
+            &[]
+        },
         values: &["--prefix"],
-        summary: "remove the program folder and both links; config and state are kept",
+        summary: if cfg!(windows) {
+            "remove Cataly; --stop asks this installation to shut down safely (no --prefix); --stop --purge also deletes default local settings, secrets and history permanently"
+        } else {
+            "remove the program folder and both links; config and state are kept"
+        },
     },
     Spec {
         path: &["service", "enable"],
@@ -546,6 +554,14 @@ fn invocation(words: Vec<String>) -> Result<Invocation, String> {
             return Err(error);
         }
     }
+    #[cfg(windows)]
+    if parsed.flag("--stop") && parsed.value("--prefix").is_some() {
+        return Err("run uninstall --stop from the installed command, without --prefix".into());
+    }
+    #[cfg(windows)]
+    if parsed.flag("--purge") && !parsed.flag("--stop") {
+        return Err("uninstall --purge requires --stop on the installed Windows command".into());
+    }
     Ok(Invocation::Run(parsed))
 }
 
@@ -663,6 +679,21 @@ mod tests {
             (&["job", "run", ""][..], "empty name refused"),
             (&["job", "run", "a", "b"][..], "unexpected argument 'b'"),
             (&["status", "--verbose"][..], "unknown flag --verbose"),
+            (&["uninstall", "--force"][..], "unknown flag --force"),
+            #[cfg(windows)]
+            (&["uninstall", "--purge"][..], "requires --stop"),
+            #[cfg(windows)]
+            (
+                &["uninstall", "--stop", "--purge", "--prefix", "other"][..],
+                "without --prefix",
+            ),
+            #[cfg(unix)]
+            (&["uninstall", "--stop"][..], "unknown flag --stop"),
+            #[cfg(windows)]
+            (
+                &["uninstall", "--stop", "--prefix", "other"][..],
+                "without --prefix",
+            ),
             (&["launch"][..], "unknown command 'launch'"),
             (&["events", "--limit", " "][..], "non-empty value"),
             (

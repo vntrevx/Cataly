@@ -323,6 +323,12 @@ fn inspect_client(paths: &Paths, progress: bool, client: Option<Client>) -> Chec
     if !missing && !stale {
         check_chat_dependencies(&cfg, &hub, &mut client)?;
         if chat != Chat::Off {
+            // Send only typed IDs from the applied configuration, never a supplied URL.
+            if std::env::var_os("CATALY_SETUP_HOME_LINK").is_some()
+                && let (Some(guild), Some(home)) = (cfg.discord.guild, cfg.discord.home())
+            {
+                frame('H', &format!("{guild}/{home}")).map_err(|_| "failed")?;
+            }
             return Ok(Finding::Ready);
         }
         if hub.resumed.is_none() {

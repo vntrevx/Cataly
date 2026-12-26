@@ -234,41 +234,15 @@ pub(crate) async fn disable_after_stop(
     {
         return Ok(None);
     }
-    let guard = service_lock()?;
-    let Some(startup) = read(layout)? else {
+    let guard = StartupGuard::acquire(layout)?;
+    let Some(startup) = &guard.startup else {
         return Ok(None);
     };
-    if startup.command != registration(layout)? {
-        return Err("the Windows sign-in entry names a different installation".into());
-    }
     stop.await?;
-    match HKEY::CURRENT_USER.RegOpenKeyEx(
-        Some(RUN_KEY),
-        co::REG_OPTION::default(),
-        co::KEY::QUERY_VALUE | co::KEY::SET_VALUE,
-    ) {
-        Ok(key) => {
-            if let Some(value) = current(&key)? {
-                if !owned(&value, &startup) {
-                    return Err(format!(
-                        "HKCU\\{RUN_KEY}\\{VALUE} was replaced; it was not removed"
-                    ));
-                }
-                key.RegDeleteValue(Some(VALUE)).map_err(key_error)?;
-            }
-        }
-        Err(co::ERROR::FILE_NOT_FOUND) => {}
-        Err(e) => return Err(key_error(e)),
-    }
-    let path = layout.service_marker();
-    match std::fs::remove_file(&path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    }
+    guard.disable()?;
     // A pending retry may be waiting for this same lock. Let it observe the revocation
     // and release its mapped image before an uninstall hands control to npm or Bun.
-    drop(guard);
+    drop(guard.lock);
     if let Some(monitor) = instance(&startup.activation)?
         && monitor
             .WaitForSingleObject(Some(7_000))
@@ -277,7 +251,85 @@ pub(crate) async fn disable_after_stop(
     {
         return Err("startup was disabled but the Windows supervisor is still exiting".into());
     }
-    Ok(Some(path))
+    Ok(Some(layout.service_marker()))
+}
+
+/// Hold sign-in launch, recovery and registration out until native removal has published
+/// its tombstone. Even an installation without a marker could be enabled concurrently.
+pub(crate) struct StartupGuard<'a> {
+    lock: HubLock,
+    layout: &'a Layout,
+    startup: Option<Startup>,
+}
+
+impl<'a> StartupGuard<'a> {
+    fn acquire(layout: &'a Layout) -> Result<Self, String> {
+        let lock = service_lock()?;
+        let startup = read(layout)?;
+        if let Some(entry) = &startup
+            && entry.command != registration(layout)?
+        {
+            return Err("the Windows sign-in entry names a different installation".into());
+        }
+        Ok(Self {
+            lock,
+            layout,
+            startup,
+        })
+    }
+
+    pub(crate) fn for_removal(layout: &'a Layout, paths: &Paths) -> Result<Self, String> {
+        let guard = Self::acquire(layout)?;
+        if let Some(startup) = &guard.startup {
+            let registered = hub_paths(startup)?;
+            if registered.state_dir != paths.state_dir
+                || registered.config_file != paths.config_file
+                || registered.socket != paths.socket
+            {
+                return Err("Windows sign-in uses different Cataly settings or state".into());
+            }
+            // Refuse a replaced value before stopping anything. Recheck at deletion too.
+            sign_in_entry(startup, false)?;
+        }
+        Ok(guard)
+    }
+
+    pub(crate) fn disable(&self) -> Result<(), String> {
+        if let Some(startup) = &self.startup {
+            sign_in_entry(startup, true)?;
+            let path = self.layout.service_marker();
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn sign_in_entry(startup: &Startup, remove: bool) -> Result<(), String> {
+    match HKEY::CURRENT_USER.RegOpenKeyEx(
+        Some(RUN_KEY),
+        co::REG_OPTION::default(),
+        co::KEY::QUERY_VALUE | co::KEY::SET_VALUE,
+    ) {
+        Ok(key) => {
+            if let Some(value) = current(&key)? {
+                if !owned(&value, startup) {
+                    return Err(format!(
+                        "HKCU\\{RUN_KEY}\\{VALUE} was replaced; it was not removed"
+                    ));
+                }
+                if remove {
+                    key.RegDeleteValue(Some(VALUE)).map_err(key_error)?;
+                }
+            }
+        }
+        Err(co::ERROR::FILE_NOT_FOUND) => {}
+        Err(e) => return Err(key_error(e)),
+    }
+    Ok(())
 }
 
 /// Confirms, changing nothing, that the supervisor which restarts a failed hub has ended. One the
@@ -412,6 +464,10 @@ fn spawn(binary: &Path, arg: &str, env: BTreeMap<String, String>) -> Result<Chil
 }
 
 fn hub_lock(startup: &Startup) -> Result<PathBuf, String> {
+    hub_paths(startup).map(|paths| paths.lock_file())
+}
+
+fn hub_paths(startup: &Startup) -> Result<Paths, String> {
     Paths::resolve(
         |name| {
             if name == "LOCALAPPDATA" {
@@ -425,7 +481,6 @@ fn hub_lock(startup: &Startup) -> Result<PathBuf, String> {
         },
         0,
     )
-    .map(|paths| paths.lock_file())
     .map_err(|e| e.to_string())
 }
 
@@ -464,6 +519,20 @@ fn instance(identity: &str) -> Result<Option<CloseHandleGuard<HPROCESS>>, String
     Ok(process(pid)?.and_then(|(handle, actual)| (actual == identity).then_some(handle)))
 }
 
+/// A hub on this user's pipe can belong to another installation, even at the same version.
+pub(crate) fn hub_identity(pid: u32, binary: &Path) -> Result<String, String> {
+    let (handle, id) = process(pid)?.ok_or("the hub exited before it could be identified")?;
+    let image = handle
+        .QueryFullProcessImageName(co::PROCESS_NAME::WIN32)
+        .map_err(|e| e.to_string())?;
+    if std::fs::canonicalize(image).map_err(|e| e.to_string())?
+        != binary.canonicalize().map_err(|e| e.to_string())?
+    {
+        return Err("the running hub is not the active installation".into());
+    }
+    Ok(id)
+}
+
 /// Caller holds the service lock. A duplicate start must not invalidate the live monitor.
 fn activate(layout: &Layout, mut startup: Startup, adopt: Option<u32>) -> Result<(), String> {
     let live = running(&hub_lock(&startup)?)?;
@@ -476,16 +545,7 @@ fn activate(layout: &Layout, mut startup: Startup, adopt: Option<u32>) -> Result
     let binary = verified_binary(layout)?;
     let mut env = environment(&startup);
     if let Some(pid) = adopt {
-        let (handle, id) = process(pid)?.ok_or("the hub exited before supervision started")?;
-        let image = handle
-            .QueryFullProcessImageName(co::PROCESS_NAME::WIN32)
-            .map_err(|e| e.to_string())?;
-        if std::fs::canonicalize(image).map_err(|e| e.to_string())?
-            != binary.canonicalize().map_err(|e| e.to_string())?
-        {
-            return Err("the running hub is not the active installation".into());
-        }
-        env.insert(ADOPT.into(), id);
+        env.insert(ADOPT.into(), hub_identity(pid, &binary)?);
     }
     // The child needs this lock to read its own activation. Failure to publish leaves
     // it with no authority to run a hub.

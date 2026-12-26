@@ -4,13 +4,12 @@
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-#[cfg(any(feature = "ops", feature = "voice"))]
 use std::time::Duration;
 
 use super::args::{Invocation, parse};
 use super::client::Client;
 use super::install::{block_on, register_onboarding_startup, start_onboarding_hub};
-use super::setup::prompt::{Choice, Label, Title};
+use super::setup::prompt::{Choice, Label, Prompt, Title};
 use super::{Failure, exit, out, owner_only, setup};
 use crate::config;
 #[cfg(any(feature = "ops", feature = "voice"))]
@@ -19,6 +18,7 @@ use crate::jobs::owner::health::token_path;
 use crate::sys::paths::Paths;
 
 mod doctor;
+mod owned_omp;
 pub(super) mod prerequisite;
 
 pub(super) fn entry(mut args: impl Iterator<Item = OsString>) -> ExitCode {
@@ -45,6 +45,10 @@ pub(super) fn entry(mut args: impl Iterator<Item = OsString>) -> ExitCode {
         Some(flag) if flag == OsStr::new("--prepare-omp") => {
             prerequisite::prepare(prefix.as_deref())
         }
+        Some(flag) if flag == OsStr::new("--register-setup") => register_setup(false),
+        Some(flag) if flag == OsStr::new("--register-setup-with-path-repair") => {
+            register_setup(true)
+        }
         Some(flag) if flag == OsStr::new("--diagnose") => doctor::run(false),
         Some(flag) if flag == OsStr::new("--recover") => doctor::run(true),
         _ => return ExitCode::from(exit::USAGE),
@@ -61,6 +65,12 @@ pub(super) fn entry(mut args: impl Iterator<Item = OsString>) -> ExitCode {
             ExitCode::from(code)
         }
     }
+}
+
+fn register_setup(repair_path: bool) -> Result<(), Failure> {
+    let paths = Paths::from_env().map_err(|err| Failure::Refused(err.to_string()))?;
+    owner_only(&paths)?;
+    crate::sys::install::register_setup(repair_path).map_err(Failure::Refused)
 }
 
 fn frame(kind: char, text: &str) -> Result<(), Failure> {
@@ -147,11 +157,10 @@ fn omp_problem(version: Option<crate::omp::Version>) -> Option<String> {
 const OMP_DIGEST: &str = "691bdc9e554988fdaa74b6337c2f3d7873742452505c7c18a799e71667b3f4a3";
 const OMP_SIZE: u64 = 330_727_168;
 
-fn omp_location_free(local: &Path) -> bool {
-    std::fs::symlink_metadata(local).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-        && local.parent().is_some_and(|dir| {
-            !dir.try_exists().unwrap_or(true) || crate::sys::fs::check_private_dir(dir).is_ok()
-        })
+pub(super) fn remove_owned_omp() -> Result<(), String> {
+    let tools = local_program("CatalyTools").map_err(|_| "Cannot locate Cataly’s tools.")?;
+    owned_omp::remove(&tools, OMP_DIGEST, OMP_SIZE)
+        .map_err(|err| format!("Cannot remove Cataly’s OMP download: {err}"))
 }
 
 pub(super) fn prepare_omp(
@@ -168,7 +177,7 @@ fn select_omp(
     resolved: Option<PathBuf>,
 ) -> Result<Option<PathBuf>, Failure> {
     // The running installer and hub do not inherit a recent user PATH change.
-    let (local, managed) = prerequisite::locations()?;
+    let local = local_program(r"omp\omp.exe")?;
     let configured = resolved.is_some();
     let candidate = if let Some(path) = resolved {
         Some(path)
@@ -206,35 +215,43 @@ fn select_omp(
         "No usable OMP was found.".to_owned()
     };
 
-    // Setup may have installed a private copy before the owner cancelled the config change.
-    // Do not run a file discovered here merely because its name looks right.
-    if candidate.as_ref() != Some(&managed) && managed.is_file() && mode.check(&managed)?.is_none()
-    {
+    // Preflight cannot change the config. Rediscover its download (or a repair) and let
+    // Apply save the absolute path. The version probe authenticates every managed copy.
+    let tools = local_program("CatalyTools")?;
+    let managed = tools.join(owned_omp::FOLDER).join("omp.exe");
+    let copies = owned_omp::copies(&tools).map_err(|err| Failure::Refused(err.to_string()))?;
+    for path in copies {
+        if candidate.as_ref() == Some(&path) || !path.is_file() || mode.check(&path)?.is_some() {
+            continue;
+        }
+        if candidate.is_none()
+            && (setting.eq_ignore_ascii_case("omp") || Path::new(setting) == path)
+        {
+            return Ok(Some(path));
+        }
         let question =
             format!("Use local OMP? {problem} Use Cataly’s verified OMP 19.6.0 instead?");
-        return Ok(mode.approve(Title::LocalOmp, &question)?.then_some(managed));
+        return Ok(mode.approve(Title::LocalOmp, &question)?.then_some(path));
     }
-    if candidate.is_none() && omp_location_free(&local) {
+    let free = owned_omp::available(&managed);
+    if candidate.is_none() && free {
         return install_omp(
             mode,
-            "Install OMP? Chat requires OMP. Download and verify OMP 19.6.0 for this Windows account (331 MB)?",
-            local,
+            "Install OMP? Chat requires OMP. Download and verify OMP 19.6.0 for Cataly (331 MB)?",
+            managed,
         );
     }
-    let destination = if omp_location_free(&managed) {
+    let destination = if free {
         managed
-    } else if matches!(mode, OmpSetup::Prepare { .. }) {
-        // A unique repair path would be orphaned until the wizard can save it.
-        return Err(Failure::Refused(
-            "No compatible OMP was found. Repair OMP in connection setup to preserve existing files."
-                .into(),
-        ));
     } else {
-        // Preserve even a damaged copy. Setup saves the new absolute path on Apply.
-        local_program(&format!(
-            r"CatalyTools\omp-{}\omp.exe",
-            crate::sys::unique_stem()
-        ))?
+        // Preserve even a damaged copy and its receipt.
+        tools
+            .join(format!(
+                "{}-{}",
+                owned_omp::FOLDER,
+                crate::sys::unique_stem()
+            ))
+            .join("omp.exe")
     };
     install_omp(
         mode,
@@ -275,15 +292,63 @@ fn setup_rejects_unreadable_and_old_omp_but_accepts_the_hub_minimum() {
     assert_eq!(omp_problem(Some(Version(19, 7, 0))), None);
 }
 
-pub(super) fn login_chat(input: &setup::Terminal, omp: &Path) -> Result<Vec<String>, Failure> {
-    out::line("Finish signing in to ChatGPT for chat in your browser. Keep Setup open.");
-    wait_for(input, super::windows_chat::sign_in(omp))?;
-    Ok(block_on(crate::omp::usage::chat_models(omp)))
+async fn claude_code(input: &setup::Terminal) -> Result<String, String> {
+    let mut answer = input.wizard_answer().await.ok_or("Setup was stopped.")?;
+    let prefix = "code:";
+    if !answer.strip_prefix(prefix).is_some_and(|code| {
+        !code.trim().is_empty() && code.len() <= 4096 && !code.chars().any(char::is_control)
+    }) {
+        return Err("Claude sign-in needs the code or redirect URL from your browser.".into());
+    }
+    answer.drain(..prefix.len());
+    Ok(answer)
+}
+
+/// The callback may finish while a pasted code is in flight. Close the secret field and
+/// consume any racing code before the next prompt can interpret it as a model or token.
+async fn finish_claude(input: &setup::Terminal) -> Result<(), String> {
+    const CONTINUE: &str = "continue";
+    out::wizard_record('Q', &Prompt::ClaudeComplete(CONTINUE)).map_err(|_| "Setup was stopped.")?;
+    let ack = tokio::time::timeout(Duration::from_secs(15), async {
+        let answer = input.wizard_answer().await?;
+        if answer.starts_with("code:") {
+            input.wizard_answer().await
+        } else {
+            Some(answer)
+        }
+    })
+    .await;
+    if !matches!(ack, Ok(Some(answer)) if answer == CONTINUE) {
+        return Err("Setup lost the Claude sign-in window. Choose Retry.".into());
+    }
+    Ok(())
+}
+
+pub(super) fn login_chat(
+    input: &setup::Terminal,
+    omp: &Path,
+    account: setup::ChatAccount,
+) -> Result<Vec<String>, Failure> {
+    out::line(&format!(
+        "Finish signing in to {} for chat in your browser. Keep Setup open.",
+        account.name()
+    ));
+    wait_for(input, async {
+        if account == setup::ChatAccount::Claude {
+            out::wizard_record('Q', &Prompt::<&str>::ClaudeCode)
+                .map_err(|_| "Setup was stopped.")?;
+        }
+        super::windows_chat::sign_in(omp, account, claude_code(input)).await?;
+        if account == setup::ChatAccount::Claude {
+            finish_claude(input).await?;
+        }
+        out::line("Checking available chat models…");
+        Ok(crate::omp::usage::chat_models(omp).await)
+    })
 }
 
 #[cfg(feature = "voice")]
 pub(super) fn prepare_codex(input: &setup::Terminal) -> Result<bool, Failure> {
-    use super::setup::prompt::Prompt;
     use crate::host::voice;
 
     out::line("Checking Codex CLI and ChatGPT voice sign-in…");

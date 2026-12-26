@@ -595,16 +595,18 @@ pub(crate) fn fresh_staging(layout: &Layout, tag: &str) -> Result<PathBuf, Strin
     Ok(dir)
 }
 
-/// Verifies the assets in `from` (signature, both hashes, executable format, the candidate's own
-/// version report) and stages the two files (IR req. 23-24). Nothing outside staging changes.
-pub(crate) async fn stage(layout: &Layout, from: &Path, source: &str) -> Result<Staged, String> {
+fn verified_manifest(from: &Path) -> Result<Sums, String> {
     let sums_bytes = read_small(&from.join(SUMS), SUMS_MAX)?;
     let signature = read_small(&from.join(SIGNATURE), SIGNATURE_MAX)?;
     let key = release::release_key()?;
     release::verify_signature(&sums_bytes, &String::from_utf8_lossy(&signature), &key)?;
-    let sums = Sums::parse(
-        std::str::from_utf8(&sums_bytes).map_err(|_| format!("{SUMS} is not UTF-8 text"))?,
-    )?;
+    Sums::parse(std::str::from_utf8(&sums_bytes).map_err(|_| format!("{SUMS} is not UTF-8 text"))?)
+}
+
+/// Verifies the assets in `from` (signature, both hashes, executable format, the candidate's own
+/// version report) and stages the two files (IR req. 23-24). Nothing outside staging changes.
+pub(crate) async fn stage(layout: &Layout, from: &Path, source: &str) -> Result<Staged, String> {
+    let sums = verified_manifest(from)?;
     let version = sums.version()?;
     let (bin_name, ext_name) = (
         release::binary_asset(&version),
@@ -721,7 +723,7 @@ pub(crate) fn check_links(layout: &Layout) -> Result<(), String> {
 #[cfg(windows)]
 pub(crate) use windows::{
     check_install_links, check_links, clear_staging, create_links, place, preflight_extension,
-    remove_all, repair_current, sync_runtime,
+    preflight_remove, register_setup, remove_all, repair_current, sync_runtime,
 };
 
 /// Creates the links that are missing (first install). The extension folder is created 0700 when

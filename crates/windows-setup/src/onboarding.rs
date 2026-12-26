@@ -14,7 +14,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::{CREATE_NO_WINDOW, POLL, TIMEOUT, output::Output};
 use crate::prompt::{Choice, Prompt};
-use crate::protocol::{Completion, Questions};
+use crate::protocol::{Completion, Questions, chat_link};
 use crate::status::{Progress, Report};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -22,6 +22,7 @@ pub(super) enum Mode {
     Connect { sign_in: bool },
     Diagnose,
     Recover,
+    Remove { purge: bool },
 }
 
 const PORTAL: &str = "https://discord.com/developers/applications";
@@ -33,6 +34,7 @@ pub(super) const DIAGNOSE_LIMIT: Duration = Duration::from_secs(25);
 // Recovery may start the hub (30 s), wait for it (6 s) and start chat (75 s).
 pub(super) const RECOVER_LIMIT: Duration = Duration::from_mins(4);
 pub(super) const STOP_LIMIT: Duration = Duration::from_secs(15);
+pub(super) const REMOVE_LIMIT: Duration = Duration::from_mins(3);
 
 pub(super) enum Guide {
     Portal,
@@ -49,13 +51,14 @@ impl Guide {
 }
 
 pub(super) enum Event {
-    Fresh { omp_found: bool },
+    Fresh { omp_found: bool, retained: bool },
     Installed(String),
     Progress(Progress),
     Report(Report),
     Log(String),
     Choice(Choice<String>),
     Prompt(Prompt<String>),
+    Home(String),
     Guide(Guide),
     Notice(String),
     Completion(Completion),
@@ -143,6 +146,7 @@ fn local() -> Result<PathBuf, String> {
 // and the managed copy's pinned digest before using a program.
 fn omp_found(local: &Path) -> bool {
     local.join(r"omp\omp.exe").is_file()
+        || local.join(r"CatalyTools\omp-19.6.0\omp.exe").is_file()
         || env::var_os("PATH").is_some_and(|paths| {
             env::split_paths(&paths)
                 .filter(|dir| dir.is_absolute())
@@ -151,10 +155,11 @@ fn omp_found(local: &Path) -> bool {
 }
 
 impl Runtime {
-    fn open() -> Result<Self, String> {
+    fn open(removing: bool) -> Result<Self, String> {
         let program = local()?.join("Cataly");
         let root = private_directory(&program)?;
         match fs::symlink_metadata(root.path().join("uninstalling")) {
+            Ok(_) if removing => {}
             Ok(_) => return Err("Cataly is being uninstalled.".into()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(format!("Cannot check Cataly's uninstall status: {error}")),
@@ -244,11 +249,22 @@ impl Runtime {
         // The stable bin facade can be from a release that does not hide its child console.
         // Keep the private release pointer, the executable and its parents pinned through spawn.
         let mut command = Command::new(&executable);
+        if let Mode::Remove { purge } = mode {
+            command
+                .args(["uninstall", "--stop"])
+                .env("CATALY_SETUP_REMOVAL", "1");
+            if purge {
+                command.arg("--purge");
+            }
+        } else {
+            command
+                .arg("--internal-windows-onboarding")
+                // The installed 0.2.31/32 CLI only sends its model list when requested.
+                .env("CATALY_SETUP_MODEL_LIST", "1")
+                .env("CATALY_SETUP_HOME_LINK", "1")
+                .env("CATALY_SETUP_PROGRESS", "1");
+        }
         command
-            .arg("--internal-windows-onboarding")
-            // The installed 0.2.31/32 CLI only sends its model list when requested.
-            .env("CATALY_SETUP_MODEL_LIST", "1")
-            .env("CATALY_SETUP_PROGRESS", "1")
             .current_dir(self.root.path())
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::piped())
@@ -261,10 +277,13 @@ impl Runtime {
             Mode::Recover => {
                 command.arg("--recover");
             }
-            Mode::Connect { sign_in: true } => {
-                command.arg("--start-at-sign-in");
+            Mode::Connect { sign_in } => {
+                command.env("CATALY_SETUP_CHAT_LOGIN", "2");
+                if sign_in {
+                    command.arg("--start-at-sign-in");
+                }
             }
-            Mode::Connect { sign_in: false } => {}
+            Mode::Remove { .. } => {}
         }
         if deadline.is_some_and(|end| Instant::now() >= end) {
             return Err(TIMEOUT.into());
@@ -316,7 +335,7 @@ fn bounded_bytes(file: &mut File, limit: u64) -> io::Result<Vec<u8>> {
 
 /// Keep the exact release spelling written by the installed CLI; Windows path aliases
 /// such as trailing dots are not valid version-directory names.
-fn release_name(bytes: &[u8]) -> Option<&str> {
+pub(super) fn release_name(bytes: &[u8]) -> Option<&str> {
     let name = std::str::from_utf8(bytes).ok()?;
     let text = name.strip_prefix('v').unwrap_or(name);
     let core = if let Some((core, pre)) = text.split_once('-') {
@@ -343,7 +362,9 @@ fn release_name(bytes: &[u8]) -> Option<&str> {
 
 pub(super) fn installed_version() -> Option<String> {
     // The interactive startup only checks the layout; hash on the worker immediately before launch.
-    Runtime::open().ok().map(|runtime| runtime.receipt.version)
+    Runtime::open(false)
+        .ok()
+        .map(|runtime| runtime.receipt.version)
 }
 
 fn launch(
@@ -354,6 +375,7 @@ fn launch(
     let deadline = match mode {
         Mode::Diagnose => Some(Instant::now() + DIAGNOSE_LIMIT),
         Mode::Recover => Some(Instant::now() + RECOVER_LIMIT),
+        Mode::Remove { .. } => Some(Instant::now() + REMOVE_LIMIT),
         Mode::Connect { .. } => None, // A person can take as long as needed at a prompt.
     };
     if mode == Mode::Diagnose {
@@ -361,13 +383,26 @@ fn launch(
         if fs::symlink_metadata(base.join("Cataly"))
             .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
         {
+            // A hint only. The installed CLI checks the saved file's owner and contents.
+            let config = env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map_or_else(|| base.join("CatalyData"), |path| path.join("cataly"));
             let _ = events.send(Event::Fresh {
                 omp_found: omp_found(&base),
+                retained: config.join("config.toml").is_file(),
             });
             return Ok(());
         }
     }
-    let runtime = Runtime::open()?;
+    // If Windows held the directory open beyond the cleanup deadline, normal
+    // startup is forbidden. A confirmed retry still verifies the installed image.
+    if mode == Mode::Diagnose && local()?.join(r"Cataly\uninstalling").is_file() {
+        let _ = events.send(Event::Report(Report::Retiring));
+        return Ok(());
+    }
+    let removing = matches!(mode, Mode::Remove { .. });
+    let runtime = Runtime::open(removing)?;
     let version = (mode == Mode::Diagnose).then(|| runtime.receipt.version.clone());
     let reader = |protocol| {
         let events = events.clone();
@@ -378,7 +413,7 @@ fn launch(
         })
         .map_err(|err| format!("Cannot read Cataly's output: {err}"))
     };
-    let (stdout, progress) = reader(true)?;
+    let (stdout, progress) = reader(!removing)?;
     let (stderr, errors) = reader(false)?;
     // Report the version only after the binary matched its receipt and started.
     let mut child = runtime.spawn(mode, stdout, stderr, deadline)?;
@@ -390,6 +425,8 @@ fn launch(
     errors.finish()?;
     if status.success() {
         Ok(())
+    } else if removing {
+        Err(format!("Cataly could not finish removal ({status})."))
     } else if mode == Mode::Diagnose && status.code() == Some(2) {
         let _ = events.send(Event::Report(Report::Legacy));
         Ok(())
@@ -527,7 +564,10 @@ fn parse_record(kind: &str, text: &str) -> Event {
         "L" if text == PORTAL => Some(Event::Guide(Guide::Portal)),
         "L" if invite_url(text) => Some(Event::Guide(Guide::Invite(text.to_owned()))),
         "N" if !text.trim().is_empty() => Some(Event::Notice(text.to_owned())),
-        "D" | "H" | "W" => Completion::parse(kind, text).map(Event::Completion),
+        "H" => chat_link(text)
+            .map(Event::Home)
+            .or_else(|| Completion::parse(kind, text).map(Event::Completion)),
+        "D" | "W" => Completion::parse(kind, text).map(Event::Completion),
         _ => None,
     }
     .unwrap_or(Event::Fault(
@@ -631,11 +671,16 @@ mod tests {
 
     #[test]
     fn only_stdout_control_records_can_open_a_home_channel() -> io::Result<()> {
-        let home = "\x1eH https://discord.com/channels/123/456\n";
-        let (sender, receiver) = mpsc::sync_channel(2);
+        let home = "\x1eH 123/456\n\x1eH https://discord.com/channels/123/456\n";
+        let (sender, receiver) = mpsc::sync_channel(4);
         read_lines(home.as_bytes(), false, &sender)?;
         read_lines(home.as_bytes(), true, &sender)?;
         assert!(matches!(receiver.try_recv(), Ok(Event::Log(_))));
+        assert!(matches!(receiver.try_recv(), Ok(Event::Log(_))));
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Event::Home(url)) if url == "https://discord.com/channels/123/456"
+        ));
         assert!(matches!(
             receiver.try_recv(),
             Ok(Event::Completion(Completion::Home(_)))

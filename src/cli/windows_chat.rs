@@ -1,25 +1,33 @@
-//! Chat uses OMP's own `ChatGPT` login and profile, separate from the Codex voice login.
+//! Chat uses OMP's own subscription logins and profile, separate from the Codex voice login.
 
 use std::path::Path;
 
 use tokio::process::Command;
 
-use crate::sys::command::{PASS_ENV, browser_login};
+use super::setup::ChatAccount;
+use crate::sys::command::{PASS_ENV, browser_login, browser_login_with_code};
 
-pub(super) async fn sign_in(omp: &Path) -> Result<(), String> {
+pub(super) async fn sign_in(
+    omp: &Path,
+    account: ChatAccount,
+    code: impl Future<Output = Result<String, String>>,
+) -> Result<(), String> {
     let extension = omp.extension().and_then(std::ffi::OsStr::to_str);
     if !omp.is_absolute() || !extension.is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) {
-        return Err("ChatGPT sign-in needs the full path to OMP's Windows executable.".into());
+        return Err("Chat sign-in needs the full path to OMP's Windows executable.".into());
     }
     let inherited = PASS_ENV
         .into_iter()
         .filter_map(|key| std::env::var_os(key).map(|value| (key, value)));
     let mut cmd = Command::new(omp);
-    cmd.args(["login", "openai-codex"])
+    cmd.args(["login", account.provider()])
         .env_clear()
         .envs(inherited)
         .envs(crate::omp::child_env());
-    browser_login(cmd).await
+    match account {
+        ChatAccount::ChatGpt => browser_login(cmd).await,
+        ChatAccount::Claude => browser_login_with_code(cmd, account.name(), code).await,
+    }
 }
 
 #[cfg(test)]
@@ -51,11 +59,19 @@ fn main() {
         }
         return;
     }
-    assert!(env::args().skip(1).eq(["login", "openai-codex"]));
     assert_eq!(env::var("PI_NOTIFICATIONS").unwrap(), "off");
     assert!(!io::stdin().is_terminal());
     assert!(!io::stdout().is_terminal());
     assert!(!io::stderr().is_terminal());
+    if env::args().skip(1).eq(["login", "anthropic"]) {
+        if exe.with_extension("manual").exists() {
+            let mut answer = String::new();
+            io::stdin().read_line(&mut answer).unwrap();
+            assert_eq!(answer, "opaque#state\n");
+        }
+        return;
+    }
+    assert!(env::args().skip(1).eq(["login", "openai-codex"]));
     if exe.with_extension("fail").exists() {
         println!("private sign-in URL");
         eprintln!("private account details");
@@ -74,6 +90,10 @@ fn main() {
     }
 }
 "#;
+
+    async fn chat_gpt(omp: &Path) -> Result<(), String> {
+        sign_in(omp, ChatAccount::ChatGpt, std::future::pending()).await
+    }
 
     #[tokio::test]
     async fn browser_survives_success_but_the_pending_job_is_cancelled_on_close() {
@@ -99,7 +119,26 @@ fn main() {
             String::from_utf8_lossy(&built.stderr)
         );
 
-        timeout(Duration::from_secs(5), sign_in(&omp))
+        for manual in [false, true] {
+            if manual {
+                fs::write(omp.with_extension("manual"), []).unwrap();
+            }
+            let code = async {
+                if manual {
+                    Ok("opaque#state".to_owned())
+                } else {
+                    std::future::pending().await
+                }
+            };
+            timeout(
+                Duration::from_secs(5),
+                sign_in(&omp, ChatAccount::Claude, code),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
+        timeout(Duration::from_secs(5), chat_gpt(&omp))
             .await
             .unwrap()
             .unwrap();
@@ -113,7 +152,7 @@ fn main() {
         .unwrap();
 
         fs::write(omp.with_extension("fail"), []).unwrap();
-        let error = sign_in(&omp).await.unwrap_err();
+        let error = chat_gpt(&omp).await.unwrap_err();
         assert!(!error.contains("private"));
         fs::remove_file(omp.with_extension("fail")).unwrap();
 
@@ -121,7 +160,7 @@ fn main() {
         let pid_file = omp.with_extension("pid");
         fs::remove_file(&pid_file).unwrap();
         fs::write(omp.with_extension("block"), []).unwrap();
-        let task = tokio::spawn(async move { sign_in(&omp).await });
+        let task = tokio::spawn(async move { chat_gpt(&omp).await });
         let pid = timeout(Duration::from_secs(5), async {
             loop {
                 if let Ok(text) = fs::read_to_string(&pid_file)

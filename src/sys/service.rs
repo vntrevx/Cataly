@@ -53,9 +53,9 @@ use super::install::Layout;
 mod windows;
 #[cfg(windows)]
 pub(crate) use windows::{
-    ADOPT_ARG, STARTUP_ARG, SUPERVISE_ARG, adopt_registered, check_activation, disable,
-    disable_after_stop, enable, refresh, register_onboarding, restart, start_registered, stop,
-    supervise, supervised,
+    ADOPT_ARG, STARTUP_ARG, SUPERVISE_ARG, StartupGuard, adopt_registered, check_activation,
+    disable, disable_after_stop, enable, hub_identity, refresh, register_onboarding, restart,
+    start_registered, stop, supervise, supervised,
 };
 
 /// Orderly restarts are immediate. Repeated crashes slow down but never disable the service.
