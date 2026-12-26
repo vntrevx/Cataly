@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `cataly update` and `cataly rollback` run from a shell whose `HOME` (on Linux, or
+  `XDG_CONFIG_HOME`) is not the one that created the service now refuse before stopping the
+  hub and name the service file in use. They no longer write a second service definition
+  and leave the hub down. `cataly service refresh`, `enable` and `disable` refuse the same way.
+- On macOS, `cataly service refresh` loads the new agent only after launchd has unloaded
+  the old one. If the old one stays loaded, it keeps running from its previous definition.
+
 ## 0.3.0 (2026-12-26)
 
 - Releases now cover Linux x64 and arm64, macOS on Apple Silicon, and Windows x64.
