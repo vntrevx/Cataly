@@ -561,6 +561,42 @@ fn gui_domain() -> String {
     format!("gui/{}", super::own_uid())
 }
 
+/// The definition file of the service Cataly created, from its marker; `None` when it created none.
+/// See [`recorded`] for a shell whose environment gives another file.
+#[cfg(unix)]
+pub(crate) fn created(layout: &Layout) -> Result<Option<PathBuf>, String> {
+    let path = file()?;
+    Ok(recorded(&layout.service_marker(), &path)?.then_some(path))
+}
+
+/// Whether the marker exists. It holds the file [`enable`] wrote; one naming another file than
+/// `path` is refused. That is a shell with another `HOME` (on Linux, or `XDG_CONFIG_HOME`) than the
+/// one that created the service: the manager runs the service from the recorded file under the same
+/// label, and a definition written from here would carry this shell's config and state homes.
+#[cfg(unix)]
+fn recorded(marker: &Path, path: &Path) -> Result<bool, String> {
+    let text = match std::fs::read_to_string(marker) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("{}: {e}", marker.display())),
+    };
+    let named = Path::new(&text);
+    let same = || Some(std::fs::canonicalize(named).ok()? == std::fs::canonicalize(path).ok()?);
+    if named == path || same() == Some(true) {
+        return Ok(true);
+    }
+    let homes = if cfg!(target_os = "macos") {
+        "HOME gives"
+    } else {
+        "HOME and XDG_CONFIG_HOME give"
+    };
+    Err(format!(
+        "the service Cataly created is defined in {text}, but this shell's {homes} {}; run this \
+         from the login that created the service",
+        path.display()
+    ))
+}
+
 /// Writes the definition, enables and starts it, and records that Cataly created it.
 #[cfg(unix)]
 pub(crate) async fn enable(layout: &Layout, unit: &Unit<'_>) -> Result<PathBuf, String> {
@@ -583,7 +619,8 @@ async fn install(
     unit: &Unit<'_>,
     manager: &Manager,
 ) -> Result<(), String> {
-    if path.exists() && !marker.exists() {
+    let ours = recorded(marker, path)?;
+    if path.exists() && !ours {
         return Err(format!(
             "{} exists and was not written by Cataly; move it away first",
             path.display()
@@ -615,23 +652,26 @@ fn write_definition(path: &Path, unit: &Unit<'_>) -> Result<(), String> {
 pub(crate) async fn refresh(layout: &Layout, unit: &Unit<'_>) -> Result<Option<PathBuf>, String> {
     let path = file()?;
     let marker = layout.service_marker();
-    let done = rewrite(&path, &marker, unit, &Manager::of_session()).await?;
+    let manager = Manager::of_session();
+    let done = rewrite(&path, &marker, unit, &manager, STOP_CONFIRM).await?;
     Ok(done.then_some(path))
 }
 
-/// [`refresh`] at an explicit file, marker and manager; `false` when there is no marker.
+/// [`refresh`] at an explicit file, marker, manager and wait for launchd to unload the job;
+/// `false` when there is no marker.
 #[cfg(unix)]
 async fn rewrite(
     path: &Path,
     marker: &Path,
     unit: &Unit<'_>,
     manager: &Manager,
+    wait: Duration,
 ) -> Result<bool, String> {
-    if !marker.exists() {
+    if !recorded(marker, path)? {
         return Ok(false);
     }
     if cfg!(target_os = "macos") {
-        replace_agent(path, unit, manager).await?;
+        replace_agent(path, unit, manager, wait).await?;
     } else {
         // A failed reload unloads nothing: systemd keeps the unit it has loaded.
         write_definition(path, unit)?;
@@ -642,22 +682,43 @@ async fn rewrite(
 
 /// Writes the agent for `unit` at `path` and has launchd load it in place of the loaded one.
 /// launchd reads a plist only when it is bootstrapped, so the job is booted out first (the hub is
-/// stopped at this point). When the new plist is not bootstrapped, the previous one goes back and
+/// stopped at this point), and bootstrapped only once launchd no longer has it, waiting up to
+/// `wait`: `bootout` can return before launchd has torn the job down, and a bootstrap of the same
+/// label then collides with it. A job still loaded keeps running from the previous definition,
+/// which goes back on disk. When the new plist is not bootstrapped, the previous one goes back and
 /// is bootstrapped again, so a refresh does not end with the job removed.
 #[cfg(unix)]
-async fn replace_agent(path: &Path, unit: &Unit<'_>, manager: &Manager) -> Result<(), String> {
+async fn replace_agent(
+    path: &Path,
+    unit: &Unit<'_>,
+    manager: &Manager,
+    wait: Duration,
+) -> Result<(), String> {
     let previous = match std::fs::read(path) {
         Ok(bytes) => Some(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("{}: {e}", path.display())),
     };
     write_definition(path, unit)?;
+    // A job already gone is no failure here: the goal is "not loaded from the old definition".
+    if let Err(loaded) = stop_with(manager, wait).await {
+        let restored = match &previous {
+            Some(bytes) => super::fs::write_atomic(path, bytes).map_err(|e| e.to_string()),
+            None => std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display())),
+        };
+        return Err(match restored {
+            Ok(()) => format!(
+                "the loaded service was not unloaded ({loaded}); the new definition was not \
+                 loaded and the previous one is back"
+            ),
+            Err(again) => format!(
+                "the loaded service was not unloaded ({loaded}) and the previous definition was \
+                 not put back ({again})"
+            ),
+        });
+    }
     let domain = gui_domain();
     let plist = path.display().to_string();
-    // Not loaded is not an error here: the goal is "not running from the old definition".
-    let _ = manager
-        .call(&["bootout", &format!("{domain}/{LABEL}")])
-        .await;
     let Err(failed) = manager.call(&["bootstrap", &domain, &plist]).await else {
         return Ok(());
     };
@@ -685,10 +746,9 @@ async fn replace_agent(path: &Path, unit: &Unit<'_>, manager: &Manager) -> Resul
 /// Stops, disables and removes the service Cataly created; anything else is left alone.
 #[cfg(unix)]
 pub(crate) async fn disable(layout: &Layout) -> Result<Option<PathBuf>, String> {
-    if !layout.service_marker().exists() {
+    let Some(path) = created(layout)? else {
         return Ok(None);
-    }
-    let path = file()?;
+    };
     let manager = Manager::of_session();
     if cfg!(target_os = "macos") {
         let target = format!("{}/{LABEL}", gui_domain());
@@ -1301,7 +1361,10 @@ mod tests {
         let fake = dir.join("fake-manager");
         std::fs::write(
             &fake,
-            format!("#!/bin/sh\necho \"$*\" >> '{}'\n", log.display()),
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$1\" = print ]; then exit 113; fi\n",
+                log.display()
+            ),
         )
         .unwrap();
         make_executable(&fake);
@@ -1313,9 +1376,15 @@ mod tests {
 
         // No marker: nothing is written and the manager is not called.
         assert!(
-            !rewrite(&file, &marker, &unit(&line, &env_file), &manager)
-                .await
-                .unwrap()
+            !rewrite(
+                &file,
+                &marker,
+                &unit(&line, &env_file),
+                &manager,
+                Duration::ZERO
+            )
+            .await
+            .unwrap()
         );
         assert!(!file.exists());
         assert!(!log.exists());
@@ -1324,9 +1393,15 @@ mod tests {
         std::fs::write(&file, "old text").unwrap();
         std::fs::write(&marker, file.display().to_string()).unwrap();
         assert!(
-            rewrite(&file, &marker, &unit(&line, &env_file), &manager)
-                .await
-                .unwrap()
+            rewrite(
+                &file,
+                &marker,
+                &unit(&line, &env_file),
+                &manager,
+                Duration::ZERO
+            )
+            .await
+            .unwrap()
         );
         start_with(&manager).await.unwrap();
         assert_eq!(
@@ -1339,13 +1414,156 @@ mod tests {
             assert_eq!(
                 calls,
                 format!(
-                    "bootout {domain}/{LABEL}\nbootstrap {domain} {}\nkickstart {domain}/{LABEL}\n",
+                    "bootout {domain}/{LABEL}\nprint {domain}/{LABEL}\nbootstrap {domain} {}\n\
+                     kickstart {domain}/{LABEL}\n",
                     file.display()
                 )
             );
         } else {
             assert_eq!(calls, "--user daemon-reload\n--user start cataly.service\n");
         }
+    }
+
+    /// A service created from one home is never rewritten, enabled or removed from a shell whose
+    /// environment gives another definition file: the manager is not called and nothing is
+    /// written beside the recorded file.
+    #[tokio::test]
+    async fn a_service_created_from_another_home_is_left_alone() {
+        let dir = scratch("service-other-home");
+        let log = dir.join("calls");
+        let fake = dir.join("fake-manager");
+        std::fs::write(
+            &fake,
+            format!("#!/bin/sh\necho \"$*\" >> '{}'\n", log.display()),
+        )
+        .unwrap();
+        make_executable(&fake);
+        let manager = Manager::new(&fake.display().to_string(), |_| None);
+        let created = dir.join("a/agents/dev.cataly.hub.plist");
+        let here = dir.join("b/agents/dev.cataly.hub.plist");
+        let marker = dir.join("marker");
+        let env_file = dir.join("service.env");
+        let line = path_line([Path::new("/h/.bun/bin")]);
+        std::fs::create_dir_all(created.parent().unwrap()).unwrap();
+        std::fs::write(&created, "old text").unwrap();
+        std::fs::write(&marker, created.display().to_string()).unwrap();
+
+        let refreshed = rewrite(
+            &here,
+            &marker,
+            &unit(&line, &env_file),
+            &manager,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+        let enabled = install(&here, &marker, &unit(&line, &env_file), &manager)
+            .await
+            .unwrap_err();
+        for err in [refreshed, enabled] {
+            assert!(
+                err.contains(&created.display().to_string())
+                    && err.contains(&here.display().to_string()),
+                "{err}"
+            );
+        }
+        assert!(!dir.join("b").exists());
+        assert!(!log.exists());
+        assert_eq!(std::fs::read_to_string(&created).unwrap(), "old text");
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            created.display().to_string()
+        );
+
+        // The same file reached through a link is the recorded one.
+        std::os::unix::fs::symlink(dir.join("a"), dir.join("link")).unwrap();
+        assert!(recorded(&marker, &dir.join("link/agents/dev.cataly.hub.plist")).unwrap());
+    }
+
+    /// launchd may still be tearing the job down when `bootout` returns, or refuse it: the new
+    /// agent is bootstrapped only once launchd no longer has the job, and a job that stays loaded
+    /// keeps its previous definition on disk.
+    #[tokio::test]
+    async fn an_agent_is_bootstrapped_only_once_the_old_job_is_gone() {
+        let dir = scratch("service-teardown");
+        let log = dir.join("calls");
+        let file = dir.join("agents/dev.cataly.hub.plist");
+        let env_file = dir.join("service.env");
+        let line = path_line([Path::new("/h/.bun/bin")]);
+        let target = format!("gui/{}/{LABEL}", super::super::own_uid());
+        let bootstrap = format!(
+            "bootstrap gui/{} {}",
+            super::super::own_uid(),
+            file.display()
+        );
+        // A launchctl that answers `bootout` with `stop` and reports the job loaded for the first
+        // `loaded` state queries.
+        let fake = |name: &str, stop: i32, loaded: usize| {
+            let fake = dir.join(name);
+            let queries = dir.join(format!("{name}.queries"));
+            std::fs::write(
+                &fake,
+                format!(
+                    "#!/bin/sh\necho \"$*\" >> '{log}'\ncase \"$1\" in\n\
+                     bootout) [ {stop} = 0 ] || echo 'Boot-out failed: 5: Input/output error' >&2\n\
+                         exit {stop} ;;\n\
+                     print) echo . >> '{queries}'\n\
+                         if [ $(wc -l < '{queries}') -gt {loaded} ]; then exit 113; fi\n\
+                         echo 'state = running' ;;\nesac\n",
+                    log = log.display(),
+                    queries = queries.display(),
+                ),
+            )
+            .unwrap();
+            make_executable(&fake);
+            Manager::new(&fake.display().to_string(), |_| None)
+        };
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "old text").unwrap();
+
+        // Refused and still loaded: nothing is bootstrapped and the previous definition is back.
+        let manager = fake("refuses", 5, 1000);
+        let err = replace_agent(&file, &unit(&line, &env_file), &manager, Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("Boot-out failed: 5") && err.contains("the previous one is back"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "old text");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            [format!("bootout {target}"), format!("print {target}")]
+        );
+
+        // Torn down after the bootout returned: the bootstrap waits for it.
+        std::fs::remove_file(&log).unwrap();
+        let manager = fake("slow", 0, 2);
+        replace_agent(
+            &file,
+            &unit(&line, &env_file),
+            &manager,
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+        let print = format!("print {target}");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            [
+                format!("bootout {target}"),
+                print.clone(),
+                print.clone(),
+                print,
+                bootstrap
+            ]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            definition(&unit(&line, &env_file)).unwrap()
+        );
     }
 
     /// A manager that logs its arguments to `log`, answers a stop with the `stop` status and a state
@@ -1471,7 +1689,7 @@ mod tests {
             std::fs::write(
                 &fake,
                 format!(
-                    "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$1\" = bootstrap ] && {refuse}; then\n  echo 'Bootstrap failed: 5: Input/output error' >&2\n  exit 5\nfi\n",
+                    "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$1\" = print ]; then exit 113; fi\nif [ \"$1\" = bootstrap ] && {refuse}; then\n  echo 'Bootstrap failed: 5: Input/output error' >&2\n  exit 5\nfi\n",
                     log.display()
                 ),
             )
@@ -1486,7 +1704,7 @@ mod tests {
 
         // Only the new plist is refused: the previous one is back and loaded.
         let manager = fake("refuses-new", "[ \"$(cat \"$3\")\" != 'old text' ]");
-        let err = replace_agent(&file, &unit(&line, &env_file), &manager)
+        let err = replace_agent(&file, &unit(&line, &env_file), &manager, Duration::ZERO)
             .await
             .unwrap_err();
         assert!(
@@ -1498,13 +1716,14 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&log).unwrap(),
             format!(
-                "bootout {domain}/{LABEL}\nbootstrap {domain} {plist}\nbootstrap {domain} {plist}\n"
+                "bootout {domain}/{LABEL}\nprint {domain}/{LABEL}\nbootstrap {domain} {plist}\n\
+                 bootstrap {domain} {plist}\n"
             )
         );
 
         // Both are refused: the error says the service is not loaded and how to load it.
         let manager = fake("refuses-all", "true");
-        let err = replace_agent(&file, &unit(&line, &env_file), &manager)
+        let err = replace_agent(&file, &unit(&line, &env_file), &manager, Duration::ZERO)
             .await
             .unwrap_err();
         assert!(
@@ -1516,7 +1735,7 @@ mod tests {
 
         // Accepted: the new plist stays.
         let manager = fake("accepts", "false");
-        replace_agent(&file, &unit(&line, &env_file), &manager)
+        replace_agent(&file, &unit(&line, &env_file), &manager, Duration::ZERO)
             .await
             .unwrap();
         assert_eq!(

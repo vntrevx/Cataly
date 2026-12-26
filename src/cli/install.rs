@@ -493,6 +493,10 @@ async fn switch_to(
         return Outcome::Held(e);
     }
     let closed = if running {
+        if let Err(why) = check_service(l) {
+            staged.discard();
+            return Outcome::Held(why);
+        }
         if let Err(why) = stop_hub(paths, say).await {
             staged.discard();
             return Outcome::Held(why);
@@ -934,6 +938,20 @@ async fn preflight(candidate: &Path, paths: &Paths) -> Outcome {
     }
 }
 
+/// Refuses a restart before the hub is stopped when [`start_and_wait`] would rewrite another
+/// service definition than the one the service manager runs the hub from.
+fn check_service(l: &Layout) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        crate::sys::service::created(l).map(drop)
+    }
+    #[cfg(windows)]
+    {
+        let _ = l;
+        Ok(())
+    }
+}
+
 /// Starts the hub through the user service Cataly created, else detached from the runtime, and
 /// waits for it.
 async fn start_and_wait(l: &Layout, paths: &Paths, version: &str, say: Say) -> Result<(), String> {
@@ -1274,6 +1292,9 @@ async fn update_current(
     {
         return Outcome::Held(e);
     }
+    if let Err(e) = check_service(l) {
+        return Outcome::Held(e);
+    }
     if let Err(e) = stop_hub(paths, say).await {
         return Outcome::Held(e);
     }
@@ -1339,6 +1360,9 @@ async fn package_update(
     let answering = hub_version(paths).is_some();
     let running = answering && !p.flag("--no-restart");
     let closed = if running {
+        if let Err(why) = check_service(l) {
+            return Outcome::Held(why);
+        }
         if let Err(why) = stop_hub(paths, say).await {
             return Outcome::Held(why);
         }
@@ -1609,7 +1633,10 @@ async fn rollback(p: &Parsed, paths: &Paths, say: Say) -> Outcome {
         if let Err(e) = layout_ops::preflight_extension(&l) {
             return Outcome::Held(e);
         }
-        if let Err(e) = config.verify(&paths.config_file) {
+        if let Err(e) = config
+            .verify(&paths.config_file)
+            .and_then(|()| check_service(&l))
+        {
             return Outcome::Held(e);
         }
         if let Err(why) = stop_hub(paths, say).await {
