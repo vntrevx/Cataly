@@ -118,7 +118,7 @@ pub(crate) struct Ctx {
     discord: Mutex<Option<(String, Arc<Rest>)>>,
     command_slots: Arc<Semaphore>,
     destination_slots: Arc<Semaphore>,
-    running: Mutex<HashSet<String>>,
+    running: Mutex<Running>,
     commands_tx: mpsc::Sender<Command>,
     commands: AsyncMutex<mpsc::Receiver<Command>>,
     route_wake: Arc<Notify>,
@@ -126,6 +126,31 @@ pub(crate) struct Ctx {
     config_edit: AsyncMutex<()>,
     people: OnceLock<ops::PeopleFn>,
     pub(crate) ops: ops::panel::Ops,
+}
+
+#[derive(Default)]
+struct Running {
+    names: HashSet<String>,
+    /// Closed without acceptance if the caller disappears before the stop reply is written.
+    uninstall: Option<watch::Receiver<bool>>,
+}
+
+impl Running {
+    fn stopping(&mut self) -> Option<&watch::Receiver<bool>> {
+        if let Some(stop) = &self.uninstall
+            && stop.has_changed().is_err()
+            && !*stop.borrow()
+        {
+            self.uninstall = None;
+        }
+        self.uninstall.as_ref()
+    }
+}
+
+#[derive(Debug)]
+enum Denied {
+    Overlap,
+    Uninstall(watch::Receiver<bool>),
 }
 
 /// Owns exclusive execution permission without keeping the registry locked.
@@ -173,7 +198,7 @@ impl Ctx {
             discord: Mutex::new(None),
             command_slots: Arc::new(Semaphore::new(COMMAND_SLOTS)),
             destination_slots: Arc::new(Semaphore::new(DESTINATION_SLOTS)),
-            running: Mutex::new(HashSet::new()),
+            running: Mutex::default(),
             commands_tx,
             commands: AsyncMutex::new(commands),
             route_wake,
@@ -233,14 +258,17 @@ impl Ctx {
         Ok(rest)
     }
 
-    /// Claims the job for one run, or returns `None` if a run is already in progress.
-    fn claim(self: &Arc<Self>, job: &Arc<Job>) -> Option<Arc<RunClaim>> {
+    /// All manual and scheduled runs acquire their claim under the same lock as uninstall.
+    fn claim(self: &Arc<Self>, job: &Arc<Job>) -> Result<Arc<RunClaim>, Denied> {
         let mut running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
-        if running.contains(&job.name) {
-            return None;
+        if let Some(stop) = running.stopping() {
+            return Err(Denied::Uninstall(stop.clone()));
         }
-        running.insert(job.name.clone());
-        Some(Arc::new(RunClaim {
+        if running.names.contains(&job.name) {
+            return Err(Denied::Overlap);
+        }
+        running.names.insert(job.name.clone());
+        Ok(Arc::new(RunClaim {
             ctx: Arc::clone(self),
             job: Arc::clone(job),
         }))
@@ -250,6 +278,7 @@ impl Ctx {
         self.running
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .names
             .remove(name);
     }
 
@@ -257,6 +286,7 @@ impl Ctx {
         self.running
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .names
             .contains(name)
     }
 
@@ -264,6 +294,7 @@ impl Ctx {
         self.running
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .names
             .len()
     }
 }
@@ -328,6 +359,24 @@ impl Jobs {
 
     pub(crate) fn running_count(&self) -> usize {
         self.ctx.running_count()
+    }
+
+    /// Reserve an idle engine through shutdown. Call the returned function only once the
+    /// acceptance is on the wire; dropping it instead reopens admission.
+    pub(crate) fn reserve_uninstall(&self) -> Option<impl FnOnce()> {
+        let mut running = self
+            .ctx
+            .running
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !running.names.is_empty() || running.stopping().is_some() {
+            return None;
+        }
+        let (accept, stop) = watch::channel(false);
+        running.uninstall = Some(stop);
+        Some(move || {
+            let _ = accept.send(true);
+        })
     }
 
     /// Waits until no run is in progress, up to `limit` (runs see the shutdown signal themselves).
@@ -415,9 +464,10 @@ impl Jobs {
         if *self.ctx.shutdown.borrow() {
             return Err(JobsError::Stopped);
         }
-        let Some(claim) = self.ctx.claim(&job) else {
-            return Err(JobsError::Busy(name.into()));
-        };
+        let claim = self.ctx.claim(&job).map_err(|why| match why {
+            Denied::Overlap => JobsError::Busy(name.into()),
+            Denied::Uninstall(_) => JobsError::Stopped,
+        })?;
         claim.perform(None, true, false).await
     }
 
@@ -845,6 +895,11 @@ pub(crate) mod tests {
         Jobs {
             ctx: Arc::clone(ctx),
         }
+    }
+
+    /// Keep a job admitted without starting its command or owner tick.
+    pub(crate) fn hold_run(ctx: &Arc<Ctx>, name: &str) -> impl Drop {
+        ctx.claim(&ctx.config().jobs[name]).unwrap()
     }
 
     pub(crate) fn ctx_in(

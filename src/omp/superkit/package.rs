@@ -173,6 +173,104 @@ fn check_provenance(root: &Path, package: &Package, expected: &Revision) -> Resu
     Ok(())
 }
 
+// A cache can contain several installed revisions and no active pointer (worker).
+// Never authorize a directory by its digest-shaped name alone.
+#[cfg(windows)]
+pub(crate) fn purge_active(root: &Path) -> Result<Option<Vec<u8>>, String> {
+    active(root)?
+        .map(|(revision, _)| serde_json::to_vec(&revision).map_err(|e| e.to_string()))
+        .transpose()
+}
+
+/// Expected paths and file hashes for a single immutable installation. The caller walks
+/// actual entries under directory pins; no path from the archive is a deletion target.
+#[cfg(windows)]
+pub(crate) struct PurgeInventory {
+    dir: PathBuf,
+    entries: std::collections::BTreeMap<PathBuf, Option<String>>,
+}
+
+#[cfg(windows)]
+impl PurgeInventory {
+    pub(crate) fn directory(&self, path: &Path) -> bool {
+        matches!(self.entries.get(path), Some(None))
+    }
+
+    pub(crate) fn matches_file(&self, path: &Path) -> Result<bool, String> {
+        if let Some(Some(digest)) = self.entries.get(path) {
+            return Ok(sha256_hex(&read_runtime(path)?) == *digest);
+        }
+        if path.parent() == Some(self.dir.as_path())
+            && path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_prefix("probe-"))
+                .is_some_and(|id| hex(id, 64))
+        {
+            return receipt_ok(Some(path));
+        }
+        Ok(false)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn purge_inventory(root: &Path, id: &str) -> Result<PurgeInventory, String> {
+    let package = installed(root, id)?.ok_or("missing Superkit package")?;
+    let revision = provenance(root, &package)?;
+    let dir = root.join(id);
+    let read = |name: &str, limit| {
+        read_private(&dir.join(name), limit)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("missing Superkit {name}"))
+    };
+    let license = read("LICENSE", LICENSE_MAX)?;
+    let bytes = read("package.zip", ARCHIVE_MAX)?;
+    if !mit(&license) || sha256_hex(&bytes) != id {
+        return Err("unrecognized Superkit licence or archive".into());
+    }
+    let mut entries = std::collections::BTreeMap::new();
+    entries.insert(dir.join("package.zip"), Some(id.to_owned()));
+    let license_digest = sha256_hex(&license);
+    entries.insert(dir.join("LICENSE"), Some(license_digest.clone()));
+    let record = serde_json::to_vec(&revision).map_err(|e| e.to_string())?;
+    entries.insert(dir.join("provenance.json"), Some(sha256_hex(&record)));
+    // install() supplies this copy if the archive doesn't contain it.
+    entries.insert(package.path.join("LICENSE"), Some(license_digest));
+    let mut zip = zip::ZipArchive::new(io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    if !(1..=ENTRIES_MAX).contains(&zip.len()) {
+        return Err("invalid Superkit ZIP member count".into());
+    }
+    let mut remaining = UNPACKED_MAX;
+    let mut contents = Vec::new();
+    for index in 0..zip.len() {
+        let member = zip.by_index(index).map_err(|e| e.to_string())?;
+        let name = member.name().map_err(|e| e.to_string())?;
+        let canonical = member_path(&name).ok_or("invalid Superkit ZIP member")?;
+        let path = dir.join(canonical);
+        for parent in path.ancestors().skip(1).take_while(|p| *p != dir) {
+            if entries.contains_key(parent) {
+                break;
+            }
+            entries.insert(parent.to_owned(), None);
+        }
+        let digest = if member.is_dir() {
+            None
+        } else {
+            contents.clear();
+            let size = member
+                .take(remaining + 1)
+                .read_to_end(&mut contents)
+                .map_err(|e| e.to_string())?;
+            remaining = remaining
+                .checked_sub(size as u64)
+                .ok_or("oversized Superkit ZIP")?;
+            Some(sha256_hex(&contents))
+        };
+        entries.insert(path, digest);
+    }
+    Ok(PurgeInventory { dir, entries })
+}
+
 struct Stage(PathBuf);
 
 impl Stage {

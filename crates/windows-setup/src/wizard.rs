@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
@@ -235,6 +236,48 @@ impl Stage {
     }
 }
 
+// Checking, repairing or updating the installation does not complete a failed removal.
+#[derive(Default)]
+struct Outcome {
+    installation: Option<bool>,
+    removal: Option<bool>,
+}
+
+impl Outcome {
+    fn checked(&mut self) {
+        self.installation.get_or_insert(true);
+    }
+
+    fn exit_code(&self) -> ExitCode {
+        match self.removal.or(self.installation) {
+            Some(true) => ExitCode::SUCCESS,
+            Some(false) => ExitCode::FAILURE,
+            None => ExitCode::from(2),
+        }
+    }
+}
+
+#[test]
+fn a_recheck_cannot_turn_failed_removal_into_success() {
+    let mut outcome = Outcome {
+        removal: Some(false),
+        ..Outcome::default()
+    };
+    outcome.checked();
+    assert_eq!(outcome.exit_code(), ExitCode::FAILURE);
+}
+
+#[test]
+fn a_successful_removal_retry_clears_the_failure() {
+    let mut outcome = Outcome {
+        removal: Some(false),
+        ..Outcome::default()
+    };
+    outcome.checked();
+    outcome.removal = Some(true);
+    assert_eq!(outcome.exit_code(), ExitCode::SUCCESS);
+}
+
 struct Wizard {
     monitor: Monitor,
     package: Package,
@@ -266,7 +309,7 @@ struct Wizard {
     action: gui::Button,
     stage: Stage,
     installer: Option<Receiver<Installation>>,
-    installed: Option<Installation>,
+    outcome: Outcome,
     session: Option<Session>,
     log: String,
     notice: String,
@@ -379,7 +422,7 @@ impl Wizard {
             action: button(window, WIDTH - LEFT - 181, FOOTER, 181, 38, true),
             stage: Stage::Install,
             installer: None,
-            installed: None,
+            outcome: Outcome::default(),
             session: None,
             log: String::new(),
             notice: String::new(),
@@ -786,23 +829,33 @@ impl Wizard {
     }
 
     fn offer_removal(&mut self) -> win::AnyResult<()> {
-        if (self.monitor.version.is_some() || self.stage == Stage::Report(Report::Retiring))
-            && self.session.is_none()
-        {
-            self.installed = None;
-            self.guide = None;
-            self.screen(Stage::ConfirmRemoval)?;
-            // IDOK/Enter must cancel. Only the explicit Uninstall button may start removal.
-            self.action.hwnd().SetFocus();
+        if self.session.is_some() {
+            return Ok(());
         }
-        Ok(())
+        match self.monitor.removal() {
+            Some(Stage::Install) => self.offer_install(Package::Latest),
+            Some(Stage::ConfirmRemoval) => {
+                self.outcome.installation = None;
+                self.guide = None;
+                self.screen(Stage::ConfirmRemoval)?;
+                // IDOK/Enter must cancel. Only the explicit Uninstall button may start removal.
+                self.action.hwnd().SetFocus();
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     fn remove(&mut self, purge: bool) -> win::AnyResult<()> {
         self.log.clear();
         self.screen(Stage::Removing)?;
         self.heading.hwnd().GetParent()?.SetFocus();
-        match Session::start(Mode::Remove { purge }) {
+        let expected = self
+            .monitor
+            .client
+            .take()
+            .map(|client| client.binary_sha256);
+        match Session::start(Mode::Remove { purge, expected }) {
             Ok(session) => self.session = Some(session),
             Err(err) => self.finish_removal(Err(err.to_string()))?,
         }
@@ -811,15 +864,15 @@ impl Wizard {
 
     fn finish_removal(&mut self, result: Result<(), String>) -> win::AnyResult<()> {
         self.session = None;
-        if let Err(err) = &result {
-            self.append_log(err);
+        self.outcome.removal = Some(result.is_ok());
+        if let Err(err) = result {
+            self.append_log(&err);
             self.redraw_log()?;
             self.screen(Stage::RemovalFailed)?;
             self.action.hwnd().SetFocus();
         } else {
             self.screen(Stage::Removed)?;
         }
-        self.installed = Some(result.map(|()| String::new()));
         Ok(())
     }
 
@@ -841,27 +894,26 @@ impl Wizard {
                 self.screen(Stage::Installing)?;
             }
             Err(err) => {
-                self.complete_install(Err(format!("Cannot start the signed installer: {err}")))?;
+                self.complete_install(&Err(format!("Cannot start the signed installer: {err}")))?;
             }
         }
         Ok(())
     }
 
-    fn complete_install(&mut self, result: Installation) -> win::AnyResult<bool> {
+    fn complete_install(&mut self, result: &Installation) -> win::AnyResult<bool> {
         self.monitor.updates = None;
-        let stage = match &result {
+        self.outcome.installation = Some(result.is_ok());
+        let stage = match result {
             Ok(_) if !FIXTURE => {
                 self.monitor.completed = true;
                 self.progress.set_position(100);
                 if self.monitor.fresh.is_none() || self.package == Package::Latest {
-                    self.installed = Some(result);
                     self.check(false)?;
                     return Ok(false);
                 }
                 Stage::Connect
             }
             Ok(_) => {
-                self.installed = Some(result);
                 // Preserve the fixture's install-only completion message.
                 return Ok(true);
             }
@@ -869,11 +921,10 @@ impl Wizard {
                 self.log.clear();
                 self.append_log(error);
                 self.redraw_log()?;
-                Stage::after_install_error(error, self.monitor.version.is_some())
+                Stage::after_install_error(error, self.monitor.client.is_some())
             }
         };
         let select_omp = stage == Stage::Connect && result.is_err();
-        self.installed = Some(result);
         self.screen(stage)?;
         if select_omp {
             self.sign_in.set_check(false);
@@ -1361,7 +1412,7 @@ impl Wizard {
         self.installer = None;
         self.monitor.updates = None;
         self.guide = None;
-        self.installed = Some(Err(TIMEOUT.into()));
+        self.outcome.installation = Some(false);
         self.screen(Stage::TimedOut)?;
         self.close.hwnd().SetFocus();
         Ok(false)
@@ -1383,7 +1434,7 @@ impl Wizard {
             match installer.try_recv() {
                 Ok(result) => {
                     self.installer = None;
-                    return self.complete_install(result);
+                    return self.complete_install(&result);
                 }
                 Err(TryRecvError::Disconnected) => return self.timed_out(),
                 Err(TryRecvError::Empty) => {}
@@ -1752,7 +1803,7 @@ fn bind_primary(wizard: &Rc<RefCell<Wizard>>, window: &gui::WindowMain) {
     });
 }
 
-pub(super) fn run(uninstall_requested: bool) -> win::AnyResult<Option<Installation>> {
+pub(super) fn run(uninstall_requested: bool) -> win::AnyResult<ExitCode> {
     let window = setup_window();
     let wizard = Wizard::new(&window, uninstall_requested);
     let (close, link) = (wizard.close.clone(), wizard.link.clone());
@@ -1819,5 +1870,5 @@ pub(super) fn run(uninstall_requested: bool) -> win::AnyResult<Option<Installati
         session.stop_and_wait();
     }
     result?;
-    Ok(wizard.installed.take())
+    Ok(wizard.outcome.exit_code())
 }

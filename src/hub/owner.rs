@@ -32,7 +32,7 @@ use crate::sys::command::{self, KILL_GRACE, Output, Spec};
 const REPLY_WAIT: Duration = Duration::from_mins(10);
 /// How often it looks.
 const REPLY_POLL: Duration = Duration::from_millis(500);
-/// Besides `sys::command`'s pass-through list, what a Cataly or OMP child needs to find this
+/// Besides `sys::command`'s pass-through list, what a Cataly child needs to find this
 /// user's files, service manager and OMP.
 pub(super) const CHILD_ENV: [&str; 7] = [
     "XDG_CONFIG_HOME",
@@ -45,9 +45,9 @@ pub(super) const CHILD_ENV: [&str; 7] = [
 ];
 /// `worker add` connects and checks over SSH; `omp usage reset` asks the provider.
 pub(crate) const CHILD_WAIT: Duration = Duration::from_mins(3);
-/// Allow both termination waits and pipe drainage before the bridge gives up on a reset.
+/// A named reset can require a version probe, an inventory read and the actual request.
 pub(super) const RESET_BRIDGE_WAIT_MS: u64 =
-    (CHILD_WAIT.as_secs() + 2 * KILL_GRACE.as_secs() + 10) * 1000;
+    (2 * (CHILD_WAIT.as_secs() + 2 * KILL_GRACE.as_secs()) + 30) * 1000;
 /// Output of such a child kept for the result.
 const CHILD_OUTPUT: u64 = 8 * 1024;
 
@@ -883,14 +883,27 @@ async fn worker_add(input: &Value) -> Result<String, String> {
     if p::TAILSCALE.flag(input) {
         argv.push("--tailscale".into());
     }
-    child(&argv).await
+    let values: Vec<_> = CHILD_ENV
+        .iter()
+        .filter_map(|k| std::env::var(k).ok().map(|v| (*k, v)))
+        .collect();
+    child(&argv, &values).await
+}
+
+/// OMP receives the exact kind ID. Authorization always belongs to the account before it.
+pub(crate) fn reset_parts(target: &str) -> (&str, Option<&str>) {
+    target
+        .split_once(':')
+        .map_or((target, None), |(account, id)| (account, Some(id)))
 }
 
 /// OMP accepts provider aliases and compares decimal IDs as JavaScript numbers. A moving
 /// selector like `active` cannot identify an account across retries.
 pub(crate) fn reset_target(raw: &str) -> Result<String, String> {
-    const INVALID: &str = "reset: use the listed <provider>/<numeric credential id>, not active";
-    let (provider, id) = raw.split_once('/').ok_or(INVALID)?;
+    const INVALID: &str =
+        "reset: use the listed <provider>/<numeric credential id>[:reset-id], not active";
+    let (account, kind) = reset_parts(raw);
+    let (provider, id) = account.split_once('/').ok_or(INVALID)?;
     let provider = match provider.trim().to_ascii_lowercase().as_str() {
         "codex" | "openai-codex" => "openai-codex",
         "claude" | "anthropic" => "anthropic",
@@ -904,7 +917,13 @@ pub(crate) fn reset_target(raw: &str) -> Result<String, String> {
     if id > (1 << 53) - 1 {
         return Err(INVALID.into());
     }
-    Ok(format!("{provider}/{id}"))
+    match kind {
+        None => Ok(format!("{provider}/{id}")),
+        Some(kind) if crate::omp::usage::reset_id_accepted(kind) => {
+            Ok(format!("{provider}/{id}:{kind}"))
+        }
+        Some(_) => Err(INVALID.into()),
+    }
 }
 
 /// A misspelled time, a recurrence, or a partial schedule must never become an immediate spend.
@@ -983,8 +1002,10 @@ async fn reset(hub: &Hub, op: &str, input: &Value) -> Result<String, String> {
             &omp,
             word.admission("omp.reset"),
             target,
+            ResetVia::Tool,
         )
-        .await?;
+        .await
+        .map_err(ResetFailure::detail)?;
         (result, "reset command completed")
     };
     // The listing can contain account names, organizations and email addresses.
@@ -992,30 +1013,90 @@ async fn reset(hub: &Hub, op: &str, input: &Value) -> Result<String, String> {
     Ok(result)
 }
 
-/// Claim one canonical [`reset_target`] before starting OMP. The result may contain raw
-/// child output; direct relay commands must not forward it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResetVia {
+    Tool,
+    Command,
+}
+
+#[derive(Debug)]
+pub(crate) enum ResetFailure {
+    Busy,
+    Upgrade,
+    Lookup,
+    Selection(&'static str),
+    Unconfirmed(String),
+}
+
+impl ResetFailure {
+    fn detail(self) -> String {
+        match self {
+            Self::Busy => "another reset is still running; this call did not start".into(),
+            Self::Upgrade => "naming a reset requires OMP 19.8.10 or newer; nothing spent".into(),
+            Self::Lookup => "could not check saved resets; nothing spent".into(),
+            Self::Selection(why) => {
+                format!("{why}. Nothing spent. List resets and use the requested choice.")
+            }
+            Self::Unconfirmed(why) => why,
+        }
+    }
+}
+
+/// Both entry points check the selection before claiming the account. Never interpret
+/// an error after starting OMP as proof that the claim can be released.
 pub(crate) async fn spend_reset(
     store: &Store,
     gate: &tokio::sync::Mutex<()>,
     omp: &std::path::Path,
     owner: crate::store::lead::OwnerAdmission,
     target: String,
-) -> Result<String, String> {
-    let _guard = gate.try_lock().map_err(|_| {
-        "another reset is still running; this call did not start. Wait for the first result \
-         before proceeding with any other requested account"
-    })?;
-    let claim = LeadWrite::ResetOnce {
-        owner,
-        target: target.clone(),
-    };
-    if let LeadDone::Refused(why) = store.lead(claim).await.map_err(|e| e.to_string())? {
-        return Err(format!(
+    via: ResetVia,
+) -> Result<String, ResetFailure> {
+    use crate::omp::usage;
+
+    let _guard = gate.try_lock().map_err(|_| ResetFailure::Busy)?;
+    let (account, kind) = reset_parts(&target);
+    let used = |why: &str| {
+        ResetFailure::Unconfirmed(format!(
             "{why}; each account runs once per owner message. No new attempt was made. \
              This does not establish the previous outcome; check the original result and list balances."
-        ));
+        ))
+    };
+    let key = account.to_owned();
+    let (owner, key, earlier) = store
+        .read(move |r| {
+            let earlier = r.reset_refusal(&owner, &key, crate::sys::now_ms())?;
+            Ok((owner, key, earlier))
+        })
+        .await
+        .map_err(|e| ResetFailure::Unconfirmed(e.to_string()))?;
+    if let Some(why) = earlier {
+        return Err(used(why));
     }
-    use_reserved_reset(omp, target).await
+    let named = usage::named_resets(omp)
+        .await
+        .map_err(|_| ResetFailure::Lookup)?;
+    if !named && kind.is_some() {
+        return Err(ResetFailure::Upgrade);
+    }
+    // Legacy OMP tools spend by account alone. Direct commands always require a listing.
+    if named || via == ResetVia::Command {
+        let rows = usage::reset_accounts(omp, CHILD_WAIT)
+            .await
+            .map_err(|_| ResetFailure::Lookup)?;
+        usage::check_reset(&rows, &target, named).map_err(ResetFailure::Selection)?;
+    }
+    let claim = LeadWrite::ResetOnce { owner, target: key };
+    if let LeadDone::Refused(why) = store
+        .lead(claim)
+        .await
+        .map_err(|e| ResetFailure::Unconfirmed(e.to_string()))?
+    {
+        return Err(used(&why));
+    }
+    use_reserved_reset(omp, target)
+        .await
+        .map_err(ResetFailure::Unconfirmed)
 }
 
 /// Both paths hold the same reset lock and have already committed their one-use claim.
@@ -1023,21 +1104,20 @@ pub(super) async fn use_reserved_reset(
     omp: &std::path::Path,
     target: String,
 ) -> Result<String, String> {
-    child(&[
-        omp.display().to_string(),
-        "usage".into(),
-        "reset".into(),
-        target,
-    ])
+    child(
+        &[
+            omp.display().to_string(),
+            "usage".into(),
+            "reset".into(),
+            target,
+        ],
+        &crate::omp::child_env(),
+    )
     .await
 }
 
-/// Runs one bounded child with the owner's environment; its output is the result.
-async fn child(argv: &[String]) -> Result<String, String> {
-    let values: Vec<(&str, String)> = CHILD_ENV
-        .iter()
-        .filter_map(|k| std::env::var(k).ok().map(|v| (*k, v)))
-        .collect();
+/// Runs one bounded child with its command-specific environment.
+async fn child(argv: &[String], values: &[(&str, String)]) -> Result<String, String> {
     let env: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let done = command::run(&Spec {
         argv,
@@ -1475,7 +1555,7 @@ mod tests {
     fn reset_reply_wait_covers_the_child_and_termination() {
         let tool = crate::hub::tool::definition(crate::omp::tools::LEAD_BRIDGE.name, false);
         let wait = tool["op_timeout_ms"]["omp.reset"].as_u64().unwrap();
-        assert!(Duration::from_millis(wait) > CHILD_WAIT + 2 * KILL_GRACE);
+        assert!(Duration::from_millis(wait) > 2 * (CHILD_WAIT + 2 * KILL_GRACE));
     }
 
     #[test]
@@ -1488,9 +1568,20 @@ mod tests {
             "codex/+1",
             "codex/1/2",
             "codex/9007199254740992",
+            "codex/1:",
+            "codex/1:a:b",
+            "codex/1: type",
+            "codex/1:a/b",
+            "codex/1:$(id)",
+            "codex/1:종류",
         ] {
             assert!(reset_target(invalid).is_err(), "{invalid}");
         }
+        assert!(reset_target(&format!("codex/1:{}", "a".repeat(129))).is_err());
+        assert_eq!(
+            reset_target("CLAUDE/002:Full_A.1-2").unwrap(),
+            "anthropic/2:Full_A.1-2"
+        );
     }
 
     #[tokio::test]

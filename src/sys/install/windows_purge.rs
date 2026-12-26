@@ -2,13 +2,14 @@
 //! from config, the database, a session's working directory or a package installation.
 
 use std::fs::{self, File};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use winsafe::{SHGetKnownFolderPath, co};
 
 use super::{BINARY, atomic_temp, native_root, unrelated};
 use crate::config::valid_name;
+use crate::hub::setup_completion;
 use crate::omp::transcript::session_file_id;
 use crate::sys::fs::{
     open_checked_private, open_checked_sidecar, pin_workspace_dir, read_private,
@@ -113,6 +114,9 @@ enum Folder {
     Runtime,
     Empty,
     State,
+    Lsp,
+    Plugin,
+    Superkit,
     Logs,
     UpdateResults,
     SessionLogs,
@@ -141,6 +145,9 @@ fn child(folder: Folder, name: &str) -> Option<Folder> {
         (F::Root, "secrets") => F::Secrets,
         (F::Root, "runtime") => F::Runtime,
         (F::Root, "state") => F::State,
+        (F::State, "omp-lsp") => F::Lsp,
+        (F::Lsp, "plugin") => F::Plugin,
+        (F::State, "superkit") => F::Superkit,
         (F::State, "logs") => F::Logs,
         (F::State, "backup") => F::Backup,
         (F::State, "config") => F::ConfigCopy,
@@ -200,6 +207,25 @@ fn relay_file(name: &str) -> bool {
     }
 }
 
+fn state_file(name: &str) -> bool {
+    matches!(
+        name,
+        "cataly.db"
+            | "stall-exit"
+            | "discord-profile.json"
+            | "profile.md"
+            | "lead-instructions.md"
+            | "profile-migration.json"
+            | "core-migration.json"
+            | "omp-overlay.yml"
+            | "omp-overlay.no-fallback.yml"
+            | "omp-overlay-lane.yml"
+            | "omp-overlay-lane.no-fallback.yml"
+            | "omp-overlay-look-only.yml"
+            | "omp-overlay-look-only.no-fallback.yml"
+    )
+}
+
 fn known_file(folder: Folder, name: &str) -> bool {
     use crate::worker::enrol::name_ok;
     use Folder as F;
@@ -233,16 +259,8 @@ fn known_file(folder: Folder, name: &str) -> bool {
                 .is_some_and(|key| name_ok(key.strip_suffix(".pub").unwrap_or(key)))
         }
         F::Runtime => name == "hub.sock",
-        F::State => matches!(
-            name,
-            "cataly.db"
-                | "stall-exit"
-                | "discord-profile.json"
-                | "profile.md"
-                | "lead-instructions.md"
-                | "profile-migration.json"
-                | "core-migration.json"
-        ),
+        F::State => state_file(name),
+        F::Plugin => name == "lsp.json",
         F::Backup => between("cataly-v", ".db").is_some_and(digits),
         F::ConfigCopy => name == "cataly.toml",
         F::StoreCopy => matches!(name, "cataly.db" | ".cataly.db.tmp"),
@@ -298,11 +316,14 @@ fn known_file(folder: Folder, name: &str) -> bool {
                 file.strip_suffix(".jsonl").is_some_and(valid_name)
             }
         }
-        F::Empty | F::Runs | F::Sessions | F::Lanes => false,
+        F::Empty | F::Runs | F::Sessions | F::Lanes | F::Lsp | F::Superkit => false,
     }
 }
 
 fn walk(dir: &Path, folder: Folder, remove: bool) -> Result<(), String> {
+    if folder == Folder::Superkit {
+        return walk_superkit(dir, remove);
+    }
     for entry in at(dir, fs::read_dir(dir))? {
         let path = at(dir, entry)?.path();
         let name = path
@@ -340,17 +361,86 @@ fn walk(dir: &Path, folder: Folder, remove: bool) -> Result<(), String> {
                 name.strip_suffix(suffix)
                     .is_some_and(|db| db.contains(".db") && known_file(folder, db))
             });
+        let setup_marker = folder == Folder::State && name == setup_completion::MARKER;
         let checked = if sidecar {
             open_checked_sidecar(&path)
-        } else if known_file(folder, name) {
+        } else if setup_marker || known_file(folder, name) {
             open_checked_private(&path)
         } else {
             return Err(unrelated(&path));
         };
-        let _file = checked
+        let mut file = checked
             .map_err(|e| e.to_string())?
             .ok_or_else(|| unrelated(&path))?;
+        if setup_marker {
+            let mut bytes = [0; setup_completion::SIGNAL.len()];
+            if at(&path, file.metadata())?.len() != bytes.len() as u64 {
+                return Err(unrelated(&path));
+            }
+            at(&path, file.read_exact(&mut bytes))?;
+            if bytes != setup_completion::SIGNAL {
+                return Err(unrelated(&path));
+            }
+        }
         if remove {
+            at(&path, fs::remove_file(&path))?;
+        }
+    }
+    Ok(())
+}
+
+fn walk_superkit(root: &Path, remove: bool) -> Result<(), String> {
+    use crate::omp::superkit;
+
+    let active = superkit::purge_active(root)?;
+    for entry in at(root, fs::read_dir(root))? {
+        let path = at(root, entry)?.path();
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| unrelated(&path))?;
+        if name == "active.json" {
+            let expected = active.as_deref().ok_or_else(|| unrelated(&path))?;
+            if read_private(&path, expected.len() as u64)
+                .map_err(|e| e.to_string())?
+                .as_deref()
+                != Some(expected)
+            {
+                return Err(unrelated(&path));
+            }
+            if remove {
+                at(&path, fs::remove_file(&path))?;
+            }
+        } else {
+            let pin = pin_data(&path, !remove)?.ok_or_else(|| unrelated(&path))?;
+            let inventory = superkit::purge_inventory(root, name)?;
+            walk_revision(&path, &inventory, remove)?;
+            drop(pin);
+            if remove {
+                at(&path, fs::remove_dir(&path))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn walk_revision(
+    dir: &Path,
+    inventory: &crate::omp::superkit::PurgeInventory,
+    remove: bool,
+) -> Result<(), String> {
+    for entry in at(dir, fs::read_dir(dir))? {
+        let path = at(dir, entry)?.path();
+        if inventory.directory(&path) {
+            let pin = pin_data(&path, !remove)?.ok_or_else(|| unrelated(&path))?;
+            walk_revision(&path, inventory, remove)?;
+            drop(pin);
+            if remove {
+                at(&path, fs::remove_dir(&path))?;
+            }
+        } else if !inventory.matches_file(&path)? {
+            return Err(unrelated(&path));
+        } else if remove {
             at(&path, fs::remove_file(&path))?;
         }
     }
@@ -513,6 +603,115 @@ mod tests {
     }
 
     #[test]
+    fn purge_removes_hosted_chat_overlays_and_only_the_analyzer_plugin() {
+        use crate::config::session::MemoryBackend;
+        use crate::omp::launch;
+        use crate::omp::tools::{Eval, Role};
+
+        let i = Install::new();
+        let state = &i.paths.state_dir;
+        ensure_private_dir(state).unwrap();
+        for role in [Role::Lead, Role::Lane, Role::LookOnly] {
+            launch::write_overlay(state, None, role, Eval::Deny, MemoryBackend::Omp, None).unwrap();
+        }
+        launch::analyzer::attach(&mut Vec::new(), state, None);
+        let plugin = state.join("omp-lsp/plugin/lsp.json");
+        assert!(plugin.is_file());
+        i.run(Step::Check).unwrap();
+        i.run(Step::Remove).unwrap();
+        i.run(Step::Finish).unwrap();
+        assert!(!state.exists());
+    }
+
+    #[test]
+    fn purge_checks_superkit_against_its_archive_and_refuses_foreign_or_linked_members() {
+        use std::io::{Cursor, Write as _};
+
+        let i = Install::new();
+        let root = i.paths.state_dir.join("superkit");
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let files = [
+            ("index.ts", "export default {}"),
+            (
+                "package.json",
+                r#"{"name":"omp-superkit","version":"0.5.6","omp":{"extensions":["./index.ts"]}}"#,
+            ),
+            ("skills/example/SKILL.md", "skill"),
+        ];
+        for (name, text) in files {
+            zip.start_file(
+                format!("omp-superkit/{name}"),
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        let bytes = zip.finish().unwrap().into_inner();
+        let digest = crate::config::sha256_hex(&bytes);
+        let dir = root.join(&digest);
+        let package = dir.join("omp-superkit");
+        for (name, text) in files {
+            let path = package.join(name);
+            ensure_private_dir(path.parent().unwrap()).unwrap();
+            write_atomic(&path, text.as_bytes()).unwrap();
+        }
+        let license = include_str!("../../../LICENSE").replace("\r\n", "\n");
+        for base in [&dir, &package] {
+            write_atomic(&base.join("LICENSE"), license.as_bytes()).unwrap();
+        }
+        write_atomic(&dir.join("package.zip"), &bytes).unwrap();
+        let record = format!(
+            r#"{{"tag":"v0.5.6","commit":"{}","digest":"{digest}"}}"#,
+            "a".repeat(40)
+        );
+        write_atomic(&dir.join("provenance.json"), record.as_bytes()).unwrap();
+        let receipt = dir.join(format!("probe-{}", "b".repeat(64)));
+        write_atomic(&receipt, b"ok").unwrap();
+        i.run(Step::Check).unwrap();
+        write_atomic(&root.join("active.json"), record.as_bytes()).unwrap();
+        let unknown = package.join("skills/example/notes.md");
+        write_atomic(&unknown, b"mine").unwrap();
+        assert!(i.run(Step::Remove).is_err());
+        assert_eq!(fs::read(&unknown).unwrap(), b"mine");
+        fs::remove_file(unknown).unwrap();
+        let member = package.join("skills/example/SKILL.md");
+        write_atomic(&member, b"edited").unwrap();
+        assert!(i.run(Step::Remove).is_err());
+        assert_eq!(fs::read(&member).unwrap(), b"edited");
+        write_atomic(&member, b"skill").unwrap();
+        let outside = i.local.join("outside");
+        fs::hard_link(&member, &outside).unwrap();
+        assert!(i.run(Step::Remove).is_err());
+        assert_eq!(fs::read(&outside).unwrap(), b"skill");
+        fs::remove_file(outside).unwrap();
+        i.run(Step::Remove).unwrap();
+        assert!(!root.exists());
+    }
+
+    #[test]
+    fn purge_accepts_only_the_private_discord_setup_signal_in_state() {
+        let i = Install::new();
+        let state = &i.paths.state_dir;
+        ensure_private_dir(state).unwrap();
+        setup_completion::register(state).unwrap();
+        i.run(Step::Check).unwrap();
+
+        let marker = state.join(setup_completion::MARKER);
+        for bytes in [b"foreign\n".as_slice(), b"discord", b"discord\nextra"] {
+            write_atomic(&marker, bytes).unwrap();
+            assert!(i.run(Step::Check).is_err());
+        }
+        setup_completion::register(state).unwrap();
+        grant_world_read(&marker);
+        assert!(i.run(Step::Check).is_err());
+
+        let other = Install::new();
+        other.write("config.toml");
+        setup_completion::register(other.paths.config_file.parent().unwrap()).unwrap();
+        assert!(other.run(Step::Check).is_err());
+    }
+
+    #[test]
     fn finish_retries_a_partly_removed_pair_without_erasing_a_workspace() {
         let i = Install::new();
         ensure_private_dir(&i.paths.state_dir).unwrap();
@@ -567,6 +766,11 @@ mod tests {
             "package/lock",
             "state/worker/project/file",
             "state/logs/notes.txt",
+            "state/omp-overlay-other.yml",
+            "state/omp-lsp/lsp.json",
+            "state/omp-lsp/plugin/index.ts",
+            "state/omp-lsp/plugin/rust-analyzer",
+            "state/superkit/notes.md",
             "state/logs/update.results/notes.json",
             "state/files/relay/discord-notes.txt",
         ] {

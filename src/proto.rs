@@ -77,6 +77,8 @@ pub(crate) mod method {
     pub(crate) const SLACK_UPLOAD: &str = "slack.upload";
     /// The orderly stop the restart option of `cataly update` asks for.
     pub(crate) const HUB_STOP: &str = "hub.stop";
+    /// A distinct method so older hubs refuse rather than ignore the job-idle requirement.
+    pub(crate) const HUB_STOP_FOR_UNINSTALL: &str = "hub.stop_for_uninstall";
     pub(crate) const VOICE_STATUS: &str = "voice.status";
     pub(crate) const VOICE_RESTART: &str = "voice.restart";
     pub(crate) const VOICE_REPLY: &str = "voice.reply";

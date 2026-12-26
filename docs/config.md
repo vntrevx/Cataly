@@ -258,13 +258,18 @@ does not see your shell's environment, so it:
   repeats and folders with `:`, `"`, `\` or control characters are left out. The line is printed;
 - keeps absolute `XDG_CONFIG_HOME`, `XDG_STATE_HOME` and `XDG_DATA_HOME` values from the current
   environment in both the systemd unit and launchd agent, so the hub uses the same config, store
-  and program folder. OMP child processes also follow these XDG homes from the shell.
-  Unset, empty and relative values are ignored; explicit service commands refuse absolute non-UTF-8
-  values before writing the definition. Refresh captures these values again;
+  and program folder. Local OMP sessions use these homes too. Unset, empty and relative values
+  are ignored; explicit service commands refuse absolute non-UTF-8 values before writing the
+  definition. Refresh captures these values again;
 - reads provider keys from `secrets/service.env` next to the config file (owner-only, mode `600`).
   A new file gets each `[sessions] credentials` name found in your current environment as
   `NAME=value`, and the others as commented lines to fill in. An existing file is never changed;
   the names it lacks are printed. Restart the service after editing it.
+
+On Unix, OMP processes the hub starts directly inherit `XDG_RUNTIME_DIR` when absolute and
+`DBUS_SESSION_BUS_ADDRESS` when non-empty, so OMP can use provider sign-ins in your keyring.
+A managed hub gets these from the service manager, not the generated unit or agent. Tern
+sessions keep the terminal's own values. The hub sends neither variable to remote workers.
 
 On Linux, a shell-only custom `XDG_CONFIG_HOME` remains unsupported. The shell and systemd user
 manager must agree on the config home: the unit is written below the shell's config home, but the
@@ -433,7 +438,7 @@ usable by hosted code. See [the safety limits](../DESIGN.md#92-accidental-spend-
 | `cap` | integer | `8` | 1–32 | Live OMP sessions at most, all roles together. |
 | `superkit_auto_update` | boolean | `true` | | After the owner enables Superkit, fetch and install verified stable releases. `false` keeps the existing installation without making release requests. |
 | `memory_backend` | string | `"omp"` | `omp`, `mnemopi`, `off` | Memory for normal hosted sessions; `omp` leaves the choice to the running OMP profile and project settings. |
-| `credentials` | list of strings | `[]` | environment variable names: upper-case letters, digits, `_`, not starting with a digit, not starting with `CATALY_` | Variables passed from the hub's environment to OMP (provider keys). Nothing else is passed. A name the hosted policy pins (`PI_PY`, `PI_JS`) gets the overlay's value instead. |
+| `credentials` | list of strings | `[]` | environment variable names: upper-case letters, digits, `_`, not starting with a digit, not starting with `CATALY_` | Additional variables (provider keys) the hub passes to local headless OMP sessions. A name the hosted policy pins (`PI_PY`, `PI_JS`) gets the overlay's value instead. |
 | `extra_flags` | list of strings | `[]` | `--name` or `--name=value` only | Extra OMP command-line flags. Refused: flags the hub sets itself (`--mode`, `--session-dir`, `--resume`/`-r`, `--continue`/`-c`, `--restore`, `--fork`, `--print`/`-p`, `--goal`, `--plan`, `--approval-mode`, `--auto-approve`, `--yolo`, `--cwd`, `--config`, `--model`, `--thinking`, `--append-system-prompt`, `--system-prompt`, `--tools`, `--no-session`), `--extension`, and anything starting with `approval` or containing `approve`. |
 | `spend_phrases` | list of strings | `[]` | any; matched case-insensitively, blanks dropped | Cancel a headless OMP dialog only if it matches a phrase you list. No built-in spending phrases. Repeated matches do not stop the session. |
 | `runtime` | string | `"headless"` | `headless`, `tern` | Where new sessions on this machine run. Work sessions on remote workers always run headless, independent of this setting. A stored session keeps the runtime selected when it started. |
@@ -478,7 +483,12 @@ doesn't do that. If you are already at quota, use a text command without a model
 `/usage-reset` asks OMP for the saved and usable counts by account. No model turn or
 redemption is needed. On Discord, use the command picker in a watched room for a private
 reply. A text reply is visible to that conversation and contains provider IDs, local account
-numbers and counts, not emails, account names or credentials.
+numbers, counts and reset options, not emails, account names or credentials.
+
+On OMP 19.8.10 or newer, if resets clear different limits, use the full selector
+shown for the kind you want, for example `anthropic/2:full-reset`. Use that selector
+in place of the account below, including for schedules. Cataly checks your choice
+before it reserves or uses a reset. It never substitutes another kind.
 
 Only the configured owner can use this command. To spend **one** saved reset, give the
 listed account and the explicit count `1`. For example, `/usage-reset openai-codex/2 1`

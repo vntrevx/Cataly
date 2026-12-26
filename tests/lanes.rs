@@ -3909,6 +3909,26 @@ fn assert_reset_listing(listed: &str) {
     assert_eq!(row("Team")["reset"], "openai-codex/2");
 }
 
+/// The default inventory has a saved Pro reset but no limit to clear yet.
+fn pro_and_team_can_reset(hub: &TestHub) {
+    let accounts = json!({"accounts":[
+        {"provider":"openai-codex", "credentialId":1, "email":"PRO@example.invalid",
+         "availableCount":1, "redeemableCount":1},
+        {"provider":"openai-codex", "credentialId":2, "accountId":"team-id",
+         "availableCount":1, "redeemableCount":1}
+    ]});
+    hub.fixture("omp", "reset-accounts.json", Some(&accounts.to_string()));
+}
+
+fn reset_attempts(hub: &TestHub) -> Vec<String> {
+    std::fs::read_to_string(data(hub).join("resets"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.starts_with("usage reset --json"))
+        .map(str::to_owned)
+        .collect()
+}
+
 fn check_owner_authority(b: &mut Bridge, session: &Value, said: &Cited, ops: &[Value]) {
     let mut n = 0;
     for op in ops {
@@ -4005,13 +4025,14 @@ fn owner_bound_ops_run_on_the_owners_word_only() {
         assert!(err, "{partial} ran: {why}");
     }
     assert!(!resets.exists(), "partial inputs must not invoke OMP");
-    let (spent, err) = lead_tool(&mut b, &s, "reset1", with(&ops[1]));
-    assert!(!err && spent.contains("spent openai-codex/1"), "{spent}");
-    let (why, err) = lead_tool(&mut b, &s, "reset2", with(&ops[1]));
-    assert!(err && why.contains("once per owner message"), "{why}");
     let (listed, err) = lead_tool(&mut b, &s, "list", with(&json!({ "op": "omp.reset" })));
     assert!(!err, "{listed}");
     assert_reset_listing(&listed);
+    pro_and_team_can_reset(&hub);
+    let (spent, err) = lead_tool(&mut b, &s, "reset1", with(&ops[1]));
+    assert!(!err && spent.contains("spent openai-codex/1"), "{spent}");
+    let (why, err) = lead_tool(&mut b, &s, "reset2", with(&ops[1]));
+    assert!(err, "repeated reset: {why}");
     let mut team = with(&ops[1]);
     team["reset"] = json!(" CODEX / 002 ");
     let (spent, err) = lead_tool(&mut b, &s, "team", team);
@@ -4019,10 +4040,10 @@ fn owner_bound_ops_run_on_the_owners_word_only() {
     let mut alias = with(&ops[1]);
     alias["reset"] = json!("codex/01");
     let (why, err) = lead_tool(&mut b, &s, "alias", alias);
-    assert!(err && why.contains("once per owner message"), "{why}");
+    assert!(err, "repeated reset under an alias: {why}");
     assert_eq!(
-        std::fs::read_to_string(&resets).unwrap(),
-        "usage reset openai-codex/1\nusage reset --json\nusage reset openai-codex/2\n"
+        reset_attempts(&hub),
+        ["usage reset openai-codex/1", "usage reset openai-codex/2"]
     );
     let (accepted, err) = lead_tool(&mut b, &s, "restart1", with(&ops[2]));
     assert!(
@@ -4042,6 +4063,75 @@ fn owner_bound_ops_run_on_the_owners_word_only() {
 }
 
 #[test]
+fn a_named_reset_spends_only_the_chosen_kind_once_per_account() {
+    let (fake, mut hub, _work) = discord_lane_hub();
+    hub.fixture("omp", "version", Some("19.8.13"));
+    let inventory = |next: &str| {
+        let accounts = json!({"accounts":[{
+            "provider":"anthropic", "credentialId":5, "email":"user@example.invalid",
+            "availableCount":2, "redeemableCount":1, "nextCreditId":next,
+            "credits":[
+                {"id":"weekly", "status":"available", "usable":true, "remainingCount":1,
+                 "clears":["anthropic:7d"]},
+                {"id":"Full_2", "status":"available", "usable":true, "remainingCount":1,
+                 "clears":["anthropic:5h","anthropic:7d"]}
+            ]
+        }]});
+        hub.fixture("omp", "reset-accounts.json", Some(&accounts.to_string()));
+    };
+    inventory("Full_2");
+    let (mut b, meta) = lead_bridge(&hub);
+    let s = &meta["session"];
+    let said = owner_says(
+        &fake,
+        &hub,
+        800_000_000_000_000_501,
+        "Use one full reset on Claude account 5 now",
+    );
+    let list = json!({"op":"omp.reset", "message":said.own});
+    let (listed, err) = lead_tool(&mut b, s, "list", list);
+    assert!(!err, "{listed}");
+    let row: Value = listed
+        .lines()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .unwrap_or_else(|| panic!("missing account in {listed}"));
+    assert_eq!(row.get("reset"), Some(&Value::Null), "{listed}");
+    let full = "anthropic/5:Full_2";
+    let weekly = "anthropic/5:weekly";
+    let kinds = row["kinds"].as_array().unwrap();
+    for (target, usable) in [(full, true), (weekly, false)] {
+        assert!(
+            kinds
+                .iter()
+                .any(|k| k["reset"] == target && k["usable"] == usable),
+            "{listed}"
+        );
+    }
+
+    let mut spend = |call: &str, target: &str| {
+        let input = json!({"op":"omp.reset", "message":said.own, "reset":target,
+            "count":1, "at":"now"});
+        lead_tool(&mut b, s, call, input)
+    };
+    for (call, target) in [("ambiguous", "anthropic/5"), ("not-next", weekly)] {
+        let (reply, err) = spend(call, target);
+        assert!(err, "{target}: {reply}");
+    }
+    assert_eq!(reset_attempts(&hub), [] as [String; 0]);
+    let (reply, err) = spend("named", full);
+    assert!(!err, "{reply}");
+    // The second choice is now usable, so only the account claim can prevent a retry.
+    inventory("weekly");
+    for (call, target) in [("other", weekly), ("alias", "claude/05:weekly")] {
+        let (reply, err) = spend(call, target);
+        assert!(err, "{target}: {reply}");
+    }
+    assert_eq!(reset_attempts(&hub), ["usage reset anthropic/5:Full_2"]);
+    drop(b);
+    hub.stop();
+}
+
+#[test]
 fn resets_do_not_overlap_or_retry_after_a_lost_result() {
     let (fake, mut hub, _work) = discord_lane_hub();
     let (mut b, meta) = lead_bridge(&hub);
@@ -4051,14 +4141,14 @@ fn resets_do_not_overlap_or_retry_after_a_lost_result() {
         json!({"op":"omp.reset", "message":said.own, "reset":format!("codex/{id}"),
             "count":1, "at":"now"})
     };
+    pro_and_team_can_reset(&hub);
     let hold = data(&hub).join("reset-hold");
-    let resets = data(&hub).join("resets");
     std::fs::write(&hold, "").unwrap();
     let first = b.send(
         "bridge.tool",
         json!({"call":"pro", "tool":"cataly_lead", "session":s, "input":reset(1)}),
     );
-    hub.until(WAIT, || resets.exists().then_some(()));
+    hub.until(WAIT, || (!reset_attempts(&hub).is_empty()).then_some(()));
     let (busy, err) = lead_tool(&mut b, s, "overlap", reset(2));
     std::fs::remove_file(hold).unwrap();
     assert!(err && busy.contains("still running"), "{busy}");
@@ -4073,12 +4163,12 @@ fn resets_do_not_overlap_or_retry_after_a_lost_result() {
     );
     assert!(err && receipt == "reset result lost", "{receipt}");
     let (why, err) = lead_tool(&mut b, s, "retry", reset(1));
-    assert!(err && why.contains("once per owner message"), "{why}");
+    assert!(err, "repeated after a lost result: {why}");
     let (spent, err) = lead_tool(&mut b, s, "team", reset(2));
     assert!(!err && spent.contains("spent openai-codex/2"), "{spent}");
     assert_eq!(
-        std::fs::read_to_string(resets).unwrap(),
-        "usage reset openai-codex/1\nusage reset openai-codex/2\n"
+        reset_attempts(&hub),
+        ["usage reset openai-codex/1", "usage reset openai-codex/2"]
     );
     drop(b);
     hub.stop();

@@ -246,8 +246,11 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
     daemon runs, unless the Windows owner explicitly requests an orderly stop with removal. Busy
     work is not interrupted. Control Panel and Installed apps open the same per-user confirmation.
     Delete local data and the installer's own private OMP copy only on a separate, explicit request.
-    Refuse redirected or nonstandard data roots. Never remove shared OMP logins. Reinstallation
-    detects saved settings and checks them before offering to start again.
+    Refuse redirected or nonstandard data roots. Never remove shared OMP logins. Setup must
+    offer an update rather than an unsupported removal command on older clients. Confirmed
+    removal and job admission exclude each other. Reopening Setup after interrupted cleanup
+    can finish removing the remaining program files, not add a purge or remove a new install.
+    Reinstallation detects saved settings and checks them before offering to start again.
 
 ### E. Update notice (IR-21, IR-22)
 

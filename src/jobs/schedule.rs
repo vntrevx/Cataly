@@ -16,7 +16,7 @@ use crate::sys::now_ms;
 
 use super::cron::Cron;
 use super::event::{Emit, EventKind, Severity, build};
-use super::{Command, Ctx, JobsError, RunClaim, duration_ms, log_failure};
+use super::{Command, Ctx, Denied, JobsError, RunClaim, duration_ms, log_failure};
 
 /// An occurrence this late or later is skipped, never replayed.
 pub(super) const LATE_MS: i64 = 60_000;
@@ -339,7 +339,11 @@ impl Sched {
         let name = job.name.as_str();
         let consume = matches!(job.trigger, Trigger::Once { .. });
         let interval = job.trigger.every().is_some();
-        let try_run = |at| ctx.claim(job).map(|claim| (at, claim));
+        let try_run = |at| match ctx.claim(job) {
+            Ok(claim) => Some(Ok((at, claim))),
+            Err(Denied::Overlap) => None,
+            Err(Denied::Uninstall(stop)) => Some(Err(stop)),
+        };
         let mut skips = Vec::new();
         let (run, next) = match &job.trigger {
             Trigger::Cron { cron, zone, .. } => {
@@ -370,6 +374,18 @@ impl Sched {
                     skips.push((1, OVERLAP));
                     (None, Some(now.saturating_add(duration_ms(*every))))
                 }
+            }
+        };
+
+        let run = match run.transpose() {
+            Ok(run) => run,
+            Err(mut stop) => {
+                // A pending stop isn't overlap. Keep the occurrence durable and requeue it
+                // if writing the acceptance failed, even for a one-shot.
+                if stop.wait_for(|&accepted| accepted).await.is_err() {
+                    self.refresh(ctx, name).await?;
+                }
+                return Ok(());
             }
         };
 
@@ -550,6 +566,49 @@ mod tests {
         sched.reconcile(&ctx, &Config::default()).await.unwrap();
         assert_eq!(sched.slots.capacity(), 0);
         assert_eq!(sched.heap.capacity(), 0);
+    }
+
+    #[tokio::test]
+    async fn uninstall_and_a_due_one_shot_cannot_both_win_admission() {
+        use futures_util::FutureExt as _;
+
+        let cmd = command(&std::env::current_dir().unwrap(), SUCCESS);
+        let at = Timestamp::from_millisecond(now_ms() + 60_000).unwrap();
+        let cfg = format!("[jobs.o]\nkind = \"once\"\nat = \"{at}\"\n{cmd}");
+        for accepted in [true, false] {
+            let (ctx, _stop, _dir) = ctx_with(&cfg, "sched-uninstall");
+            let jobs = jobs_of(&ctx);
+            let mut sched = Sched::default();
+            sched.reconcile(&ctx, &ctx.config()).await.unwrap();
+            let due = at.as_millisecond();
+            let accept = jobs.reserve_uninstall().unwrap();
+            assert!(matches!(jobs.run_once("o").await, Err(JobsError::Stopped)));
+            let fire = sched.fire_due(&ctx, due);
+            tokio::pin!(fire);
+            assert!(fire.as_mut().now_or_never().is_none());
+            if accepted {
+                accept();
+            } else {
+                drop(accept);
+            }
+            fire.await.unwrap();
+            let row = ctx.store.read(|r| r.job("o")).await.unwrap().unwrap();
+            assert_eq!(row.skipped, 0);
+            if accepted {
+                assert!(!row.consumed);
+                assert_eq!(row.next_due_ms, Some(due));
+                assert!(matches!(jobs.run_once("o").await, Err(JobsError::Stopped)));
+            } else {
+                // The failed reply released the very occurrence that was waiting.
+                let done =
+                    tokio::time::timeout(Duration::from_secs(5), ctx.commands.lock().await.recv())
+                        .await
+                        .unwrap();
+                assert!(matches!(done, Some(Command::OnceFinished(_))));
+                let run = ctx.store.read(|r| r.last_run("o")).await.unwrap().unwrap();
+                assert_eq!((run.scheduled_ms, run.exit_code), (due, Some(0)));
+            }
+        }
     }
 
     #[tokio::test]

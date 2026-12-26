@@ -58,9 +58,9 @@ impl Request {
     fn terms(&self, id: &str, state: &str, en: bool) -> String {
         let at = timers::when(self.due_ms);
         let mut text = if en {
-            format!("{state} {id}: {} x1 at {at}; resume: ", self.target)
+            format!("{state} {id}: `{}` x1 at {at}; resume: ", self.target)
         } else {
-            format!("{state} {id}: {} 1장 · {at} · 재개: ", self.target)
+            format!("{state} {id}: `{}` 1장 · {at} · 재개: ", self.target)
         };
         match &self.resume {
             Some(to) => text.push_str(&to.label()),
@@ -303,7 +303,7 @@ pub(crate) async fn manage<T: Runtime>(
                 doc: request.encode().map_err(|_| unavailable)?,
                 source: ResetSource::Order {
                     owner: source,
-                    target: request.target,
+                    target: owner::reset_parts(&request.target).0.to_owned(),
                 },
                 binding: request.binding,
                 id,

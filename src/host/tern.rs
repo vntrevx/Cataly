@@ -141,11 +141,10 @@ impl Tern {
             format!("CATALY_LAUNCH={token}"),
             format!("CATALY_SOCKET={}", self.socket.display()),
         ]);
-        // The probe's variables (notifications off, profile overrides), as headless sessions get them,
-        // then the overlay's policy pins: the tab inherits the terminal's environment, and OMP ranks
-        // a bound variable above `--config` and fills an unset one from `.env` (DESIGN 12.2 A13).
+        // Keep the terminal's own session bus and runtime directory off the command line.
+        // The profile and policy pins override the terminal's environment (DESIGN 12.2 A13).
         argv.extend(
-            crate::omp::child_env()
+            crate::omp::profile_env()
                 .into_iter()
                 .chain(pins)
                 .map(|(k, v)| format!("{k}={v}")),

@@ -2,6 +2,7 @@
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
+use super::super::onboarding::{Diagnosis, Receipt};
 use super::{
     ARGUMENTS, CONTENT, FIXTURE, HIDDEN, KOREAN, LEFT, Label, Mode, Package, Session, Stage,
     Wizard, button, co, gui, label, newer_setup, point, show, surface, tr, win,
@@ -20,8 +21,8 @@ pub(super) struct Monitor {
     explanation: gui::Label,
     footnote: gui::Label,
     pub(super) updates: Option<Receiver<Progress>>,
-    pub(super) version: Option<String>,
-    pub(super) report: Option<Report>,
+    pub(super) client: Option<Receipt>,
+    report: Option<Diagnosis>,
     pub(super) fresh: Option<bool>,
     pub(super) prepared: bool,
     pub(super) completed: bool,
@@ -29,6 +30,18 @@ pub(super) struct Monitor {
     pub(super) since: Instant,
     last: Instant,
     seconds: Option<u64>,
+}
+
+fn show_uninstall(installed: bool, check: Option<Diagnosis>) -> bool {
+    installed && check.is_some_and(|check| check.uninstall)
+}
+
+fn removal_stage(installed: bool, check: Option<Diagnosis>) -> Option<Stage> {
+    if show_uninstall(installed, check) || check.is_some_and(|c| c.report == Report::Retiring) {
+        Some(Stage::ConfirmRemoval)
+    } else {
+        installed.then_some(Stage::Install)
+    }
 }
 
 impl Monitor {
@@ -69,7 +82,7 @@ impl Monitor {
             repair: button(window, 364, 351, 155, 38, false),
             remove: button(window, 529, 351, 119, 38, false),
             updates: None,
-            version: None,
+            client: None,
             report: None,
             fresh: None,
             prepared: false,
@@ -79,6 +92,10 @@ impl Monitor {
             last: now,
             seconds: None,
         }
+    }
+
+    pub(super) fn removal(&self) -> Option<Stage> {
+        removal_stage(self.client.is_some(), self.report)
     }
 
     pub(super) fn activity(&mut self) {
@@ -115,6 +132,15 @@ impl Monitor {
 
     fn removal_options(&self) -> win::SysResult<()> {
         self.purge.set_check(false);
+        if self.client.is_none() {
+            return self.info(
+                tr("Finish removing program files", "프로그램 파일 제거 마무리"),
+                tr(
+                    "Only the pending removal will be completed. No new installation or local data will be removed.",
+                    "진행 중인 제거만 마무리해요. 새 설치나 로컬 데이터는 삭제하지 않아요.",
+                ),
+            );
+        }
         show(self.purge.hwnd(), true);
         self.info(
             tr("Keep data for reinstall?", "재설치에 쓸 데이터를 남길까요?"),
@@ -157,6 +183,38 @@ impl Monitor {
     }
 }
 
+#[test]
+fn management_keeps_legacy_diagnostics_without_offering_uninstall() {
+    // Both 0.2.32 and 0.3.0 diagnose normally, even after a rollback.
+    for (token, report) in [("ready", Report::Ready), ("setup", Report::Setup)] {
+        let old = Diagnosis::parse(token);
+        assert_eq!(old.map(|check| check.report), Some(report));
+        assert!(!show_uninstall(true, old));
+        let current = Diagnosis::parse(&format!("{token} uninstall"));
+        assert!(show_uninstall(true, current));
+        assert!(!show_uninstall(false, current));
+    }
+    assert!(!show_uninstall(
+        true,
+        Diagnosis::parse("ready uninstall extra")
+    ));
+}
+
+#[test]
+fn direct_uninstall_offers_update_before_removal_on_old_clients() {
+    let old = Diagnosis::parse("ready");
+    assert!(removal_stage(true, old) == Some(Stage::Install));
+    assert!(removal_stage(true, None) == Some(Stage::Install));
+    assert!(removal_stage(false, None).is_none());
+    let current = Diagnosis::parse("ready uninstall");
+    assert!(removal_stage(true, current) == Some(Stage::ConfirmRemoval));
+    let pending = Some(Diagnosis {
+        report: Report::Retiring,
+        uninstall: false,
+    });
+    assert!(removal_stage(false, pending) == Some(Stage::ConfirmRemoval));
+}
+
 impl Wizard {
     pub(super) fn record_check(&mut self, event: super::Event) {
         use super::Event;
@@ -172,7 +230,7 @@ impl Wizard {
                     Package::Tagged
                 };
             }
-            Event::Installed(version) => self.monitor.version = Some(version),
+            Event::Installed(client) => self.monitor.client = Some(client),
             Event::Home(url) => self.home = Some(url),
             Event::Report(report) if self.monitor.report.is_none() => {
                 self.monitor.report = Some(report);
@@ -190,9 +248,7 @@ impl Wizard {
         self.monitor.report = None;
         self.monitor.fresh = None;
         self.home = None;
-        if !recover {
-            self.monitor.version = None;
-        }
+        self.monitor.client = None;
         self.guide = None;
         self.completion = None;
         self.fault = None;
@@ -212,8 +268,11 @@ impl Wizard {
 
     pub(super) fn checked(&mut self, success: bool) -> win::AnyResult<()> {
         self.session = None;
+        if !success {
+            self.monitor.report = None;
+        }
         if std::mem::take(&mut self.uninstall_requested) {
-            if self.monitor.version.is_some() {
+            if self.monitor.client.is_some() {
                 return self.offer_removal();
             }
             if self.monitor.fresh.is_some() {
@@ -224,7 +283,7 @@ impl Wizard {
         }
         let state = &self.monitor;
         let result = if !success {
-            if state.version.is_none() {
+            if state.client.is_none() {
                 Report::Damaged
             } else {
                 Report::Failed
@@ -236,10 +295,10 @@ impl Wizard {
             self.action.hwnd().SetFocus();
             return Ok(());
         } else {
-            state.report.unwrap_or(Report::Failed)
+            state.report.map_or(Report::Failed, |check| check.report)
         };
-        if self.monitor.version.is_some() {
-            self.installed = Some(Ok(String::new()));
+        if self.monitor.client.is_some() {
+            self.outcome.checked();
         }
         self.screen(Stage::Report(result))?;
         self.action.hwnd().SetFocus();
@@ -299,34 +358,7 @@ impl Wizard {
                         )
                     })?;
                 } else if self.stage == Stage::Install {
-                    let repair = self.package == Package::Repair;
-                    surface::set(
-                        &self.heading,
-                        if repair {
-                            tr("Repair installed files", "설치된 파일 복구")
-                        } else {
-                            tr("Install the latest stable release", "최신 정식 버전 설치")
-                        },
-                    )?;
-                    surface::set(
-                        &self.status,
-                        if repair {
-                            tr(
-                                "Download this version again and restore its verified files.\nYour conversations, settings and sign-ins stay on this PC.",
-                                "같은 버전을 다시 받아 손상된 파일과 바로가기를 복구해요.\n기존 대화, 설정, 로그인 정보는 유지돼요.",
-                            )
-                        } else {
-                            tr(
-                                "Download the latest release. If already up to date, repair it.\nA running hub may restart. Finish active work first.",
-                                "최신 정식 버전을 받거나 같은 버전이면 설치를 복구해요.\nCataly가 다시 시작될 수 있으니 진행 중인 작업을 먼저 마치세요.",
-                            )
-                        },
-                    )?;
-                    self.action.hwnd().SetWindowText(if repair {
-                        tr("&Repair", "복구")
-                    } else {
-                        tr("&Install latest", "최신 버전 설치")
-                    })?;
+                    self.present_maintenance()?;
                 }
             }
             Stage::Installing => {
@@ -355,12 +387,44 @@ impl Wizard {
         Ok(())
     }
 
+    fn present_maintenance(&self) -> win::AnyResult<()> {
+        let (title, hint, action) = if self.package == Package::Repair {
+            (
+                tr("Repair installed files", "설치된 파일 복구"),
+                tr(
+                    "Download this version again and restore its verified files.\nYour conversations, settings and sign-ins stay on this PC.",
+                    "같은 버전을 다시 받아 손상된 파일과 바로가기를 복구해요.\n기존 대화, 설정, 로그인 정보는 유지돼요.",
+                ),
+                tr("&Repair", "복구"),
+            )
+        } else {
+            if self.monitor.removal() == Some(Stage::Install) {
+                self.monitor.note(tr(
+                    "Update Cataly first, then choose Uninstall. Nothing is removed now.",
+                    "먼저 업데이트한 뒤 제거를 선택하세요. 지금은 아무것도 삭제하지 않아요.",
+                ))?;
+            }
+            (
+                tr("Install the latest stable release", "최신 정식 버전 설치"),
+                tr(
+                    "Download the latest release. If already up to date, repair it.\nA running hub may restart. Finish active work first.",
+                    "최신 정식 버전을 받거나 같은 버전이면 설치를 복구해요.\nCataly가 다시 시작될 수 있으니 진행 중인 작업을 먼저 마치세요.",
+                ),
+                tr("&Install latest", "최신 버전 설치"),
+            )
+        };
+        surface::set(&self.heading, title)?;
+        surface::set(&self.status, hint)?;
+        self.action.hwnd().SetWindowText(action)?;
+        Ok(())
+    }
+
     fn present_report(&self, report: Report) -> win::AnyResult<()> {
         let m = &self.monitor;
         let newer = m
-            .version
-            .as_deref()
-            .is_some_and(|version| ARGUMENTS.is_some_and(|args| newer_setup(version, args)));
+            .client
+            .as_ref()
+            .is_some_and(|client| ARGUMENTS.is_some_and(|args| newer_setup(&client.version, args)));
         let open_chat = report == Report::Ready && self.home.is_some();
         let label = match report.action() {
             Action::Configure => tr("&Connect accounts", "계정 연결"),
@@ -378,8 +442,8 @@ impl Wizard {
             Action::Remove => (
                 tr("Keep your settings", "기존 설정 유지"),
                 tr(
-                    "We’ll check the installed program before removing it.\nYour settings and conversations will be kept.",
-                    "기존 프로그램을 확인한 뒤 제거해요. 설정과 대화는 지우지 않아요.",
+                    "We’ll check which program files still need to be removed.\nThis will not delete any local data.",
+                    "제거할 프로그램 파일을 확인해요.\n로컬 데이터는 삭제하지 않아요.",
                 ),
             ),
             Action::Recover => (
@@ -444,11 +508,11 @@ impl Wizard {
         m.remove.hwnd().SetWindowText(tr("Uninstall", "제거"))?;
         show(
             m.repair.hwnd(),
-            m.version.is_some() && !newer && report.action() != Action::Install,
+            m.client.is_some() && !newer && report.action() != Action::Install,
         );
         show(
             m.remove.hwnd(),
-            m.version.is_some() && report != Report::Legacy,
+            show_uninstall(m.client.is_some(), m.report),
         );
         show(
             m.again.hwnd(),
@@ -456,10 +520,16 @@ impl Wizard {
         );
         show(
             m.configure.hwnd(),
-            report.action() != Action::Configure && m.version.is_some(),
+            report.action() != Action::Configure && m.client.is_some(),
         );
-        if let Some(version) = &m.version {
-            let state = if m.completed {
+        if let Some(client) = &m.client {
+            let version = &client.version;
+            let state = if m.removal() == Some(Stage::Install) {
+                tr(
+                    "Update first to uninstall",
+                    "제거하려면 먼저 업데이트하세요",
+                )
+            } else if m.completed {
                 tr("Install complete · 100%", "설치 완료 · 100%")
             } else {
                 tr("Installed version", "설치된 버전")

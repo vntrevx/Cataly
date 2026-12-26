@@ -298,7 +298,8 @@ async fn connection(hub: &Arc<Hub>, stream: Stream, pid: Option<i32>) {
             p.authority(request.launch.is_some())
         });
         let started = Instant::now();
-        let stops = request.method == method::HUB_STOP;
+        let uninstall = request.method == method::HUB_STOP_FOR_UNINSTALL;
+        let stops = uninstall || request.method == method::HUB_STOP;
         let task_hub = Arc::clone(hub);
         let reply =
             tokio::spawn(async move { dispatch::dispatch(&task_hub, request, caller).await })
@@ -306,7 +307,7 @@ async fn connection(hub: &Arc<Hub>, stream: Stream, pid: Option<i32>) {
                 .unwrap_or_else(|_| Response::err(0, code::INTERNAL, "request handler failed"));
         hub.control_latency.record(started.elapsed());
         let stop = stops.then_some(|| hub.stop());
-        if !answer(&mut writer, &reply, stop).await {
+        if !answer(&mut writer, &reply, stop, uninstall.then_some(&hub.jobs)).await {
             return;
         }
     }
@@ -319,15 +320,31 @@ async fn answer(
     writer: &mut (impl AsyncWrite + Unpin),
     reply: &Response,
     stop: Option<impl FnOnce()>,
+    uninstall: Option<&crate::jobs::Jobs>,
 ) -> bool {
+    let Some(stop) = stop.filter(|_| reply.err.is_none()) else {
+        return send(writer, reply).await;
+    };
+    let accept = if let Some(jobs) = uninstall {
+        let Some(accept) = jobs.reserve_uninstall() else {
+            let busy = Response::err(
+                reply.id,
+                code::BUSY,
+                "busy: wait for running jobs to finish",
+            );
+            return send(writer, &busy).await;
+        };
+        Some(accept)
+    } else {
+        None
+    };
     if !send(writer, reply).await {
         return false;
     }
-    if reply.err.is_none()
-        && let Some(stop) = stop
-    {
-        stop();
+    if let Some(accept) = accept {
+        accept();
     }
+    stop();
     true
 }
 
@@ -815,6 +832,37 @@ mod tests {
         assert!(start.elapsed() >= WRITE_TIMEOUT);
     }
 
+    #[tokio::test]
+    async fn uninstall_checks_jobs_after_status_and_releases_an_unsent_stop() {
+        use crate::jobs::tests::{ctx_with, hold_run, jobs_of};
+
+        let (ctx, _stop, _dir) = ctx_with("[jobs.p]\nkind = \"health\"\n", "stop-job");
+        let jobs = jobs_of(&ctx);
+        let reply = Response::ok(7, serde_json::Value::Null);
+        let mut stopped = false;
+        let mut wire = Vec::new();
+        assert_eq!(jobs.running_count(), 0);
+        {
+            // The run arrives while the uninstaller is verifying files after its status call.
+            let _run = hold_run(&ctx, "p");
+            assert!(answer(&mut wire, &reply, Some(|| stopped = true), Some(&jobs)).await);
+            assert!(!stopped);
+            let busy: Response = serde_json::from_slice(&wire).unwrap();
+            assert_eq!(busy.err.unwrap().code, code::BUSY);
+            // A normal update can still request the ordinary orderly stop.
+            assert!(answer(&mut wire, &reply, Some(|| stopped = true), None).await);
+            assert!(stopped);
+        }
+        let (mut writer, reader) = tokio::io::duplex(1);
+        drop(reader);
+        stopped = false;
+        assert!(!answer(&mut writer, &reply, Some(|| stopped = true), Some(&jobs)).await);
+        assert!(!stopped);
+        assert!(answer(&mut wire, &reply, Some(|| stopped = true), Some(&jobs)).await);
+        assert!(stopped);
+        assert!(jobs.reserve_uninstall().is_none());
+    }
+
     /// The hub may end the moment an accepted stop begins (0.2.2 ended before writing the
     /// acceptance, and `cataly update` reported the stop as held): by then the caller can already
     /// read the whole acceptance. A refusal begins nothing.
@@ -834,11 +882,11 @@ mod tests {
             let n = (&caller).read(&mut buf).unwrap();
             readable.extend_from_slice(&buf[..n]);
         };
-        assert!(answer(&mut writer, &accepted, Some(stop)).await);
+        assert!(answer(&mut writer, &accepted, Some(stop), None).await);
         assert_eq!(readable, accepted.to_line().as_bytes());
         let refused = Response::err(8, code::BUSY, "busy: the lead is working");
         let mut began = false;
-        assert!(answer(&mut writer, &refused, Some(|| began = true)).await);
+        assert!(answer(&mut writer, &refused, Some(|| began = true), None).await);
         assert!(!began);
     }
 
@@ -861,7 +909,7 @@ mod tests {
         );
         let reply = Response::ok(7, serde_json::Value::Null);
         let mut accepted = false;
-        assert!(answer(&mut server, &reply, Some(|| accepted = true)).await);
+        assert!(answer(&mut server, &reply, Some(|| accepted = true), None).await);
         assert!(accepted);
         let mut read = BufReader::new(&mut caller);
         assert!(

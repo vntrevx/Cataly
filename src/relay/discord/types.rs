@@ -647,6 +647,11 @@ mod tests {
             parse(json!([count, account])),
             usage_reset::Command::Use(id) if id == "openai-codex/2"
         ));
+        let named = json!({"name": "account", "type": 3, "value": "codex/02:Full-1"});
+        assert!(matches!(
+            parse(json!([named, count])),
+            usage_reset::Command::Use(id) if id == "openai-codex/2:Full-1"
+        ));
         for options in [
             Value::Null,
             json!([account]),

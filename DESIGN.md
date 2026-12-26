@@ -702,7 +702,11 @@ handle a payment offer. The controls below are not a provider billing cap:
   command. The latter works without a model turn and requires a listed, usable account and
   an explicit count of one. The read-only `--json` listing for the lead pairs each
   credential ID with its configured `[ops.accounts]` name, saved balance and usable balance.
-  The lead matches explicit choices, honors exclusions and asks only about ambiguous names.
+  On OMP 19.8.10 and newer, an account with resets clearing different limits lists
+  `kinds` instead of offering a bare selector. A named selector appends `:reset-id`.
+  The lead matches explicit choices and asks about ambiguity. A missing or unusable
+  selection is refused before claiming the message. The claim is always per account,
+  never per kind, including scheduled orders.
   A lost response is not proof that nothing was spent: read the original result and check balances
   without repeating the spend. The hub admits one attempt per
   canonical provider and numeric credential ID per message, one account at a time. Listing spends

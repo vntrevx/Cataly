@@ -2035,8 +2035,8 @@ impl<T: Runtime> Core<T> {
             // creation use the hub clock (Telegram timestamps omit milliseconds).
             admitted_ms: now_ms(),
         };
-        if let UsageReset::Scheduled(action) = command {
-            return crate::hub::resets::manage(
+        let reply = if let UsageReset::Scheduled(action) = command {
+            crate::hub::resets::manage(
                 &self.store,
                 &config,
                 &self.lead,
@@ -2046,11 +2046,17 @@ impl<T: Runtime> Core<T> {
                 action,
             )
             .await
-            .unwrap_or_else(|why| why);
+            .unwrap_or_else(|why| why)
+        } else {
+            command
+                .execute(&self.store, &self.lead.reset_in_progress, &config, source)
+                .await
+        };
+        // These local replies bypass the ordinary answer outbox on all three relays.
+        match crate::sys::secrets::mask(&reply) {
+            std::borrow::Cow::Borrowed(_) => reply,
+            std::borrow::Cow::Owned(masked) => masked,
         }
-        command
-            .execute(&self.store, &self.lead.reset_in_progress, &config, source)
-            .await
     }
 
     pub(super) fn superkit_language(&self) -> Language {

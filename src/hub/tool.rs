@@ -53,7 +53,7 @@ const BEFORE_WORK_MODEL: &str = "Cataly operations. Set op and the named fields 
     instruction in the affected room. persona.set (message, name and/or text: verbatim whole \
     sentences or lines), avatar.set (message: one attached JPEG, PNG or GIF). guidance.apply \
     (message: standalone approval). worker.add (host, message, name?, host_key?, repo?, work?, \
-    tailscale?), omp.reset (message alone: list; add reset: listed ID, count: 1 and at: now \
+    tailscale?), omp.reset (message alone: list; add reset: listed account or named kind, count: 1 and at: now \
     to spend immediately; to schedule use a timestamp or delay instead of now and optionally \
     resume: chat or work:<key>), \
     omp.reset.schedules (message), omp.reset.cancel (message, id), \
