@@ -1263,7 +1263,7 @@ fn restart_holds_while_a_session_is_busy() {
 fn failed_asset_download_leaves_no_partial_installation() {
     let github = FakeGithub::start();
     let hub = sandbox(&format!("[update]\napi_base = \"{}\"\n", github.base()));
-    let current = release(&hub.root.join("current"), BIN.as_ref(), V1);
+    let current = release(&hub.root.join("current"), &variant(V1, false), V1);
     let out = install_sh(&hub, &current);
     assert!(out.status.success(), "{}", text(&out));
     let next = bump(V1, 1);
