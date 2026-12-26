@@ -59,19 +59,19 @@ git config core.hooksPath .githooks
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on every pull request, every push to `main`, nightly and on a
-manual dispatch, on the five release targets: `linux-x64` (`ubuntu-latest`), `linux-arm64`
-(`ubuntu-24.04-arm`), `darwin-arm64` (`macos-latest`), `darwin-x64` (`macos-15-intel`) and
+manual dispatch, on the four release targets: `linux-x64` (`ubuntu-latest`), `linux-arm64`
+(`ubuntu-24.04-arm`), `darwin-arm64` (`macos-latest`) and
 `windows-x64` (`windows-latest`).
 
 - Pull requests default to `targets`, `cargo deny`, and the default build and minimum OMP
   contract on both Linux architectures. `provenance` runs separately. Add `windows` or `macos`
-  for extended checks on Linux and Windows or Apple Silicon respectively. Only `ci:all`
-  includes Intel Mac on a PR and runs all five targets.
+  for extended checks on Linux and Windows or Apple Silicon respectively. `ci:all`
+  runs all four targets.
   After changing labels, re-run all jobs so `targets` reads the new labels.
 - Pushes to `main` and manual dispatches with `os=release` (the default) run all checks on
-  both Linux architectures, Apple Silicon and Windows. `os=all` also runs Intel Mac.
-  A dispatch can instead select one family: `linux`, `macos` (both architectures) or `windows`.
-- Nightly runs check the minimum and latest OMP contracts on all five targets.
+  both Linux architectures, Apple Silicon and Windows.
+  A dispatch can instead select one family: `linux`, `macos` or `windows`.
+- Nightly runs check the minimum and latest OMP contracts on all four targets.
 
 Every job sets up through `.github/actions/setup`: the toolchain from `rust-toolchain.toml`, the
 Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `extension/bun.lock`.
@@ -91,7 +91,7 @@ Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `ex
 - `release build (<target>)`: both release builds, binary size and idle memory, beside `build`.
 - `cargo deny`: advisories, bans, licences and sources (cargo-deny 0.22.1, checked against its
   published SHA-256), then `scripts/dependency-count.sh`: the packages the default and the voice
-  release build depend on (proc macros included) on each of the five release targets, each equal
+  release build depend on (proc macros included) on each of the four release targets, each equal
   to its line in `scripts/dependency-ceilings`. A pull request that changes a count sets it there,
   and one that adds a dependency says why. The script also checks that default tests on each
   target keep the voice stack out of their dependency graph.
@@ -110,8 +110,8 @@ Cargo cache per OS, CPU, target and `Cargo.lock`, and Bun with its cache per `ex
 
 A newer push to a pull request or to `main` cancels the older run's checks, so on `main` only the
 newest commit is tested to the end. A release requires all four release-check targets to pass
-in one completed run on its exact tagged commit; it never starts another CI run. Intel Mac CI
-is optional, not the Intel Mac release artifact. Closing or merging a pull request cancels its running
+in one successful run on its exact tagged commit; it never starts another CI run.
+Closing or merging a pull request cancels its running
 checks. On macOS the tests' waits for something to happen are three times as long (`CATALY_TEST_PATIENCE`, read
 by `tests/support`); Windows runs native executable, named pipe and stock OMP tests, not POSIX
 shell and terminal fixtures. Debug and test builds keep line
@@ -171,7 +171,7 @@ main run that passes closes it, so it never needs a pull request.
 `TESTED` in `src/omp/mod.rs` is the one place that names the newest OMP the contract suite passed
 on; `cataly health` uses it for its "untested above" note. For a release newer than `TESTED`:
 
-- passed on all five targets: the pull request "Mark OMP vX.Y.Z as tested" from the branch
+- passed on all four targets: the pull request "Mark OMP vX.Y.Z as tested" from the branch
   `omp/tested` raises `TESTED`, and closes the open issue for that release when it merges. It is
   opened with `GITHUB_TOKEN`, so CI does not run on it by itself; its body links the contract run
   as the evidence. Close and reopen it to run CI.
@@ -198,15 +198,16 @@ and run `cargo test --release --test soak -- --ignored --nocapture --test-thread
 
 ## Releasing
 
-Before tagging, configure the `CATALY_MACOS_TEAM_ID` Actions repository variable with the
+Apple signing and notarization are optional. Leave the six Apple settings unset to ship
+both Apple Silicon editions with Cataly's signed checksums alone. If your distribution
+requires Apple signing, configure the `CATALY_MACOS_TEAM_ID` Actions repository variable with the
 10-character Apple Team ID. Set `CATALY_MACOS_CERTIFICATE` (base64 Developer ID Application
 PKCS#12 containing the private key) and `CATALY_MACOS_CERTIFICATE_PASSWORD` as Actions secrets.
 For Apple notarization, set the `CATALY_MACOS_NOTARY_KEY` (base64 App Store Connect team API
 key `.p8`), `CATALY_MACOS_NOTARY_KEY_ID`, and `CATALY_MACOS_NOTARY_ISSUER_ID` secrets. Keep the
-same team when renewing the certificate. If none of these six settings exists, the release job
-warns that both macOS builds lack a Developer ID signature and Apple notarization and continues
-with the unsigned builds; `CHANGELOG.md` and the release notes must then say so, and that macOS
-may require approval or renewed privacy permissions. Setting any of them requires all of them: an
+same team when renewing the certificate. For unsigned builds the workflow warns, and
+`CHANGELOG.md` and the release notes must disclose the absence of Apple signing and notarization
+and possible prompts for approval or renewed privacy permissions. Setting any of them requires all of them: an
 incomplete configuration, a signing failure or a rejected submission fails the release job. There
 is never an ad-hoc signature, and Cataly's signed checksums, the exact-commit CI gate and the
 reproducibility comparison apply either way.

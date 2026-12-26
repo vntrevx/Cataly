@@ -24,7 +24,6 @@ pub fn target() -> &'static str {
         ("linux", "x86_64") => "linux-x64",
         ("linux", "aarch64") => "linux-arm64",
         ("macos", "aarch64") => "darwin-arm64",
-        ("macos", "x86_64") => "darwin-x64",
         ("windows", "x86_64") => "windows-x64",
         (os, arch) => panic!("{os} {arch} is not a release target"),
     }

@@ -13,7 +13,7 @@ How the product reaches a user's machine and stays current. Three audiences:
 
 The new product is one Rust binary (the daemon and its command line) plus one small TypeScript extension file that
 OMP loads. A release therefore carries a binary per target and a shared extension, not a source tree.
-Release targets are linux-x64, linux-arm64, darwin-arm64, darwin-x64 and windows-x64. There is no patched OMP,
+Release targets are linux-x64, linux-arm64, darwin-arm64 and windows-x64. There is no patched OMP,
 no bundled script runtime and no dependency cache: OMP is installed and
 updated by the owner with OMP's own tools.
 
@@ -65,12 +65,12 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 | IR-31 | Reproducible native build: pinned compiler, no user build settings, path remapping, fixed timestamps, two independent builds compared byte for byte, executable format checked | maintainer | KEEP | Core supply-chain proof. |
 | IR-32 | macOS binary built on a macOS runner, handed to the Linux publisher with its digest, re-checked there | maintainer | KEEP | Each target builds natively; the digest binds the hand-over. |
 | IR-33 | Deterministic source archive plus a filter that keeps secrets and private folders out of it | maintainer | DROP | No source is shipped in a release. |
-| IR-34 | Publish gate: tag resolves to the commit, commit is on main, the separate CI workflow passed for that exact commit and app, first release must be a prerelease | maintainer | SIMPLIFY | Require main ancestry and reuse passing checks on the exact tag commit; Intel Mac CI is optional, its binary is not. No release-only CI run. |
+| IR-34 | Publish gate: tag resolves to the commit, commit is on main, the separate CI workflow passed for that exact commit and app, first release must be a prerelease | maintainer | SIMPLIFY | Require main ancestry and reuse one successful CI run with all required checks on the exact tag commit. No release-only CI run. |
 | IR-35 | Draft-then-publish with an on-disk intent record, markers in the release body, read-back of every asset and no replay of ambiguous writes | maintainer | SIMPLIFY | GitHub's own release state is the record; read before every write, never overwrite. |
 | IR-36 | Main CI: lint, format, type check, a per-file line cap, dead-code scan, three TypeScript test suites | maintainer | SIMPLIFY | Rust checks plus the extension's checks; one suite per language. |
 | IR-37 | CI that prepares the patched OMP and runs its tests | maintainer | DROP | No patch. |
 | IR-38 | CI against official OMP release binaries: pinned versions on every change, the latest release nightly, offline with a loopback model | maintainer | KEEP | The proof that the product stays thin over stock OMP. |
-| IR-39 | Cross-OS CI: macOS full suites and a release-install check, Windows script suites | maintainer | SIMPLIFY | `linux-x64`, `linux-arm64`, `darwin-arm64` and `windows-x64` are the four required CI targets; `darwin-x64` is the fifth release build target with optional CI. |
+| IR-39 | Cross-OS CI: macOS full suites and a release-install check, Windows script suites | maintainer | SIMPLIFY | CI covers every release target: `linux-x64`, `linux-arm64`, `darwin-arm64` and `windows-x64`. |
 | IR-40 | End-to-end install, reinstall, start and status check of a locally built release in an isolated home | maintainer | KEEP | Extend with update, rollback, tamper and running-daemon cases. |
 | IR-41 | Contributor licence agreement workflow | maintainer | DROP | Belongs to the upstream project's repository. |
 | IR-42 | Local developer setup that mirrors CI and downloads a pinned script runtime | maintainer | DROP | Cargo and the extension's type checker are enough. |
@@ -84,17 +84,17 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
    (`MAJOR.MINOR.PATCH`). A tag with a semver pre-release suffix (for example `-rc.1`) is published as a GitHub
    prerelease; any other tag as a normal release.
 2. Release assets: a full executable `cataly-<version>-<target>` and a core executable
-   `cataly-<version>-<target>-core` for each of `linux-x64`, `linux-arm64`, `darwin-arm64`,
-   `darwin-x64` and `windows-x64`, one shared extension file
-   (`cataly-<version>.ts`), the bootstrap installers (`install.sh` for the four POSIX targets, `install.ps1`
+   `cataly-<version>-<target>-core` for each of `linux-x64`, `linux-arm64`, `darwin-arm64`
+   and `windows-x64`, one shared extension file
+   (`cataly-<version>.ts`), the bootstrap installers (`install.sh` for the three POSIX targets, `install.ps1`
    and `cataly-windows-x64-setup.exe` for Windows x64), `LICENSE` and per-target third-party notices
-   (`THIRD-PARTY-NOTICES-<target>.txt`), the six npm/Bun tarballs (`cataly-<version>.tgz` and
+   (`THIRD-PARTY-NOTICES-<target>.txt`), the five npm/Bun tarballs (`cataly-<version>.tgz` and
    `cataly-<target>-<version>.tgz`), the checksum list (`SHA256SUMS`), and its detached Ed25519 signature
    (`SHA256SUMS.sig`).
 3. The checksum list has one line per other asset: lowercase hex SHA-256, two spaces, asset name, in name order,
    in the format `sha256sum --check` and `shasum -a 256 --check` accept.
 4. The extension file is a single self-contained TypeScript file importing only OMP's public extension API. It is the
-   same file for all five targets.
+   same file for all four targets.
 5. The binary reports, on a machine-readable version command that needs no configuration and starts nothing: product
    version, commit, target, edition, minimum supported OMP version, and extension protocol version. The extension file carries
    the same product version and protocol version as constants.
@@ -104,8 +104,8 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 ### B. First install (IR-01, IR-05, IR-06, IR-19, IR-20, IR-43)
 
 7. The POSIX install script (`install.sh`) needs only a POSIX shell, `curl`, `uname`, and `sha256sum` or `shasum`.
-   It supports the four POSIX targets (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`) and refuses any
-   host other than Linux or macOS on `x86_64` or `arm64`, naming those platforms; Windows `windows-x64` installs
+   It supports three POSIX targets (`linux-x64`, `linux-arm64`, `darwin-arm64`) and refuses other
+   hosts before downloading any files. Windows `windows-x64` installs
    through `install.ps1` or `cataly-windows-x64-setup.exe`.
 8. Release selection: no argument means the highest stable Cataly version among the 30 newest releases
    (excluding prereleases and drafts). An exact tag selects that release including
@@ -167,7 +167,7 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
     without waiting. A second operation fails at once with "another install operation is running".
 23. Before using any asset the binary checks: `SHA256SUMS` carries a valid Ed25519 signature (`SHA256SUMS.sig`) and
     has exactly one line for each needed asset; the SHA-256 of the binary and the extension match; the binary is an
-    executable for this host (ELF 64-bit x86-64 or ARM aarch64 on Linux, Mach-O 64-bit arm64 or x86_64 on macOS,
+    executable for this host (ELF 64-bit x86-64 or ARM aarch64 on Linux, Mach-O 64-bit arm64 on macOS,
     PE32+ x86-64 on Windows); the candidate binary's version report (requirement 5, run with a 5 s limit and 64 KiB
     output cap) states the expected version and this target.
 24. Staging: assets are written into a fresh folder under the staging folder (same file system as the version
@@ -278,9 +278,9 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
     `install.ps1` must carry the repository's `CATALY_RELEASE_KEY`; otherwise the workflow stops before building.
 42. The workflow requires an existing completed `ci.yml` run on the exact tagged commit (from a push to `main` or a
     workflow dispatch) in which every required job passed on the four required CI targets (`linux-x64`,
-    `linux-arm64`, `darwin-arm64`, `windows-x64`). Intel Mac (`darwin-x64`) CI is optional, though its release build
-    artifact is still required. If no run qualifies, the gate stops before building and never starts another CI run.
-43. All five release targets (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `windows-x64`) are built on
+    `linux-arm64`, `darwin-arm64`, `windows-x64`). If no successful run qualifies, the gate stops before
+    building and never starts another CI run.
+43. All four release targets (`linux-x64`, `linux-arm64`, `darwin-arm64`, `windows-x64`) are built on
     their native GitHub-hosted runners from a clean checkout of the tagged commit: pinned compiler version from
     `rust-toolchain.toml`, locked dependencies, no user or runner build configuration, build paths remapped to fixed
     prefixes, fixed timestamp (`SOURCE_DATE_EPOCH`), incremental compilation off, single codegen unit. The Windows
@@ -293,13 +293,13 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
     setting is configured does it instead warn that both macOS builds lack a Developer ID signature and
     Apple notarization and keep the compared build, which the release notes must disclose; any Apple
     setting requires all of them, and an incomplete setting or failed signing or notarization fails the release.
-45. Each of the five build jobs uploads `binary-<target>` and records the SHA-256 of both binaries (and, on Windows,
+45. Each of the four build jobs uploads `binary-<target>` and records the SHA-256 of both binaries (and, on Windows,
     `cataly-windows-x64-setup.exe`) as a `sha256 <asset>` check-run annotation and job output for the workflow
     summary. The maintainer runs `sh scripts/publish.sh <version>` on Linux x64 in a clean checkout of the tag,
-    which verifies the completed release run, downloads all five artifacts, and recomputes every digest against the
+    which verifies the completed release run, downloads all four artifacts, and recomputes every digest against the
     check-run annotations before signing.
 46. The maintainer keeps the Ed25519 signing key offline (`~/.config/cataly-release`). `scripts/publish.sh` runs
-    `scripts/release.sh` to verify formats and build stamps, write `cataly-<version>.ts`, pack the six npm/Bun
+    `scripts/release.sh` to verify formats and build stamps, write `cataly-<version>.ts`, pack the five npm/Bun
     tarballs, and write and sign `SHA256SUMS` (`SHA256SUMS.sig`), checks that every asset and tarball is present,
     runs isolated fresh-install and upgrade smoke checks, then creates or continues the GitHub draft release,
     uploads missing assets and verifies the downloaded hashes, count and signature. Publish and verify
@@ -315,8 +315,8 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 ### H. What CI must prove (IR-36, IR-38 to IR-40)
 
 49. Pull requests run the Linux x64 and arm64 checks by default (with optional labels for Windows, Apple Silicon and
-    all five targets); pushes to `main` and `os=release` dispatches run the required checks across the four required
-    CI targets (`linux-x64`, `linux-arm64`, `darwin-arm64`, `windows-x64`), and `os=all` adds `darwin-x64`:
+    all four targets); pushes to `main` and `os=release` dispatches run the required checks across all four
+    CI targets (`linux-x64`, `linux-arm64`, `darwin-arm64`, `windows-x64`):
     formatting check, lint with warnings as errors, Rust tests with locked dependencies, the extension's type check
     and tests against OMP's public extension types, release builds, OMP contracts and release smoke checks.
 50. Stock OMP compatibility on every pull request: for the minimum supported OMP version and the newest version known
@@ -346,7 +346,7 @@ extension's behaviour once loaded belongs to the omp-extension area (EXT-01).
 - GitHub REST API: latest release, release by tag, release assets (anonymous reads for installs and checks);
   create release (draft), upload asset with exact `Content-Length`, update release (publish) for the publisher.
 - GitHub Actions: tag-push trigger, scheduled trigger, CI run and job lookup, job outputs, check-run annotations,
-  artifacts, Linux (x64, arm64), macOS (arm64, x64) and Windows (x64) hosted runners, pinned actions.
+  artifacts, Linux (x64, arm64), macOS (arm64) and Windows (x64) hosted runners, pinned actions.
 - OMP: `omp --version` output `omp/X.Y.Z`; official release assets per platform (for example `omp-linux-x64`) with
   a published `SHA256SUMS.txt`; per-user extension folder `~/.omp/agent/extensions/`; `-e`, `--no-extensions`,
   `--mode rpc-ui`, `--offline`; the agent-directory override variable `PI_CODING_AGENT_DIR` used for isolated tests

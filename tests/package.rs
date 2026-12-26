@@ -42,7 +42,7 @@ use support::{TestHub, path_without_omp};
 
 #[test]
 #[cfg(unix)]
-fn npm_readme_keeps_fragments_and_resolves_relative_paths() {
+fn npm_pack_preserves_readme_links_and_targets_only_apple_silicon_on_macos() {
     let root = support::TempRoot::new("cy-readme");
     let source = Path::new(env!("CARGO_MANIFEST_DIR"));
     std::fs::create_dir(root.join("scripts")).unwrap();
@@ -68,31 +68,55 @@ fn npm_readme_keeps_fragments_and_resolves_relative_paths() {
     let out = root.join("out");
     std::fs::create_dir(&out).unwrap();
     std::fs::write(out.join("cataly-9.9.9.ts"), "export {};").unwrap();
-    std::fs::write(out.join("THIRD-PARTY-NOTICES-linux-x64.txt"), "notices").unwrap();
-    std::fs::write(out.join("binary"), "binary").unwrap();
-    let packed = Command::new("sh")
-        .args(["scripts/npm-pack.sh", "9.9.9"])
-        .arg(&out)
-        .arg("linux-x64=out/binary")
-        .current_dir(&*root)
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap())
-        .env("HOME", &*root)
-        .env("TMPDIR", &*root)
-        .env("NPM_CONFIG_CACHE", root.join("npm-cache"))
-        .env("NPM_CONFIG_UPDATE_NOTIFIER", "false")
-        .output()
-        .unwrap();
+    std::fs::write(out.join("THIRD-PARTY-NOTICES-darwin-arm64.txt"), "notices").unwrap();
+    std::fs::write(out.join("binary"), "#!/bin/sh\necho arm64\n").unwrap();
+    let pack = |target: &str| {
+        Command::new("sh")
+            .args(["scripts/npm-pack.sh", "9.9.9"])
+            .arg(&out)
+            .arg(format!("{target}=out/binary"))
+            .current_dir(&*root)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", &*root)
+            .env("TMPDIR", &*root)
+            .env("NPM_CONFIG_CACHE", root.join("npm-cache"))
+            .env("NPM_CONFIG_UPDATE_NOTIFIER", "false")
+            .output()
+            .unwrap()
+    };
+    let rejected = pack("darwin-x64");
+    assert!(!rejected.status.success());
+    assert!(text(&rejected).contains("not a release target"));
+    let packed = pack("darwin-arm64");
     assert!(packed.status.success(), "{}", text(&packed));
 
-    let archived = Command::new("tar")
-        .args(["-xOf", "cataly-9.9.9.tgz", "package/README.md"])
-        .current_dir(&out)
-        .output()
-        .unwrap();
-    assert!(archived.status.success(), "{}", text(&archived));
+    let unpack = |name: &str| {
+        let dir = out.join("node_modules").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let result = Command::new("tar")
+            .arg("-xzf")
+            .arg(out.join(format!("{name}-9.9.9.tgz")))
+            .arg("--strip-components=1")
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", text(&result));
+        dir
+    };
+    let launcher = unpack("cataly");
+    unpack("cataly-darwin-arm64");
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(launcher.join("package.json")).unwrap()).unwrap();
     assert_eq!(
-        String::from_utf8(archived.stdout).unwrap(),
+        manifest["optionalDependencies"],
+        serde_json::json!({"cataly-darwin-arm64": "9.9.9"})
+    );
+
+    assert_macos_launcher(&launcher);
+
+    assert_eq!(
+        std::fs::read_to_string(launcher.join("README.md")).unwrap(),
         r##"[upgrade](https://github.com/vntrevx/Cataly/blob/main/docs/config.md#names-in-0211)
 <a href="https://github.com/vntrevx/Cataly/blob/main/docs/config.md#names-in-0211">upgrade</a>
 <img src="https://raw.githubusercontent.com/vntrevx/Cataly/main/docs/flow-light.svg" srcset="https://raw.githubusercontent.com/vntrevx/Cataly/main/docs/flow-dark.svg#diagram">
@@ -107,6 +131,35 @@ fn npm_readme_keeps_fragments_and_resolves_relative_paths() {
     assert_eq!(
         std::fs::read_to_string(root.join("README.md")).unwrap(),
         readme
+    );
+}
+
+/// Even with the Apple Silicon package installed, an Intel runtime must not run it.
+#[cfg(unix)]
+fn assert_macos_launcher(launcher: &Path) {
+    let run = |arch: &str| {
+        Command::new("node")
+            .args([
+                "-e",
+                "Object.defineProperties(process, {
+                    platform: {value: 'darwin'}, arch: {value: process.argv[1]}
+                }); require('./bin/cataly.js');",
+                arch,
+            ])
+            .current_dir(launcher)
+            .output()
+            .unwrap()
+    };
+    let arm = run("arm64");
+    assert!(arm.status.success(), "{}", text(&arm));
+    assert_eq!(arm.stdout, b"arm64\n");
+    let intel = run("x64");
+    assert_eq!(intel.status.code(), Some(1), "{}", text(&intel));
+    assert_eq!(intel.stdout, b"");
+    let error = String::from_utf8_lossy(&intel.stderr);
+    assert!(
+        error.contains("darwin x64") && error.contains("Apple Silicon"),
+        "{error}"
     );
 }
 

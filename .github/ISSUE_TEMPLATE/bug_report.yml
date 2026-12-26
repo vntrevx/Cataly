@@ -47,7 +47,6 @@ body:
         - linux-x64
         - linux-arm64
         - darwin-arm64 (Apple Silicon)
-        - darwin-x64 (Intel Mac)
         - windows-x64
         - Other / built from source
     validations:

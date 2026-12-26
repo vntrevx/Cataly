@@ -138,7 +138,7 @@ start fresh.
 
 ### Requirements
 
-- Linux or macOS on x64 or arm64, or 64-bit Windows 11 on x64. Windows uses native
+- Linux (x64 or arm64), macOS (Apple Silicon), or Windows 11 (x64). Windows uses native
   `cataly.exe` and stock `omp.exe`; it does not require WSL.
 - [OMP](https://omp.sh) 19.1.1 or newer.
 - A Discord bot (setup walks you through making one), or a Telegram or Slack bot.
@@ -172,7 +172,13 @@ edition. npm and Bun install Full.
 To change editions, select the other one when installing a **newer** release: the installer
 will not replace a different binary under the same version.
 
-**macOS:** The optional [login service](docs/config.md#cataly-service-enable) requires Bun, installed
+**macOS:** Use a native arm64 terminal and, for npm or Bun, an arm64 runtime. Intel Macs
+can stay on [0.2.32](https://github.com/vntrevx/Cataly/releases/tag/v0.2.32); there is no Intel
+package starting with 0.3.0. The Apple Silicon downloads carry Cataly's signed checksums,
+not an Apple Developer ID signature or notarization. macOS may ask for approval or renewed
+privacy permissions. Follow your organization's signing requirements if applicable.
+
+The optional [login service](docs/config.md#cataly-service-enable) requires Bun, installed
 in its default location, through Homebrew, or on `PATH`.
 If a headless session needs Accessibility or Screen Recording, macOS checks Bun's permissions.
 You can run `cataly hub` in your terminal without installing the service.

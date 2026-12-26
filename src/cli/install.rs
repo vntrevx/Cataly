@@ -114,6 +114,12 @@ pub(super) fn help_summary(language: Language, path: &[&str]) -> Option<&'static
 pub(crate) fn run(p: &Parsed, paths: &Paths) -> Option<Result<(), Failure>> {
     let owner = || Say(owner_language(paths));
     let english = Say(Language::English);
+    if let Err(why) = release::HOST_TARGET
+        && (matches!(p.spec.path, ["install" | "update" | "rollback"])
+            || (p.spec.path == ["status"] && p.flag("--install")))
+    {
+        return Some(Outcome::Held(why.into()).result(owner()));
+    }
     let (outcome, say) = match p.spec.path {
         ["version"] => {
             version(p.flag("--json"));

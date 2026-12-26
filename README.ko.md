@@ -128,7 +128,7 @@
 
 ### 요구 사항
 
-- Linux 또는 macOS(x64·arm64), 또는 64비트 Windows 11(x64). Windows에서는 WSL 없이
+- Linux(x64·arm64), macOS(Apple Silicon) 또는 Windows 11(x64). Windows에서는 WSL 없이
   `cataly.exe`와 공식 `omp.exe`를 실행합니다.
 - [OMP](https://omp.sh) 19.1.1 이상
 - Discord 봇(설정 과정에서 만드는 법을 안내합니다), 또는 Telegram이나 Slack 봇
@@ -160,7 +160,13 @@ bun add --global cataly
 유지합니다. npm과 Bun은 전체판을 설치합니다.
 같은 버전의 실행 파일을 덮어쓰지 않으므로 판을 바꾸려면 다음 버전을 설치할 때 선택하세요.
 
-**macOS:** [로그인 서비스](docs/config.md#cataly-service-enable)를 쓰려면 Bun이 `PATH`에
+**macOS:** arm64 터미널에서 설치하세요. npm이나 Bun을 쓸 때는 런타임도 arm64여야 합니다.
+Intel Mac용 패키지는 [0.2.32](https://github.com/vntrevx/Cataly/releases/tag/v0.2.32)가 마지막입니다.
+Apple Silicon용 파일은 Cataly가 서명한 체크섬으로 검증하며, Apple Developer ID 서명과 공증은
+제공하지 않습니다. macOS에서 실행 승인이나 개인정보 보호 권한을 다시 요청할 수 있습니다.
+별도 서명이 필요하면 소속 조직의 정책을 따르세요.
+
+[로그인 서비스](docs/config.md#cataly-service-enable)를 쓰려면 Bun이 `PATH`에
 있어야 합니다. 서비스가 띄운 헤드리스 세션에 손쉬운 사용이나 화면 기록이 필요하면
 macOS는 Bun의 권한을 확인합니다. 서비스 없이 터미널에서 `cataly hub`를 실행해도 됩니다.
 

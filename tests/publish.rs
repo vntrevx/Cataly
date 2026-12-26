@@ -1,6 +1,6 @@
 //! The release scripts (DESIGN 11.4) against fixtures: both dry runs and publications to the fake
 //! `gh` and `npm`, running `scripts/release.sh` for real. A throwaway ed25519 key in a temporary
-//! `~/.config/cataly-release`, both editions carrying the build stamp on five targets (the linux-x64
+//! `~/.config/cataly-release`, both editions carrying the build stamp on four targets (the linux-x64
 //! binaries execute `tests/support/fake-cataly`), a graphical Windows Setup, a release
 //! run whose build jobs report their digests, and an earlier release to upgrade from. Checked:
 //! signed assets, registry availability before GitHub publication, interrupted and stale releases,
@@ -29,13 +29,7 @@ const V: &str = "9.9.9";
 const PREV: &str = "9.9.8";
 const TAG: &str = "v9.9.9";
 const WINDOWS_SETUP: &str = "cataly-windows-x64-setup.exe";
-const ALL: [&str; 5] = [
-    "linux-x64",
-    "linux-arm64",
-    "darwin-arm64",
-    "darwin-x64",
-    "windows-x64",
-];
+const ALL: [&str; 4] = ["linux-x64", "linux-arm64", "darwin-arm64", "windows-x64"];
 const RUN: u64 = 42;
 const RUN_URL: &str = "https://github.com/vntrevx/Cataly/actions/runs/42";
 const API: &str = "repos_vntrevx_Cataly";
@@ -81,10 +75,10 @@ fn elf(machine: u16, script: &Path, stamp: &str) -> Vec<u8> {
     out
 }
 
-/// A Mach-O 64-bit executable header for `cpu`, followed by `stamp`.
-fn macho(cpu: u32, stamp: &str) -> Vec<u8> {
+/// A Mach-O 64-bit executable header for arm64, followed by `stamp`.
+fn macho(stamp: &str) -> Vec<u8> {
     let mut out = Vec::new();
-    for word in [0xfeed_facf, cpu, 3, 2, 0, 0, 0, 0] {
+    for word in [0xfeed_facf, 0x0100_000c, 0, 2, 0, 0, 0, 0] {
         out.extend(u32::to_le_bytes(word));
     }
     out.extend(stamp.as_bytes());
@@ -226,8 +220,7 @@ fn artifacts(root: &Path, commit: &str, key: &str) -> (Vec<[String; 2]>, String)
             let (bytes, triple) = match target {
                 "linux-x64" => (elf(0x3e, &script, &stamp), "x86_64-unknown-linux-musl"),
                 "linux-arm64" => (elf(0xb7, &script, &stamp), "aarch64-unknown-linux-musl"),
-                "darwin-arm64" => (macho(0x0100_000c, &stamp), "aarch64-apple-darwin"),
-                "darwin-x64" => (macho(0x0100_0007, &stamp), "x86_64-apple-darwin"),
+                "darwin-arm64" => (macho(&stamp), "aarch64-apple-darwin"),
                 "windows-x64" => (pe(&stamp, 3), "x86_64-pc-windows-msvc"),
                 _ => unreachable!(),
             };
@@ -668,7 +661,6 @@ fn a_dry_run_signs_checks_both_installs_and_prints_every_change_in_order() {
     for p in [
         "cataly-linux-arm64",
         "cataly-darwin-arm64",
-        "cataly-darwin-x64",
         "cataly-windows-x64",
         "cataly",
     ] {
@@ -855,16 +847,16 @@ fn a_failed_run_is_refused() {
 fn a_digest_mismatch_is_refused() {
     let s = Setup::new();
     s.digest(
-        504,
+        503,
         "windows-x64",
-        &["a".repeat(64), s.digests[4][1].clone()],
+        &["a".repeat(64), s.digests[3][1].clone()],
     );
     let (ok, out) = s.publish();
     assert!(!ok, "{out}");
     assert!(
         out.contains(&format!(
             "publish: cataly-{V}-windows-x64 from {RUN_URL} has SHA-256 {}; its build job reported {}",
-            s.digests[4][0],
+            s.digests[3][0],
             "a".repeat(64)
         )),
         "{out}"
@@ -927,15 +919,30 @@ fn setup_with_the_wrong_digest_is_never_signed() {
 }
 
 #[test]
-fn a_valid_signature_does_not_make_an_incomplete_release_publishable() {
+fn a_valid_signature_does_not_make_extra_or_missing_assets_publishable() {
     let s = Setup::new();
     let (ok, out) = s.publish();
     assert!(ok, "{out}");
     let folder = s.folder();
-    let missing = format!("cataly-darwin-arm64-{V}.tgz");
-    std::fs::remove_file(folder.join(&missing)).unwrap();
     let sums = folder.join("SHA256SUMS");
     let manifest = std::fs::read_to_string(&sums).unwrap();
+
+    let extra = format!("cataly-linux-x64-core-{V}.tgz");
+    let bytes = b"unexpected package";
+    std::fs::write(folder.join(&extra), bytes).unwrap();
+    std::fs::write(&sums, format!("{manifest}{}  {extra}\n", sha256(bytes))).unwrap();
+    sign_manifest(&s.root, &folder);
+    let (ok, out) = s.publish();
+    assert!(
+        !ok && out.contains("does not contain exactly the release assets"),
+        "{out}"
+    );
+    assert!(Setup::dry_runs(&out).is_empty(), "{out}");
+    assert!(!s.calls("gh").iter().any(|l| l.starts_with("release ")));
+
+    std::fs::remove_file(folder.join(extra)).unwrap();
+    let missing = format!("cataly-darwin-arm64-{V}.tgz");
+    std::fs::remove_file(folder.join(&missing)).unwrap();
     let retained: Vec<_> = manifest
         .lines()
         .filter(|line| !line.ends_with(&missing))
@@ -960,7 +967,6 @@ fn a_published_release_is_never_added_to_or_replaced() {
         "cataly-linux-x64",
         "cataly-linux-arm64",
         "cataly-darwin-arm64",
-        "cataly-darwin-x64",
         "cataly-windows-x64",
         "cataly",
     ];

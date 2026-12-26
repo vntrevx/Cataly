@@ -112,6 +112,46 @@ fn install_sh(hub: &TestHub, folder: &Path) -> Output {
         .unwrap()
 }
 
+#[test]
+fn install_sh_refuses_intel_macos_before_staging_or_downloading() {
+    let hub = TestHub::new("");
+    let bin = hub.root.join("intel-bin");
+    std::fs::create_dir(&bin).unwrap();
+    for (name, script) in [
+        (
+            "uname",
+            "case $1 in -s) echo Darwin;; -m) echo x86_64;; esac",
+        ),
+        ("mktemp", "echo mktemp >> \"$LOG\"; exit 1"),
+        ("curl", "echo curl >> \"$LOG\"; exit 1"),
+    ] {
+        let file = bin.join(name);
+        std::fs::write(&file, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let log = hub.root.join("attempts");
+    let mut path = bin.into_os_string();
+    path.push(":");
+    path.push(support::path_without_omp());
+    for source in [None, Some("v0.2.30"), Some(".")] {
+        let out = with_env(&hub, Path::new("sh"))
+            .env("PATH", &path)
+            .env("LOG", &log)
+            .env("CATALY_EDITION", EDITION)
+            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh"))
+            .args(source)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+        let why = String::from_utf8_lossy(&out.stderr);
+        assert!(why.contains("Darwin x86_64"), "{why}");
+        assert!(why.contains("Apple Silicon"), "{why}");
+        assert!(why.contains("native arm64"), "{why}");
+        assert!(!log.exists());
+        assert!(!root(&hub).exists());
+    }
+}
+
 /// DESIGN 11.2 layout and modes after a first install; returns the program folder and extension link.
 fn assert_layout(hub: &TestHub) -> (PathBuf, PathBuf) {
     let program = root(hub);

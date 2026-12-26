@@ -300,21 +300,24 @@ impl Probed {
 impl Hello {
     /// Why this worker cannot work with this hub; `None` when it is compatible (design 2.8).
     pub(crate) fn incompatible(&self, name: &str) -> Option<String> {
-        if self.protocol != PROTOCOL {
-            return Some(format!(
-                "incompatible: the cataly on {name} speaks worker protocol {} where this hub speaks \
-                 {PROTOCOL}; run cataly update on {name}",
-                self.protocol
-            ));
+        let (kind, worker, hub) = if self.protocol != PROTOCOL {
+            ("worker", u64::from(self.protocol), u64::from(PROTOCOL))
+        } else if self.bridge != crate::hub::bridge::PROTOCOL {
+            ("bridge", self.bridge, crate::hub::bridge::PROTOCOL)
+        } else {
+            return None;
+        };
+        let mut why = format!(
+            "incompatible: the cataly on {name} speaks {kind} protocol {worker} where this hub \
+             speaks {hub}; "
+        );
+        match crate::sys::release::target_for(&self.os, &self.arch) {
+            Ok(_) => {
+                why.push_str("run cataly update on ");
+                why.push_str(name);
+            }
+            Err(reason) => why.push_str(reason),
         }
-        if self.bridge != crate::hub::bridge::PROTOCOL {
-            return Some(format!(
-                "incompatible: the cataly on {name} speaks bridge protocol {} where this hub speaks \
-                 {}; run cataly update on {name}",
-                self.bridge,
-                crate::hub::bridge::PROTOCOL
-            ));
-        }
-        None
+        Some(why)
     }
 }

@@ -19,24 +19,14 @@ while IFS=$'\t' read -r id url status conclusion; do
         active=$url
         continue
     fi
-    if [[ $conclusion != success && $conclusion != failure && $conclusion != timed_out ]]; then
+    if [[ $conclusion != success ]]; then
         printf 'CI %s ended %s\n' "$url" "$conclusion"
+        if [[ $conclusion == failure || $conclusion == timed_out ]]; then
+            failed=$url
+        fi
         continue
     fi
     jobs=$(gh api "$api/runs/$id/jobs?per_page=100")
-    # An all-platform dispatch can fail solely on Intel Mac. Never disregard an
-    # unexplained run failure, a cancelled run or a failure on another platform.
-    if [[ $conclusion != success ]]; then
-        failed=$url
-        if ! jq -e '
-            [.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")]
-            | length > 0 and all(.[]; (.name | endswith(" (darwin-x64)")) and
-                (.conclusion == "failure" or .conclusion == "timed_out"))
-        ' <<< "$jobs" >/dev/null; then
-            printf 'CI %s ended %s\n' "$url" "$conclusion"
-            continue
-        fi
-    fi
     # Apple Silicon shares a runner. A skipped smoke step must not count as a pass.
     missing=$(jq -r --argjson required "$required" '
         $required - [.jobs[] | select(.conclusion == "success") |

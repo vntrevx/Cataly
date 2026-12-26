@@ -12,7 +12,6 @@ const TARGETS = {
 	"linux x64": "linux-x64",
 	"linux arm64": "linux-arm64",
 	"darwin arm64": "darwin-arm64",
-	"darwin x64": "darwin-x64",
 	"win32 x64": "windows-x64",
 };
 // Windows console Ctrl+C is delivered to both processes; Node's child.kill would force-kill it.
@@ -27,7 +26,9 @@ function fail(message) {
 const host = `${process.platform} ${process.arch}`;
 const target = TARGETS[host];
 if (!target) {
-	fail(`this host is ${host}; Cataly runs on Linux and macOS (x64 and arm64) and Windows (x64)`);
+	fail(
+		`this host is ${host}; Cataly runs on Linux (x64 and arm64), macOS (Apple Silicon, arm64) and Windows (x64)`,
+	);
 }
 
 const name = `cataly-${target}`;

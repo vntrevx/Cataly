@@ -1441,6 +1441,18 @@ impl View {
     ) -> Option<(Standing, String)> {
         let standing = self.standing(hub);
         let (name, version) = (&self.display, self.version.as_deref().unwrap_or_default());
+        if let (Standing::Behind { .. }, Some(os), Some(arch)) =
+            (standing, self.os.as_deref(), self.arch.as_deref())
+            && let Err(why) = crate::sys::release::target_for(os, arch)
+        {
+            let note = match language {
+                Language::Korean => {
+                    format!("다른 PC {name}({os} {arch})에서는 {version}에서 업데이트할 수 없어요.")
+                }
+                Language::English => format!("The other PC {name} is still on {version}. {why}."),
+            };
+            return Some((standing, note));
+        }
         let key = &self.name;
         let note = match (standing, language) {
             (Standing::Current, _) => return None,
@@ -2631,6 +2643,13 @@ pub(crate) mod tests {
             behind.standing_note("0.2.8", ko).unwrap().1,
             "다른 PC box는 아직 0.2.7이에요. `cataly worker update box`로 업데이트하세요."
         );
+        let intel = View {
+            os: Some("macos".into()),
+            arch: Some("x86_64".into()),
+            ..behind
+        };
+        let note = intel.standing_note("0.3.0", Language::English).unwrap().1;
+        assert!(note.contains("Apple Silicon") && !note.contains("cataly worker update"));
         for current in [
             view(State::Online, Some("0.2.8"), Some(PROTOCOL)),
             view(State::Online, Some("0.2.9"), Some(PROTOCOL)),
@@ -2657,6 +2676,8 @@ pub(crate) mod tests {
         let hello = Hello {
             protocol: super::super::PROTOCOL,
             bridge: crate::hub::bridge::PROTOCOL,
+            os: "macos".into(),
+            arch: "aarch64".into(),
             ..Hello::default()
         };
         assert_eq!(hello.incompatible("box"), None);
@@ -2671,6 +2692,12 @@ pub(crate) mod tests {
             "incompatible: the cataly on box speaks worker protocol 1 where this hub speaks 2; run \
              cataly update on box"
         );
+        let intel = Hello {
+            arch: "x86_64".into(),
+            ..older
+        };
+        let why = intel.incompatible("box").unwrap();
+        assert!(why.contains("Apple Silicon") && !why.contains("run cataly update"));
         let newer = Hello {
             protocol: 3,
             ..hello.clone()

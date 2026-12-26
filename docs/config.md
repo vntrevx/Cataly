@@ -462,6 +462,11 @@ account and amount once. Cataly does not add a second confirmation or answer OMP
 questions for you. If a provider already bills for extra usage, continuing work can cost
 money. Cataly does not turn on paid overage or change your provider settings at startup.
 
+A timer sends Cataly a reminder; it does not run a reset or resume a work session on
+its own. If the chat has already reached its usage limit, the reminder waits. The
+direct command below works without a model turn. After a confirmed reset, send a
+new instruction to continue the work.
+
 `/usage-reset` asks OMP for the saved and usable counts by account. No model turn or
 redemption is needed. On Discord, use the command picker in a watched room for a private
 reply. A text reply is visible to that conversation and contains provider IDs, local account

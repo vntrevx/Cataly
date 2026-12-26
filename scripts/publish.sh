@@ -4,14 +4,14 @@
 #
 #   sh scripts/publish.sh <version> [--prerelease] [--dry-run] [--notes <file>]
 #
-#   1. The release workflow run for the tag v<version> must have succeeded on this commit. Its five
+#   1. The release workflow run for the tag v<version> must have succeeded on this commit. Its four
 #      artifacts binary-<target> are downloaded and each binary and the Windows Setup must match
 #      the "sha256 <asset name>" check-run annotation of the job "build twice (<target>)",
 #      read through the GitHub API.
 #   2. scripts/release.sh signs them into release-local/v<version>, next to the repository. An
 #      existing folder from an earlier run is kept and checked instead: both installers as in this
 #      checkout, every file listed in SHA256SUMS with its hash, the signature against the key in
-#      install.sh, each executable with its reported SHA-256, and all six npm tarballs.
+#      install.sh, each executable with its reported SHA-256, and all five npm tarballs.
 #   3. Installs under `env -i` with separate temporary HOME and XDG_* folders: both editions via
 #      install.sh, then `cataly status --install`; and the newest earlier stable release, its
 #      hub started and stopped with a minimal config, `cataly update --from` the folder, the hub
@@ -44,7 +44,7 @@ say() {
 }
 
 repo_slug=vntrevx/Cataly
-targets="linux-x64 linux-arm64 darwin-arm64 darwin-x64 windows-x64"
+targets="linux-x64 linux-arm64 darwin-arm64 windows-x64"
 packages=""
 for target in $targets; do
 	packages="$packages cataly-$target"
@@ -236,11 +236,15 @@ for file in SHA256SUMS SHA256SUMS.sig; do
 done
 (cd "$out" && sha256sum -c --quiet --strict SHA256SUMS) || fail "a file in $out does not match SHA256SUMS"
 listed=$(cut -c67- "$out/SHA256SUMS" | LC_ALL=C sort)
-files=$(names "$out" | grep -v '^SHA256SUMS')
+files=$(names "$out" | grep -vxF -e SHA256SUMS -e SHA256SUMS.sig)
 [ "$listed" = "$files" ] || fail "SHA256SUMS in $out does not list exactly the files there"
 verify_signature "$out/SHA256SUMS" "$out/SHA256SUMS.sig"
+# A reused folder can have a valid signature but belong to a different set of targets.
+set -- LICENSE install.sh install.ps1 "$setup" "cataly-$version.ts"
 for target in $targets; do
+	set -- "$@" "THIRD-PARTY-NOTICES-$target.txt"
 	for asset in "$target" "$target-core"; do
+		set -- "$@" "cataly-$version-$asset"
 		[ "$(sha256 "$out/cataly-$version-$asset")" = "$(digest "$asset")" ] ||
 			fail "$out/cataly-$version-$asset is not the binary the $target build job reported"
 	done
@@ -249,9 +253,12 @@ if [ ! -f "$out/$setup" ] || [ "$(sha256 "$out/$setup")" != "$setup_digest" ]; t
 	fail "$out/$setup is not the Setup executable the windows-x64 build job reported"
 fi
 for package in $packages; do
+	set -- "$@" "$package-$version.tgz"
 	[ -f "$out/$package-$version.tgz" ] ||
 		fail "$out lacks the required npm tarball $package-$version.tgz; nothing is published"
 done
+[ "$listed" = "$(printf '%s\n' "$@" | LC_ALL=C sort)" ] ||
+	fail "$out does not contain exactly the release assets for $targets; nothing is published"
 say "  signed by $key; every file matches"
 
 # A sandbox for one install: its own HOME and XDG_* folders, nothing else from this environment

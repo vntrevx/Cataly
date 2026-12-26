@@ -108,6 +108,7 @@ impl Outcome {
 
 /// The release tag workers update to: this hub's own, when it is a published release.
 pub(crate) fn hub_tag() -> Result<String, String> {
+    release::HOST_TARGET?;
     if release::published() {
         Ok(format!("v{}", release::VERSION))
     } else {
@@ -243,13 +244,14 @@ impl Workers {
             let records = self.records();
             let record = records.get(name);
             if let Some(r) = record.filter(|r| r.state == State::Incompatible) {
-                let program = r
-                    .hello
-                    .as_ref()
-                    .and_then(|h| h.command.as_deref())
-                    .unwrap_or("cataly");
-                Outcome::Incompatible {
-                    command: format!("{program} update --tag {tag}"),
+                let hello = r.hello.as_ref();
+                if let Some(failure) = hello.and_then(unsupported) {
+                    failure
+                } else {
+                    let program = hello.and_then(|h| h.command.as_deref()).unwrap_or("cataly");
+                    Outcome::Incompatible {
+                        command: format!("{program} update --tag {tag}"),
+                    }
                 }
             } else if let Some(update) = record.and_then(|r| r.update.as_ref())
                 && matches!(update.outcome, Outcome::Pending { .. })
@@ -402,10 +404,21 @@ impl super::Record {
     }
 }
 
+/// Older workers may still have an updater for a platform that no longer ships.
+fn unsupported(hello: &super::Hello) -> Option<Outcome> {
+    let why = release::target_for(&hello.os, &hello.arch).err()?;
+    Some(Outcome::Failed {
+        reason: format!("unsupported worker ({} {}): {why}", hello.os, hello.arch),
+    })
+}
+
 /// Runs the worker's own `cataly update --tag <tag> --no-restart` with worker mode's layout
 /// environment. Without a restart it never stops a hub that user may run; the worker downloads
 /// its own platform's release and checks its signature itself.
 async fn install(link: &Link, tag: &str) -> Result<(), Outcome> {
+    if let Some(failure) = unsupported(&link.hello) {
+        return Err(failure);
+    }
     let command = match &link.hello.command {
         Some(command) => command.clone(),
         None if link.hello.os == "windows" => return Err(manual_update(tag)),
@@ -645,6 +658,8 @@ mod tests {
         let hello = Hello {
             protocol: crate::worker::PROTOCOL,
             bridge: crate::hub::bridge::PROTOCOL,
+            os: std::env::consts::OS.into(),
+            arch: std::env::consts::ARCH.into(),
             command: Some(command.to_string()),
             env,
             ..Hello::default()
@@ -702,6 +717,39 @@ mod tests {
                 reason: "held: no network".into()
             })
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_intel_mac_worker_never_runs_its_old_updater() {
+        let root = crate::sys::fs::tests::scratch("worker-update-intel");
+        let command = root.join("bin/cataly");
+        fake(&command, "exit 0");
+        let hello = Hello {
+            os: "macos".into(),
+            arch: "x86_64".into(),
+            version: "0.2.30".into(),
+            command: Some(command.display().to_string()),
+            ..Hello::default()
+        };
+        let link = served_with(&root, hello.clone()).0;
+        let tag = "v0.3.0";
+        let refusal = install(&link, tag).await.unwrap_err();
+        assert!(matches!(&refusal, Outcome::Failed { reason } if reason.contains("Apple Silicon")));
+        assert!(!root.join("bin/cataly.args").exists());
+
+        // Even a protocol mismatch must not recommend an impossible manual update.
+        let workers = test_table();
+        workers.records().insert(
+            "box".into(),
+            super::super::Record {
+                state: State::Incompatible,
+                hello: Some(hello),
+                ..super::super::Record::default()
+            },
+        );
+        let update = workers.unreached("box", tag, "incompatible".into()).await;
+        assert_eq!(update.outcome, refusal);
     }
 
     /// An npm or Bun install is left to its package manager: nothing runs on the worker.

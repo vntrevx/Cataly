@@ -4,11 +4,11 @@
 # and runs this):
 #
 #   sh scripts/release.sh <version> --add linux-x64=<binary> --add linux-arm64=<binary> \
-#     --add darwin-arm64=<binary> --add darwin-x64=<binary> --add windows-x64=<binary> \
+#     --add darwin-arm64=<binary> --add windows-x64=<binary> \
 #     --setup <windows-setup-exe>
 #
 # It refuses a working tree with uncommitted changes and a <version> other than Cargo.toml's, and
-# needs all five targets. Each --add names the full binary with its -core sibling. `file` checks
+# needs all four targets. Each --add names the full binary with its -core sibling. `file` checks
 # each executable format; the build stamp `cataly-build:<version>:<commit>:<key>:<edition>`
 # must match this version, HEAD, the installers' key and the expected edition. Both linux-x64
 # editions run here to verify their version reports. Full writes the common extension.
@@ -37,7 +37,7 @@ fail() {
 	exit 1
 }
 
-targets="linux-x64 linux-arm64 darwin-arm64 darwin-x64 windows-x64"
+targets="linux-x64 linux-arm64 darwin-arm64 windows-x64"
 usage="usage: sh scripts/release.sh <version> --add <target>=<binary> (once for each of $targets) --setup <windows-setup-exe>"
 [ $# -ge 1 ] || fail "$usage"
 version=$1
@@ -119,7 +119,6 @@ check() {
 	linux-x64) format="ELF 64-bit LSB.*x86-64" triple=x86_64-unknown-linux-musl ;;
 	linux-arm64) format="ELF 64-bit LSB.*ARM aarch64" triple=aarch64-unknown-linux-musl ;;
 	darwin-arm64) format="Mach-O 64-bit.*arm64" triple=aarch64-apple-darwin ;;
-	darwin-x64) format="Mach-O 64-bit.*x86_64" triple=x86_64-apple-darwin ;;
 	windows-x64) format="PE32\+ executable.*x86-64" triple=x86_64-pc-windows-msvc ;;
 	esac
 	for edition in full core; do

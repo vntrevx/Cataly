@@ -189,7 +189,7 @@ command name for all six commands; `get_state` fields including `model`, `sessio
   session keep running.
 - **Unknown newer version**: allowed. Health shows "untested above X" until the nightly contract run passes on
   it. X is `TESTED` in `src/omp/mod.rs`, the one place that names it. When a nightly run on `main` passes on a
-  newer release on all five targets, the omp follow workflow opens a pull request that raises it; when it fails
+  newer release on all four targets, the omp follow workflow opens a pull request that raises it; when it fails
   on any target, the workflow opens the issue "OMP vX.Y.Z breaks the contract suite" (10.5). A capability the
   probe does not confirm reports "feature unavailable in this OMP" in the dependent command; nothing falls back
   silently. A different extension protocol version in the bridge hello gets role `none` plus one owner notice
@@ -996,11 +996,11 @@ OMP version under test, `biome` for lint and format.
 
 | Workflow | Runners | Contents |
 | --- | --- | --- |
-| Pull request | Linux x64 and arm64 | `targets`, `cargo deny`, format, clippy, default tests, bridge checks, minimum OMP 19.1.1 contracts and separate provenance. `macos` adds Apple Silicon, `windows` adds Windows, and `ci:all` includes Intel Mac (CONTRIBUTING.md). |
-| Push to `main` or `os=release` dispatch | Linux x64 and arm64, macOS arm64 and Windows x64 | Both feature builds, release size and idle memory limits, signed install smoke, minimum and latest stock OMP contracts verified against `SHA256SUMS.txt`. `os=all` also includes Intel Mac. |
-| Nightly | all five targets | Minimum/latest stock-OMP contract jobs (IR-38) |
-| After a nightly or dispatched run on `main` (`omp-follow.yml`) | `ubuntu-latest` | Reads the run's latest-OMP contract jobs. A release newer than `TESTED` that passed on all five targets: a pull request raising `TESTED`, its body linking the run. One that failed: the issue "OMP vX.Y.Z breaks the contract suite" with the failing tests, targets, run link and log excerpts. An open pull request or issue is updated, never duplicated (`scripts/omp-follow.sh`) |
-| Release (tag `v*`) | all five targets | Requires passing CI for the four required targets on the tag commit. It never starts CI itself; then the double build and the artifacts `binary-<target>` with their digests. Signing and publication are `scripts/publish.sh` on the owner's machine (section 11.4) |
+| Pull request | Linux x64 and arm64 | `targets`, `cargo deny`, format, clippy, default tests, bridge checks, minimum OMP 19.1.1 contracts and separate provenance. `macos` adds Apple Silicon, `windows` adds Windows, and `ci:all` adds both (CONTRIBUTING.md). |
+| Push to `main` or `os=release` dispatch | Linux x64 and arm64, macOS arm64 and Windows x64 | Both feature builds, release size and idle memory limits, signed install smoke, minimum and latest stock OMP contracts verified against `SHA256SUMS.txt`. |
+| Nightly | all four targets | Minimum/latest stock-OMP contract jobs (IR-38) |
+| After a nightly or dispatched run on `main` (`omp-follow.yml`) | `ubuntu-latest` | Reads the run's latest-OMP contract jobs. A release newer than `TESTED` that passed on all four targets: a pull request raising `TESTED`, its body linking the run. One that failed: the issue "OMP vX.Y.Z breaks the contract suite" with the failing tests, targets, run link and log excerpts. An open pull request or issue is updated, never duplicated (`scripts/omp-follow.sh`) |
+| Release (tag `v*`) | all four targets | Requires passing CI on the tag commit. It never starts CI itself; then the double build and the artifacts `binary-<target>` with their digests. Signing and publication are `scripts/publish.sh` on the owner's machine (section 11.4) |
 
 Third-party actions are pinned by commit hash; workflow permissions are read-only (`contents: read`; the release
 lookup of a green `ci` run has `actions: read` alone) except, in `omp-follow.yml`, the job that writes the
@@ -1063,7 +1063,7 @@ implementation). Reused modules meet sections 9 and 10.3 and have the same tests
 
 ### 11.1 Single binary
 
-Each edition is one executable per target: `linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`
+Each edition is one executable per target: `linux-x64`, `linux-arm64`, `darwin-arm64`
 and `windows-x64` (static musl on Linux, native MSVC on Windows). Full includes Discord voice,
 carrier calls and the operations panel. Core omits those features, not chat, approvals, task
 routing or status. Both use the same extension. The signed asset suffix `-core` distinguishes
@@ -1233,25 +1233,20 @@ rest on the registry's own integrity check, not on the release signature (11.4).
   (reproducible build: pinned toolchain, `--locked`, remapped paths, `SOURCE_DATE_EPOCH`, one codegen unit).
   The tag gate requires and links one completed `ci` run on that exact commit from a push to `main`
   or a dispatch: targets, cargo deny, both feature builds, release build, both OMP contract jobs and
-  signed release smoke on Linux x64 and arm64, macOS arm64 and Windows x64. Only Intel Mac CI failures
-  are optional. With no matching run, the gate fails before starting
+  signed release smoke on Linux x64 and arm64, macOS arm64 and Windows x64. The run must succeed.
+  With no matching run, the gate fails before starting
   the native builds and never invokes CI itself. Each job uploads both binaries and shared
   notices as `binary-<target>` and records each final SHA-256 as a check-run annotation named
-  `sha256 <asset>`. The macOS jobs sign with Developer ID Application, Hardened
-  Runtime and a secure timestamp after the reproducibility comparison. Their designated requirement
-  binds the identifier `dev.cataly.hub` to the Apple team, not to a per-build hash. They submit the
-  signed executable inside a ZIP to Apple and require an `Accepted` result before hashing or uploading.
-  The release still ships the original executable asset name and exact signed bytes so older
-  updaters can read it. Apple does not support stapling tickets to standalone executables; Gatekeeper
-  can look up the ticket online. See [CONTRIBUTING.md](CONTRIBUTING.md#releasing) for the
-  credentials. When none of the Apple settings exists, the jobs warn that both macOS builds lack a
-  Developer ID signature and Apple notarization and ship them unsigned, which the release notes
-  disclose; any Apple setting requires all of them and a successful signature and notarization.
-  There is no ad-hoc fallback, and the checksum signature, CI gate and reproducibility check are unchanged.
+  `sha256 <asset>`. By default the Apple Silicon job keeps both reproducible binaries without
+  Apple Developer ID signing or notarization. The release notes disclose this and possible permission
+  prompts. If [Apple credentials](CONTRIBUTING.md#releasing) are configured, the job requires a complete
+  set, signs each edition with Developer ID Application, Hardened Runtime and a secure timestamp,
+  verifies `dev.cataly.hub` and the Apple team, and requires accepted notarization before hashing.
+  The checksum signature, CI gate and reproducibility check apply either way.
 - The release key stays on the owner's machine (`~/.config/cataly-release`); the public key is compiled into
   the binary and pinned in the bootstrap installers. `scripts/publish.sh <version> [--prerelease] [--dry-run]
   [--notes <file>]`, run in a clean checkout of the tag, requires the tag's release run to have succeeded on
-  that commit, downloads the five artifacts and checks the binaries and Windows setup wizard against their reported digests, signs them with
+  that commit, downloads the four artifacts and checks the binaries and Windows setup wizard against their reported digests, signs them with
   `scripts/release.sh`, installs the folder with `install.sh` into an empty home and upgrades the newest
   earlier stable release to it (each under `env -i` with temporary `HOME` and `XDG_*`), creates or continues the
   draft, uploads only missing assets (never replacing one, never adding to a published release), reads every
@@ -1268,7 +1263,7 @@ rest on the registry's own integrity check, not on the release signature (11.4).
   included in the signed release manifest; this is distinct from Windows Authenticode.
 - From then on every update is verified by the running, already-trusted binary, so only the very first download
   rests on HTTPS alone.
-- `scripts/release.sh <version> --setup <windows-setup-exe> --add <target>=<binary>` (all five targets) only signs: clean tree, Cargo
+- `scripts/release.sh <version> --setup <windows-setup-exe> --add <target>=<binary>` (all four targets) only signs: clean tree, Cargo
   version, the key pair in `~/.config/cataly-release` matching `install.sh`. Each full binary must have
   a sibling at `<binary>-core`. Both must match the target format and carry the version, commit,
   key and edition in the build stamp. Both Linux x64 reports are checked. Notices must be those of the

@@ -22,12 +22,13 @@ fail() {
 	exit 1
 }
 
-case "$(uname -s) $(uname -m)" in
+host="$(uname -s) $(uname -m)"
+case "$host" in
 "Linux x86_64") target=linux-x64 ;;
 "Linux aarch64" | "Linux arm64") target=linux-arm64 ;;
 "Darwin arm64") target=darwin-arm64 ;;
-"Darwin x86_64") target=darwin-x64 ;;
-*) fail "this host is $(uname -s) $(uname -m); Cataly runs on Linux and macOS, on x86_64 and arm64" ;;
+"Darwin x86_64") fail "Darwin x86_64 is unsupported. Cataly requires Apple Silicon on macOS. If using Rosetta, rerun from a native arm64 shell." ;;
+*) fail "this host is $host; install.sh supports Linux (x86_64 or arm64) and macOS (Apple Silicon)" ;;
 esac
 
 case "${XDG_DATA_HOME:-}" in

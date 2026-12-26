@@ -170,6 +170,7 @@ pub(crate) fn auto(hub: &Arc<Hub>, latest: &str) -> Result<(), String> {
 /// Refuses a second update or hub-ending op, validates the forwarded environment before claiming
 /// the hub's ending, and gives the update's log, how it runs and its environment.
 fn claim(hub: &Hub, what: String, automatic: bool) -> Result<Plan, String> {
+    crate::sys::release::HOST_TARGET?;
     let layout = Layout::of_running().ok();
     // A Cataly user service stops the hub's own processes with it: the update gets a unit of its
     // own there. The marker, not the environment, says the hub is that service.
