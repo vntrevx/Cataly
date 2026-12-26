@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A note over 300 characters no longer prevents a work session from opening. If the
+  combined request exceeds 64 KiB, Cataly keeps the owner's words intact and tells
+  the lead in the `work.open` result if it shortened or omitted the note.
 - Windows Setup now adds Cataly to Start, Control Panel and Installed apps. Run the
   new Setup to add these entries to an existing installation. Uninstall keeps your
   settings and conversations unless you explicitly confirm their permanent removal.

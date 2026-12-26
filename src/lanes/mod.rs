@@ -39,7 +39,6 @@ mod thread_start;
 mod workspace;
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -74,8 +73,6 @@ const READ_MAX: usize = 40;
 const WAKE_TEXT: usize = 500;
 /// The kickoff line the lead gives a new thread, in characters.
 const KICKOFF_MAX: usize = 1000;
-/// Cataly's one line after the owner's request in a work session's start, in characters.
-const NOTE_MAX: usize = 300;
 
 enum SendMode {
     Ordinary,
@@ -1450,7 +1447,7 @@ impl<R: Runtime> Lanes<R> {
         thread_from: Option<&str>,
         note: Option<&str>,
         stored: &mut Value,
-    ) -> Result<(), String> {
+    ) -> Result<Option<&'static str>, String> {
         let written = [p::REQUEST, p::REQUEST_FILE]
             .iter()
             .any(|param| param.raw(stored).is_some());
@@ -1458,21 +1455,19 @@ impl<R: Runtime> Lanes<R> {
             if note.is_some() {
                 return Err("note goes with origin: the owner's words start the session".into());
             }
-            return Ok(());
+            return Ok(None);
         }
         let source = p::ORIGIN
             .text(input)
             .or(thread_from)
             .ok_or("give request, origin or thread_from to start a work session")?;
         let (tag, mut text) = crate::hub::owner::request(&self.env.store, source).await?;
-        if let Some(note) = note {
-            let _ = write!(text, "\n\nCataly's note: {note}");
-        }
+        let warning = note.and_then(|note| record::append_note(&mut text, note));
         if let Some(m) = stored.as_object_mut() {
             m.insert(p::REQUEST.name().to_string(), json!(text));
             m.insert(p::ORIGIN.name().to_string(), json!(tag));
         }
-        Ok(())
+        Ok(warning)
     }
 
     /// Every argument check of an open against `config`, without side effects. Independent faults
@@ -1499,15 +1494,7 @@ impl<R: Runtime> Lanes<R> {
                 }
             }
         });
-        let note = p::NOTE
-            .text(input)
-            .and_then(|text| match Self::note_line(text) {
-                Ok(line) => Some(line),
-                Err(e) => {
-                    errors.push(e);
-                    None
-                }
-            });
+        let note = p::NOTE.text(input).map(Self::note_line);
         // Keep the open inputs separate from routing and authorization fields.
         let mut stored = input.clone();
         p::THREAD_FROM.clear(&mut stored);
@@ -1530,12 +1517,13 @@ impl<R: Runtime> Lanes<R> {
                 Err(e) => return Err(stop(errors, e)),
             }
         }
-        if let Err(e) = self
+        let note_warning = match self
             .owner_words(input, thread_from, note.as_deref(), &mut stored)
             .await
         {
-            return Err(stop(errors, e));
-        }
+            Ok(warning) => warning,
+            Err(e) => return Err(stop(errors, e)),
+        };
         let mut open = match p::parse::<OpenInput>(&stored) {
             Ok(open) => open,
             Err(e) => return Err(stop(errors, format!("work.open: {e}"))),
@@ -1570,6 +1558,7 @@ impl<R: Runtime> Lanes<R> {
                     open,
                     valid,
                     kickoff,
+                    note_warning,
                     owner_tag,
                 })
             }
@@ -1594,18 +1583,40 @@ impl<R: Runtime> Lanes<R> {
         let config = self.cfg();
         // On one line: the schema test follows `self.<function>(.., input, ..)` by its text.
         let checked = self.open_checks(caller, input, thread_from.as_deref(), &config);
+        let checked = checked.await?;
+        let warning = checked.note_warning;
+        let opening = self.open_checked(input, thread_from, &config, checked);
+        let mut result = opening.await?;
+        if let Some(warning) = warning
+            && let Some(fields) = result.as_object_mut()
+            && let Some(outcome) = fields.get("outcome").and_then(Value::as_str)
+            && (matches!(outcome, "started" | "queued") || outcome.starts_with("queued: "))
+        {
+            fields.insert("warning".into(), json!(warning));
+        }
+        Ok(result)
+    }
+
+    async fn open_checked(
+        self: &Arc<Self>,
+        input: &Value,
+        thread_from: Option<String>,
+        config: &Config,
+        checked: OpenChecked,
+    ) -> Result<Value, String> {
         let OpenChecked {
             stored,
             open,
             mut valid,
             kickoff,
             owner_tag,
-        } = checked.await?;
+            ..
+        } = checked;
         let empty = open.workspace.is_some();
         if !empty {
             valid.owner_word = self.owner_word(input).await?;
         }
-        remote::placement(&config, &valid)?;
+        remote::placement(config, &valid)?;
         let digest = record::open_digest(
             &open,
             &valid,
@@ -2032,11 +2043,7 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// Cataly's note on an opening: one line, so the owner's words stay the request.
-    fn note_line(text: &str) -> Result<String, String> {
-        let text = text.trim();
-        if text.is_empty() || text.chars().nth(NOTE_MAX).is_some() {
-            return Err(format!("note must be 1 to {NOTE_MAX} characters"));
-        }
+    fn note_line(text: &str) -> String {
         let mut line = String::with_capacity(text.len());
         for part in text
             .split([
@@ -2050,7 +2057,7 @@ impl<R: Runtime> Lanes<R> {
             }
             line.push_str(part);
         }
-        Ok(line)
+        line
     }
 
     /// The lead's kickoff line for a new thread: one line, only with `thread_from`.
@@ -2995,6 +3002,7 @@ struct OpenChecked {
     open: OpenInput,
     valid: record::Validated,
     kickoff: Option<String>,
+    note_warning: Option<&'static str>,
     owner_tag: Option<String>,
 }
 
@@ -3120,7 +3128,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn open_reports_a_bad_note_and_a_missing_model_together_and_opens_nothing() {
+    async fn open_reports_a_bad_kickoff_and_a_missing_model_together_and_opens_nothing() {
         let (store, _writer, dir) = crate::store::tests::open_temp("open-faults");
         let (_, config) = watch::channel(Arc::new(Config::default()));
         let threads = Arc::new(crate::relay::discord::threads::DiscordThreads::new(
@@ -3144,16 +3152,15 @@ mod tests {
             "key": "two-faults",
             "title": "Two faults",
             "request": "Do the thing",
-            "note": "x".repeat(NOTE_MAX + 1),
+            "kickoff": "Starting now",
             "cwd": dir.display().to_string(),
             "checks": [{ "kind": "command", "argv": ["true"] }],
         });
         assert_eq!(
             lanes.open(&Caller::Lead, &input).await.err(),
-            Some(format!(
-                "note must be 1 to {NOTE_MAX} characters; and \
-                 no model: give one or set [work] model"
-            ))
+            Some(
+                "kickoff goes with thread_from; and no model: give one or set [work] model".into()
+            )
         );
         assert!(lanes.row("two-faults").await.unwrap().is_none());
     }

@@ -5792,6 +5792,38 @@ fn work_open_uses_the_verified_telegram_topic_not_just_the_chat() {
     hub.stop();
 }
 
+fn assert_owner_prompt(hub: &TestHub, asked: u64, context: &str) {
+    let rec = record(hub, "login-fix");
+    // The cited form is stored as the record's origin reference.
+    let stored = stored_record(hub, "login-fix");
+    assert_eq!(
+        stored["origin"],
+        format!("discord:{CH}/{asked}"),
+        "{stored}"
+    );
+    let start = first_prompt(hub, &rec["session_file"]);
+    assert!(
+        start.contains(&format!(
+            "[discord {CH}/{asked}] request from the owner (authenticated)"
+        )),
+        "{start}"
+    );
+    assert!(
+        start.contains("> fix the login bug\n> the form loses the password"),
+        "{start}"
+    );
+    assert!(
+        start.contains(&format!(
+            "Cataly's note: {context}the form is in src/auth/login.rs"
+        )),
+        "{start}"
+    );
+    assert!(
+        !start.contains("[answer]"),
+        "the lead's answer instructions stay its own: {start}"
+    );
+}
+
 /// Cataly writes no request: `work.open` names the owner's message, and the work session starts
 /// from its text as Cataly received it, without Cataly's answer instructions, plus Cataly's one-line
 /// note. With neither a request nor a verified source, nothing opens.
@@ -5853,7 +5885,8 @@ fn a_work_session_starts_from_the_owners_own_words() {
     );
     assert!(err && text.contains("not an owner message"), "{text}");
     assert!(record(&hub, "not-his").is_null() && record(&hub, "no-words").is_null());
-    let note = "the form is in\r\n  \n  src/auth/login.rs";
+    let context = "로그인 ".repeat(125);
+    let note = format!("{context}the form is in\r\n  \n  src/auth/login.rs");
     let (text, err) = lead_tool(
         &mut b,
         &s,
@@ -5864,33 +5897,18 @@ fn a_work_session_starts_from_the_owners_own_words() {
         ),
     );
     assert!(!err && text.contains("started"), "{text}");
-    let rec = record(&hub, "login-fix");
-    // The cited form is stored as the record's origin reference.
-    let stored = stored_record(&hub, "login-fix");
-    assert_eq!(
-        stored["origin"],
-        format!("discord:{CH}/{asked}"),
-        "{stored}"
+    assert_owner_prompt(&hub, asked, &context);
+    assert!(!text.contains("warning"), "{text}");
+    let long = open(
+        "login-context",
+        json!({ "origin": format!("[discord {CH}/{asked}]"), "note": "x".repeat(65536),
+            "request_id": "long-note" }),
     );
-    let start = first_prompt(&hub, &rec["session_file"]);
-    assert!(
-        start.contains(&format!(
-            "[discord {CH}/{asked}] request from the owner (authenticated)"
-        )),
-        "{start}"
-    );
-    assert!(
-        start.contains("> fix the login bug\n> the form loses the password"),
-        "{start}"
-    );
-    assert!(
-        start.contains("Cataly's note: the form is in src/auth/login.rs"),
-        "{start}"
-    );
-    assert!(
-        !start.contains("[answer]"),
-        "the lead's answer instructions stay its own: {start}"
-    );
+    for call in ["o4", "o5"] {
+        let (text, err) = lead_tool(&mut b, &s, call, long.clone());
+        assert!(!err && text.contains("started"), "{text}");
+        assert!(text.contains("note was shortened"), "{text}");
+    }
     std::fs::write(data(&hub).join("release"), "").unwrap();
     drop(b);
     hub.stop();
