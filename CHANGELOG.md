@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- A progress report now goes through even if the shared work tool includes submission
+  evidence. Only a submission uses that evidence.
 - Windows Setup now adds Cataly to Start, Control Panel and Installed apps. Run the
   new Setup to add these entries to an existing installation. Uninstall keeps your
   settings and conversations unless you explicitly confirm their permanent removal.

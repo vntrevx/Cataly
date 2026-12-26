@@ -17,8 +17,9 @@ pub(crate) struct ReportInput {
     /// Who the lane needs to hear from, if anyone.
     #[serde(deserialize_with = "report_needs")]
     pub(crate) needs: Option<Needs>,
-    /// Optional schema default passed on `report` (only `None` or blank is accepted).
-    pub(crate) evidence: Option<String>,
+    /// The shared tool may include submission evidence. Never post it as progress.
+    #[serde(rename = "evidence")]
+    _evidence: Option<String>,
     /// Optional schema default passed on `report` (only `None` or blank is accepted).
     pub(crate) path: Option<String>,
     pub(crate) key: Option<String>,
@@ -59,12 +60,6 @@ impl Needs {
 
 /// Checks report text before any files are opened or anything is stored.
 pub(crate) fn check_report(r: &ReportInput) -> Result<(), String> {
-    if r.evidence
-        .as_deref()
-        .is_some_and(|ev| !ev.trim().is_empty())
-    {
-        return Err("evidence is for op submit, not report".into());
-    }
     if r.path.as_deref().is_some_and(|p| !p.trim().is_empty()) {
         return Err("path is for op worktree, not report".into());
     }
@@ -410,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn report_input_accepts_blank_evidence_and_path_defaults_only() {
+    fn report_input_ignores_submission_evidence_but_checks_other_fields() {
         let defaults: ReportInput = serde_json::from_str(
             r#"{"model":"","name":"","message":"","immediate":false,"attach":[],"evidence":"","needs":"cataly","path":"","text":"built it"}"#,
         )
@@ -425,19 +420,16 @@ mod tests {
 
         let blank_evidence = ReportInput {
             text: "built it".into(),
-            evidence: Some("   ".into()),
+            _evidence: Some("   ".into()),
             ..ReportInput::default()
         };
         assert!(check_report(&blank_evidence).is_ok());
 
-        let bad_evidence: ReportInput = serde_json::from_str(
+        let with_evidence: ReportInput = serde_json::from_str(
             r#"{"attach":[],"evidence":"  https://example.com/run/1  ","path":"","text":"built it"}"#,
         )
         .unwrap();
-        assert_eq!(
-            check_report(&bad_evidence).unwrap_err(),
-            "evidence is for op submit, not report"
-        );
+        assert!(check_report(&with_evidence).is_ok());
 
         let bad_path: ReportInput = serde_json::from_str(
             r#"{"attach":[],"evidence":"","path":"/tmp/wt","text":"built it"}"#,

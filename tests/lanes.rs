@@ -1654,10 +1654,9 @@ fn report_citations_are_context_only() {
     hub.stop();
 }
 
-/// A report accepts empty/null/whitespace `evidence` and `path` schema defaults, refuses non-empty
-/// `evidence` or `path` without storing anything, and still rejects unknown fields.
+/// The shared tool's submission evidence never reaches a progress post or its stored report.
 #[test]
-fn report_accepts_blank_schema_defaults_and_refuses_non_empty_fields() {
+fn report_ignores_submission_evidence_but_rejects_paths_and_unknown_fields() {
     let (fake, mut hub, work) = discord_lane_hub();
     lane_says(&hub);
     open(
@@ -1694,12 +1693,14 @@ fn report_accepts_blank_schema_defaults_and_refuses_non_empty_fields() {
     );
     assert_eq!(null_and_ws["error"], false, "{null_and_ws}");
 
+    let with_evidence = b.lane_tool(
+        "non-empty-ev",
+        &rec["session_id"],
+        json!({ "op": "report", "text": "third update", "evidence": "https://example.com/run/42" }),
+    );
+    assert_eq!(with_evidence["error"], false, "{with_evidence}");
+
     for (call, payload, expected) in [
-        (
-            "non-empty-ev",
-            json!({ "op": "report", "text": "should fail", "evidence": "https://example.com/run/42" }),
-            "evidence is for op submit, not report",
-        ),
         (
             "non-empty-path",
             json!({ "op": "report", "text": "should fail", "path": "/tmp/worktree" }),
@@ -1721,14 +1722,25 @@ fn report_accepts_blank_schema_defaults_and_refuses_non_empty_fields() {
 
     let reports = hub.until(WAIT, || {
         let rows = lane(&hub, "reports", &json!({ "key": "ev-1" })).unwrap();
-        (rows.as_array().is_some_and(|a| a.len() == 2)
-            && rows[0]["relay"] == "posted"
-            && rows[1]["relay"] == "posted")
+        rows.as_array()
+            .is_some_and(|a| a.len() == 3 && a.iter().all(|r| r["relay"] == "posted"))
             .then_some(rows)
     });
     assert_eq!(reports[0]["text"], "first update");
     assert_eq!(reports[1]["text"], "second update");
+    assert_eq!(reports[2]["text"], "third update");
+    assert!(!reports.to_string().contains("example.com/run/42"));
     let posts = hub_posts(&fake, THREAD);
+    assert!(
+        posts
+            .iter()
+            .any(|p| p["content"] == "작업 세션 소식: third update")
+    );
+    assert!(
+        !posts
+            .iter()
+            .any(|p| p.to_string().contains("example.com/run/42"))
+    );
     assert!(
         posts
             .iter()
