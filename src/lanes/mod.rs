@@ -35,10 +35,10 @@ mod startup;
 mod status;
 mod supervisor;
 mod thread_start;
+mod workflow;
 mod workspace;
 
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -63,6 +63,7 @@ use crate::store::{Store, StoreError};
 use crate::sys::latency::Latency;
 use crate::sys::now_ms;
 use record::{OpenInput, Record, State};
+use thread_start::ThreadStart;
 
 /// An action waits this long for its turn on a lane (LANE req. 31, EVR req. 60).
 const TURN_WAIT: Duration = Duration::from_secs(30);
@@ -73,8 +74,6 @@ const READ_MAX: usize = 40;
 const WAKE_TEXT: usize = 500;
 /// The kickoff line the lead gives a new thread, in characters.
 const KICKOFF_MAX: usize = 1000;
-/// Cataly's one line after the owner's request in a work session's start, in characters.
-const NOTE_MAX: usize = 300;
 
 enum SendMode {
     Ordinary,
@@ -169,7 +168,7 @@ pub(crate) trait Threads: Send + Sync {
         thread: &'a str,
         status: ThreadStatus,
     ) -> BoxFut<'a, Result<(), String>>;
-    /// Creates a public thread from an owner message after checking its source (DISC-IN-22): a
+    /// An acknowledged native command has no source message. With a message, check its source (DISC-IN-22): a
     /// post in the work-session forum with the working status, else a thread on the message.
     /// `alone`: the message already has another work session's thread (Discord gives a message
     /// one), so this one starts beside it. Return as soon as Discord acknowledges the thread;
@@ -177,7 +176,7 @@ pub(crate) trait Threads: Send + Sync {
     fn create<'a>(
         &'a self,
         room: &'a str,
-        message: &'a str,
+        message: Option<&'a str>,
         title: &'a str,
         alone: bool,
     ) -> BoxFut<'a, Result<NewThread, (bool, String)>>;
@@ -878,6 +877,16 @@ impl<R: Runtime> Lanes<R> {
         delivery: &str,
         reason: &str,
     ) {
+        let id = delivery.to_owned();
+        match self.env.store.read(move |r| r.owner_delivery(&id)).await {
+            Ok(true) => {
+                self.alert(key, "workflow failed", workflow.name(), true)
+                    .await;
+                return;
+            }
+            Ok(false) => {}
+            Err(error) => log::warn("workflow sender unavailable", &[("error", &error)]),
+        }
         let lead = Mailbox {
             target: inbox::LEAD.into(),
             store: self.env.store.clone(),
@@ -1449,7 +1458,7 @@ impl<R: Runtime> Lanes<R> {
         thread_from: Option<&str>,
         note: Option<&str>,
         stored: &mut Value,
-    ) -> Result<(), String> {
+    ) -> Result<Option<&'static str>, String> {
         let written = [p::REQUEST, p::REQUEST_FILE]
             .iter()
             .any(|param| param.raw(stored).is_some());
@@ -1457,21 +1466,19 @@ impl<R: Runtime> Lanes<R> {
             if note.is_some() {
                 return Err("note goes with origin: the owner's words start the session".into());
             }
-            return Ok(());
+            return Ok(None);
         }
         let source = p::ORIGIN
             .text(input)
             .or(thread_from)
             .ok_or("give request, origin or thread_from to start a work session")?;
         let (tag, mut text) = crate::hub::owner::request(&self.env.store, source).await?;
-        if let Some(note) = note {
-            let _ = write!(text, "\n\nCataly's note: {note}");
-        }
+        let warning = note.and_then(|note| record::append_note(&mut text, note));
         if let Some(m) = stored.as_object_mut() {
             m.insert(p::REQUEST.name().to_string(), json!(text));
             m.insert(p::ORIGIN.name().to_string(), json!(tag));
         }
-        Ok(())
+        Ok(warning)
     }
 
     /// Every argument check of an open against `config`, without side effects. Independent faults
@@ -1498,15 +1505,7 @@ impl<R: Runtime> Lanes<R> {
                 }
             }
         });
-        let note = p::NOTE
-            .text(input)
-            .and_then(|text| match Self::note_line(text) {
-                Ok(line) => Some(line),
-                Err(e) => {
-                    errors.push(e);
-                    None
-                }
-            });
+        let note = p::NOTE.text(input).map(Self::note_line);
         // Keep the open inputs separate from routing and authorization fields.
         let mut stored = input.clone();
         p::THREAD_FROM.clear(&mut stored);
@@ -1529,12 +1528,13 @@ impl<R: Runtime> Lanes<R> {
                 Err(e) => return Err(stop(errors, e)),
             }
         }
-        if let Err(e) = self
+        let note_warning = match self
             .owner_words(input, thread_from, note.as_deref(), &mut stored)
             .await
         {
-            return Err(stop(errors, e));
-        }
+            Ok(warning) => warning,
+            Err(e) => return Err(stop(errors, e)),
+        };
         let mut open = match p::parse::<OpenInput>(&stored) {
             Ok(open) => open,
             Err(e) => return Err(stop(errors, format!("work.open: {e}"))),
@@ -1557,18 +1557,22 @@ impl<R: Runtime> Lanes<R> {
             open.origin = None;
         }
         match valid {
-            Ok(valid) if errors.is_empty() => {
+            Ok(mut valid) if errors.is_empty() => {
                 Self::lead_workflow(caller, input)?;
                 if valid.workflow.is_some() && valid.look_only {
                     return Err(
                         "managed workflows are unavailable in look-only work sessions".into(),
                     );
                 }
+                valid.note_digest = note_warning
+                    .and(note)
+                    .map(|line| crate::config::sha256_hex(line.as_bytes()));
                 Ok(OpenChecked {
                     stored,
                     open,
                     valid,
                     kickoff,
+                    note_warning,
                     owner_tag,
                 })
             }
@@ -1593,18 +1597,42 @@ impl<R: Runtime> Lanes<R> {
         let config = self.cfg();
         // On one line: the schema test follows `self.<function>(.., input, ..)` by its text.
         let checked = self.open_checks(caller, input, thread_from.as_deref(), &config);
+        let checked = checked.await?;
+        let warning = checked.note_warning;
+        let opening = self.open_checked(input, thread_from, &config, checked);
+        let mut result = opening.await?;
+        if let Some(warning) = warning
+            && let Some(fields) = result.as_object_mut()
+            && let Some(outcome) = fields.get("outcome").and_then(Value::as_str)
+            && (matches!(outcome, "started" | "queued")
+                || outcome.starts_with("queued: ")
+                || outcome.starts_with("unconfirmed: "))
+        {
+            fields.insert("warning".into(), json!(warning));
+        }
+        Ok(result)
+    }
+
+    async fn open_checked(
+        self: &Arc<Self>,
+        input: &Value,
+        thread_from: Option<String>,
+        config: &Config,
+        checked: OpenChecked,
+    ) -> Result<Value, String> {
         let OpenChecked {
             stored,
             open,
             mut valid,
             kickoff,
             owner_tag,
-        } = checked.await?;
+            ..
+        } = checked;
         let empty = open.workspace.is_some();
         if !empty {
             valid.owner_word = self.owner_word(input).await?;
         }
-        remote::placement(&config, &valid)?;
+        remote::placement(config, &valid)?;
         let digest = record::open_digest(
             &open,
             &valid,
@@ -1623,16 +1651,7 @@ impl<R: Runtime> Lanes<R> {
         {
             return Ok(result);
         }
-        if valid.workflow.is_some() {
-            if valid.worker.is_none()
-                && config.sessions.runtime == crate::config::session::RuntimeKind::Tern
-            {
-                return Err("managed workflows need a headless work session".into());
-            }
-            if !crate::omp::superkit::enabled(&self.env.store).await? {
-                return Err("managed Superkit is off; omit workflow for ordinary work".into());
-            }
-        }
+        self.check_workflow(&valid, config).await?;
         if let Some((q, _)) =
             docs::get::<queue::Queued>(&self.env.store, docs::QUEUED, &valid.key).await?
             && q.reserves()
@@ -1666,7 +1685,13 @@ impl<R: Runtime> Lanes<R> {
             return Ok(queued);
         }
         let result = self
-            .open_one(valid, open.request_id.clone(), digest, thread_from, kickoff)
+            .open_one(
+                valid,
+                open.request_id.clone(),
+                digest,
+                thread_from.as_deref().map(ThreadStart::Message),
+                kickoff,
+            )
             .await;
         let (outcome, note) = result?;
         Ok(match note {
@@ -1826,7 +1851,7 @@ impl<R: Runtime> Lanes<R> {
         valid: &record::Validated,
         request_id: Option<&str>,
         digest: &str,
-        thread_from: Option<&str>,
+        thread_from: Option<ThreadStart<'_>>,
         has_kickoff: bool,
     ) -> Result<(Record, Revision, Admission<'_>, Option<String>), String> {
         let prior = self.open_row(&valid.key).await?;
@@ -1895,7 +1920,7 @@ impl<R: Runtime> Lanes<R> {
         if !empty && let Some(word) = &valid.owner_word {
             // Refuse known bad inputs before spending the override on a thread or checkout.
             // The path is checked again at Git time, after any thread creation.
-            if let Some(source) = thread_from {
+            if let Some(ThreadStart::Message(source)) = thread_from {
                 Self::thread_source(source)?;
             }
             if valid.worker.is_none()
@@ -1909,7 +1934,7 @@ impl<R: Runtime> Lanes<R> {
         }
         let reserved = self.reserve_workspace(valid, digest, reserved).await?;
         if let Some(source) = thread_from {
-            rec.thread = Some(self.thread_for(&rec.key, &rec.title, source).await?);
+            rec.thread = Some(self.start_thread(&rec.key, &rec.title, source).await?);
         }
         // Record first, then spawn (LANE req. 15c).
         let (rev, note) = self
@@ -1961,7 +1986,7 @@ impl<R: Runtime> Lanes<R> {
         valid: record::Validated,
         request_id: Option<String>,
         digest: String,
-        thread_from: Option<String>,
+        thread_from: Option<ThreadStart<'_>>,
         kickoff: Option<String>,
     ) -> Result<(String, Option<String>), String> {
         let empty = valid.checkout.is_none();
@@ -1977,7 +2002,7 @@ impl<R: Runtime> Lanes<R> {
                 &valid,
                 request_id.as_deref(),
                 &digest,
-                thread_from.as_deref(),
+                thread_from,
                 kickoff.is_some(),
             )
             .await?;
@@ -2031,11 +2056,7 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// Cataly's note on an opening: one line, so the owner's words stay the request.
-    fn note_line(text: &str) -> Result<String, String> {
-        let text = text.trim();
-        if text.is_empty() || text.chars().nth(NOTE_MAX).is_some() {
-            return Err(format!("note must be 1 to {NOTE_MAX} characters"));
-        }
+    fn note_line(text: &str) -> String {
         let mut line = String::with_capacity(text.len());
         for part in text
             .split([
@@ -2049,7 +2070,7 @@ impl<R: Runtime> Lanes<R> {
             }
             line.push_str(part);
         }
-        Ok(line)
+        line
     }
 
     /// The lead's kickoff line for a new thread: one line, only with `thread_from`.
@@ -2212,12 +2233,17 @@ impl<R: Runtime> Lanes<R> {
             _ => "lead".into(),
         };
         if let Some(id) = id
-            && let Ok(Some(found)) = {
+            && let Some(found) = {
                 let (t, i) = (key.to_string(), id.to_string());
-                self.env.store.read(move |r| r.receipt(&t, &i)).await
+                self.env
+                    .store
+                    .read(move |r| r.receipt(&t, &i))
+                    .await
+                    .map_err(|e| e.to_string())?
             }
         {
-            let digest = if matches!(mode, SendMode::Steer) {
+            // A steer that missed its turn has an ordinary inbox receipt.
+            let digest = if matches!(mode, SendMode::Steer) && found.inbox_id.is_none() {
                 inbox::digest("steer", text)
             } else {
                 inbox::prompt_digest(&sender, text)
@@ -2237,18 +2263,16 @@ impl<R: Runtime> Lanes<R> {
             .session(key)
             .ok_or("the work session is not confirmed live")?;
         self.desk_input(&mut rec, rev).await?;
-        if matches!(mode, SendMode::Steer) {
-            return self.steer(&rec, session.as_ref(), text, id).await;
+        if matches!(mode, SendMode::Steer)
+            && let Some(reply) = self.steer(&rec, session.as_ref(), text, id).await?
+        {
+            return Ok(reply);
         }
         if let SendMode::Workflow(workflow) = mode {
-            if !crate::omp::superkit::enabled(&self.env.store).await? {
-                return Err("managed Superkit is off; omit workflow for ordinary work".into());
-            }
+            self.workflow_enabled(workflow, rec.worker.is_none(), &self.cfg())
+                .await?;
             if rec.look_only || !session.workflows().await.contains(&workflow) {
-                return Err(format!(
-                    "this lane does not advertise managed {}",
-                    workflow.name()
-                ));
+                return Err(format!("this lane does not advertise {}", workflow.name()));
             }
         }
         let message = Message {
@@ -2297,22 +2321,37 @@ impl<R: Runtime> Lanes<R> {
     }
 
     /// Steers once with a durable receipt. The caller holds the lane's turn (LANE req. 33).
+    /// Only a turn that ended before dispatch lets the caller use the ordinary inbox instead.
     async fn steer(
         &self,
         rec: &Record,
         session: &R::Session,
         text: &str,
         id: Option<&str>,
-    ) -> Result<String, String> {
+    ) -> Result<Option<String>, String> {
         use crate::host::DeliverOutcome;
         use crate::store::host::HostWrite;
 
         let key = rec.key.as_str();
-        let snap = session.snapshot();
-        if snap.status != Status::Working {
+        let mut snap = session.snapshot();
+        // Never admit from cached idle. Headless checks a working turn in deliver_now;
+        // Tern delivers from its snapshot, so it needs the readback here either way.
+        let fresh = snap.status == Status::Idle || snap.runtime == "tern";
+        if fresh {
+            session.refresh().await?;
+            snap = session.snapshot();
+        }
+        if !matches!(snap.status, Status::Idle | Status::Working)
+            || !snap.fresh
+            || !snap.takes_input()
+            || snap.session_id != rec.session_id
+        {
             return Err(
                 "steering needs a running turn; send the message again without steer, using the same request ID if supplied".into(),
             );
+        }
+        if snap.status == Status::Idle {
+            return Ok(None);
         }
         let delivery = id.map_or_else(|| crate::host::random_hex(16), str::to_string);
         let fence = format!("steering {delivery}: outcome not yet confirmed");
@@ -2336,7 +2375,7 @@ impl<R: Runtime> Lanes<R> {
                 text: text.to_string(),
                 timing: crate::host::Timing::Working,
                 steer: true,
-                fresh: false,
+                fresh,
             })
             .await;
         #[cfg(debug_assertions)]
@@ -2357,7 +2396,7 @@ impl<R: Runtime> Lanes<R> {
                     .map_err(|e| e.to_string())?;
             }
         }
-        Ok(format!("{out:?}"))
+        Ok(steer_reply(&out))
     }
 
     /// The last transcript entries of the lane's session (LANE req. 33).
@@ -2686,6 +2725,7 @@ impl<R: Runtime> Lanes<R> {
         &self,
         key: &str,
         message: Message,
+        discord_room: Option<&str>,
     ) -> Result<Option<Receipt>, String> {
         let gate = self.inboxes.gate(key);
         let Ok(mut writer) = gate.writer.try_lock() else {
@@ -2722,6 +2762,14 @@ impl<R: Runtime> Lanes<R> {
             .is_some_and(|s| s.snapshot().session_id != rec.session_id)
         {
             return Err("the work session's identity cannot be verified".into());
+        }
+        // Native interactions arrive outside the serial relay drain. Select the
+        // answer route under the same inbox writer that admits their workflows.
+        if let Some(room) = discord_room
+            && rec.discord_thread().is_some()
+            && self.room_waits(key, room).await?
+        {
+            return Ok(None);
         }
         let mailbox = self.mailbox(key);
         let (receipt, _, notes) = gate
@@ -2827,6 +2875,12 @@ impl<R: Runtime> Lanes<R> {
         }
         totals
     }
+}
+
+/// A fresh timing check precedes the write. Other idle refusals (a paused goal, a
+/// different session, a failed readback) must not turn into a queued instruction.
+fn steer_reply(out: &crate::host::DeliverOutcome) -> Option<String> {
+    (*out != crate::host::DeliverOutcome::wrong_timing(Status::Idle)).then(|| format!("{out:?}"))
 }
 
 /// The thread status for a lane in `state` (DESIGN 12.2 C17); `others` is how many other lanes on
@@ -2994,6 +3048,7 @@ struct OpenChecked {
     open: OpenInput,
     valid: record::Validated,
     kickoff: Option<String>,
+    note_warning: Option<&'static str>,
     owner_tag: Option<String>,
 }
 
@@ -3118,8 +3173,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn steer_only_falls_back_on_a_pre_write_turn_end() {
+        use crate::host::DeliverOutcome as Outcome;
+
+        let mut cases = vec![
+            (Outcome::Refused("not current".into()), false),
+            (Outcome::TooLarge("over limit".into()), false),
+            (Outcome::InDoubt("reply lost".into()), false),
+        ];
+        for turn_started in [false, true] {
+            cases.push((
+                Outcome::Delivered {
+                    turn_started,
+                    written: None,
+                },
+                false,
+            ));
+        }
+        for (status, ended) in [
+            (Status::Idle, true),
+            (Status::Working, false),
+            (Status::Blocked, false),
+            (Status::Error, false),
+            (Status::Unknown, false),
+        ] {
+            cases.push((Outcome::wrong_timing(status), ended));
+            cases.push((Outcome::NotReady(status, "no fresh readback".into()), false));
+        }
+        for (out, queue) in cases.iter().chain(cases.iter().rev()) {
+            assert_eq!(steer_reply(out).is_none(), *queue, "{out:?}");
+        }
+    }
+
     #[tokio::test]
-    async fn open_reports_a_bad_note_and_a_missing_model_together_and_opens_nothing() {
+    async fn open_reports_a_bad_kickoff_and_a_missing_model_together_and_opens_nothing() {
         let (store, _writer, dir) = crate::store::tests::open_temp("open-faults");
         let (_, config) = watch::channel(Arc::new(Config::default()));
         let threads = Arc::new(crate::relay::discord::threads::DiscordThreads::new(
@@ -3143,16 +3231,15 @@ mod tests {
             "key": "two-faults",
             "title": "Two faults",
             "request": "Do the thing",
-            "note": "x".repeat(NOTE_MAX + 1),
+            "kickoff": "Starting now",
             "cwd": dir.display().to_string(),
             "checks": [{ "kind": "command", "argv": ["true"] }],
         });
         assert_eq!(
             lanes.open(&Caller::Lead, &input).await.err(),
-            Some(format!(
-                "note must be 1 to {NOTE_MAX} characters; and \
-                 no model: give one or set [work] model"
-            ))
+            Some(
+                "kickoff goes with thread_from; and no model: give one or set [work] model".into()
+            )
         );
         assert!(lanes.row("two-faults").await.unwrap().is_none());
     }
@@ -3788,10 +3875,11 @@ mod tests {
         fn create<'a>(
             &'a self,
             _: &'a str,
-            message: &'a str,
+            message: Option<&'a str>,
             _: &'a str,
             alone: bool,
         ) -> BoxFut<'a, Result<NewThread, (bool, String)>> {
+            let message = message.unwrap();
             self.made.lock().unwrap().push((message.to_string(), alone));
             let answer = self.answers.lock().unwrap().remove(0).map(|id| NewThread {
                 id,
@@ -3857,11 +3945,15 @@ mod tests {
         let threads = answers(vec![Ok("51".into()), Ok("52".into())]);
         let lanes = making(&store, &dir, &threads);
         assert_eq!(
-            lanes.thread_for("first", "First", SOURCE).await,
+            lanes
+                .start_thread("first", "First", ThreadStart::Message(SOURCE))
+                .await,
             Ok("discord:51".to_string())
         );
         assert_eq!(
-            lanes.thread_for("second", "Second", SOURCE).await,
+            lanes
+                .start_thread("second", "Second", ThreadStart::Message(SOURCE))
+                .await,
             Ok("discord:52".to_string())
         );
         let message = "100000000000000040".to_string();
@@ -3876,11 +3968,15 @@ mod tests {
         );
         let restarted = making(&store, &dir, &threads);
         assert_eq!(
-            restarted.thread_for("second", "Second", SOURCE).await,
+            restarted
+                .start_thread("second", "Second", ThreadStart::Message(SOURCE))
+                .await,
             Ok("discord:52".to_string())
         );
         assert_eq!(
-            restarted.thread_for("first", "First", SOURCE).await,
+            restarted
+                .start_thread("first", "First", ThreadStart::Message(SOURCE))
+                .await,
             Ok("discord:51".to_string())
         );
         assert_eq!(threads.made.lock().unwrap().len(), 2, "nothing made again");
@@ -3893,12 +3989,16 @@ mod tests {
         let (store, _writer, dir) = crate::store::tests::open_temp("pending-thread");
         let threads = answers(vec![Err((true, "timed out".into()))]);
         let lanes = making(&store, &dir, &threads);
-        let first = lanes.thread_for("first", "First", SOURCE).await;
+        let first = lanes
+            .start_thread("first", "First", ThreadStart::Message(SOURCE))
+            .await;
         assert!(
             first.as_ref().is_err_and(|e| e.contains("left pending")),
             "{first:?}"
         );
-        let second = lanes.thread_for("second", "Second", SOURCE).await;
+        let second = lanes
+            .start_thread("second", "Second", ThreadStart::Message(SOURCE))
+            .await;
         assert!(
             second.as_ref().is_err_and(|e| e.contains("pending")),
             "{second:?}"
@@ -3918,14 +4018,20 @@ mod tests {
             None,
         );
         let lanes = making(&store, &dir, &threads);
-        lanes.thread_for("first", "First", SOURCE).await.unwrap();
-        let mut second = std::pin::pin!(lanes.thread_for("second", "Second", SOURCE));
+        lanes
+            .start_thread("first", "First", ThreadStart::Message(SOURCE))
+            .await
+            .unwrap();
+        let mut second =
+            std::pin::pin!(lanes.start_thread("second", "Second", ThreadStart::Message(SOURCE)));
         tokio::time::timeout(Duration::from_secs(5), async {
             tokio::select! {
                 result = &mut second => panic!("opener has no answer: {result:?}"),
                 () = threads.posting.notified() => {}
             }
-            let third = lanes.thread_for("third", "Third", SOURCE).await;
+            let third = lanes
+                .start_thread("third", "Third", ThreadStart::Message(SOURCE))
+                .await;
             assert_eq!(third, Err("thread not created: no permission".into()));
         })
         .await
@@ -3937,10 +4043,13 @@ mod tests {
         let (store, _writer, dir) = crate::store::tests::open_temp("interrupted-opener");
         let threads = with_opener(vec![Ok("51".into()), Ok("52".into())], None);
         let lanes = making(&store, &dir, &threads);
-        lanes.thread_for("first", "First", SOURCE).await.unwrap();
+        lanes
+            .start_thread("first", "First", ThreadStart::Message(SOURCE))
+            .await
+            .unwrap();
         let posting = threads.posting.notified();
         {
-            let opening = lanes.thread_for("second", "Second", SOURCE);
+            let opening = lanes.start_thread("second", "Second", ThreadStart::Message(SOURCE));
             tokio::select! {
                 result = opening => panic!("opener has no answer: {result:?}"),
                 result = tokio::time::timeout(Duration::from_secs(5), posting) => {
@@ -3958,7 +4067,7 @@ mod tests {
         assert_eq!(receipt.state, "created");
         assert_eq!(receipt.thread.as_deref(), Some("52"));
         let why = restarted
-            .thread_for("second", "Second", SOURCE)
+            .start_thread("second", "Second", ThreadStart::Message(SOURCE))
             .await
             .unwrap_err();
         assert!(
@@ -3976,9 +4085,12 @@ mod tests {
             Some(Posted::Rejected("missing permission".into())),
         );
         let lanes = making(&store, &dir, &threads);
-        lanes.thread_for("first", "First", SOURCE).await.unwrap();
+        lanes
+            .start_thread("first", "First", ThreadStart::Message(SOURCE))
+            .await
+            .unwrap();
         let why = lanes
-            .thread_for("second", "Second", SOURCE)
+            .start_thread("second", "Second", ThreadStart::Message(SOURCE))
             .await
             .unwrap_err();
         assert!(

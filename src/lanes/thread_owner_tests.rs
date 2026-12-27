@@ -237,7 +237,7 @@ async fn pending_answer(runtime: crate::config::session::RuntimeKind) {
     let route = thread_route(&rec.key, "room", &rec.run_id, 1, text);
     assert_eq!(store.relay(route).await.unwrap(), RelayDone::Done);
     let receipt = lanes
-        .hand_off(&rec.key, thread_input("room", 1, text))
+        .hand_off(&rec.key, thread_input("room", 1, text), Some("room"))
         .await
         .unwrap()
         .unwrap();
@@ -356,7 +356,7 @@ async fn a_paused_claimed_lane_resumes_without_holding_up_the_next_room() {
             let route = thread_route(&lane.key, room, &lane.run_id, seq, text);
             assert_eq!(store.relay(route).await.unwrap(), RelayDone::Done);
             let receipt = lanes
-                .hand_off(&lane.key, thread_input(room, seq, text))
+                .hand_off(&lane.key, thread_input(room, seq, text), Some(room))
                 .await
                 .unwrap()
                 .unwrap();
@@ -436,10 +436,13 @@ async fn a_busy_category_defers_its_pinned_message_until_the_desk_is_free() {
         .await
         .unwrap();
     let turn = lanes.turn(&rec.key).await.unwrap();
-    let waiting = tokio::time::timeout(Duration::from_secs(5), lanes.hand_off(&rec.key, input()))
-        .await
-        .unwrap()
-        .unwrap();
+    let waiting = tokio::time::timeout(
+        Duration::from_secs(5),
+        lanes.hand_off(&rec.key, input(), Some("category")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert!(waiting.is_none());
     assert!(lanes.receipt(&rec.key, id).await.unwrap().is_none());
     let pinned = store
@@ -463,7 +466,11 @@ async fn a_busy_category_defers_its_pinned_message_until_the_desk_is_free() {
         lanes.desk_model(&rec.key).await.as_deref(),
         Some("fake/chosen")
     );
-    let receipt = lanes.hand_off(&rec.key, input()).await.unwrap().unwrap();
+    let receipt = lanes
+        .hand_off(&rec.key, input(), Some("category"))
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(receipt.state, ReceiptState::Waiting);
     assert_eq!(
         lanes.load(&rec.key).await.unwrap().0.desk_draft,
@@ -506,7 +513,7 @@ async fn thread_handoff_and_ordinary_close_have_one_winner() {
         assert_eq!(store.relay(route).await.unwrap(), RelayDone::Done);
         let _turn = lanes.turn(&key).await.unwrap();
         let gate = lanes.inboxes.gate(&key);
-        let handoff = || lanes.hand_off(&key, thread_input("room", 1, text));
+        let handoff = || lanes.hand_off(&key, thread_input("room", 1, text), Some("room"));
         if !close_first {
             // Proof holds the lane turn but must not block ordinary thread input.
             handoff().await.unwrap().unwrap();
@@ -559,7 +566,11 @@ async fn thread_owner_failed_fresh_launch_retires_pending_and_in_flight_requests
         for seq in [1, 2] {
             assert_eq!(store.relay(route(seq)).await.unwrap(), RelayDone::Done);
         }
-        let pending = lanes.hand_off(&rec.key, message(1)).await.unwrap().unwrap();
+        let pending = lanes
+            .hand_off(&rec.key, message(1), Some("room"))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(pending.state, ReceiptState::Waiting);
         let result = lanes
             .start_failed(
@@ -584,7 +595,12 @@ async fn thread_owner_failed_fresh_launch_retires_pending_and_in_flight_requests
             .unwrap()
             .unwrap();
         assert_eq!(old.state, ReceiptState::Failed);
-        assert!(lanes.hand_off(&rec.key, message(2)).await.is_err());
+        assert!(
+            lanes
+                .hand_off(&rec.key, message(2), Some("room"))
+                .await
+                .is_err()
+        );
         assert_eq!(store.relay(route(3)).await.unwrap(), RelayDone::ThreadMoved);
         store
             .read(|r| {

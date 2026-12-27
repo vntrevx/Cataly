@@ -13,10 +13,27 @@ use twilight_model::channel::message::{MessageFlags, MessageType, component::Com
 
 use super::Snowflake;
 use super::tap::{OwnerVoiceCommand, VoiceCommand};
+use crate::host::Workflow;
 use crate::relay::{Inbound, superkit::Command, usage_reset};
 
 /// Interaction tokens longer than this are refused.
 const TOKEN_MAX: usize = 512;
+/// The workflows offered as native commands, with the descriptions Discord shows.
+pub(super) const WORKFLOWS: [(Workflow, &str); 5] = [
+    (Workflow::Super, "Do a task and check the result"),
+    (Workflow::SuperPlan, "Plan a task without implementing it"),
+    (Workflow::SuperRun, "Carry out an approved plan"),
+    (
+        Workflow::SuperResearch,
+        "Research a topic in depth and report with sources",
+    ),
+    (
+        Workflow::SuperGraph,
+        "Split a task into dependent steps and work through them",
+    ),
+];
+/// Longest task a native workflow command takes, in characters.
+pub(super) const TASK_MAX: usize = 2000;
 
 pub(super) fn id_of(v: Option<&Value>) -> Option<Snowflake> {
     v.and_then(Value::as_str).and_then(Snowflake::parse)
@@ -413,6 +430,22 @@ pub(super) enum NativeCommand {
     Superkit(Command),
     UsageReset(usage_reset::Command),
     WorkResume,
+    /// The task, or `None` when the options are not exactly one usable task.
+    Workflow(Workflow, Option<String>),
+}
+
+/// The value of the command's only option, when that is the string option `name`.
+fn only_string(data: &Value, name: &str) -> Option<String> {
+    let [option] = data.get("options")?.as_array()?.as_slice() else {
+        return None;
+    };
+    match CommandDataOption::deserialize(option).ok()? {
+        CommandDataOption {
+            name: given,
+            value: CommandOptionValue::String(value),
+        } if given == name => Some(value),
+        _ => None,
+    }
 }
 
 fn usage_reset_options(data: &Value) -> usage_reset::Command {
@@ -465,23 +498,9 @@ impl CommandInteraction {
             return None;
         }
         let command = match text_of(data, "name")? {
-            "superkit" => {
-                let option = data
-                    .get("options")
-                    .and_then(Value::as_array)
-                    .and_then(|options| match options.as_slice() {
-                        [one] => CommandDataOption::deserialize(one).ok(),
-                        _ => None,
-                    });
-                let setting = match &option {
-                    Some(CommandDataOption {
-                        name,
-                        value: CommandOptionValue::String(value),
-                    }) if name == "setting" => value.as_str(),
-                    _ => "",
-                };
-                NativeCommand::Superkit(Command::arguments(setting))
-            }
+            "superkit" => NativeCommand::Superkit(Command::arguments(
+                &only_string(data, "setting").unwrap_or_default(),
+            )),
             "usage-reset" => NativeCommand::UsageReset(usage_reset_options(data)),
             "work-resume"
                 if data
@@ -490,7 +509,13 @@ impl CommandInteraction {
             {
                 NativeCommand::WorkResume
             }
-            _ => return None,
+            name => {
+                let workflow = Workflow::parse(name)
+                    .filter(|w| WORKFLOWS.iter().any(|(offered, _)| offered == w))?;
+                let task = only_string(data, "task")
+                    .filter(|task| !task.trim().is_empty() && task.chars().count() <= TASK_MAX);
+                NativeCommand::Workflow(workflow, task)
+            }
         };
         let (user, user_is_bot) = interaction_user(raw);
         Some(Self {
@@ -665,6 +690,62 @@ mod tests {
             json!([{"name": "account", "type": 4, "value": "openai-codex/2"}, count]),
         ] {
             assert!(matches!(parse(options), usage_reset::Command::Help));
+        }
+    }
+
+    #[test]
+    fn workflow_commands_take_exactly_one_usable_task() {
+        let parse = |name: &str, options: Value| {
+            let raw = json!({
+                "id": "1", "token": "abc", "application_id": "8", "channel_id": "7",
+                "type": 2, "user": {"id": "42"},
+                "data": {"type": 1, "name": name, "options": options}
+            });
+            CommandInteraction::parse(&raw).map(|interaction| interaction.command)
+        };
+        let task = |value: &str| json!({"name": "task", "type": 3, "value": value});
+        for (name, workflow) in [
+            ("super", Workflow::Super),
+            ("super-plan", Workflow::SuperPlan),
+            ("super-run", Workflow::SuperRun),
+            ("super-research", Workflow::SuperResearch),
+            ("super-graph", Workflow::SuperGraph),
+        ] {
+            assert!(matches!(
+                parse(name, json!([task("fix it")])),
+                Some(NativeCommand::Workflow(w, Some(text))) if w == workflow && text == "fix it"
+            ));
+        }
+        for name in ["superstack", "orchestrate", "workflowz", "jevify", "Super"] {
+            assert!(parse(name, json!([task("fix it")])).is_none(), "{name}");
+        }
+        // The limit counts characters, not bytes.
+        let longest = "가".repeat(TASK_MAX);
+        assert!(matches!(
+            parse("super", json!([task(&longest)])),
+            Some(NativeCommand::Workflow(_, Some(text))) if text == longest
+        ));
+        for options in [
+            Value::Null,
+            json!([]),
+            json!({"task": "fix it"}),
+            json!([task("")]),
+            json!([task(" \n\t ")]),
+            json!([task(&"a".repeat(TASK_MAX + 1))]),
+            json!([task("fix it"), task("fix it")]),
+            json!([task("fix it"), {"name": "other", "type": 3, "value": "x"}]),
+            json!([{"name": "setting", "type": 3, "value": "fix it"}]),
+            json!([{"name": "task", "type": 4, "value": 1}]),
+            json!([{"name": "task", "type": 3, "value": 1}]),
+            json!([{"name": "task", "type": 3}]),
+        ] {
+            assert!(
+                matches!(
+                    parse("super", options.clone()),
+                    Some(NativeCommand::Workflow(Workflow::Super, None))
+                ),
+                "{options}"
+            );
         }
     }
 

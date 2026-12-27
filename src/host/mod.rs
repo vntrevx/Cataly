@@ -337,6 +337,11 @@ impl Workflow {
         Self::ALL.into_iter().find(|w| w.name() == name)
     }
 
+    /// The Super workflows the owner's own Superkit copy may run; the rest need the managed one.
+    pub(crate) fn runs_from_local_copy(self) -> bool {
+        self.requires_skill() && self != Self::Superstack
+    }
+
     pub(crate) fn requires_skill(self) -> bool {
         !matches!(self, Self::Orchestrate | Self::Workflowz | Self::Jevify)
     }

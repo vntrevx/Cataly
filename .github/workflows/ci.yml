@@ -370,6 +370,8 @@ jobs:
     timeout-minutes: 90
     env:
       CATALY_TEST_PATIENCE: ${{ matrix.patience }}
+      # Run the standalone Discord contract on every PR, with the minimum stock OMP.
+      REQUIRE_SUPERKIT: ${{ matrix.target == 'linux-x64' && matrix.omp_name == 'OMP' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -397,6 +399,17 @@ jobs:
         with:
           path: ${{ runner.temp }}/omp/omp-${{ matrix.target }}${{ matrix.exe }}
           key: ${{ steps.omp_cache.outputs.cache-primary-key }}
+      - name: Install standalone omp-superkit, checked against its SHA-256
+        if: env.REQUIRE_SUPERKIT == 'true'
+        run: |
+          set -euo pipefail
+          version=0.8.10
+          name="omp-superkit-$version.zip"
+          cd "$RUNNER_TEMP"
+          curl -fsSL -o "$name" "https://github.com/dbc-hbin/omp-superkit/releases/download/v$version/$name"
+          echo "7f0bc9aa366422f95c4fbbcbe8e83172552d593b5bd401ad50e292cde5e57a67  $name" | sha256sum -c -
+          unzip -q "$name" -d superkit
+          echo "CATALY_CONTRACT_LOCAL_SUPERKIT=$RUNNER_TEMP/superkit/omp-superkit" >> "$GITHUB_ENV"
       # Every contract binary (`contract*`), in release as they are run by hand; one failing binary
       # does not hide the others.
       # Four simultaneous OMP starts on Windows can miss the probe's 15 s ready deadline.
@@ -404,9 +417,14 @@ jobs:
       - name: Contract tests
         env:
           CATALY_CONTRACT_OMP: "1"
-        run: >-
-          cargo test --locked --release --no-fail-fast --test 'contract*' -- --nocapture
-          ${{ runner.os == 'Windows' && '--test-threads=2' || '' }}
+        run: |
+          set -euo pipefail
+          if [ "$REQUIRE_SUPERKIT" = true ]; then
+            entry="${CATALY_CONTRACT_LOCAL_SUPERKIT:?the omp-superkit fixture is not set}/index.ts"
+            [ -f "$entry" ] || { echo "::error::no omp-superkit plugin entry at $entry"; exit 1; }
+          fi
+          cargo test --locked --release --no-fail-fast --test 'contract*' -- --nocapture \
+            ${{ runner.os == 'Windows' && '--test-threads=2' || '' }}
       - name: Verify a Discord reply after native Windows model selection
         if: ${{ !cancelled() && steps.install_omp.outcome == 'success' && runner.os == 'Windows' }}
         env:

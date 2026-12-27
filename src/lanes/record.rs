@@ -319,6 +319,8 @@ pub(crate) struct Validated {
     pub(crate) look_only: bool,
     pub(super) workflow: Option<crate::host::Workflow>,
     pub(crate) worker: Option<String>,
+    /// Bind the full normalized note only when the brief could not hold it.
+    pub(super) note_digest: Option<String>,
     /// Authenticated for this attempt; never serialized into a lane record.
     pub(super) owner_word: Option<crate::hub::owner::Word>,
 }
@@ -447,6 +449,7 @@ pub(crate) fn validate(input: &OpenInput, settings: &LaneSettings) -> Result<Val
             look_only: input.look_only,
             workflow: input.workflow,
             worker,
+            note_digest: None,
             owner_word: None,
         }),
         _ => Err(errors.join("; and ")),
@@ -464,6 +467,25 @@ fn title(given: &str) -> Result<String, String> {
         return Err("the title must be one line of 1 to 200 characters".into());
     }
     Ok(title.to_string())
+}
+
+/// The owner's words take priority. Only the note can be shortened to fit the request.
+pub(super) fn append_note(request: &mut String, note: &str) -> Option<&'static str> {
+    const LABEL: &str = "\n\nCataly's note: ";
+    let room = BRIEF_MAX.saturating_sub(request.len() + LABEL.len());
+    if note.len() <= room {
+        request.push_str(LABEL);
+        request.push_str(note);
+        None
+    } else if room >= '…'.len_utf8() {
+        request.push_str(LABEL);
+        let end = note.floor_char_boundary(room - '…'.len_utf8());
+        request.push_str(note.split_at(end).0);
+        request.push('…');
+        Some("The note was shortened to fit the 64 KiB request limit.")
+    } else {
+        Some("The note was omitted because the 64 KiB request limit left no room for it.")
+    }
 }
 
 fn brief(input: &OpenInput) -> Result<String, String> {
@@ -605,6 +627,9 @@ pub(super) fn open_digest(
         if let Some(workflow) = input.workflow {
             list.push(serde_json::json!({ "workflow": workflow }));
         }
+        if let Some(digest) = &valid.note_digest {
+            list.push(serde_json::json!({ "note": digest }));
+        }
     }
     // The Tern SDK enables serde_json's insertion-order maps. Existing open IDs used sorted keys.
     doc.sort_all_objects();
@@ -698,6 +723,20 @@ mod tests {
         assert_eq!(open_digest(&i, &v, None, None, None), original);
         i.checks = json!([{"argv": ["false"], "kind": "command"}]);
         assert_ne!(open_digest(&i, &v, None, None, None), original);
+    }
+
+    #[test]
+    fn only_the_note_is_shortened_at_the_request_byte_limit() {
+        let label = "\n\nCataly's note: ";
+        let owner = "x".repeat(BRIEF_MAX - label.len() - 7);
+        let mut request = owner.clone();
+        let warning = append_note(&mut request, "한글 메모").unwrap();
+        assert!(warning.contains("shortened"));
+        assert_eq!(request, format!("{owner}{label}한…"));
+        let mut full = "y".repeat(BRIEF_MAX);
+        let warning = append_note(&mut full, "extra context").unwrap();
+        assert!(warning.contains("omitted"));
+        assert_eq!(full, "y".repeat(BRIEF_MAX));
     }
 
     #[test]

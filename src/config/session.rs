@@ -77,6 +77,9 @@ pub(crate) struct SessionSettings {
     pub(crate) cap: u32,
     /// Whether the gateway may fetch and install a managed Superkit release.
     pub(crate) superkit_auto_update: bool,
+    /// The owner's own Superkit plugin folder, which OMP already loads. With managed Superkit off,
+    /// local work lanes may run its core workflows; absent: they may not.
+    pub(crate) superkit_local_path: Option<PathBuf>,
     /// Memory backend for hosted sessions other than look-only work.
     pub(crate) memory_backend: MemoryBackend,
     /// Environment variable names passed from the hub to OMP children (provider credentials).
@@ -138,6 +141,7 @@ impl Default for SessionSettings {
         Self {
             cap: DEFAULT_CAP,
             superkit_auto_update: true,
+            superkit_local_path: None,
             memory_backend: MemoryBackend::default(),
             credentials: Vec::new(),
             extra_flags: Vec::new(),
@@ -656,6 +660,9 @@ pub(super) fn parse(errors: &mut Vec<ConfigError>, root: &mut Section<'_>, confi
     let sessions = &mut config.sessions;
     if let Some(mut s) = root.table(errors, "sessions") {
         sessions.superkit_auto_update = s.bool(errors, "superkit_auto_update").unwrap_or(true);
+        sessions.superkit_local_path = s
+            .string(errors, "superkit_local_path")
+            .and_then(|v| absolute(errors, &s, "superkit_local_path", v));
         match s.string(errors, "memory_backend") {
             None => {}
             Some("mnemopi") => sessions.memory_backend = MemoryBackend::Mnemopi,
@@ -847,6 +854,41 @@ mod tests {
             .unwrap();
             assert_eq!(work.lead.unwrap().eval, Eval::Omp);
             assert_eq!(work.lanes.eval, eval);
+        }
+    }
+
+    #[test]
+    fn superkit_local_path_is_unset_by_default_and_absolute() {
+        for unset in ["", "[sessions]\ncap = 4\n"] {
+            let config = crate::config::parse(unset).unwrap();
+            assert_eq!(config.sessions.superkit_local_path, None, "{unset:?}");
+        }
+        let parse = |value: &str| {
+            crate::config::parse(&format!("[sessions]\nsuperkit_local_path = {value}\n"))
+        };
+        let root = if cfg!(windows) { "C:" } else { "" };
+        let path = format!("{root}/plugins/omp superkit");
+        assert_eq!(
+            parse(&format!("{path:?}"))
+                .unwrap()
+                .sessions
+                .superkit_local_path,
+            Some(PathBuf::from(path))
+        );
+        for bad in [
+            "\"\"",
+            "\"plugins/omp-superkit\"",
+            "\"./omp-superkit\"",
+            "\"~/omp-superkit\"",
+            "true",
+        ] {
+            let errors = parse(bad).unwrap_err();
+            assert!(
+                errors
+                    .iter()
+                    .any(|e| e.path == "sessions.superkit_local_path"),
+                "{bad}: {errors:?}"
+            );
         }
     }
 

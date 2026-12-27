@@ -1819,15 +1819,13 @@ impl<T: Runtime> Core<T> {
                     return Ok(Step::Deferred);
                 }
             }
-            // Pin the route before deferring. A reload cannot redirect a waiting question.
-            if self.name == crate::relay::discord::intake::NAME
-                && self.lanes.room_waits(&key, &row.room).await?
-            {
-                return Ok(Step::Deferred);
-            }
             let message =
                 Self::owner_message(self.handoff_text(inbound, &routing).await, request_id);
-            return match self.lanes.hand_off(&key, message).await {
+            return match self
+                .lanes
+                .hand_off(&key, message, self.discord_room(&row.room))
+                .await
+            {
                 Ok(Some(r)) => {
                     self.mark_seen(&row.room, &row.message);
                     self.apply(row, &r, &key).await

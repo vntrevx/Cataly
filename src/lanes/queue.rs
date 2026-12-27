@@ -111,7 +111,9 @@ impl<R: Runtime> Lanes<R> {
         }
         if let Some(source) = thread_from {
             self.reserve_workspace(valid, digest, reserved).await?;
-            let thread = self.thread_for(key, &valid.title, source).await?;
+            let thread = self
+                .start_thread(key, &valid.title, super::ThreadStart::Message(source))
+                .await?;
             p::THREAD.set(&mut input, json!(thread));
         }
         if let Some(m) = input.as_object_mut() {

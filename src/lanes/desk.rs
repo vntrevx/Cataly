@@ -262,7 +262,7 @@ impl<R: Runtime> Lanes<R> {
     /// The Discord drain admits one message at a time. Keep a hand-off for the other
     /// answer route in its room's queue: once both enter OMP, the single final answer
     /// cannot safely be split between the category room and this lane's thread.
-    pub(crate) async fn room_waits(&self, key: &str, room: &str) -> Result<bool, String> {
+    pub(super) async fn room_waits(&self, key: &str, room: &str) -> Result<bool, String> {
         let (key, room) = (key.to_owned(), room.to_owned());
         let snapshot = self.snapshot(&key);
         self.env

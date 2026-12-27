@@ -495,6 +495,35 @@ impl DiscordThreads {
             .map_err(|e| e.why)
     }
 
+    // A command has no ordinary message to attach to. Keep the thread in the invoking
+    // channel, with a generated name that never contains the private task option.
+    async fn command_thread(&self, room: &str, title: &str) -> Result<NewThread, (bool, String)> {
+        let (rest, config) = self.client().map_err(|e| (false, e))?;
+        let room = id(room).map_err(|e| (false, e))?;
+        let (channel, _) = source(&rest, &config, room).await?;
+        let Some(kind @ (ChannelType::GuildText | ChannelType::GuildAnnouncement)) =
+            channel_kind(&channel)
+        else {
+            return Err((
+                false,
+                "Start a workflow in a watched server text channel or work thread.".into(),
+            ));
+        };
+        let Some(owner) = config.discord.owner else {
+            return Err((false, "no [discord] owner".into()));
+        };
+        let body = json!({"name": title, "auto_archive_duration": AutoArchiveDuration::Week, "type": sibling(Some(kind))});
+        let created = rest
+            .call(
+                route!(POST, "/channels/{room}/threads", Some(room)),
+                Some(Body::Json(body)),
+                Kind::Once,
+            )
+            .await
+            .map_err(|e| (e.uncertain, e.why))?;
+        Self::made(rest, &config, &created, room, owner, None)
+    }
+
     async fn create_now(
         &self,
         room: &str,
@@ -659,11 +688,14 @@ impl Threads for DiscordThreads {
     fn create<'a>(
         &'a self,
         room: &'a str,
-        message: &'a str,
+        message: Option<&'a str>,
         title: &'a str,
         alone: bool,
     ) -> BoxFut<'a, Result<NewThread, (bool, String)>> {
-        Box::pin(self.create_now(room, message, title, alone))
+        match message {
+            Some(message) => Box::pin(self.create_now(room, message, title, alone)),
+            None => Box::pin(self.command_thread(room, title)),
+        }
     }
 
     fn category<'a>(&'a self, room: &'a str) -> BoxFut<'a, Category> {

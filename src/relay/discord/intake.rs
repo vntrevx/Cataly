@@ -25,7 +25,7 @@ use super::types::{self, CommandInteraction, Gate, NativeCommand};
 use super::{CALLBACK_BUDGET, DONE, Rest, RestError, SEEN, Snowflake, nonce};
 use crate::config::{Config, DiscordSettings, Language};
 use crate::host::lead::{Events, Lead};
-use crate::host::{Runtime, SessionEvent, Snapshot};
+use crate::host::{Runtime, SessionEvent, Snapshot, Workflow};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::jobs::ops::status::LeadState;
 use crate::log;
@@ -540,6 +540,7 @@ enum CommandAction {
     Superkit(Command),
     UsageReset(usage_reset::Command),
     Resume(String, Arc<Snapshot>),
+    Workflow(Workflow, String),
     Refuse(String),
 }
 
@@ -1916,12 +1917,13 @@ impl<T: Runtime> Intake<T> {
         })
     }
 
-    fn reset_allowed(&self, channel: Snowflake) -> bool {
+    /// The room is watched now, and the owner's accounts are still those this intake started with.
+    fn command_allowed(&self, channel: Snowflake) -> bool {
         self.watches_command_room(channel, false)
             && self.rooms_only(&self.jobs.ctx().config.borrow().discord)
     }
 
-    fn reset_refused(&self) -> String {
+    fn command_refused(&self) -> String {
         match self.language {
             Language::Korean => "여기서는 이 명령을 사용할 수 없습니다.".into(),
             Language::English => "This command is not available here.".into(),
@@ -1943,10 +1945,10 @@ impl<T: Runtime> Intake<T> {
             } else {
                 command
             }),
-            NativeCommand::UsageReset(command) if owner && self.reset_allowed(channel) => {
+            NativeCommand::UsageReset(command) if owner && self.command_allowed(channel) => {
                 CommandAction::UsageReset(command)
             }
-            NativeCommand::UsageReset(_) => CommandAction::Refuse(self.reset_refused()),
+            NativeCommand::UsageReset(_) => CommandAction::Refuse(self.command_refused()),
             NativeCommand::WorkResume if !owner => {
                 CommandAction::Refuse("Only the owner can resume a work goal.".into())
             }
@@ -1966,7 +1968,57 @@ impl<T: Runtime> Intake<T> {
                     Err(why) => CommandAction::Refuse(why),
                 }
             }
+            NativeCommand::Workflow(..) if !owner || !self.command_allowed(channel) => {
+                CommandAction::Refuse(self.command_refused())
+            }
+            NativeCommand::Workflow(workflow, _)
+                if !crate::relay::stop::fresh(Some(sent_ms), now_ms()) =>
+            {
+                let name = workflow.name();
+                CommandAction::Refuse(match self.language {
+                    Language::Korean => {
+                        format!("요청이 너무 오래되어 /{name}을 시작하지 않았습니다.")
+                    }
+                    Language::English => {
+                        format!("/{name} was not started: that command is no longer fresh.")
+                    }
+                })
+            }
+            NativeCommand::Workflow(workflow, Some(task)) => {
+                CommandAction::Workflow(workflow, task)
+            }
+            NativeCommand::Workflow(workflow, None) => {
+                let name = workflow.name();
+                CommandAction::Refuse(match self.language {
+                    Language::Korean => {
+                        format!("사용법: /{name} task:<할 일> (1~{}자)", types::TASK_MAX)
+                    }
+                    Language::English => format!(
+                        "Usage: /{name} task:<what to do> (1 to {} characters)",
+                        types::TASK_MAX
+                    ),
+                })
+            }
         }
+    }
+
+    async fn workflow_reply(
+        &self,
+        channel: Snowflake,
+        id: Snowflake,
+        workflow: Workflow,
+        task: &str,
+    ) -> String {
+        let thread = self.watches_command_room(channel, true);
+        let (Ok(result) | Err(result)) = self
+            .lanes
+            .discord_workflow(channel, id, thread, workflow, task)
+            .await;
+        let mut reply = format!("/{} · {result}", workflow.name());
+        if let Some((end, _)) = reply.char_indices().nth(1900) {
+            reply.truncate(end);
+        }
+        reply
     }
 
     async fn command_interaction(&self, interaction: CommandInteraction, read_at: Instant) {
@@ -1986,6 +2038,7 @@ impl<T: Runtime> Intake<T> {
             CommandAction::Superkit(Command::Set(_))
                 | CommandAction::UsageReset(_)
                 | CommandAction::Resume(..)
+                | CommandAction::Workflow(..)
         );
         let outcome = async {
             if deferred {
@@ -2012,7 +2065,7 @@ impl<T: Runtime> Intake<T> {
                         .await
                 }
                 // The owner or watch list may have changed while Discord acknowledged.
-                CommandAction::UsageReset(command) if self.reset_allowed(channel) => {
+                CommandAction::UsageReset(command) if self.command_allowed(channel) => {
                     self.pipeline
                         .usage_reset_reply(
                             command,
@@ -2023,7 +2076,13 @@ impl<T: Runtime> Intake<T> {
                         )
                         .await
                 }
-                CommandAction::UsageReset(_) => self.reset_refused(),
+                CommandAction::Workflow(workflow, task) if self.command_allowed(channel) => {
+                    self.workflow_reply(channel, interaction.id, workflow, &task)
+                        .await
+                }
+                CommandAction::UsageReset(_) | CommandAction::Workflow(..) => {
+                    self.command_refused()
+                }
                 CommandAction::Resume(key, selected)
                     if self.watches_command_room(channel, true) =>
                 {
@@ -2120,6 +2179,25 @@ fn queue_watch(
         .filter(|p| channels.contains(p))
 }
 
+fn workflow_command(workflow: Workflow, description: &str) -> (&'static str, Value) {
+    let name = workflow.name();
+    let command = json!({
+        "type": CommandType::ChatInput,
+        "name": name,
+        "description": description,
+        "contexts": [InteractionContextType::Guild],
+        "options": [{
+            "type": CommandOptionType::String,
+            "name": "task",
+            "description": "What the workflow should work on",
+            "required": true,
+            "min_length": 1,
+            "max_length": types::TASK_MAX
+        }]
+    });
+    (name, command)
+}
+
 /// Registration must not hold up ordinary Gateway intake.
 async fn register_commands(rest: Arc<Rest>, application: Snowflake) {
     let superkit = "superkit";
@@ -2174,7 +2252,10 @@ async fn register_commands(rest: Arc<Rest>, application: Snowflake) {
                 ]
             }),
         ),
-    ] {
+    ]
+    .into_iter()
+    .chain(types::WORKFLOWS.map(|(workflow, description)| workflow_command(workflow, description)))
+    {
         match tokio::time::timeout(
             Duration::from_secs(5),
             rest.register_command(application, command),

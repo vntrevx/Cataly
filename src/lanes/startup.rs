@@ -21,6 +21,10 @@ pub(super) enum Ownership {
 }
 
 impl Ownership {
+    fn needs_kickoff(&self, rec: &Record) -> bool {
+        matches!(self, Self::FreshAttempt) && rec.desk_draft.is_none()
+    }
+
     fn identity(&self) -> Option<&(String, PathBuf)> {
         match self {
             Self::FreshAttempt => None,
@@ -164,40 +168,31 @@ impl<R: Runtime> Lanes<R> {
             }
         };
         let held = record_binding(&mut rec, started, &ownership, &*session);
-        let inbox = self.inboxes.gate(&rec.key);
-        *inbox.writer.lock().await = rec.model_request.is_some();
-        self.live_map()
-            .insert(rec.key.clone(), Arc::clone(&session));
-        drop(admission);
-        let note = held.as_ref().map(|reason| format!("start held: {reason}"));
-        let persisted = async {
-            rev = self.save(&rec, Some(rev), note).await?;
-            // A start that came up fenced ends its episode like a bound one, also for a reopen
-            // (which otherwise ends it once finished): a later exit gets a fresh window.
-            if ownership.identity().is_some() && (rec.pending_reopen.is_none() || held.is_some()) {
-                self.end_episode(&rec.key).await?;
+        let binding = self
+            .publish_binding(&rec, &mut rev, &session, &ownership, held.as_deref())
+            .await;
+        let inbox = match binding {
+            Ok(inbox) => inbox,
+            Err(e) => {
+                let stopped = supervisor::stop(&*session).await;
+                rec.startup_cleanup = Some(stopped.cleanup);
+                return self
+                    .start_failed(
+                        rec,
+                        rev,
+                        &ownership,
+                        StartError::Startup {
+                            stage: crate::host::startup::StartupStage::Binding,
+                            outcome: crate::host::startup::StartupOutcome::Rejected,
+                            detail: format!("{e}; cleanup: {}", stopped.detail),
+                            cleanup: stopped.cleanup,
+                        },
+                        reply,
+                    )
+                    .await;
             }
-            Ok::<(), String>(())
-        }
-        .await;
-        if let Err(e) = persisted {
-            let stopped = supervisor::stop(&*session).await;
-            rec.startup_cleanup = Some(stopped.cleanup);
-            return self
-                .start_failed(
-                    rec,
-                    rev,
-                    &ownership,
-                    StartError::Startup {
-                        stage: crate::host::startup::StartupStage::Binding,
-                        outcome: crate::host::startup::StartupOutcome::Rejected,
-                        detail: format!("{e}; cleanup: {}", stopped.detail),
-                        cleanup: stopped.cleanup,
-                    },
-                    reply,
-                )
-                .await;
-        }
+        };
+        drop(admission);
         crate::sys::spawn_detached(Arc::clone(self).watch(
             rec.key.clone(),
             Arc::clone(&session),
@@ -218,11 +213,43 @@ impl<R: Runtime> Lanes<R> {
         if let Some(reason) = session.model_check() {
             self.alert(&rec.key, "model check", &reason, false).await;
         }
-        if ownership.identity().is_some() || rec.desk_draft.is_some() {
+        if !ownership.needs_kickoff(&rec) {
             return "started".into();
         }
         self.finish_fresh_start(&mut rec, rev, &session, began, began + budget)
             .await
+    }
+
+    /// Reject an unavailable workflow before exposing a live writer. The caller
+    /// still owns the child and can stop it without a watcher or a delivery in doubt.
+    async fn publish_binding(
+        &self,
+        rec: &Record,
+        rev: &mut Revision,
+        session: &Arc<R::Session>,
+        ownership: &Ownership,
+        held: Option<&str>,
+    ) -> Result<Arc<super::InboxGate>, String> {
+        if ownership.needs_kickoff(rec)
+            && held.is_none()
+            && let Some(workflow) = rec.workflow
+            && !session.workflows().await.contains(&workflow)
+        {
+            return Err(format!(
+                "the bound session does not advertise {}; no kickoff was sent",
+                workflow.name()
+            ));
+        }
+        let inbox = self.inboxes.gate(&rec.key);
+        *inbox.writer.lock().await = rec.model_request.is_some();
+        self.live_map().insert(rec.key.clone(), Arc::clone(session));
+        let note = held.map(|reason| format!("start held: {reason}"));
+        *rev = self.save(rec, Some(*rev), note).await?;
+        // A held reopen also ends its episode; a later exit gets a fresh window.
+        if ownership.identity().is_some() && (rec.pending_reopen.is_none() || held.is_some()) {
+            self.end_episode(&rec.key).await?;
+        }
+        Ok(inbox)
     }
 
     /// Only a freshly bound allocation may receive a kickoff or a new goal.
@@ -240,20 +267,6 @@ impl<R: Runtime> Lanes<R> {
         let goal_first = rec.runtime == crate::config::session::RuntimeKind::Tern;
         if goal_first && let Err(why) = self.set_goal(rec, session).await {
             return self.unconfirmed(rec, rev, &why).await;
-        }
-        if let Some(workflow) = rec.workflow
-            && !session.workflows().await.contains(&workflow)
-        {
-            return self
-                .unconfirmed(
-                    rec,
-                    rev,
-                    &format!(
-                        "the bound session does not advertise managed {}; no kickoff was sent",
-                        workflow.name()
-                    ),
-                )
-                .await;
         }
         let kickoff = record::kickoff(rec, &[]);
         let delivered = self

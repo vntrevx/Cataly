@@ -633,9 +633,9 @@ fn steer_request_ids_are_once_only_per_lane() {
     hub.stop();
 }
 
-/// After the turn ends, an explicit steer is not delivered; the same ID can queue one message.
+/// A steer after the turn ends uses the inbox once, even on retries in either mode.
 #[test]
-fn idle_steer_explains_how_to_retry_the_same_id_once() {
+fn idle_steer_queues_once_with_the_original_id() {
     let (mut hub, _) = lane_hub("");
     start(&mut hub);
     let key = "idle-steer";
@@ -645,13 +645,17 @@ fn idle_steer_explains_how_to_retry_the_same_id_once() {
     });
     let text = "Continue with the next sample";
     let mut request = json!({ "key": key, "text": text, "steer": true, "id": "next-sample" });
-    let refused = lane(&hub, "send", &request).unwrap_err();
+    lane(&hub, "send", &request).unwrap();
+    let again = lane(&hub, "send", &request).unwrap();
+    assert!(again.as_str().unwrap().contains("earlier"), "{again}");
+    let mut other = request.clone();
+    other["text"] = json!("different instruction");
     assert!(
-        refused.contains("without steer") && refused.contains("same"),
-        "{refused}"
+        lane(&hub, "send", &other)
+            .unwrap_err()
+            .contains("different")
     );
     request.as_object_mut().unwrap().remove("steer");
-    lane(&hub, "send", &request).unwrap();
     assert!(
         lane(&hub, "send", &request)
             .unwrap()
@@ -673,7 +677,48 @@ fn idle_steer_explains_how_to_retry_the_same_id_once() {
     hub.stop();
 }
 
-/// A readback that is no longer working, or an explicit refusal, leaves the ID retryable.
+/// An idle goal can pause without a turn event. Admitting an ordinary message would resume it.
+#[test]
+fn idle_steer_reads_back_a_silent_pause_before_inbox_admission() {
+    let (mut hub, _) = lane_hub("");
+    start(&mut hub);
+    let key = "silent-pause";
+    open(&hub, key, &json!({}));
+    let session = &record(&hub, key)["session_id"];
+    let params = json!({ "key": key });
+    hub.until(WAIT, || {
+        let view = lane(&hub, "read", &params).unwrap();
+        (view["status"] == "idle" && view["goal"]["status"] == "active").then_some(())
+    });
+    // Publish the new goal atomically, without triggering a background turn or readback.
+    let file = data(&hub).join(format!("goal-{}", session.as_str().unwrap()));
+    let pending = file.with_extension("tmp");
+    std::fs::write(&pending, "paused").unwrap();
+    std::fs::rename(pending, file).unwrap();
+
+    let text = "do not wake this lane";
+    let request = json!({ "key": key, "text": text, "steer": true, "id": "silent" });
+    let error = lane(&hub, "send", &request).unwrap_err();
+    assert!(error.contains("running turn"), "{error}");
+    assert_eq!(
+        lane(&hub, "read", &params).unwrap()["goal"]["status"],
+        "paused"
+    );
+    let admitted: bool = recovery::db(&hub)
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM inbox WHERE target = ?1 AND text = ?2)
+                 OR EXISTS (SELECT 1 FROM receipts WHERE target = ?1 AND request_id = 'silent')",
+            [key, text],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!admitted);
+    assert_eq!(goal(&hub, session), "paused");
+    assert_eq!(steering_commands(&hub), [] as [Value; 0]);
+    hub.stop();
+}
+
+/// A turn ending at readback takes the ordinary path. An RPC refusal is not a timing change.
 #[test]
 fn steer_request_id_is_retryable_after_definite_refusal() {
     let (mut hub, _) = lane_hub("");
@@ -683,12 +728,16 @@ fn steer_request_id_is_retryable_after_definite_refusal() {
     let request =
         json!({ "key": "steer-a", "text": "change direction", "steer": true, "id": "retry-id" });
     hub.fixture("omp", "busy", None);
-    let not_ready = lane(&hub, "send", &request).unwrap();
-    assert!(
-        not_ready.as_str().unwrap().starts_with("NotReady"),
-        "{not_ready}"
-    );
-    assert!(!has_steering_receipt(&hub, "steer-a", "retry-id"));
+    let mut race = request.clone();
+    race["id"] = json!("turn-ended");
+    race["text"] = json!("run the next sample");
+    lane(&hub, "send", &race).unwrap();
+    let again = lane(&hub, "send", &race).unwrap();
+    assert!(again.as_str().unwrap().contains("earlier"), "{again}");
+    hub.until(WAIT, || {
+        let log = std::fs::read_to_string(data(&hub).join("prompts")).unwrap_or_default();
+        (log.matches("run the next sample").count() == 1).then_some(())
+    });
     assert_eq!(steering_commands(&hub), [] as [Value; 0]);
     working_for_steering(&hub, "steer-a");
     hub.fixture("omp", "steer-result", Some("refuse"));
@@ -1729,29 +1778,26 @@ fn report_ignores_submission_evidence_but_rejects_paths_and_unknown_fields() {
     assert_eq!(reports[0]["text"], "first update");
     assert_eq!(reports[1]["text"], "second update");
     assert_eq!(reports[2]["text"], "third update");
-    assert!(!reports.to_string().contains("example.com/run/42"));
+    let evidence: String = recovery::db(&hub)
+        .query_row(
+            "SELECT evidence FROM reports WHERE key = 'ev-1' AND text = 'third update'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!evidence.contains("example.com/run/42"), "{evidence}");
     let posts = hub_posts(&fake, THREAD);
-    assert!(
-        posts
-            .iter()
-            .any(|p| p["content"] == "작업 세션 소식: third update")
-    );
+    for expected in [
+        "작업 세션 소식: [Cataly 답 필요] first update",
+        "작업 세션 소식: second update",
+        "작업 세션 소식: third update",
+    ] {
+        assert!(posts.iter().any(|p| p["content"] == expected), "{posts:?}");
+    }
     assert!(
         !posts
             .iter()
             .any(|p| p.to_string().contains("example.com/run/42"))
-    );
-    assert!(
-        posts
-            .iter()
-            .any(|p| p["content"] == "작업 세션 소식: [Cataly 답 필요] first update"),
-        "{posts:?}"
-    );
-    assert!(
-        posts
-            .iter()
-            .any(|p| p["content"] == "작업 세션 소식: second update"),
-        "{posts:?}"
     );
     drop(b);
     hub.stop();
@@ -2222,6 +2268,15 @@ fn waiting_lane_gets_the_answer(config: &str) {
         (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
     });
     set_goal_in_a_turn(&hub, &rec, "paused");
+    hub.until(WAIT, || {
+        let view = lane(&hub, "read", &json!({ "key": "w-1" })).unwrap();
+        (view["status"] == "idle" && view["goal"]["status"] == "paused").then_some(())
+    });
+    let steer = json!({"key": "w-1", "text": "change direction", "steer": true, "id": "paused"});
+    let error = lane(&hub, "send", &steer).unwrap_err();
+    assert!(error.contains("running turn"), "{error}");
+    assert!(!has_steering_receipt(&hub, "w-1", "paused"));
+    assert_eq!(goal(&hub, &rec["session_id"]), "paused");
     fake.say(FakeDiscord::message(
         THREAD,
         700_000_000_000_000_001,
@@ -5894,6 +5949,38 @@ fn work_open_uses_the_verified_telegram_topic_not_just_the_chat() {
     hub.stop();
 }
 
+fn assert_owner_prompt(hub: &TestHub, asked: u64, context: &str) {
+    let rec = record(hub, "login-fix");
+    // The cited form is stored as the record's origin reference.
+    let stored = stored_record(hub, "login-fix");
+    assert_eq!(
+        stored["origin"],
+        format!("discord:{CH}/{asked}"),
+        "{stored}"
+    );
+    let start = first_prompt(hub, &rec["session_file"]);
+    assert!(
+        start.contains(&format!(
+            "[discord {CH}/{asked}] request from the owner (authenticated)"
+        )),
+        "{start}"
+    );
+    assert!(
+        start.contains("> fix the login bug\n> the form loses the password"),
+        "{start}"
+    );
+    assert!(
+        start.contains(&format!(
+            "Cataly's note: {context}the form is in src/auth/login.rs"
+        )),
+        "{start}"
+    );
+    assert!(
+        !start.contains("[answer]"),
+        "the lead's answer instructions stay its own: {start}"
+    );
+}
+
 /// Cataly writes no request: `work.open` names the owner's message, and the work session starts
 /// from its text as Cataly received it, without Cataly's answer instructions, plus Cataly's one-line
 /// note. With neither a request nor a verified source, nothing opens.
@@ -5955,7 +6042,8 @@ fn a_work_session_starts_from_the_owners_own_words() {
     );
     assert!(err && text.contains("not an owner message"), "{text}");
     assert!(record(&hub, "not-his").is_null() && record(&hub, "no-words").is_null());
-    let note = "the form is in\r\n  \n  src/auth/login.rs";
+    let context = "로그인 ".repeat(125);
+    let note = format!("{context}the form is in\r\n  \n  src/auth/login.rs");
     let (text, err) = lead_tool(
         &mut b,
         &s,
@@ -5966,35 +6054,62 @@ fn a_work_session_starts_from_the_owners_own_words() {
         ),
     );
     assert!(!err && text.contains("started"), "{text}");
-    let rec = record(&hub, "login-fix");
-    // The cited form is stored as the record's origin reference.
-    let stored = stored_record(&hub, "login-fix");
-    assert_eq!(
-        stored["origin"],
-        format!("discord:{CH}/{asked}"),
-        "{stored}"
-    );
-    let start = first_prompt(&hub, &rec["session_file"]);
-    assert!(
-        start.contains(&format!(
-            "[discord {CH}/{asked}] request from the owner (authenticated)"
-        )),
-        "{start}"
-    );
-    assert!(
-        start.contains("> fix the login bug\n> the form loses the password"),
-        "{start}"
-    );
-    assert!(
-        start.contains("Cataly's note: the form is in src/auth/login.rs"),
-        "{start}"
-    );
-    assert!(
-        !start.contains("[answer]"),
-        "the lead's answer instructions stay its own: {start}"
-    );
+    assert_owner_prompt(&hub, asked, &context);
+    assert!(!text.contains("warning"), "{text}");
+    let prefix = "x".repeat(65536);
+    let long = |tail: &str| {
+        open(
+            "login-context",
+            json!({ "origin": format!("[discord {CH}/{asked}]"), "note": format!("{prefix}{tail}"),
+                "request_id": "long-note" }),
+        )
+    };
+    for (call, tail) in [("o4", "\r\n  first"), ("o5", " first")] {
+        let (text, err) = lead_tool(&mut b, &s, call, long(tail));
+        assert!(!err && text.contains("started"), "{text}");
+        assert!(text.contains("note was shortened"), "{text}");
+    }
+    let (text, err) = lead_tool(&mut b, &s, "o6", long(" second"));
+    assert!(err && text.contains("other inputs"), "{text}");
     std::fs::write(data(&hub).join("release"), "").unwrap();
     drop(b);
+    hub.stop();
+}
+
+#[test]
+fn a_shortened_note_is_disclosed_when_kickoff_confirmation_fails() {
+    let (fake, mut hub, work) = discord_lane_hub();
+    let asked = 800_000_000_000_000_123u64;
+    fake.say(FakeDiscord::message(
+        CH,
+        asked,
+        OWNER,
+        "Check the login form.",
+    ));
+    hub.until(WAIT, || handed(&hub, asked).then_some(()));
+    // The agent received the prompt, but the hub cannot commit the final startup state.
+    recovery::db(&hub)
+        .execute_batch(
+            "CREATE TRIGGER refuse_started BEFORE UPDATE ON lanes
+             WHEN NEW.key = 'login-check' AND NEW.state = 'running'
+             BEGIN SELECT RAISE(ABORT, 'failed to record startup'); END;",
+        )
+        .unwrap();
+    let input = json!({
+        "key": "login-check", "title": "Check login", "cwd": work,
+        "origin": format!("discord:{CH}/{asked}"), "note": "x".repeat(65536)
+    });
+    let result = lane(&hub, "open", &input).unwrap();
+    assert!(
+        result["outcome"]
+            .as_str()
+            .unwrap()
+            .starts_with("unconfirmed: "),
+        "{result}"
+    );
+    assert!(result["warning"].as_str().unwrap().contains("shortened"));
+    let rec = record(&hub, "login-check");
+    assert!(first_prompt(&hub, &rec["session_file"]).contains("Cataly's note: xxx"));
     hub.stop();
 }
 

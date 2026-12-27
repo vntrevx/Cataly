@@ -6,6 +6,13 @@ use super::{Lanes, NewThread, Posted, TURN_WAIT, record, turn_lock};
 use crate::host::Runtime;
 use crate::store::lanes::{JournalRow, LaneDone, LaneWrite};
 
+#[derive(Clone, Copy)]
+pub(super) enum ThreadStart<'a> {
+    Message(&'a str),
+    /// Only constructed after Discord has accepted the owner's command callback.
+    Command(&'a str),
+}
+
 impl<R: Runtime> Lanes<R> {
     pub(super) fn thread_source(source: &str) -> Result<(&str, &str), String> {
         source
@@ -29,12 +36,13 @@ impl<R: Runtime> Lanes<R> {
     /// req. 53-57). Discord gives a message one thread: once another lane's thread from it is
     /// confirmed, this lane's thread is a thread of its own beside the message, journaled under
     /// `<source>#<key>` (req. 55).
-    pub(super) async fn thread_for(
+    pub(super) async fn start_thread(
         &self,
         key: &str,
         title: &str,
-        source: &str,
+        start: ThreadStart<'_>,
     ) -> Result<String, String> {
+        let (ThreadStart::Message(source) | ThreadStart::Command(source)) = start;
         let (room, message) = Self::thread_source(source)?;
         let fingerprint = crate::config::sha256_hex(format!("create:{room}:{title}").as_bytes());
         // Only the first creation owns the message. A waiter reads its durable result,
@@ -88,6 +96,7 @@ impl<R: Runtime> Lanes<R> {
         };
         self.write_thread_journal(journal("pending", None)).await?;
         let cut: String = title.chars().take(100).collect();
+        let message = matches!(start, ThreadStart::Message(_)).then_some(message);
         match self.env.threads.create(room, message, &cut, alone).await {
             Ok(thread) => self.finish_thread(thread, journal, creating).await,
             Err((false, why)) => {

@@ -1798,6 +1798,7 @@ pub(crate) fn lane_in_doubt_notice(lane: &str, rows: &[InboxRow], reason: &str) 
 /// Whether a row is an owner message a relay handed on: the relay tells the lead when it is in doubt.
 pub(crate) fn relayed(row: &InboxRow) -> bool {
     row.owner
+        && row.sender == "owner"
         && ["[discord ", "[telegram ", "[slack "]
             .iter()
             .any(|tag| row.text.starts_with(tag))

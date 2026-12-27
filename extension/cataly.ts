@@ -432,19 +432,31 @@ export class Bridge {
 		if (heartbeat) void Promise.resolve(this.memory).then(memory => { if (this.live === wire) this.send("bridge.ping", memory?.watermark() ?? {}); });
 	}
 
-	private managedWorkflows(ctx: Ctx, packagePath: unknown): string[] | undefined {
-		if (typeof packagePath !== "string" || this.role !== "lane" || this.parent || ctx.mode !== "rpc" || this.deps.env.CATALY_MANAGED_SUPERKIT !== "on") return;
+	/** The workflows whose loaded skills come from the hub's package. The owner's own copy, in a
+	 * session launched with managed Superkit off, offers only the Super workflows. */
+	private workflows(ctx: Ctx, packagePath: unknown): string[] | undefined {
+		const managed = this.deps.env.CATALY_MANAGED_SUPERKIT;
+		if (typeof packagePath !== "string" || this.role !== "lane" || this.parent || ctx.mode !== "rpc" || (managed !== "on" && managed !== "off")) return;
+		if (managed === "off") {
+			// OMP omits extension paths from slash commands. Superkit's entry registers a discovery
+			// tool, so its public provenance distinguishes a loaded copy from loose skills.
+			const entry = safe(() => realpathSync(join(packagePath, "index.ts")));
+			if (!entry || !this.pi.getAllTools().some(({ sourceInfo }) => sourceInfo.source === "extension" &&
+				safe(() => isAbsolute(sourceInfo.path) && realpathSync(sourceInfo.path) === entry))) return [];
+		}
 		// `skills` is the effective readable registry, not the optionally visible /skill aliases.
 		// Older SDK contexts exposed only aliases; absence on those hosts cannot prove a skill.
 		const { skills } = ctx as Ctx & { skills?: readonly { name: string; filePath: string }[] }, commands = skills ? undefined : this.pi.getCommands();
+		const workflowsDisabled = this.pi.getFlag("super-workflows-disabled");
 		const admitted = (name: string) => {
+			if (name === "super" ? this.pi.getFlag("super-disabled") : workflowsDisabled) return false;
 			const file = skills?.find(skill => skill.name === name)?.filePath ?? commands?.find(cmd => cmd.source === "skill" && cmd.name === `skill:${name}`)?.path;
 			return Boolean(file && safe(() => realpathSync(file) === realpathSync(join(packagePath, "skills", name, "SKILL.md"))));
 		};
 		const workflows = ["super", "super-plan", "super-run", "super-research", "super-graph"].filter(admitted);
-		if (!this.keywordEnabled?.("enabled")) return workflows;
+		if (managed === "off" || !this.keywordEnabled?.("enabled")) return workflows;
 		const active = this.pi.getActiveTools(), task = active.includes("task"), evaluate = active.includes("eval");
-		if (admitted("superstack") && !this.pi.getFlag("super-workflows-disabled")) workflows.push("superstack");
+		if (admitted("superstack")) workflows.push("superstack");
 		if (task && this.keywordEnabled("orchestrate")) workflows.push("orchestrate");
 		if (task && evaluate && this.keywordEnabled("workflow")) workflows.push("workflowz");
 		if (evaluate && this.keywordEnabled("jevify")) workflows.push("jevify");
@@ -536,7 +548,7 @@ export class Bridge {
 	}
 
 	async run(c: Json, ctx: Ctx): Promise<Json> {
-		if (c.op === "workflows.inspect") return { managed_workflows: this.managedWorkflows(ctx, c.workflow_package) };
+		if (c.op === "workflows.inspect") return { managed_workflows: this.workflows(ctx, c.workflow_package) };
 		const idle = Boolean(ctx?.isIdle?.()), sameSession = () => c.session === ctx.sessionManager.getSessionId() && c.file === this.file();
 		if (c.op === "model.resolve" && c.catalog) return sameSession()
 			? { model_catalog: safe(() => ctx.models.list().map(m => [modelId(m), m.name])) } : { refused: "not current" };

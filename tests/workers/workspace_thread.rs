@@ -198,18 +198,12 @@ fn cancelling_an_offline_threaded_workspace_releases_its_unallocated_key() {
     enrol(&hub, &worker, "dev@box", &[]);
     hub.fixture("ssh", "down", Some(""));
     start(&mut hub);
-    hub.until(WAIT, || {
-        (hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
-    });
     let message = 800_000_000_000_000_104;
-    fake.say(FakeDiscord::message(
-        CH,
-        message,
-        OWNER,
-        "Open a workspace later.",
-    ));
+    admit_owner_request(&fake, &hub, message, "Open a workspace later.");
     let key = "cancel-offline";
     let mut input = open_input(key);
+    input.as_object_mut().unwrap().remove("request");
+    input["note"] = json!("x".repeat(65536));
     input["request_id"] = json!("cancelled-open");
     input["thread_from"] = json!(format!("discord:{CH}/{message}"));
     let queued = lane(&hub, "open", &input).unwrap();
@@ -217,10 +211,13 @@ fn cancelling_an_offline_threaded_workspace_releases_its_unallocated_key() {
         queued["outcome"].as_str().unwrap().starts_with("queued:"),
         "{queued}"
     );
+    assert!(queued["warning"].as_str().unwrap().contains("shortened"));
     lane(&hub, "cancel", &json!({ "key": key })).unwrap();
     let reply = lane(&hub, "open", &input).unwrap();
     assert_eq!(reply["outcome"], "cancelled", "{reply}");
+    assert!(reply.get("warning").is_none(), "{reply}");
 
+    input.as_object_mut().unwrap().remove("note");
     input["request_id"] = json!("corrected-open");
     input["request"] = json!("Use the corrected request.");
     let corrected = lane(&hub, "open", &input).unwrap();
@@ -231,6 +228,50 @@ fn cancelling_an_offline_threaded_workspace_releases_its_unallocated_key() {
             .starts_with("queued:"),
         "{corrected}"
     );
+    assert_eq!(fake.calls("POST", "/threads").len(), 1);
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn a_queued_workspace_binds_the_full_note_before_and_after_start() {
+    let fake = FakeDiscord::start();
+    let mut hub = threaded_hub(&fake);
+    let worker = WorkerBox::new(&hub, "box", 22);
+    enrol(&hub, &worker, "dev@box", &[]);
+    hub.fixture("ssh", "down", Some(""));
+    start(&mut hub);
+    let message = 800_000_000_000_000_106;
+    admit_owner_request(&fake, &hub, message, "Start this work when box returns.");
+    let key = "queued-note";
+    let mut input = open_input(key);
+    input.as_object_mut().unwrap().remove("request");
+    input["request_id"] = json!("queued-note-request");
+    input["thread_from"] = json!(format!("discord:{CH}/{message}"));
+    let mut changed = input.clone();
+    let prefix = "x".repeat(65536);
+    changed["note"] = json!(format!("{prefix}y"));
+    input["note"] = Value::String(prefix);
+    let queued = lane(&hub, "open", &input).unwrap();
+    assert!(queued["outcome"].as_str().unwrap().starts_with("queued:"));
+    let check_replay = |hub: &TestHub, replay: Value, outcome: &str| {
+        assert_eq!(replay["repeat"], true, "{replay}");
+        assert_eq!(replay["outcome"], outcome, "{replay}");
+        assert!(replay["warning"].as_str().unwrap().contains("shortened"));
+        let why = lane(hub, "open", &changed).unwrap_err();
+        assert!(why.contains("other inputs"), "{why}");
+    };
+    check_replay(&hub, lane(&hub, "open", &input).unwrap(), "queued");
+    assert!(hub.stop().success());
+    hub.fixture("ssh", "down", None);
+    start(&mut hub);
+    let started = running(&hub, key);
+    let repeat = hub.until(WAIT, || {
+        lane(&hub, "open", &input)
+            .ok()
+            .filter(|r| r["outcome"] == "started")
+    });
+    check_replay(&hub, repeat, "started");
+    assert_eq!(worker.tokens(&started["session_id"]).len(), 1);
     assert_eq!(fake.calls("POST", "/threads").len(), 1);
     assert!(hub.stop().success());
 }

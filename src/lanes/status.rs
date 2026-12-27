@@ -52,8 +52,6 @@ impl<R: Runtime> Lanes<R> {
                 .map_err(|e| e.to_string())?,
         };
         let language = self.cfg().hub.language;
-        let offer_workflows =
-            key.is_some() && crate::omp::superkit::enabled(&self.env.store).await == Ok(true);
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             let Ok(rec) = serde_json::from_str::<Record>(&row.record) else {
@@ -126,7 +124,7 @@ impl<R: Runtime> Lanes<R> {
             });
             mark_model(&mut entry, &rec, snap.as_deref());
             mark_empty(&mut entry, &rec, queue_error);
-            if offer_workflows {
+            if key.is_some() {
                 mark_workflows(&mut entry, &rec, session.as_deref()).await;
             }
             if let (Err(error), Some(object)) = (details.report, entry.as_object_mut()) {

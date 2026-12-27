@@ -35,6 +35,8 @@ mod scheduled_reset;
 mod support;
 #[path = "discord_relay/thread_owner.rs"]
 mod thread_owner;
+#[path = "discord_relay/workflow.rs"]
+mod workflow;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;

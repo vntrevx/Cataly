@@ -269,6 +269,11 @@ pub(crate) struct Rpc {
 }
 
 impl Rpc {
+    #[cfg(test)]
+    pub(crate) async fn hold_writer(&self) -> impl Drop {
+        self.writer.lock().await
+    }
+
     /// Reads the ready frame (within `ready_within`), which must offer protocol 1, starts the reader
     /// task and negotiates protocol 2 when offered. Events go to `events` when given.
     pub(crate) async fn connect<R, W>(

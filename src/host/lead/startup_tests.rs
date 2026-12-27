@@ -216,6 +216,7 @@ async fn hosted_forwards_cancellation_for_lead_and_lane_before_spawn() {
     let (store, writer, dir) = crate::store::tests::open_temp("hosted-cancel");
     let runtime = crate::host::hosted::Hosted::Headless(Headless {
         exe: dir.join("missing-omp"),
+        config: watch::channel(Arc::new(crate::config::parse("").unwrap())).1,
         state: dir.join("state"),
         store,
         superkit_activation: superkit::Activation::default(),

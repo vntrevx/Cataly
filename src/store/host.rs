@@ -57,7 +57,7 @@ pub(crate) const INBOX_CAP: i64 = 200;
 // Older hubs flush ordinary prompts and some also flush workflow: rows. Neither may
 // pick up a bound continuation, even after it has moved from pending to sent.
 // Colons cannot occur in lane keys. Receipt keys stay at the logical target.
-const WORKFLOW_TARGET_PREFIX: &str = "workflow:";
+pub(super) const WORKFLOW_TARGET_PREFIX: &str = "workflow:";
 const RESET_TARGET_PREFIX: &str = "reset:";
 
 // Bind the prefixes once; SQLite seeks the three addresses (?1, ?2 || ?1, ?3 || ?1)
@@ -769,6 +769,22 @@ pub(super) fn admit(tx: &Transaction<'_>, a: &Admit, now: i64) -> rusqlite::Resu
             return Ok(Admitted::RouteLost);
         }
     }
+    // Native Discord commands are owner workflows, not message hand-offs. Commit to
+    // exactly one recipient in the same transaction that puts the task in its mailbox.
+    if a.owner
+        && a.target != LEAD
+        && sender_workflow(&a.sender).is_some()
+        && !tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM lanes l WHERE l.key = ?1 \
+             AND l.thread LIKE 'discord:%' AND l.state NOT IN ('starting', 'closed', 'closing') \
+             AND NOT EXISTS (SELECT 1 FROM lanes other WHERE other.thread = l.thread \
+             AND other.key <> l.key AND other.state != 'closed'))",
+            [&a.target],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return Ok(Admitted::RouteLost);
+    }
     let target = inbox_target(&a.target, &a.sender, a.identity.as_deref());
     if let Some(identity) = &a.identity {
         if identity.starts_with(LATEST_PREFIX) {
@@ -1116,6 +1132,14 @@ impl Reads {
                 inbox_from_row,
             )
             .optional()
+    }
+
+    pub(crate) fn owner_delivery(&self, delivery: &str) -> rusqlite::Result<bool> {
+        self.0.query_row(
+            "SELECT EXISTS (SELECT 1 FROM inbox WHERE delivery_id = ?1 AND owner = 1)",
+            [delivery],
+            |r| r.get(0),
+        )
     }
 
     /// The inbox rows of one delivery.

@@ -29,6 +29,10 @@ const MODEL_UNCONFIRMED_WORDS: (&str, &str) = (
     "모델 변경이 완료됐는지 확인하지 못했습니다. 작업 세션 상태를 확인하세요. 요청한 모델:",
     "I couldn't confirm the model change. Check the work session status. Requested model:",
 );
+const WORKFLOW_FAILED_WORDS: (&str, &str) = (
+    "요청한 워크플로를 실행하지 못했습니다. 일반 작업으로 대신 보내지 않았습니다.",
+    "The requested workflow could not run. It was not sent as ordinary work.",
+);
 const COST_WARNING: &str = "cost warning";
 const COST_WARNING_WORDS: (&str, &str) = (
     "OMP 비용 경고 기준에 도달했습니다. 작업은 계속합니다.",
@@ -161,6 +165,7 @@ fn said(key: &str, what: &str) -> Said {
             "목표는 진행 중인데 턴 없이 멈춰 있습니다. 확인이 필요합니다.",
             "Its goal is active, but it has stopped taking turns; it needs a look.",
         ),
+        "workflow failed" => WORKFLOW_FAILED_WORDS,
         "delivery in doubt" => (
             "보낸 메시지가 닿았는지 확실하지 않아 다시 보내지 않았습니다.",
             "A message to it may not have arrived; it is not sent again.",
@@ -332,7 +337,7 @@ impl<R: Runtime> Lanes<R> {
         }
         if matches!(
             alert.what,
-            COST_WARNING | TURN_FAILED | MODEL_CONFIRMED | MODEL_UNCONFIRMED
+            COST_WARNING | TURN_FAILED | MODEL_CONFIRMED | MODEL_UNCONFIRMED | "workflow failed"
         ) {
             words.push('\n');
             words.push_str(alert.detail);
@@ -438,7 +443,7 @@ mod tests {
         fn create<'a>(
             &'a self,
             _: &'a str,
-            _: &'a str,
+            _: Option<&'a str>,
             _: &'a str,
             _: bool,
         ) -> BoxFut<'a, Result<crate::lanes::NewThread, (bool, String)>> {
@@ -627,6 +632,52 @@ mod tests {
             assert_eq!(event.destinations, NOWHERE);
             assert_eq!(rig.lanes.load("a-1").await.unwrap().0.state, State::Held);
         }
+    }
+
+    #[tokio::test]
+    async fn discord_workflow_waits_for_one_recipient_and_reports_refusal_in_its_thread() {
+        use crate::host::Workflow;
+        use crate::host::inbox::{self, Message};
+        use crate::host::testing::{Fake, spec};
+
+        let (rig, _keep) = lane("workflow-route", EN, Some(THREAD), None, Posted::Confirmed).await;
+        let lanes = &rig.lanes;
+        let mailbox = lanes.mailbox("a-1");
+        let command = Message {
+            sender: inbox::workflow_sender(Workflow::SuperPlan),
+            owner: true,
+            urgent: true,
+            identity: None,
+            request_id: Some("discord-command-1".into()),
+            text: "private task".into(),
+        };
+        let (mut rec, rev) = lanes.load("a-1").await.unwrap();
+        rec.state = State::Starting;
+        let rev = lanes.save(&rec, Some(rev), None).await.unwrap();
+        assert!(mailbox.admit(&command).await.is_err());
+        rec.state = State::Running;
+        lanes.save(&rec, Some(rev), None).await.unwrap();
+        rec.key = "a-2".into();
+        let second = lanes.save(&rec, None, None).await.unwrap();
+        assert!(mailbox.admit(&command).await.is_err());
+        rec.state = State::Closed;
+        lanes.save(&rec, Some(second), None).await.unwrap();
+
+        mailbox.admit(&command).await.unwrap();
+        assert!(lanes.room_waits("a-1", ROOM).await.unwrap());
+        assert!(!lanes.room_waits("a-1", THREAD).await.unwrap());
+        let fake = Fake::start();
+        let (session, _) = fake.bind(spec("handle", None)).await.unwrap();
+        lanes.flush_inbox("a-1", &session, false).await;
+        lanes.flush_inbox("a-1", &session, false).await;
+        assert!(!lanes.room_waits("a-1", ROOM).await.unwrap());
+        let posts = rig.posts();
+        let [(room, text)] = posts.as_slice() else {
+            panic!("expected one failure notice, got {posts:?}");
+        };
+        assert_eq!(room, THREAD);
+        assert!(text.contains("super-plan") && !text.contains("private task"));
+        assert_eq!(rig.event().destinations, NOWHERE);
     }
 
     #[tokio::test]

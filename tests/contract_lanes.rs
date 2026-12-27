@@ -244,7 +244,16 @@ fn lead_call(l: &Lanes, input: &Value) -> String {
 
 fn work_body(l: &Lanes, marker: &str) -> Value {
     let guidance = include_str!("../assets/skills/superkit-work/SKILL.md").trim();
-    let body = l.hub.until(Duration::from_secs(15), || {
+    let body = provider_request(l, marker);
+    assert!(
+        role_prompt(&body).contains(guidance),
+        "the provider's system/developer message omitted the complete lane role skill: {marker}"
+    );
+    body
+}
+
+fn provider_request(l: &Lanes, marker: &str) -> Value {
+    l.hub.until(Duration::from_secs(15), || {
         l.model.bodies().into_iter().find(|body| {
             body["messages"].as_array().is_some_and(|messages| {
                 messages.iter().any(|m| {
@@ -256,12 +265,7 @@ fn work_body(l: &Lanes, marker: &str) -> Value {
                 })
             })
         })
-    });
-    assert!(
-        role_prompt(&body).contains(guidance),
-        "the provider's system/developer message omitted the complete lane role skill: {marker}"
-    );
-    body
+    })
 }
 
 fn work_status(l: &Lanes, key: &str) -> Value {
@@ -336,6 +340,131 @@ export default function (pi: any) {
         assert!(l.hub.stop().success());
         assert_eq!(std::fs::read_to_string(&profile).unwrap(), settings);
     }
+}
+
+#[cfg(unix)]
+fn link_local_superkit(l: &Lanes, package: &Path) -> String {
+    let linked = l
+        .hub
+        .sandboxed(installed_omp())
+        .current_dir(l.hub.root.join("work"))
+        .args(["plugin", "link"])
+        .arg(package)
+        .args(["--scope", "user"])
+        .output()
+        .unwrap();
+    assert!(linked.status.success(), "{linked:?}");
+    std::fs::read_to_string(l.hub.config_path())
+        .unwrap()
+        .replace("\"--no-skills\", ", "")
+        .replace(
+            "[sessions]\n",
+            &format!("[sessions]\nsuperkit_local_path = {}\n", toml_path(package)),
+        )
+}
+
+/// Exercise the native Gateway command with stock OMP, a separately installed plugin,
+/// and only loopback Discord and model endpoints. No managed cache or enablement.
+#[cfg(unix)]
+#[test]
+fn discord_workflow_uses_the_selected_local_superkit() {
+    use support::discord::{APP, FakeDiscord, GUILD, Gw};
+    const NAMES: [&str; 5] = [
+        "super",
+        "super-plan",
+        "super-run",
+        "super-research",
+        "super-graph",
+    ];
+    const OWNER: &str = "400000000000000001";
+    const CHANNEL: &str = "600000000000000001";
+    if !enabled() {
+        return;
+    }
+    let Some(package) = std::env::var_os("CATALY_CONTRACT_LOCAL_SUPERKIT").map(PathBuf::from)
+    else {
+        eprintln!("Skipping local Superkit contract: set CATALY_CONTRACT_LOCAL_SUPERKIT.");
+        return;
+    };
+    let fake = FakeDiscord::start();
+    fake.channel(CHANNEL, 0, None);
+    let mut l = Lanes::with_config("[lead]\nmodel = \"fake/primary\"\ncwd = \"{work}\"\n");
+    let config = link_local_superkit(&l, &package);
+    let token = l.hub.private_file("token", "fake-token");
+    l.hub.write_config(&format!(
+        "{config}{}",
+        fake.config(&token, OWNER, &[CHANNEL])
+    ));
+    l.start();
+    l.hub.until(WAIT, || {
+        (l.hub.json(&["status", "discord", "--json"])["healthy"] == true).then_some(())
+    });
+    let invoke = |room: &str, name: &str, witness: &str| {
+        let ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let id = (ms - 1_420_070_400_000) << 22;
+        let options = json!([{"name": "task", "type": 3, "value": witness}]);
+        fake.gw(Gw::Dispatch(
+            "INTERACTION_CREATE",
+            json!({
+                "id": id.to_string(), "application_id": APP, "type": 2, "channel_id": room,
+                "guild_id": GUILD, "token": witness, "member": {"user": {"id": OWNER}},
+                "data": {"name": name, "type": 1, "options": options}
+            }),
+        ));
+        let reply = fake.wait(WAIT, |f| {
+            f.original(witness).filter(|m| m["content"].is_string())
+        });
+        assert_eq!(reply["flags"], 64);
+        let text = reply["content"].as_str().unwrap();
+        assert!(
+            !text.contains(witness)
+                && text.starts_with(&format!("/{name} · "))
+                && if room == CHANNEL {
+                    text.ends_with("started")
+                } else {
+                    text.contains("super-plan-") && !text.contains("unconfirmed")
+                },
+            "{text}"
+        );
+        let body = provider_request(&l, witness);
+        let tag = if name == "super" {
+            "<omp-super-policy>".into()
+        } else {
+            format!("<omp-{name}-pointer>")
+        };
+        assert!(
+            body.to_string().contains(&tag),
+            "missing {tag} for {witness}"
+        );
+        format!("{name}-{id}")
+    };
+    let key = invoke(CHANNEL, "super-plan", "DISCORD-PLAN-START");
+    wait_for_idle_lane(&l, &key);
+    let status = work_status(&l, &key);
+    assert_eq!(status["workflows"], json!(NAMES));
+    let room = status["thread"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("discord:")
+        .unwrap();
+    fake.gw(Gw::Dispatch(
+        "THREAD_CREATE",
+        fake.channel_now(room).unwrap(),
+    ));
+    invoke(room, "super-plan", "DISCORD-PLAN-AGAIN");
+    let sessions = l.lane("status", &json!({})).unwrap();
+    assert_eq!(sessions.as_array().unwrap().len(), 1);
+    for name in NAMES.into_iter().filter(|n| *n != "super-plan") {
+        invoke(
+            CHANNEL,
+            name,
+            &format!("DISCORD-{}-START", name.to_uppercase()),
+        );
+    }
+    assert!(l.hub.stop().success());
 }
 
 /// The real lead chooses methods through its tool, then real stock OMP and the official release

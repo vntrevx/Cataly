@@ -595,23 +595,33 @@ impl Reads {
         room: &str,
         active: Option<(&str, i64, bool)>,
     ) -> rusqlite::Result<bool> {
+        // A workflow has no message hand-off. Its own mailbox and delivery address
+        // identify a thread turn, including a kickoff and an interaction queued while busy.
         self.0.query_row(
-            "SELECT EXISTS (SELECT 1 FROM lanes l JOIN handoffs h ON h.target = l.key \
+            "SELECT EXISTS (SELECT 1 FROM lanes l WHERE l.key = ?1 AND l.thread LIKE 'discord:%' \
+             AND (EXISTS (SELECT 1 FROM handoffs h \
              JOIN receipts r ON (r.target, r.request_id) = (h.target, h.request_id) \
              JOIN inbox i ON (i.id, i.target, i.created_ms) = (r.inbox_id, r.target, r.created_ms) \
-             WHERE l.key = ?1 AND l.thread LIKE 'discord:%' AND h.relay = 'discord' \
+             WHERE h.target = l.key AND h.relay = 'discord' \
              AND (l.thread = 'discord:' || h.room) <> (l.thread = 'discord:' || ?2) \
              AND h.state IN ('handed', 'delivered') AND i.owner = 1 AND i.sender = 'owner' \
              AND (i.state IN ('pending', 'sent') OR (r.session = ?3 AND i.state = 'delivered' \
              AND EXISTS (SELECT 1 FROM deliveries d WHERE d.id = i.delivery_id \
              AND d.handle = r.session AND d.target = l.key \
-             AND (d.sent_ms >= ?4 OR (?5 AND d.confirmed_ms >= ?4))))))",
+             AND (d.sent_ms >= ?4 OR (?5 AND d.confirmed_ms >= ?4)))))) \
+             OR (l.thread <> 'discord:' || ?2 AND (\
+             EXISTS (SELECT 1 FROM inbox WHERE target = ?6 || ?1 \
+             AND state IN ('pending', 'sent', 'in_doubt') AND state <> 'in_doubt') \
+             OR EXISTS (SELECT 1 FROM deliveries d \
+             WHERE d.handle = ?3 AND d.target = ?6 || ?1 AND d.state = 'delivered' \
+             AND (d.sent_ms >= ?4 OR (?5 AND d.confirmed_ms >= ?4)))))))",
             params![
                 key,
                 room,
                 active.map(|a| a.0),
                 active.map(|a| a.1),
-                active.is_some_and(|a| a.2)
+                active.is_some_and(|a| a.2),
+                super::host::WORKFLOW_TARGET_PREFIX,
             ],
             |r| r.get(0),
         )
@@ -749,7 +759,9 @@ mod tests {
 
     #[tokio::test]
     async fn maintenance_preserves_the_active_answer_route_until_turn_end() {
-        for (first, other) in [("10", "20"), ("20", "10")] {
+        for (first, other, command) in
+            [("10", "20", false), ("20", "10", false), ("10", "20", true)]
+        {
             let (store, _writer, dir) = crate::store::tests::open_temp("active-answer-route");
             let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
             db.execute_batch(
@@ -798,8 +810,18 @@ mod tests {
                     .unwrap();
                 assert!(matches!(open.as_slice(), [h] if h.created_ms == 90_000_000));
             }
-            db.execute_batch("UPDATE handoffs SET state = 'delivered', updated_ms = 90000001;")
+            if command {
+                // An interaction has a delivery but no message hand-off or citation.
+                db.execute_batch(
+                    "DELETE FROM handoffs;
+                     UPDATE inbox SET target = 'workflow:a', sender = 'lead:workflow:super-plan';
+                     UPDATE deliveries SET target = 'workflow:a', kind = 'wake';",
+                )
                 .unwrap();
+            } else {
+                db.execute_batch("UPDATE handoffs SET state = 'delivered', updated_ms = 90000001;")
+                    .unwrap();
+            }
             store.maintain(90_600_000).await.unwrap();
             let (opposite, same, idle, open) = store
                 .read(move |r| {

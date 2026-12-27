@@ -437,6 +437,7 @@ usable by hosted code. See [the safety limits](../DESIGN.md#92-accidental-spend-
 |---|---|---|---|---|
 | `cap` | integer | `8` | 1–32 | Live OMP sessions at most, all roles together. |
 | `superkit_auto_update` | boolean | `true` | | After the owner enables Superkit, fetch and install verified stable releases. `false` keeps the existing installation without making release requests. |
+| `superkit_local_path` | string | unset | absolute folder path | Allow local headless work sessions to use the five Super workflows from a standalone plugin that OMP already loads. Applies while managed Superkit is off. |
 | `memory_backend` | string | `"omp"` | `omp`, `mnemopi`, `off` | Memory for normal hosted sessions; `omp` leaves the choice to the running OMP profile and project settings. |
 | `credentials` | list of strings | `[]` | environment variable names: upper-case letters, digits, `_`, not starting with a digit, not starting with `CATALY_` | Additional variables (provider keys) the hub passes to local headless OMP sessions. A name the hosted policy pins (`PI_PY`, `PI_JS`) gets the overlay's value instead. |
 | `extra_flags` | list of strings | `[]` | `--name` or `--name=value` only | Extra OMP command-line flags. Refused: flags the hub sets itself (`--mode`, `--session-dir`, `--resume`/`-r`, `--continue`/`-c`, `--restore`, `--fork`, `--print`/`-p`, `--goal`, `--plan`, `--approval-mode`, `--auto-approve`, `--yolo`, `--cwd`, `--config`, `--model`, `--thinking`, `--append-system-prompt`, `--system-prompt`, `--tools`, `--no-session`), `--extension`, and anything starting with `approval` or containing `approve`. |
@@ -573,8 +574,10 @@ the same model request. The request may contain `The packaged Superstack skill i
 native OMP` alongside the normal Superstack instructions.
 
 - **Keep the standalone copy.** Have the Cataly owner send `/superkit off`. OMP continues to load
-  the standalone copy. The lead can select a `workflow` in `work.open` or `work.send` only while
-  managed Superkit is on.
+  the standalone copy. To allow workflows, set `superkit_local_path` under `[sessions]` to the
+  plugin folder containing `index.ts` and `skills/`. Cataly checks the loaded extension and
+  skill paths and the commands OMP advertises. OMP does not identify which extension registered
+  each command, so load only one copy of Superkit. This setting does not install or load a plugin.
 - **Keep the Cataly-managed copy.** Keep `/superkit on` and disable the standalone copy in the
   OMP environment where Cataly starts sessions. Run `omp plugin list` and use the identifier it
   shows. For example, if the plugin is listed as `omp-superkit`, run `omp plugin disable omp-superkit`.
@@ -584,6 +587,25 @@ native OMP` alongside the normal Superstack instructions.
   you configured it.
 
 Start a new Cataly session to pick up the change.
+
+#### Discord workflow commands
+
+When Discord sends interactions through the Gateway, the owner can choose `/super`,
+`/super-plan`, `/super-research`, `/super-run` or `/super-graph` in the server command picker.
+Enter the request in `task` (1 to 2,000 characters). The acknowledgement is private.
+Work reports appear in the thread. Anyone with access to that thread can read them.
+
+- In a watched server text channel, the command starts a public thread in that channel.
+  Set `[work] model` and `cwd`, leave `[discord] follow_threads` enabled and grant the bot
+  permission to create public threads. The new session uses the configured working directory.
+- In a watched work thread, the command targets its one open session and waits for the current
+  turn to finish. A thread with no open session, a session still starting, or multiple sessions
+  cannot take the command. If a queued workflow can no longer run, Cataly sends a work alert
+  without quoting the task.
+
+Use managed Superkit or configure the standalone copy above. A new work session may start
+before OMP reports which commands it supports. If the session cannot run the selected workflow,
+Cataly refuses the task. It does not send the request as an ordinary prompt.
 
 #### Managed workflows
 

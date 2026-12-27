@@ -920,7 +920,14 @@ fn sessions(
         events: Arc::clone(&events),
         store: store.clone(),
         state_dir: paths.state_dir.clone(),
-        make: runtime(paths, &agent_start, links, store, superkit_activation),
+        make: runtime(
+            paths,
+            config,
+            &agent_start,
+            links,
+            store,
+            superkit_activation,
+        ),
     });
     {
         let (lead, stop) = (Arc::clone(&lead), shutdown.clone());
@@ -1045,6 +1052,7 @@ fn voice_task(
 /// runs on the config's runtime, a resumed one on the runtime it was started with (HOST req. 91).
 fn runtime(
     paths: &Paths,
+    live: &watch::Receiver<Arc<Config>>,
     agent_start: &Latency,
     links: &Arc<crate::host::bridge::Links>,
     store: &Store,
@@ -1056,6 +1064,7 @@ fn runtime(
         paths.logs_dir.join("sessions"),
         paths.files_dir.join("tern"),
     );
+    let live = live.clone();
     let agent_start = agent_start.clone();
     let links = Arc::clone(links);
     let store = store.clone();
@@ -1078,6 +1087,7 @@ fn runtime(
         }
         Hosted::Headless(Headless {
             exe: exe.to_path_buf(),
+            config: live.clone(),
             state: state.clone(),
             socket: socket.clone(),
             logs: logs.clone(),
@@ -1114,7 +1124,14 @@ fn lanes(
         state_dir: paths.state_dir.clone(),
         events: Arc::clone(events),
         event_stream: jobs.stream().clone(),
-        make: runtime(paths, agent_start, links, store, superkit_activation),
+        make: runtime(
+            paths,
+            config,
+            agent_start,
+            links,
+            store,
+            superkit_activation,
+        ),
         bridge_link: Arc::new(crate::omp::extension::check_for_start),
         lead_live: Arc::new(move || lead.snapshot().is_some()),
         lead_nudge: Arc::new(move || nudged.nudge()),

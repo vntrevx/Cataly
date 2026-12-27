@@ -13,6 +13,8 @@ mod changes;
 #[path = "lead/startup_tests.rs"]
 mod startup_tests;
 mod subagents;
+#[cfg(test)]
+mod workflow_tests;
 
 use changes::Switch;
 
@@ -43,6 +45,7 @@ use super::{
     Activity, Control, DeliverOutcome, Delivery, EventPage, OnFallback, Role, Runtime,
     SessionEvent, Settle, Snapshot, StartError, StartSpec, Started, StopRecord, Workflow,
 };
+use crate::config::Config;
 use crate::config::session::RuntimeKind;
 use crate::log;
 use crate::omp::launch::{Launch, Target, session_env};
@@ -136,11 +139,15 @@ pub(crate) fn literal_work(text: &str) -> String {
     format!("{fence}\n{text}\n{fence}")
 }
 
-fn delivery_text(text: String, workflow: Option<Workflow>, managed: bool) -> String {
+fn delivery_text(
+    text: String,
+    workflow: Option<Workflow>,
+    source: Option<&WorkflowSource>,
+) -> String {
     if let Some(workflow) = workflow {
         return workflow_prompt(workflow, &text);
     }
-    if managed {
+    if matches!(source, Some(WorkflowSource::Managed(_))) {
         return literal_work(&text);
     }
     // Text starting with "/" would run as an OMP command (HOST req. 53).
@@ -158,6 +165,8 @@ const COST_GATE: &str = "cost-gate";
 #[derive(Clone)]
 pub(crate) struct Headless {
     pub(crate) exe: PathBuf,
+    /// The live config: a reload can withdraw the local Superkit copy from a running session.
+    pub(crate) config: watch::Receiver<Arc<Config>>,
     /// The state directory, which holds the overlay of each session kind.
     pub(crate) state: PathBuf,
     pub(crate) store: Store,
@@ -200,6 +209,22 @@ impl Runtime for Headless {
 }
 
 impl Headless {
+    /// The Superkit copy a local session may take workflows from: the managed package it was
+    /// launched with, else the owner's own copy where the config names one. Ordinary work only.
+    fn local_workflow_source(
+        &self,
+        role: crate::omp::tools::Role,
+        package: Option<PathBuf>,
+    ) -> Option<WorkflowSource> {
+        if role != crate::omp::tools::Role::Lane {
+            return None;
+        }
+        package.map(WorkflowSource::Managed).or_else(|| {
+            let configured = self.config.borrow().sessions.superkit_local_path.is_some();
+            configured.then(|| WorkflowSource::Local(self.config.clone()))
+        })
+    }
+
     /// What every session of this runtime is bound with: its own deadline, cancellation and
     /// local ownership, and the hub's spend phrases, latency ring and bridge registry.
     fn settings(
@@ -207,8 +232,9 @@ impl Headless {
         deadline: tokio::time::Instant,
         cancel: watch::Receiver<bool>,
         ownership: Option<super::lead::ownership::Ownership>,
-        workflow_package: Option<PathBuf>,
+        workflow_source: Option<WorkflowSource>,
     ) -> Settings {
+        let local = matches!(workflow_source, Some(WorkflowSource::Local(_)));
         Settings {
             spend_phrases: self.spend_phrases.clone(),
             agent_start: self.agent_start.clone(),
@@ -217,10 +243,11 @@ impl Headless {
             cancel: Some(cancel),
             ownership,
             model_store: Some(self.store.clone()),
-            workflow_store: workflow_package.as_ref().map(|_| self.store.clone()),
-            workflow_package,
+            workflow_store: workflow_source.as_ref().map(|_| self.store.clone()),
+            workflow_source,
             workflow_flags: Workflow::ALL
                 .into_iter()
+                .filter(|w| !local || w.runs_from_local_copy())
                 .filter(|w| {
                     let flag = match w {
                         Workflow::Super => "super-disabled",
@@ -351,10 +378,8 @@ impl Headless {
                 .await);
             }
         };
-        let package = package
-            .filter(|_| role == crate::omp::tools::Role::Lane)
-            .map(|p| p.path);
-        let settings = self.settings(deadline, cancel, Some(ownership), package);
+        let source = self.local_workflow_source(role, package.map(|p| p.path));
+        let settings = self.settings(deadline, cancel, Some(ownership), source);
         Session::bind(rpc, rx, Proc::Child(Box::new(child)), spec, settings).await
     }
 
@@ -477,7 +502,8 @@ impl Headless {
                     .await);
             }
         };
-        let settings = self.settings(deadline, cancel, owner.take(), workflow_package);
+        let source = workflow_package.map(WorkflowSource::Managed);
+        let settings = self.settings(deadline, cancel, owner.take(), source);
         Session::bind(rpc, rx, Proc::Remote(Box::new(remote)), spec, settings).await
     }
 
@@ -733,6 +759,14 @@ fn record_remote_failure(
     error
 }
 
+/// The Superkit copy a session's process runs, fixed when it started.
+enum WorkflowSource {
+    /// The verified package Cataly passed to OMP.
+    Managed(PathBuf),
+    /// The owner's own copy, which OMP loaded by itself. The config names its folder.
+    Local(watch::Receiver<Arc<Config>>),
+}
+
 /// Per-session settings that are not part of the start spec.
 #[derive(Default)]
 pub(crate) struct Settings {
@@ -746,7 +780,7 @@ pub(crate) struct Settings {
     /// The session store shared by model recovery and journal boundary tracking.
     model_store: Option<Store>,
     workflow_store: Option<Store>,
-    workflow_package: Option<PathBuf>,
+    workflow_source: Option<WorkflowSource>,
     workflow_flags: Vec<Workflow>,
 }
 
@@ -1478,7 +1512,7 @@ impl Session {
             None
         };
         let marked = wake.is_some();
-        let text = delivery_text(d.text, workflow, inner.settings.workflow_store.is_some());
+        let text = delivery_text(d.text, workflow, inner.settings.workflow_source.as_ref());
         let command = if d.steer {
             inner.rpc.prepare(&SteerCommand {
                 message: text,
@@ -1497,11 +1531,26 @@ impl Session {
             })
         };
         let prompt = command.kind == PromptCommand::NAME;
+        // Keep the refusal from the write gate: a later snapshot may be idle for another reason.
+        let mut withdrawn = None;
         let (result, written) = inner
             .rpc
             .call_at(command, RESPONSE_TIMEOUT, |request| {
                 let mut st = inner.lock();
-                if !d.timing.permits(&inner.snapshot.borrow(), d.steer) {
+                if d.steer && d.timing == super::Timing::Working {
+                    let status = Inner::status_of(&st).0;
+                    if let Err(reason) = ready_for(&st, &d.expected_session) {
+                        withdrawn = Some(DeliverOutcome::NotReady(status, reason));
+                    } else if status != Status::Working {
+                        withdrawn = Some(DeliverOutcome::wrong_timing(status));
+                    }
+                } else {
+                    let current = inner.snapshot.borrow();
+                    if !d.timing.permits(&current, d.steer) {
+                        withdrawn = Some(DeliverOutcome::wrong_timing(current.status));
+                    }
+                }
+                if withdrawn.is_some() {
                     return false;
                 }
                 // OMP may end the run it starts before the reply is read here.
@@ -1513,6 +1562,9 @@ impl Session {
                 true
             })
             .await;
+        if let Some(outcome) = withdrawn {
+            return outcome;
+        }
         let outcome = result.and_then(|reply| {
             if !reply.success {
                 return Ok(DeliverOutcome::Refused(
@@ -1542,7 +1594,6 @@ impl Session {
         });
         match outcome {
             Ok(outcome) => outcome,
-            Err(RpcError::Withdrawn) => DeliverOutcome::wrong_timing(self.snapshot().status),
             Err(RpcError::TooLarge) => DeliverOutcome::TooLarge("over OMP's frame limit".into()),
             Err(e) if written.is_none() && matches!(e, RpcError::Closed) => {
                 DeliverOutcome::NotReady(Status::Error, format!("nothing was written: {e}"))
@@ -1777,6 +1828,59 @@ impl Inner {
         }
     }
 
+    /// The package every workflow's skill must come from, while the owner's current choices let
+    /// this process run any. An unreadable choice allows none.
+    async fn workflow_package(&self) -> Result<PathBuf, &'static str> {
+        const OFF: &str = "managed Superkit is not enabled for this session";
+        let settings = &self.settings;
+        let (Some(store), Some(source)) = (&settings.workflow_store, &settings.workflow_source)
+        else {
+            return Err(OFF);
+        };
+        let enabled = superkit::enabled(store).await;
+        match source {
+            WorkflowSource::Managed(package) => {
+                (enabled == Ok(true)).then(|| package.clone()).ok_or(OFF)
+            }
+            WorkflowSource::Local(_) if enabled != Ok(false) => {
+                Err("the local Superkit copy runs workflows only while managed Superkit is off")
+            }
+            WorkflowSource::Local(config) => {
+                let config = config.borrow();
+                config
+                    .sessions
+                    .superkit_local_path
+                    .clone()
+                    .ok_or("the local Superkit copy is no longer configured")
+            }
+        }
+    }
+
+    /// The workflows OMP lists as commands and the bridge proves come from `package`.
+    async fn admitted_workflows(&self, package: &Path) -> Vec<Workflow> {
+        let (session, registered) = {
+            let st = self.lock();
+            let Some((session, _)) = st.bound.as_ref().filter(|_| st.stop.is_none()) else {
+                return Vec::new();
+            };
+            (session.clone(), st.workflows.clone())
+        };
+        let proven = self
+            .settings
+            .links
+            .inspect_workflows(
+                &self.handle,
+                &session,
+                package,
+                tokio::time::Instant::now() + Duration::from_secs(2),
+            )
+            .await;
+        proven
+            .into_iter()
+            .filter(|w| registered.contains(w))
+            .collect()
+    }
+
     async fn model_proof(&self, selection: Selection<'_>) -> Result<Proof, String> {
         let until = tokio::time::Instant::now() + RESPONSE_TIMEOUT;
         self.settings
@@ -1924,7 +2028,7 @@ impl Inner {
         selection: Option<&mut Resolution>,
         since: u64,
     ) -> Result<bool, String> {
-        let (fault, confirmed) = {
+        let confirmed = {
             let mut st = self.lock();
             let mut fault = None;
             let settled = state.idle();
@@ -1967,16 +2071,15 @@ impl Inner {
                 _ => Ok(()),
             };
             self.track_model(&mut st, changed);
-            self.publish(&mut st);
-            (fault, confirmed)
-        };
-        match fault {
-            Some(reason) => {
-                self.fault(&reason);
-                Err(reason)
+            // Publish the completed readback with its fault, never ready under the old binding.
+            if let Some(reason) = fault {
+                self.fault_locked(&mut st, &reason);
+                return Err(reason);
             }
-            None => confirmed.map(|()| true),
-        }
+            self.publish(&mut st);
+            confirmed
+        };
+        confirmed.map(|()| true)
     }
 
     fn before_model_write(
@@ -2832,31 +2935,10 @@ impl Control for Session {
     }
 
     async fn workflows(&self) -> Vec<Workflow> {
-        let inner = &self.inner;
-        let Some(package) = &inner.settings.workflow_package else {
-            return Vec::new();
-        };
-        let (session, registered) = {
-            let st = inner.lock();
-            let Some((session, _)) = st.bound.as_ref().filter(|_| st.stop.is_none()) else {
-                return Vec::new();
-            };
-            (session.clone(), st.workflows.clone())
-        };
-        let proven = inner
-            .settings
-            .links
-            .inspect_workflows(
-                &inner.handle,
-                &session,
-                package,
-                tokio::time::Instant::now() + Duration::from_secs(2),
-            )
-            .await;
-        proven
-            .into_iter()
-            .filter(|w| registered.contains(w))
-            .collect()
+        match self.inner.workflow_package().await {
+            Ok(package) => self.inner.admitted_workflows(&package).await,
+            Err(_) => Vec::new(),
+        }
     }
 
     async fn deliver_workflow(&self, delivery: Delivery, workflow: Workflow) -> DeliverOutcome {
@@ -2864,18 +2946,18 @@ impl Control for Session {
             Ok(b) => b,
             Err(reason) => return DeliverOutcome::NotReady(self.snapshot().status, reason),
         };
-        let enabled = match &self.inner.settings.workflow_store {
-            Some(store) => superkit::enabled(store).await == Ok(true),
-            None => false,
+        let package = match self.inner.workflow_package().await {
+            Ok(package) => package,
+            Err(why) => return DeliverOutcome::Refused(why.into()),
         };
-        if !enabled {
-            return DeliverOutcome::Refused(
-                "managed Superkit is not enabled for this session".into(),
-            );
-        }
-        if !self.workflows().await.contains(&workflow) {
+        if !self
+            .inner
+            .admitted_workflows(&package)
+            .await
+            .contains(&workflow)
+        {
             return DeliverOutcome::Refused(format!(
-                "the session does not currently admit managed {}",
+                "the session does not currently admit {}",
                 workflow.name()
             ));
         }
@@ -3846,6 +3928,98 @@ mod tests {
         std::fs::remove_file(fake.file()).unwrap();
         session.inner.on_frame(failed).await;
         fake.wait_for(&session, |s| s.status == Status::Error).await;
+    }
+
+    /// Change the live state after delivery checks pass but before the RPC can write.
+    #[tokio::test]
+    async fn a_steer_waiting_for_the_writer_uses_the_state_at_write_time() {
+        let cases = [
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+            (true, true, true),
+            (false, false, false),
+            (false, true, false),
+            (false, false, true),
+            (false, true, true),
+        ];
+        for &(ended, paused, switched) in cases.iter().chain(cases.iter().rev()) {
+            let fake = Fake::start();
+            let session = started(&fake).await;
+            let inner = &session.inner;
+            let idle = inner.lock().latest.clone().unwrap();
+            fake.set(|s| s.streaming = true);
+            session.refresh().await.unwrap();
+            assert_eq!(session.snapshot().status, Status::Working);
+            let steer = Delivery {
+                expected_session: fake.session_id(),
+                text: "change course".into(),
+                timing: Timing::Working,
+                steer: true,
+                fresh: true,
+            };
+            let writer = inner.rpc.hold_writer().await;
+            let (out, ()) = tokio::join!(
+                biased;
+                session.deliver(steer),
+                async {
+                    let mut state = if ended {
+                        idle
+                    } else {
+                        inner.lock().latest.clone().unwrap()
+                    };
+                    if paused {
+                        state.goal.status = dialogs::GoalStatus::Paused;
+                    }
+                    if switched {
+                        state.session_id = "another session".into();
+                    }
+                    inner.lock().fresh = false;
+                    let since = inner.lock().log.last();
+                    assert_eq!(inner.apply(state, None, since).is_err(), switched);
+                    let snap = session.snapshot();
+                    assert!(snap.fresh);
+                    assert_eq!(snap.status == Status::Error, switched);
+                    assert_eq!(snap.session_id.is_none(), switched);
+                    assert_eq!(inner.lock().settled(), ended);
+                    drop(writer);
+                }
+            );
+            let sent = !ended && !paused && !switched;
+            assert_eq!(fake.seen("steer").len(), usize::from(sent), "{out:?}");
+            assert_eq!(matches!(out, DeliverOutcome::Delivered { .. }), sent);
+            assert_eq!(
+                out == DeliverOutcome::wrong_timing(Status::Idle),
+                ended && !paused && !switched,
+                "{out:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_steer_waiting_at_agent_end_does_not_assume_idle_before_readback() {
+        let fake = Fake::start();
+        let session = started(&fake).await;
+        fake.set(|s| s.streaming = true);
+        session.refresh().await.unwrap();
+        let writer = session.inner.rpc.hold_writer().await;
+        let (out, ()) = tokio::join!(
+            biased;
+            session.deliver(Delivery {
+                expected_session: fake.session_id(),
+                text: "change course".into(),
+                timing: Timing::Working,
+                steer: true,
+                fresh: true,
+            }),
+            async {
+                fake.set(|s| s.streaming = false);
+                session.inner.on_agent_end(&json!({"type":"agent_end", "isTerminal":true}));
+                drop(writer);
+            }
+        );
+        assert_eq!(out, DeliverOutcome::wrong_timing(Status::Unknown));
+        assert_eq!(fake.seen("steer"), Vec::<Value>::new());
     }
 
     #[tokio::test]

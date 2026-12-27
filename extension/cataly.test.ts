@@ -1,7 +1,7 @@
 // Bridge tests (DESIGN 10.4): a fake OMP extension API and a fake hub connection. Run with
 // `bun test extension/`.
 import { expect, spyOn, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bridge, type Bridge, type Deps, socketPath, type Wire } from "./cataly";
@@ -1549,7 +1549,7 @@ test("the model setter reports journaled auto and fixed mode even at one effecti
 test("a managed lane inspects the current skill registry without a model resolver or catalog", async () => {
 	const root = mkdtempSync(join(tmpdir(), "cataly-workflows-"));
 	try {
-		const pi = fakePi(), sent: unknown[] = [];
+		const pi = { ...fakePi(), getFlag: () => false }, sent: unknown[] = [];
 		const hub = laneHub(sent, {});
 		let push!: (line: string) => void;
 		bridge(pi, { env: { CATALY_LAUNCH: "lane-token", CATALY_MANAGED_SUPERKIT: "on" },
@@ -1567,6 +1567,77 @@ test("a managed lane inspects the current skill registry without a model resolve
 		expect(await inspect("s1")).toMatchObject({ managed_workflows: ["super"] });
 		ctx.skills.length = 0;
 		expect(await inspect("s1")).toMatchObject({ managed_workflows: [] });
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("with managed Superkit off, a lane proves only the Super workflows from the owner's own copy", async () => {
+	const root = mkdtempSync(join(tmpdir(), "cataly-local-workflows-"));
+	try {
+		const names = ["super", "super-plan", "super-run", "super-research", "super-graph", "superstack"];
+		const skills = await Promise.all(names.map(async name => {
+			const filePath = join(root, "own", "skills", name, "SKILL.md");
+			await Bun.write(filePath, name);
+			await Bun.write(join(root, "other", "skills", name, "SKILL.md"), name);
+			return { name, filePath };
+		}));
+		// OMP may load the folder through a link, as `omp plugin link` makes one.
+		symlinkSync(join(root, "own"), join(root, "linked"), "junction");
+		const sourceInfo = { source: "extension", path: join(root, "own", "index.ts") };
+		await Bun.write(sourceInfo.path, "own");
+		const inspect = async (managed: string | undefined, workflow_package: string, disabled?: string) => {
+			const pi = { ...fakePi(), getFlag: (flag: string) => flag === disabled }, sent: unknown[] = [], hub = laneHub(sent, {});
+			if (managed === "off") pi.inventory.push({ name: "discovery", sourceInfo });
+			pi.setActiveTools(["task", "eval"]);
+			let push!: (line: string) => void;
+			const live = bridge(pi, { env: { CATALY_LAUNCH: "lane-token", CATALY_MANAGED_SUPERKIT: managed },
+				connect: (path, onLine, close) => { push = onLine; return hub(path, onLine, close); }, uid: () => 1 });
+			const ctx = { ...laneCtx(pi, { provider: "fake", id: "primary" }, { n: 0 }), cwd: root, skills };
+			await pi.emit("session_start", {}, ctx);
+			Object.assign(live, { keywordEnabled: () => true }); // every OMP magic keyword is on
+			push(JSON.stringify({ v: 1, id: 0, item: { cmd: { n: 1, session: "s1", op: "workflows.inspect", workflow_package } } }));
+			await settle();
+			return replies(sent).pop()?.managed_workflows;
+		};
+		expect(await inspect("on", join(root, "linked"))).toEqual([...names, "orchestrate", "workflowz", "jevify"]);
+		expect(await inspect("off", join(root, "linked"))).toEqual(names.slice(0, 5));
+		expect(await inspect("off", join(root, "linked"), "super-disabled")).toEqual(names.slice(1, 5));
+		expect(await inspect("off", join(root, "linked"), "super-workflows-disabled")).toEqual(["super"]);
+		expect(await inspect("off", join(root, "other"))).toEqual([]);
+		expect(await inspect(undefined, join(root, "own"))).toBeUndefined();
+	} finally {
+		rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("local Superkit needs the selected entry and skill even with a matching extension command", async () => {
+	const root = mkdtempSync(join(tmpdir(), "cataly-workflow-origin-"));
+	try {
+		const own = join(root, "own"), other = join(root, "other");
+		const entry = join(own, "index.ts"), skill = join(own, "skills", "super", "SKILL.md");
+		const sourceInfo = { source: "extension", path: join(other, "index.ts") };
+		const alias = { source: "skill", name: "skill:super", path: skill };
+		for (const path of [entry, sourceInfo.path, skill, join(other, "skills", "super", "SKILL.md")]) await Bun.write(path, "super");
+		const pi = { ...fakePi(), getFlag: () => false, getCommands: () => [
+			{ source: "extension", name: "super", description: "Enable SUPER mode" }, alias,
+		] };
+		pi.inventory.push({ name: "discovery", sourceInfo });
+		const sent: unknown[] = [], hub = laneHub(sent, {});
+		let push!: (line: string) => void;
+		bridge(pi, { env: { CATALY_LAUNCH: "lane-token", CATALY_MANAGED_SUPERKIT: "off" },
+			connect: (path, onLine, close) => { push = onLine; return hub(path, onLine, close); }, uid: () => 1 });
+		await pi.emit("session_start", {}, laneCtx(pi, { provider: "fake", id: "primary" }, { n: 0 }));
+		const inspect = async () => {
+			push(JSON.stringify({ v: 1, id: 0, item: { cmd: { n: 1, session: "s1", op: "workflows.inspect", workflow_package: own } } }));
+			await settle();
+			return replies(sent).pop()?.managed_workflows;
+		};
+		expect(await inspect()).toEqual([]);
+		sourceInfo.path = entry;
+		expect(await inspect()).toEqual(["super"]);
+		alias.path = join(other, "skills", "super", "SKILL.md");
+		expect(await inspect()).toEqual([]);
 	} finally {
 		rmSync(root, { recursive: true, force: true });
 	}
