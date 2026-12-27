@@ -8,9 +8,7 @@ use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use cigar_windows_ipc::{
-    PrivateStorageDirectory, create_owner_only_credential_file, open_owner_only_credential_file,
-};
+use cigar_windows_ipc::{PrivateStorageDirectory, open_owner_only_credential_file};
 use winsafe::{HFILE, co};
 
 pub(super) const PLAN_MAX: u64 = 32_000;
@@ -69,22 +67,34 @@ fn exhausted_stem(plan: &str) -> Option<&str> {
 
 fn verify_retired(path: &Path, plan: &str) -> Result<(), String> {
     let directory = PrivateStorageDirectory::open(path, false).map_err(|e| e.to_string())?;
-    let marker = directory.path().join("uninstalling");
-    if fs::symlink_metadata(&marker).is_err_and(|e| e.kind() == ErrorKind::NotFound)
-        && let Some(stem) = exhausted_stem(plan)
-        && new_token(directory.path(), stem)? == plan
-        && fs::read_dir(directory.path())
-            .map_err(|e| e.to_string())?
-            .next()
-            .is_none()
-    {
-        // Killed after deleting the marker, before removing the directory. Restore
-        // only the original empty directory's marker while its identity is pinned.
-        return create_owner_only_credential_file(&marker)
-            .and_then(|mut file| file.write_all(plan.as_bytes()))
+    if let Some(stem) = exhausted_stem(plan) {
+        // The helper can die between the last two deletes, and a later recovery
+        // can itself be interrupted. Only finish a prefix of this exact token on
+        // the same pinned, otherwise empty directory. Never replace a file.
+        if new_token(directory.path(), stem)? != plan {
+            return Err("The retired program directory was replaced.".into());
+        }
+        for entry in fs::read_dir(directory.path()).map_err(|e| e.to_string())? {
+            if entry.map_err(|e| e.to_string())?.file_name() != "uninstalling" {
+                return Err("Unexpected file in the retired program directory.".into());
+            }
+        }
+        let (mut file, _, _) = directory
+            .open_or_create_file("uninstalling")
+            .map_err(|e| e.to_string())?;
+        let mut prefix = String::new();
+        (&mut file)
+            .take(plan.len() as u64 + 1)
+            .read_to_string(&mut prefix)
+            .map_err(|e| e.to_string())?;
+        let remaining = plan
+            .strip_prefix(&prefix)
+            .ok_or("The retired program folder does not match its receipt.")?;
+        return file
+            .write_all(remaining.as_bytes())
             .map_err(|e| e.to_string());
     }
-    let marker = read_receipt(&marker, 256)?;
+    let marker = read_receipt(&directory.path().join("uninstalling"), 256)?;
     if plan.split('|').next() != Some(marker.as_str()) {
         return Err("The retired program folder does not match its receipt.".into());
     }

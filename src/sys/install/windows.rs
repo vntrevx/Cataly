@@ -1226,23 +1226,57 @@ mod tests {
 
     #[test]
     fn cleanup_resumes_after_deleting_the_last_marker_before_the_directory() {
-        let dir = scratch("retired-last-marker");
+        // A second interruption can leave just a prefix of the restored marker.
+        for (label, written) in [
+            ("retired-last-marker", None),
+            ("retired-empty-marker", Some(0)),
+            ("retired-partial-marker", Some(1)),
+        ] {
+            let dir = scratch(label);
+            let root = dir.join("Cataly");
+            let (token, retired) = moved_with_only_marker(&root);
+            let marker = retired.join("uninstalling");
+            if let Some(written) = written {
+                write_atomic(&marker, &token.as_bytes()[..written]).unwrap();
+            } else {
+                fs::remove_file(&marker).unwrap();
+            }
+            ensure_private_dir(&root).unwrap();
+            write_atomic(&root.join("current"), b"replacement").unwrap();
+
+            let (plan, moved) = retire::pending(&root).unwrap().unwrap();
+            assert!(moved);
+            assert_eq!(plan, token);
+            assert_eq!(fs::read(&marker).unwrap(), token.as_bytes());
+            let status = retire::command(&root, &plan, true, false)
+                .unwrap()
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(!retired.exists() && !root.with_added_extension("uninstalling").exists());
+            assert_eq!(fs::read(root.join("current")).unwrap(), b"replacement");
+        }
+    }
+
+    #[test]
+    fn cleanup_refuses_a_wrong_final_marker_or_a_partial_marker_with_other_entries() {
+        let dir = scratch("retired-marker-conflict");
         let root = dir.join("Cataly");
         let (token, retired) = moved_with_only_marker(&root);
-        fs::remove_file(retired.join("uninstalling")).unwrap();
-        ensure_private_dir(&root).unwrap();
-        write_atomic(&root.join("current"), b"replacement").unwrap();
+        let marker = retired.join("uninstalling");
+        let ticket = root.with_added_extension("uninstalling");
+        let refused = |bytes: &[u8]| {
+            write_atomic(&marker, bytes).unwrap();
+            assert!(retire::pending(&root).is_err());
+            assert_eq!(fs::read(&marker).unwrap(), bytes);
+            assert_eq!(fs::read(&ticket).unwrap(), token.as_bytes());
+        };
+        refused(if token.starts_with('1') { b"2" } else { b"1" });
 
-        let (plan, moved) = retire::pending(&root).unwrap().unwrap();
-        assert!(moved);
-        assert_eq!(plan, token);
-        let status = retire::command(&root, &plan, true, false)
-            .unwrap()
-            .status()
-            .unwrap();
-        assert!(status.success());
-        assert!(!retired.exists() && !root.with_added_extension("uninstalling").exists());
-        assert_eq!(fs::read(root.join("current")).unwrap(), b"replacement");
+        let late = retired.join("notes.txt");
+        write_atomic(&late, b"keep").unwrap();
+        refused(&token.as_bytes()[..token.len() - 1]);
+        assert_eq!(fs::read(late).unwrap(), b"keep");
     }
 
     #[test]
