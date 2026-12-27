@@ -1199,18 +1199,21 @@ impl Link {
             .await
     }
 
-    /// Only positive receipts count. Older workers understand only the scalar proof search;
-    /// never fall back to it on a failed or ambiguous batch reply.
+    /// Older scalar and batch searches can find mentions, but cannot prove late receipts.
     pub(crate) async fn find_markers(
         &self,
         path: &str,
         markers: &[String],
+        receipts: bool,
     ) -> Result<HashSet<String>, String> {
         if !markers.iter().all(|m| super::delivery_marker(m)) {
             return Err("invalid delivery marker".into());
         }
         let mut found = HashSet::new();
         if !self.hello.find_markers {
+            if receipts {
+                return Err("the worker cannot verify delivery receipts".into());
+            }
             for marker in markers {
                 let reply = self.find(path, marker).await?;
                 if reply.get("found").and_then(Value::as_str) == Some("yes") {
@@ -1220,10 +1223,16 @@ impl Link {
             return Ok(found);
         }
         for batch in markers.chunks(super::FIND_MAX) {
-            let mut reply = self
-                .find_in_session(json!({ "path": path, "markers": batch }))
-                .await?;
-            let Some(Value::Array(values)) = reply.get_mut("present").map(Value::take) else {
+            let (field, params) = if receipts {
+                (
+                    "receipts",
+                    json!({ "path": path, "markers": batch, "receipts": true }),
+                )
+            } else {
+                ("present", json!({ "path": path, "markers": batch }))
+            };
+            let mut reply = self.find_in_session(params).await?;
+            let Some(Value::Array(values)) = reply.get_mut(field).map(Value::take) else {
                 return Err("invalid worker marker answer".into());
             };
             if values.is_empty() {
@@ -3455,15 +3464,60 @@ pub(crate) mod tests {
             std::fs::write(root.join("s.jsonl"), format!("{user}\n{echo}\n{{")).unwrap();
             let before = link.client.next.load(Ordering::Relaxed);
             assert_eq!(
-                link.find_markers("s.jsonl", &markers).await.unwrap(),
+                link.find_markers("s.jsonl", &markers, false).await.unwrap(),
                 HashSet::from([markers[0].clone()])
             );
             let calls = link.client.next.load(Ordering::Relaxed) - before;
             assert_eq!(calls, if find_markers { 1 } else { 2 });
-            assert!(link.find_markers("../s.jsonl", &markers).await.is_err());
+            assert!(
+                link.find_markers("../s.jsonl", &markers, false)
+                    .await
+                    .is_err()
+            );
+            let batch = crate::host::inbox::batch_text(
+                "aaaaaaaaaaaaaaaa",
+                &[("owner", 0, &format!("previously: {}", markers[0]))],
+            );
+            let entry = json!({"type":"message","message":{"role":"user","content":batch}});
+            std::fs::write(root.join("s.jsonl"), format!("{entry}\n")).unwrap();
+            let proof = link.find_markers("s.jsonl", &markers, true).await;
+            if find_markers {
+                assert_eq!(proof.unwrap(), HashSet::from([markers[1].clone()]));
+            } else {
+                assert!(proof.is_err());
+            }
             link.mux.close();
             assert_eq!(serving.await.unwrap(), crate::cli::exit::OK);
         }
+    }
+
+    #[tokio::test]
+    async fn an_old_batch_reply_is_not_a_late_receipt() {
+        use tokio::io::AsyncBufReadExt as _;
+
+        let (mut link, worker) = unanswered();
+        Arc::get_mut(&mut link).unwrap().hello.find_markers = true;
+        let (read, write) = tokio::io::split(worker);
+        let (_mux, peer, _accepted) = Mux::start(read, write, Timing::STANDARD);
+        let markers = ["[cataly:0123456789abcdef]".to_string()];
+        let mut peer = BufReader::new(peer);
+        let answer = async {
+            let mut frame = String::new();
+            tokio::time::timeout(STATUS, peer.read_line(&mut frame))
+                .await
+                .unwrap()
+                .unwrap();
+            let request: Value = serde_json::from_str(&frame).unwrap();
+            let reply = json!({"id":request["id"],"v":request["v"],"ok":{"present":markers}});
+            peer.get_mut()
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        };
+        let call = link.find_markers("s.jsonl", &markers, true);
+        let (proof, ()) = tokio::join!(call, answer);
+        assert_eq!(proof.unwrap_err(), "invalid worker marker answer");
+        link.mux.close();
     }
 
     #[tokio::test(start_paused = true)]

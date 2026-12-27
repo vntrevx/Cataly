@@ -1781,8 +1781,13 @@ fn transcript(worker: &Worker, name: &str, mut params: Value) -> Result<Value, S
             if !markers.iter().all(|m| super::delivery_marker(m)) {
                 return Err("invalid delivery marker".into());
             }
-            let present = present_markers(&path, &markers).map_err(|e| e.to_string())?;
-            return Ok(json!({ "present": present }));
+            let receipts = params.get("receipts").and_then(Value::as_bool) == Some(true);
+            let present = present_markers(&path, &markers, receipts).map_err(|e| e.to_string())?;
+            return Ok(if receipts {
+                json!({ "receipts": present })
+            } else {
+                json!({ "present": present })
+            });
         }
         let (found, reason) = match find_marker(&path, text("marker")).map_err(|e| e.to_string())? {
             Found::Yes => ("yes", None),

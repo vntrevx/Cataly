@@ -3,12 +3,16 @@
 //! on the read pool.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 
 use super::Reads;
 use crate::host::continuation::Continuation;
-use crate::host::inbox::{LEAD, WATCH_SENDER, batch_workflow, prompt_digest, sender_workflow};
+use crate::host::inbox::{
+    HUB_SENDER, LEAD, WATCH_SENDER, automatic_notice, batch_workflow, prompt_digest,
+    sender_workflow,
+};
 
 pub(crate) mod anchor;
 pub(crate) mod episode;
@@ -310,9 +314,10 @@ pub(crate) enum HostWrite {
         id: String,
         reason: String,
     },
-    /// Records positive transcript evidence only if the batch is still in doubt.
+    /// Records positive transcript evidence for this mailbox's batches still in doubt.
     ConfirmDoubted {
-        id: String,
+        target: String,
+        ids: Vec<String>,
     },
     /// An unsent notice bound to a conversation that has since been replaced.
     RetirePending {
@@ -345,6 +350,8 @@ pub(crate) enum HostWrite {
 pub(crate) enum HostDone {
     Done,
     Admitted(Admitted),
+    /// The new row was admitted, but an earlier part of its proposed batch was retired.
+    Queued(i64),
     /// Rows changed.
     Rows(usize),
 }
@@ -441,8 +448,11 @@ pub(super) fn write(
             refused,
         } => settle_steer(tx, target, request_id, session, fence, *refused),
         HostWrite::Send { delivery, inbox } => {
-            send(tx, delivery, inbox, now)?;
-            Ok(HostDone::Done)
+            if send(tx, delivery, inbox, now)? {
+                Ok(HostDone::Done)
+            } else {
+                Ok(HostDone::Rows(0))
+            }
         }
         HostWrite::AdmitSend {
             admit: a,
@@ -453,14 +463,19 @@ pub(super) fn write(
             // slot could retire a row already selected for this very delivery.
             let admitted = insert(tx, a, now)?;
             if let Admitted::Stored(id) = admitted {
-                send(tx, delivery, inbox, now)?;
+                if !send(tx, delivery, inbox, now)? {
+                    trim_admitted(tx, a, id, now)?;
+                    return Ok(HostDone::Queued(id));
+                }
                 send_rows(tx, delivery, &[id], now)?;
             }
             Ok(HostDone::Admitted(admitted))
         }
-        HostWrite::Resolve { id, state, detail } => resolve(tx, id, state, detail.as_deref(), now),
+        HostWrite::Resolve { id, state, detail } => {
+            resolve(tx, Resolution::One(id), state, detail.as_deref(), now)
+        }
         HostWrite::DeferWake { id, reason } => defer_wake(tx, id, reason, now),
-        HostWrite::ConfirmDoubted { id } => confirm_doubted(tx, id, now),
+        HostWrite::ConfirmDoubted { target, ids } => confirm_doubted(tx, target, ids, now),
         HostWrite::RetirePending { target, id } => tx
             .execute(
                 "UPDATE inbox SET state = 'failed', updated_ms = ?3 \
@@ -542,23 +557,72 @@ fn defer_wake(
     Ok(HostDone::Rows(rows))
 }
 
-fn confirm_doubted(tx: &Transaction<'_>, id: &str, now: i64) -> rusqlite::Result<HostDone> {
-    let doubted: bool = tx.query_row(
-        "SELECT EXISTS (SELECT 1 FROM deliveries WHERE id = ?1 AND target IN (?2, ?3 || ?2) \
-         AND state = 'in_doubt' AND EXISTS (SELECT 1 FROM inbox WHERE delivery_id = ?1 AND state = 'in_doubt'))",
-        params![id, LEAD, RESET_TARGET_PREFIX],
-        |row| row.get(0),
+fn confirm_doubted(
+    tx: &Transaction<'_>,
+    target: &str,
+    ids: &[String],
+    now: i64,
+) -> rusqlite::Result<HostDone> {
+    let [target, workflow, reset] = mailbox(target);
+    let ids = serde_json::to_string(ids)
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    // inbox is indexed by open mailbox, not delivery_id. Gather the still-doubted row
+    // keys once, then settle only those rows, even in a batch with a retired entry.
+    let (deliveries, inbox): (String, String) = tx.query_row(
+        "SELECT json_group_array(DISTINCT d.id), json_group_array(i.id) \
+         FROM inbox i CROSS JOIN deliveries d ON d.id = i.delivery_id \
+         WHERE i.target IN (?1, ?2 || ?1, ?3 || ?1) \
+         AND i.state IN ('pending', 'sent', 'in_doubt') AND i.state = 'in_doubt' \
+         AND i.delivery_id IN (SELECT value FROM json_each(?4)) \
+         AND d.target IN (?1, ?2 || ?1, ?3 || ?1) AND d.state = 'in_doubt'",
+        params![target, workflow, reset, ids],
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    if !doubted {
-        return Ok(HostDone::Rows(0));
-    }
-    resolve(
+    let done = resolve(
         tx,
-        id,
+        Resolution::Doubted {
+            deliveries: &deliveries,
+            inbox: &inbox,
+        },
         "delivered",
         Some("its entry was found in the session file"),
         now,
-    )
+    )?;
+    if done == HostDone::Rows(0) {
+        return Ok(done);
+    }
+    // A warning already sent has its own outcome. Retire only unbound lead notices.
+    tx.execute(
+        "UPDATE inbox SET state = 'failed', updated_ms = ?1 \
+         WHERE target = ?2 AND sender = ?3 AND owner = 0 AND delivery_id IS NULL \
+         AND state IN ('pending', 'sent', 'in_doubt') AND state IS 'pending' \
+         AND identity IN (SELECT ?4 || value FROM json_each(?5))",
+        params![now, LEAD, HUB_SENDER, IN_DOUBT_PREFIX, deliveries],
+    )?;
+    if target == LEAD && !needs_doubt_notice(tx)? {
+        tx.execute(
+            &format!("{RETIRE_LATEST} AND sender = ?4 AND delivery_id IS NULL"),
+            params![LEAD, IN_DOUBT_NOTICE, now, HUB_SENDER],
+        )?;
+    }
+    Ok(done)
+}
+
+/// The preview is bounded; an owner message beyond it still needs the alarm.
+fn needs_doubt_notice(tx: &Transaction<'_>) -> rusqlite::Result<bool> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT sender, owner, identity FROM inbox WHERE target IN (?1, ?2 || ?1, ?3 || ?1) \
+         AND state IN ('pending', 'sent', 'in_doubt') AND state IS 'in_doubt'",
+    )?;
+    let mut rows = stmt.query(mailbox(LEAD))?;
+    while let Some(row) = rows.next()? {
+        let sender = row.get_ref(0)?.as_str()?;
+        let identity = row.get_ref(2)?.as_str_or_null()?;
+        if !automatic_notice(sender, row.get(1)?, identity) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn steer_receipt(
@@ -610,7 +674,18 @@ fn settle_steer(
     Ok(HostDone::Done)
 }
 
-fn send(tx: &Transaction<'_>, d: &DeliveryRow, inbox: &[i64], now: i64) -> rusqlite::Result<()> {
+fn send(tx: &Transaction<'_>, d: &DeliveryRow, inbox: &[i64], now: i64) -> rusqlite::Result<bool> {
+    // A recovery or a newer notice can retire part of a selected envelope. Claim
+    // all of it or none; never tell OMP about a row the writer no longer owns.
+    if !inbox.is_empty() {
+        let mut pending =
+            tx.prepare_cached("SELECT 1 FROM inbox WHERE id = ?1 AND state = 'pending'")?;
+        for id in inbox {
+            if !pending.exists([id])? {
+                return Ok(false);
+            }
+        }
+    }
     // Only the batch builder knows the continuation identity; never infer it from prompt text.
     let target = batch_workflow(&d.text).map(|_| format!("{WORKFLOW_TARGET_PREFIX}{}", d.target));
     tx.execute(
@@ -630,7 +705,8 @@ fn send(tx: &Transaction<'_>, d: &DeliveryRow, inbox: &[i64], now: i64) -> rusql
             d.sent_ms
         ],
     )?;
-    send_rows(tx, d, inbox, now)
+    send_rows(tx, d, inbox, now)?;
+    Ok(true)
 }
 
 /// Moves rows to `sent` under `d`, binds their receipts to its session, and trims that session's
@@ -749,18 +825,23 @@ fn trim_pending(
 
 pub(super) fn admit(tx: &Transaction<'_>, a: &Admit, now: i64) -> rusqlite::Result<Admitted> {
     let admitted = insert(tx, a, now)?;
-    if let Admitted::Stored(id) = admitted
-        && !a.owner
-        && !a
-            .identity
+    if let Admitted::Stored(id) = admitted {
+        trim_admitted(tx, a, id, now)?;
+    }
+    Ok(admitted)
+}
+
+fn trim_admitted(tx: &Transaction<'_>, a: &Admit, id: i64, now: i64) -> rusqlite::Result<()> {
+    if a.owner
+        || a.identity
             .as_deref()
             .is_some_and(|i| i.starts_with(HANDOFF_PREFIX))
     {
-        // A new watch can itself overflow; it must not displace a promised wake.
-        let keep = (a.target != LEAD || a.sender != WATCH_SENDER).then_some(id);
-        trim_pending(tx, &a.target, keep, now)?;
+        return Ok(());
     }
-    Ok(admitted)
+    // A new watch can itself overflow; it must not displace a promised wake.
+    let keep = (a.target != LEAD || a.sender != WATCH_SENDER).then_some(id);
+    trim_pending(tx, &a.target, keep, now)
 }
 
 fn insert(tx: &Transaction<'_>, a: &Admit, now: i64) -> rusqlite::Result<Admitted> {
@@ -817,6 +898,18 @@ fn insert(tx: &Transaction<'_>, a: &Admit, now: i64) -> rusqlite::Result<Admitte
             tx.prepare_cached(RETIRE_LATEST)?
                 .execute(params![target, identity, now])?;
         } else {
+            // The relay may have observed uncertainty just before recovery committed.
+            if target == LEAD
+                && a.sender == HUB_SENDER
+                && let Some(id) = identity.strip_prefix(IN_DOUBT_PREFIX)
+                && tx
+                    .prepare_cached(
+                        "SELECT 1 FROM deliveries WHERE id = ?1 AND state = 'delivered'",
+                    )?
+                    .exists([id])?
+            {
+                return Ok(Admitted::Seen);
+            }
             let seen: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM once_ids WHERE target = ?1 AND identity = ?2 AND at_ms >= ?3) \
                  OR EXISTS (SELECT 1 FROM inbox WHERE target = ?1 AND identity = ?2 \
@@ -846,19 +939,31 @@ fn insert(tx: &Transaction<'_>, a: &Admit, now: i64) -> rusqlite::Result<Admitte
     Ok(Admitted::Stored(id))
 }
 
+#[derive(Clone, Copy)]
+enum Resolution<'a> {
+    One(&'a str),
+    Doubted { deliveries: &'a str, inbox: &'a str },
+}
+
 fn resolve(
     tx: &Transaction<'_>,
-    id: &str,
+    selection: Resolution<'_>,
     state: &str,
     detail: Option<&str>,
     now: i64,
 ) -> rusqlite::Result<HostDone> {
+    const BY_IDS: &str = "id IN (SELECT value FROM json_each(?1))";
+    let (delivery_filter, deliveries, filter, key) = match selection {
+        Resolution::One(id) => ("id = ?1", id, "delivery_id = ?1", id),
+        Resolution::Doubted { deliveries, inbox } => (BY_IDS, deliveries, BY_IDS, inbox),
+    };
     let confirmed = (state == "delivered").then_some(now);
-    let rows = tx.execute(
-        "UPDATE deliveries SET state = ?2, detail = COALESCE(?3, detail), \
-         confirmed_ms = COALESCE(?4, confirmed_ms) WHERE id = ?1",
-        params![id, state, detail, confirmed],
-    )?;
+    let rows = tx
+        .prepare_cached(&format!(
+            "UPDATE deliveries SET state = ?2, detail = COALESCE(?3, detail), \
+             confirmed_ms = COALESCE(?4, confirmed_ms) WHERE {delivery_filter}"
+        ))?
+        .execute(params![deliveries, state, detail, confirmed])?;
     let inbox_state = match state {
         "delivered" => Some("delivered"),
         "in_doubt" | "misdelivered" => Some("in_doubt"),
@@ -867,25 +972,22 @@ fn resolve(
         _ => None,
     };
     if let Some(to) = inbox_state {
-        let keep_link = to != "pending";
-        tx.execute(
-            &format!(
-                "UPDATE inbox SET state = ?2, updated_ms = ?3{} WHERE delivery_id = ?1",
-                if keep_link {
-                    ""
-                } else {
-                    ", delivery_id = NULL"
-                }
-            ),
-            params![id, to, now],
-        )?;
+        let clear = if to == "pending" {
+            ", delivery_id = NULL"
+        } else {
+            ""
+        };
+        tx.prepare_cached(&format!(
+            "UPDATE inbox SET state = ?2, updated_ms = ?3{clear} WHERE {filter}"
+        ))?
+        .execute(params![key, to, now])?;
     }
     if state == "delivered" {
-        tx.execute(
+        tx.prepare_cached(&format!(
             "INSERT OR REPLACE INTO once_ids (target, identity, at_ms) \
-             SELECT target, identity, ?2 FROM inbox WHERE identity IS NOT NULL AND delivery_id = ?1",
-            params![id, now],
-        )?;
+             SELECT target, identity, ?2 FROM inbox WHERE identity IS NOT NULL AND {filter}"
+        ))?
+        .execute(params![key, now])?;
     }
     Ok(HostDone::Rows(rows))
 }
@@ -1197,11 +1299,17 @@ impl Reads {
     }
 
     /// Where one delivery stands, `None` for an unknown ID.
-    pub(crate) fn delivery_state(&self, id: &str) -> rusqlite::Result<Option<String>> {
+    pub(crate) fn delivery_state(
+        &self,
+        target: &str,
+        id: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        let [target, workflow, reset] = mailbox(target);
         self.0
-            .query_row("SELECT state FROM deliveries WHERE id = ?1", [id], |r| {
-                r.get(0)
-            })
+            .prepare_cached(
+                "SELECT state FROM deliveries WHERE id = ?1 AND target IN (?2, ?3 || ?2, ?4 || ?2)",
+            )?
+            .query_row([id, target, workflow, reset], |r| r.get(0))
             .optional()
     }
 
@@ -1373,11 +1481,29 @@ impl Reads {
             .collect()
     }
 
+    /// Group the batch markers by the original transcript, without loading prompt text.
+    pub(crate) fn doubted_deliveries(
+        &self,
+        target: &str,
+    ) -> rusqlite::Result<BTreeMap<String, Vec<String>>> {
+        let mut stmt = self.0.prepare_cached(
+            "SELECT session_file, id FROM deliveries WHERE target IN (?1, ?2 || ?1, ?3 || ?1) \
+             AND state IN ('sent', 'in_doubt') AND state = 'in_doubt'",
+        )?;
+        let mut rows = stmt.query(mailbox(target))?;
+        let mut files = BTreeMap::<String, Vec<String>>::new();
+        while let Some(row) = rows.next()? {
+            files.entry(row.get(0)?).or_default().push(row.get(1)?);
+        }
+        Ok(files)
+    }
+
     /// Where the target's notices under `identity` stand. Only a pending notice's text is read.
     pub(crate) fn notice_state(
         &self,
         target: &str,
         identity: &str,
+        refresh_only: bool,
     ) -> rusqlite::Result<NoticeState> {
         let mut stmt = self.0.prepare(
             "SELECT i.state, i.urgent, CASE WHEN i.state = 'pending' THEN i.text END, d.sent_ms \
@@ -1402,6 +1528,9 @@ impl Reads {
                 "sent" => state.sent = true,
                 _ => doubted_ms = doubted_ms.max(written),
             }
+        }
+        if refresh_only {
+            return Ok(state);
         }
         if let Some(at) = doubted_ms {
             state.doubted = !self.0.query_row(
@@ -1524,6 +1653,155 @@ mod tests {
     }
 
     #[test]
+    fn late_proof_settles_only_doubted_mailbox_rows() -> Result<(), crate::store::StoreError> {
+        let dir = crate::sys::fs::tests::scratch("late-proof");
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        crate::store::schema::migrate(&mut db, &dir.join("backup"))?;
+        let mut reads = Reads(db);
+        reads.0.execute_batch(
+            "INSERT INTO deliveries (id, target, handle, session_id, session_file, kind, text,
+                                     state, created_ms, sent_ms) VALUES
+             ('a', 'workflow:w', 'h', 's', '/f', 'wake', 'a', 'in_doubt', 1, 1),
+             ('b', 'reset:w', 'h', 's', '/f', 'wake', 'b', 'in_doubt', 1, 1),
+             ('c', 'w', 'h', 's', '/f', 'wake', 'c', 'in_doubt', 1, 1),
+             ('d', 'lead', 'h', 's', '/f', 'wake', 'd', 'in_doubt', 1, 1);
+             INSERT INTO inbox (target, sender, text, urgent, owner, identity, state,
+                                delivery_id, created_ms, updated_ms)
+             SELECT target, 'hub', text, 1, 0, id, state, id, 1, 1 FROM deliveries;
+             INSERT INTO inbox (id, target, sender, text, urgent, owner, identity, state,
+                                delivery_id, created_ms, updated_ms) VALUES
+             (5, 'w', 'hub', 'old', 1, 0, 'old', 'failed', 'a', 1, 1),
+             (6, 'lead', 'cataly', 'a', 1, 0, 'in-doubt:a', 'pending', NULL, 2, 2),
+             (7, 'lead', 'cataly', 'c', 1, 0, 'in-doubt:c', 'pending', NULL, 2, 2),
+             (8, 'lead', 'cataly', 'b', 1, 0, 'in-doubt:b', 'in_doubt', 'd', 2, 2);",
+        )?;
+        let mut files = reads.doubted_deliveries("w")?;
+        let mut ids = files.remove("/f").unwrap();
+        ids.sort();
+        assert_eq!(ids, ["a", "b", "c"]);
+        ids.push("d".into());
+        let tx = reads.0.transaction()?;
+        resolve(&tx, Resolution::One("c"), "misdelivered", None, 3)?;
+        let proof = HostWrite::ConfirmDoubted {
+            target: "w".into(),
+            ids,
+        };
+        assert_eq!(write(&tx, &proof, 4)?, HostDone::Rows(2));
+        assert_eq!(write(&tx, &proof, 5)?, HostDone::Rows(0));
+        let delayed = Admit {
+            target: LEAD.into(),
+            request_id: None,
+            digest: "notice".into(),
+            sender: HUB_SENDER.into(),
+            text: "already confirmed".into(),
+            urgent: true,
+            owner: false,
+            identity: Some("in-doubt:a".into()),
+        };
+        assert_eq!(super::admit(&tx, &delayed, 6)?, Admitted::Seen);
+        tx.commit()?;
+        assert_eq!(reads.delivery("c")?.unwrap().state, "misdelivered");
+        assert_eq!(reads.delivery("d")?.unwrap().state, "in_doubt");
+        let remembered = reads
+            .0
+            .prepare("SELECT target, identity FROM once_ids ORDER BY identity")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<(String, String)>>>()?;
+        assert_eq!(
+            remembered,
+            [
+                ("workflow:w".into(), "a".into()),
+                ("reset:w".into(), "b".into())
+            ]
+        );
+        assert_eq!(reads.inbox_row(5)?.unwrap().state, "failed");
+        assert_eq!(reads.inbox_row(6)?.unwrap().state, "failed");
+        assert_eq!(reads.inbox_row(7)?.unwrap().state, "pending");
+        assert_eq!(reads.inbox_row(8)?.unwrap().state, "in_doubt");
+        Ok(())
+    }
+
+    #[test]
+    fn a_retired_warning_cannot_leave_in_a_prepared_batch() -> rusqlite::Result<()> {
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        crate::store::schema::migrate(&mut db, std::path::Path::new("")).unwrap();
+        let mut reads = Reads(db);
+        let tx = reads.0.transaction()?;
+        tx.execute_batch(
+            "INSERT INTO inbox (id, target, sender, text, urgent, owner, identity, state,
+                                created_ms, updated_ms) VALUES
+             (1, 'lead', 'owner', 'first', 1, 1, NULL, 'pending', 1, 1),
+             (2, 'lead', 'cataly', 'old', 1, 0, 'in-doubt:a', 'failed', 1, 2);",
+        )?;
+        let HostWrite::Admit(admit) = admit(LEAD, Some("next"), "message 2", None) else {
+            unreachable!()
+        };
+        let delivery = DeliveryRow {
+            id: "b2".into(),
+            target: LEAD.into(),
+            handle: "h".into(),
+            session_id: "s".into(),
+            session_file: "/f".into(),
+            kind: "wake".into(),
+            text: batch_text("b2", &[("owner", 1, "first"), (HUB_SENDER, 1, "old")]),
+            state: "sent".into(),
+            resent: false,
+            created_ms: 3,
+            sent_ms: 3,
+            detail: None,
+        };
+        let stale = HostWrite::Send {
+            delivery: delivery.clone(),
+            inbox: vec![1, 2],
+        };
+        assert_eq!(write(&tx, &stale, 3)?, HostDone::Rows(0));
+        let with_owner = HostWrite::AdmitSend {
+            admit,
+            delivery,
+            inbox: vec![1, 2],
+        };
+        assert_eq!(write(&tx, &with_owner, 4)?, HostDone::Queued(3));
+        tx.commit()?;
+        assert!(reads.delivery("b2")?.is_none());
+        let pending = reads.inbox_pending(LEAD)?;
+        let texts: Vec<_> = pending.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(texts, ["first", "message 2"]);
+        Ok(())
+    }
+
+    #[test]
+    fn last_late_proof_retires_the_lead_warning() -> Result<(), crate::store::StoreError> {
+        let dir = crate::sys::fs::tests::scratch("late-warning");
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        crate::store::schema::migrate(&mut db, &dir.join("backup"))?;
+        let mut reads = Reads(db);
+        reads.0.execute_batch(
+            "INSERT INTO deliveries (id, target, handle, session_id, session_file, kind, text,
+                                     state, created_ms, sent_ms) VALUES
+             ('a', 'lead', 'h', 's', '/f', 'wake', 'a', 'in_doubt', 1, 1),
+             ('b', 'reset:lead', 'h', 's', '/f', 'wake', 'b', 'in_doubt', 1, 1);
+             INSERT INTO inbox (id, target, sender, text, urgent, owner, identity, state,
+                                delivery_id, created_ms, updated_ms) VALUES
+             (1, 'lead', 'owner', 'a', 1, 1, NULL, 'in_doubt', 'a', 1, 1),
+             (2, 'reset:lead', 'hub', 'b', 1, 0, 'reset', 'in_doubt', 'b', 1, 1),
+             (3, 'lead', 'cataly', 'old', 1, 0, 'in-doubt:x', 'in_doubt', 'x', 1, 1),
+             (4, 'lead', 'cataly', 'alarm', 1, 0, 'latest:in-doubt', 'pending', NULL, 2, 2);",
+        )?;
+        for (id, warning) in [("a", "pending"), ("b", "failed")] {
+            let tx = reads.0.transaction()?;
+            let proof = HostWrite::ConfirmDoubted {
+                target: LEAD.into(),
+                ids: vec![id.into()],
+            };
+            assert_eq!(write(&tx, &proof, 3)?, HostDone::Rows(1));
+            tx.commit()?;
+            assert_eq!(reads.inbox_row(4)?.unwrap().state, warning);
+            assert_eq!(reads.inbox_row(3)?.unwrap().state, "in_doubt");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn deferred_wake_keeps_only_the_newest_note() -> Result<(), crate::store::StoreError> {
         let dir = crate::sys::fs::tests::scratch("deferred-wake");
         let mut db = rusqlite::Connection::open_in_memory()?;
@@ -1541,7 +1819,13 @@ mod tests {
              (3, 'lead', 'hub', 'other', 1, 0, 'event:2', 'sent', 'd2', 2, 2),
              (4, 'lead', 'hub', 'new', 1, 0, 'latest:recap', 'pending', NULL, 3, 3);",
         )?;
-        resolve(&tx, "d2", "delivered", Some("confirmed"), 4)?;
+        resolve(
+            &tx,
+            Resolution::One("d2"),
+            "delivered",
+            Some("confirmed"),
+            4,
+        )?;
         for id in ["d1", "d2"] {
             let refusal = HostWrite::DeferWake {
                 id: id.into(),

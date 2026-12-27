@@ -815,6 +815,95 @@ fn refused_reopen_leaves_closed_and_parked_lanes_unchanged() {
 }
 
 #[test]
+fn hub_restart_confirms_a_late_work_entry_without_replaying_it() {
+    let (mut hub, _) = lane_hub("");
+    let keys = ["review", "other"];
+    let send = |hub: &TestHub, key: &str| {
+        lane(
+            hub,
+            "send",
+            &json!({"key":key,"text":"LATE-WORK","id":"late"}),
+        )
+        .unwrap()
+    };
+    start(&mut hub);
+    for key in keys {
+        open(&hub, key, &json!({}));
+        let before = record(&hub, key);
+        let file = before["session_file"].as_str().unwrap();
+        send(&hub, key);
+        hub.until(WAIT, || {
+            std::fs::read_to_string(file)
+                .unwrap()
+                .contains("LATE-WORK")
+                .then_some(())
+        });
+    }
+    hub.stop();
+
+    // Both entries made it to disk after the previous hub gave up. Only the first
+    // session's retained reason belongs to the delivery that can now be confirmed.
+    let reason =
+        "its session went idle and no entry carrying it reached the session file within 30 s";
+    let unrelated = "retained steering uncertainty";
+    let conn = db(&hub);
+    for key in keys {
+        let id: String = conn
+            .query_row(
+                "UPDATE inbox SET state='in_doubt' WHERE target=?1 AND text='LATE-WORK'
+                 RETURNING delivery_id",
+                [key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "UPDATE deliveries SET state='in_doubt', confirmed_ms=NULL, detail=?2 WHERE id=?1",
+            [id.as_str(), reason],
+        )
+        .unwrap();
+        let doubt = if key == "review" {
+            format!("{reason}; delivery {id}")
+        } else {
+            unrelated.to_string()
+        };
+        conn.execute(
+            "UPDATE lanes SET record=json_set(record, '$.doubt', ?2) WHERE key=?1",
+            [key, doubt.as_str()],
+        )
+        .unwrap();
+    }
+
+    start(&mut hub);
+    hub.until(WAIT, || {
+        hub.json(&["status", "--json"])["resumed"]
+            .is_object()
+            .then_some(())
+    });
+    for key in keys {
+        let after = record(&hub, key);
+        assert_eq!(after["live"], true, "{after}");
+        let status = hub.json(&["status", "work", key, "--json"]);
+        if key == "review" {
+            assert!(after["doubt"].is_null(), "{after}");
+            assert!(status[0]["delivery_doubt"].is_null(), "{status}");
+        } else {
+            assert_eq!(after["doubt"], unrelated, "{after}");
+            assert!(
+                status[0]["delivery_doubt"]
+                    .as_str()
+                    .unwrap()
+                    .contains(unrelated),
+                "{status}"
+            );
+        }
+        let receipt = send(&hub, key);
+        assert!(receipt.as_str().unwrap().contains("Delivered"), "{receipt}");
+    }
+    hub.stop();
+    assert_eq!(reopen::prompt_count(&hub, "LATE-WORK"), 2);
+}
+
+#[test]
 fn in_doubt_deliveries_allow_lifecycle_settlement_but_keep_worktrees() {
     let (mut hub, work) = lane_hub("");
     let repo = pushed_repo(&work);

@@ -978,6 +978,14 @@ impl<R: Runtime> Lead<R> {
 
     /// Start-up recovery (HOST req. 85-88): records left starting or live get their lease checked.
     async fn recover(&self) {
+        {
+            let _one = self.flushing.lock().await;
+            self.mailbox.recover_doubted().await;
+            // A previous recovery may have committed receipts but not the shorter notice.
+            if let Err(error) = self.mailbox.doubt_notice(self.tool_answers(), true).await {
+                log::warn("pending inbox notice not refreshed", &[("error", &error)]);
+            }
+        }
         let rows = match self
             .env
             .store

@@ -1155,6 +1155,112 @@ fn a_delivery_in_doubt_does_not_keep_the_lead_awake() {
     assert!(hub.stop().success());
 }
 
+/// The previous hub gave up before OMP persisted the owner request and one of two notices.
+/// Reading the original file on restart needs neither a wake nor a retry.
+#[test]
+fn hub_restart_confirms_late_entries_without_waking_the_sleeping_lead() {
+    use std::io::Write as _;
+
+    let mut hub = sleepy_hub(&[], "1s", "", "");
+    hub.start();
+    let file = &live(&hub, &Value::Null)["session"]["session_file"];
+    let receipt = |hub: &TestHub| {
+        hub.call(
+            "chat.receipt",
+            serde_json::json!({"request_id":"late-owner"}),
+        )
+        .unwrap()
+    };
+    hub.call(
+        "chat.send",
+        serde_json::json!({"request_id":"late-owner", "text":"OWNER-LATE"}),
+    )
+    .unwrap();
+    let owner = hub.until(Duration::from_secs(10), || {
+        let r = receipt(&hub);
+        (r["state"] == "delivered").then_some(r)
+    });
+    asleep(&hub);
+    assert!(hub.stop().success());
+    let starts = omp_starts(&hub);
+
+    // Keep the real request receipt, binding and transcript; put the store at the point
+    // before that entry was visible. Only one automatic batch gets a late entry.
+    {
+        let db = store(&hub);
+        let original = owner["delivery_id"].as_str().unwrap();
+        db.execute(
+            "UPDATE deliveries SET state='in_doubt', confirmed_ms=NULL WHERE id=?1",
+            [original],
+        )
+        .unwrap();
+        db.execute(
+            "UPDATE inbox SET state='in_doubt' WHERE delivery_id=?1",
+            [original],
+        )
+        .unwrap();
+        // The owner batch raised this alarm. Once it is confirmed, an automatic
+        // notification left in doubt must not wake the sleeping lead on its own.
+        db.execute(
+            "INSERT INTO inbox (target,sender,text,urgent,owner,identity,state,created_ms,updated_ms)
+             VALUES ('lead','cataly','obsolete alarm',1,0,'latest:in-doubt','pending',?1,?1)",
+            [now_ms()],
+        )
+        .unwrap();
+        for (id, identity, text) in [
+            ("0000000000000011", "event:901", "NOTICE-LATE"),
+            ("0000000000000012", "event:902", "NOTICE-MISSING"),
+        ] {
+            let batch = format!("[cataly:{id}] from cataly\n{text}");
+            db.execute(
+                "INSERT INTO deliveries (id,target,handle,session_id,session_file,kind,text,state,created_ms,sent_ms)
+                 SELECT ?1,target,handle,session_id,session_file,'wake',?2,'in_doubt',created_ms,sent_ms
+                 FROM deliveries WHERE id=?3",
+                rusqlite::params![id, batch, original],
+            )
+            .unwrap();
+            db.execute(
+                "INSERT INTO inbox (target,sender,text,urgent,owner,identity,state,delivery_id,created_ms,updated_ms)
+                 VALUES ('lead','cataly',?1,1,0,?2,'in_doubt',?3,?4,?4)",
+                rusqlite::params![text, identity, id, now_ms()],
+            )
+            .unwrap();
+            if text == "NOTICE-LATE" {
+                let mut transcript = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(file.as_str().unwrap())
+                    .unwrap();
+                let entry = serde_json::json!({"type":"message","id":"late","message":{
+                    "role":"user","content":[{"type":"text","text":batch}]
+                }});
+                writeln!(transcript, "{entry}").unwrap();
+            }
+        }
+    }
+
+    hub.start();
+    let view = asleep(&hub);
+    assert_eq!(view["in_doubt"], 1, "{view}");
+    assert_eq!(receipt(&hub), owner);
+    assert!(hub.stop().success());
+    let db = store(&hub);
+    for (identity, expected) in [("event:901", "delivered"), ("event:902", "in_doubt")] {
+        let state: String = db
+            .query_row(
+                "SELECT i.state FROM inbox i JOIN deliveries d ON d.id=i.delivery_id
+                 WHERE i.identity=?1 AND d.state=i.state",
+                [identity],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(state, expected);
+    }
+    assert_eq!(omp_starts(&hub), starts + 1, "only the probe should start");
+    assert_eq!(user_entries(file, "OWNER-LATE"), 1);
+    assert_eq!(user_entries(file, "NOTICE-LATE"), 1);
+    assert_eq!(user_entries(file, "NOTICE-MISSING"), 0);
+}
+
 /// Opens a lane with one command check through the owner protocol.
 fn open_lane(hub: &TestHub, key: &str) -> Result<Value, String> {
     let params = serde_json::json!({

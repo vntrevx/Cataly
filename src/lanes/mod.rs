@@ -365,6 +365,12 @@ enum PinMatch<'a> {
 }
 
 impl Record {
+    /// Only inbox batches have this suffix. An uncertain direct steer has its own receipt.
+    fn doubted_delivery(&self) -> Option<&str> {
+        let (_, id) = self.doubt.as_deref()?.rsplit_once("; delivery ")?;
+        Some(id)
+    }
+
     /// A submitted proof awaits review, not a new instruction to work.
     fn accepts_work(&self) -> bool {
         matches!(self.state, State::Running | State::Rejected)
@@ -854,6 +860,18 @@ impl<R: Runtime> Lanes<R> {
         self.noted(key, notes, locked).await;
     }
 
+    async fn delivery_state(
+        &self,
+        key: &str,
+        delivery: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let (target, id) = (key.to_string(), delivery.to_string());
+        self.env
+            .store
+            .read(move |r| r.delivery_state(&target, &id))
+            .await
+    }
+
     /// A batch to lane `key` a relay found in doubt, handled as when the lane's inbox finds it (a
     /// stop, or a caller that dropped what its flush found, may have left that undone): the fence,
     /// then the lead told, unless the fence already names the batch.
@@ -897,25 +915,37 @@ impl<R: Runtime> Lanes<R> {
             else {
                 continue;
             };
-            log::warn(
-                "lane delivery in doubt",
-                &[("lane", &key), ("delivery", &delivery), ("reason", &reason)],
-            );
             let mut fresh = false;
             let fence = |r: &mut Record| {
-                fresh = !r.doubt.as_deref().is_some_and(|d| d.contains(&delivery));
-                if r.doubt.is_none() {
-                    r.doubt = Some(format!("{reason}; delivery {delivery}"));
+                fresh = r.doubted_delivery() != Some(delivery.as_str());
+                if r.doubt.is_some() {
+                    return false;
                 }
+                r.doubt = Some(format!("{reason}; delivery {delivery}"));
+                true
             };
             if locked {
-                self.keep_locked(key, fence).await;
+                self.keep_locked_if(key, fence).await;
             } else {
-                self.keep(key, fence).await;
+                let Ok(_turn) = self.turn(key).await else {
+                    continue;
+                };
+                // A relay or flush can be waiting behind recovery with an old receipt.
+                // A write without a stored record, however, is still uncertain.
+                if let Ok(Some(state)) = self.delivery_state(key, &delivery).await
+                    && state != "in_doubt"
+                {
+                    continue;
+                }
+                self.keep_locked_if(key, fence).await;
             }
             if !fresh {
                 continue;
             }
+            log::warn(
+                "lane delivery in doubt",
+                &[("lane", &key), ("delivery", &delivery), ("reason", &reason)],
+            );
             // Owner messages a relay handed on: the lead's notice names each, after the fence. The
             // relay stores the same notice under the same identity before it lets them go, so it is
             // made once.
@@ -3659,6 +3689,43 @@ mod tests {
             lanes.load(&rec.key).await.unwrap().0.worktrees,
             Vec::<String>::new()
         );
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_lane_batch_clears_only_its_own_doubt_and_ignores_a_late_relay_note() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("late-lane-note");
+        let (lanes, mut rec) = registration_lane(store, &dir).await;
+        rec.state = State::Held;
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        db.execute_batch(
+            "INSERT INTO deliveries (id, target, handle, session_id, session_file, kind, text,
+                                     state, created_ms, sent_ms) VALUES
+             ('a', 'workflow:registration', 'h', 's', '/f', 'wake', 'a', 'delivered', 1, 1),
+             ('b', 'other', 'h', 's', '/f', 'wake', 'b', 'delivered', 1, 1);",
+        )
+        .unwrap();
+        let (_, rev) = lanes.load(&rec.key).await.unwrap();
+        let steer = "steering a: outcome not yet confirmed";
+        let other = "unknown; delivery b";
+        for (doubt, expected) in [
+            ("unknown; delivery a", None),
+            (steer, Some(steer)),
+            (other, Some(other)),
+        ] {
+            rec.doubt = Some(doubt.into());
+            lanes.save(&rec, Some(rev), None).await.unwrap();
+            Box::pin(lanes.recover_one(
+                &rec.key,
+                &rec.run_id,
+                recovery::Resume::Restart { local: true },
+            ))
+            .await;
+            lanes
+                .relay_doubt(&rec.key, "a".into(), Vec::new(), "unknown".into())
+                .await;
+            let (saved, _) = lanes.load(&rec.key).await.unwrap();
+            assert_eq!(saved.doubt.as_deref(), expected);
+        }
     }
 
     /// Bookkeeping that finds its change already made (a turn start of a running lane, the idle

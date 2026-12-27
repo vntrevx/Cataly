@@ -108,8 +108,12 @@ fn advertised_workflows(commands: &[AvailableSlashCommand], allowed: &[Workflow]
 /// Use OMP's native RPC input (the Superkit input hook accepts this, not extension-originated
 /// sends). Only the typed choice contributes a leading token; the original inbox envelope and
 /// marker remain intact, fenced so their prose cannot select another native mode.
-fn workflow_prompt(workflow: Workflow, text: &str) -> String {
-    let trigger = match workflow {
+pub(crate) fn workflow_prompt(workflow: Workflow, text: &str) -> String {
+    format!("{}\n\n{}", workflow_trigger(workflow), literal_work(text))
+}
+
+fn workflow_trigger(workflow: Workflow) -> &'static str {
+    match workflow {
         Workflow::Super => "super",
         Workflow::SuperPlan => "super-plan ultrathink",
         Workflow::SuperRun => "super-run orchestrate",
@@ -120,11 +124,10 @@ fn workflow_prompt(workflow: Workflow, text: &str) -> String {
         Workflow::Orchestrate => "orchestrate",
         Workflow::Workflowz => "workflowz",
         Workflow::Jevify => "jevify",
-    };
-    format!("{trigger}\n\n{}", literal_work(text))
+    }
 }
 
-pub(crate) fn literal_work(text: &str) -> String {
+fn fence_width(text: &str) -> usize {
     let mut longest = 2;
     let mut run = 0;
     for byte in text.bytes() {
@@ -135,8 +138,30 @@ pub(crate) fn literal_work(text: &str) -> String {
             run = 0;
         }
     }
-    let fence = "`".repeat(longest + 1);
+    longest + 1
+}
+
+pub(crate) fn literal_work(text: &str) -> String {
+    let fence = "`".repeat(fence_width(text));
     format!("{fence}\n{text}\n{fence}")
+}
+
+/// Recognize only the wrappers the runtime puts around an entire inbox batch.
+pub(crate) fn unwrap_work(text: &str) -> Option<&str> {
+    let (first, rest) = text.split_once('\n')?;
+    let (fence, rest) = if first.starts_with('`') {
+        (first, rest)
+    } else {
+        if !Workflow::ALL
+            .into_iter()
+            .any(|w| workflow_trigger(w) == first)
+        {
+            return None;
+        }
+        rest.strip_prefix('\n')?.split_once('\n')?
+    };
+    let body = rest.strip_suffix(fence)?.strip_suffix('\n')?;
+    (fence.bytes().all(|b| b == b'`') && fence.len() == fence_width(body)).then_some(body)
 }
 
 fn delivery_text(

@@ -2501,13 +2501,13 @@ impl<T: Runtime> Core<T> {
         reason: &str,
     ) -> Result<(), String> {
         let identity = inbox::in_doubt_identity(delivery);
-        let (id, known_id) = (delivery.to_string(), identity.clone());
+        let (id, known_id, recipient) = (delivery.to_string(), identity.clone(), target.to_owned());
         let (rows, state, known) = self
             .store
             .read(move |r| {
                 Ok((
                     r.inbox_rows_of(&id)?,
-                    r.delivery_state(&id)?,
+                    r.delivery_state(&recipient, &id)?,
                     r.identity_known(inbox::LEAD, &known_id)?,
                 ))
             })
@@ -2515,7 +2515,7 @@ impl<T: Runtime> Core<T> {
             .map_err(|e| e.to_string())?;
         // Found in the file of the session now current (PATCH-01 rule 9): its target has it, and
         // nothing is to be released or resent.
-        if state.as_deref() == Some("misdelivered") {
+        if matches!(state.as_deref(), Some("misdelivered" | "delivered")) {
             return Ok(());
         }
         if target != inbox::LEAD {

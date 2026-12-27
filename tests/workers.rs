@@ -1841,6 +1841,33 @@ fn dropped_worker_lane_resumes_on_its_session(mixed: bool) {
     hub.stop();
 }
 
+/// The worker's OMP takes the message, and the drop comes before its entry is written.
+fn drop_before_entry(hub: &TestHub, w: &WorkerBox, hub_id: &str, rec: &Value) -> PathBuf {
+    hub.until(WAIT, || {
+        remote_text(rec)
+            .contains("Work session instructions")
+            .then_some(())
+    });
+    let data = w.root.join("bin/omp-data");
+    std::fs::write(data.join("noentry-once"), "").unwrap();
+    lane(
+        hub,
+        "send",
+        &json!({ "key": rec["key"], "text": "in flight" }),
+    )
+    .unwrap();
+    // The prompt log precedes the fake OMP's decision to skip the session entry.
+    // Wait until that decision is made; killing serve alone does not stop OMP at once.
+    let prompts = data.join("prompts");
+    hub.until(WAIT, || {
+        let written = std::fs::read_to_string(&prompts).unwrap_or_default();
+        (written.matches("in flight").count() == 1 && data.join("noentry-once.used").is_file())
+            .then_some(())
+    });
+    rustix_kill(w.serve_pid(hub_id).unwrap());
+    prompts
+}
+
 /// An unconfirmed remote write stays uncertain and is never repeated. Later messages still
 /// reach the same conversation without a manual release.
 #[test]
@@ -1856,33 +1883,14 @@ fn a_delivery_in_flight_at_a_drop_ends_in_doubt() {
     });
     assert_eq!(lane(&hub, "open", &open).unwrap()["outcome"], "started");
     let rec = record(&hub, "flight");
-    hub.until(WAIT, || {
-        remote_text(&rec)
-            .contains("Work session instructions")
-            .then_some(())
-    });
-    // The worker's OMP takes the message, and the drop comes before its entry is written.
-    let data = w.root.join("bin/omp-data");
-    std::fs::write(data.join("noentry-once"), "").unwrap();
-    lane(
-        &hub,
-        "send",
-        &json!({ "key": "flight", "text": "in flight" }),
-    )
-    .unwrap();
+    let prompts = drop_before_entry(&hub, &w, &hub_id, &rec);
     let written = || {
-        std::fs::read_to_string(data.join("prompts"))
-            .unwrap_or_default()
+        std::fs::read_to_string(&prompts)
+            .unwrap()
             .lines()
             .filter(|l| l.contains("in flight"))
             .count()
     };
-    // The prompt log precedes the fake OMP's decision to skip the session entry.
-    // Wait until that decision is made; killing serve alone does not stop OMP at once.
-    hub.until(WAIT, || {
-        (written() == 1 && data.join("noentry-once.used").is_file()).then_some(())
-    });
-    rustix_kill(w.serve_pid(&hub_id).unwrap());
     // Back on the same session, the file without the entry: in doubt, told once, not resent.
     let doubt = hub.until(WAIT, || {
         hub.events()
@@ -1922,6 +1930,79 @@ fn a_delivery_in_flight_at_a_drop_ends_in_doubt() {
     assert_eq!(written(), 1, "the message in doubt was written again");
     assert!(!remote_text(&back).contains("in flight"));
     assert_eq!(told(), 1, "the lead hears it once: {:?}", hub.event_kinds());
+    hub.stop();
+}
+
+#[test]
+fn pending_worker_stop_confirms_a_late_receipt_before_close() {
+    let (mut hub, _) = lane_hub("");
+    let w = WorkerBox::new(&hub, "box", 22);
+    let hub_id = enrol(&hub, &w, "dev@box", &[]);
+    start(&mut hub);
+    let key = "late";
+    let open = json!({
+        "key": key, "title": "Late receipt", "request": "Work.",
+        "worker": "box", "workspace": "empty",
+    });
+    assert_eq!(lane(&hub, "open", &open).unwrap()["outcome"], "started");
+    let rec = record(&hub, key);
+    let prompts = drop_before_entry(&hub, &w, &hub_id, &rec);
+    hub.until(WAIT, || {
+        let back = record(&hub, key);
+        (back["live"] == true && back["lost"].is_null() && back["doubt"].is_string()).then_some(())
+    });
+
+    // A second disconnect leaves a stop waiting for the worker's exit proof.
+    hub.fixture("ssh", "down", Some(""));
+    rustix_kill(w.serve_pid(&hub_id).unwrap());
+    hub.until(WAIT, || record(&hub, key)["lost"].is_string().then_some(()));
+    let stop = json!({"key": key, "reason": "pause for review"});
+    let why = lane(&hub, "stop", &stop).unwrap_err();
+    assert!(why.contains("writer's exit is unconfirmed"), "{why}");
+
+    // Make the exact prompt the worker took visible in its original transcript.
+    let log = std::fs::read_to_string(&prompts).unwrap();
+    let line = log.lines().find(|line| line.contains("in flight")).unwrap();
+    let prompt: Value = serde_json::from_str(line).unwrap();
+    let entry = json!({
+        "type":"message", "id":"late", "message":{"role":"user", "content":prompt["message"]}
+    });
+    let path = rec["session_file"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("worker:box:")
+        .unwrap();
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    writeln!(file, "{entry}").unwrap();
+    hub.fixture("ssh", "down", None);
+    let doctor = hub.cli(&["worker", "doctor", "box"]);
+    assert!(doctor.status.success(), "{doctor:?}");
+
+    let closed = hub.until(WAIT, || {
+        let rec = record(&hub, key);
+        (rec["state"] == "closed").then_some(rec)
+    });
+    assert_eq!(closed["outcome"], "parked", "{closed}");
+    assert!(
+        closed["doubt"].is_null() && closed["delivery_doubt"].is_null(),
+        "{closed}"
+    );
+    assert!(
+        !closed["receipt"].to_string().contains("in doubt"),
+        "{closed}"
+    );
+    let delivered: bool = rusqlite::Connection::open(hub.state().join("cataly.db"))
+        .unwrap()
+        .query_row(
+            "SELECT i.state = 'delivered' AND d.state = 'delivered' FROM inbox i
+             JOIN deliveries d ON d.id = i.delivery_id WHERE i.target = ?1 AND i.text = 'in flight'",
+            [key],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(delivered);
+    let sent = std::fs::read_to_string(prompts).unwrap();
+    assert_eq!(sent.matches("in flight").count(), 1);
     hub.stop();
 }
 

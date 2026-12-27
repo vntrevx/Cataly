@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- When chat or a work session recovers, Cataly now checks whether OMP recorded
+  a message after its delivery became uncertain. Only a receipt in the original
+  conversation confirms it. Nothing is resent, and unverified messages stay listed.
 - A progress report now goes through even if the shared work tool includes submission
   evidence. Only a submission uses that evidence.
 - A long note no longer prevents a work session from opening. If the request exceeds

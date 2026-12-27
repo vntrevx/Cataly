@@ -246,6 +246,25 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
+    /// Under this run's lane turn, before resuming or finishing a recorded close.
+    /// A prior recovery may already have confirmed the batch but not saved the lane.
+    pub(super) async fn recover_inbox(&self, rec: &mut Record, rev: Revision) {
+        let key = rec.key.as_str();
+        self.mailbox(key).recover_doubted().await;
+        if let Some(id) = rec.doubted_delivery()
+            && let Ok(Some(state)) = self.delivery_state(key, id).await
+            && state == "delivered"
+        {
+            rec.doubt = None;
+            if let Err(error) = self.save(rec, Some(rev), None).await {
+                log::warn(
+                    "work receipt not updated",
+                    &[("lane", &key), ("error", &error)],
+                );
+            }
+        }
+    }
+
     /// Only a deferred local runtime or an already scheduled retry can remain waiting.
     pub(super) async fn recover_one(self: &Arc<Self>, key: &str, run: &str, why: Resume) -> bool {
         if self.starts.stopping.load(Ordering::Acquire) {
@@ -264,7 +283,7 @@ impl<R: Runtime> Lanes<R> {
         let Ok(turn) = self.turn(key).await else {
             return retry;
         };
-        let Ok((rec, rev)) = self.load(key).await else {
+        let Ok((mut rec, rev)) = self.load(key).await else {
             return retry;
         };
         if self.starts.stopping.load(Ordering::Acquire) || rec.run_id != run || !rec.open() {
@@ -274,6 +293,9 @@ impl<R: Runtime> Lanes<R> {
             && (rec.worker.as_ref() != Some(worker) || !self.can_reattach(&rec))
         {
             return false;
+        }
+        if !retry {
+            self.recover_inbox(&mut rec, rev).await;
         }
         let resumable = rec.pending_reopen.is_some()
             || matches!(rec.state, State::Running | State::Rejected | State::Claimed);

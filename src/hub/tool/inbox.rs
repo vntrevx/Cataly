@@ -117,7 +117,10 @@ pub(super) async fn confirm(store: &Store, index: usize) -> Result<String, Strin
         .map(|(n, _)| (n + 1).to_string())
         .collect();
     let settled = store
-        .host(HostWrite::ConfirmDoubted { id: id.clone() })
+        .host(HostWrite::ConfirmDoubted {
+            target: LEAD.into(),
+            ids: vec![delivery.id],
+        })
         .await
         .map_err(|e| e.to_string())?;
     if settled != HostDone::Rows(1) {
