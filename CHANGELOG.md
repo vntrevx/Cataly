@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.2 (2026-12-28)
+
 - When chat or a work session recovers, Cataly now checks whether OMP recorded
   a message after its delivery became uncertain. Only a receipt in the original
   conversation confirms it. Nothing is resent, and unverified messages stay listed.
@@ -15,15 +17,26 @@
   unconfirmed steer.
 - In Discord, use `/super`, `/super-plan`, `/super-research`, `/super-run` or
   `/super-graph` to start work in a new public thread or continue in an existing work
-  thread. To use a local Superkit plugin already loaded by OMP, set
-  `superkit_local_path` under `[sessions]`. Remove this setting before rolling back
-  to 0.3.1 or earlier.
+  thread. If OMP already loads a standalone Superkit plugin, turn off managed
+  Superkit and set `superkit_local_path` under `[sessions]` to the plugin's
+  absolute folder path.
 - Command watches keep all matches in the event log but notify on changes only,
   without interrupting a lead mid-reply. Only the latest pending progress report
   per work session travels with the next update. All reports remain available.
-- `job.start` can watch for a work session by `key`. A linked work session also
-  receives new PR feedback and failed checks directly, without paging the lead too.
-  Stop linked command watches before rolling back to 0.3.1 or earlier.
+- Give `job.start` a work session's `key` to send command updates to that session.
+  The watch stops when the session closes. Linked work sessions also receive new
+  PR feedback and failed checks directly. If another action keeps the session
+  busy for more than a second, the notice goes to the lead instead.
+- Cataly sends shorter instructions for chat, calls and work sessions. The work
+  tool no longer suggests actions available only in chat.
+- The docs clarify that OMP handles shell approvals, including in child sessions.
+  Disabling automatic reset redemption does not block explicit reset commands.
+  Permissions and settings are unchanged.
+- Before rolling back to 0.3.1 or earlier, stop any linked command watches with
+  `job.stop` and remove `superkit_local_path` from `[sessions]` if you set it.
+- The [Apple Silicon download](https://github.com/vntrevx/Cataly/releases/tag/v0.3.2)
+  has Cataly's signed checksums but no Apple Developer ID signature or Apple
+  notarization. macOS may ask for approval or renewed privacy permissions.
 
 ## 0.3.1 (2026-12-27)
 

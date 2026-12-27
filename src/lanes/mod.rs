@@ -581,21 +581,26 @@ impl<R: Runtime> Lanes<R> {
             return Ok(on_lane);
         }
 
-        let _turn = self.turn(key).await?;
-        // A command can finish after work.ended. Its output stays in the log;
-        // unlike PR feedback it isn't work for the lead or a replacement run.
+        // Let a flush or model switch finish between adjacent events. The
+        // single router must not queue behind a whole lifecycle operation.
+        let gate = self.inboxes.gate(key);
+        let access = tokio::time::timeout(Duration::from_secs(1), async {
+            let turn = self.wait_turn(key).await;
+            (turn, gate.writer.lock().await)
+        })
+        .await;
+        // A command can finish during or after close. Its output stays in the
+        // log; unlike PR feedback it isn't work for the lead or a replacement.
         let watch = message.sender == inbox::WATCH_SENDER;
         let Some((rec, _)) = self.open_row(key).await? else {
             return Ok(watch);
         };
-        if rec.run_id != run || !rec.open() {
+        if rec.run_id != run || matches!(rec.state, State::Closing | State::Closed) {
             return Ok(watch);
         }
-        if !rec.accepts_work() || rec.lost.is_some() {
+        if access.is_err() || !rec.accepts_work() || rec.lost.is_some() {
             return Ok(false);
         }
-        let gate = self.inboxes.gate(key);
-        let _writer = gate.writer.lock().await;
         let Some(session) = self.session(key) else {
             return Ok(false);
         };
@@ -3889,10 +3894,14 @@ mod tests {
         let (store, _writer, dir) = crate::store::tests::open_temp("ended-watch");
         let (lanes, mut rec) = registration_lane(store, &dir).await;
         let key = &rec.key;
-        let (_, rev) = lanes.load(key).await.unwrap();
-        rec.state = State::Closed;
-        lanes.save(&rec, Some(rev), None).await.unwrap();
-        for run in ["run", "previous"] {
+        for (state, run) in [
+            (State::Running, "previous"),
+            (State::Closing, "run"),
+            (State::Closed, "run"),
+        ] {
+            let (_, rev) = lanes.load(key).await.unwrap();
+            rec.state = state;
+            lanes.save(&rec, Some(rev), None).await.unwrap();
             let mut notice = Message {
                 sender: inbox::WATCH_SENDER.into(),
                 text: "finished".into(),
@@ -3940,6 +3949,26 @@ mod tests {
         lanes.mailbox(inbox::LEAD).admit(&notice).await.unwrap();
         fake.set(|s| s.goal = Some("active"));
         session.refresh().await.unwrap();
+        assert!(!lanes.job_notice(key, "run", &mut notice).await.unwrap());
+
+        // Neither a lifecycle action nor an inbox flush may block the router.
+        // The lead keeps this event when the lane becomes available again.
+        notice.identity = Some("event:4".into());
+        let turn = lanes.wait_turn(key).await;
+        assert!(!lanes.job_notice(key, "run", &mut notice).await.unwrap());
+        drop(turn);
+        let gate = lanes.inboxes.gate(key);
+        let writer = gate.writer.lock().await;
+        let routed = tokio::time::timeout(
+            Duration::from_secs(5),
+            lanes.job_notice(key, "run", &mut notice),
+        )
+        .await
+        .expect("router waited for the inbox writer");
+        assert!(!routed.unwrap());
+        drop(writer);
+        assert_eq!(notice.identity.as_deref(), Some("event:4"));
+        lanes.mailbox(inbox::LEAD).admit(&notice).await.unwrap();
         assert!(!lanes.job_notice(key, "run", &mut notice).await.unwrap());
 
         // Reopen keeps the transcript. Neither a delayed event nor an admitted
