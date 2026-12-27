@@ -31,12 +31,14 @@ const BEFORE_WORK_MODEL: &str = "Cataly operations. Set op and the named fields 
     Replies: answer (message, text, room?, progress?, id?, attach?: Discord owner request only; \
     paths in your directory or an open session's, or held report-file references). \
     hub.restart.result (message, text, attach?): final restart follow-up. call.result (call).\n\
-    Watches: jobs, job.start (name, argv, filter?, restarts?, delay?, silence?, low?), \
+    Watches: jobs, job.start (name, argv, filter?, restarts?, delay?, silence?, low?, \
+    key?: send changes to this work session until it closes), \
     job.stop (name), job.run (name): dry run. job.questions (name, message): watch a configured \
     OMP journal. job.question (name, message): read the current question on that watch. \
     timers, timer.set (name, text, at or cron + zone, message?), timer.cancel (name, reason?). \
     promise.set (message, one of at within 36h, every or key), promise.end (message). \
-    pr.follow (pr, name?, key?, thread?: discord:<thread> or none), pr.unfollow (pr, name?).\n\
+    pr.follow (pr, name?, key?: work session for feedback and failed checks, \
+    thread?: discord:<thread> or none), pr.unfollow (pr, name?).\n\
     Records: digest (since?), inbox, inbox.confirm (index): verify delivery without resending. \
     relay.recover (room): release an uncertain hand-off without dropping queued messages. \
     decisions, decision.open (key, title, text, message, room?), decision.close (key, message). \

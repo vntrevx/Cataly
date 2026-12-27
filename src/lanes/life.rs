@@ -772,9 +772,7 @@ impl<R: Runtime> Lanes<R> {
         mut rec: Record,
         mut rev: Revision,
     ) -> Result<String, String> {
-        let Some(mut intent) = rec.intent.clone() else {
-            return Err("no recorded intent".into());
-        };
+        let mut intent = rec.intent.clone().ok_or("no recorded intent")?;
         // A fresh rollback is not a close: it deletes the unused allocation or holds the start.
         if intent.step == "rollback" {
             return Ok(self
@@ -856,6 +854,7 @@ impl<R: Runtime> Lanes<R> {
             &rec.key,
         )
         .with("lane", &rec.key)
+        .with("run_id", &rec.run_id)
         .with("reason", reason);
         self.commit_record(
             &rec,
@@ -935,6 +934,10 @@ impl<R: Runtime> Lanes<R> {
                     other => Some(other),
                 },
                 () = inbox.sent.notified() => None,
+                () = inbox.admitted.notified() => {
+                    self.flush_inbox(&key, &session, false).await;
+                    continue;
+                }
                 () = inbox.paused_answer.notified() => {
                     if retry_after.is_none_or(|due| tokio::time::Instant::now() >= due)
                         || session.snapshot().takes_input()

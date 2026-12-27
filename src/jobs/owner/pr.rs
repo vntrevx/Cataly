@@ -237,7 +237,7 @@ struct Read {
     issue_comments: Vec<Value>,
     review_comments: Vec<Value>,
     reviews: Vec<Value>,
-    check_lane: Option<Record>,
+    lane: Option<Record>,
     check_runs: Vec<Value>,
     statuses: Vec<Value>,
     commits: Option<Vec<Value>>,
@@ -270,18 +270,18 @@ async fn read(
     let base = format!("/repos/{repo}");
     let moved = cursor.is_none_or(|c| c.head != head);
     Ok(Read {
+        // Bind feedback and checks before reading either. A parked lane can
+        // reopen under the same key while GitHub is still answering.
+        lane: if cursor.is_some() {
+            linked_lane(gh.t, pr).await.map(|(_, rec)| rec)
+        } else {
+            None
+        },
         issue_comments: gh
             .list(&format!("{base}/issues/{n}/comments"), None)
             .await?,
         review_comments: gh.list(&format!("{base}/pulls/{n}/comments"), None).await?,
         reviews: gh.list(&format!("{base}/pulls/{n}/reviews"), None).await?,
-        // Only a selection already armed when the check reads start is eligible.
-        // The first read establishes a baseline and never spends a selection.
-        check_lane: if cursor.is_some() {
-            linked_lane(gh.t, pr).await.map(|(_, rec)| rec)
-        } else {
-            None
-        },
         check_runs: gh
             .list(
                 &format!("{base}/commits/{head}/check-runs"),
@@ -490,12 +490,12 @@ pub(super) async fn follow_one(
             // Route using the still-open link, but match against the selection
             // from before the read. Delivery compares its ticket under the lane turn.
             let linked = linked_lane(t, pr).await;
-            let lane = linked.as_ref().and(got.check_lane.as_ref());
+            let lane = linked.as_ref().and(got.lane.as_ref());
             emits.extend(failed.iter().map(|check| check.event(pr, &head, lane)));
             emits.extend(push);
             emits.extend(change);
             if let Some((link, rec)) = linked {
-                tell_lane(&mut emits, &link, &rec);
+                tell_lane(&mut emits, &link, &rec, lane);
             }
         }
     } else if visit.announce {
@@ -511,7 +511,7 @@ pub(super) async fn follow_one(
                 .with("state", state),
         );
         if let Some((link, rec)) = linked_lane(t, pr).await {
-            tell_lane(&mut emits, &link, &rec);
+            tell_lane(&mut emits, &link, &rec, Some(&rec));
         }
     }
     next.seen = feedback.into_iter().map(|(k, _, _)| k).collect();
@@ -714,7 +714,7 @@ async fn linked_lane(t: &Tick<'_>, pr: &str) -> Option<(Link, Record)> {
 
 /// Urgent events also go to the thread the follow named, else the session's own thread,
 /// else the room it started from, as its alerts do ([`Record::room`]).
-fn tell_lane(emits: &mut [Emit], link: &Link, rec: &Record) {
+fn tell_lane(emits: &mut [Emit], link: &Link, rec: &Record, before: Option<&Record>) {
     let (thread, room) = match link.thread.as_deref() {
         Some(NO_THREAD) => (None, None),
         Some(given) => (Some(given), given.strip_prefix("discord:")),
@@ -722,6 +722,9 @@ fn tell_lane(emits: &mut [Emit], link: &Link, rec: &Record) {
     };
     for emit in emits {
         emit.values.push(("lane", link.lane.clone()));
+        if let Some(before) = before {
+            emit.values.push(("run_id", before.run_id.clone()));
+        }
         if let Some(thread) = thread {
             emit.values.push(("thread", thread.to_string()));
         }

@@ -1820,6 +1820,108 @@ fn streaming_job() -> (TestHub, Value) {
     (hub, lead)
 }
 
+/// Wait for the event cursor, not for an assumed number of inbox messages.
+fn watch_changes(hub: &TestHub, bridge: &mut support::LeadBridge, key: Option<&str>) {
+    let mut job = serde_json::json!({
+        "op": "job.start", "name": "buildwatch", "restarts": 0,
+        "argv": ["printf", "FLOW-A\\nFLOW-A\\nFLOW-B\\nFLOW-B\\nFLOW-A\\n"]
+    });
+    if let Some(key) = key {
+        job["key"] = key.into();
+    }
+    let (text, error) = bridge.tool(&job);
+    assert!(!error, "{text}");
+    let db = store(hub);
+    hub.until(Duration::from_secs(20), || {
+        db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE subject='buildwatch'
+             AND kind='stream.ended' AND id <=
+             (SELECT CAST(value AS INTEGER) FROM meta WHERE key='lead_cursor'))",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+        .then_some(())
+    });
+    let retained: String = db
+        .query_row(
+            "SELECT group_concat(json_extract(fields,'$.line'), ',' ORDER BY id)
+             FROM events WHERE subject='buildwatch' AND kind='stream.line'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(retained, "FLOW-A,FLOW-A,FLOW-B,FLOW-B,FLOW-A");
+}
+
+fn assert_changes_only(file: &Value) {
+    let text = std::fs::read_to_string(file.as_str().unwrap()).unwrap();
+    let changes: String = text
+        .lines()
+        .filter(|line| line.contains("\"role\":\"user\""))
+        .flat_map(|line| line.split("FLOW-").skip(1))
+        .filter_map(|part| part.chars().next())
+        .collect();
+    assert_eq!(changes, "ABA", "{text}");
+    assert_eq!(user_entries_in(&text, "[event stream.ended]"), 1);
+}
+
+#[test]
+fn watch_changes_wait_for_idle_but_the_owner_reaches_a_busy_lead() {
+    let (mut hub, lead) = streaming_job();
+    let file = &lead["session"]["session_file"];
+    let (mut bridge, _) = support::LeadBridge::connect(&hub);
+    watch_changes(&hub, &mut bridge, None);
+    assert!(hub.cli(&["chat", "send", "OWNER-STATUS"]).status.success());
+    hub.until(Duration::from_secs(20), || {
+        (user_entries(file, "OWNER-STATUS") == 1).then_some(())
+    });
+    assert_eq!(lead_view(&hub)["session"]["status"], "working");
+    assert_eq!(user_entries(file, "[event stream."), 0);
+    hub.fixture("omp", "release", Some(""));
+    settled(&hub, |_| true);
+    assert_changes_only(file);
+    assert_eq!(user_entries(file, "OWNER-STATUS"), 1);
+    drop(bridge);
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn watch_changes_reach_only_the_named_work_session_and_stop_with_it() {
+    let mut hub = awake_hub(&[], "[lanes]\nmodel = \"fake/primary\"\ncwd = \"/tmp\"\n");
+    hub.start();
+    let lead = taking_input(&hub, &Value::Null);
+    open_lane(&hub, "build-1").unwrap();
+    let work = hub
+        .call("lane", serde_json::json!({"op":"status"}))
+        .unwrap();
+    let file = &work[0]["session_file"];
+    let (mut bridge, _) = support::LeadBridge::connect(&hub);
+    watch_changes(&hub, &mut bridge, Some("build-1"));
+    hub.until(Duration::from_secs(20), || {
+        (user_entries(file, "[event stream.ended]") == 1).then_some(())
+    });
+    assert_changes_only(file);
+    let (text, error) = bridge.tool(&serde_json::json!({
+        "op":"job.start", "key":"build-1", "name":"watch-until-close", "argv":["sleep", "60"]
+    }));
+    assert!(!error, "{text}");
+    hub.call(
+        "lane",
+        serde_json::json!({"op":"submit","key":"build-1","evidence":"build complete"}),
+    )
+    .unwrap();
+    let chat = &lead["session"]["session_file"];
+    hub.until(Duration::from_secs(20), || {
+        (user_entries(chat, "[event work.ended]") == 1).then_some(())
+    });
+    let (jobs, error) = bridge.tool(&serde_json::json!({"op":"jobs"}));
+    assert!(!error && !jobs.contains("watch-until-close"), "{jobs}");
+    assert_eq!(user_entries(chat, "[event stream."), 0);
+    drop(bridge);
+    assert!(hub.stop().success());
+}
+
 /// The fake reads progress during `get_state`. Hold that read until the owner request is
 /// committed, then grow the transcript before the steer can reach the running turn.
 #[test]

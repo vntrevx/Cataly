@@ -2060,6 +2060,20 @@ The watch cannot answer it. List watches with `jobs` and remove them with `job.s
 back, stop these watches and remove the new `omp.journals` settings. Older
 hubs skip the unfamiliar filter shape and reject unknown settings.
 
+### Watching command output
+
+`job.start` records every matching line in `cataly events`. It sends only changes:
+`running, running, failed, failed, running` gives three notices. Comparison uses the
+whole matching line, not the preview. For a shortened preview, read the masked line
+with `cataly events --body <id>`. Output too large to fit in memory gets a separate
+file notice rather than being compared by its preview.
+
+With a work session's `key`, the watch belongs to that run and stops when it closes.
+Without a `key`, the lead gets changes between turns, not as interruptions while
+answering. `low` notices wait for another wake. Questions and scheduled reminders
+still reach a busy lead. Before rolling back to 0.3.1 or earlier, stop linked watches
+with `job.stop`: those versions don't know which work session a command belongs to.
+
 ### Stream jobs after a restart
 
 On Unix, Cataly restarts a saved command when its previous process group is gone. If a
@@ -2150,8 +2164,12 @@ Cataly can follow a PR for a work session, with that session's key and optionall
 (`discord:<thread>`, or `none`; by default the session's own thread, else the room it started
 from, as its alerts). While the session is open, the PR's urgent events (all but `pr.baseline`)
 also go there, and each event of the PR carries `lane` and `thread` among its fields. Following
-again replaces the session and thread and keeps the start; unfollowing ends both. A PR followed
-for no work session, or for one that is closed or gone, goes to the job's destinations only.
+again replaces the session and thread and keeps the start; unfollowing ends both.
+
+New feedback and failed checks go to the linked work session instead of the lead when
+that run can take them. Otherwise the lead gets them. Merge and close still go to the
+lead. This doesn't change the job's destinations; `thread = "none"` turns off the
+thread post, not delivery to the work session.
 
 Each tick asks GitHub once (one `gh api graphql` call for all followed PRs) which open ones changed
 since they were last read: state, head, comments, reviews, review threads and the checks of the

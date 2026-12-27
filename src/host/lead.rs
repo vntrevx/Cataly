@@ -928,12 +928,14 @@ impl<R: Runtime> Lead<R> {
             // turns idle or takes input again (see `watch`); the confirm tick is only the backstop.
             // A lead that takes no input (fenced, a paused goal) gets no batch, so a waiting wake
             // is not polled for it.
-            let ready = self
-                .current()
-                .is_some_and(|s| s.alive() && s.snapshot().takes_input());
+            let ready = self.current().filter(|s| s.alive()).map(|s| s.snapshot());
             let mut tick = if self.mailbox.unconfirmed().await
-                || (ready && self.mailbox.waking_pending().await)
-            {
+                || match ready {
+                    Some(s) if s.takes_input() => {
+                        self.mailbox.waking_for(s.status).await.unwrap_or(false)
+                    }
+                    _ => false,
+                } {
                 CONFIRM_TICK
             } else if waking || self.wants_autostart() || self.env.omp.report().is_none() {
                 AUTOSTART_TICK.min(SWEEP)
@@ -2205,7 +2207,15 @@ impl<R: Runtime> Lead<R> {
         let Some(id) = stored else {
             return Ok(receipt);
         };
-        self.wake.notify_one();
+        // The turn-end notification drains deferred watches. Don't run a flush
+        // for each observation while the lead is still working.
+        if !request.watch()
+            || self
+                .current()
+                .is_none_or(|s| s.snapshot().status != Status::Working)
+        {
+            self.wake.notify_one();
+        }
         Ok(self.mailbox.receipt(request.request_id, id).await)
     }
 

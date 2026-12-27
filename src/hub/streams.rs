@@ -1,5 +1,5 @@
 //! The lead's stream jobs (WS-02, WS-04; WS req. 71-75): a long-running command whose output lines
-//! that match a filter become events for the lead. Restart policy with backoff, an optional silence
+//! that match a filter become events. Only changes need attention. Backoff, an optional silence
 //! alert, oversized lines to a private file. The hub owns them: they outlive the lead's OMP process,
 //! are kept in the store with their used restarts and resume when the prior command is gone.
 //! The lead's tool forwards start, stop and list.
@@ -28,6 +28,8 @@ use crate::sys::command::{self, Exit, KILL_GRACE};
 
 /// A line longer than this is not filtered; it goes to a private file (WS req. 72).
 const LINE_MAX: usize = 64 * 1024;
+/// Characters in the preview; longer matches also keep their full masked text.
+const PREVIEW: usize = 300;
 /// Held jobs can still have a live child. Only an exhausted job gives the slot back.
 const JOBS_MAX: usize = 16;
 /// All listed jobs, exhausted ones included: they stay until `job.stop`, so this bounds their rows.
@@ -48,6 +50,12 @@ struct Spec {
     delay_s: u64,
     silence_m: Option<u64>,
     low: bool,
+    /// Digest of the last full match of this registration, not its preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_match: Option<String>,
+    /// An explicit work session and its run when this command was registered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    work: Option<(String, String)>,
     /// Restarts used so far, kept so a hub restart continues the count (WS req. 73).
     #[serde(default)]
     used: u32,
@@ -132,6 +140,7 @@ struct State {
     run: String,
     /// The grant that started this watch, including when restored from disk.
     binding: Option<String>,
+    work: Option<(String, String)>,
 }
 
 /// Running stream jobs.
@@ -192,6 +201,8 @@ fn spec_of(input: &Value) -> Result<Spec, String> {
         delay_s,
         silence_m,
         low: p::LOW.flag(input),
+        last_match: None,
+        work: None,
         used: 0,
         ended: false,
         last_exit: None,
@@ -239,6 +250,32 @@ impl Streams {
         owner
     }
 
+    async fn open_work(&self, key: &str) -> Result<Option<(String, String)>, String> {
+        let lookup = key.to_owned();
+        let Some(row) = self
+            .store
+            .read(move |r| r.lane(&lookup))
+            .await
+            .map_err(|e| e.to_string())?
+        else {
+            return Ok(None);
+        };
+        let rec: crate::lanes::record::Record = serde_json::from_str(&row.record)
+            .map_err(|e| format!("work session {key} record damaged: {e}"))?;
+        Ok((rec.key == key && rec.open()).then_some((rec.key, rec.run_id)))
+    }
+
+    /// Called under the registry write guard, before restoring or restarting a command.
+    async fn retire_stale(&self, spec: &Spec) -> Result<bool, String> {
+        if let Some((key, _)) = &spec.work
+            && self.open_work(key).await? != spec.work
+        {
+            self.stop_registered(&spec.name).await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Starts the stream jobs kept in the store (WS-04: the hub restores its own jobs). An ended job
     /// is listed again but not started; a running one continues its restart count.
     pub(crate) async fn resume(self: &Arc<Self>) {
@@ -252,13 +289,18 @@ impl Streams {
         };
         for (name, saved) in kept {
             let parsed = serde_json::from_str::<Spec>(&saved);
-            let (phase, restarts, last_exit, run) = match parsed {
+            let (phase, restarts, last_exit, run, work) = match parsed {
                 Ok(spec) if spec.name == name => {
-                    if !spec.ended {
-                        self.spawn(spec, None);
-                        continue;
-                    }
-                    (Phase::Exhausted, spec.used, spec.last_exit, spec.run)
+                    let phase = match self.retire_stale(&spec).await {
+                        Ok(true) => continue,
+                        Ok(false) if !spec.ended => {
+                            self.spawn(spec, None);
+                            continue;
+                        }
+                        Ok(false) => Phase::Exhausted,
+                        Err(reason) => Phase::Held(reason),
+                    };
+                    (phase, spec.used, spec.last_exit, spec.run, spec.work)
                 }
                 invalid => {
                     let error = invalid.err().map_or_else(
@@ -274,6 +316,7 @@ impl Streams {
                         0,
                         None,
                         String::new(),
+                        None,
                     )
                 }
             };
@@ -287,6 +330,7 @@ impl Streams {
                     stop: watch::channel(true).0,
                     run,
                     binding: None,
+                    work,
                 },
             );
         }
@@ -338,6 +382,14 @@ impl Streams {
                 ));
             }
         }
+        // A close cannot pass between checking this run and registering its watcher.
+        if !watching && p::KEY.raw(input).is_some_and(|v| !v.is_null()) {
+            let key = p::KEY.some(input)?;
+            spec.work = self.open_work(key).await?;
+            if spec.work.is_none() {
+                return Err(format!("no open work session '{key}'"));
+            }
+        }
         let saved = serde_json::to_string(&spec).map_err(|e| e.to_string())?;
         let inserted = self
             .store
@@ -363,7 +415,7 @@ impl Streams {
         drop(registry);
         match started.await {
             Ok(true) => Ok(format!(
-                "stream job {name} started; matching lines arrive as [event stream.line]"
+                "stream job {name} started; matching lines logged as [event stream.line]"
             )),
             Ok(false) => Ok(format!(
                 "stream job {name} registered; first attempt failed; see jobs"
@@ -376,6 +428,32 @@ impl Streams {
     /// removed the job keeps running and keeps its slot, so the hub never starts it again unasked.
     pub(crate) async fn stop(&self, name: &str) -> Result<String, String> {
         let _registry = self.registry.write().await;
+        if self.stop_registered(name).await? {
+            Ok(format!("stream job {name} stopped"))
+        } else {
+            Ok(format!(
+                "stream job {name} registration removed; no previous process was signalled"
+            ))
+        }
+    }
+
+    /// Keep the registry through removal so a replacement cannot inherit the stop.
+    pub(super) async fn stop_for_work(&self, key: &str, run: &str) -> Result<(), String> {
+        let _registry = self.registry.write().await;
+        let names: Vec<_> = self
+            .lock()
+            .iter()
+            .filter(|(_, s)| s.work.as_ref().is_some_and(|(k, r)| k == key && r == run))
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in names {
+            self.stop_registered(&name).await?;
+        }
+        Ok(())
+    }
+
+    /// The caller holds the registry write guard. True if a task was told to stop.
+    async fn stop_registered(&self, name: &str) -> Result<bool, String> {
         // A failed startup read can leave a durable registration out of the in-memory list.
         let removed = self
             .store
@@ -385,12 +463,10 @@ impl Streams {
         match self.lock().remove(name) {
             Some(state) if !matches!(state.phase, Phase::Held(_)) => {
                 let _ = state.stop.send(true);
-                Ok(format!("stream job {name} stopped"))
+                Ok(true)
             }
             None if removed == LeadDone::Count(0) => Err(format!("no stream job named {name}")),
-            _ => Ok(format!(
-                "stream job {name} registration removed; no previous process was signalled"
-            )),
+            _ => Ok(false),
         }
     }
 
@@ -473,6 +549,7 @@ impl Streams {
                 next_restart: None,
                 stop,
                 run: spec.run.clone(),
+                work: spec.work.clone(),
                 binding: match &spec.filter {
                     Filter::Questions(watch) => Some(watch.binding.clone()),
                     Filter::Lines(_) => None,
@@ -499,11 +576,6 @@ impl Streams {
             .is_some_and(|s| s.run == spec.run)
     }
 
-    async fn emit(&self, kind: EventKind, spec: &Spec, urgent: bool, value: &str) {
-        self.record(spec, Self::event(kind, spec, urgent, value))
-            .await;
-    }
-
     fn event(kind: EventKind, spec: &Spec, urgent: bool, value: &str) -> Emit {
         let field = if kind == EventKind::StreamLine {
             "line"
@@ -515,21 +587,40 @@ impl Streams {
             .with(field, value)
     }
 
-    async fn record(&self, spec: &Spec, emit: Emit) {
+    /// A silence, spill or end has no digest and breaks a run of identical matches.
+    async fn record(&self, spec: &mut Spec, mut emit: Emit, digest: Option<String>) -> bool {
         // A read of stdout can already contain several lines when stop takes the name away.
         // Check the run under the registry guard and keep it through the durable append.
         let _registry = self.registry.read().await;
         if !self.owns(spec) {
-            if let Some(path) = emit.body_path {
-                let _ = std::fs::remove_file(path);
-            }
-            return;
+            return false;
         }
-        if let Err(e) = self.jobs.hub_event(emit).await {
-            log::warn(
-                "stream event not recorded",
-                &[("job", &spec.name), ("error", &e)],
-            );
+        if let Some((key, run)) = &spec.work {
+            emit = emit.with("lane", key).with("run_id", run);
+        }
+        // A repeat still gets an event, but needs no rewrite of the saved job.
+        if digest.is_some() && digest == spec.last_match {
+            if let Err(e) = self.jobs.hub_event(emit.with("watch", "repeat")).await {
+                log::warn(
+                    "stream event not recorded",
+                    &[("job", &spec.name), ("error", &e)],
+                );
+                return false;
+            }
+            return true;
+        }
+        let notice = crate::jobs::event::hub_post(
+            emit.with("watch", "change"),
+            &self.jobs.ctx().config(),
+            crate::sys::now_ms(),
+        );
+        let previous = std::mem::replace(&mut spec.last_match, digest);
+        if self.save_progress(spec, Some(notice)).await {
+            self.jobs.stream().wake_after_commit();
+            true
+        } else {
+            spec.last_match = previous;
+            false
         }
     }
 
@@ -612,6 +703,33 @@ impl Streams {
         Some(child)
     }
 
+    /// A work session can close or reopen during the backoff.
+    async fn restart(&self, spec: &Spec) -> bool {
+        if spec.work.is_some() {
+            let _registry = self.registry.write().await;
+            if !self.owns(spec) {
+                return false;
+            }
+            match self.retire_stale(spec).await {
+                Ok(true) => return false,
+                Ok(false) => {}
+                Err(reason) => {
+                    self.hold(spec, reason);
+                    return false;
+                }
+            }
+        }
+        #[cfg(unix)]
+        if let Err(reason) = spec.owner.can_launch() {
+            self.hold(spec, reason);
+            return false;
+        }
+        self.update(spec, |s| {
+            s.phase = Phase::Starting;
+            s.next_restart = None;
+        })
+    }
+
     /// Runs the command until it is stopped or its restarts are used up (WS req. 73).
     async fn run(
         self: Arc<Self>,
@@ -653,7 +771,10 @@ impl Streams {
                 let _ = ready.send(child.is_ok());
             }
             let ended = match child {
-                Ok(child) => self.watch_output(&spec, &filter, child, &mut stopped).await,
+                Ok(child) => {
+                    self.watch_output(&mut spec, &filter, child, &mut stopped)
+                        .await
+                }
                 Err(e) => Some(format!("not started: {e}")),
             };
             drop(stderr_guard);
@@ -667,14 +788,13 @@ impl Streams {
             spec.last_exit = Some(exit.clone());
             if attempt >= spec.restarts {
                 spec.ended = true;
-                if !self.save_progress(&spec, None).await {
-                    self.hold(&spec, "could not record exhaustion".into());
-                    return;
-                }
-                self.update(&spec, |s| s.phase = Phase::Exhausted);
                 let reason = format!("exited ({exit}) and no restart is left");
-                self.emit(EventKind::StreamEnded, &spec, !spec.low, &reason)
-                    .await;
+                let notice = Self::event(EventKind::StreamEnded, &spec, !spec.low, &reason);
+                if self.record(&mut spec, notice, None).await {
+                    self.update(&spec, |s| s.phase = Phase::Exhausted);
+                } else {
+                    self.hold(&spec, "could not record exhaustion".into());
+                }
                 return;
             }
             // Keep both the existing ten doublings and the one-hour delay cap.
@@ -694,22 +814,16 @@ impl Streams {
                 () = tokio::time::sleep(wait) => {}
                 _ = stopped.changed() => return,
             }
-            #[cfg(unix)]
-            if let Err(reason) = spec.owner.can_launch() {
-                self.hold(&spec, reason);
+            if !self.restart(&spec).await {
                 return;
             }
-            self.update(&spec, |s| {
-                s.phase = Phase::Starting;
-                s.next_restart = None;
-            });
         }
     }
 
     /// Reads one child's output; `None` when the job was stopped, else how the child ended.
     async fn watch_output(
         &self,
-        spec: &Spec,
+        spec: &mut Spec,
         filter: &regex::Regex,
         mut child: command::Attached,
         stopped: &mut watch::Receiver<bool>,
@@ -731,7 +845,8 @@ impl Streams {
                     if let Some(s) = silence && !alerted && quiet_since.elapsed() >= s {
                         alerted = true;
                         let text = format!("no output for {} minute(s); still running", s.as_secs() / 60);
-                        self.emit(EventKind::StreamLine, spec, !spec.low, &text).await;
+                        let emit = Self::event(EventKind::StreamLine, spec, !spec.low, &text);
+                        self.record(spec, emit, None).await;
                     }
                     continue;
                 }
@@ -761,7 +876,13 @@ impl Streams {
         })
     }
 
-    async fn read_chunk(&self, spec: &Spec, filter: &regex::Regex, line: &mut Line, output: &[u8]) {
+    async fn read_chunk(
+        &self,
+        spec: &mut Spec,
+        filter: &regex::Regex,
+        line: &mut Line,
+        output: &[u8],
+    ) {
         let mut parts = output.split(|&b| b == b'\n');
         if let Some(first) = parts.next() {
             line.push(first);
@@ -772,23 +893,30 @@ impl Streams {
         }
     }
 
-    async fn line_ended(&self, spec: &Spec, filter: &regex::Regex, ended: Ended) {
+    async fn line_ended(&self, spec: &mut Spec, filter: &regex::Regex, ended: Ended) {
         match ended {
             Ended::Text(text) if filter.is_match(&text) => {
-                self.emit(
-                    EventKind::StreamLine,
-                    spec,
-                    !spec.low,
-                    &one_line(&text, 300),
-                )
-                .await;
+                let digest = crate::host::inbox::digest("stream.line", &text);
+                let masked = crate::sys::secrets::mask_all(&text);
+                let preview = one_line(&masked, PREVIEW);
+                let mut emit = Self::event(EventKind::StreamLine, spec, !spec.low, &preview);
+                // Masking a short credential can push the tail past the preview.
+                let long = |s: &str| s.len() > PREVIEW && s.chars().nth(PREVIEW).is_some();
+                if long(&text) || long(&masked) {
+                    emit.body = Some(masked);
+                }
+                self.record(spec, emit, Some(digest)).await;
             }
             Ended::Text(_) => {}
             Ended::Saved(note, file) => {
                 let mut emit = Self::event(EventKind::StreamLine, spec, !spec.low, &note);
-                // The event owns the file: store maintenance removes it with the event.
-                emit.body_path = file.map(|f| f.display().to_string());
-                self.record(spec, emit).await;
+                // Only a committed event transfers ownership to store maintenance.
+                emit.body_path = file.as_ref().map(|f| f.display().to_string());
+                if !self.record(spec, emit, None).await
+                    && let Some(path) = file
+                {
+                    let _ = std::fs::remove_file(path);
+                }
             }
         }
     }
@@ -1084,18 +1212,19 @@ mod tests {
             dir.join("files"),
             watch::channel(false).1,
         );
-        let spec = spec_of(&json!({
+        let mut spec = spec_of(&json!({
             "name": "eof",
             "argv": ["sh", "-c", "printf 'ignored\\r\\ntail\\r'"],
             "filter": "tail\\r$",
         }))
         .unwrap();
+        save(&ctx, &spec).await;
         let filter = line_filter(&spec);
         let child = command::attach(&spec.argv, Some(&dir), &[], None, 0).unwrap();
         let mut stop_rx = streams.register(&spec);
         assert_eq!(
             streams
-                .watch_output(&spec, &filter, child, &mut stop_rx)
+                .watch_output(&mut spec, &filter, child, &mut stop_rx)
                 .await
                 .as_deref(),
             Some("status 0")
@@ -1144,11 +1273,12 @@ mod tests {
         );
         crate::sys::fs::ensure_private_dir(&files.join("streams")).unwrap();
         // 200 KiB without a line end, then the line stays open until the test closes stdin.
-        let spec = spec_of(&json!({
+        let mut spec = spec_of(&json!({
             "name": "long",
             "argv": ["sh", "-c", "head -c 204800 /dev/zero | tr '\\0' x; cat >/dev/null; printf 'tail\\r\\n'"],
         }))
         .unwrap();
+        save(&ctx, &spec).await;
         let filter = line_filter(&spec);
         let mut child = command::attach(&spec.argv, Some(&dir), &[], None, 0).unwrap();
         let gate = child.take_stdin().unwrap();
@@ -1156,7 +1286,7 @@ mod tests {
         let reader = Arc::clone(&streams);
         let watching = tokio::spawn(async move {
             reader
-                .watch_output(&spec, &filter, child, &mut stop_rx)
+                .watch_output(&mut spec, &filter, child, &mut stop_rx)
                 .await
         });
 
@@ -1283,6 +1413,220 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    fn watch_of(event: &crate::store::EventRecord) -> String {
+        crate::jobs::event::field(event.fields.as_deref(), "watch").unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_the_previous_match_of_the_same_registration_repeats() {
+        let (ctx, _stop, dir) = crate::jobs::tests::ctx_with("", "streams-changes");
+        let streams = Streams::new(
+            crate::jobs::tests::jobs_of(&ctx),
+            ctx.store.clone(),
+            dir.to_path_buf(),
+            dir.join("files"),
+            watch::channel(false).1,
+        );
+        let input = json!({"name": "one", "argv": ["true"], "filter": "^[AB]$"});
+        let mut one = spec_of(&input).unwrap();
+        save(&ctx, &one).await;
+        let _first = streams.register(&one);
+        let filter = line_filter(&one);
+        let mut line = Line::new(dir.to_path_buf(), "one");
+        streams
+            .read_chunk(&mut one, &filter, &mut line, b"A\nignored\n")
+            .await;
+
+        // Recover from the saved registration, with another watcher producing the same lines.
+        let mut one = kept_specs(&ctx).await.pop().unwrap();
+        let mut two = spec_of(&sleeper("two")).unwrap();
+        save(&ctx, &two).await;
+        let _second = streams.register(&two);
+        let mut other = Line::new(dir.to_path_buf(), "two");
+        streams
+            .read_chunk(&mut two, &filter, &mut other, b"A\nB\n")
+            .await;
+        streams
+            .read_chunk(&mut one, &filter, &mut line, b"A\nB\nB\nA\n")
+            .await;
+        let events = ctx.store.read(|r| r.events_after(0, 20)).await.unwrap();
+        assert_eq!(
+            events.iter().map(watch_of).collect::<Vec<_>>(),
+            [
+                "change", "change", "change", "repeat", "change", "repeat", "change"
+            ]
+        );
+        assert!(events.iter().all(|e| e.body.is_none() && e.urgent));
+
+        let silent = Streams::event(EventKind::StreamLine, &one, true, "no output");
+        streams.record(&mut one, silent, None).await;
+        streams
+            .read_chunk(&mut one, &filter, &mut line, b"A\n")
+            .await;
+        streams
+            .line_ended(&mut one, &filter, Ended::Saved("spill".into(), None))
+            .await;
+        streams
+            .read_chunk(&mut one, &filter, &mut line, b"A\n")
+            .await;
+        streams.stop("one").await.unwrap();
+        let mut fresh = spec_of(&input).unwrap();
+        save(&ctx, &fresh).await;
+        let _fresh = streams.register(&fresh);
+        streams
+            .read_chunk(&mut fresh, &filter, &mut line, b"A\n")
+            .await;
+        let after = events.last().unwrap().id;
+        let changes = ctx
+            .store
+            .read(move |r| r.events_after(after, 10))
+            .await
+            .unwrap();
+        assert_eq!(changes.len(), 5);
+        assert!(changes.iter().all(|e| watch_of(e) == "change"));
+    }
+
+    #[tokio::test]
+    async fn changes_beyond_the_preview_keep_the_masked_full_line() {
+        let (ctx, _stop, dir) = crate::jobs::tests::ctx_with("", "streams-preview");
+        let streams = Streams::new(
+            crate::jobs::tests::jobs_of(&ctx),
+            ctx.store.clone(),
+            dir.to_path_buf(),
+            dir.join("files"),
+            watch::channel(false).1,
+        );
+        let mut spec = spec_of(&sleeper("long")).unwrap();
+        save(&ctx, &spec).await;
+        let _running = streams.register(&spec);
+        let filter = line_filter(&spec);
+        let prefix = "界".repeat(300);
+        for suffix in [
+            "",
+            " A token=private",
+            " B token=private",
+            " B token=private",
+        ] {
+            let line = Ended::Text(format!("{prefix}{suffix}"));
+            streams.line_ended(&mut spec, &filter, line).await;
+        }
+        let events = ctx.store.read(|r| r.events_after(0, 10)).await.unwrap();
+        assert_eq!(
+            events.iter().map(watch_of).collect::<Vec<_>>(),
+            ["change", "change", "change", "repeat"]
+        );
+        assert!(events[0].body.is_none());
+        assert_eq!(events[1].text, events[2].text);
+        assert_eq!(events[1].body, Some(format!("{prefix} A token=[masked]")));
+        assert_eq!(events[2].body, Some(format!("{prefix} B token=[masked]")));
+        assert_eq!(events[3].body, events[2].body);
+
+        // Exactly 300 characters before masking, split across reads inside the credential.
+        let prefix = "界".repeat(PREVIEW - 10);
+        let mut line = Line::new(dir.to_path_buf(), "long");
+        for tail in [b"x A\n", b"x B\n"] {
+            line.push(prefix.as_bytes());
+            line.push(b" token=");
+            streams
+                .read_chunk(&mut spec, &filter, &mut line, tail)
+                .await;
+        }
+        let after = events[3].id;
+        let expanded = ctx
+            .store
+            .read(move |r| r.events_after(after, 10))
+            .await
+            .unwrap();
+        assert_eq!(expanded[0].text, expanded[1].text);
+        assert_eq!(expanded[0].body, Some(format!("{prefix} token=[masked] A")));
+        assert_eq!(expanded[1].body, Some(format!("{prefix} token=[masked] B")));
+        assert_eq!(watch_of(&expanded[1]), "change");
+    }
+
+    #[tokio::test]
+    async fn a_command_only_follows_the_open_run_named_by_key() {
+        let (ctx, _stop, dir) = crate::jobs::tests::ctx_with("", "streams-work");
+        let streams = Streams::new(
+            crate::jobs::tests::jobs_of(&ctx),
+            ctx.store.clone(),
+            dir.to_path_buf(),
+            dir.join("files"),
+            watch::channel(false).1,
+        );
+        let input = json!({
+            "name": "ci", "key": "build", "argv": ["sh", "-c", "echo green"],
+            "restarts": 0, "low": true,
+        });
+        assert!(streams.start(&input).await.is_err());
+        assert!(kept_specs(&ctx).await.is_empty());
+        ctx.store
+            .lanes(crate::store::lanes::LaneWrite::Save {
+                key: "build".into(),
+                state: "running".into(),
+                outcome: None,
+                thread: None,
+                opened_ms: 1,
+                closed_ms: None,
+                record: json!({
+                    "key": "build", "run_id": "first", "state": "running", "opened_ms": 1,
+                    "title": "Build", "brief": "Compile", "cwd": ".", "model": "test",
+                    "look_only": false, "checks": [], "worktrees": [], "earlier_ids": [],
+                    "objection": [], "receipt": [], "watch": {"dialogs": [], "active_noticed": false}
+                })
+                .to_string(),
+                expect: None,
+                note: None,
+                owner: None,
+            })
+            .await
+            .unwrap();
+        // A persisted command belongs to the original run, not another run of the same key.
+        let mut stale = spec_of(&input).unwrap();
+        stale.work = Some(("build".into(), "earlier".into()));
+        save(&ctx, &stale).await;
+        streams.resume().await;
+        assert!(kept_specs(&ctx).await.is_empty());
+        assert!(streams.lock().is_empty());
+
+        let mut live = streams.jobs.stream().subscribe();
+        streams.start(&input).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                live.changed().await.unwrap();
+                if kept_specs(&ctx).await[0].ended {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let events = ctx.store.read(|r| r.events_after(0, 10)).await.unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind, "stream.line");
+        assert_eq!(events[1].kind, "stream.ended");
+        for event in &events {
+            let fields: Value = serde_json::from_str(event.fields.as_deref().unwrap()).unwrap();
+            assert_eq!(fields["lane"], "build");
+            assert_eq!(fields["run_id"], "first");
+            assert_eq!(fields["watch"], "change");
+            assert!(!event.urgent);
+        }
+
+        let mut running = sleeper("running");
+        running["key"] = json!("build");
+        streams.start(&running).await.unwrap();
+        streams.start(&sleeper("build")).await.unwrap();
+        streams.stop_for_work("build", "earlier").await.unwrap();
+        assert_eq!(listed(&streams), ["build", "ci", "running"]);
+        streams.stop_for_work("build", "first").await.unwrap();
+        assert_eq!(listed(&streams), ["build"]);
+        assert_eq!(kept_specs(&ctx).await.len(), 1);
+        streams.start(&sleeper("running")).await.unwrap();
+        streams.stop_for_work("build", "first").await.unwrap();
+        assert_eq!(listed(&streams), ["build", "running"]);
+        agree_and_stop_all(&ctx, &streams).await;
     }
 
     #[tokio::test]
@@ -1456,6 +1800,18 @@ mod tests {
             .unwrap();
         let new = spec_of(&input).unwrap();
         save(&ctx, &new).await;
+        // The old reader still owns its local state, but not the durable registration.
+        let _reader = streams.register(&old);
+        let mut line = Line::new(dir.to_path_buf(), "same");
+        line.push(&vec![b'x'; LINE_MAX + 1]);
+        let (note, path) = saved_path(line.finish());
+        let filter = line_filter(&old);
+        streams
+            .line_ended(&mut old, &filter, Ended::Saved(note, Some(path.clone())))
+            .await;
+        assert!(!path.exists(), "no event owns the rejected spill");
+        let events = ctx.store.read(|r| r.events_after(0, 1)).await.unwrap();
+        assert!(events.is_empty(), "{events:?}");
         old.ended = true;
         streams.save_progress(&old, None).await;
         let kept = kept_specs(&ctx).await;
@@ -1545,13 +1901,13 @@ mod tests {
         );
         let spill_dir = files.join("streams");
         crate::sys::fs::ensure_private_dir(&spill_dir).unwrap();
-        let old = spec_of(&sleeper("same")).unwrap();
+        let mut old = spec_of(&sleeper("same")).unwrap();
         save(&ctx, &old).await;
         let stopped = streams.register(&old);
         let filter = line_filter(&old);
         let mut line = Line::new(spill_dir.clone(), "same");
         streams
-            .read_chunk(&old, &filter, &mut line, b"before stop\n")
+            .read_chunk(&mut old, &filter, &mut line, b"before stop\n")
             .await;
         for _ in 0..=LINE_MAX / CHUNK {
             line.push(&[b'x'; CHUNK]);
@@ -1572,12 +1928,14 @@ mod tests {
         streams.stop("same").await.unwrap();
         assert!(*stopped.borrow());
         streams.start(&sleeper("same")).await.unwrap();
-        let new = kept_specs(&ctx).await.pop().unwrap();
+        let mut new = kept_specs(&ctx).await.pop().unwrap();
         assert_ne!(old.run, new.run);
-        streams.read_chunk(&old, &filter, &mut line, buffered).await;
+        streams
+            .read_chunk(&mut old, &filter, &mut line, buffered)
+            .await;
         let mut line = Line::new(spill_dir, "same");
         streams
-            .read_chunk(&new, &filter, &mut line, b"replacement line\n")
+            .read_chunk(&mut new, &filter, &mut line, b"replacement line\n")
             .await;
 
         let events = ctx.store.read(|r| r.events_after(0, 10)).await.unwrap();

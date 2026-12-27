@@ -4,17 +4,23 @@
 
 - A progress report now goes through even if the shared work tool includes submission
   evidence. Only a submission uses that evidence.
-+- A long note no longer prevents a work session from opening. If the request exceeds
-+  64 KiB, Cataly keeps the owner's words intact and tells the lead in `work.open`
-+  whether it shortened or omitted the note.
-+- If a turn ends before a steer is sent, the hub queues the message with the same
-+  request ID once the session is confirmed idle and ready. It never resends an
-+  unconfirmed steer.
-+- In Discord, use `/super`, `/super-plan`, `/super-research`, `/super-run` or
-+  `/super-graph` to start work in a new public thread or continue in an existing work
-+  thread. To use a local Superkit plugin already loaded by OMP, set
-+  `superkit_local_path` under `[sessions]`. Remove this setting before rolling back
-+  to 0.3.1 or earlier.
+- A long note no longer prevents a work session from opening. If the request exceeds
+  64 KiB, Cataly keeps the owner's words intact and tells the lead in `work.open`
+  whether it shortened or omitted the note.
+- If a turn ends before a steer is sent, the hub queues the message with the same
+  request ID once the session is confirmed idle and ready. It never resends an
+  unconfirmed steer.
+- In Discord, use `/super`, `/super-plan`, `/super-research`, `/super-run` or
+  `/super-graph` to start work in a new public thread or continue in an existing work
+  thread. To use a local Superkit plugin already loaded by OMP, set
+  `superkit_local_path` under `[sessions]`. Remove this setting before rolling back
+  to 0.3.1 or earlier.
+- Command watches keep all matches in the event log but notify on changes only,
+  without interrupting a lead mid-reply. Only the latest pending progress report
+  per work session travels with the next update. All reports remain available.
+- `job.start` can watch for a work session by `key`. A linked work session also
+  receives new PR feedback and failed checks directly, without paging the lead too.
+  Stop linked command watches before rolling back to 0.3.1 or earlier.
 
 ## 0.3.1 (2026-12-27)
 

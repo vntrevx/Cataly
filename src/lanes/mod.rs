@@ -366,13 +366,15 @@ enum PinMatch<'a> {
 
 impl Record {
     /// A submitted proof awaits review, not a new instruction to work.
-    pub(crate) fn can_continue(&self) -> bool {
-        self.worker.is_none()
-            && matches!(self.state, State::Running | State::Rejected)
+    fn accepts_work(&self) -> bool {
+        matches!(self.state, State::Running | State::Rejected)
             && self.intent.is_none()
             && self.pending_reopen.is_none()
-            && self.model_request.is_none()
             && self.desk_draft != Some(true)
+    }
+
+    pub(crate) fn can_continue(&self) -> bool {
+        self.accepts_work() && self.worker.is_none() && self.model_request.is_none()
     }
 
     fn check_pin<'a>(
@@ -540,6 +542,77 @@ impl<R: Runtime> Lanes<R> {
             target: key.to_string(),
             store: self.env.store.clone(),
         }
+    }
+
+    /// A replay follows the first recipient, even if the lane closed or came back
+    /// after a lead fallback. Inbox identities are local to each recipient.
+    /// Return true when handled, including late output from an ended run's watch.
+    pub(crate) async fn job_notice(
+        &self,
+        key: &str,
+        run: &str,
+        message: &mut Message,
+    ) -> Result<bool, String> {
+        let event = message
+            .identity
+            .clone()
+            .ok_or("missing job event identity")?;
+        let id = inbox::job_identity(run, &event);
+        let lane = key.to_string();
+        let (on_lane, on_lead, id) = self
+            .env
+            .store
+            .read(move |r| {
+                Ok((
+                    r.identity_known(&lane, &id)?,
+                    r.identity_known(inbox::LEAD, &event)?,
+                    id,
+                ))
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        if on_lane || on_lead {
+            return Ok(on_lane);
+        }
+
+        let _turn = self.turn(key).await?;
+        // A command can finish after work.ended. Its output stays in the log;
+        // unlike PR feedback it isn't work for the lead or a replacement run.
+        let watch = message.sender == inbox::WATCH_SENDER;
+        let Some((rec, _)) = self.open_row(key).await? else {
+            return Ok(watch);
+        };
+        if rec.run_id != run || !rec.open() {
+            return Ok(watch);
+        }
+        if !rec.accepts_work() || rec.lost.is_some() {
+            return Ok(false);
+        }
+        let gate = self.inboxes.gate(key);
+        let _writer = gate.writer.lock().await;
+        let Some(session) = self.session(key) else {
+            return Ok(false);
+        };
+        let snap = session.snapshot();
+        if rec.handle.as_ref() != Some(&snap.handle)
+            || rec.session_id != snap.session_id
+            || rec.session_file != snap.session_file
+            || snap.reason.is_some()
+            || snap.quota_blocked.is_some()
+            || crate::host::goal_block(snap.goal.as_ref()).is_some()
+        {
+            return Ok(false);
+        }
+
+        // The lane's watch owns the OMP write, behind any pending model change.
+        let original = message.identity.replace(id);
+        let admitted = self.mailbox(key).admit(message).await;
+        message.identity = original;
+        admitted?;
+        if message.urgent {
+            gate.admitted.notify_one();
+        }
+        Ok(true)
     }
 
     /// Keep the run check and admission together, just like work.send. During
@@ -2970,6 +3043,7 @@ struct Inboxes(Mutex<HashMap<String, Arc<InboxGate>>>);
 struct InboxGate {
     /// While a model request is pending, admit messages without sending them to the old model.
     writer: AsyncMutex<bool>,
+    admitted: Notify,
     paused_answer: Notify,
     sent: Notify,
 }
@@ -3741,6 +3815,91 @@ mod tests {
         assert_eq!(prompts.len(), 1);
         let text = prompts[0]["message"].as_str().unwrap();
         assert_eq!(text.matches("[scheduled reset confirmed]").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn late_watch_output_stays_in_the_log_but_pr_feedback_falls_back() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("ended-watch");
+        let (lanes, mut rec) = registration_lane(store, &dir).await;
+        let key = &rec.key;
+        let (_, rev) = lanes.load(key).await.unwrap();
+        rec.state = State::Closed;
+        lanes.save(&rec, Some(rev), None).await.unwrap();
+        for run in ["run", "previous"] {
+            let mut notice = Message {
+                sender: inbox::WATCH_SENDER.into(),
+                text: "finished".into(),
+                urgent: true,
+                owner: false,
+                identity: Some(format!("event:{run}")),
+                request_id: None,
+            };
+            assert!(lanes.job_notice(key, run, &mut notice).await.unwrap());
+            notice.sender = HUB_SENDER.into();
+            assert!(!lanes.job_notice(key, run, &mut notice).await.unwrap());
+        }
+        assert!(lanes.mailbox(key).list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn job_notices_stay_with_the_first_recipient_and_original_run() {
+        use crate::host::testing::{Fake, spec};
+
+        let (store, _writer, dir) = crate::store::tests::open_temp("lane-job-notice");
+        let (lanes, mut rec) = registration_lane(store, &dir).await;
+        let fake = Fake::start();
+        fake.set(|s| s.goal = Some("paused"));
+        let mut start = spec("handle", None);
+        start.role = crate::host::Role::Lane;
+        let (session, _) = fake.bind(start).await.unwrap();
+        let key = &rec.key;
+        let (_, rev) = lanes.load(key).await.unwrap();
+        rec.session_id = Some(fake.session_id());
+        rec.session_file = Some(fake.file().display().to_string());
+        let rev = lanes.save(&rec, Some(rev), None).await.unwrap();
+        lanes.live_map().insert(key.clone(), Arc::clone(&session));
+
+        // The lead took the first notice while the goal was paused. A cursor
+        // replay after the goal resumes must not send a second copy to the lane.
+        let mut notice = Message {
+            sender: HUB_SENDER.into(),
+            text: "first review".into(),
+            urgent: true,
+            owner: false,
+            identity: Some("event:1".into()),
+            request_id: None,
+        };
+        assert!(!lanes.job_notice(key, "run", &mut notice).await.unwrap());
+        lanes.mailbox(inbox::LEAD).admit(&notice).await.unwrap();
+        fake.set(|s| s.goal = Some("active"));
+        session.refresh().await.unwrap();
+        assert!(!lanes.job_notice(key, "run", &mut notice).await.unwrap());
+
+        // Reopen keeps the transcript. Neither a delayed event nor an admitted
+        // quiet note from the old run may join the new run's first wake.
+        notice.identity = Some("event:2".into());
+        notice.text = "old build".into();
+        notice.urgent = false;
+        assert!(lanes.job_notice(key, "run", &mut notice).await.unwrap());
+        rec.run_id = "new".into();
+        lanes.save(&rec, Some(rev), None).await.unwrap();
+        assert!(lanes.job_notice(key, "run", &mut notice).await.unwrap());
+        notice.identity = Some("event:3".into());
+        notice.text = "new build".into();
+        notice.urgent = true;
+        assert!(!lanes.job_notice(key, "run", &mut notice).await.unwrap());
+        notice.sender = inbox::WATCH_SENDER.into();
+        assert!(lanes.job_notice(key, "run", &mut notice).await.unwrap());
+        assert!(lanes.job_notice(key, "new", &mut notice).await.unwrap());
+        lanes.flush_inbox(key, &session, false).await;
+        let prompts = fake.seen("prompt");
+        assert_eq!(prompts.len(), 1);
+        let text = prompts[0]["message"].as_str().unwrap();
+        assert!(text.contains("new build"), "{text}");
+        assert!(
+            !text.contains("old build") && !text.contains("first review"),
+            "{text}"
+        );
     }
 
     /// Two flushes of one lane's inbox at once (a turn end and the confirmation beat, a lead's

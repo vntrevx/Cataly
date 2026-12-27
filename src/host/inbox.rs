@@ -7,7 +7,8 @@
 //! either at once, and the terminal runtime's bridge steers only a streaming turn), anything else
 //! waits. A target that takes no input (held, a dialog, a paused goal) gets no batch at all until
 //! it takes input again: a steer would answer the dialog. Quiet notes never wake a session; they go
-//! out with the next wake. Pending messages go out in arrival-ordered batches of at most 256 KiB,
+//! out with the next wake. A lead watch waits for idle and yields to other waking messages.
+//! Eligible messages go out in arrival-ordered batches of at most 256 KiB,
 //! including the envelope. Every batch is a delivery whose text starts with the marker
 //! `[cataly:<id>]`; it is delivered only when a user entry carrying the marker is found in the
 //! target session file (OMP's answer to a steer or follow-up only says it was queued). OMP sends a
@@ -60,6 +61,8 @@ const RECHECKS: [Duration; 3] = [
 const LEFT_KEEP_MS: i64 = 24 * 60 * 60 * 1000;
 /// Sender label of the hub's own notices.
 pub(crate) const HUB_SENDER: &str = "cataly";
+/// Monitoring updates, not input for a running lead.
+pub(crate) const WATCH_SENDER: &str = "cataly:watch";
 /// The lead's notice of its entries in doubt wakes it at most this often; in between, a notice waits
 /// for its next wake. The owner's in-doubt alarm keeps the same cadence (COORD req. 20).
 const ALARM_EVERY_MS: i64 = 15 * 60 * 1000;
@@ -74,6 +77,15 @@ const ID_WIDTH: &str = "0000000000000000";
 // This sender is created only by the trusted lane dispatcher. Relay text is always below
 // the sender line, and lane keys cannot contain a colon.
 const WORKFLOW_SENDER: &str = "lead:workflow:";
+
+/// A reopened lane can keep the same transcript but not the previous run's job notices.
+pub(crate) fn job_identity(run: &str, event: &str) -> String {
+    format!("job:{run}:{event}")
+}
+
+fn job_run(identity: &str) -> Option<&str> {
+    Some(identity.strip_prefix("job:")?.rsplit_once(":event:")?.0)
+}
 
 pub(crate) fn workflow_sender(workflow: Workflow) -> String {
     format!("{WORKFLOW_SENDER}{}", workflow.name())
@@ -103,6 +115,12 @@ pub(crate) struct Message {
     pub(crate) identity: Option<String>,
     /// Caller request ID for an idempotent submission (HOST req. 56-57).
     pub(crate) request_id: Option<String>,
+}
+
+impl Message {
+    pub(super) fn watch(&self) -> bool {
+        !self.owner && self.sender == WATCH_SENDER
+    }
 }
 
 /// Where a message stands (COORD req. 25, HOST req. 58).
@@ -449,6 +467,24 @@ pub(super) struct Limits {
 }
 
 impl Limits {
+    /// A steer reaches the next tool boundary. If only background work is
+    /// running, a follow-up can start now. Never steer through an open dialog:
+    /// OMP would take that as leaving the question.
+    fn delivery(self, snapshot: &Snapshot) -> Option<(&'static str, Timing)> {
+        if !snapshot.takes_input() {
+            return None;
+        }
+        let (kind, timing) = match snapshot.status {
+            Status::Idle => ("wake", Timing::Idle),
+            Status::Working if snapshot.activity == Activity::Streaming => {
+                ("steer", Timing::Working)
+            }
+            Status::Working => ("follow_up", Timing::Working),
+            _ => return None,
+        };
+        Some((kind, self.timing(snapshot, timing)?))
+    }
+
     fn timing(self, snapshot: &Snapshot, normal: Timing) -> Option<Timing> {
         if !self.unpinned {
             return Some(normal);
@@ -479,6 +515,32 @@ enum Continuations {
     None,
     First(usize),
     Stale(usize),
+}
+
+/// A watch can wake an idle lead but never interrupt its turn. When another
+/// message already needs a turn, only quiet updates may accompany it.
+fn select_watches(rows: &mut Vec<InboxRow>, extra: &mut Option<&Message>, idle: bool) -> usize {
+    let first = |owner, urgent, sender: &str| owner || (urgent && sender != WATCH_SENDER);
+    let other = idle
+        && (rows.iter().any(|r| first(r.owner, r.urgent, &r.sender))
+            || extra.is_some_and(|m| first(m.owner, m.urgent, &m.sender)));
+    let include = |owner, urgent: bool, sender: &str| {
+        owner || sender != WATCH_SENDER || (idle && (!urgent || !other))
+    };
+    rows.retain(|r| include(r.owner, r.urgent, &r.sender));
+    *extra = extra.filter(|m| include(m.owner, m.urgent, &m.sender));
+    // Reserve space for the wake before fitting quiet watches. Restore the
+    // selected prefix's arrival order before numbering the prompt.
+    if idle
+        && let Some(at) = rows.iter().position(|r| r.owner || r.urgent)
+        && at > 0
+        && let Some(prefix) = rows.get_mut(..=at)
+        && prefix.iter().take(at).all(|r| r.sender == WATCH_SENDER)
+    {
+        prefix.rotate_right(1);
+        return at + 1;
+    }
+    0
 }
 
 /// A batch ready to be recorded and written.
@@ -529,20 +591,25 @@ impl Mailbox {
         limits: Limits,
         live: bool,
     ) -> Result<(Receipt, Option<i64>, Vec<Note>), String> {
+        // The lead's existing turn-end notification will drain these. Don't load every
+        // earlier watch or search the running transcript on each new observation.
+        let watch = self.target == LEAD && req.watch();
+        if watch && session.is_some_and(|s| s.snapshot().status == Status::Working) {
+            let (receipt, stored) = self.admit(req).await?;
+            return Ok((receipt, stored, Vec::new()));
+        }
         let admit = self.offer(req)?;
         let early = req
             .request_id
             .clone()
             .filter(|_| live && self.target == LEAD && req.identity.is_none())
             .map(|rid| (wake_id(&self.target, &rid), rid));
-        // A scheduled continuation must pass the same binding check on its first
-        // write as on a later flush. Admit it durably before choosing a batch.
-        let bound = req
-            .identity
-            .as_deref()
-            .and_then(Continuation::binding)
-            .is_some();
-        let alive = session.filter(|s| !bound && s.alive());
+        // Check run and conversation bindings even on the first write. A quiet
+        // watch must replace its old progress note before we choose a batch.
+        let bound = req.identity.as_deref().is_some_and(|id| {
+            Continuation::binding(id).is_some() || (self.target != LEAD && job_run(id).is_some())
+        });
+        let alive = session.filter(|s| !bound && (!watch || req.urgent) && s.alive());
         // A running turn can queue more input without a transcript scan per earlier write.
         // Use the same view to choose the batch: this exception must never admit an idle wake.
         let (target, wake) = (self.target.clone(), early.clone());
@@ -940,11 +1007,15 @@ impl Mailbox {
 
     /// Whether a message that wakes the target (urgent or the owner's) still waits to be written.
     pub(crate) async fn waking_pending(&self) -> bool {
+        self.waking_for(Status::Idle).await.unwrap_or(false)
+    }
+
+    pub(super) async fn waking_for(&self, status: Status) -> Result<bool, StoreError> {
         let target = self.target.clone();
+        let skip = (target == LEAD && status == Status::Working).then_some(WATCH_SENDER);
         self.store
-            .read(move |r| r.inbox_waking_pending(&target))
+            .read(move |r| r.inbox_waking_pending(&target, skip))
             .await
-            .unwrap_or(false)
     }
 
     async fn sent(&self) -> Result<Vec<DeliveryRow>, StoreError> {
@@ -1029,21 +1100,15 @@ impl Mailbox {
                 }
                 Check::Parked => {}
                 Check::Resend => {
-                    // A parked lane can reopen the very same transcript under a new
-                    // run. Proven absence lets us re-batch unaffected rows separately.
-                    if self.target != LEAD
-                        && let Some(view) = current.as_deref()
-                    {
-                        let id = delivery.id.clone();
-                        let rows = self.store.read(move |r| r.inbox_rows_of(&id)).await?;
-                        if let Continuations::Stale(_) = self.continuations(&rows, view).await? {
-                            self.resolve(&delivery.id, "superseded", None).await?;
-                            continue;
-                        }
-                    }
+                    let (Some(session), Some(view)) = (session, current.as_deref()) else {
+                        return Ok(notes);
+                    };
+                    let Some(idle) = self.replay_timing(&delivery, view).await? else {
+                        continue;
+                    };
                     if !blocked
-                        && let (Some(session), Some(view)) = (session, current.as_deref())
-                        && let Some(note) = self.resend(&delivery, session, view, limits).await?
+                        && let Some(note) =
+                            self.resend(&delivery, session, view, limits, idle).await?
                     {
                         notes.push(note);
                     }
@@ -1291,6 +1356,36 @@ impl Mailbox {
         }
     }
 
+    /// A proven-absent batch keeps its original destination and timing. A
+    /// deferred watch must not get in the way of later owner input.
+    async fn replay_timing(
+        &self,
+        delivery: &DeliveryRow,
+        view: &Snapshot,
+    ) -> Result<Option<Timing>, StoreError> {
+        let id = delivery.id.clone();
+        let rows = self.store.read(move |r| r.inbox_rows_of(&id)).await?;
+        if self.target != LEAD {
+            // A parked lane can reopen the same transcript under a new run.
+            if let Continuations::Stale(_) = self.continuations(&rows, view).await? {
+                self.resolve(&delivery.id, "superseded", None).await?;
+                return Ok(None);
+            }
+        } else if rows.iter().any(|r| r.sender == WATCH_SENDER) && !rows.iter().any(|r| r.owner) {
+            // A quiet watch can ride with owner input. Replay that original
+            // envelope as owner input, not as an independent monitor wake.
+            if view.status != Status::Idle
+                || view.quota_blocked.is_some()
+                || (rows.iter().any(|r| r.urgent && r.sender == WATCH_SENDER)
+                    && self.waking_for(Status::Working).await?)
+            {
+                return Ok(None);
+            }
+            return Ok(Some(Timing::Idle));
+        }
+        Ok(Some(Timing::Any))
+    }
+
     /// Resends a batch once with the same ID into the same session (DISC-IN req. 50, DESIGN 9.3).
     /// The resend is recorded first, alongside the readback the write needs, so a stop after the
     /// write can never make it look unsent; when nothing was written the record is put back, and the
@@ -1301,11 +1396,12 @@ impl Mailbox {
         session: &S,
         snapshot: &Snapshot,
         limits: Limits,
+        idle: Timing,
     ) -> Result<Option<Note>, StoreError> {
         let workflow = batch_workflow(&d.text);
         let normal = match (snapshot.status, workflow) {
             (Status::Idle, Some(_)) => Timing::Idle,
-            (Status::Idle, None) => Timing::Any,
+            (Status::Idle, None) => idle,
             // The previous batch may still be awaiting its marker. Don't race it with a wake.
             (Status::Working, None) => Timing::Working,
             _ => return Ok(None),
@@ -1391,19 +1487,24 @@ impl Mailbox {
         self.write(session, id, outgoing, inbox).await
     }
 
-    /// Ordinary inbox rows follow their mailbox. Only reset notices carry a
-    /// conversation binding; no lane lookup on the ordinary delivery path.
+    /// Resets bind a conversation; job notices bind only the work run. Read the
+    /// lane once for both, never for ordinary mail.
     async fn continuations(
         &self,
         rows: &[InboxRow],
         snapshot: &Snapshot,
     ) -> Result<Continuations, StoreError> {
-        let mut lane = None;
+        let mut lane: Option<crate::lanes::record::Record> = None;
         let mut found = Continuations::None;
         for (index, row) in rows.iter().enumerate() {
-            let Some(binding) = row.identity.as_deref().and_then(Continuation::binding) else {
+            let Some(identity) = row.identity.as_deref() else {
                 continue;
             };
+            let binding = Continuation::binding(identity);
+            let run = job_run(identity).filter(|_| self.target != LEAD);
+            if binding.is_none() && run.is_none() {
+                continue;
+            }
             if self.target != LEAD && lane.is_none() {
                 let key = self.target.clone();
                 let stored = self.store.read(move |r| r.lane(&key)).await?;
@@ -1412,6 +1513,12 @@ impl Mailbox {
                 };
                 lane = Some(rec);
             }
+            let Some(binding) = binding else {
+                if lane.as_ref().map(|rec| rec.run_id.as_str()) != run {
+                    return Ok(Continuations::Stale(index));
+                }
+                continue;
+            };
             if row.sender != HUB_SENDER
                 || !Continuation::matches_notice(binding, snapshot, lane.as_ref())
             {
@@ -1460,26 +1567,7 @@ impl Mailbox {
         let (Some(session_id), Some(file)) = (&snapshot.session_id, &snapshot.session_file) else {
             return Ok(None);
         };
-        // A session that takes no input (a hold, a dialog, a paused goal) would refuse the batch:
-        // none is built, so none is recorded and superseded per try; the batch waits until the
-        // session takes input again. A steer must never reach an open dialog: OMP's `ask` takes a
-        // user's steer as leaving the question.
-        if !snapshot.takes_input() {
-            return Ok(None);
-        }
-        // The timing matches what the snapshot showed; a change in between makes it not ready, and
-        // the batch waits for the next turn end. A streaming turn is steered, so the message
-        // arrives at its next tool boundary rather than when the turn ends; a turn that only waits
-        // for background work streams nothing, and a follow-up starts its run at once.
-        let (kind, timing) = match snapshot.status {
-            Status::Idle => ("wake", Timing::Idle),
-            Status::Working if snapshot.activity == Activity::Streaming => {
-                ("steer", Timing::Working)
-            }
-            Status::Working => ("follow_up", Timing::Working),
-            _ => return Ok(None),
-        };
-        let Some(timing) = limits.timing(snapshot, timing) else {
+        let Some((kind, timing)) = limits.delivery(snapshot) else {
             return Ok(None);
         };
         // The same snapshot decides both readiness and quota, in chat and work sessions.
@@ -1487,7 +1575,7 @@ impl Mailbox {
         let may_go = |owner: bool, identity: Option<&str>| {
             !quota_blocked || owner || identity.is_some_and(|i| i.starts_with(QUOTA_PREFIX))
         };
-        let extra = extra.filter(|m| may_go(m.owner, m.identity.as_deref()));
+        let mut extra = extra.filter(|m| may_go(m.owner, m.identity.as_deref()));
         let mut rows = if let Some(rows) = pending {
             rows
         } else {
@@ -1505,7 +1593,13 @@ impl Mailbox {
         {
             prefix.rotate_right(1);
         }
-        let reset = self.pending_reset(&mut rows, snapshot).await?;
+        let mut reset = self.pending_reset(&mut rows, snapshot).await?;
+        let mut rotated = 0;
+        if self.target == LEAD {
+            let bound = reset.and_then(|i| rows.get(i)).map(|r| r.id);
+            rotated = select_watches(&mut rows, &mut extra, snapshot.status == Status::Idle);
+            reset = bound.and_then(|id| rows.iter().position(|r| r.id == id));
+        }
         // Check the whole queue: a reset wakes any quiet prefix ahead of it.
         if !rows.iter().any(|r| r.urgent || r.owner) && !extra.is_some_and(|m| m.urgent || m.owner)
         {
@@ -1535,6 +1629,15 @@ impl Mailbox {
         let id = early.map_or_else(|| super::random_hex(8), str::to_string);
         let count = batch_prefix(&id, &parts);
         parts.truncate(count);
+        let mut inbox: Vec<_> = rows.iter().take(count).map(|r| r.id).collect();
+        let selected = rotated.min(count);
+        if selected > 1
+            && let Some(prefix) = parts.get_mut(..selected)
+            && let Some(ids) = inbox.get_mut(..selected)
+        {
+            prefix.rotate_left(1);
+            ids.rotate_left(1);
+        }
         let text = batch_text(&id, &parts);
         Ok(Some(Batch {
             delivery: DeliveryRow {
@@ -1555,7 +1658,7 @@ impl Mailbox {
                 sent_ms: now,
                 detail: None,
             },
-            inbox: rows.iter().take(count).map(|r| r.id).collect(),
+            inbox,
             timing,
             extra: extra.is_some() && count > rows.len(),
             early: early.is_some(),
@@ -1808,7 +1911,7 @@ pub(crate) fn relayed(row: &InboxRow) -> bool {
 fn automatic_only(rows: &[InboxRow]) -> bool {
     !rows.is_empty()
         && rows.iter().all(|row| {
-            if row.owner || row.sender != HUB_SENDER {
+            if row.owner || !matches!(row.sender.as_str(), HUB_SENDER | WATCH_SENDER) {
                 return false;
             }
             let Some(identity) = row.identity.as_deref() else {
@@ -1818,11 +1921,16 @@ fn automatic_only(rows: &[InboxRow]) -> bool {
                 return matches!(id.as_bytes().first(), Some(b'1'..=b'9'))
                     && id.parse::<i64>().is_ok();
             }
+            let latest = identity
+                .strip_prefix(LATEST_PREFIX)
+                .and_then(|rest| rest.split_once(':'));
+            if row.sender == WATCH_SENDER {
+                return latest.is_some_and(|(kind, key)| {
+                    kind == crate::jobs::event::EventKind::WorkMessage.name() && !key.is_empty()
+                });
+            }
             is_notice(row)
-                || identity
-                    .strip_prefix(LATEST_PREFIX)
-                    .and_then(|rest| rest.split_once(':'))
-                    == Some((crate::jobs::event::EventKind::Digest.name(), "owner"))
+                || latest == Some((crate::jobs::event::EventKind::Digest.name(), "owner"))
         })
 }
 
@@ -3448,6 +3556,272 @@ mod tests {
             identity: Some(identity.into()),
             request_id: None,
         }
+    }
+
+    fn watch(identity: &str, urgent: bool) -> Message {
+        Message {
+            sender: WATCH_SENDER.into(),
+            ..automatic(identity, urgent)
+        }
+    }
+
+    #[tokio::test]
+    async fn watches_wait_through_streaming_and_background_work_but_owner_input_goes() {
+        let (mailbox, fake, session, _dir) = box_and_session("watch-busy").await;
+        streaming(&fake, &session).await;
+        let mut ids = Vec::new();
+        for n in 1..=146 {
+            let change = watch(&format!("event:{n}"), true);
+            let (_, id, notes) = mailbox.deliver(&change, Some(&*session)).await.unwrap();
+            assert!(notes.is_empty());
+            ids.push(id.unwrap());
+            if n == 73 {
+                let (again, _) = mailbox.admit(&change).await.unwrap();
+                assert_eq!(again.state, ReceiptState::Duplicate);
+                let correction = owner("correction", Some("live"));
+                mailbox
+                    .deliver_as(&correction, Some(&*session), Limits::default(), true)
+                    .await
+                    .unwrap();
+                let steer = fake.boundary().unwrap();
+                assert!(steer.ends_with("from owner\ncorrection"));
+                assert_eq!(delivery_id(&steer), Some(wake_id(LEAD, "live").as_str()));
+                fake.set(|s| {
+                    s.streaming = false;
+                    s.awaiting = true;
+                });
+                fake.push(serde_json::json!({"type":"agent_end","awaitingAsyncWork":true}));
+                fake.wait_for(&session, |s| s.activity == Activity::Awaiting)
+                    .await;
+            }
+        }
+        assert!(mailbox.waking_pending().await);
+        assert!(!mailbox.waking_for(Status::Working).await.unwrap());
+        mailbox
+            .deliver(&owner("next", None), Some(&*session))
+            .await
+            .unwrap();
+        assert_eq!(fake.seen("steer").len(), 1);
+        let follow = fake.seen("follow_up");
+        assert_eq!(follow.len(), 1);
+        assert!(
+            follow[0]["message"]
+                .as_str()
+                .unwrap()
+                .ends_with("from owner\nnext")
+        );
+        assert_eq!(fake.seen("prompt"), [] as [serde_json::Value; 0]);
+
+        fake.wait_for(&session, Snapshot::settled_idle).await;
+        let notes = mailbox.flush(Some(&*session)).await.unwrap();
+        assert!(matches!(notes.last(), Some(Note::Sent { inbox, .. }) if *inbox == ids));
+        let prompts = fake.seen("prompt");
+        assert_eq!(prompts.len(), 1);
+        let text = prompts[0]["message"].as_str().unwrap();
+        assert_eq!(text.matches("notification event:").count(), 146);
+        assert!(text.ends_with("notification event:146"));
+        mailbox.flush(Some(&*session)).await.unwrap();
+        assert!(mailbox.list().await.unwrap().is_empty());
+        let (again, _) = mailbox.admit(&watch("event:1", true)).await.unwrap();
+        assert_eq!(again.state, ReceiptState::Duplicate);
+    }
+
+    #[tokio::test]
+    async fn idle_watch_yields_to_an_owner_or_actionable_input_in_either_order() {
+        for incoming in [false, true] {
+            let (mailbox, fake, session, _dir) = box_and_session("watch-order").await;
+            let change = watch("event:1", true);
+            let action = if incoming {
+                automatic("event:2", true)
+            } else {
+                owner("owner input", None)
+            };
+            let (first, extra) = if incoming {
+                (&action, &change)
+            } else {
+                (&change, &action)
+            };
+            mailbox.admit(first).await.unwrap();
+            mailbox.deliver(extra, Some(&*session)).await.unwrap();
+            let prompts = fake.seen("prompt");
+            assert_eq!(prompts.len(), 1);
+            assert!(
+                prompts[0]["message"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(&action.text)
+            );
+            let rows = mailbox.list().await.unwrap();
+            assert_eq!(rows.len(), 2);
+            for (_, row) in rows {
+                if row.text == action.text {
+                    assert_eq!(row.state, "sent");
+                } else {
+                    assert_eq!(row.text, change.text);
+                    assert_eq!(row.state, "pending");
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn quiet_watches_cannot_fill_a_prompt_ahead_of_the_owner() {
+        let (mailbox, fake, session, _dir) = box_and_session("watch-size").await;
+        for id in ["event:1", "event:2"] {
+            let mut low = watch(id, false);
+            low.text.push_str(&"a".repeat(140 * 1024));
+            mailbox.admit(&low).await.unwrap();
+        }
+        mailbox
+            .deliver(&owner("now", None), Some(&*session))
+            .await
+            .unwrap();
+        let prompts = fake.seen("prompt");
+        let text = prompts[0]["message"].as_str().unwrap();
+        assert!(text.ends_with("\nnow") && text.contains("event:1") && !text.contains("event:2"));
+        assert!(!mailbox.waking_pending().await);
+    }
+
+    #[tokio::test]
+    async fn refused_and_quiet_watches_accompany_only_an_independent_idle_wake() {
+        let (mailbox, fake, session, _dir) = box_and_session("watch-quiet").await;
+        mailbox.admit(&watch("event:1", true)).await.unwrap();
+        let mut progress = watch("latest:work.message:review", false);
+        progress.text = "old progress".into();
+        mailbox.admit(&progress).await.unwrap();
+        reject_wake(&mailbox, &fake, &session).await;
+        mailbox.flush(Some(&*session)).await.unwrap();
+        assert!(!mailbox.unconfirmed().await && !mailbox.waking_pending().await);
+
+        streaming(&fake, &session).await;
+        mailbox
+            .deliver(&watch("event:2", false), Some(&*session))
+            .await
+            .unwrap();
+        mailbox
+            .deliver(&owner("busy", None), Some(&*session))
+            .await
+            .unwrap();
+        assert!(fake.boundary().unwrap().ends_with("from owner\nbusy"));
+        fake.set(|s| s.streaming = false);
+        fake.push(serde_json::json!({"type":"agent_end","isTerminal":true}));
+        fake.wait_for(&session, |s| s.status == Status::Idle).await;
+        mailbox.flush(Some(&*session)).await.unwrap();
+        assert_eq!(fake.seen("prompt").len(), 1);
+
+        mailbox.admit(&owner("idle", None)).await.unwrap();
+        progress.text = "new progress".into();
+        mailbox.deliver(&progress, Some(&*session)).await.unwrap();
+        let prompts = fake.seen("prompt");
+        let text = prompts[1]["message"].as_str().unwrap();
+        for part in ["event:1", "event:2", "idle", "new progress"] {
+            assert!(text.contains(part), "{text}");
+        }
+        assert!(!text.contains("old progress"));
+        mailbox.flush(Some(&*session)).await.unwrap();
+        assert!(mailbox.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_quiet_watch_does_not_delay_owner_replay_during_work_or_quota() {
+        for working in [true, false] {
+            let (mailbox, fake, session, _dir) = box_and_session("watch-owner-retry").await;
+            fake.set(|s| s.write_entries = false);
+            transcript(&fake, "");
+            mailbox.admit(&watch("event:1", false)).await.unwrap();
+            let (_, owner_id) = mailbox.admit(&owner("correct this", None)).await.unwrap();
+            mailbox.flush(Some(&*session)).await.unwrap();
+            let prompt = fake.seen("prompt").pop().unwrap();
+            let original = prompt["message"].as_str().unwrap();
+            assert!(original.contains("event:1") && original.ends_with("\ncorrect this"));
+            fake.exit();
+            fake.wait_for(&session, |s| s.stop.is_some()).await;
+            let (next, live) = resumed(&fake, "h2", true).await;
+            if working {
+                streaming(&next, &live).await;
+            } else {
+                hit_quota(&next, &live).await;
+            }
+            mailbox.flush(Some(&*live)).await.unwrap();
+            if working {
+                assert_eq!(next.boundary().as_deref(), Some(original));
+            } else {
+                assert_eq!(next.seen("prompt")[0]["message"], original);
+            }
+            mailbox.flush(Some(&*live)).await.unwrap();
+            assert_eq!(
+                mailbox.receipt(None, owner_id.unwrap()).await.state,
+                ReceiptState::Delivered
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn absent_watch_replays_once_at_idle_without_blocking_a_live_owner() {
+        let (mailbox, fake, session, _dir) = box_and_session("watch-retry").await;
+        fake.set(|s| s.write_entries = false);
+        transcript(&fake, "");
+        mailbox
+            .deliver(&watch("event:1", true), Some(&*session))
+            .await
+            .unwrap();
+        let original = fake.seen("prompt").pop().unwrap();
+        fake.exit();
+        fake.wait_for(&session, |s| s.stop.is_some()).await;
+        let (next, live) = resumed(&fake, "h2", true).await;
+        streaming(&next, &live).await;
+        mailbox
+            .deliver(&owner("now", None), Some(&*live))
+            .await
+            .unwrap();
+        assert!(next.boundary().unwrap().ends_with("from owner\nnow"));
+        assert_eq!(next.seen("steer").len(), 1);
+        assert!(next.seen("follow_up").is_empty() && next.seen("prompt").is_empty());
+        next.set(|s| s.streaming = false);
+        next.push(serde_json::json!({"type":"agent_end","isTerminal":true}));
+        next.wait_for(&live, |s| s.status == Status::Idle).await;
+        mailbox.flush(Some(&*live)).await.unwrap();
+        mailbox.flush(Some(&*live)).await.unwrap();
+        let prompts = next.seen("prompt");
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(prompts[0]["message"], original["message"]);
+        assert!(mailbox.list().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn uncertain_watch_does_not_raise_an_alarm() {
+        let (mailbox, fake, session, _dir) = box_and_session("watch-doubt").await;
+        fake.set(|s| s.write_entries = false);
+        transcript(&fake, "");
+        mailbox.admit(&watch("event:1", true)).await.unwrap();
+        let notes = written_then_in_doubt(&mailbox, &fake, &session).await;
+        assert!(matches!(
+            notes.as_slice(),
+            [Note::InDoubt { notify: false, .. }]
+        ));
+        assert_eq!(mailbox.in_doubt_count().await.unwrap(), 1);
+        assert!(!mailbox.waking_pending().await);
+    }
+
+    #[tokio::test]
+    async fn a_lane_without_the_job_run_retires_its_notice_not_other_mail() {
+        let (mut mailbox, fake, session, _dir) = box_and_session("job-retired").await;
+        mailbox.target = "review".into();
+        let job = watch(&job_identity("old-run", "event:1"), true);
+        mailbox.admit(&owner("current", None)).await.unwrap();
+        let (_, id, _) = mailbox.deliver(&job, Some(&*session)).await.unwrap();
+        assert_eq!(
+            mailbox.receipt(None, id.unwrap()).await.state,
+            ReceiptState::Failed
+        );
+        let prompts = fake.seen("prompt");
+        assert_eq!(prompts.len(), 1);
+        assert!(
+            prompts[0]["message"]
+                .as_str()
+                .unwrap()
+                .ends_with("from owner\ncurrent")
+        );
     }
 
     /// OMP accepts the prompt, then rejects it before invoking an agent or creating a transcript.

@@ -125,14 +125,28 @@ impl Lead {
 fn routes(hub: &TestHub, words: &str) -> (Vec<String>, Option<String>, Option<String>) {
     let db = recovery::db(hub);
     let like = format!("%{words}%");
-    let (session, thread) = db
+    let (session, thread, run): (Option<String>, Option<String>, Option<String>) = db
         .query_row(
-            "SELECT json_extract(fields, '$.lane'), json_extract(fields, '$.thread') FROM events \
-             WHERE kind = 'pr.feedback' AND text LIKE ?1",
+            "SELECT json_extract(fields, '$.lane'), json_extract(fields, '$.thread'), \
+             json_extract(fields, '$.run_id') FROM events WHERE kind = 'pr.feedback' AND text LIKE ?1",
             [&like],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();
+    if let Some(key) = &session {
+        assert_eq!(run.as_deref(), stored_record(hub, key)["run_id"].as_str());
+    }
+    let target = session.as_deref().unwrap_or("lead");
+    hub.until(WAIT, || {
+        db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM inbox WHERE target = ?1 AND owner = 0 \
+             AND state = 'delivered' AND text LIKE ?2)",
+            [target, &like],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+        .then_some(())
+    });
     let to = hub.until(WAIT, || {
         let mut stmt = db
             .prepare(
@@ -197,6 +211,12 @@ fn a_pr_followed_for_a_work_session_reports_in_its_thread() {
     assert_eq!(session.as_deref(), Some("pr-work"));
     assert_eq!(named, None);
     assert_eq!(said_in(&fake, THREAD, "and the docs"), 0);
+    let work = hub.until(WAIT, || {
+        let work = record(&hub, "pr-work");
+        (work["agent"] == "idle").then_some(work)
+    });
+    assert!(holds(&work["session_file"], "please rename"));
+    assert!(holds(&work["session_file"], "and the docs"));
 
     lead.pr("pr.follow", &json!({ "key": "pr-work" })).unwrap();
     lane(&hub, "close", &json!({ "key": "pr-work", "note": "done" })).unwrap();
@@ -209,6 +229,10 @@ fn a_pr_followed_for_a_work_session_reports_in_its_thread() {
     let (to, session, _) = routes(&hub, "after the close");
     assert_eq!(to, ["room"], "a closed work session hears nothing more");
     assert_eq!(session, None);
+    let (_, transcript) = lead_received(&hub, "after the close");
+    assert!(!transcript.contains("please rename"));
+    assert!(!transcript.contains("and the docs"));
+    assert!(!holds(&work["session_file"], "after the close"));
     hub.stop();
 }
 
@@ -299,16 +323,8 @@ fn only_a_new_matching_pr_failure_switches_the_lane_once() {
     hub.stop();
 }
 
-#[test]
-fn a_pr_failure_already_read_cannot_spend_a_replacement_choice() {
+fn during_status(hub: &TestHub, job: &PrJob, action: impl FnOnce()) {
     use rustix::fs::{Mode, OFlags, open};
-
-    let (_fake, mut hub, job) = model_pr();
-    job.tick(&hub);
-    let before = record(&hub, "m-1");
-    arm_build(&hub, "fake/first:low");
-    let failed = |id| json!([{ "id": id, "name": "Build", "conclusion": "failure" }]);
-    check_runs(&hub, &failed(1));
 
     // The follower reads /status after /check-runs. Only a pending reader lets us open
     // the FIFO for writing; closing the writer releases that same response.
@@ -323,7 +339,7 @@ fn a_pr_failure_already_read_cannot_spend_a_replacement_choice() {
             .unwrap()
             .success()
     );
-    job.tick_with(&hub, || {
+    job.tick_with(hub, || {
         let writer = hub.until(WAIT, || {
             let flags = OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
             match open(&gate, flags, Mode::empty()) {
@@ -331,10 +347,42 @@ fn a_pr_failure_already_read_cannot_spend_a_replacement_choice() {
                 result => Some(result.unwrap()),
             }
         });
-        arm_build(&hub, "fake/second:low");
+        action();
         drop(writer);
     });
     std::fs::remove_file(gate).unwrap();
+}
+
+#[test]
+fn a_pr_read_in_progress_cannot_wake_a_reopened_run() {
+    let (_fake, mut hub, job) = model_pr();
+    job.tick(&hub);
+    comments(&hub, &["review for the previous run"]);
+    check_runs(
+        &hub,
+        &json!([{ "id": 1, "name": "Build", "conclusion": "failure" }]),
+    );
+    during_status(&hub, &job, || {
+        lane(&hub, "stop", &json!({"key":"m-1", "reason":"pause"})).unwrap();
+        lane(&hub, "reopen", &json!({"key":"m-1"})).unwrap();
+    });
+    let work = record(&hub, "m-1");
+    for words in ["review for the previous run", "check Build failure"] {
+        lead_received(&hub, words);
+        assert!(!holds(&work["session_file"], words));
+    }
+    hub.stop();
+}
+
+#[test]
+fn a_pr_failure_already_read_cannot_spend_a_replacement_choice() {
+    let (_fake, mut hub, job) = model_pr();
+    job.tick(&hub);
+    let before = record(&hub, "m-1");
+    arm_build(&hub, "fake/first:low");
+    let failed = |id| json!([{ "id": id, "name": "Build", "conclusion": "failure" }]);
+    check_runs(&hub, &failed(1));
+    during_status(&hub, &job, || arm_build(&hub, "fake/second:low"));
     assert_eq!(failure_counts(&hub).0, 1);
     let status = record(&hub, "m-1");
     assert_eq!(status["model"], "fake/primary");
@@ -369,6 +417,10 @@ fn only_a_new_commit_status_failure_switches_the_lane_once() {
     assert_eq!(record(&hub, "m-1")["model_on_failure"], "fake/second:low");
 
     tick(11, "failure");
+    assert_eq!(
+        model::answer_model(&hub, &before["session_file"], "check Build failure"),
+        "second"
+    );
     await_lane_model(&hub, &before, "fake/second", "low");
     assert!(record(&hub, "m-1")["model_on_failure"].is_null());
     arm_build(&hub, "fake/first:low");

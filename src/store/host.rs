@@ -8,7 +8,7 @@ use rusqlite::{OptionalExtension, Row, Transaction, params};
 
 use super::Reads;
 use crate::host::continuation::Continuation;
-use crate::host::inbox::{LEAD, batch_workflow, prompt_digest, sender_workflow};
+use crate::host::inbox::{LEAD, WATCH_SENDER, batch_workflow, prompt_digest, sender_workflow};
 
 pub(crate) mod anchor;
 pub(crate) mod episode;
@@ -49,7 +49,7 @@ pub(crate) const IN_DOUBT_NOTICE: &str = "latest:in-doubt";
 /// Durable rollover memo, sent ahead of ordinary queued work in the successor.
 pub(crate) const HANDOFF_PREFIX: &str = "lead-handoff:";
 /// Undelivered messages per target that are not the owner's. To admit one more, retire the
-/// oldest ordinary message first, or the oldest urgent one if all are urgent. Failed rows
+/// oldest ordinary message or lead watch first, then the oldest urgent one. Failed rows
 /// remain for 7 days for their receipts.
 /// Owner messages and the rollover memo are never retired and do not count.
 pub(crate) const INBOX_CAP: i64 = 200;
@@ -449,7 +449,9 @@ pub(super) fn write(
             delivery,
             inbox,
         } => {
-            let admitted = admit(tx, a, now)?;
+            // This row leaves pending in the same transaction. Reserving a pending
+            // slot could retire a row already selected for this very delivery.
+            let admitted = insert(tx, a, now)?;
             if let Admitted::Stored(id) = admitted {
                 send(tx, delivery, inbox, now)?;
                 send_rows(tx, delivery, &[id], now)?;
@@ -536,7 +538,7 @@ fn defer_wake(
         params![id, now, LATEST_PREFIX, LEAD, RESET_TARGET_PREFIX],
     )?;
     // Admissions while the wake was sent could use all its pending slots.
-    trim_pending(tx, LEAD, INBOX_CAP, now)?;
+    trim_pending(tx, LEAD, None, now)?;
     Ok(HostDone::Rows(rows))
 }
 
@@ -701,7 +703,8 @@ const PENDING_COUNT: &str = "SELECT count(*) FROM inbox \
 // not the indexed columns: bare parameters make SQLite recompile the cached merge on rebind.
 const RETIRE_OVERFLOW: &str = "UPDATE inbox SET state = 'failed', updated_ms = ?6 WHERE id IN ( \
     WITH eligible AS NOT MATERIALIZED ( \
-        SELECT id, target FROM inbox WHERE owner = 0 AND (?7 OR urgent = 0) \
+        SELECT id, target FROM inbox WHERE owner = 0 AND id IS NOT ?8 \
+        AND (?7 OR urgent = 0 OR sender = ?9) \
         AND state IN ('pending', 'sent', 'in_doubt') AND state IS 'pending' \
         AND (identity IS NULL OR substr(identity, 1, length(?4)) <> ?4)) \
     SELECT id FROM eligible WHERE target = CAST(?1 AS TEXT) \
@@ -709,12 +712,17 @@ const RETIRE_OVERFLOW: &str = "UPDATE inbox SET state = 'failed', updated_ms = ?
     UNION ALL SELECT id FROM eligible WHERE target = CAST(?3 || ?1 AS TEXT) \
     ORDER BY id LIMIT CAST(?5 AS INTEGER))";
 
-fn trim_pending(tx: &Transaction<'_>, target: &str, limit: i64, now: i64) -> rusqlite::Result<()> {
+fn trim_pending(
+    tx: &Transaction<'_>,
+    target: &str,
+    keep: Option<i64>,
+    now: i64,
+) -> rusqlite::Result<()> {
     let [target, workflow, reset] = mailbox(target);
     let pending: i64 = tx
         .prepare_cached(PENDING_COUNT)?
         .query_row([target, workflow, reset, HANDOFF_PREFIX], |row| row.get(0))?;
-    let overflow = pending - limit;
+    let overflow = pending - INBOX_CAP;
     if overflow > 0 {
         let mut stmt = tx.prepare_cached(RETIRE_OVERFLOW)?;
         let mut retire = |count: i64, urgent: bool| {
@@ -725,7 +733,9 @@ fn trim_pending(tx: &Transaction<'_>, target: &str, limit: i64, now: i64) -> rus
                 HANDOFF_PREFIX,
                 count,
                 now,
-                urgent
+                urgent,
+                keep,
+                (target == LEAD).then_some(WATCH_SENDER)
             ])
         };
         let ordinary = retire(overflow, false)?;
@@ -738,6 +748,22 @@ fn trim_pending(tx: &Transaction<'_>, target: &str, limit: i64, now: i64) -> rus
 }
 
 pub(super) fn admit(tx: &Transaction<'_>, a: &Admit, now: i64) -> rusqlite::Result<Admitted> {
+    let admitted = insert(tx, a, now)?;
+    if let Admitted::Stored(id) = admitted
+        && !a.owner
+        && !a
+            .identity
+            .as_deref()
+            .is_some_and(|i| i.starts_with(HANDOFF_PREFIX))
+    {
+        // A new watch can itself overflow; it must not displace a promised wake.
+        let keep = (a.target != LEAD || a.sender != WATCH_SENDER).then_some(id);
+        trim_pending(tx, &a.target, keep, now)?;
+    }
+    Ok(admitted)
+}
+
+fn insert(tx: &Transaction<'_>, a: &Admit, now: i64) -> rusqlite::Result<Admitted> {
     if let Some(rid) = &a.request_id {
         let earlier: Option<(String, Option<i64>)> = tx
             .query_row(
@@ -802,14 +828,6 @@ pub(super) fn admit(tx: &Transaction<'_>, a: &Admit, now: i64) -> rusqlite::Resu
                 return Ok(Admitted::Seen);
             }
         }
-    }
-    if !a.owner
-        && !a
-            .identity
-            .as_deref()
-            .is_some_and(|i| i.starts_with(HANDOFF_PREFIX))
-    {
-        trim_pending(tx, &a.target, INBOX_CAP - 1, now)?;
     }
     tx.execute(
         "INSERT INTO inbox (target, sender, text, urgent, owner, identity, state, created_ms, updated_ms) \
@@ -1090,13 +1108,22 @@ impl Reads {
     }
 
     /// Whether a pending urgent or owner message waits for the target.
-    pub(crate) fn inbox_waking_pending(&self, target: &str) -> rusqlite::Result<bool> {
+    pub(crate) fn inbox_waking_pending(
+        &self,
+        target: &str,
+        skip_sender: Option<&str>,
+    ) -> rusqlite::Result<bool> {
         // Match the open-state predicate so SQLite can use the partial inbox_open index.
         self.0.query_row(
             "SELECT EXISTS (SELECT 1 FROM inbox WHERE target IN (?1, ?2 || ?1, ?3 || ?1) \
              AND state IN ('pending', 'sent', 'in_doubt') AND state = 'pending' \
-             AND (urgent <> 0 OR owner <> 0))",
-            mailbox(target),
+             AND (owner <> 0 OR (urgent <> 0 AND sender IS NOT ?4)))",
+            params![
+                target,
+                WORKFLOW_TARGET_PREFIX,
+                RESET_TARGET_PREFIX,
+                skip_sender
+            ],
             |r| r.get(0),
         )
     }
@@ -1619,6 +1646,40 @@ mod tests {
             |r| r.get(0),
         )?;
         assert_eq!(open, INBOX_CAP);
+        Ok(())
+    }
+
+    #[test]
+    fn lead_watches_never_displace_an_urgent_obligation() -> Result<(), crate::store::StoreError> {
+        let dir = crate::sys::fs::tests::scratch("watch-overflow");
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        crate::store::schema::migrate(&mut db, &dir.join("backup"))?;
+        let tx = db.transaction()?;
+        tx.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < ?1)
+             INSERT INTO inbox (target, sender, text, urgent, owner, state, created_ms, updated_ms)
+             SELECT 'lead', 'cataly', 'timer', 1, 0, 'pending', 0, 0 FROM n",
+            [INBOX_CAP - 1],
+        )?;
+        let mut note = Admit {
+            target: LEAD.into(),
+            sender: WATCH_SENDER.into(),
+            text: "watch".into(),
+            identity: None,
+            urgent: true,
+            owner: false,
+            request_id: None,
+            digest: String::new(),
+        };
+        super::admit(&tx, &note, 1)?;
+        note.sender = "cataly".into();
+        super::admit(&tx, &note, 2)?;
+        note.sender = WATCH_SENDER.into();
+        super::admit(&tx, &note, 3)?;
+        tx.commit()?;
+        let rows = Reads(db).inbox_open(LEAD)?;
+        assert_eq!(rows.len(), usize::try_from(INBOX_CAP).unwrap());
+        assert!(rows.iter().all(|row| row.sender == "cataly"));
         Ok(())
     }
 

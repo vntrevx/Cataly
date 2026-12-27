@@ -9,7 +9,7 @@ fn cancel_on_failure(message: &str) -> Value {
 }
 
 /// Read the model that actually answered this input, not the pin after the turn.
-fn answer_model(hub: &TestHub, file: &Value, input: &str) -> Value {
+pub(super) fn answer_model(hub: &TestHub, file: &Value, input: &str) -> Value {
     hub.until(WAIT, || {
         let session = std::fs::read_to_string(file.as_str().unwrap()).unwrap();
         let mut lines = session.lines();

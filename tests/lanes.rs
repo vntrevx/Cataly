@@ -6684,9 +6684,8 @@ fn sleep_with_work_reloads_without_restarting_the_lane() {
     assert!(hub.stop().success());
 }
 
-/// A lane the owner opened while the lead sleeps: its start and a progress report are quiet and
-/// leave the lead asleep; a stuck report wakes it on the same session, and both reports reach that
-/// session (the quiet one with the first turn after the wake).
+/// Quiet progress leaves the lead asleep. When help is needed the lead gets the latest
+/// update, and the full sequence remains in the work session's report log.
 #[test]
 fn a_lane_report_wakes_the_sleeping_lead_on_its_session() {
     let (mut hub, work) = lane_hub("");
@@ -6709,6 +6708,12 @@ fn a_lane_report_wakes_the_sleeping_lead_on_its_session() {
     open(&hub, "w-1", &json!({}));
     let rec = record(&hub, "w-1");
     let (mut b, _) = hello(&hub, &rec);
+    let earlier = b.lane_tool(
+        "r0",
+        &rec["session_id"],
+        json!({ "op": "report", "text": "progress-mark-6" }),
+    );
+    assert_ne!(earlier["error"], true, "{earlier}");
     let quiet = b.lane_tool(
         "r1",
         &rec["session_id"],
@@ -6730,10 +6735,15 @@ fn a_lane_report_wakes_the_sleeping_lead_on_its_session() {
     });
     assert_eq!(woke["session"]["session_id"], session, "{woke}");
     let file = PathBuf::from(woke["session"]["session_file"].as_str().unwrap());
-    hub.until(WAIT, || {
+    let received = hub.until(WAIT, || {
         let text = std::fs::read_to_string(&file).unwrap_or_default();
-        (text.contains("stuck-mark-9") && text.contains("progress-mark-7")).then_some(())
+        (text.contains("stuck-mark-9") && text.contains("progress-mark-7")).then_some(text)
     });
+    assert!(!received.contains("progress-mark-6"));
+    let reports = lane(&hub, "reports", &json!({"key":"w-1"}))
+        .unwrap()
+        .to_string();
+    assert!(reports.contains("progress-mark-6") && reports.contains("progress-mark-7"));
     drop(b);
     hub.stop();
 }

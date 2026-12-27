@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tokio::sync::watch;
 
 use super::Hub;
-use crate::host::inbox::{HUB_SENDER, Message};
+use crate::host::inbox::{HUB_SENDER, Message, WATCH_SENDER};
 use crate::jobs::event::{EventKind, field, submitted_proof};
 use crate::log;
 use crate::store::EventRecord;
@@ -66,11 +66,46 @@ fn wakes_lead(e: &EventRecord) -> bool {
     e.urgent && e.kind != EventKind::RelayHeld.name()
 }
 
-/// The inbox identity of an event. The owner-return digest carries one replacing identity per
-/// subject, so an undelivered earlier one is retired instead of piling up while no lead runs; every
-/// other event is once-only by its ID.
-fn identity_of(e: &EventRecord) -> String {
-    if e.kind == EventKind::Digest.name() {
+/// Only command watches and actionable PR changes can belong to a work session.
+/// A lane mentioned in another event (a submission, for example) is not its recipient.
+#[derive(Default, serde::Deserialize)]
+struct JobRoute<'a> {
+    watch: Option<&'a str>,
+    lane: Option<&'a str>,
+    run_id: Option<&'a str>,
+}
+
+fn job_route(e: &EventRecord) -> JobRoute<'_> {
+    if [
+        EventKind::StreamLine,
+        EventKind::StreamEnded,
+        EventKind::PrFeedback,
+        EventKind::PrCheckFailed,
+    ]
+    .iter()
+    .any(|k| k.name() == e.kind)
+        && let Some(fields) = e.fields.as_deref()
+    {
+        return serde_json::from_str(fields).unwrap_or_default();
+    }
+    JobRoute::default()
+}
+
+async fn deliver(
+    hub: &Hub,
+    e: &EventRecord,
+    job: &JobRoute<'_>,
+    text: String,
+) -> Result<(), String> {
+    // Quiet progress has a full report log. Keep its latest pending update, not a
+    // backlog. A turn's unposted final words carry a body and must reach the lead.
+    let progress = e.kind == EventKind::WorkMessage.name() && !e.urgent && e.body.is_none();
+    let sender = if progress || job.watch.is_some() {
+        WATCH_SENDER
+    } else {
+        HUB_SENDER
+    };
+    let identity = if progress || e.kind == EventKind::Digest.name() {
         format!(
             "{}{}:{}",
             crate::store::host::LATEST_PREFIX,
@@ -79,7 +114,21 @@ fn identity_of(e: &EventRecord) -> String {
         )
     } else {
         format!("event:{}", e.id)
+    };
+    let mut message = Message {
+        sender: sender.into(),
+        text,
+        urgent: wakes_lead(e),
+        owner: false,
+        identity: Some(identity),
+        request_id: None,
+    };
+    if let (Some(key), Some(run)) = (job.lane, job.run_id)
+        && hub.lanes.job_notice(key, run, &mut message).await?
+    {
+        return Ok(());
     }
+    hub.lead.deliver(message).await.map(drop)
 }
 
 /// Establish the first cursor before session recovery can emit events. Existing installations
@@ -263,7 +312,7 @@ fn text_of(e: &EventRecord, executable: &std::path::Path, files: Option<&ReportF
     }
     let body = proof.as_deref().or(e.body.as_deref());
     if let Some(body) = body.filter(|b| !b.trim().is_empty()) {
-        if body.len() <= BODY_INLINE {
+        if body.len() <= BODY_INLINE && e.kind != EventKind::StreamLine.name() {
             text.push('\n');
             text.push_str(body);
         } else {
@@ -298,7 +347,7 @@ fn promise_reply(text: &mut String, fields: Option<&str>) {
     );
 }
 
-/// Follows the event stream and hands the lead's kinds to its inbox, once each, in order.
+/// Hand each change to one session. The cursor also passes the unchanged observations.
 pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Result<(), String> {
     let mut live = hub.jobs.stream().subscribe();
     let mut at = cursor(&hub).await?;
@@ -322,11 +371,20 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
             if !to_lead {
                 continue;
             }
-            if e.kind == EventKind::PrCheckFailed.name()
-                && let Some(ticket) = field(e.fields.as_deref(), "failure_ticket")
-                && let Some(key) = field(e.fields.as_deref(), "lane")
+            let job = job_route(e);
+            if job.watch == Some("repeat") {
+                continue;
+            }
+            if e.kind == EventKind::WorkEnded.name()
+                && let Some(run) = field(e.fields.as_deref(), "run_id")
             {
-                hub.lanes.pr_check_failed(&key, &ticket).await?;
+                hub.streams.stop_for_work(&e.subject, &run).await?;
+            }
+            if e.kind == EventKind::PrCheckFailed.name()
+                && let Some(key) = job.lane
+                && let Some(ticket) = field(e.fields.as_deref(), "failure_ticket")
+            {
+                hub.lanes.pr_check_failed(key, &ticket).await?;
             }
             // A store read or inbox write that failed may pass: retry under the same identity
             // before advancing the cursor. A persistent file lookup failure must not hide the
@@ -347,22 +405,14 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
                         }
                         Err(why) => return Err(why),
                     };
-                    Box::pin(hub.lead.deliver(Message {
-                        sender: HUB_SENDER.into(),
-                        text,
-                        urgent: wakes_lead(e),
-                        owner: false,
-                        identity: Some(identity_of(e)),
-                        request_id: None,
-                    }))
-                    .await
+                    Box::pin(deliver(&hub, e, &job, text)).await
                 }
                 .await;
                 match delivered {
-                    Ok(_) => break,
+                    Ok(()) => break,
                     Err(why) => {
                         log::warn(
-                            "event not handed to the lead",
+                            "event not handed to a session",
                             &[
                                 ("event", &e.id),
                                 ("error", &why),
@@ -558,6 +608,15 @@ mod tests {
             dry: false,
             fields: fields.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn a_long_command_line_stays_available_without_filling_the_prompt() {
+        let mut e = record(EventKind::StreamLine, Some(r#"{"watch":"change"}"#));
+        e.body = Some(format!("{}full log tail", "x".repeat(400)));
+        let text = text_of(&e, std::path::Path::new("cataly"), None);
+        assert!(text.contains("a-1: words") && text.contains("events --body 1"));
+        assert!(!text.contains("full log tail"));
     }
 
     /// A timer's answer line comes whole from the event's fields, however long the event line;
