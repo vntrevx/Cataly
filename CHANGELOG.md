@@ -2,23 +2,35 @@
 
 ## Unreleased
 
-- Cataly now asks work sessions to follow your original request through its
-  authorized steps. If a headless session pauses its goal after a progress
-  update, Cataly gets one private handoff. Ordinary progress stays quiet.
-- `pr.follow` also works without a configured PR job. The linked work session
-  or Cataly hears about failing CI even on the first read. On rollback,
-  older hubs only track configured jobs; unfollow on-demand PRs first or
-  follow them again with a configured job on the older version.
-- Ask to see guidance edits here in English or Korean, even alongside other context.
-  You can reply “yes, show me” to a counts question in the same room. Long previews
-  now span messages, with one approval line at the end. Home paths display as `~`;
-  a private edit is refused by number. Only a separate numbered approval changes a file.
-- After failed checks and 15 minutes idle, Cataly tries to send at most one work
-  alert per submission, even across hub restarts. It stays quiet while waiting for
-  instructions after **Continue**. A new turn restores the usual active-goal alert
-  for each new idle stretch. Rolling back needs no migration, but an older hub
-  (including 0.3.1 and 0.3.2) can drop the optional alert marker when rewriting the
-  work record. The failed-submission alert may then repeat after you upgrade again.
+## 0.3.3 (2026-12-29)
+
+- Cataly asks work sessions to follow your original request through all authorized
+  steps. If a headless session pauses its own goal after only quiet progress reports
+  that turn, the hub privately points Cataly to the last report once. It doesn't
+  resume the goal or repost the report.
+- After failed checks return a submission and the session sits idle for 15 minutes,
+  Cataly tries to alert you once per submission, even without an active goal.
+  A hub restart preserves the wait. After **Continue**, neither this alert nor the
+  active-goal alert fires while the session waits for instructions. A new turn
+  restores the usual active-goal alert once per 15-minute idle stretch.
+- `pr.follow` works without a configured job. On-demand follows appear as `@pr`
+  and survive restarts. Use `pr.unfollow` without a job name to stop one and
+  discard pending results. Following again starts fresh. If the first read of a
+  linked open PR finds failed checks, the work session or lead gets one summary.
+- Explicitly ask to see guidance edits here in English or Korean, even alongside
+  other context, or reply “yes, show me” to a counts question in the same room.
+  Long previews span messages with one approval line at the end. Home paths
+  display as `~`. Cataly identifies private edits by number instead of showing
+  them. Only a separate numbered approval changes a file.
+- Hubs on 0.3.2 and 0.3.1 only track configured PR jobs. Unfollow on-demand PRs
+  before rollback or follow them again with a configured job afterward.
+  No migration is needed, but either version can drop the alert marker when
+  rewriting a work record. A failed-submission alert may then repeat after you
+  upgrade again. Before returning to 0.3.1, also stop linked command
+  watches with `job.stop` and remove `superkit_local_path` from `[sessions]` if set.
+- The [Apple Silicon download](https://github.com/vntrevx/Cataly/releases/tag/v0.3.3)
+  has Cataly's signed checksums but no Apple Developer ID signature or Apple
+  notarization. macOS may ask for approval or renewed privacy permissions.
 
 ## 0.3.2 (2026-12-28)
 

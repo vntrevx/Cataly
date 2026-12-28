@@ -798,7 +798,9 @@ nothing. A timer never authorizes posting the file text or changing anything.
 
 To see the exact edits, ask explicitly in the room where it is safe to show them, for example
 `Please show the proposed changes to my guidance here` or `이 채널에 지침 변경 사항을 올려 주세요.` Use a new message of your own,
-not a quote or a forwarded example. Permission to show the proposals expires after 24 hours.
+not a quote or a forwarded example. If Cataly just asked whether to show the edits after
+listing the counts, you can also answer “yes, show me” as the next message in that room.
+Permission to show the proposals expires after 24 hours.
 Cataly explains what would change and why. Asking to see a proposal never approves it.
 
 For each file the hub posts the exact replacements, numbered in order, and a line like
@@ -808,7 +810,9 @@ your proposal. Use a new, unedited message in the same room or thread, with no o
 quotes or formatting. Send one reply per file. The approval line is the same in both languages.
 To accept nothing, do nothing.
 
-Each proposal fits one message (up to 16 items), replaces the previous one for that file and
+Each proposal has up to 16 items. Long previews span messages, with the approval line only
+at the end. Read every part before replying. If Cataly can't confirm that all parts arrived
+in order, ask for a fresh preview. A proposal replaces the previous one for that file and
 expires after 24 hours or a hub restart. A successful approval ends the whole proposal, including
 items you left out. For a different selection, ask for another proposal. `guidance.apply`:
 
