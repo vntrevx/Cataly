@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.4 (2026-12-30)
+
 - Cataly automatically retries missed follow-ups, including final timer and
   promise replies, when the messenger definitely did not accept them. This
   includes pending replies from before the upgrade, but not uncertain deliveries,
@@ -10,6 +12,14 @@
   event, Cataly retries it across restarts without holding up later events.
 - Discord no longer skips a live owner message that already appeared in a
   thread's first history snapshot. Older history stays skipped.
+- OMP 19.8.16 is now marked as tested. The minimum remains 19.1.1.
+- No migration is needed. Before rolling back to 0.3.3 or 0.3.2, let pending
+  retries finish. Neither version resumes these follow-ups or deferred inbox
+  events automatically. Events pruned during rollback cannot be retried after
+  you upgrade again. Upgrading does not replay skipped Discord history.
+- The [Apple Silicon download](https://github.com/vntrevx/Cataly/releases/tag/v0.3.4)
+  has Cataly's signed checksums but no Apple Developer ID signature or Apple
+  notarization. macOS may ask for approval or renewed privacy permissions.
 
 ## 0.3.3 (2026-12-29)
 
