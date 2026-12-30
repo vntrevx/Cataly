@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::json;
-use tokio::sync::watch;
+use tokio::sync::{OwnedMutexGuard, watch};
 use tokio::task::JoinSet;
 use tokio::time::sleep;
 
@@ -118,10 +118,29 @@ impl Bots {
         Ok(true)
     }
 
+    /// The task as it is now, kept from a stop while its turn is shown on Discord, so that a stop
+    /// finds what to take down. `None` once the turn was stopped.
+    async fn hold(
+        &self,
+        task: &Task,
+        turn: &Turn,
+    ) -> Result<Option<(OwnedMutexGuard<()>, Task)>, String> {
+        let posting = super::super::turn_lock(&self.posting, &task.key)
+            .lock_owned()
+            .await;
+        let now = self.task(&task.key).await?;
+        Ok(now
+            .filter(|t| t.turns.front().is_some_and(|first| first.id == turn.id))
+            .map(|task| (posting, task)))
+    }
+
     async fn prepare(&self, task: &Task, turn: &Turn) -> Result<(), String> {
         if let Err(e) = self.reread_names().await {
             log::debug("bot names not read from Discord", &[("error", &e)]);
         }
+        let Some((_posting, task)) = &self.hold(task, turn).await? else {
+            return Ok(());
+        };
         // Discord being away does not hold the bot up; the answer's post makes up for it.
         if let Err(e) = self.present(task, turn).await {
             log::info(
@@ -553,20 +572,9 @@ impl Bots {
 
     /// Posts the answer, tells Cataly once its request is answered in full, and ends the turn.
     async fn finish(&self, task: &Task, turn: &Turn, run: &mut Run) -> Result<(), String> {
-        let _posting = super::super::turn_lock(&self.posting, &task.key)
-            .lock_owned()
-            .await;
-        let Some(current) = self.task(&task.key).await? else {
+        let Some((_posting, task)) = &self.hold(task, turn).await? else {
             return Ok(());
         };
-        if current
-            .turns
-            .front()
-            .is_none_or(|first| first.id != turn.id)
-        {
-            return Ok(());
-        }
-        let task = &current;
         let last = !task.turns.iter().skip(1).any(|t| t.round == turn.round);
         let (guest, posted) = match self.publish(task, turn).await {
             Ok(done) => done,
