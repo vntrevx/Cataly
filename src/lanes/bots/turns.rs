@@ -503,10 +503,10 @@ impl Bots {
         }
     }
 
-    /// Whether the bot can still take the request: only one of its accounts could not, and Bot Hub
-    /// holds that one and not the bot.
-    async fn another_account(&self, turn: &Turn, code: &str) -> bool {
-        if !matches!(code, "quota_exhausted" | "login_required") || turn.passed >= ACCOUNTS {
+    /// Whether the bot goes on after this failure: Bot Hub holds the account that had the request and
+    /// not the bot.
+    async fn goes_on(&self, turn: &Turn, code: &str) -> bool {
+        if !matches!(code, "quota_exhausted" | "login_required" | "uncertain") {
             return false;
         }
         let Ok(bothub) = self.bothub() else {
@@ -526,20 +526,25 @@ impl Bots {
         end: Result<String, String>,
         seconds: i64,
     ) -> Result<(), String> {
-        if let Err(code) = &end
-            && self.another_account(turn, code).await
-        {
-            let moved = self.change(&task.key, |t| {
-                if let Some(first) = t.first(&turn.id) {
-                    first.passed += 1;
-                    first.stage = Stage::Waiting;
-                }
-            });
-            return moved.await.map(drop);
-        }
         let (text, problem) = match end {
             Ok(text) => (secrets::mask(&text).into_owned(), None),
-            Err(code) => (code.clone(), Some(code)),
+            Err(mut code) => {
+                if self.goes_on(turn, &code).await {
+                    if code == "uncertain" {
+                        // The bot may have done it, so whoever asked decides about asking again.
+                        code = words::UNCONFIRMED.into();
+                    } else if turn.passed < ACCOUNTS {
+                        let moved = self.change(&task.key, |t| {
+                            if let Some(first) = t.first(&turn.id) {
+                                first.passed += 1;
+                                first.stage = Stage::Waiting;
+                            }
+                        });
+                        return moved.await.map(drop);
+                    }
+                }
+                (code.clone(), Some(code))
+            }
         };
         self.change(&task.key, |t| {
             let Some(first) = t.first(&turn.id) else {
@@ -690,13 +695,13 @@ impl Bots {
             .filter(|s| s.round == turn.round && !s.asked)
             .map(|s| {
                 let name = self.name(&s.by);
-                if s.failed {
-                    format!(
-                        "{name} gave no answer ({}). Another bot can take it over.",
-                        s.text
-                    )
-                } else {
-                    format!("{name}: {}", s.text)
+                match s.text.as_str() {
+                    text if !s.failed => format!("{name}: {text}"),
+                    words::UNCONFIRMED => format!(
+                        "It is unclear whether {name} got this. {name} still takes requests: ask again \
+                         unless doing it twice would do harm."
+                    ),
+                    code => format!("{name} gave no answer ({code}). Another bot can take it over."),
                 }
             })
             .collect();

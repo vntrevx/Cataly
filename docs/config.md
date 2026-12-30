@@ -877,17 +877,19 @@ A channel's external review assignment leaves existing task threads with their b
   to Cataly's working files through this connection. Include any excerpts they need. Answers
   over 6,000 characters appear as a preview with the full `answer.md` attached.
 - Ask Cataly to invite you (`work.invite`, optionally with a reason) or take you out
-  (`work.dismiss`). Cataly also invites you for problems such as an expired login. An automatic
-  invitation lasts until the affected bots recover, even if a different bot answers. Dismissal
-  changes thread membership. Anyone who can read the channel can still read the thread.
+  (`work.dismiss`). Cataly also invites you when a bot cannot go on without you, such as after an
+  expired login on its only account. An automatic invitation lasts until the affected bots
+  recover, even if a different bot answers. Dismissal changes thread membership. Anyone who can
+  read the channel can still read the thread.
 
 **Limits and stopping.** Once registered, Cataly can follow up without a turn cap or approval
 for each request. Each turn can use provider quota. Bot Hub enforces its own permissions, queues,
 provider restrictions and five-hour dispatch limits on built-in routes. A registered worker
 reserves its own jobs. When one of a bot's accounts is out of quota or signed out, Cataly asks
-again while Bot Hub has another account for that bot. Each prompt can include up to 32 KiB of
-request and context. The request takes priority. Cataly keeps 128 KiB of recent thread text for
-context and includes up to 8 KiB per previous message. Check tasks with
+again while Bot Hub has another account for that bot. If it is unclear whether a request arrived,
+the thread says so and Cataly decides whether to repeat its own request. Each prompt can include
+up to 32 KiB of request and context. The request takes priority. Cataly keeps 128 KiB of recent
+thread text for context and includes up to 8 KiB per previous message. Check tasks with
 `cataly status work --all`.
 
 Use **Stop** on the ops panel or ask Cataly to stop a task (`work.stop`). In rooms that go

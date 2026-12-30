@@ -492,10 +492,11 @@ are Cataly's own messages.
 For restart recovery (**stable**), the hub saves the prompt and a stable key before delegating,
 then the returned job ID before polling. Retrying the same request finds the same job. A request
 refused for one account's quota or sign-in goes out under a new key while Bot Hub has another
-account for the bot. A webhook takes no nonce, so a repeated post first looks for the same words
-after the last message the hub knows. Stop drops pending turns and tries to withdraw queued
-jobs. Work already running can finish in Bot Hub. See
-[Bot Hub bots in Discord](docs/config.md#bot-hub-bots-in-discord) for routing and setup.
+account for the bot. One that may have arrived does not: whoever asked decides. A webhook takes
+no nonce, so a repeated post first looks for the same words after the last message the hub
+knows. Stop drops pending turns and tries to withdraw queued jobs. Work already running can
+finish in Bot Hub. See [Bot Hub bots in Discord](docs/config.md#bot-hub-bots-in-discord) for
+routing and setup.
 
 ## 6. Job engine
 

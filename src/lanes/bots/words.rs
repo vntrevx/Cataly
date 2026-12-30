@@ -136,6 +136,10 @@ pub(super) fn no_answer(name: &str, bot: &str, code: &str, language: Language) -
     }
 }
 
+/// Bot Hub cannot tell whether the request reached one of the bot's accounts and holds that account.
+/// The bot itself goes on, so nobody has to lift anything.
+pub(super) const UNCONFIRMED: &str = "uncertain_account";
+
 /// Only the owner lifts these, in Bot Hub or in the bot's own app.
 pub(super) fn needs_owner(code: &str) -> bool {
     matches!(
@@ -171,96 +175,125 @@ pub(super) fn needs_owner(code: &str) -> bool {
 
 /// Why a bot gave no answer, and what the owner can do about it.
 fn trouble(code: &str, bot: &str, language: Language) -> String {
+    let (korean, english) = held(code, bot).unwrap_or_else(|| {
+        let (korean, english) = failed(code);
+        (korean.into(), english.into())
+    });
+    match language {
+        Language::Korean => korean,
+        Language::English => english,
+    }
+}
+
+/// What Bot Hub holds the bot or its accounts for, with the command that lifts it.
+fn held(code: &str, bot: &str) -> Option<(String, String)> {
     let resume = format!("`python3 -B bothub.py resume {bot}`");
-    let (korean, english) = match code {
+    Some(match code {
         "quota_exhausted" => (
             format!(
                 "사용 한도를 다 썼습니다. 한도가 돌아오면 봇허브에서 {resume} 명령을 실행해 주세요."
             ),
-            format!(
-                "It is out of quota. Once the quota is back, run {resume} in Bot Hub."
-            ),
+            format!("It is out of quota. Once the quota is back, run {resume} in Bot Hub."),
         ),
         "login_required" | "modu_login_required" => (
             format!(
                 "로그인이 풀려 있습니다. 다시 로그인한 뒤 봇허브에서 {resume} 명령을 실행해 주세요."
             ),
-            format!(
-                "It is signed out. Sign in again, then run {resume} in Bot Hub."
-            ),
+            format!("It is signed out. Sign in again, then run {resume} in Bot Hub."),
         ),
         "uncertain" => (
             format!(
-                "요청은 전달됐지만 답이 왔는지 알 수 없습니다. 봇의 앱에 답이 와 있을 수 있습니다. 확인한 뒤 봇허브에서 {resume} 명령을 실행해 주세요."
+                "요청이 전달됐는지 확인되지 않았습니다. 봇의 앱에 답이 와 있을 수 있습니다. 확인한 뒤 봇허브에서 {resume} 명령을 실행해 주세요."
             ),
             format!(
-                "The request went out, but no answer could be confirmed. It may be in the bot's own app. \
+                "It is unclear whether the request arrived. The answer may be in the bot's own app. \
                  Check there, then run {resume} in Bot Hub."
             ),
         ),
-        "route_paused" | "accounts_paused" | "accounts_unavailable" => (
-            format!(
-                "봇허브에 멈춰 있습니다. 이유를 확인한 뒤 {resume} 명령으로 풀어 주세요."
-            ),
+        "route_paused" => (
+            format!("봇허브에 멈춰 있습니다. 이유를 확인한 뒤 {resume} 명령으로 풀어 주세요."),
             format!("Bot Hub has it on hold. Check why, then lift the hold with {resume}."),
         ),
+        "accounts_paused" => (
+            format!(
+                "봇허브에서 이 봇의 계정이 모두 멈춰 있습니다. `python3 -B bothub.py status`로 이유를 확인한 뒤 `python3 -B bothub.py resume {bot} --account 계정이름` 명령으로 풀어 주세요."
+            ),
+            format!(
+                "Bot Hub holds every account of this bot. Check why with `python3 -B bothub.py status`, then \
+                 lift a hold with `python3 -B bothub.py resume {bot} --account NAME`."
+            ),
+        ),
+        _ => return None,
+    })
+}
+
+/// What else went wrong.
+fn failed(code: &str) -> (&'static str, &'static str) {
+    match code {
+        UNCONFIRMED => (
+            "요청이 전달됐는지 확인되지 않았습니다. 봇의 앱에 답이 와 있을 수 있습니다. 다시 부탁해도 됩니다.",
+            "It is unclear whether the request arrived. The answer may be in the bot's own app. You can ask again.",
+        ),
+        "accounts_unavailable" => (
+            "이 봇의 계정이나 연결된 기기를 지금 쓸 수 없습니다. 봇허브에서 `python3 -B bothub.py status`로 확인해 주세요.",
+            "None of this bot's accounts or devices can be used now. Check `python3 -B bothub.py status` in Bot Hub.",
+        ),
         "provider_preflight" | "dots_not_active" => (
-            "봇 쪽 프로그램이 꺼져 있어서 요청이 가지 않았습니다. 켠 뒤 다시 보내 주세요.".into(),
-            "The bot's own program is not running, so nothing was sent. Start it, then send this again."
-                .into(),
+            "봇 쪽 프로그램이 꺼져 있어서 요청이 가지 않았습니다. 켠 뒤 다시 보내 주세요.",
+            "The bot's own program is not running, so nothing was sent. Start it, then send this again.",
         ),
         "dots_needs_attention" => (
-            "봇이 질문을 남기고 멈췄습니다. 서브닷 허브에서 답해 주세요.".into(),
-            "The bot stopped with a question. Answer it in the sub-dots hub.".into(),
+            "봇이 질문을 남기고 멈췄습니다. 서브닷 허브에서 답해 주세요.",
+            "The bot stopped with a question. Answer it in the sub-dots hub.",
         ),
         "duet_credit_source_unverified" | "duet_consent_unbound" => (
-            "요금 사용 승인이 없습니다. Duetomation에서 승인해 주세요.".into(),
-            "Its plan use is not approved. Approve it in Duetomation.".into(),
+            "요금 사용 승인이 없습니다. Duetomation에서 승인해 주세요.",
+            "Its plan use is not approved. Approve it in Duetomation.",
         ),
         "peer_key_unavailable" => (
-            "카탈리의 봇허브 피어 키를 읽지 못했습니다. 등록과 key_file 경로, 소유자 전용 권한을 확인해 주세요.".into(),
-            "Cataly cannot read its Bot Hub peer key. Check registration, the key_file path and owner-only permissions.".into(),
+            "카탈리의 봇허브 피어 키를 읽지 못했습니다. 등록과 key_file 경로, 소유자 전용 권한을 확인해 주세요.",
+            "Cataly cannot read its Bot Hub peer key. Check registration, the key_file path and owner-only permissions.",
         ),
         "invalid_host" => (
-            "봇허브가 이 주소를 거절했습니다. [cataly.bothub]의 url은 봇허브 피어 포트와 같은 번호의 127.0.0.1이거나 --public-host로 지정한 주소여야 합니다.".into(),
-            "Bot Hub refused this address. The url in [cataly.bothub] must be 127.0.0.1 with Bot Hub's own peer port, or the name given to --public-host.".into(),
+            "봇허브가 이 주소를 거절했습니다. [cataly.bothub]의 url은 봇허브 피어 포트와 같은 번호의 127.0.0.1이거나 --public-host로 지정한 주소여야 합니다.",
+            "Bot Hub refused this address. The url in [cataly.bothub] must be 127.0.0.1 with Bot Hub's own peer port, or the name given to --public-host.",
         ),
         "peer_denied" | "unauthorized" => (
-            "봇허브에 카탈리가 이 봇을 쓰도록 등록돼 있지 않습니다. 등록을 확인해 주세요.".into(),
-            "Bot Hub has not granted this bot to Cataly. Check the registration there.".into(),
+            "봇허브에 카탈리가 이 봇을 쓰도록 등록돼 있지 않습니다. 등록을 확인해 주세요.",
+            "Bot Hub has not granted this bot to Cataly. Check the registration there.",
         ),
         "gemini_gateway_auth" | "modu_gateway_auth" | "wrong_provider" => (
-            "봇허브에 설정된 서비스의 포트와 키 파일을 확인해 주세요.".into(),
-            "Check the service port and key file in Bot Hub.".into(),
+            "봇허브에 설정된 서비스의 포트와 키 파일을 확인해 주세요.",
+            "Check the service port and key file in Bot Hub.",
         ),
-        "unknown_account" | "gemini_pool_requires_account" | "modu_pool_requires_account" | "account_hold_unnamed" | "upstream_account_paused" => (
-            "봇허브에 등록한 계정과 서비스에서 사용할 수 있는 계정을 확인해 주세요.".into(),
-            "Check the accounts configured in Bot Hub and any holds at the provider.".into(),
+        "unknown_account"
+        | "gemini_pool_requires_account"
+        | "modu_pool_requires_account"
+        | "account_hold_unnamed"
+        | "upstream_account_paused" => (
+            "봇허브에 등록한 계정과 서비스에서 사용할 수 있는 계정을 확인해 주세요.",
+            "Check the accounts configured in Bot Hub and any holds at the provider.",
         ),
         "gemini_agent_not_configured" | "gemini_agent_billing_disabled" => (
-            "Gemination 에이전트 설정과 유료 실행 허용 여부를 확인해 주세요.".into(),
-            "Check the Gemination agent settings and whether paid runs are allowed.".into(),
+            "Gemination 에이전트 설정과 유료 실행 허용 여부를 확인해 주세요.",
+            "Check the Gemination agent settings and whether paid runs are allowed.",
         ),
         "gemini_cooldown" | "modu_cooldown" => (
-            "서비스의 대기 시간이 끝나면 다시 요청해 주세요.".into(),
-            "Try again after the provider's cooldown ends.".into(),
+            "서비스의 대기 시간이 끝나면 다시 요청해 주세요.",
+            "Try again after the provider's cooldown ends.",
         ),
         "not_configured" => (
-            "봇허브 설정에서 꺼져 있는 봇입니다.".into(),
-            "This bot is switched off in Bot Hub's config.".into(),
+            "봇허브 설정에서 꺼져 있는 봇입니다.",
+            "This bot is switched off in Bot Hub's config.",
         ),
         "expired" => (
-            "하루 안에 차례가 오지 않아 요청이 만료됐습니다.".into(),
-            "Its turn did not come within a day, so the request expired.".into(),
+            "하루 안에 차례가 오지 않아 요청이 만료됐습니다.",
+            "Its turn did not come within a day, so the request expired.",
         ),
         _ => (
-            "봇허브가 알린 이유는 아래와 같습니다.".into(),
-            "Bot Hub gives the reason below.".into(),
+            "봇허브가 알린 이유는 아래와 같습니다.",
+            "Bot Hub gives the reason below.",
         ),
-    };
-    match language {
-        Language::Korean => korean,
-        Language::English => english,
     }
 }
 
@@ -313,6 +346,7 @@ mod tests {
             "login_required",
             "uncertain",
             "route_paused",
+            "accounts_paused",
             "accounts_unavailable",
             "provider_preflight",
             "dots_not_active",
@@ -325,7 +359,7 @@ mod tests {
             assert!(needs_owner(code), "{code}");
             assert_ne!(trouble(code, "muse", Language::Korean), other, "{code}");
         }
-        for code in ["expired", "empty_answer", "not_configured"] {
+        for code in ["expired", "empty_answer", "not_configured", UNCONFIRMED] {
             assert!(!needs_owner(code), "{code}");
         }
     }
