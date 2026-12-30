@@ -144,8 +144,10 @@ pub fn variant(version: &str, broken: bool) -> PathBuf {
         .args(["build", "--offline", "--bin", "cataly"])
         .current_dir(&copy)
         .env("CARGO_TARGET_DIR", out_dir.join("target"))
-        // Without debug info a debug build stays under the 128 MiB binary bound (IR req. 9).
+        // Without debug info and symbols, as in a release, a debug build stays under the 128 MiB
+        // binary bound (IR req. 9).
         .env("CARGO_PROFILE_DEV_DEBUG", "false")
+        .env("CARGO_PROFILE_DEV_STRIP", "symbols")
         .env_remove("CATALY_RELEASE_KEY")
         .env_remove("CATALY_COMMIT")
         .status()

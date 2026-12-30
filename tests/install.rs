@@ -1654,6 +1654,7 @@ fn capability_less() -> PathBuf {
         .current_dir(out_dir.join("src-capability-less"))
         .env("CARGO_TARGET_DIR", &target)
         .env("CARGO_PROFILE_DEV_DEBUG", "false")
+        .env("CARGO_PROFILE_DEV_STRIP", "symbols")
         .env_remove("CATALY_RELEASE_KEY")
         .env_remove("CATALY_COMMIT")
         .status()
