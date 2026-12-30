@@ -76,7 +76,8 @@ impl<R: Runtime> Lanes<R> {
             return Ok(format!("{key}: {receipt}"));
         }
         let config = self.cfg();
-        if !config.discord.follow_threads || !config.discord.channels.contains(&channel) {
+        let watched = crate::relay::discord::intake::with_bots(self.bots(), &config.discord);
+        if !watched.follow_threads || !watched.channels.contains(&channel) {
             return Err(
                 "A new workflow needs a watched channel with follow_threads enabled.".into(),
             );

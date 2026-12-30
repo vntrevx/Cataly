@@ -2083,7 +2083,7 @@ impl<T: Runtime> Intake<T> {
     }
 
     /// The room is watched now, and the owner's accounts are still those this intake started with.
-    fn command_allowed(&self, channel: Snowflake) -> bool {
+    pub(super) fn command_allowed(&self, channel: Snowflake) -> bool {
         self.watches_command_room(channel, false)
             && self.rooms_only(&self.jobs.ctx().config.borrow().discord)
     }

@@ -75,11 +75,7 @@ impl<T: Runtime> Intake<T> {
 
     /// Rewatch can change the scope in place; other config changes retire this intake.
     pub(super) fn watches_restart(&self, channel: Snowflake) -> bool {
-        if !self.watches_command_room(channel, false) {
-            return false;
-        }
-        let active = self.jobs.ctx().config.borrow();
-        active.lead.is_some() && active.discord == *self.settings()
+        self.command_allowed(channel) && self.jobs.ctx().config.borrow().lead.is_some()
     }
 
     pub(super) fn current_restart(&self, offer: &str, channel: Snowflake) -> bool {
