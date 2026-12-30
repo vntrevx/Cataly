@@ -52,6 +52,9 @@ const PAGES_MAX: usize = 100;
 const THREADS_MAX: usize = 128;
 /// Cached thread lookups (DISC-IN req. 10).
 const LOOKUPS_MAX: usize = 256;
+/// The most channels one pending lookup names: every one the config can list, and the bots'
+/// (`lanes::bots`), of which a server holds no more than Discord lets it have.
+const PARENTS_MAX: usize = crate::config::DISCORD_CHANNELS_MAX + 500;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// The handling round runs at least this often while work is open.
 const TICK: Duration = Duration::from_secs(3);
@@ -518,6 +521,24 @@ impl From<RestError> for HistoryError {
     }
 }
 
+/// `[discord]` with the bots' project channels (`lanes::bots`) watched too. Cataly made those, so
+/// the config does not list them; the home stays the one the config gives.
+pub(crate) fn with_bots(
+    bots: Option<&Arc<crate::lanes::bots::Bots>>,
+    config: &DiscordSettings,
+) -> DiscordSettings {
+    let mut settings = config.clone();
+    settings.home = config.home();
+    if let Some(bots) = bots {
+        for channel in bots.channels() {
+            if !settings.channels.contains(&channel) {
+                settings.channels.push(channel);
+            }
+        }
+    }
+    settings
+}
+
 /// Maps a REST failure at start to how intake stops.
 fn rest_stop(what: &str, e: &RestError) -> Stop {
     if e.status == Some(401) {
@@ -676,7 +697,10 @@ impl<T: Runtime> Intake<T> {
         config: &Config,
         stop: &watch::Receiver<bool>,
     ) -> Result<Arc<Self>, Stop> {
-        let settings = &config.discord;
+        if let Some(bots) = env.lanes.bots() {
+            bots.load().await.map_err(Stop::Retry)?;
+        }
+        let settings = &with_bots(env.lanes.bots(), &config.discord);
         let owners = settings.owners();
         let owner = settings
             .owner
@@ -776,8 +800,10 @@ impl<T: Runtime> Intake<T> {
             .map(|p| p.room)
             .collect();
         for &channel in channels {
-            self.watch(channel, None, known.contains(&channel.to_string()))
-                .await?;
+            let known = known.contains(&channel.to_string());
+            // A bot's channel can be new since this last ran.
+            let since = self.bot_since(channel).filter(|_| !known);
+            self.watch(channel, since, known).await?;
         }
         self.publish_scope();
         // Each queued room waits for its own history, even before READY (DISC-IN req. 28).
@@ -1042,7 +1068,8 @@ impl<T: Runtime> Intake<T> {
             if self.scope().listed.contains_key(&channel) {
                 continue;
             }
-            let since = (!self.settings().channels.contains(&channel)).then_some(applied);
+            let since = (!self.settings().channels.contains(&channel))
+                .then(|| self.bot_since(channel).unwrap_or(applied));
             if self.watch(channel, since, false).await? {
                 added += 1;
             }
@@ -1068,16 +1095,10 @@ impl<T: Runtime> Intake<T> {
         let Some((channel, at)) = next else {
             return Ok(());
         };
-        if at > Instant::now()
-            || !self
-                .jobs
-                .ctx()
-                .config
-                .borrow()
-                .discord
-                .channels
-                .contains(&channel)
-        {
+        if at > Instant::now() {
+            return Ok(());
+        }
+        if !self.in_force().channels.contains(&channel) {
             return Ok(());
         }
         if self.watch(channel, None, false).await? {
@@ -1159,10 +1180,17 @@ impl<T: Runtime> Intake<T> {
                 () = self.shared.kick.notified() => break Stop::Again,
                 _ = config.changed() => {
                     let config = Arc::clone(&config.borrow_and_update());
-                    if Tap::wanted(&config) != self.voice || !self.rooms_only(&config.discord) {
+                    let discord = with_bots(self.lanes.bots(), &config.discord);
+                    if Tap::wanted(&config) != self.voice || !self.rooms_only(&discord) {
                         break Stop::Again;
                     }
-                    if let Err(stop) = self.rewatch(&config.discord, config.applied_ms).await {
+                    if let Err(stop) = self.rewatch(&discord, config.applied_ms).await {
+                        break stop;
+                    }
+                }
+                () = self.bot_channel() => {
+                    let discord = with_bots(self.lanes.bots(), &config.borrow().discord);
+                    if let Err(stop) = self.rewatch(&discord, now_ms()).await {
                         break stop;
                     }
                 }
@@ -1187,6 +1215,25 @@ impl<T: Runtime> Intake<T> {
         };
         connection.cancel().await;
         end
+    }
+
+    /// `[discord]` now in force, with the bots' channels.
+    fn in_force(&self) -> DiscordSettings {
+        with_bots(self.lanes.bots(), &self.jobs.ctx().config.borrow().discord)
+    }
+
+    /// Messages above this ID in a bot's channel are for the bot; `None` for any other channel.
+    fn bot_since(&self, channel: Snowflake) -> Option<i64> {
+        let since = self.lanes.bots()?.since(channel)?;
+        Some(Snowflake::at_ms(since) - 1)
+    }
+
+    /// The next project channel made for a bot.
+    async fn bot_channel(&self) {
+        match self.lanes.bots() {
+            Some(bots) => bots.channel_added.notified().await,
+            None => std::future::pending().await,
+        }
     }
 
     /// A failed flag write must not strand a room or a listing retry after the last room drains.
@@ -1992,14 +2039,14 @@ impl<T: Runtime> Intake<T> {
     /// the config in force. A channel the owner dropped is out once that config is applied, when
     /// the picker reports the change, not only once [`Self::rewatch`] has followed it.
     fn queue_scope(&self, row: &QueueRow, snapshot: u64) -> QueueScope {
-        let config = self.jobs.ctx().config.borrow();
+        let config = self.in_force();
         let scope = self.scope();
         let Some(room) = Snowflake::parse(&row.room) else {
             return QueueScope::Removed;
         };
         let Some(watch) = queue_watch(
-            &config.discord.channels,
-            config.discord.follow_threads,
+            &config.channels,
+            config.follow_threads,
             room,
             row.parent.as_deref(),
         ) else {
@@ -2032,15 +2079,7 @@ impl<T: Runtime> Intake<T> {
                 _ => None,
             }
         };
-        room.is_some_and(|channel| {
-            self.jobs
-                .ctx()
-                .config
-                .borrow()
-                .discord
-                .channels
-                .contains(&channel)
-        })
+        room.is_some_and(|channel| self.in_force().channels.contains(&channel))
     }
 
     /// The room is watched now, and the owner's accounts are still those this intake started with.

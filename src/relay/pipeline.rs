@@ -1872,6 +1872,53 @@ impl<T: Runtime> Core<T> {
         }
     }
 
+    /// The owner's message in a bot's thread or channel is for that bot, which keeps it and answers
+    /// in the thread (`lanes::bots`). One that starts with Cataly's name, or any where the owner gave
+    /// Cataly the bot's category, is for Cataly, with a line on whose room it is. `None`: no bot's
+    /// room.
+    async fn bot_message(
+        &self,
+        row: &QueueRow,
+        inbound: &Inbound,
+        stop: bool,
+        read_at: Option<Instant>,
+    ) -> Result<Option<std::ops::ControlFlow<Step, (LaneRoute, String)>>, String> {
+        use std::ops::ControlFlow::{Break, Continue};
+
+        let (Some(at), Some(bots)) = (self.discord_room(&row.room), self.lanes.bots()) else {
+            return Ok(None);
+        };
+        let Some(room) = bots.room(at, inbound.parent.as_deref()).await else {
+            return Ok(None);
+        };
+        if matches!(
+            &room,
+            crate::lanes::bots::Room::Project {
+                thread: Some(_),
+                ..
+            }
+        ) && self.lanes.owner(self.name, at).await?.is_some()
+        {
+            return Ok(None);
+        }
+        if review::addressed(&inbound.text) || bots.cataly_takes(&room) {
+            return Ok(Some(Continue((LaneRoute::Lead, bots.describe(&room)))));
+        }
+        let mut text = inbound.text.clone();
+        for line in inbound.attachments.iter().chain(&inbound.data) {
+            text.push('\n');
+            text.push_str(line);
+        }
+        if stop {
+            let sent = Self::fresh_stop(row, inbound, read_at);
+            bots.halt(&room, at, &row.message, sent).await?;
+        } else if !text.trim().is_empty() {
+            bots.hear(&room, &row.message, text.trim()).await?;
+        }
+        self.finish(&row.room, &row.message, None).await?;
+        Ok(Some(Break(Step::Done)))
+    }
+
     /// A reserved Discord conversation has no implicit Cataly recipient. Settle it before
     /// recording a lead request, adding context or interrupting a turn in another room.
     async fn destination(
@@ -1884,9 +1931,14 @@ impl<T: Runtime> Core<T> {
         use std::ops::ControlFlow::{Break, Continue};
 
         let stop = found.map_or_else(|| self.stop_word(inbound), |h| h.target == STOP_TARGET);
+
         if found.is_none() && self.discord_room(&row.room).is_some() {
             let language = self.config.borrow().hub.language;
-            match review::route(&self.store, inbound, stop, language).await? {
+            let bot_thread = self
+                .lanes
+                .bots()
+                .is_some_and(|bots| bots.owns_thread(&row.room));
+            match review::route(&self.store, inbound, stop, language, bot_thread).await? {
                 review::Route::Normal => {}
                 review::Route::Addressed(note) => return Ok(Continue((LaneRoute::Lead, note))),
                 action => {
@@ -1901,6 +1953,11 @@ impl<T: Runtime> Core<T> {
                     return Ok(Break(Step::Done));
                 }
             }
+        }
+        if found.is_none()
+            && let Some(taken) = self.bot_message(row, inbound, stop, read_at).await?
+        {
+            return Ok(taken);
         }
         if stop {
             return self.stop(row, inbound, read_at).await.map(Break);
@@ -2330,6 +2387,16 @@ impl<T: Runtime> Core<T> {
         Ok(())
     }
 
+    /// Bound Discord's sending time by the time we received the stop, even if its clock runs ahead.
+    fn fresh_stop(row: &QueueRow, inbound: &Inbound, read_at: Option<Instant>) -> Option<i64> {
+        let now = now_ms();
+        let had_ms = read_at.map_or(row.created_ms, |at| {
+            now - i64::try_from(at.elapsed().as_millis()).unwrap_or(i64::MAX)
+        });
+        let sent = inbound.sent_ms.map(|sent| sent.min(had_ms));
+        sent.filter(|_| stop::fresh(sent, now))
+    }
+
     /// A stop word stops the current turn of the room's session (the work session whose thread it
     /// is, else Cataly) instead of reaching it, and the reply says what came of it. Its record goes
     /// first, so it is taken once however often it is delivered, and a restart never applies it
@@ -2356,15 +2423,7 @@ impl<T: Runtime> Core<T> {
         self.store.relay(taken).await.map_err(|e| e.to_string())?;
         self.finish(&row.room, &row.message, Some("delivered"))
             .await?;
-        // A sending time after the hub had the message is the platform's clock running ahead: the
-        // hub's reading (live), else its queueing (found again later), bounds it, so a turn begun
-        // after the stop arrived is never its aim.
-        let now = now_ms();
-        let had_ms = read_at.map_or(row.created_ms, |at| {
-            now - i64::try_from(at.elapsed().as_millis()).unwrap_or(i64::MAX)
-        });
-        let sent = inbound.sent_ms.map(|sent| sent.min(had_ms));
-        let aim = match sent.filter(|_| stop::fresh(sent, now)) {
+        let aim = match Self::fresh_stop(row, inbound, read_at) {
             None => Aim::None(None, Refusal::Late),
             Some(sent) => match self.lanes.owner(self.name, &row.room).await {
                 Err(why) => Aim::None(

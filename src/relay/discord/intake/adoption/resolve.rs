@@ -67,10 +67,10 @@ impl<T: Runtime> Intake<T> {
 
     fn authorized(&self, key: Key, parent: Snowflake) -> Result<bool, &'static str> {
         let (_, message) = key;
-        let config = self.jobs.ctx().config.borrow();
+        let config = self.in_force();
         let scope = self.scope();
-        if !config.discord.follow_threads
-            || !config.discord.channels.contains(&parent)
+        if !config.follow_threads
+            || !config.channels.contains(&parent)
             || !scope
                 .pending
                 .0

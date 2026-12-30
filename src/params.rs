@@ -325,6 +325,10 @@ params! {
     OP: "op", Type::Text, "the operation", [Lead, Lane], true;
     /// Include inactive work, or expand watched channels at the owner's request.
     ALL: "all", Type::Flag, "include closed and inactive ones; category.set: watch the category's channels only at the owner's explicit request", [Lead], false;
+    /// The bots a request is for.
+    BOTS: "bots", Type::Texts, "the owner's Bot Hub bots by name, in speaking order: work.open and work.send ask them instead of OMP. work.bots lists them; with one bot and name, it names that bot", [Lead], false;
+    /// The project of a bot's task.
+    PROJECT: "project", Type::Text, "work.open with bots: the project, a channel in the first bot's Discord category", [Lead], false;
     /// A message's idempotency key.
     ID: "id", Type::Text, "work.send: a stable message ID; answer: only the occurrence ID a timer.fired or promise.due event names for that message (each occurrence's follow-up posts once); phone.cancel: the escalation; omp.reset.cancel: the reset schedule ID", [Lead], false;
     WORKFLOW: "workflow", Type::Choice(crate::host::Workflow::NAMES), "one managed Superkit workflow for authorized work; omit for ordinary messages", [Lead], false;
@@ -346,7 +350,7 @@ params! {
     /// Why.
     REASON: "reason", Type::Text, "why; timer.cancel: why a timer that answers an owner message goes while nothing was posted there since it was set", [Lead], false;
     /// A name or Discord category ID.
-    NAME: "name", Type::Text, "a job, timer, integration or worker name; persona.set: Cataly's name; category.set or category.clear: exact category name or decimal ID; work.model.on_failure: exact linked PR check name only if specified", [Lead, Lane], false;
+    NAME: "name", Type::Text, "a job, timer, integration or worker name; persona.set: Cataly's name; work.bots: what the owner calls the bot; category.set or category.clear: exact category name or decimal ID; work.model.on_failure: exact linked PR check name only if specified", [Lead, Lane], false;
     /// A one-shot timer or follow-up deadline.
     AT: "at", Type::Text, "timer.set, promise.set or omp.reset: an instant with its offset (2026-12-06T09:00:00+09:00) or a delay (20m, 1h30m); immediate omp.reset requires exactly now", [Lead], false;
     /// The period of a follow-up.
@@ -563,6 +567,7 @@ mod tests {
         "src/hub/timers.rs",
         "src/hub/updater.rs",
         "src/lanes/board.rs",
+        "src/lanes/bots.rs",
         "src/lanes/mod.rs",
         "src/lanes/model.rs",
         "src/lanes/oversight.rs",
@@ -579,6 +584,7 @@ mod tests {
                 ("src/hub/timers.rs", "set"),
                 // The hub delegates lane operations across a receiver boundary.
                 ("src/lanes/mod.rs", "call"),
+                ("src/lanes/bots.rs", "call"),
             ],
             Tool::Lane => vec![("src/lanes/mod.rs", "lane_call")],
         }

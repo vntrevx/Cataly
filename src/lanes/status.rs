@@ -132,6 +132,11 @@ impl<R: Runtime> Lanes<R> {
             }
             out.push(entry);
         }
+        if let Some(bots) = self.bots()
+            && (key.is_none() || out.is_empty())
+        {
+            out.extend(bots.status(key, all).await?);
+        }
         Ok(Value::Array(out))
     }
 

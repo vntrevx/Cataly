@@ -60,6 +60,8 @@ const BEFORE_WORK_MODEL: &str = "Cataly operations. Set op and the named fields 
     resume: chat or work:<key>), \
     omp.reset.schedules (message), omp.reset.cancel (message, id), \
     secret.show (text, message): requested original text to the owner's private DM on that relay only.\n\
+    Bot Hub: work.bots (bots?, name?), work.open (key, title, bots, project?, request or origin), \
+    work.send (key, text, bots?), work.invite (key, text?), work.dismiss (key). \
     Work: work.open (key, title, ";
 const AFTER_WORK_MODEL: &str = ", request? or request_file?, origin?, note?, thread? or thread_from?, \
     kickoff?, cwd?, worktree?, worker?, workspace?, look_only? or workflow?, checks?, request_id?, \
@@ -233,7 +235,9 @@ pub(crate) async fn call(hub: &Arc<Hub>, input: &Value) -> Result<String, String
                 .cancel(p::NAME.need(input, 64, true)?, reason)
                 .await
         }
-        "decisions" | "decision.open" | "decision.close" => hub.decisions.op(op, input).await,
+        "decisions" | "decision.open" | "decision.close" => {
+            hub.decisions.op(op, input, hub.lanes.bots()).await
+        }
         "job.run" => {
             let name = p::NAME.need(input, 64, true)?.to_string();
             let events = hub.jobs.run_once(&name).await.map_err(|e| e.to_string())?;

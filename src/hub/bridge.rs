@@ -52,6 +52,8 @@ const LEAD_BASE: &str = LEAD_GUIDANCE
         LEAD_GUIDANCE.len() - include_str!("../../assets/skills/superkit-lead/SKILL.md").len() - 2,
     )
     .0;
+/// What the lead learns once Bot Hub has registered Cataly (`lanes::bots`).
+const BOTS_GUIDANCE: &str = concat!("\n\n", include_str!("../../assets/bots.md"));
 /// Obligations listed in one stop notice (DISC-OUT req. 35).
 const STOP_LIST: usize = 5;
 
@@ -429,11 +431,13 @@ pub(super) async fn serve(
         hub.links.connect(&handle, role, &key, &hello.session);
     }
     let mut active = true;
+    let has_bots = || hub.lanes.bots().is_some_and(|b| b.ready());
     let mut answer = welcome(
         &key,
         &hello,
         lane_pin.as_ref(),
         hub.config().lanes.model.is_some(),
+        has_bots(),
     );
     let memory_version = raw.get("memory_version").and_then(Value::as_u64) == Some(1);
     let mut memory_role = if memory_version && !sub {
@@ -644,6 +648,7 @@ pub(super) async fn serve(
                         &hello,
                         pin.as_ref(),
                         hub.config().lanes.model.is_some(),
+                        has_bots(),
                     );
                     memory_role = if memory_version && !sub {
                         sync_role(hub, role, &handle, worker).await
@@ -810,6 +815,7 @@ fn welcome(
     hello: &Hello,
     lane: Option<&crate::lanes::LanePin>,
     has_work_model: bool,
+    has_bots: bool,
 ) -> Value {
     let sub = hello.agent == "sub";
     let (canonical, legacy) = tool_names(lane.is_some());
@@ -832,11 +838,14 @@ fn welcome(
         }
         (_, false, false) => LEAD_BASE,
     };
-    let guidance = if hello.renamed_tools || sub {
+    let mut guidance = if hello.renamed_tools || sub {
         Cow::Borrowed(guidance)
     } else {
         Cow::Owned(guidance.replace(&format!("`{canonical}` tool"), &format!("`{name}` tool")))
     };
+    if has_bots && !sub && lane.is_none() {
+        guidance.to_mut().push_str(BOTS_GUIDANCE);
+    }
     match lane {
         Some(pin) => json!({
             "role": "lane",
@@ -1392,6 +1401,7 @@ mod tests {
                 },
                 lane,
                 false,
+                false,
             )["guidance"]
                 .as_str()
                 .map(str::to_string)
@@ -1426,7 +1436,7 @@ mod tests {
                     renamed_tools,
                     ..Hello::default()
                 };
-                let answer = welcome("k", &hello, parent, false);
+                let answer = welcome("k", &hello, parent, false, true);
                 assert_eq!(
                     answer["guidance"], SUB_GUIDANCE,
                     "{parent:?} {renamed_tools}"
@@ -1434,9 +1444,26 @@ mod tests {
                 assert_eq!(answer["tools"], json!([]), "{parent:?} {renamed_tools}");
                 assert_ne!(answer["local_pin"], true);
             }
-            let main = welcome("k", &Hello::default(), parent, false);
+            let main = welcome("k", &Hello::default(), parent, false, true);
             assert_ne!(main["guidance"], SUB_GUIDANCE, "{parent:?}");
         }
+    }
+
+    /// The bots are Cataly's to use, and only once Bot Hub has registered it.
+    #[test]
+    fn only_the_lead_learns_of_the_owners_bots() {
+        let lane = crate::lanes::LanePin {
+            key: "a".into(),
+            selector: "pin".into(),
+            local: true,
+        };
+        let told = |lane, bots| {
+            let answer = welcome("k", &Hello::default(), lane, false, bots);
+            answer["guidance"].as_str().unwrap().contains("work.bots")
+        };
+        assert!(told(None, true));
+        assert!(!told(None, false));
+        assert!(!told(Some(&lane), true));
     }
 
     #[test]

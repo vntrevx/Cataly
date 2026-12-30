@@ -844,6 +844,28 @@ fn work_model_line(row: &Value) -> String {
     line
 }
 
+/// A task one of the owner's bots has (`lanes::bots`).
+fn bot_task_line(row: &Value, now: i64) -> String {
+    let field = |key| lead::text(row, key);
+    let minutes = row["opened_ms"]
+        .as_i64()
+        .map_or(0, |at| (now - at) / 60_000);
+    let last = &row["last"];
+    let said = if last.is_object() {
+        format!("{}: {}", lead::text(last, "from"), lead::text(last, "text"))
+    } else {
+        "no answer yet".into()
+    };
+    format!(
+        "{} [{}] {} | {minutes}m | bot {} | project {} | {said}",
+        field("key"),
+        field("thread"),
+        field("summary"),
+        field("bot"),
+        field("project"),
+    )
+}
+
 fn print_lanes(rows: &[Value]) {
     let now = crate::sys::now_ms();
     let suffix = if rows.len() == 1 { "" } else { "s" };
@@ -853,6 +875,10 @@ fn print_lanes(rows: &[Value]) {
         let key = field("key");
         if row["state"] == "damaged" {
             out::line(&format!("{key}  unknown (record damaged)"));
+            continue;
+        }
+        if row["bot"].is_string() {
+            out::line(&bot_task_line(row, now));
             continue;
         }
         let report = if let Some(error) = row["report_error"].as_str() {

@@ -67,6 +67,19 @@ impl<R: Runtime> Lanes<R> {
                 on.1 += usize::from(rec.lost.is_some());
             }
         }
+        match self.bot_lines().await {
+            Ok(lines) => {
+                for line in lines {
+                    if line.status == ThreadStatus::Working {
+                        counts.running += 1;
+                    } else {
+                        counts.waiting += 1;
+                    }
+                    counts.work.push(line);
+                }
+            }
+            Err(error) => counts.work_error = Some(error),
+        }
         counts.models = self
             .live_map()
             .values()
@@ -79,6 +92,13 @@ impl<R: Runtime> Lanes<R> {
             })
             .collect();
         counts
+    }
+
+    async fn bot_lines(&self) -> Result<Vec<crate::jobs::ops::work::Line>, String> {
+        match self.bots() {
+            Some(bots) => bots.lines().await,
+            None => Ok(Vec::new()),
+        }
     }
 
     /// Voice's lane status read (VOICE req. 69): every open lane with its live state and since
@@ -118,7 +138,12 @@ impl<R: Runtime> Lanes<R> {
             };
             let _ = writeln!(text, "{line}");
         }
-        if rows.is_empty() {
+        let bots = self.bot_lines().await?;
+        for line in &bots {
+            let status = line.status.word(self.cfg().hub.language);
+            let _ = writeln!(text, "{}: {status}, bot {}", line.key, line.title);
+        }
+        if rows.is_empty() && bots.is_empty() {
             text.push_str("no open work sessions\n");
         }
         for other in others {

@@ -595,10 +595,15 @@ impl Decisions {
     }
 
     /// `decisions`, `decision.open` and `decision.close`.
-    pub(crate) async fn op(&self, op: &str, input: &Value) -> Result<String, String> {
+    pub(crate) async fn op(
+        &self,
+        op: &str,
+        input: &Value,
+        bots: Option<&Arc<crate::lanes::bots::Bots>>,
+    ) -> Result<String, String> {
         match op {
             "decisions" => self.list().await,
-            "decision.open" => self.open(input).await,
+            "decision.open" => self.open(input, bots).await,
             _ => self.close(input).await,
         }
     }
@@ -658,7 +663,11 @@ impl Decisions {
     }
 
     /// `decision.open`: opens a decision, or changes the open one with that key.
-    async fn open(&self, input: &Value) -> Result<String, String> {
+    async fn open(
+        &self,
+        input: &Value,
+        bots: Option<&Arc<crate::lanes::bots::Bots>>,
+    ) -> Result<String, String> {
         const NOTHING: &str = "nothing was kept; open it again";
         let key = key_of(input)?;
         let mask = |t: &str| crate::sys::secrets::mask(t).into_owned();
@@ -676,7 +685,8 @@ impl Decisions {
             .board(&config)
             .await
             .map_err(|e| format!("{e}; {NOTHING}"))?;
-        let (link, rooms) = prove_question(&rest, &config.discord, &linked)
+        let settings = crate::relay::discord::intake::with_bots(bots, &config.discord);
+        let (link, rooms) = prove_question(&rest, &settings, &linked)
             .await
             .map_err(|e| format!("{e}; {NOTHING}"))?;
         let prior = self.get(&key).await?;

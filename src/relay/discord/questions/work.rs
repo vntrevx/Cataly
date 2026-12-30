@@ -31,6 +31,10 @@ impl<T: Runtime> Intake<T> {
                         Language::Korean => "이미 끝난 작업 세션입니다.".into(),
                         Language::English => "This work session has already ended.".into(),
                     },
+                    Ok(outcome) if outcome == crate::lanes::bots::STOPPED => match lang {
+                        Language::Korean => "봇에게 맡긴 요청을 멈췄습니다. 그 스레드에 쓰면 이어서 진행합니다.".into(),
+                        Language::English => "The bot's request was stopped. Write in its thread to go on.".into(),
+                    },
                     Ok(_) => match lang {
                         Language::Korean => "작업을 중지했습니다. 대화와 파일은 보관했으며, reopen으로 이어갈 수 있습니다.".into(),
                         Language::English => "Work stopped. The conversation and files are kept for reopen.".into(),

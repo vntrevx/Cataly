@@ -945,7 +945,7 @@ impl<R: Runtime> Lanes<R> {
 
 /// The `work.message` for lane text no thread shows: it is for Cataly, and carries the whole masked
 /// text as its body, since the event's own text is cut.
-fn lane_words(key: &str, text: &str, wakes: bool) -> Emit {
+pub(super) fn lane_words(key: &str, text: &str, wakes: bool) -> Emit {
     let masked = crate::sys::secrets::mask(text);
     let shown = evidence::cut(&evidence::display(&masked), super::WAKE_TEXT);
     let mut event = Emit::new(EventKind::WorkMessage, Severity::Info, wakes, key)

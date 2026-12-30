@@ -489,8 +489,13 @@ pub(super) fn append_note(request: &mut String, note: &str) -> Option<&'static s
 }
 
 fn brief(input: &OpenInput) -> Result<String, String> {
-    let brief = match (&input.brief, &input.brief_file) {
-        (Some(text), None) => text.clone(),
+    brief_text(input.brief.as_deref(), input.brief_file.as_deref())
+}
+
+/// The request as given, or as its file holds it.
+pub(super) fn brief_text(text: Option<&str>, file: Option<&str>) -> Result<String, String> {
+    let brief = match (text, file) {
+        (Some(text), None) => text.to_string(),
         (None, Some(file)) => {
             let path = Path::new(file);
             if !path.is_absolute() {

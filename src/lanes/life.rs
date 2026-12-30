@@ -447,6 +447,11 @@ impl<R: Runtime> Lanes<R> {
         run: Option<&str>,
         reason: &str,
     ) -> Result<String, String> {
+        if let Some(bots) = self.bots()
+            && let Some(stopped) = bots.press_stop(key, run).await
+        {
+            return stopped;
+        }
         self.stop_run(key, run, reason, None).await
     }
 

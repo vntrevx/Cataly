@@ -423,6 +423,21 @@ async fn review_word(
     Ok((word, message.seq()))
 }
 
+/// The owner's words alone in a request as [`request`] returns it, then what came with them. A bot
+/// is told nothing of rooms and relays. `None` when the request only names the file it was saved to.
+pub(crate) fn words(request: &str) -> Option<String> {
+    let (head, quoted) = request.split_once("\nThe owner wrote:\n")?;
+    let said = quoted
+        .lines()
+        .map_while(|line| line.strip_prefix('>'))
+        .map(|line| line.strip_prefix(' ').unwrap_or(line));
+    let came = head.lines().filter_map(|line| {
+        line.strip_prefix("[data] ")
+            .or_else(|| line.strip_prefix("[file] "))
+    });
+    Some(said.chain(came).collect::<Vec<_>>().join("\n"))
+}
+
 /// Unlike a control, a persona can cite a whole sentence anywhere in the original.
 async fn persona_word(store: &Store, input: &Value) -> Result<(Word, bool), String> {
     let (relay, room, message) = citation(input)?;
@@ -484,7 +499,12 @@ pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<Strin
         "superkit.enable" | "superkit.disable" => return superkit(hub, op, input).await,
         "review.reserve" | "review.release" | "review.status" => {
             let config = hub.config();
-            let (word, seq) = review_word(&hub.store, &config.discord, input).await?;
+            let bots = hub.lanes.bots();
+            let settings = crate::relay::discord::intake::with_bots(bots, &config.discord);
+            let (word, seq) = review_word(&hub.store, &settings, input).await?;
+            if bots.is_some_and(|b| b.owns_thread(&word.room)) {
+                return Err("review controls do not change a Cataly work thread".into());
+            }
             let external = match op {
                 "review.reserve" => Some(true),
                 "review.release" => Some(false),

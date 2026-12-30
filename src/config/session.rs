@@ -12,6 +12,7 @@ use super::{CATALY_SECTION, Config, ConfigError, Section, WORK_THREADS};
 use crate::omp::tools::Eval;
 use crate::omp::transcript::model_selector;
 use crate::relay::discord::Snowflake;
+use crate::relay::http::Base;
 
 pub(crate) mod profile_migration;
 
@@ -205,6 +206,36 @@ pub(crate) struct IdleSleep {
     pub(crate) with_work: bool,
 }
 
+/// Where Bot Hub listens for its peers, and the key it gave Cataly (`[cataly.bothub]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Bothub {
+    pub(crate) base: Base,
+    /// Bot Hub writes it when the owner registers Cataly there; without it there are no bots.
+    pub(crate) key: PathBuf,
+}
+
+/// `[cataly.bothub]`: unset, Bot Hub on this machine as its own setup leaves it.
+fn bothub(errors: &mut Vec<ConfigError>, l: &mut Section<'_>) -> Option<Bothub> {
+    let mut url = "http://127.0.0.1:8092".to_string();
+    let mut key = std::env::home_dir().map(|home| home.join(".bothub/peer-cataly.key"));
+    if let Some(mut s) = l.table(errors, "bothub") {
+        if let Some(v) = s.string(errors, "url") {
+            url = v.trim().trim_end_matches('/').to_string();
+            if let Err(e) = Base::parse(&url) {
+                errors.push(s.error("url", &e));
+            }
+        }
+        if let Some(v) = s.string(errors, "key_file") {
+            key = absolute(errors, &s, "key_file", v);
+        }
+        s.finish(errors);
+    }
+    Some(Bothub {
+        base: Base::parse(&format!("{url}/peer")).ok()?,
+        key: key?,
+    })
+}
+
 /// `[cataly]`: present means the hub keeps a standing chat session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LeadSettings {
@@ -237,6 +268,8 @@ pub(crate) struct LeadSettings {
     /// Owner messages that stop the current turn of the room's session instead of reaching it,
     /// lowercased; empty (the default) turns the stop off.
     pub(crate) stop_words: Vec<String>,
+    /// The owner's bots as lanes (`lanes::bots`).
+    pub(crate) bothub: Option<Bothub>,
 }
 
 /// `[cataly] stop_words`: at most this many, each at most this many characters.
@@ -634,6 +667,7 @@ fn lead_section(
     let categories = categories(errors, &mut l);
     let eval = eval(errors, &mut l);
     let stop_words = stop_words(errors, &mut l);
+    let bothub = bothub(errors, &mut l);
     l.finish(errors);
     let model = model.filter(|m| model_selector(m))?;
     Some(LeadSettings {
@@ -651,6 +685,7 @@ fn lead_section(
         categories,
         eval,
         stop_words,
+        bothub,
     })
 }
 

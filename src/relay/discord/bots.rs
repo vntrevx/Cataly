@@ -1,0 +1,357 @@
+//! The owner's Bot Hub bots on Discord (`lanes::bots`): a category for each bot under the name he
+//! gave it, a text channel in it for each project, and a thread for each task, started from a
+//! message of that channel. They show to whoever sees the home channel and to no one else. The
+//! owner is brought into a thread when it needs him and taken out when it no longer does; he can
+//! read it from its channel either way.
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use twilight_model::channel::{ChannelType, thread::AutoArchiveDuration};
+use twilight_model::guild::Permissions;
+
+use super::threads::MakeRest;
+use super::{
+    Body, DONE, FAILED, Rest, RestError, Route, SEEN, Snowflake, Upload, channel_kind, nonce, put,
+};
+use crate::config::Config;
+use crate::lanes::attach::File;
+use crate::relay::http::Kind;
+use crate::relay::text::{self, DISCORD_LIMIT};
+
+/// Discord's error code for a message that already started a thread.
+const HAS_THREAD: u64 = 160_004;
+/// Discord's error code for a permission the bot lacks.
+const NO_PERMISSION: u64 = 50_013;
+/// The longest name Discord takes for a category, channel or thread, in characters.
+pub(crate) const NAME_MAX: usize = 100;
+/// What the bots' channels take over from the home channel's permissions: who sees them and may
+/// take part. Discord lets a bot set only permissions it has, and `cataly setup` invites it with
+/// these.
+const SHARED: Permissions = Permissions::VIEW_CHANNEL
+    .union(Permissions::SEND_MESSAGES)
+    .union(Permissions::SEND_MESSAGES_IN_THREADS)
+    .union(Permissions::CREATE_PUBLIC_THREADS)
+    .union(Permissions::READ_MESSAGE_HISTORY)
+    .union(Permissions::ADD_REACTIONS)
+    .union(Permissions::ATTACH_FILES)
+    .union(Permissions::EMBED_LINKS);
+
+/// Where a request stands, shown as a reaction on the message that asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Mark {
+    Working,
+    Done,
+    Blocked,
+}
+
+impl Mark {
+    fn emoji(self) -> &'static str {
+        match self {
+            Self::Working => SEEN,
+            Self::Done => DONE,
+            Self::Blocked => FAILED,
+        }
+    }
+}
+
+impl RestError {
+    /// Discord itself said no: asking again gets the same answer.
+    pub(crate) fn lasting(&self) -> bool {
+        self.status
+            .is_some_and(|s| (400..500).contains(&s) && s != 429)
+    }
+}
+
+fn id(text: &str) -> Result<Snowflake, RestError> {
+    Snowflake::parse(text).ok_or_else(|| RestError::refused("not a Discord ID"))
+}
+
+fn id_field(channel: &Value, key: &str) -> Option<Snowflake> {
+    channel
+        .get(key)
+        .and_then(Value::as_str)
+        .and_then(Snowflake::parse)
+}
+
+/// One permission overwrite of the home channel as the bots' channels carry it; `None` when it says
+/// nothing about [`SHARED`].
+fn shared(overwrite: &Value) -> Option<Value> {
+    let bits = |key: &str| -> u64 {
+        let set = overwrite.get(key).and_then(Value::as_str);
+        set.and_then(|s| s.parse().ok()).unwrap_or(0) & SHARED.bits()
+    };
+    let (allow, deny) = (bits("allow"), bits("deny"));
+    (allow | deny != 0).then(|| {
+        json!({ "id": overwrite["id"], "type": overwrite["type"],
+            "allow": allow.to_string(), "deny": deny.to_string() })
+    })
+}
+
+/// The server's channels as one listing shows them, and who sees the home channel.
+pub(crate) struct Server {
+    guild: Snowflake,
+    channels: Vec<Value>,
+    audience: Vec<Value>,
+}
+
+impl Server {
+    /// What a category or channel is called now; `None` when it is gone.
+    pub(crate) fn name(&self, id: &str) -> Option<&str> {
+        self.channels
+            .iter()
+            .find(|c| c["id"] == id)?
+            .get("name")?
+            .as_str()
+    }
+
+    /// A moved channel no longer belongs to this bot's category.
+    pub(crate) fn in_category(&self, channel: &str, category: &str) -> bool {
+        self.channels.iter().any(|c| {
+            c["id"] == channel
+                && c["parent_id"] == category
+                && channel_kind(c) == Some(ChannelType::GuildText)
+        })
+    }
+}
+
+pub(crate) struct BotRooms {
+    config: watch::Receiver<Arc<Config>>,
+    rest: MakeRest,
+}
+
+impl BotRooms {
+    pub(crate) fn new(config: watch::Receiver<Arc<Config>>, rest: MakeRest) -> Self {
+        Self { config, rest }
+    }
+
+    fn client(&self) -> Result<(Arc<Rest>, Arc<Config>), RestError> {
+        let config = Arc::clone(&self.config.borrow());
+        let rest = (self.rest)(&config).map_err(|e| RestError::refused(&e))?;
+        Ok((rest, config))
+    }
+
+    pub(crate) async fn server(&self) -> Result<Server, String> {
+        let (rest, config) = self.client().map_err(|e| e.why)?;
+        let home = config
+            .discord
+            .home()
+            .or(config.discord.channels.first().copied())
+            .ok_or("bots work in Discord threads: set [discord] owner and channels first")?;
+        let mut room = rest.channel(home).await.map_err(|e| e.why)?;
+        // A thread is seen by whoever sees its channel.
+        if channel_kind(&room).is_some_and(ChannelType::is_thread)
+            && let Some(parent) = id_field(&room, "parent_id")
+        {
+            room = rest.channel(parent).await.map_err(|e| e.why)?;
+        }
+        let guild = id_field(&room, "guild_id")
+            .ok_or("bots need categories, so [discord] home must be a channel of a server")?;
+        let audience = room
+            .get("permission_overwrites")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(shared)
+            .collect();
+        Ok(Server {
+            guild,
+            channels: rest.guild_channels(guild).await.map_err(|e| e.why)?,
+            audience,
+        })
+    }
+
+    /// Only stored IDs identify our rooms. Unrelated rooms can have the same name.
+    pub(crate) async fn category(&self, server: &Server, name: &str) -> Result<String, String> {
+        let body = json!({ "name": name, "type": ChannelType::GuildCategory });
+        Ok(self.create(server, body).await?.to_string())
+    }
+
+    /// A new project channel and the instant from which its messages count.
+    pub(crate) async fn channel(
+        &self,
+        server: &Server,
+        category: &str,
+        name: &str,
+    ) -> Result<(String, i64), String> {
+        let body = json!({ "name": name, "type": ChannelType::GuildText, "parent_id": category });
+        let made = self.create(server, body).await?;
+        Ok((made.to_string(), made.sent_ms()))
+    }
+
+    async fn create(&self, server: &Server, mut body: Value) -> Result<Snowflake, String> {
+        // A channel does not follow its category's permissions, so each is given them.
+        if !server.audience.is_empty() {
+            put(&mut body, "permission_overwrites", json!(server.audience));
+        }
+        let (rest, _) = self.client().map_err(|e| e.why)?;
+        let made = rest
+            .create_guild_channel(server.guild, body)
+            .await
+            .map_err(|e| {
+                if e.code == Some(NO_PERMISSION) {
+                    "Discord refused the channel: give the bot Manage Channels in the server".into()
+                } else {
+                    e.why
+                }
+            })?;
+        id_field(&made, "id").ok_or_else(|| "Discord named no new channel".into())
+    }
+
+    pub(crate) async fn rename(&self, category: &str, name: &str) -> Result<(), RestError> {
+        let (rest, _) = self.client()?;
+        rest.update_thread(id(category)?, json!({ "name": name }))
+            .await
+    }
+
+    /// Starts the thread of `message`, which takes that message's ID. Asking again changes nothing.
+    pub(crate) async fn thread(
+        &self,
+        channel: &str,
+        message: &str,
+        title: &str,
+    ) -> Result<(), RestError> {
+        let (rest, _) = self.client()?;
+        let (channel, message) = (id(channel)?, id(message)?);
+        let name: String = title.chars().take(NAME_MAX).collect();
+        let started = rest
+            .call(
+                route!(
+                    POST,
+                    "/channels/{channel}/messages/{message}/threads",
+                    Some(channel)
+                ),
+                Some(Body::Json(
+                    json!({ "name": name, "auto_archive_duration": AutoArchiveDuration::Week }),
+                )),
+                Kind::Idempotent,
+            )
+            .await;
+        match started {
+            Err(e) if e.code == Some(HAS_THREAD) => Ok(()),
+            other => other.map(drop),
+        }
+    }
+
+    /// Posts `text` once (the seed makes the nonce), with `file` on its last part; returns that
+    /// part's ID.
+    pub(crate) async fn say(
+        &self,
+        room: &str,
+        text: &str,
+        seed: &str,
+        file: Option<&File>,
+    ) -> Result<String, RestError> {
+        let (rest, _) = self.client()?;
+        let room = id(room)?;
+        let parts = text::split(&text::render_tables(text.trim()), DISCORD_LIMIT)
+            .ok_or_else(|| RestError::refused("empty text"))?;
+        let uploads: Vec<Upload<'_>> = file.into_iter().map(Upload::of).collect();
+        let mut last = None;
+        for (index, part) in parts.iter().enumerate() {
+            let files = if index + 1 == parts.len() {
+                uploads.as_slice()
+            } else {
+                &[]
+            };
+            let post = || {
+                rest.create_with(
+                    room,
+                    json!({ "content": part, "nonce": nonce(seed, index) }),
+                    files,
+                )
+            };
+            let sent = match post().await {
+                Err(e) if e.archived() => {
+                    rest.unarchive(room).await?;
+                    post().await?
+                }
+                result => result?,
+            };
+            last = Some(sent.id);
+        }
+        last.map(|id| id.to_string())
+            .ok_or_else(|| RestError::refused("empty text"))
+    }
+
+    /// Shows `mark` on a message, then takes off the one before, so it never shows none.
+    pub(crate) async fn mark(
+        &self,
+        room: &str,
+        message: &str,
+        mark: Option<Mark>,
+        was: Option<Mark>,
+    ) -> Result<(), RestError> {
+        let (rest, _) = self.client()?;
+        let (room, message) = (id(room)?, id(message)?);
+        if let Some(mark) = mark {
+            rest.react(room, message, mark.emoji()).await?;
+        }
+        match was.filter(|was| Some(*was) != mark) {
+            Some(was) => rest.unreact(room, message, was.emoji()).await,
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) async fn typing(&self, thread: &str) -> Result<(), RestError> {
+        let (rest, _) = self.client()?;
+        rest.typing(id(thread)?).await
+    }
+
+    /// Brings the owner into the thread: Discord lists it for him and notifies him of what is posted
+    /// there from then on.
+    pub(crate) async fn invite(&self, thread: &str) -> Result<(), RestError> {
+        let (rest, config) = self.client()?;
+        let thread = id(thread)?;
+        let owner = config
+            .discord
+            .owner
+            .ok_or_else(|| RestError::refused("no [discord] owner"))?;
+        let add = || {
+            rest.call(
+                route!(
+                    PUT,
+                    "/channels/{thread}/thread-members/{owner}",
+                    Some(thread)
+                ),
+                None,
+                Kind::Idempotent,
+            )
+        };
+        match add().await {
+            Err(e) if e.archived() => {
+                rest.unarchive(thread).await?;
+                add().await.map(drop)
+            }
+            other => other.map(drop),
+        }
+    }
+
+    /// Takes the owner out of the thread, whichever of his accounts is in it.
+    pub(crate) async fn dismiss(&self, thread: &str) -> Result<(), RestError> {
+        let (rest, config) = self.client()?;
+        let thread = id(thread)?;
+        for user in config.discord.owners() {
+            let left = rest
+                .call(
+                    route!(
+                        DELETE,
+                        "/channels/{thread}/thread-members/{user}",
+                        Some(thread)
+                    ),
+                    None,
+                    Kind::Idempotent,
+                )
+                .await;
+            match left {
+                // He was not in it, or it is archived and off his list already.
+                Err(e) if e.status == Some(404) || e.archived() => {}
+                other => drop(other?),
+            }
+        }
+        Ok(())
+    }
+}

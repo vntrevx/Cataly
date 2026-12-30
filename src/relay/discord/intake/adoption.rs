@@ -8,7 +8,8 @@ use std::time::Instant;
 use serde_json::Value;
 
 use super::{
-    CATCH_UP_BACKOFF, Intake, LOOKUPS_MAX, NAME, RelayWrite, Runtime, Snowflake, Stop, id, log,
+    CATCH_UP_BACKOFF, Intake, LOOKUPS_MAX, NAME, PARENTS_MAX, RelayWrite, Runtime, Snowflake, Stop,
+    id, log,
 };
 use crate::sys::backoff::Backoff;
 
@@ -126,11 +127,7 @@ impl<T: Runtime> Intake<T> {
         };
         let rows: Vec<(String, String, Vec<String>)> = serde_json::from_str(&doc)
             .map_err(|_| Stop::Fatal("invalid pending Discord thread lookups".into()))?;
-        if rows.len() > LOOKUPS_MAX
-            || rows
-                .iter()
-                .any(|(_, _, p)| p.len() > crate::config::DISCORD_CHANNELS_MAX)
-        {
+        if rows.len() > LOOKUPS_MAX || rows.iter().any(|(_, _, p)| p.len() > PARENTS_MAX) {
             return Err(Stop::Fatal(
                 "too many pending Discord thread lookups".into(),
             ));
@@ -169,8 +166,7 @@ impl<T: Runtime> Intake<T> {
     }
 
     pub(super) async fn defer_lookup(&self, room: Snowflake, message: Snowflake, raw: &Value) {
-        let config = Arc::clone(&self.jobs.ctx().config.borrow());
-        let watch = &config.discord;
+        let watch = self.in_force();
         // An explicitly watched but unavailable channel has its own recovery boundary.
         if !watch.follow_threads || watch.channels.contains(&room) {
             return;

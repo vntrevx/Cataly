@@ -43,6 +43,7 @@ macro_rules! route {
 }
 
 pub(crate) mod away;
+pub(crate) mod bots;
 pub(crate) mod form;
 pub(crate) mod gateway;
 pub(crate) mod intake;

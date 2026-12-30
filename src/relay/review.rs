@@ -118,6 +118,7 @@ pub(super) async fn route(
     inbound: &Inbound,
     stop: bool,
     language: Language,
+    bot_thread: bool,
 ) -> Result<Route, String> {
     let command = command(inbound);
     let room = inbound.room.clone();
@@ -126,10 +127,11 @@ pub(super) async fn route(
     let (rule, owned) = store
         .read(move |r| {
             let rule = r.discord_review(&room, parent.as_deref())?;
-            let owned = (direct || rule.is_some())
-                && !r
-                    .open_keys_in_thread(&format!("discord:{room}"))?
-                    .is_empty();
+            let owned = bot_thread
+                || (direct || rule.is_some())
+                    && !r
+                        .open_keys_in_thread(&format!("discord:{room}"))?
+                        .is_empty();
             Ok((rule, owned))
         })
         .await

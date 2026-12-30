@@ -463,6 +463,20 @@ message. The hub checks both values and durably consumes the approval before any
 owner's and the carrier's numbers, enforces the callee's quiet hours, its own call limit and a separate daily
 cap, and writes only the last four digits of the number to records.
 
+### 5.4 Bot Hub tasks in Discord
+
+The lead uses `work.open` and `work.send` with an ordered `bots` list. The Rust hub calls
+Bot Hub as the owner's registered `cataly` peer. Bot Hub owns permissions, queues and usage
+limits. A task needs one Discord thread and no OMP process or worktree of its own (**light**).
+The hub stores the bot's category, project channels and each task's turns in the coordination
+store. Tasks can run concurrently. Within a task each bot gets the request and bounded recent
+history, including earlier replies as data. The lead receives its round as a `work.message`.
+
+For restart recovery (**stable**), the hub saves the prompt and a stable key before delegating,
+then the returned job ID before polling. Retrying the same request finds the same job. Stop
+drops pending turns and tries to withdraw queued jobs. Work already running can finish in Bot
+Hub. See [Bot Hub bots in Discord](docs/config.md#bot-hub-bots-in-discord) for routing and setup.
+
 ## 6. Job engine
 
 ### 6.1 One table, one stream

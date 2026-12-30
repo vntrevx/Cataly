@@ -1,0 +1,304 @@
+//! Names and texts of the bots' rooms, as the owner and the bots read them.
+
+use super::peer;
+use crate::config::Language;
+use crate::lanes::attach::File;
+use crate::relay::discord::bots::NAME_MAX;
+
+/// A longer answer comes as a file, with its start in the thread (characters).
+const LONG: usize = 6_000;
+const LONG_SHOWN: usize = 1_500;
+/// The longest title made from the owner's words (characters).
+const TITLE: usize = 60;
+
+/// A bot the owner has not named goes by its Bot Hub name: `gemini-agent` is "Gemini Agent".
+pub(super) fn plain_name(bot: &str) -> String {
+    let words: Vec<String> = bot
+        .split(['-', '_'])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut letters = w.chars();
+            letters.next().map_or_else(String::new, |first| {
+                first.to_uppercase().collect::<String>() + letters.as_str()
+            })
+        })
+        .collect();
+    words.join(" ")
+}
+
+/// Whether `word` calls a bot by this name, in Korean also as one calls out to it ("민지야").
+pub(super) fn calls(word: &str, name: &str) -> bool {
+    let word = word.trim().to_lowercase();
+    !name.is_empty()
+        && word
+            .strip_prefix(&name.to_lowercase())
+            .is_some_and(|rest| matches!(rest, "" | "야" | "아"))
+}
+
+/// Splits "REM17, look at this" after the name; `None` without words to follow it.
+pub(super) fn address(text: &str) -> Option<(&str, &str)> {
+    let (name, words) = text.split_once([',', ':', '，', '：'])?;
+    let words = words.trim_start();
+    (!words.is_empty() && !name.contains('\n') && name.chars().count() <= NAME_MAX)
+        .then_some((name, words))
+}
+
+/// A project's channel name as Discord writes it: lower case, words joined by `-`.
+pub(super) fn channel_name(project: &str) -> String {
+    let mut name = String::new();
+    for c in project.to_lowercase().chars() {
+        if c.is_alphanumeric() || c == '_' {
+            name.push(c);
+        } else if !name.is_empty() && !name.ends_with('-') {
+            name.push('-');
+        }
+    }
+    let name: String = name.chars().take(NAME_MAX).collect();
+    name.trim_end_matches('-').to_string()
+}
+
+/// The start of the owner's words, as the title of the thread they open.
+pub(super) fn title_of(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let mut title: String = line.chars().take(TITLE).collect();
+    if line.chars().count() > TITLE {
+        title.push('…');
+    }
+    Some(title)
+}
+
+pub(super) fn clip(text: &str, bytes: usize) -> String {
+    if text.len() <= bytes {
+        return text.to_string();
+    }
+    let end = text.floor_char_boundary(bytes);
+    format!("{} (cut)", text.get(..end).unwrap_or_default())
+}
+
+/// Bot Hub takes no longer request.
+pub(super) fn fits(text: &str) -> Result<(), String> {
+    let most = peer::REQUEST_BYTES;
+    if text.contains('\0') {
+        return Err("Bot Hub cannot receive a NUL character".into());
+    }
+    if text.len() > most {
+        return Err(format!(
+            "Bot Hub takes requests of up to {most} bytes and this one has {}; send it in parts",
+            text.len()
+        ));
+    }
+    Ok(())
+}
+
+/// A bot's answer as the thread shows it, with how long it took; a long one as a file.
+pub(super) fn answer(name: &str, bot: &str, text: &str, seconds: i64) -> (String, Option<File>) {
+    let took = if seconds < 60 {
+        format!("{seconds}s")
+    } else {
+        format!("{}m {}s", seconds / 60, seconds % 60)
+    };
+    let foot = format!("-# {bot} · {took}");
+    if text.chars().count() <= LONG {
+        return (format!("**{name}**\n{text}\n{foot}"), None);
+    }
+    let mut start: String = text.chars().take(LONG_SHOWN).collect();
+    start.push('…');
+    if start.matches("```").count() % 2 == 1 {
+        start.push_str("\n```");
+    }
+    let file = File {
+        name: "answer.md".into(),
+        mime: "text/markdown",
+        bytes: text.as_bytes().to_vec(),
+    };
+    (format!("**{name}**\n{start}\n{foot}"), Some(file))
+}
+
+/// Only the owner lifts these, in Bot Hub or in the bot's own app.
+pub(super) fn needs_owner(code: &str) -> bool {
+    matches!(
+        code,
+        "quota_exhausted"
+            | "login_required"
+            | "modu_login_required"
+            | "uncertain"
+            | "route_paused"
+            | "accounts_paused"
+            | "accounts_unavailable"
+            | "account_hold_unnamed"
+            | "upstream_account_paused"
+            | "gemini_gateway_auth"
+            | "modu_gateway_auth"
+            | "wrong_provider"
+            | "unknown_account"
+            | "gemini_pool_requires_account"
+            | "modu_pool_requires_account"
+            | "gemini_agent_not_configured"
+            | "gemini_agent_billing_disabled"
+            | "provider_preflight"
+            | "dots_not_active"
+            | "dots_needs_attention"
+            | "duet_credit_source_unverified"
+            | "duet_consent_unbound"
+            | "peer_key_unavailable"
+            | "peer_denied"
+            | "unauthorized"
+    )
+}
+
+/// What the thread says when a bot gave no answer: why, and what the owner can do about it.
+pub(super) fn trouble(code: &str, bot: &str, language: Language) -> String {
+    let resume = format!("`python3 -B bothub.py resume {bot}`");
+    let (korean, english) = match code {
+        "quota_exhausted" => (
+            format!(
+                "사용 한도를 다 써서 답하지 못했습니다. 한도가 돌아오면 봇허브에서 {resume} 명령을 실행해 주세요."
+            ),
+            format!(
+                "It is out of quota and could not answer. Once the quota is back, run {resume} in Bot Hub."
+            ),
+        ),
+        "login_required" | "modu_login_required" => (
+            format!(
+                "로그인이 풀려서 답하지 못했습니다. 다시 로그인한 뒤 봇허브에서 {resume} 명령을 실행해 주세요."
+            ),
+            format!(
+                "It is signed out and could not answer. Sign in again, then run {resume} in Bot Hub."
+            ),
+        ),
+        "uncertain" => (
+            format!(
+                "요청은 갔지만 답을 확인하지 못했습니다. 봇의 앱에 답이 와 있을 수 있습니다. 확인한 뒤 봇허브에서 {resume} 명령을 실행해 주세요."
+            ),
+            format!(
+                "The request went out, but no answer could be confirmed. It may be in the bot's own app. \
+                 Check there, then run {resume} in Bot Hub."
+            ),
+        ),
+        "route_paused" | "accounts_paused" | "accounts_unavailable" => (
+            format!(
+                "봇허브에서 멈춰 있는 상태라 답하지 못했습니다. 이유를 확인한 뒤 {resume} 명령으로 풀어 주세요."
+            ),
+            format!("Bot Hub has it on hold. Check why, then lift the hold with {resume}."),
+        ),
+        "provider_preflight" | "dots_not_active" => (
+            "봇 쪽 프로그램이 꺼져 있어서 요청이 가지 않았습니다. 켠 뒤 다시 보내 주세요.".into(),
+            "The bot's own program is not running, so nothing was sent. Start it, then send this again."
+                .into(),
+        ),
+        "dots_needs_attention" => (
+            "봇이 질문을 남기고 멈췄습니다. 서브닷 허브에서 답해 주세요.".into(),
+            "The bot stopped with a question. Answer it in the sub-dots hub.".into(),
+        ),
+        "duet_credit_source_unverified" | "duet_consent_unbound" => (
+            "요금 사용 승인이 없어서 답하지 못했습니다. Duetomation에서 승인해 주세요.".into(),
+            "Its plan use is not approved. Approve it in Duetomation.".into(),
+        ),
+        "peer_key_unavailable" => (
+            "카탈리의 봇허브 피어 키를 읽지 못했습니다. 등록과 key_file 경로, 소유자 전용 권한을 확인해 주세요.".into(),
+            "Cataly cannot read its Bot Hub peer key. Check registration, the key_file path and owner-only permissions.".into(),
+        ),
+        "peer_denied" | "unauthorized" => (
+            "봇허브에 카탈리가 이 봇을 쓰도록 등록돼 있지 않습니다. 등록을 확인해 주세요.".into(),
+            "Bot Hub has not granted this bot to Cataly. Check the registration there.".into(),
+        ),
+        "gemini_gateway_auth" | "modu_gateway_auth" | "wrong_provider" => (
+            "봇허브에 설정된 서비스의 포트와 키 파일을 확인해 주세요.".into(),
+            "Check the service port and key file in Bot Hub.".into(),
+        ),
+        "unknown_account" | "gemini_pool_requires_account" | "modu_pool_requires_account" | "account_hold_unnamed" | "upstream_account_paused" => (
+            "봇허브에 등록한 계정과 서비스에서 사용할 수 있는 계정을 확인해 주세요.".into(),
+            "Check the accounts configured in Bot Hub and any holds at the provider.".into(),
+        ),
+        "gemini_agent_not_configured" | "gemini_agent_billing_disabled" => (
+            "Gemination 에이전트 설정과 유료 실행 허용 여부를 확인해 주세요.".into(),
+            "Check the Gemination agent settings and whether paid runs are allowed.".into(),
+        ),
+        "gemini_cooldown" | "modu_cooldown" => (
+            "서비스의 대기 시간이 끝나면 다시 요청해 주세요.".into(),
+            "Try again after the provider's cooldown ends.".into(),
+        ),
+        "not_configured" => (
+            "봇허브 설정에서 꺼져 있는 봇입니다.".into(),
+            "This bot is switched off in Bot Hub's config.".into(),
+        ),
+        "expired" => (
+            "하루 안에 차례가 오지 않아 요청이 만료됐습니다.".into(),
+            "Its turn did not come within a day, so the request expired.".into(),
+        ),
+        _ => (
+            "답하지 못했습니다.".into(),
+            "It could not answer.".into(),
+        ),
+    };
+    match language {
+        Language::Korean => korean,
+        Language::English => english,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_read_as_the_owner_and_discord_write_them() {
+        assert_eq!(plain_name("muse"), "Muse");
+        assert_eq!(plain_name("gemini-agent"), "Gemini Agent");
+        assert_eq!(channel_name("Landing Page!"), "landing-page");
+        assert_eq!(channel_name("랜딩 페이지 (v2)"), "랜딩-페이지-v2");
+        assert_eq!(channel_name(" ?! "), "");
+        assert_eq!(title_of("\n  첫 줄\n둘째 줄").as_deref(), Some("첫 줄"));
+        assert_eq!(title_of("  \n"), None);
+        assert_eq!(title_of(&"가".repeat(61)).unwrap().chars().count(), 61);
+    }
+
+    #[test]
+    fn a_bot_answers_to_its_name_and_not_to_part_of_a_word() {
+        assert!(calls("rem17", "REM17"));
+        assert!(calls("민지야", "민지"));
+        assert!(!calls("민지는", "민지"));
+        assert!(!calls("museum", "Muse"));
+        assert!(!calls("", ""));
+        assert_eq!(address("REM17, 봐줘"), Some(("REM17", "봐줘")));
+        assert_eq!(address("REM17,"), None);
+        assert_eq!(address("첫 줄\n둘째, 줄"), None);
+    }
+
+    #[test]
+    fn a_long_answer_is_a_file_with_its_start_in_the_thread() {
+        let (shown, file) = answer("민지", "muse", "짧은 답", 133);
+        assert_eq!(shown, "**민지**\n짧은 답\n-# muse · 2m 13s");
+        assert!(file.is_none());
+        let long = format!("```\n{}\n```", "가".repeat(LONG));
+        let (shown, file) = answer("민지", "muse", &long, 5);
+        assert_eq!(shown.matches("```").count(), 2, "the cut fence is closed");
+        assert!(shown.chars().count() < 2_000);
+        assert_eq!(file.unwrap().bytes, long.as_bytes());
+    }
+
+    /// Whatever brings the owner in tells him why and what to do.
+    #[test]
+    fn every_trouble_the_owner_is_called_for_says_more_than_that_it_failed() {
+        let other = trouble("something_new", "muse", Language::Korean);
+        for code in [
+            "quota_exhausted",
+            "login_required",
+            "uncertain",
+            "route_paused",
+            "accounts_unavailable",
+            "provider_preflight",
+            "dots_not_active",
+            "dots_needs_attention",
+            "duet_consent_unbound",
+            "peer_denied",
+            "unauthorized",
+        ] {
+            assert!(needs_owner(code), "{code}");
+            assert_ne!(trouble(code, "muse", Language::Korean), other, "{code}");
+        }
+        for code in ["expired", "empty_answer", "not_configured"] {
+            assert!(!needs_owner(code), "{code}");
+        }
+    }
+}

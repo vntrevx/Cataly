@@ -10,6 +10,7 @@
 mod alerts;
 pub(crate) mod attach;
 pub(crate) mod board;
+pub(crate) mod bots;
 pub(crate) mod checks;
 mod cleanup;
 mod counts;
@@ -341,6 +342,8 @@ pub(crate) struct Lanes<R: Runtime> {
     pub(crate) resumed: OnceLock<Vec<String>>,
     /// Set at hub stop: no lane is reattached or started by itself any more.
     starts: starts::Starts,
+    /// The owner's bots, which run their work outside OMP; set once by the hub.
+    bots: OnceLock<Arc<bots::Bots>>,
 }
 
 fn s<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
@@ -445,7 +448,16 @@ impl<R: Runtime> Lanes<R> {
             start_latency: Latency::default(),
             resumed: OnceLock::new(),
             starts: starts::Starts::default(),
+            bots: OnceLock::new(),
         })
+    }
+
+    pub(crate) fn set_bots(&self, bots: Arc<bots::Bots>) {
+        let _ = self.bots.set(bots);
+    }
+
+    pub(crate) fn bots(&self) -> Option<&Arc<bots::Bots>> {
+        self.bots.get()
     }
 
     fn cfg(&self) -> Arc<Config> {
@@ -1112,6 +1124,16 @@ impl<R: Runtime> Lanes<R> {
         let op = p::OP.text(input).unwrap_or_default();
         let key = || p::KEY.some(input);
         let text = |t: String| Ok(json!(t));
+        if let Some(bots) = self.bots() {
+            let _opening = if op == "open" && p::BOTS.raw(input).is_some() {
+                Some(Opening::enter(&self.opening, key()?)?)
+            } else {
+                None
+            };
+            if let Some(answer) = Box::pin(bots.call(op, input)).await {
+                return answer;
+            }
+        }
         match op {
             "open" => Box::pin(self.open(&caller, input)).await,
             "status" => self.status(p::KEY.text(input), p::ALL.flag(input)).await,
@@ -1749,6 +1771,9 @@ impl<R: Runtime> Lanes<R> {
             owner_tag.as_deref(),
         );
         let _opening = Opening::enter(&self.opening, &valid.key)?;
+        if let Some(bots) = self.bots() {
+            bots.check_open(&valid.key, valid.thread.as_deref()).await?;
+        }
         let _request = open
             .request_id
             .as_deref()

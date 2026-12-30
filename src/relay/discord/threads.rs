@@ -36,6 +36,7 @@ pub(crate) type MakeRest = Arc<dyn Fn(&Config) -> Result<Arc<Rest>, String> + Se
 pub(crate) struct DiscordThreads {
     config: watch::Receiver<Arc<Config>>,
     rest: MakeRest,
+    bots: Option<Arc<crate::lanes::bots::Bots>>,
     found: Mutex<Option<Found>>,
     /// Room -> until when its category is used without reading it again, and the category.
     categories: Mutex<HashMap<Snowflake, (Instant, Category)>>,
@@ -257,9 +258,15 @@ impl DiscordThreads {
         Self {
             config,
             rest,
+            bots: None,
             found: Mutex::new(None),
             categories: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(crate) fn with_bots(mut self, bots: Arc<crate::lanes::bots::Bots>) -> Self {
+        self.bots = Some(bots);
+        self
     }
 
     /// [`Threads::category`]: read from Discord at most every [`CATEGORY_FRESH`]. A failed read
@@ -531,7 +538,11 @@ impl DiscordThreads {
         title: &str,
         alone: bool,
     ) -> Result<NewThread, (bool, String)> {
-        let (rest, config) = self.client().map_err(|e| (false, e))?;
+        let (rest, mut config) = self.client().map_err(|e| (false, e))?;
+        let settings = super::intake::with_bots(self.bots.as_ref(), &config.discord);
+        if settings.channels != config.discord.channels {
+            Arc::make_mut(&mut config).discord = settings;
+        }
         let (room, message) = (
             id(room).map_err(|e| (false, e))?,
             id(message).map_err(|e| (false, e))?,
