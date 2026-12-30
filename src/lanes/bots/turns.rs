@@ -429,7 +429,7 @@ impl Bots {
             return;
         }
         let name = self.name(&turn.bot);
-        let (korean, english) = match failure {
+        let said = match failure {
             Failure::Later(code) => (
                 format!(
                     "{name}에게 아직 보내지 못했습니다(`{code}`). 보낼 수 있게 되면 이어서 진행합니다."
@@ -441,7 +441,7 @@ impl Bots {
                 "Bot Hub does not answer. This goes on when it is back.".into(),
             ),
         };
-        self.waits(task, turn, "away", &korean, &english, &failure.why())
+        self.waits(task, turn, "away", false, &said, &failure.why())
             .await;
     }
 
@@ -453,26 +453,16 @@ impl Bots {
         };
         let name = self.name(&turn.bot);
         let route = routes.get(&turn.bot);
-        let (korean, english) = match (
-            route.and_then(|r| r.paused.as_deref()),
-            route.and_then(Route::used_up),
-        ) {
-            (Some(reason), _) => {
-                if task.guest.is_none() && self.bring(task).await {
-                    self.keep(&task.key, |t| {
-                        t.guest.get_or_insert(Guest::Called);
-                    })
-                    .await;
-                }
-                (
-                    format!(
-                        "봇허브에서 {name} 작업이 멈춰 있습니다(`{reason}`). 중지 사유를 확인해 주세요. 해제하면 이어서 진행합니다."
-                    ),
-                    format!(
-                        "Bot Hub paused {name} (`{reason}`). Check the hold. This continues when it is lifted."
-                    ),
-                )
-            }
+        let paused = route.and_then(|r| r.paused.as_deref());
+        let said = match (paused, route.and_then(Route::used_up)) {
+            (Some(reason), _) => (
+                format!(
+                    "봇허브에서 {name} 작업이 멈춰 있습니다(`{reason}`). 중지 사유를 확인해 주세요. 해제하면 이어서 진행합니다."
+                ),
+                format!(
+                    "Bot Hub paused {name} (`{reason}`). Check the hold. This continues when it is lifted."
+                ),
+            ),
             (None, Some(cap)) => (
                 format!(
                     "봇허브에 정해 둔 5시간 {cap}회 한도를 다 써서 {name} 차례를 기다리고 있습니다."
@@ -486,20 +476,38 @@ impl Bots {
                 format!("This waits for {name}'s turn in Bot Hub."),
             ),
         };
-        self.waits(task, turn, "queued", &korean, &english, &english)
+        self.waits(task, turn, "queued", paused.is_some(), &said, &said.1)
             .await;
     }
 
-    /// Says once what a request waits for: in the thread, and to Cataly when it asked.
+    /// Says once what a request waits for: in the thread, and to Cataly when it asked. The owner is
+    /// brought in first when only he can lift it (`blocked`), so that he is notified of it.
     async fn waits(
         &self,
         task: &Task,
         turn: &Turn,
         what: &str,
-        korean: &str,
-        english: &str,
+        blocked: bool,
+        said: &(String, String),
         told: &str,
     ) {
+        // Bot Hub was asked meanwhile, and the turn may have been stopped.
+        let held = match self.hold(task, turn).await {
+            Ok(Some(held)) => held,
+            Ok(None) => return,
+            Err(e) => {
+                log::debug("bot wait not shown", &[("error", &e)]);
+                return;
+            }
+        };
+        let (_posting, task) = &held;
+        if blocked && task.guest.is_none() && self.bring(task).await {
+            self.keep(&task.key, |t| {
+                t.guest.get_or_insert(Guest::Called);
+            })
+            .await;
+        }
+        let (korean, english) = said;
         let shown = match self.language() {
             Language::Korean => korean,
             Language::English => english,
