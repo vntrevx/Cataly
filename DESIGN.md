@@ -483,10 +483,11 @@ cap, and writes only the last four digits of the number to records.
 The lead uses `work.open` and `work.send` with an ordered `bots` list. The Rust hub calls
 Bot Hub as the owner's registered `cataly` peer. Bot Hub owns permissions, queues and usage
 limits. A task needs one Discord thread and no OMP process or worktree of its own (**light**).
-The hub stores the bot's category, project channels and each task's turns in the coordination
+All bots share one Discord category with a channel each. A task is a thread in its bot's
+channel. The hub stores the category, the channels and each task's turns in the coordination
 store. Tasks can run concurrently. Within a task each bot gets the request and bounded recent
 history, including earlier replies as data. The lead receives its round as a `work.message`.
-A bot answers under its own name through one webhook per project channel. Requests and notices
+A bot answers under its own name through one webhook per channel. Requests and notices
 are Cataly's own messages.
 
 For restart recovery (**stable**), the hub saves the prompt and a stable key before delegating,

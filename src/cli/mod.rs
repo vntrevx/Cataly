@@ -864,12 +864,11 @@ fn bot_task_line(row: &Value, now: i64) -> String {
         "no answer yet".into()
     };
     format!(
-        "{} [{}] {} | {minutes}m | bot {} | project {} | {said}",
+        "{} [{}] {} | {minutes}m | bot {} | {said}",
         field("key"),
         field("thread"),
         field("summary"),
         field("bot"),
-        field("project"),
     )
 }
 

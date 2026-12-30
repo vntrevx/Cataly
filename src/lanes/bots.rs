@@ -2,7 +2,7 @@
 //! its whole conversation is a Discord thread (`relay::discord::bots`). Cataly uses bots as it uses
 //! its own work sessions: it opens a task, reads the answer, asks again, brings in another bot or
 //! closes it, on its own judgment. The owner reads along; what he writes in a bot's thread, or in
-//! a project's channel to start a task, goes straight to the bot.
+//! its channel to start a task, goes straight to the bot.
 //!
 //! Each request is a turn (`turns`). Its stage is stored before the next step and its ID names the
 //! job in Bot Hub, so a restart goes on where it was and a request never runs twice.
@@ -28,15 +28,20 @@ use crate::jobs::ops::work::Line;
 use crate::log;
 use crate::params as p;
 use crate::relay::discord::Snowflake;
-use crate::relay::discord::bots::{BotRooms, Mark, NAME_MAX};
+use crate::relay::discord::bots::{BotRooms, Mark, NAME_MAX, Server};
 use crate::store::Store;
 use crate::sys::{now_ms, secrets};
 use peer::Failure;
-use words::{address, calls, channel_name, channel_topic, fits, needs_owner, plain_name, title_of};
+use words::{
+    address, calls, category_name, channel_topic, fits, needs_owner, plain_name, title_of,
+};
 
-/// Document kinds of `store::coord`: a bot's place on Discord, and one task.
+/// Document kinds of `store::coord`: a bot's channel, the category they share, and one task.
 const HOME: &str = "bot";
+const CATEGORY: &str = "bot_category";
 const TASK: &str = "bot_task";
+/// The key of the only [`CATEGORY`].
+const BOTHUB: &str = "bothub";
 /// What Cataly keeps of a thread for later requests; the thread itself keeps everything.
 const SAID_BYTES: usize = 128 * 1024;
 const OWNER: &str = "owner";
@@ -44,22 +49,24 @@ const CATALY: &str = "cataly";
 /// The outcome of the ops panel's Stop on a bot's task.
 pub(crate) const STOPPED: &str = "the bot's request was stopped";
 
-/// A project's channel in a bot's category.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct Project {
-    channel: String,
-    /// What the owner writes there from this instant on is for the bot.
-    since_ms: i64,
-}
-
-/// A bot's place on Discord. Its category carries its name, so renaming that renames the bot.
+/// A bot's channel on Discord. It carries the bot's name, so renaming it renames the bot.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct Home {
     bot: String,
+    /// What the owner calls the bot, once he has said so to Cataly or on Discord.
     name: Option<String>,
-    category: Option<String>,
-    projects: BTreeMap<String, Project>,
+    channel: Option<String>,
+    /// The channel's name as Discord wrote it. Another one there now is the owner's.
+    shown: Option<String>,
+    /// What the owner writes in the channel from this instant on is for the bot.
+    since_ms: i64,
+}
+
+/// The category the bots' channels are made in. The owner may rename or move it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Category {
+    id: String,
 }
 
 /// Why the owner is in a thread.
@@ -151,9 +158,8 @@ struct Said {
 struct Task {
     key: String,
     title: String,
-    /// The bot whose category holds the thread; the owner's messages there are for it.
+    /// The bot whose channel holds the thread; the owner's messages there are for it.
     bot: String,
-    project: String,
     channel: String,
     /// The thread, which has the ID of the channel message it starts from.
     thread: String,
@@ -175,14 +181,13 @@ struct Task {
 }
 
 impl Task {
-    fn new(key: String, title: &str, place: &Place, thread: String) -> Self {
+    fn new(key: String, title: &str, bot: &str, channel: &str, thread: String) -> Self {
         let now = now_ms();
         Self {
             key,
             title: title.to_string(),
-            bot: place.bot.clone(),
-            project: place.project.clone(),
-            channel: place.channel.clone(),
+            bot: bot.to_string(),
+            channel: channel.to_string(),
             thread,
             made: false,
             cataly: false,
@@ -283,15 +288,6 @@ impl Task {
     }
 }
 
-/// A project's channel, with the bot it belongs to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Place {
-    bot: String,
-    project: String,
-    channel: String,
-    since_ms: i64,
-}
-
 /// One of the bots' rooms, as the owner's message found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Room {
@@ -299,9 +295,10 @@ pub(crate) enum Room {
         key: String,
         bot: String,
     },
-    /// The channel, or a thread in it that is no task yet.
-    Project {
-        place: Place,
+    /// The bot's channel, or a thread in it that is no task yet.
+    Channel {
+        bot: String,
+        channel: String,
         thread: Option<String>,
     },
 }
@@ -309,8 +306,7 @@ pub(crate) enum Room {
 impl Room {
     fn bot(&self) -> &str {
         match self {
-            Self::Task { bot, .. } => bot,
-            Self::Project { place, .. } => &place.bot,
+            Self::Task { bot, .. } | Self::Channel { bot, .. } => bot,
         }
     }
 }
@@ -333,9 +329,9 @@ struct Index {
     tasks: HashMap<String, Known>,
     /// Thread -> the key of its task.
     threads: HashMap<String, String>,
-    channels: HashMap<String, Place>,
-    names: HashMap<String, String>,
-    categories: HashMap<String, String>,
+    /// By bot.
+    homes: HashMap<String, Home>,
+    category: Option<String>,
 }
 
 impl Index {
@@ -361,27 +357,17 @@ impl Index {
         );
     }
 
-    /// Takes a bot's place on Discord; `true` when one of its channels is new here.
+    /// Takes a bot's channel as stored; `true` when the channel is new here.
     fn home(&mut self, home: &Home) -> bool {
-        let new = |p: &Project| !self.channels.contains_key(&p.channel);
-        let added = home.projects.values().any(new);
-        self.channels.retain(|_, place| place.bot != home.bot);
-        for (project, at) in &home.projects {
-            let place = Place {
-                bot: home.bot.clone(),
-                project: project.clone(),
-                channel: at.channel.clone(),
-                since_ms: at.since_ms,
-            };
-            self.channels.insert(at.channel.clone(), place);
-        }
-        if let Some(name) = &home.name {
-            self.names.insert(home.bot.clone(), name.clone());
-        }
-        if let Some(category) = &home.category {
-            self.categories.insert(home.bot.clone(), category.clone());
-        }
-        added
+        let before = self.homes.insert(home.bot.clone(), home.clone());
+        home.channel.is_some() && before.is_none_or(|b| b.channel != home.channel)
+    }
+
+    /// The bot whose channel this is.
+    fn home_of(&self, channel: &str) -> Option<&Home> {
+        self.homes
+            .values()
+            .find(|home| home.channel.as_deref() == Some(channel))
     }
 }
 
@@ -395,12 +381,12 @@ pub(crate) struct Bots {
     events: Events,
     rooms: BotRooms,
     index: OnceCell<Mutex<Index>>,
-    /// Categories and channels are made one at a time, so none is made twice.
+    /// The category and the channels are made one at a time, so none is made twice.
     making: AsyncMutex<()>,
     /// A stop and an answer commit in order for one task, independently of all others.
     posting: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     wake: Notify,
-    /// Tells the Discord intake that a project's channel is new.
+    /// Tells the Discord intake that a bot's channel is new.
     pub(crate) channel_added: Notify,
 }
 
@@ -468,6 +454,8 @@ impl Bots {
         for (home, _) in &homes {
             index.home(home);
         }
+        let category = docs::get::<Category>(&self.store, CATEGORY, BOTHUB).await?;
+        index.category = category.map(|(category, _)| category.id);
         for (task, version) in &tasks {
             index.task(task, *version);
         }
@@ -479,25 +467,22 @@ impl Bots {
         self.index().await.map(drop)
     }
 
-    /// The project channels, for the Discord intake to watch.
+    /// The bots' channels, for the Discord intake to watch.
     pub(crate) fn channels(&self) -> Vec<Snowflake> {
         self.index.get().map_or_else(Vec::new, |index| {
             let index = lock(index);
             index
-                .channels
-                .keys()
-                .filter_map(|c| Snowflake::parse(c))
+                .homes
+                .values()
+                .filter_map(|home| Snowflake::parse(home.channel.as_deref()?))
                 .collect()
         })
     }
 
-    /// Since when (ms) the owner's messages in a project channel are for its bot.
+    /// Since when (ms) the owner's messages in a bot's channel are for it.
     pub(crate) fn since(&self, channel: Snowflake) -> Option<i64> {
         let index = lock(self.index.get()?);
-        index
-            .channels
-            .get(&channel.to_string())
-            .map(|place| place.since_ms)
+        index.home_of(&channel.to_string()).map(|h| h.since_ms)
     }
 
     /// What the owner calls the bot; until he names it, its name in Bot Hub.
@@ -505,7 +490,7 @@ impl Bots {
         let named = self
             .index
             .get()
-            .and_then(|index| lock(index).names.get(bot).cloned());
+            .and_then(|index| lock(index).homes.get(bot)?.name.clone());
         named
             .or_else(|| peer::given_name(&self.bothub().ok()?, bot))
             .unwrap_or_else(|| plain_name(bot))
@@ -616,18 +601,14 @@ impl Bots {
             log::debug("bot names not read from Discord", &[("error", &e)]);
         }
         let routes = peer::routes(&bothub).await.map_err(|e| e.why())?;
-        let places = lock(self.index().await?).channels.clone();
+        let homes = lock(self.index().await?).homes.clone();
         let bots = routes.iter().map(|(bot, route)| {
-            let projects: Vec<&str> = places
-                .values()
-                .filter(|p| p.bot == *bot)
-                .map(|p| p.project.as_str())
-                .collect();
+            let channel = homes.get(bot).and_then(|home| home.channel.as_ref());
             json!({
                 "bot": bot, "name": self.name(bot), "on": route.configured,
                 "paused": route.paused, "waiting": route.queued, "running": route.in_flight,
                 "asked_in_5h": route.dispatches_5h, "limit_in_5h": route.limit(),
-                "projects": projects,
+                "channel": channel.map(|c| format!("discord:{c}")),
             })
         });
         Ok(Value::Array(bots.collect()))
@@ -639,7 +620,7 @@ impl Bots {
         match peer::routes(&self.registered()?).await {
             Ok(routes) => Ok(routes.into_keys().collect()),
             Err(refused @ Failure::Refused(_)) => Err(refused.why()),
-            Err(_) => Ok(lock(self.index().await?).names.keys().cloned().collect()),
+            Err(_) => Ok(lock(self.index().await?).homes.keys().cloned().collect()),
         }
     }
 
@@ -659,7 +640,7 @@ impl Bots {
         self.load().await?;
         let known = self.known().await?;
         if names.iter().any(|n| self.find(&known, n).is_none()) {
-            // The owner may have renamed a category since; without Discord the old names count.
+            // The owner may have renamed a channel since; without Discord the old names count.
             if let Err(e) = self.reread_names().await {
                 log::debug("bot names not read from Discord", &[("error", &e)]);
             }
@@ -689,13 +670,13 @@ impl Bots {
         }))
     }
 
-    /// Stores a bot's place over the version it was read at; only under [`Self::making`].
-    async fn store_home(&self, home: &Home, read_at: i64) -> Result<i64, String> {
-        let version = docs::put(&self.store, HOME, &home.bot, home, Some(read_at)).await?;
+    /// Stores a bot's channel over the version it was read at; only under [`Self::making`].
+    async fn store_home(&self, home: &Home, read_at: i64) -> Result<(), String> {
+        docs::put(&self.store, HOME, &home.bot, home, Some(read_at)).await?;
         if lock(self.index().await?).home(home) {
             self.channel_added.notify_one();
         }
-        Ok(version)
+        Ok(())
     }
 
     async fn rename(&self, bot: &str, name: &str) -> Result<(), String> {
@@ -705,77 +686,89 @@ impl Bots {
         }
         let _making = self.making.lock().await;
         let (mut home, version) = self.home(bot).await?;
-        if let Some(category) = &home.category {
-            match self.rooms.rename(category, name).await {
-                Err(e) if e.unknown_channel() => home.category = None,
-                other => other.map_err(|e| format!("its Discord category: {}", e.why))?,
+        if let Some(channel) = &home.channel {
+            match self.rooms.rename(channel, name).await {
+                Ok(shown) => home.shown = Some(shown),
+                Err(e) if e.unknown_channel() => {}
+                Err(e) => return Err(format!("its Discord channel: {}", e.why)),
             }
         }
         home.name = Some(name.to_string());
-        self.store_home(&home, version).await.map(drop)
+        self.store_home(&home, version).await
     }
 
-    /// Takes over the names the owner gave by renaming categories on Discord.
+    /// Takes over the names the owner gave by renaming channels on Discord.
     async fn reread_names(&self) -> Result<(), String> {
-        if lock(self.index().await?).categories.is_empty() {
+        if self.channels().is_empty() {
             return Ok(());
         }
         let _making = self.making.lock().await;
         let server = self.rooms.server().await?;
         let (homes, _) = docs::all::<Home>(&self.store, HOME).await?;
         for (mut home, version) in homes {
-            let now = home.category.as_deref().and_then(|c| server.name(c));
-            if let Some(name) = now.filter(|n| home.name.as_deref() != Some(*n)) {
-                home.name = Some(name.to_string());
+            let now = home.channel.as_deref().and_then(|c| server.name(c));
+            if let Some(now) = now.filter(|n| home.shown.as_deref() != Some(*n)) {
+                home.name = Some(now.to_string());
+                home.shown = home.name.clone();
                 self.store_home(&home, version).await?;
             }
         }
         Ok(())
     }
 
-    /// The project's channel in the bot's category, each made when it is missing.
-    async fn place(&self, bot: &str, project: &str) -> Result<Place, String> {
+    /// Gives every bot that Bot Hub lets Cataly use its channel, so that the owner finds them all in
+    /// one place. A channel he deleted stays away until its bot is given work.
+    async fn arrange(&self) -> Result<(), String> {
+        let Ok(bothub) = self.registered() else {
+            return Ok(());
+        };
+        let Ok(routes) = peer::routes(&bothub).await else {
+            return Ok(());
+        };
+        for (bot, _) in routes.iter().filter(|(_, route)| route.configured) {
+            if self.home(bot).await?.0.channel.is_none() {
+                self.place(bot).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The bot's channel, made when it has none or Discord has it no more.
+    async fn place(&self, bot: &str) -> Result<String, String> {
         let _making = self.making.lock().await;
         let server = self.rooms.server().await?;
-        let (mut home, mut version) = self.home(bot).await?;
-        let category = match home.category.clone() {
-            Some(category) if server.name(&category).is_some() => category,
-            _ => {
-                let name = home.name.clone().unwrap_or_else(|| self.name(bot));
-                let category = self.rooms.category(&server, &name).await?;
-                home.name = Some(name);
-                home.category = Some(category.clone());
-                home.projects.clear();
-                version = self.store_home(&home, version).await?;
-                category
-            }
-        };
-        let before = home.clone();
-        if let Some(name) = server.name(&category) {
-            home.name = Some(name.to_string());
+        let (mut home, version) = self.home(bot).await?;
+        if let Some(channel) = home.channel.take_if(|c| server.name(c).is_some()) {
+            return Ok(channel);
         }
-        let known = home.projects.get(project).cloned();
-        let at = if let Some(at) = known.filter(|p| server.in_category(&p.channel, &category)) {
-            at
-        } else {
-            let topic = channel_topic(self.language());
-            let (channel, since_ms) = self
-                .rooms
-                .channel(&server, &category, project, topic)
-                .await?;
-            Project { channel, since_ms }
-        };
-        let place = Place {
-            bot: bot.to_string(),
-            project: project.to_string(),
-            channel: at.channel.clone(),
-            since_ms: at.since_ms,
-        };
-        home.projects.insert(project.to_string(), at);
-        if home != before {
-            self.store_home(&home, version).await?;
+        let category = self.category(&server).await?;
+        let topic = channel_topic(self.language());
+        let made = self
+            .rooms
+            .channel(&server, &category, &self.name(bot), topic)
+            .await?;
+        home.channel = Some(made.id.clone());
+        home.shown = Some(made.name);
+        home.since_ms = made.since_ms;
+        self.store_home(&home, version).await?;
+        Ok(made.id)
+    }
+
+    /// The category for the bots' channels, made when there is none; only under [`Self::making`].
+    async fn category(&self, server: &Server) -> Result<String, String> {
+        let stored = docs::get::<Category>(&self.store, CATEGORY, BOTHUB).await?;
+        let read_at = stored.as_ref().map_or(0, |(_, version)| *version);
+        if let Some((known, _)) = stored
+            && server.name(&known.id).is_some()
+        {
+            return Ok(known.id);
         }
-        Ok(place)
+        let name = category_name(self.language());
+        let id = self.rooms.category(server, name).await?;
+        let made = Category { id: id.clone() };
+        docs::put(&self.store, CATEGORY, BOTHUB, &made, Some(read_at)).await?;
+        lock(self.index().await?).category = Some(id.clone());
+        Ok(id)
     }
 
     async fn open(&self, key: &str, input: &Value) -> Result<Value, String> {
@@ -787,23 +780,19 @@ impl Bots {
         let text = self.request(input).await?;
         let bots = self.called(&p::BOTS.list(input)).await?;
         let first = bots.first().ok_or("bots: name at least one")?;
-        let (general, cataly) = match self.language() {
-            Language::Korean => ("일반", "카탈리"),
-            Language::English => ("general", "Cataly"),
+        let channel = self.place(first).await?;
+        let cataly = match self.language() {
+            Language::Korean => "카탈리",
+            Language::English => "Cataly",
         };
-        let project = channel_name(p::PROJECT.text(input).unwrap_or(general));
-        if project.is_empty() {
-            return Err("project: use letters or digits".into());
-        }
-        let place = self.place(first, &project).await?;
         let card = format!("**{title}**\n-# {cataly} → {}", self.names(&bots));
         let seed = format!("bot-task:{key}:{}", now_ms());
         let card = self
             .rooms
-            .say(&place.channel, &card, &seed, None)
+            .say(&channel, &card, &seed, None)
             .await
             .map_err(|e| format!("no thread for the task: {}", e.why))?;
-        let mut task = Task::new(key.to_string(), title, &place, card);
+        let mut task = Task::new(key.to_string(), title, first, &channel, card);
         task.cataly = true;
         task.ask(&bots, &text, None);
         self.store_task(&task, 0).await?;
@@ -1034,8 +1023,7 @@ impl Bots {
         });
         json!({
             "key": task.key, "title": task.title, "summary": format!("{} · {word}", task.title),
-            "bot": self.name(&task.bot), "project": task.project,
-            "thread": format!("discord:{}", task.thread), "state": state,
+            "bot": self.name(&task.bot), "thread": format!("discord:{}", task.thread), "state": state,
             "waiting": task.turns.len(), "problem": task.problem(), "problems": task.problems,
             "owner_in_thread": task.guest.is_some(), "last": last,
             "opened_ms": task.opened_ms, "touched_ms": task.touched_ms,
@@ -1094,26 +1082,25 @@ impl Bots {
                 bot: index.tasks.get(key)?.bot.clone(),
             });
         }
-        if let Some(place) = index.channels.get(room) {
-            return Some(Room::Project {
-                place: place.clone(),
-                thread: None,
-            });
-        }
-        Some(Room::Project {
-            place: index.channels.get(parent?)?.clone(),
-            thread: Some(room.to_string()),
+        let (home, channel, thread) = match index.home_of(room) {
+            Some(home) => (home, room, None),
+            None => (index.home_of(parent?)?, parent?, Some(room.to_string())),
+        };
+        Some(Room::Channel {
+            bot: home.bot.clone(),
+            channel: channel.to_string(),
+            thread,
         })
     }
 
-    /// Whether the owner gave Cataly his messages in this bot's rooms, with `work_threads` of its
+    /// Whether the owner gave Cataly his messages in the bots' rooms, with `work_threads` of their
     /// category. `[cataly] work_threads` is about OMP's work sessions: a room that carries a bot's
     /// name is for talking to that bot.
-    pub(crate) fn cataly_takes(&self, room: &Room) -> bool {
+    pub(crate) fn cataly_takes(&self) -> bool {
         let Some(index) = self.index.get() else {
             return false;
         };
-        let category = lock(index).categories.get(room.bot()).cloned();
+        let category = lock(index).category.clone();
         let config = self.config.borrow();
         category
             .and_then(|c| Snowflake::parse(&c))
@@ -1129,11 +1116,10 @@ impl Bots {
                 "\n[bot] This room is the thread of bot task {key}: answer the owner here, and pass \
                  the bot its part with op work.send. work.read shows the thread."
             ),
-            Room::Project { place, .. } => format!(
-                "\n[bot] This room is the channel of project {} for the bot {}: answer the owner \
-                 here, and give the bot its part with op work.open.",
-                place.project,
-                self.name(&place.bot)
+            Room::Channel { bot, .. } => format!(
+                "\n[bot] This room is the channel of the bot {}: answer the owner here, and give the \
+                 bot its part with op work.open.",
+                self.name(bot)
             ),
         }
     }
@@ -1157,11 +1143,15 @@ impl Bots {
                 })
                 .await
                 .map(drop),
-            Room::Project { place, thread } => {
-                let key = format!("{}-{message}", place.bot);
-                let title = title_of(text).unwrap_or_else(|| place.project.clone());
+            Room::Channel {
+                bot,
+                channel,
+                thread,
+            } => {
+                let key = format!("{bot}-{message}");
+                let title = title_of(text).unwrap_or_else(|| self.name(bot));
                 let at = thread.as_deref().unwrap_or(message);
-                let mut task = Task::new(key, &title, place, at.to_string());
+                let mut task = Task::new(key, &title, bot, channel, at.to_string());
                 if thread.is_some() {
                     task.made = true;
                     task.guest = Some(Guest::Talking);
@@ -1198,7 +1188,7 @@ impl Bots {
         bots
     }
 
-    /// The owner's stop word `message` in the room `at`: a thread's task stops, or in a project's
+    /// The owner's stop word `message` in the room `at`: a thread's task stops, or in a bot's
     /// channel every task there.
     pub(crate) async fn halt(
         &self,
@@ -1213,18 +1203,17 @@ impl Bots {
         };
         let keys = match room {
             Room::Task { key, .. } => vec![key.clone()],
-            Room::Project {
+            Room::Channel {
                 thread: Some(_), ..
             } => Vec::new(),
-            Room::Project {
-                place,
+            Room::Channel {
+                channel,
                 thread: None,
+                ..
             } => lock(self.index().await?)
                 .tasks
                 .iter()
-                .filter(|(_, t)| {
-                    t.channel == place.channel && t.status == Some(ThreadStatus::Working)
-                })
+                .filter(|(_, t)| t.channel == *channel && t.status == Some(ThreadStatus::Working))
                 .map(|(key, _)| key.clone())
                 .collect(),
         };
@@ -1242,18 +1231,9 @@ mod tests {
 
     use super::*;
 
-    fn place() -> Place {
-        Place {
-            bot: "muse".into(),
-            project: "web".into(),
-            channel: "1".into(),
-            since_ms: 0,
-        }
-    }
-
     #[test]
     fn a_task_keeps_the_newest_words_and_numbers_every_job() {
-        let mut task = Task::new("copy".into(), "Copy", &place(), "2".into());
+        let mut task = Task::new("copy".into(), "Copy", "muse", "1", "2".into());
         for _ in 0..12 {
             task.ask(&["muse".into(), "dots".into()], "go", None);
         }
@@ -1279,7 +1259,7 @@ mod tests {
     #[test]
     fn the_index_never_goes_back_to_an_earlier_version() {
         let mut index = Index::default();
-        let mut task = Task::new("copy".into(), "Copy", &place(), "2".into());
+        let mut task = Task::new("copy".into(), "Copy", "muse", "1", "2".into());
         let done = task.clone();
         task.ask(&["muse".into()], "go", None);
         index.task(&task, 6);
@@ -1291,21 +1271,19 @@ mod tests {
     }
 
     #[test]
-    fn a_replaced_project_channel_leaves_the_index() {
+    fn a_replaced_channel_leaves_the_index() {
         let mut index = Index::default();
         let mut home = Home {
             bot: "muse".into(),
             ..Home::default()
         };
-        let at = |channel: &str| Project {
-            channel: channel.into(),
-            since_ms: 0,
-        };
-        home.projects.insert("web".into(), at("1"));
+        assert!(!index.home(&home), "nothing to watch yet");
+        home.channel = Some("1".into());
         assert!(index.home(&home));
         assert!(!index.home(&home), "nothing new to watch");
-        home.projects.insert("web".into(), at("3"));
+        home.channel = Some("3".into());
         assert!(index.home(&home));
-        assert_eq!(index.channels.keys().collect::<Vec<_>>(), ["3"]);
+        assert!(index.home_of("1").is_none());
+        assert_eq!(index.home_of("3"), Some(&home));
     }
 }

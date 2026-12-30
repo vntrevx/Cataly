@@ -521,7 +521,7 @@ impl From<RestError> for HistoryError {
     }
 }
 
-/// `[discord]` with the bots' project channels (`lanes::bots`) watched too. Cataly made those, so
+/// `[discord]` with the bots' channels (`lanes::bots`) watched too. Cataly made those, so
 /// the config does not list them; the home stays the one the config gives.
 pub(crate) fn with_bots(
     bots: Option<&Arc<crate::lanes::bots::Bots>>,
@@ -1228,7 +1228,7 @@ impl<T: Runtime> Intake<T> {
         Some(Snowflake::at_ms(since) - 1)
     }
 
-    /// The next project channel made for a bot.
+    /// The next channel made for a bot.
     async fn bot_channel(&self) {
         match self.lanes.bots() {
             Some(bots) => bots.channel_added.notified().await,

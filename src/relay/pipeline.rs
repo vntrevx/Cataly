@@ -1901,7 +1901,7 @@ impl<T: Runtime> Core<T> {
         };
         if matches!(
             &room,
-            crate::lanes::bots::Room::Project {
+            crate::lanes::bots::Room::Channel {
                 thread: Some(_),
                 ..
             }
@@ -1909,7 +1909,7 @@ impl<T: Runtime> Core<T> {
         {
             return Ok(None);
         }
-        if review::addressed(&inbound.text) || bots.cataly_takes(&room) {
+        if review::addressed(&inbound.text) || bots.cataly_takes() {
             return Ok(Some(Continue((LaneRoute::Lead, bots.describe(&room)))));
         }
         let mut text = inbound.text.clone();

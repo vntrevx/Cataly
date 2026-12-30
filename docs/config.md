@@ -853,27 +853,33 @@ Use the same port number on both ends. Bot Hub refuses requests addressed to a d
 | `url` | `http://127.0.0.1:8092` | Bot Hub's peer base URL **without** `/peer`. Cataly appends it. Use HTTPS off loopback. Keep the owner port private. |
 | `key_file` | `~/.bothub/peer-cataly.key` | Absolute path on Cataly's machine to Cataly's own peer key. Use an owner-only file (`600`). Never supply Bot Hub's owner key. |
 
+**Find your bots.** Cataly makes one Discord category, **Bot Hub**, and in it a channel for each
+bot you registered it for. A bot you connect later gets its channel in about a minute. Each channel
+carries the bot's name: the one you gave it, or its Bot Hub ID until then. A Dot keeps its name
+from Bot Hub when both hubs run on the same machine. Rename the channel or ask Cataly to give
+the bot a name. Discord writes channel names in lower case with hyphens. A name you tell Cataly
+keeps its spelling in answers. You can call a bot by its name or its Bot Hub ID.
+
 **Start a task.** Ask “Which bots can you use?” (`work.bots`), then “Have Pickle draft a
-checklist for the launch project.” Cataly opens a task (`work.open`) in the first bot's Discord
-category, with one text channel per project and one public thread per task. Cataly watches the
-project channel automatically. Rename the category or ask Cataly to give the bot a name. You can
-use that name or its Bot Hub ID.
+checklist for the launch.” Cataly opens a task (`work.open`) as a public thread in the first
+bot's channel, one thread per task. Cataly watches these channels automatically.
 
 Give Cataly's role in the server **Manage Webhooks** so that each bot answers under its own name
 and picture. The setup invite does not ask for this permission because only this feature uses it.
-Cataly makes one webhook per project channel. Without the permission, Cataly posts the answers
+Cataly makes one webhook per bot channel. Without the permission, Cataly posts the answers
 with the bot's name on top. Requests and notices in the thread always come from Cataly.
 
-Check who can see the home channel before you start. Cataly reuses rooms by their saved IDs.
-An unrelated room with the same name stays separate. When Cataly creates a room, it
-copies the home channel's role and member overrides for viewing, posting, creating public threads,
+Check who can see the home channel before you start. Cataly reuses rooms by their saved IDs, so
+you can rename the category or move a channel. An unrelated room with the same name stays
+separate. A channel you delete comes back only when its bot gets new work. When Cataly creates a
+room, it copies the home channel's role and member overrides for viewing, posting, creating public threads,
 posting in threads, reading history, reacting, attaching files and embedding links. If home is a
 thread, its parent supplies the overrides. Later changes to home do not update those copies.
 
-**Talk in the project.** Write in the channel to start a task. Cataly adds you to its thread.
-Write there to continue. By default the room's bot answers. Start with “Cataly, …” to reach Cataly
-instead. Set `work_threads = "cataly"` in `[cataly.categories.<id>]` with the bot's category ID
-to send both channel and thread messages to Cataly. `"work"` restores direct delivery. The global
+**Talk to a bot.** Write in its channel to start a task. Cataly adds you to its thread. Write there
+to continue. By default the room's bot answers. Start with “Cataly, …” to reach Cataly instead.
+Set `work_threads = "cataly"` in `[cataly.categories.<id>]` with the bots' category ID to send
+the messages in all their channels and threads to Cataly. `"work"` restores direct delivery. The global
 `[cataly] work_threads` and `answer_work` do not select the recipient in these rooms.
 A channel's external review assignment leaves existing task threads with their bots.
 
@@ -902,7 +908,7 @@ thread text for context and includes up to 8 KiB per previous message. Check tas
 
 Use **Stop** on the ops panel or ask Cataly to stop a task (`work.stop`). In rooms that go
 directly to a bot, send a configured `stop_words` entry alone to stop that thread's task or,
-in the project channel, every active task there. Cataly drops pending turns and tries to withdraw
+in the bot's channel, every active task there. Cataly drops pending turns and tries to withdraw
 jobs it sees queued in Bot Hub. If a worker takes a job between the check and cancellation,
 Bot Hub can pause that route as uncertain. A job already seen running can finish and consume
 usage. Cataly drops its later answer. Stop cannot recall a post already sent to Discord.

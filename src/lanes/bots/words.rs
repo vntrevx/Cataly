@@ -26,12 +26,14 @@ pub(super) fn plain_name(bot: &str) -> String {
     words.join(" ")
 }
 
-/// Whether `word` calls a bot by this name, in Korean also as one calls out to it ("민지야").
+/// Whether `word` calls a bot by this name, as he wrote it or as Discord writes its channel, and in
+/// Korean also as one calls out to it ("민지야").
 pub(super) fn calls(word: &str, name: &str) -> bool {
-    let word = word.trim().to_lowercase();
+    let plain = |s: &str| s.trim().to_lowercase().replace('-', " ");
+    let name = plain(name);
     !name.is_empty()
-        && word
-            .strip_prefix(&name.to_lowercase())
+        && plain(word)
+            .strip_prefix(&name)
             .is_some_and(|rest| matches!(rest, "" | "야" | "아"))
 }
 
@@ -43,29 +45,23 @@ pub(super) fn address(text: &str) -> Option<(&str, &str)> {
         .then_some((name, words))
 }
 
-/// A project's channel name as Discord writes it: lower case, words joined by `-`.
-pub(super) fn channel_name(project: &str) -> String {
-    let mut name = String::new();
-    for c in project.to_lowercase().chars() {
-        if c.is_alphanumeric() || c == '_' {
-            name.push(c);
-        } else if !name.is_empty() && !name.ends_with('-') {
-            name.push('-');
-        }
+/// What the bots' category is called until the owner renames it.
+pub(super) fn category_name(language: Language) -> &'static str {
+    match language {
+        Language::Korean => "봇허브",
+        Language::English => "Bot Hub",
     }
-    let name: String = name.chars().take(NAME_MAX).collect();
-    name.trim_end_matches('-').to_string()
 }
 
-/// What Discord shows on top of a project's channel. It leaves out the bot's name, which can change.
+/// What Discord shows on top of a bot's channel. It leaves out the bot's name, which can change.
 pub(super) fn channel_topic(language: Language) -> &'static str {
     match language {
         Language::Korean => {
-            "카테고리 이름의 봇에게 이 프로젝트 일을 맡기는 채널입니다. 여기에 글을 쓰면 그 봇이 스레드에서 답합니다."
+            "이 봇이 맡은 작업이 스레드로 모입니다. 여기에 글을 쓰면 봇이 새 스레드에서 답합니다. 채널 이름을 바꾸면 봇 이름도 바뀝니다."
         }
         Language::English => {
-            "This project's work for the bot this category is named after. Write here and that bot \
-             answers in a thread."
+            "This bot's work, one thread per task. Write here and it answers in a new thread. Rename \
+             the channel to rename the bot."
         }
     }
 }
@@ -305,9 +301,6 @@ mod tests {
     fn names_read_as_the_owner_and_discord_write_them() {
         assert_eq!(plain_name("muse"), "Muse");
         assert_eq!(plain_name("gemini-agent"), "Gemini Agent");
-        assert_eq!(channel_name("Landing Page!"), "landing-page");
-        assert_eq!(channel_name("랜딩 페이지 (v2)"), "랜딩-페이지-v2");
-        assert_eq!(channel_name(" ?! "), "");
         assert_eq!(title_of("\n  첫 줄\n둘째 줄").as_deref(), Some("첫 줄"));
         assert_eq!(title_of("  \n"), None);
         assert_eq!(title_of(&"가".repeat(61)).unwrap().chars().count(), 61);
@@ -317,6 +310,8 @@ mod tests {
     fn a_bot_answers_to_its_name_and_not_to_part_of_a_word() {
         assert!(calls("rem17", "REM17"));
         assert!(calls("민지야", "민지"));
+        assert!(calls("모두의-ai", "모두의 AI"));
+        assert!(calls("Gemini Agent", "gemini-agent"));
         assert!(!calls("민지는", "민지"));
         assert!(!calls("museum", "Muse"));
         assert!(!calls("", ""));

@@ -1,8 +1,8 @@
-//! The owner's Bot Hub bots on Discord (`lanes::bots`): a category for each bot under the name he
-//! gave it, a text channel in it for each project, and a thread for each task, started from a
-//! message of that channel. They show to whoever sees the home channel and to no one else. The
-//! owner is brought into a thread when it needs him and taken out when it no longer does; he can
-//! read it from its channel either way. A bot answers under its own name, so that a thread reads
+//! The owner's Bot Hub bots on Discord (`lanes::bots`): one category, a text channel in it for each
+//! bot under the name he gave it, and a thread for each task, started from a message of that
+//! channel. They show to whoever sees the home channel and to no one else. The owner is brought
+//! into a thread when it needs him and taken out when it no longer does; he can read it from its
+//! channel either way. A bot answers under its own name, so that a thread reads
 //! as a conversation; what Cataly asks and reports there is its own message.
 
 use std::collections::HashMap;
@@ -121,18 +121,24 @@ impl Server {
             .get("name")?
             .as_str()
     }
-
-    /// A moved channel no longer belongs to this bot's category.
-    pub(crate) fn in_category(&self, channel: &str, category: &str) -> bool {
-        self.channels.iter().any(|c| {
-            c["id"] == channel
-                && c["parent_id"] == category
-                && channel_kind(c) == Some(ChannelType::GuildText)
-        })
-    }
 }
 
-/// A project channel's webhook. Discord tells its token only to the bot that made it.
+/// A channel as Discord made it, which writes a name its own way ("REM17" is `rem17` there).
+pub(crate) struct Made {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    /// Its messages count from this instant on.
+    pub(crate) since_ms: i64,
+}
+
+/// The name Discord gave a channel.
+fn written(channel: &Value) -> Result<String, RestError> {
+    let name = channel.get("name").and_then(Value::as_str);
+    name.map(str::to_string)
+        .ok_or_else(|| RestError::refused("Discord named no channel"))
+}
+
+/// A bot channel's webhook. Discord tells its token only to the bot that made it.
 #[derive(Clone)]
 struct Webhook {
     id: Snowflake,
@@ -248,25 +254,24 @@ impl BotRooms {
     /// Only stored IDs identify our rooms. Unrelated rooms can have the same name.
     pub(crate) async fn category(&self, server: &Server, name: &str) -> Result<String, String> {
         let body = json!({ "name": name, "type": ChannelType::GuildCategory });
-        Ok(self.create(server, body).await?.to_string())
+        Ok(self.create(server, body).await?.id)
     }
 
-    /// A new project channel and the instant from which its messages count.
+    /// A new channel for a bot.
     pub(crate) async fn channel(
         &self,
         server: &Server,
         category: &str,
         name: &str,
         topic: &str,
-    ) -> Result<(String, i64), String> {
+    ) -> Result<Made, String> {
         let body = json!({
             "name": name, "topic": topic, "type": ChannelType::GuildText, "parent_id": category,
         });
-        let made = self.create(server, body).await?;
-        Ok((made.to_string(), made.sent_ms()))
+        self.create(server, body).await
     }
 
-    async fn create(&self, server: &Server, mut body: Value) -> Result<Snowflake, String> {
+    async fn create(&self, server: &Server, mut body: Value) -> Result<Made, String> {
         // A channel does not follow its category's permissions, so each is given them.
         if !server.audience.is_empty() {
             put(&mut body, "permission_overwrites", json!(server.audience));
@@ -282,13 +287,26 @@ impl BotRooms {
                     e.why
                 }
             })?;
-        id_field(&made, "id").ok_or_else(|| "Discord named no new channel".into())
+        let id = id_field(&made, "id").ok_or("Discord named no new channel")?;
+        Ok(Made {
+            id: id.to_string(),
+            name: written(&made).map_err(|e| e.why)?,
+            since_ms: id.sent_ms(),
+        })
     }
 
-    pub(crate) async fn rename(&self, category: &str, name: &str) -> Result<(), RestError> {
+    /// Renames a channel; returns the name as Discord writes it.
+    pub(crate) async fn rename(&self, channel: &str, name: &str) -> Result<String, RestError> {
         let (rest, _) = self.client()?;
-        rest.update_thread(id(category)?, json!({ "name": name }))
-            .await
+        let channel = id(channel)?;
+        let renamed = rest
+            .call(
+                route!(PATCH, "/channels/{channel}", Some(channel)),
+                Some(Body::Json(json!({ "name": name }))),
+                Kind::Idempotent,
+            )
+            .await?;
+        written(&renamed)
     }
 
     /// Starts the thread of `message`, which takes that message's ID. Asking again changes nothing.

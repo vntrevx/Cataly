@@ -327,8 +327,6 @@ params! {
     ALL: "all", Type::Flag, "include closed and inactive ones; category.set: watch the category's channels only at the owner's explicit request", [Lead], false;
     /// The bots a request is for.
     BOTS: "bots", Type::Texts, "the owner's Bot Hub bots by name, in speaking order: work.open and work.send ask them instead of OMP. work.bots lists them; with one bot and name, it names that bot", [Lead], false;
-    /// The project of a bot's task.
-    PROJECT: "project", Type::Text, "work.open with bots: the project, a channel in the first bot's Discord category", [Lead], false;
     /// A message's idempotency key.
     ID: "id", Type::Text, "work.send: a stable message ID; answer: only the occurrence ID a timer.fired or promise.due event names for that message (each occurrence's follow-up posts once); phone.cancel: the escalation; omp.reset.cancel: the reset schedule ID", [Lead], false;
     WORKFLOW: "workflow", Type::Choice(crate::host::Workflow::NAMES), "one managed Superkit workflow for authorized work; omit for ordinary messages", [Lead], false;
