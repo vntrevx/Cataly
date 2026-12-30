@@ -239,7 +239,7 @@ impl<R: Runtime> Lanes<R> {
             return Err("it holds a published file".into());
         }
         if let Some(id) = &saved.session_id
-            && self.lease_free(saved.worker.as_deref(), id).await != Some(true)
+            && self.lease_free(&saved, id, saved.startup_cleanup).await != Some(true)
         {
             return Err("session lease is held or unknown".into());
         }

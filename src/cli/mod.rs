@@ -1,5 +1,6 @@
 //! `cataly <verb>`: parse, send one request to the hub, print the answer as text or `--json`.
 
+pub(crate) mod agy_mcp;
 mod args;
 mod client;
 mod home;
@@ -66,6 +67,12 @@ const RUN_TIMEOUT: Duration = Duration::from_mins(24 * 60 + 2);
 
 /// Entry point of the binary.
 pub(crate) fn main() -> ExitCode {
+    if let Some(config) = std::env::var_os(agy_mcp::ENV) {
+        return match agy_mcp::run(&config) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => ExitCode::from(fail(exit::FAILED, &e.to_string())),
+        };
+    }
     #[cfg(windows)]
     if let Some(status) = crate::sys::install::dispatch_windows_entrypoint() {
         return status;

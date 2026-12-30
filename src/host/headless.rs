@@ -409,7 +409,7 @@ impl Headless {
     }
 
     /// A hosted process and its descendants remain in their session's role on the control pipe.
-    async fn register_local_process(
+    pub(super) async fn register_local_process(
         &self,
         ownership: &super::lead::ownership::Ownership,
         pid: Option<u32>,

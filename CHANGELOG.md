@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Use Google Gemini for local headless chat or individual work sessions through
+  the official Antigravity CLI. Sign in with `agy login` and choose a model from
+  `agy models`. Existing OMP sessions and defaults stay on OMP.
+
 ## 0.3.4 (2026-12-30)
 
 - Cataly automatically retries missed follow-ups, including final timer and

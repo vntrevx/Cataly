@@ -342,7 +342,7 @@ pub(super) fn login_chat(
             finish_claude(input).await?;
         }
         out::line("Checking available chat models…");
-        Ok(crate::omp::usage::chat_models(omp).await)
+        Ok(crate::omp::usage::chat_models(Some(omp)).await)
     })
 }
 

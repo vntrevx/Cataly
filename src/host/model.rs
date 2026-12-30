@@ -432,6 +432,28 @@ fn selector_effort<'a>(
 }
 
 impl Resolution {
+    /// An exact ACP catalog value, with no OMP alias or upstream interpretation.
+    pub(super) fn agy(selector: &str, id: &str, requested: Option<&str>) -> Self {
+        Self {
+            change: None,
+            selector: selector.into(),
+            provider: "agy".into(),
+            id: id.into(),
+            upstream: None,
+            catalog_upstream: None,
+            evidence: ModelEvidence::Catalog {
+                route_collision: false,
+            },
+            observed_upstream: None,
+            routing_known: true,
+            exact: true,
+            requested: requested.map(str::to_owned),
+            observed: None,
+            configured: None,
+            launch_mode: None,
+        }
+    }
+
     /// A durable selector for the proved model, with its upstream pin if present.
     pub(crate) fn model(&self) -> String {
         let mut model = format!("{}/{}", self.provider, self.id);

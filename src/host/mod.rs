@@ -5,6 +5,7 @@
 //! `Runtime::start_supervised` returns a session handle implementing [`Control`]; the terminal runtime of
 //! milestone 6 implements the same two traits over the bridge connection instead of rpc-ui.
 
+pub(crate) mod agy;
 pub(crate) mod bridge;
 pub(crate) mod continuation;
 pub(crate) mod dialogs;

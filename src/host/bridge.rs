@@ -51,6 +51,8 @@ pub(crate) struct LinkView {
 struct Issued {
     handle: String,
     role: Role,
+    /// An ACP launch can only redeem its token on the private tool-only bridge.
+    mcp: bool,
     /// The launch starts a new conversation; a resume continues one.
     fresh: bool,
     at_ms: i64,
@@ -98,6 +100,8 @@ struct Process {
 #[derive(Default)]
 struct Inner {
     tokens: HashMap<String, Issued>,
+    /// By launch handle. These keys never authorize OMP reconnects or switches.
+    mcp: HashMap<String, (Role, String)>,
     links: HashMap<String, Link>,
     /// The control port of each terminal-runtime session (DESIGN 4.3).
     ports: HashMap<String, Arc<super::tern::Port>>,
@@ -110,6 +114,16 @@ struct Inner {
     next: u64,
     /// Reports belong to connections, so subagents cannot replace their parent's inventory.
     capabilities: HashMap<String, (String, ToolCapabilities)>,
+}
+
+impl Inner {
+    fn unplace(&mut self, handle: &str, pid: Option<u32>) {
+        for process in &mut self.pids {
+            if Some(process.pid) == pid && process.handle == handle {
+                process.role = None;
+            }
+        }
+    }
 }
 
 /// Launch tokens and accepted bridge connections of this hub run.
@@ -133,7 +147,7 @@ impl Links {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Records the token handed to a session's OMP child before it is spawned.
+    /// Records the token handed to a session's child before it is spawned.
     pub(crate) fn issue(&self, token: &str, spec: &StartSpec) {
         self.issue_for(token, spec, TOKEN_LIFE_MS);
     }
@@ -141,6 +155,10 @@ impl Links {
     /// A token good for `life_ms`: a terminal block's token is visible in the process list, so it
     /// lives 60 s (DESIGN 4.3).
     pub(crate) fn issue_for(&self, token: &str, spec: &StartSpec, life_ms: i64) {
+        let mcp = super::agy::is_model(&spec.model);
+        if mcp && (spec.look_only || spec.worker.is_some()) {
+            return;
+        }
         let now = now_ms();
         let mut inner = self.lock();
         inner.tokens.retain(|_, t| now - t.at_ms < t.life_ms);
@@ -152,6 +170,7 @@ impl Links {
             Issued {
                 handle: spec.handle.clone(),
                 role: spec.role,
+                mcp,
                 fresh: matches!(spec.target, Target::Fresh(_)),
                 at_ms: now,
                 life_ms,
@@ -170,7 +189,7 @@ impl Links {
     ) -> Option<(String, Role, bool)> {
         let mut inner = self.lock();
         let issued = inner.tokens.get_mut(token)?;
-        if now_ms() - issued.at_ms >= issued.life_ms {
+        if issued.mcp || now_ms() - issued.at_ms >= issued.life_ms {
             return None;
         }
         if let Some((s, id)) = &issued.hello {
@@ -184,6 +203,33 @@ impl Links {
             issued.hello = Some((session.to_string(), hello_id.to_string()));
         }
         Some((issued.handle.clone(), issued.role, issued.fresh))
+    }
+
+    /// Exchange an ACP startup token once, even if tool discovery precedes session binding.
+    pub(crate) fn redeem_mcp(&self, handle: &str, token: &str) -> Option<(Role, String)> {
+        let mut inner = self.lock();
+        let issued = inner.tokens.get(token)?;
+        if !issued.mcp || issued.handle != handle || now_ms() - issued.at_ms >= issued.life_ms {
+            return None;
+        }
+        let role = inner.tokens.remove(token)?.role;
+        let key = super::random_hex(16);
+        inner.mcp.insert(handle.to_owned(), (role, key.clone()));
+        Some((role, key))
+    }
+
+    pub(crate) fn mcp_role(&self, handle: &str, key: &str) -> Option<Role> {
+        let inner = self.lock();
+        let (role, expected) = inner.mcp.get(handle)?;
+        (expected == key).then_some(*role)
+    }
+
+    /// An ACP session owns one MCP grant across its short-lived tool connections.
+    pub(crate) fn revoke_handle(&self, handle: &str, pid: Option<u32>) {
+        let mut inner = self.lock();
+        inner.tokens.retain(|_, issued| issued.handle != handle);
+        inner.mcp.remove(handle);
+        inner.unplace(handle, pid);
     }
 
     /// The bridge sent a request after its welcome, so the launch token is no longer needed.
@@ -280,11 +326,7 @@ impl Links {
         if inner.links.get(handle).is_some_and(|link| link.key == key) {
             inner.links.remove(handle);
         }
-        for process in &mut inner.pids {
-            if Some(process.pid) == pid && process.handle == handle {
-                process.role = None;
-            }
-        }
+        inner.unplace(handle, pid);
         if inner
             .queries
             .get(handle)

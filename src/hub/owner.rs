@@ -832,14 +832,19 @@ async fn voice_reply(hub: &Hub, input: &Value) -> Result<String, String> {
 }
 
 /// `model.set`: write the lead's model as `cataly setup` does, then reload the config. A model
-/// missing from OMP's catalog is refused before the write: OMP would exit at the next start, and
+/// missing from its engine's catalog is refused before the write: the next start could fail, and
 /// Cataly would then be unable to answer the owner who has to correct it.
 async fn model(hub: &Hub, input: &Value) -> Result<String, String> {
     let selector = p::MODEL.some(input)?;
     let ctx = hub.jobs.ctx();
-    if let Ok(omp) = ctx.omp.session_path(&ctx.config().omp.path)
-        && crate::omp::usage::unlisted(&crate::omp::usage::chat_models(&omp).await, selector)
-    {
+    let omp = ctx.omp.session_path(&ctx.config().omp.path).ok();
+    let models = crate::omp::usage::chat_models(omp.as_deref()).await;
+    if crate::omp::usage::unlisted(&models, selector) {
+        if crate::host::agy::is_model(selector) {
+            return Err(format!(
+                "Antigravity does not list {selector}; check `agy models`. Nothing was changed."
+            ));
+        }
         return Err(format!(
             "OMP does not list the model {selector}, so Cataly could not start with it. Nothing \
              was changed. If the model is new, run `omp models refresh` and try again."

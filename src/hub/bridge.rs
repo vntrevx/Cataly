@@ -361,6 +361,97 @@ async fn write(writer: &mut Writer, response: &Response) -> bool {
     )
 }
 
+/// AGY discovers tools while session/new is still running. Only the later, single-call
+/// connections need a bound conversation. No command pump, marker adoption or session switch.
+async fn mcp(
+    hub: &Arc<Hub>,
+    id: u64,
+    hello: &Hello,
+    raw: &Value,
+    reader: &mut (dyn AsyncBufRead + Unpin + Send),
+    writer: &mut Writer,
+) {
+    let Some(handle) = raw.get("handle").and_then(Value::as_str) else {
+        return;
+    };
+    let (role, key) = match (hello.token.as_deref(), hello.key.as_deref()) {
+        (Some(token), None) => {
+            let Some((role, key)) = hub.links.redeem_mcp(handle, token) else {
+                return;
+            };
+            let pin = match role {
+                Role::Lead => None,
+                Role::Lane => {
+                    let Some(pin) = hub.lanes.hello(handle, raw, None).await else {
+                        return;
+                    };
+                    Some(pin)
+                }
+            };
+            let answer = welcome(
+                &key,
+                hello,
+                pin.as_ref(),
+                hub.config().lanes.model.is_some(),
+            );
+            write(writer, &Response::ok(id, answer)).await;
+            return;
+        }
+        (None, Some(key)) => {
+            let Some(role) = hub.links.mcp_role(handle, key) else {
+                return;
+            };
+            (role, key)
+        }
+        _ => return,
+    };
+    if !write(writer, &Response::ok(id, json!({"role": role}))).await {
+        return;
+    }
+    let Ok(Line::Text(frame)) = tokio::time::timeout(SILENT, read_line(reader)).await else {
+        return;
+    };
+    let Ok(request) = crate::proto::decode(&frame) else {
+        return;
+    };
+    // Captured by the private stdio reader before waiting on any earlier call.
+    let received = request.params.get("received").and_then(Value::as_i64);
+    let snapshot = match role {
+        Role::Lead => hub.lead.snapshot(),
+        Role::Lane => match hub.lanes.key_of(handle).await {
+            Some(lane) => hub.lanes.snapshot(&lane),
+            None => None,
+        },
+    };
+    let session = snapshot
+        .as_ref()
+        .filter(|s| {
+            s.handle == handle
+                && s.role == role
+                && s.runtime == "headless"
+                && s.in_turn()
+                && s.activity == crate::host::Activity::Streaming
+                && s.turn_started_ms
+                    .zip(received)
+                    .is_some_and(|(start, at)| start <= at)
+                && crate::host::agy::is_model(&s.requested_model)
+        })
+        .and_then(|s| s.session_id.as_deref())
+        .filter(|s| !s.is_empty());
+    let reply = if let Some(session) = session
+        && hub.links.mcp_role(handle, key) == Some(role)
+        && request.method == "bridge.tool"
+        && request.params.get("tool").and_then(Value::as_str)
+            == Some(tool_names(role == Role::Lane).0)
+    {
+        let lane = (role == Role::Lane).then_some((handle, session));
+        Box::pin(tool(hub, lane, &request.params)).await
+    } else {
+        json!({"error": true, "text": "not a tool of the current AGY turn"})
+    };
+    write(writer, &Response::ok(request.id, reply)).await;
+}
+
 /// Serves one bridge connection from its hello until it closes or falls silent (EXT req. 15). `pid`
 /// is the connecting process (OMP or its Windows pipe helper): once accepted, OMP's descendants
 /// act in the session's role.
@@ -377,6 +468,12 @@ pub(super) async fn serve(
 ) {
     let raw = params.clone();
     let mut hello: Hello = serde_json::from_value(params).unwrap_or_default();
+    if hello.agent == "agy" {
+        if worker.is_none() && hello.ext == PROTOCOL && hello.renamed_tools {
+            mcp(hub, id, &hello, &raw, reader, &mut writer).await;
+        }
+        return;
+    }
     let continuing = matches!(
         raw.get("continuation").and_then(Value::as_str),
         Some("new" | "fork" | "session_branch")

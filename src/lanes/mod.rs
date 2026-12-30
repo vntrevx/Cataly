@@ -1077,16 +1077,30 @@ impl<R: Runtime> Lanes<R> {
         &self,
         config: &Config,
         key: Option<&str>,
+        model: Option<&str>,
         worker: Option<&str>,
         owner: bool,
     ) -> Result<Admission<'_>, Refusal> {
+        let agy = model
+            .or(config.lanes.model.as_deref())
+            .is_some_and(crate::host::agy::is_model);
         if let Some(worker) = worker {
+            if agy {
+                return Err(Refusal::Denied(
+                    "Antigravity runs on the local host, not an SSH worker".into(),
+                ));
+            }
             return self
                 .remote_admission(config, key, worker, owner)
                 .await
                 .map_err(Refusal::Denied);
         }
-        let exe = self.local_runtime(config).map_err(Refusal::LocalRuntime)?;
+        let exe = if agy {
+            crate::host::agy::program()
+        } else {
+            self.local_runtime(config)
+        }
+        .map_err(Refusal::LocalRuntime)?;
         // A configured lead keeps its slot even while asleep; waking never waits on lanes.
         let lead = config.lead.is_some() || (self.env.lead_live)();
         let cap = config.sessions.cap;
@@ -1099,7 +1113,9 @@ impl<R: Runtime> Lanes<R> {
                 Ok(())
             })
             .map_err(Refusal::LocalRuntime)?;
-        self.overlay(config).await.map_err(Refusal::Denied)?;
+        if !agy {
+            self.overlay(config).await.map_err(Refusal::Denied)?;
+        }
         Ok(Admission { exe, _slot: slot })
     }
 
@@ -1206,7 +1222,13 @@ impl<R: Runtime> Lanes<R> {
             "cancel" => text(self.cancel_queued(key()?).await?),
             "admission" => Ok(
                 match self
-                    .admission(&self.cfg(), None, p::WORKER.text(input), false)
+                    .admission(
+                        &self.cfg(),
+                        None,
+                        p::MODEL.text(input),
+                        p::WORKER.text(input),
+                        false,
+                    )
                     .await
                 {
                     Ok(_) => json!({ "admit": true, "detail": "a start may go ahead now" }),
@@ -1984,6 +2006,7 @@ impl<R: Runtime> Lanes<R> {
             .admission(
                 config,
                 Some(&valid.key),
+                Some(&valid.model),
                 valid.worker.as_deref(),
                 valid.owner_word.is_some()
                     || prior
@@ -2245,6 +2268,11 @@ impl<R: Runtime> Lanes<R> {
     /// the goal is a warning, and the lane runs without one (plan §7); `Err` only when the session
     /// changed during the start.
     async fn set_goal(&self, rec: &Record, session: &Arc<R::Session>) -> Result<(), String> {
+        // AGY owns the native task. Its kickoff already includes the objective; it has
+        // no separate OMP goal to create or verify.
+        if rec.local_agy() {
+            return Ok(());
+        }
         let goal = session.goal("create", Some(&record::objective(rec))).await;
         if !(session.alive()
             && session.snapshot().session_id.as_deref() == rec.session_id.as_deref())

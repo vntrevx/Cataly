@@ -908,9 +908,23 @@ impl<R: Runtime> Lanes<R> {
             .map_err(|e| e.to_string())
     }
 
-    /// Whether OMP shows the session's lease free, on the lane's machine; `None` when unknown.
-    pub(super) async fn lease_free(&self, worker: Option<&str>, id: &str) -> Option<bool> {
-        if let Some(worker) = worker {
+    /// ACP has no OMP lease. Only local exit evidence for this attempt can release it;
+    /// a legacy record without evidence can use the lease migration path only on OMP.
+    pub(super) async fn lease_free(
+        &self,
+        rec: &Record,
+        id: &str,
+        exit: Option<crate::host::startup::Cleanup>,
+    ) -> Option<bool> {
+        use crate::host::startup::Cleanup;
+
+        if rec.local_agy() {
+            return Some(matches!(
+                exit,
+                Some(Cleanup::LocalReaped | Cleanup::NotSpawned)
+            ));
+        }
+        if let Some(worker) = rec.worker.as_deref() {
             return Self::lease_free_on(worker, id).await;
         }
         let path = self.env.omp.path()?;

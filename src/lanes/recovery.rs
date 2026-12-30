@@ -31,16 +31,18 @@ pub(super) enum Resume {
 }
 
 impl<R: Runtime> Lanes<R> {
-    async fn admit_restart(
+    pub(super) async fn admit_restart(
         &self,
         config: &crate::config::Config,
         rec: &Record,
+        owner: bool,
     ) -> Result<super::Admission<'_>, Refusal> {
         self.admission(
             config,
             Some(&rec.key),
+            Some(&rec.model),
             rec.worker.as_deref(),
-            rec.pending_reopen.as_ref().is_some_and(|p| p.owner),
+            owner,
         )
         .await
     }
@@ -363,7 +365,8 @@ impl<R: Runtime> Lanes<R> {
             return None;
         }
         let config = self.cfg();
-        let admission = match self.admit_restart(&config, &rec).await {
+        let authorized = rec.pending_reopen.as_ref().is_some_and(|p| p.owner);
+        let admission = match self.admit_restart(&config, &rec, authorized).await {
             Ok(admission) => admission,
             Err(refusal) => {
                 let defer = resumable && matches!(refusal, Refusal::LocalRuntime(_));
@@ -377,7 +380,7 @@ impl<R: Runtime> Lanes<R> {
                 return defer.then_some(rec.run_id);
             }
         };
-        let desk = rec.desk_draft.is_some() && !reopening;
+        let resume_goal = resumable && rec.desk_draft.is_none() && !rec.local_agy();
         let switching = rec.model_request.is_some();
         let mut reply = if reopening {
             rec.prev = Some(State::Running);
@@ -415,8 +418,7 @@ impl<R: Runtime> Lanes<R> {
                 return None;
             }
         }
-        if resumable
-            && !desk
+        if resume_goal
             && let Err(e) = goal_to(
                 &*session,
                 "resume",

@@ -26,11 +26,16 @@ fn bound(rec: &Record, snap: &Snapshot) -> bool {
 
 impl Record {
     pub(super) fn desk_matches(&self, snap: &Snapshot) -> bool {
-        snap.stop.is_none()
-            && snap.fallback.is_none()
-            && snap.reason.is_none()
-            && (snap.model.as_ref() == Some(&self.model)
-                || snap.routed_model().as_ref() == Some(&self.model))
+        if snap.stop.is_some() || snap.fallback.is_some() || snap.reason.is_some() {
+            return false;
+        }
+        if self.local_agy() {
+            return self.agy_suffix(snap).is_some()
+                || (snap.model.as_ref() == Some(&self.model)
+                    && (self.thinking.is_none() || self.thinking == snap.thinking));
+        }
+        snap.model.as_ref() == Some(&self.model)
+            || snap.routed_model().as_ref() == Some(&self.model)
     }
 }
 
@@ -51,7 +56,9 @@ impl<R: Runtime> Lanes<R> {
         let key = format!("desk-{category}-{}", crate::host::random_hex(8));
         let _opening = Opening::enter(&self.opening, &key)?;
         let _turn = self.turn(&key).await?;
-        let admission = self.admission(&config, Some(&key), None, false).await?;
+        let admission = self
+            .admission(&config, Some(&key), Some(model), None, false)
+            .await?;
         let cwd = if config.lanes.cwd.is_none() {
             let path = self.env.state_dir.join(&key);
             crate::sys::fs::ensure_private_dir(&path).map_err(|e| e.to_string())?;
@@ -100,7 +107,8 @@ impl<R: Runtime> Lanes<R> {
                 // fallback the headless host restores the pin before sending that prompt.
                 bound(rec, &s)
                     && (rec.desk_matches(&s)
-                        || (s.fallback.as_ref().is_some_and(|f| !f.limit)
+                        || (!rec.local_agy()
+                            && s.fallback.as_ref().is_some_and(|f| !f.limit)
                             && s.idle_for_memory()
                             && s.requested_model == rec.model))
             })

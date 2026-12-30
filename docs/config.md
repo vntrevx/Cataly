@@ -619,6 +619,29 @@ The same field can select a one-turn magic keyword: `superstack` for procedure s
 `orchestrate` for coordinated implementation, `workflowz` for independent batches, or `jevify`
 for rubric-based bulk classification. A quoted keyword is not a request to activate it.
 
+### Google Antigravity
+
+Install Google's [Antigravity CLI](https://antigravity.google/docs/cli) on the hub's
+`PATH`. Run `agy login` as the user running the hub, then `agy login --status` and
+`agy models`. Use a model your account lists: `gemini-4-neon-high` becomes
+`agy/gemini-4-neon:high`. A bare ID like `agy/gemini-4-neon` leaves the effort to
+Antigravity. Check `agy usage` for the plan's limits. No Google sign-in in OMP is
+needed for `agy/` models.
+
+For one task, ask Cataly to open a new local work session with that selector.
+To use it for all new work, set `model` in `[work]`. To choose it for a new chat,
+use `cataly setup --model agy/gemini-4-neon:high`. OMP and Antigravity cannot
+resume each other's conversations. If you are changing engines for an existing
+chat, finish the current turn, stop chat, reload the configuration and run
+`cataly chat start --fresh` only when you want a **new conversation**. To keep your
+existing conversation, keep its engine. Within an idle Antigravity chat, use
+`cataly chat model agy/gemini-4-carbon:medium` if that choice is listed.
+
+Antigravity uses the local `headless` runtime. SSH workers, Tern sessions,
+look-only work and OMP-specific workflows still use OMP. OMP-specific settings
+and budgets do not configure Antigravity. Approve only the individual tool
+operation you intend; the existing chat and work approval controls apply.
+
 ## `[cataly]`
 
 With this section, the hub keeps one standing chat session for Cataly. Without it, Cataly
