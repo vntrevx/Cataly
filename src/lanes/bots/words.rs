@@ -141,6 +141,7 @@ pub(super) fn needs_owner(code: &str) -> bool {
             | "duet_credit_source_unverified"
             | "duet_consent_unbound"
             | "peer_key_unavailable"
+            | "invalid_host"
             | "peer_denied"
             | "unauthorized"
     )
@@ -197,6 +198,10 @@ pub(super) fn trouble(code: &str, bot: &str, language: Language) -> String {
         "peer_key_unavailable" => (
             "카탈리의 봇허브 피어 키를 읽지 못했습니다. 등록과 key_file 경로, 소유자 전용 권한을 확인해 주세요.".into(),
             "Cataly cannot read its Bot Hub peer key. Check registration, the key_file path and owner-only permissions.".into(),
+        ),
+        "invalid_host" => (
+            "봇허브가 이 주소를 거절했습니다. [cataly.bothub]의 url은 봇허브 피어 포트와 같은 번호의 127.0.0.1이거나 --public-host로 지정한 주소여야 합니다.".into(),
+            "Bot Hub refused this address. The url in [cataly.bothub] must be 127.0.0.1 with Bot Hub's own peer port, or the name given to --public-host.".into(),
         ),
         "peer_denied" | "unauthorized" => (
             "봇허브에 카탈리가 이 봇을 쓰도록 등록돼 있지 않습니다. 등록을 확인해 주세요.".into(),
@@ -291,6 +296,7 @@ mod tests {
             "dots_not_active",
             "dots_needs_attention",
             "duet_consent_unbound",
+            "invalid_host",
             "peer_denied",
             "unauthorized",
         ] {

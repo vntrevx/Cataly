@@ -831,6 +831,15 @@ Cataly calls the peer API directly. You can skip Bot Hub's OMP extension and Dis
 If both hubs use the same account and the defaults below, omit `[cataly.bothub]`. Restart
 Cataly so its chat learns about the bots.
 
+If Bot Hub runs on another machine, copy `peer-cataly.key` to Cataly's machine, readable only by
+the account that runs Cataly. Then forward the peer port from Bot Hub's machine over SSH:
+
+```sh
+ssh -N -R 127.0.0.1:8092:127.0.0.1:8092 <cataly-host>
+```
+
+Use the same port number on both ends. Bot Hub refuses requests addressed to a different port.
+
 | `[cataly.bothub]` key | Default | What to set |
 |---|---|---|
 | `url` | `http://127.0.0.1:8092` | Bot Hub's peer base URL **without** `/peer`. Cataly appends it. Use HTTPS off loopback. Keep the owner port private. |
