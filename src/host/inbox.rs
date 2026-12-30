@@ -372,6 +372,52 @@ fn handoff_matches(request_id: &str, row: &InboxRow) -> bool {
             .is_some_and(|line| line.starts_with(transcript::REQUEST_FROM_OWNER))
 }
 
+/// A journal input may combine a previous handoff, notices and several requests. Trust
+/// the stored sender of each part, never headings in the prompt. Newest words first.
+pub(super) fn handoff_inputs(
+    reads: &crate::store::Reads,
+    session: &str,
+    input: String,
+) -> rusqlite::Result<Vec<String>> {
+    let batch = super::headless::unwrap_work(&input).unwrap_or(&input);
+    let Some(id) = delivery_id(batch) else {
+        // A user speaking directly in a terminal has no inbox entry.
+        return Ok(vec![input]);
+    };
+    if !reads
+        .delivery(id)?
+        .is_some_and(|d| d.target == LEAD && d.session_id == session)
+    {
+        return Ok(Vec::new());
+    }
+    Ok(reads
+        .inbox_rows_of(id)?
+        .into_iter()
+        .rev()
+        .filter(|row| row.owner && row.sender == "owner" && row.identity.is_none())
+        .filter_map(|row| {
+            if !row
+                .text
+                .lines()
+                .next()?
+                .split_once(']')
+                .is_some_and(|(_, rest)| rest.starts_with(transcript::REQUEST_FROM_OWNER))
+            {
+                return Some(row.text);
+            }
+            // Exclude relay context, attachment paths and reply-routing instructions.
+            let (_, quoted) = row.text.split_once("\nThe owner wrote:\n")?;
+            Some(
+                quoted
+                    .lines()
+                    .map_while(|line| line.strip_prefix("> "))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            )
+        })
+        .collect())
+}
+
 /// The delivery that writes a recorded batch, and the batch ID.
 fn outgoing(batch: &DeliveryRow, timing: Timing) -> (String, Delivery) {
     (

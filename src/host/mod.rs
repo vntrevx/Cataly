@@ -1101,6 +1101,11 @@ pub(crate) trait Control: Send + Sync + 'static {
     fn model_check(&self) -> Option<String> {
         None
     }
+    /// Retire an exclusively owned local lead after withdrawing input from an idle
+    /// binding, or discarding a replacement that never received input.
+    fn retire(&self) -> impl Future<Output = Result<StopRecord, String>> + Send {
+        self.close(false)
+    }
     fn close(&self, force: bool) -> impl Future<Output = Result<StopRecord, String>> + Send;
 }
 

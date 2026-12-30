@@ -342,7 +342,7 @@ params! {
     ATTACH: "attach", Type::Texts, "files to show as Discord attachments (images inline): at most 10, 24 MiB together; relative to your working directory", [Lead, Lane], false;
     /// A message ID.
     MESSAGE: "message", Type::Text, "owner message (<relay>:<room>/<message>) or announcement ID; work.model: original switch request; decision.open: Discord message to link; decision.close: original Discord owner reply settling it", [Lead, Lane], false;
-    FOLLOW_UP: "follow_up", Type::Text, "hub.restart: the one check or report the owner asked for after restart", [Lead], false;
+    FOLLOW_UP: "follow_up", Type::Text, "hub.restart: the requested check after restart; model.set: work the owner explicitly asked to continue on the new engine", [Lead], false;
     /// Why.
     REASON: "reason", Type::Text, "why; timer.cancel: why a timer that answers an owner message goes while nothing was posted there since it was set", [Lead], false;
     /// A name or Discord category ID.
@@ -408,7 +408,7 @@ params! {
     /// A pull request.
     PR: "pr", Type::Text, "the pull request, as owner/name#N", [Lead], false;
     /// A close note.
-    NOTE: "note", Type::Text, "a note: for work.open one line after the owner's words", [Lead], false;
+    NOTE: "note", Type::Text, "work.open: one line after the owner's words; model.set: brief work context for the new engine", [Lead], false;
     /// A work session's revision.
     REVISION: "revision", Type::Text, "opened:length, the revision the caller saw", [Lead], false;
     /// Steering a message.

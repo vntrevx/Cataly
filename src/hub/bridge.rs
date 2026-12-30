@@ -962,6 +962,15 @@ fn welcome(
 /// The parent's role does not confer tool authority on a subagent.
 const SUB_NO_TOOL: &str = "a subagent has no Cataly tool";
 
+/// A welcome can precede binding or outlive it. The anchor also covers a manual
+/// resume, where the hub has no live actor for the bridge to match.
+async fn bound_lead(store: &Store, handle: String) -> bool {
+    store
+        .read(move |r| r.is_lead_handle(&handle))
+        .await
+        .unwrap_or(false)
+}
+
 /// Answers a request off the read loop, so a slow lane action never stalls the connection.
 fn answer_later(
     hub: &Arc<Hub>,
@@ -990,6 +999,9 @@ fn answer_later(
             }
             // The welcome gives a subagent no tool; the hub runs none for it (EXT req. 9).
             ("bridge.tool", _) if sub => json!({ "text": SUB_NO_TOOL, "error": true }),
+            (_, None) if !bound_lead(&hub.store, handle).await => {
+                json!({ "text": "not the current Cataly session", "error": true })
+            }
             ("bridge.tool", _) => {
                 let pair = lane.as_ref().map(|(h, s)| (h.as_str(), s.as_str()));
                 // Boxed so this reply's future stays under clippy's large_futures bound next to the

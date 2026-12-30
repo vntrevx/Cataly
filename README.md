@@ -290,7 +290,10 @@ if you want to delegate spoken instructions.
 Install the official [Antigravity CLI](https://antigravity.google/docs/cli) and run
 `agy login`. If `agy models` lists Neon, ask in your current chat: “Open a new work
 session for this task using `agy/gemini-4-neon:high`.” Your current chat stays on
-its existing model. [Defaults and supported sessions](docs/config.md#google-antigravity)
+its existing model. To switch the lead itself, ask “Switch the lead to Neon and
+finish the review” or “Switch the lead back to GPT.” Changing engines opens a
+new conversation with recent context in the same folder, leaving work sessions
+alone. [Defaults and supported sessions](docs/config.md#google-antigravity)
 
 ## Everyday use
 

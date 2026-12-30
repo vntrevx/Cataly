@@ -421,6 +421,15 @@ pub(crate) fn question_tail(path: &Path, cap: u64) -> Result<Vec<u8>> {
         .ok_or(TranscriptError::Verification(
             VerificationCheck::FileNameIdentity,
         ))?;
+    let (mut file, len) = open_tail(path, session)?;
+    let start = len.saturating_sub(cap);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = vec![0; usize::try_from(len - start).map_err(|_| TranscriptError::TooLarge)?];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn open_tail(path: &Path, session: &str) -> Result<(File, u64)> {
     #[cfg(unix)]
     if real(path)? != path {
         return Err(TranscriptError::Verification(
@@ -446,12 +455,7 @@ pub(crate) fn question_tail(path: &Path, cap: u64) -> Result<Vec<u8>> {
             VerificationCheck::HeaderIdentity,
         ));
     }
-    let start = info.len().saturating_sub(cap);
-    file.seek(SeekFrom::Start(start))?;
-    let mut bytes =
-        vec![0; usize::try_from(info.len() - start).map_err(|_| TranscriptError::TooLarge)?];
-    file.read_exact(&mut bytes)?;
-    Ok(bytes)
+    Ok((file, info.len()))
 }
 
 /// Opens read-only without following a final symlink and without blocking on a FIFO.
@@ -2273,6 +2277,32 @@ fn recent_tail(file: File, len: u64, started: Instant) -> Result<Vec<Said>> {
         return Err(tail_timeout());
     }
     Ok(found.entries)
+}
+
+/// A user entry can be an entire Cataly batch, not necessarily an owner's words.
+pub(crate) enum Dialogue {
+    Input(String),
+    Answer(String),
+}
+
+/// Newest first, from the same bounded journal tail for OMP and Antigravity.
+pub(crate) fn recent_dialogue(path: &Path, session: &str) -> Result<Vec<Dialogue>> {
+    let started = Instant::now();
+    let (file, len) = open_tail(path, session)?;
+    Ok(recent_tail(file, len, started)?
+        .into_iter()
+        .rev()
+        .filter_map(|entry| {
+            if entry.user && !entry.tool_call {
+                Some(Dialogue::Input(entry.text))
+            } else if final_message(&entry) {
+                Some(Dialogue::Answer(entry.text))
+            } else {
+                None
+            }
+        })
+        .take(12)
+        .collect())
 }
 
 /// Last meaningful journal entry before a local resume. Non-message entries cannot be

@@ -43,7 +43,11 @@ export function ctxOf(pi: ReturnType<typeof fakePi>, kind = "main") {
 		agent: { kind, id: "a1" },
 		cwd: "/work",
 		mode: "rpc",
-		sessionManager: { getSessionId: () => "s1", getSessionFile: () => "/s/s1.jsonl", getBranch: () => pi.entries },
+		sessionManager: {
+			getSessionId: () => "s1", getSessionFile: () => "/s/s1.jsonl", getBranch: () => pi.entries,
+			saved: [] as typeof pi.entries,
+			async ensureOnDisk() { this.saved = [...pi.entries]; },
+		},
 		ui: { notify() {}, setStatus() {} },
 		isIdle: () => true,
 		setInterval: () => 0,

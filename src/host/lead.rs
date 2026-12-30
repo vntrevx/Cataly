@@ -20,6 +20,9 @@ pub(crate) mod notice;
 pub(crate) mod ownership;
 mod rollover;
 mod sleep;
+mod switch;
+
+pub(crate) use switch::recover_config;
 
 use std::collections::BTreeMap;
 #[cfg(unix)]
@@ -1071,20 +1074,24 @@ impl<R: Runtime> Lead<R> {
         lease
     }
 
-    /// Why a start must wait now, if it must (HOST req. 89; DESIGN 3.4): the session cap is the
-    /// one limit, as for lanes.
-    fn admission(&self, config: &Config) -> Result<PathBuf, String> {
-        let exe = if config
+    fn executable(&self, config: &Config) -> Result<PathBuf, String> {
+        if config
             .lead
             .as_ref()
             .is_some_and(|s| super::agy::is_model(&s.model))
         {
-            super::agy::program()?
+            super::agy::program()
         } else {
             let omp = self.env.omp.session_path(&config.omp.path)?;
             (self.env.bridge_link)()?;
-            omp
-        };
+            Ok(omp)
+        }
+    }
+
+    /// Why a start must wait now, if it must (HOST req. 89; DESIGN 3.4): the session cap is the
+    /// one limit, as for lanes.
+    fn admission(&self, config: &Config) -> Result<PathBuf, String> {
+        let exe = self.executable(config)?;
         let live = usize::from(self.current().is_some_and(|s| s.alive()));
         if live >= usize::try_from(config.sessions.cap).unwrap_or(usize::MAX) {
             return Err(format!(
@@ -1167,6 +1174,22 @@ impl<R: Runtime> Lead<R> {
         Box::pin(self.launch(fresh, true, None)).await
     }
 
+    /// If the last process hasn't finished exiting, retry only the scheduled conversation.
+    async fn admit_launch(
+        &self,
+        config: &Config,
+        again: Option<(&str, &Path)>,
+    ) -> Result<PathBuf, String> {
+        self.finish_retirement()
+            .await
+            .and_then(|()| self.admission(config))
+            .inspect_err(|why| {
+                if let Some((id, file)) = again {
+                    self.defer_resume((id.into(), file.into()), why);
+                }
+            })
+    }
+
     /// Under the start lock; `again` is the session an already scheduled restart resumes. `owner`
     /// is the owner's own `chat start`, which confirms an ambiguous anchor (see [`Self::target`]).
     async fn launch(
@@ -1187,11 +1210,7 @@ impl<R: Runtime> Lead<R> {
         let Some(settings) = config.lead.clone() else {
             return Err("no [lead] section in the config".into());
         };
-        let exe = self.admission(&config).inspect_err(|why| {
-            if let Some((id, file)) = again {
-                self.defer_resume((id.into(), file.into()), why);
-            }
-        })?;
+        let exe = self.admit_launch(&config, again).await?;
         let Chosen {
             target,
             expected,
@@ -1223,7 +1242,11 @@ impl<R: Runtime> Lead<R> {
         let handle = super::random_hex(8);
         let runtime = (self.env.make)(&config, &exe, kind);
         let spec = lead_spec(handle.clone(), &settings, cwd, target, expected, quota);
-        self.record_attempt(&spec, runtime.kind()).await?;
+        self.env
+            .store
+            .host(HostWrite::Record(Self::starting_row(&spec, runtime.kind())))
+            .await
+            .map_err(|e| e.to_string())?;
         self.set_phase(Phase::Starting, None);
         self.attempt().started_ms = Some(now_ms());
         let retry = match (&spec.target, &spec.expected_id) {
@@ -1269,9 +1292,9 @@ impl<R: Runtime> Lead<R> {
         }
     }
 
-    async fn record_attempt(&self, spec: &StartSpec, runtime: &str) -> Result<(), String> {
+    fn starting_row(spec: &StartSpec, runtime: &str) -> SessionRow {
         let now = now_ms();
-        let row = SessionRow {
+        SessionRow {
             handle: spec.handle.clone(),
             role: "lead".into(),
             runtime: runtime.into(),
@@ -1299,13 +1322,7 @@ impl<R: Runtime> Lead<R> {
             stop_detail: None,
             stop_ms: None,
             fault: None,
-        };
-        self.env
-            .store
-            .host(HostWrite::Record(row))
-            .await
-            .map(|_| ())
-            .map_err(|e| e.to_string())
+        }
     }
 
     /// Only the owner can re-verify an ambiguous anchor. A scheduled retry cannot change targets.
@@ -1436,6 +1453,23 @@ impl<R: Runtime> Lead<R> {
         }
     }
 
+    fn binding(
+        handle: String,
+        started: &super::Started,
+        how: LeadStart,
+    ) -> Result<SessionUpdate, String> {
+        let canonical = binding_file(Path::new(&started.file), how)?;
+        Ok(SessionUpdate {
+            handle,
+            state: Some("live".into()),
+            session_id: Some(started.session_id.clone()),
+            session_file: Some(canonical.display().to_string()),
+            pid: started.pid.map(i64::from),
+            fault: started.held.clone(),
+            stop: None,
+        })
+    }
+
     /// A start bound its identity: record it, follow its events, leave the resume note.
     async fn bound(
         self: &Arc<Self>,
@@ -1450,16 +1484,7 @@ impl<R: Runtime> Lead<R> {
             Err(error) => return Err(self.not_started(handle, &error, None).await),
         };
         let committed = async {
-            let canonical = binding_file(Path::new(&started.file), how)?;
-            let update = SessionUpdate {
-                handle: handle.clone(),
-                state: Some("live".into()),
-                session_id: Some(started.session_id.clone()),
-                session_file: Some(canonical.display().to_string()),
-                pid: started.pid.map(i64::from),
-                fault: started.held.clone(),
-                stop: None,
-            };
+            let update = Self::binding(handle.clone(), started, how)?;
             self.env
                 .store
                 .host(if started.held.is_some() {
@@ -1497,8 +1522,35 @@ impl<R: Runtime> Lead<R> {
             return Err(reason);
         }
         self.fenced_startup_recorded(started.held.as_deref()).await;
+        self.install(handle, &session, started, how, events);
+        if let Some(note) = note {
+            let _ = self
+                .mailbox
+                .admit(&Message {
+                    sender: HUB_SENDER.into(),
+                    text: format!("[resume note] {note}. Check the last turns before going on."),
+                    urgent: false,
+                    owner: false,
+                    identity: Some(format!("resume-note:{}", started.session_id)),
+                    request_id: None,
+                })
+                .await;
+        }
+        self.wake.notify_one();
+        Ok(())
+    }
+
+    /// Publish only a committed binding, with its event subscription already attached.
+    fn install(
+        self: &Arc<Self>,
+        handle: String,
+        session: &Arc<R::Session>,
+        started: &super::Started,
+        how: LeadStart,
+        events: broadcast::Receiver<(u64, SessionEvent)>,
+    ) {
         let _ = self.came.set(how);
-        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&session));
+        *self.current.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(session));
         self.closing.store(false, Ordering::Release);
         self.set_phase(Phase::Live, started.held.clone());
         self.touch();
@@ -1522,22 +1574,7 @@ impl<R: Runtime> Lead<R> {
                     },
                 ),
         );
-        self.tell_model(started.held.as_deref(), &*session);
-        if let Some(note) = note {
-            let _ = self
-                .mailbox
-                .admit(&Message {
-                    sender: HUB_SENDER.into(),
-                    text: format!("[resume note] {note}. Check the last turns before going on."),
-                    urgent: false,
-                    owner: false,
-                    identity: Some(format!("resume-note:{}", started.session_id)),
-                    request_id: None,
-                })
-                .await;
-        }
-        self.wake.notify_one();
-        Ok(())
+        self.tell_model(started.held.as_deref(), session);
     }
 
     /// What the owner hears about the model at a bind. A held (terminal) session: an unverified
@@ -2044,13 +2081,7 @@ impl<R: Runtime> Lead<R> {
         {
             return;
         }
-        self.update(SessionUpdate {
-            handle: handle.to_string(),
-            state: Some("stopped".into()),
-            stop: Some((record.how.clone(), record.detail.clone())),
-            ..SessionUpdate::default()
-        })
-        .await;
+        self.record_stop(handle.to_string(), record).await;
         self.set_phase(Phase::Stopped, Some(format!("stopped: {}", record.how)));
         if record.how == "exited" {
             if !record.cleanup.confirmed() {
@@ -2637,6 +2668,10 @@ impl<R: Runtime> Lead<R> {
     }
 
     pub(crate) async fn set_model(&self, selector: &str) -> Result<String, String> {
+        let _start = self
+            .starting
+            .try_lock()
+            .map_err(|_| super::CHANGE_IN_FLIGHT)?;
         self.live()?.set_model(selector).await.map(|r| r.model())
     }
 
@@ -2741,7 +2776,13 @@ impl<R: Runtime> Lead<R> {
                 return Err(e);
             }
         };
-        // Written before the answer, so an immediate start sees the stop record.
+        self.record_stop(handle, &record).await;
+        self.set_phase(Phase::Stopped, Some(format!("stopped: {}", record.how)));
+        Ok(record)
+    }
+
+    // Written before the answer, so an immediate start sees the stop record.
+    async fn record_stop(&self, handle: String, record: &super::StopRecord) {
         self.update(SessionUpdate {
             handle,
             state: Some("stopped".into()),
@@ -2749,8 +2790,6 @@ impl<R: Runtime> Lead<R> {
             ..SessionUpdate::default()
         })
         .await;
-        self.set_phase(Phase::Stopped, Some(format!("stopped: {}", record.how)));
-        Ok(record)
     }
 
     /// Hub shutdown: a clean close so the next start resumes the same session.
@@ -2772,13 +2811,7 @@ impl<R: Runtime> Lead<R> {
         };
         match tokio::time::timeout(STOP_BUDGET, close).await {
             Ok(Ok(record)) => {
-                self.update(SessionUpdate {
-                    handle,
-                    state: Some("stopped".into()),
-                    stop: Some((record.how.clone(), record.detail.clone())),
-                    ..SessionUpdate::default()
-                })
-                .await;
+                self.record_stop(handle, &record).await;
             }
             Ok(Err(e)) => log::warn("lead not closed at shutdown", &[("error", &e)]),
             Err(_) => log::warn("lead close timed out at shutdown", &[]),

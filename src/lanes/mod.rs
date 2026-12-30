@@ -150,6 +150,20 @@ impl Category {
     }
 }
 
+/// Resolve the category outside the store; consult the live policy at cutover.
+#[derive(Clone, Debug)]
+pub(crate) struct ReplyThreads {
+    config: watch::Receiver<Arc<Config>>,
+    category: Option<Snowflake>,
+}
+
+impl ReplyThreads {
+    pub(crate) fn permits(&self, claimed: bool) -> bool {
+        let cfg = self.config.borrow();
+        cfg.discord.follow_threads && (!claimed || cfg.lead_takes_lane_threads(self.category))
+    }
+}
+
 /// What lanes need from the relay for their threads (DISC-OUT-11 to 13, EVR-14).
 pub(crate) trait Threads: Send + Sync {
     /// Posts `text` once (the seed makes the nonce) into a thread, with `files` attached to its
@@ -2681,6 +2695,16 @@ impl<R: Runtime> Lanes<R> {
         self.cfg().lead_takes_lane_threads(category.id())
     }
 
+    pub(crate) async fn reply_threads(&self, room: &str) -> Option<ReplyThreads> {
+        if !self.cfg().discord.follow_threads {
+            return None;
+        }
+        Some(ReplyThreads {
+            config: self.env.config.clone(),
+            category: self.thread_category(Some(room)).await.id(),
+        })
+    }
+
     /// Only report a conflict when the current thread policy is known without Discord I/O.
     pub(crate) fn cached_cataly_takes(&self, room: &str) -> Option<bool> {
         let cfg = self.cfg();
@@ -2719,12 +2743,6 @@ impl<R: Runtime> Lanes<R> {
 
     /// Owner messages in a thread go to the one open lane that names it (DISC-IN req. 41-42).
     /// `None`: no lane owns it; `Some(Err)`: held (two lanes claim it).
-    pub(crate) async fn route(&self, relay: &str, room: &str) -> Option<Result<String, String>> {
-        self.owner(relay, room).await.ok().flatten()
-    }
-
-    /// [`Self::route`] with a failed read told apart (`Err`), for a caller that must not take a
-    /// read it could not make for "no lane owns it".
     pub(crate) async fn owner(
         &self,
         relay: &str,
@@ -2784,12 +2802,6 @@ impl<R: Runtime> Lanes<R> {
 
     /// Whether thread `room` of `relay`, started from the message `source` in `parent`, is a
     /// lane's: an open lane names it, or a lane being opened (or queued for its worker) created it.
-    /// The open journals the creation before it saves the lane record, which waits for the worktree
-    /// (on a worker, after a push) or for the worker, so the record alone would let the lead's answer
-    /// into the thread before the kickoff. Each read sees the store as it is then, and the open can
-    /// save the record between two of them, so they follow the open's own order: the journal, then
-    /// the record it names (none yet: being opened), then the open lanes, which hold a record saved
-    /// since.
     pub(crate) async fn claims_thread(
         &self,
         relay: &str,
@@ -2797,13 +2809,13 @@ impl<R: Runtime> Lanes<R> {
         parent: &str,
         source: &str,
     ) -> bool {
+        let thread = format!("{relay}:{room}");
         let origin = format!("{relay}:{parent}/{source}");
-        if let Ok(Some(journal)) = self.env.store.read(move |r| r.journal(&origin)).await
-            && matches!(self.row(&journal.lane).await, Ok(None))
-        {
-            return true;
-        }
-        self.route(relay, room).await.is_some()
+        self.env
+            .store
+            .read(move |r| r.claims_thread(&thread, &origin))
+            .await
+            .unwrap_or(false)
     }
 
     /// The thread a work session made from the message `source` in `parent` of `relay`, from its

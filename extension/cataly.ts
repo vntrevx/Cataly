@@ -278,13 +278,13 @@ export class Bridge {
 			if (!answer || this.wire !== wire || this.switchTo !== change) return this.retry();
 			this.switchTo = undefined;
 		}
-		const freshLane = !this.wired && answer.role === "lane" && !this.parent && mode === "rpc" && !hello.marker;
+		const fresh = !this.wired && !this.parent && mode === "rpc" && !hello.marker;
 		this.reportedCapabilities = undefined; this.apply(answer, change ? undefined : facts);
 		if (this.role === "none") return void (this.connecting = false);
 		if (!this.wired) this.wire_up();
-		// OMP normally delays creating the file until the first reply. The hub needs the user entry even without a reply.
-		if (freshLane) try { await this.ctx.sessionManager.ensureOnDisk(); }
-		catch { warn(this.ctx, "Cataly could not save the new work session before its first reply."); }
+		// The hub can resume a lead or work session before its first reply. OMP otherwise defers the file.
+		if (fresh) try { await this.ctx.sessionManager.ensureOnDisk(); }
+		catch { warn(this.ctx, `Cataly could not save the new ${this.role === "lead" ? "chat" : "work session"} before its first reply.`); }
 		if (!this.wire) return this.retry();
 		this.connecting = false; this.attempt = 0;
 		this.capabilities(); if (this.live === wire && revision === this.revision) this.status(answer.status as string | undefined);

@@ -277,8 +277,8 @@ pub(crate) const COMMANDS: [Spec; 45] = [
         args: &["model"],
         flags: &["--json"],
         values: &[],
-        summary: "change Cataly's model while idle (provider/id), with readback, or use a recovery \
-                  selector from cataly chat status",
+        summary: "change Cataly's idle model (provider/id) or use a recovery selector from chat \
+                  status. Switching OMP ↔ agy saves the choice and hands off to a new conversation",
     },
     Spec {
         path: &["chat", "accept-model"],

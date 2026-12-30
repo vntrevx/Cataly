@@ -5,6 +5,9 @@
 - Use Google Gemini for local headless chat or individual work sessions through
   the official Antigravity CLI. Sign in with `agy login` and choose a model from
   `agy models`. Existing OMP sessions and defaults stay on OMP.
+- Ask Cataly to switch the lead between OMP and Antigravity. It checks the new
+  engine before handing off recent work context to a new conversation. Existing
+  work sessions stay on their own models.
 
 ## 0.3.4 (2026-12-30)
 

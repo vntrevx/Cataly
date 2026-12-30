@@ -791,8 +791,8 @@ impl<T: Runtime> Core<T> {
 
     /// Takes the answers the lead gave with its tool and tells it each outcome (DISC-OUT req. 21).
     pub(super) async fn lead_answers(self: &Arc<Self>, shared: &super::intake::Shared) {
-        for a in shared.take_answers() {
-            let outcome = self.lead_answer(&a).await;
+        for mut a in shared.take_answers() {
+            let outcome = self.lead_answer(&mut a).await;
             // The lead stopped waiting (its call timed out): the outcome is only logged.
             if let Err(Err(why) | Ok(why)) = a.done.send(outcome) {
                 log::info(
@@ -809,7 +809,7 @@ impl<T: Runtime> Core<T> {
     /// `files` go as one more part after the text: the line naming them (EVR req. 68). With an
     /// `occurrence` (a timer's), the answer is a follow-up of its own: the same text under another
     /// occurrence posts again, under the same one it is a repeat.
-    async fn lead_answer(self: &Arc<Self>, answer: &LeadAnswer) -> Result<String, String> {
+    async fn lead_answer(self: &Arc<Self>, answer: &mut LeadAnswer) -> Result<String, String> {
         let (room, message) = (answer.room.as_str(), answer.message.as_str());
         let tag = tag(self.name, room, message);
         // A message in doubt may have reached the lead, which was told of it: it may answer.
@@ -821,10 +821,18 @@ impl<T: Runtime> Core<T> {
                     && matches!(h.state.as_str(), "handed" | "delivered" | "in_doubt")
             })
             .ok_or_else(|| format!("{tag} is not an owner message handed to Cataly"))?;
-        // Masked before it is split, stored or compared, as an automatic answer is.
-        let masked = match &answer.text {
-            AnswerText::Plain(text) | AnswerText::Guidance { text, .. } => secrets::mask(text),
+        // A reset or a work-thread claim can overtake a queued result. Check even
+        // cancellations in the intake round that holds the binding until posting ends.
+        if let AnswerText::Switch { route, .. } = &mut answer.text {
+            answer.to = Some(route.destination(&self.store, &self.lanes).await?);
+        }
+        let text = match &answer.text {
+            AnswerText::Plain(text)
+            | AnswerText::Guidance { text, .. }
+            | AnswerText::Switch { text, .. } => text,
         };
+        // Masked before it is split, stored or compared, as an automatic answer is.
+        let masked = secrets::mask(text);
         let text: &str = &masked;
         let (parts, files) = self.answer_parts(answer, text)?;
         // A preview explicitly pins even the source room. A thread opened meanwhile
@@ -3401,7 +3409,7 @@ impl<T: Runtime> Core<T> {
         answer
             .to
             .as_deref()
-            .filter(|_| self.name != "slack" || matches!(answer.text, AnswerText::Guidance { .. }))
+            .filter(|_| self.name != "slack" || !matches!(answer.text, AnswerText::Plain(_)))
     }
 
     /// A replacement final settles with its last confirmation, including on a later retry.

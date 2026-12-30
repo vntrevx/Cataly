@@ -6,9 +6,9 @@
 //! A non-owner's message, a quote, a forward or an attachment alone is not the owner's word.
 //!
 //! The ops ([`OPS`]) use the same owner action as the other control surfaces, so there is no
-//! second implementation. An op that ends the hub or the lead (an update, a restart) waits for the
+//! second implementation. An op that ends the hub or replaces the lead waits for the
 //! lead's reply to that message to be posted and the lead to be idle, so nothing is left in doubt;
-//! only one hub-ending op waits at a time. A restart runs once per owner message, a reset once
+//! only one such op waits at a time. A restart runs once per owner message, a reset once
 //! per named account in that message.
 
 use std::sync::{Arc, Mutex, PoisonError};
@@ -520,6 +520,11 @@ pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<Strin
     }
     let word = match word(&hub.store, input).await {
         Err(_) if op.starts_with("category.") => return Err(CITE.into()),
+        Err(why) if op == "model.set" => {
+            return Err(format!(
+                "model.set needs an authenticated owner request with a reply route: {why}"
+            ));
+        }
         other => other?,
     };
     let done = match op {
@@ -542,7 +547,7 @@ pub(crate) async fn act(hub: &Arc<Hub>, op: &str, input: &Value) -> Result<Strin
             call(hub, verb, json!({ "name": name, "ack": true })).await?
         }
         "voice.restart" => call(hub, method::VOICE_RESTART, json!({})).await?,
-        "model.set" => model(hub, input).await?,
+        "model.set" => Box::pin(model(hub, &word, input)).await?,
         "category.set" | "category.clear" => {
             let name = p::NAME.need(input, 100, true)?;
             let (model, fields) = if op == "category.set" {
@@ -735,10 +740,21 @@ async fn arm_follow_up(hub: &Hub, word: &Word, prompt: String) -> Result<(), Str
     }
 }
 
+/// A switch replaces the lead itself. It and `chat.restart` share the existing one-use
+/// restart identity, and neither can race another pending stop.
+async fn claim_lead_restart(hub: &Hub, word: &Word, action: &str) -> Result<(), String> {
+    hub.ending
+        .take(format!("{action} (asked in {})", word.tag()), false)?;
+    if let Err(why) = once(&hub.store, word, "lead.restart").await {
+        hub.ending.clear();
+        return Err(why);
+    }
+    Ok(())
+}
+
 /// `chat.restart`: once the reply is posted and Cataly is idle, `chat stop` then `chat start`.
 async fn lead_restart(hub: &Arc<Hub>, word: Word) -> Result<String, String> {
-    // Keep the same spend identity across upgrades and rollbacks.
-    once(&hub.store, &word, "lead.restart").await?;
+    claim_lead_restart(hub, &word, "a chat restart").await?;
     let said = format!(
         "Cataly restart accepted on the owner's message {}. End this turn now: once your reply is \
          posted, your session stops and starts again on its own file; the owner is told how it went.",
@@ -756,6 +772,7 @@ async fn lead_restart(hub: &Arc<Hub>, word: Word) -> Result<String, String> {
         } else {
             Restart::NoReply
         };
+        hub.ending.clear();
         let done = ended.words(hub.config().hub.language);
         record(&hub, "chat.restart", &word, &done, true).await;
     });
@@ -831,11 +848,22 @@ async fn voice_reply(hub: &Hub, input: &Value) -> Result<String, String> {
     call(hub, method::VOICE_REPLY, params).await
 }
 
-/// `model.set`: write the lead's model as `cataly setup` does, then reload the config. A model
-/// missing from its engine's catalog is refused before the write: the next start could fail, and
-/// Cataly would then be unable to answer the owner who has to correct it.
-async fn model(hub: &Hub, input: &Value) -> Result<String, String> {
+/// Only same-engine selections can be saved for the next start of this conversation.
+async fn model(hub: &Arc<Hub>, word: &Word, input: &Value) -> Result<String, String> {
     let selector = p::MODEL.some(input)?;
+    let source = hub.lead.snapshot().ok_or("no current chat to change")?;
+    let switch = source.changes_engine(selector);
+    if switch
+        && (selector.len() > 256
+            || crate::lanes::record::model_error(selector).is_some()
+            || selector.contains("://")
+            || crate::sys::secrets::mask_all(selector) != selector)
+    {
+        return Err("model: give one exact provider/id with optional :effort".into());
+    }
+    // After a successful switch the very same selector is now a same-engine write.
+    // A replay must not save it again, even if the owner has since changed the default.
+    preflight(&hub.store, word, "lead.restart").await?;
     let ctx = hub.jobs.ctx();
     let omp = ctx.omp.session_path(&ctx.config().omp.path).ok();
     let models = crate::omp::usage::chat_models(omp.as_deref()).await;
@@ -850,6 +878,16 @@ async fn model(hub: &Hub, input: &Value) -> Result<String, String> {
              was changed. If the model is new, run `omp models refresh` and try again."
         ));
     }
+    if hub
+        .lead
+        .snapshot()
+        .is_none_or(|now| now.view != source.view)
+    {
+        return Err("the chat changed while checking the model; no selection was made".into());
+    }
+    if switch {
+        return queue_switch(hub, word, source, selector, input).await;
+    }
     crate::cli::setup::set_model(&hub.paths, selector)?;
     call(hub, method::CONFIG_RELOAD, json!({})).await?;
     Ok(
@@ -857,6 +895,111 @@ async fn model(hub: &Hub, input: &Value) -> Result<String, String> {
          (chat.restart)."
             .into(),
     )
+}
+
+async fn queue_switch(
+    hub: &Arc<Hub>,
+    word: &Word,
+    source: Arc<crate::host::Snapshot>,
+    selector: &str,
+    input: &Value,
+) -> Result<String, String> {
+    let note = p::NOTE
+        .raw(input)
+        .map(|_| p::NOTE.need(input, 1000, true).map(str::to_owned))
+        .transpose()?;
+    let tag = word.tag();
+    let follow_up = p::FOLLOW_UP
+        .raw(input)
+        .map(|_| {
+            let route = format!("Report via cataly answer to {tag}. ");
+            p::FOLLOW_UP
+                .need(input, 1000_usize.saturating_sub(route.len()), true)
+                .map(|text| format!("{route}{text}"))
+        })
+        .transpose()?;
+    let fields = 3 + usize::from(note.is_some()) + usize::from(follow_up.is_some());
+    if input.as_object().is_none_or(|args| args.len() != fields) {
+        return Err("model.set takes only model, message, note? and follow_up?".into());
+    }
+    let (original, sent) = original_word_at(&hub.store, &tag).await?;
+    let now = crate::sys::now_ms();
+    if original != *word || !(now - crate::store::relay::OWED_WINDOW_MS..=now).contains(&sent) {
+        return Err("switching engines needs a fresh original owner instruction".into());
+    }
+    let mut route = hub
+        .store
+        .read(move |r| {
+            r.switch_route(
+                &original.relay,
+                &original.room,
+                &original.message,
+                original.admitted_ms,
+            )
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("cite the pending owner request before acknowledging the switch")?;
+    claim_lead_restart(hub, word, "a chat engine switch").await?;
+    let said = format!(
+        "Switch to {selector} queued, not active yet. Acknowledge it in a separate final \
+         reply to {tag} in place and end this turn now. Do not call chat.restart. Cataly will \
+         report the verified result there after your reply posts and chat is idle."
+    );
+    let (hub, word, selector) = (Arc::clone(hub), word.clone(), selector.to_owned());
+    crate::sys::spawn_detached(async move {
+        let result_route = route.clone();
+        let result = async {
+            if !after_reply(&hub, &word).await || *hub.shutdown.borrow() {
+                return Err(no_reply(hub.config().hub.language).into());
+            }
+            route.destination(&hub.store, &hub.lanes).await?;
+            Box::pin(hub.lead.switch_engine(
+                &hub.jobs,
+                &source,
+                &selector,
+                note.as_deref(),
+                follow_up.as_deref(),
+                Some(route),
+            ))
+            .await
+        }
+        .await;
+        hub.ending.clear();
+        let language = hub.config().hub.language;
+        let done = match (result, language) {
+            (Ok(model), Language::Korean) => format!("채팅 모델을 {model}(으)로 전환했습니다."),
+            (Ok(model), Language::English) => format!("Chat switched to {model}."),
+            (Err(why), _) => {
+                format!(
+                    "{}{}",
+                    not_done(language),
+                    crate::sys::secrets::mask_all(&why)
+                )
+            }
+        };
+        record(&hub, "model.set", &word, &done, false).await;
+        let reply = crate::relay::intake::AnswerText::Switch {
+            text: done,
+            route: Box::new(result_route),
+        };
+        if let Err(why) = super::tool::answer_relay(&hub, &word.relay)
+            .answer(
+                &word.room,
+                &word.message,
+                reply,
+                None,
+                Vec::new(),
+                false,
+                None,
+                false,
+            )
+            .await
+        {
+            log::warn("chat switch result not confirmed", &[("error", &why)]);
+        }
+    });
+    Ok(said)
 }
 
 /// `worker.add`: `cataly worker add` as the owner runs it; its first run prints the line to run on
@@ -1149,7 +1292,7 @@ async fn child(argv: &[String], values: &[(&str, String)]) -> Result<String, Str
     }
 }
 
-/// The one waiting op that ends the hub.
+/// The one waiting op that ends the hub or replaces the lead.
 #[derive(Default)]
 pub(crate) struct Ending(Mutex<Option<Operation>>);
 

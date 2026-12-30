@@ -630,12 +630,20 @@ needed for `agy/` models.
 
 For one task, ask Cataly to open a new local work session with that selector.
 To use it for all new work, set `model` in `[work]`. To choose it for a new chat,
-use `cataly setup --model agy/gemini-4-neon:high`. OMP and Antigravity cannot
-resume each other's conversations. If you are changing engines for an existing
-chat, finish the current turn, stop chat, reload the configuration and run
-`cataly chat start --fresh` only when you want a **new conversation**. To keep your
-existing conversation, keep its engine. Within an idle Antigravity chat, use
-`cataly chat model agy/gemini-4-carbon:medium` if that choice is listed.
+use `cataly setup --model agy/gemini-4-neon:high`.
+
+To change an existing local, unpinned chat, ask in your messenger: “Switch the lead
+to Neon and finish the review.” To switch back, name the OMP model, for example
+“Switch the lead back to `openai-codex/gpt-6.2-sol`.” Cataly replies first, then
+checks the new engine when idle and reports the result in the same place. From
+the CLI, use `cataly chat model agy/gemini-4-neon:high` while idle.
+
+Changing engines saves the selection and opens a **new conversation** in the
+same folder. The engines cannot resume each other's transcripts. Cataly keeps
+the original and passes brief work context and recent dialogue, not the full
+history. A switch alone waits for your next message. Running work sessions do
+not move. If the new engine cannot start, the original chat stays active.
+Within one engine `cataly chat model` changes the live model without saving it.
 
 Antigravity uses the local `headless` runtime. SSH workers, Tern sessions,
 look-only work and OMP-specific workflows still use OMP. OMP-specific settings
@@ -1715,14 +1723,18 @@ also applies on restart. A bare model clears Cataly's saved thinking override. O
 for a new conversation and restores the recorded level when it resumes an existing one. Reopen
 Models if the process restarts or the selected conversation changes.
 
-Cataly's model changes three ways: Models changes it live and saves it to the configuration;
+Within one engine, Models changes Cataly's model live and saves it to the configuration;
 `cataly chat model` changes it only in the running session; the owner's `model.set` saves it
 only for the next start. `model.set` refuses a model missing from `omp models`, because Cataly
 could not start with it; for a new model, run `omp models refresh` first. When OMP's catalog
 cannot be read, the model is saved unchecked. Saved changes use the section that already
 configures Cataly.
 
-For a headless Cataly chat, Models and `cataly chat model` wait up to 15 seconds for a busy
+To [switch engines](#google-antigravity), ask in chat or use `cataly chat model`
+while idle. Both save the verified selection and hand off to a new conversation.
+A messenger request waits for Cataly's reply in the original room or its thread.
+
+For a headless chat staying on OMP, Models and `cataly chat model` wait up to 15 seconds for a busy
 session to become idle. You can still interrupt the turn or answer a dialog. If OMP still
 reports work at the final check, nothing is scheduled: retry once the work has finished.
 The private Models picker still requires an idle work session or terminal session.

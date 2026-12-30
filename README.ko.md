@@ -276,7 +276,10 @@ API 방식은 키로 과금되며 기본 한도는 하루 30분, 3달러입니�
 공식 [Antigravity CLI](https://antigravity.google/docs/cli)를 설치하고 `agy login`으로
 로그인하세요. `agy models`에 Neon이 보이면 기존 대화방에서 “이번 작업만 Neon으로 새 작업
 세션을 열어 줘. 모델은 `agy/gemini-4-neon:high`로 해 줘”라고 요청해 보세요.
-기존 대화는 그대로 유지됩니다. [기본 모델 설정과 지원 범위](docs/config.md#google-antigravity)
+이때 리드는 그대로입니다. 리드까지 바꾸려면 “리드를 네온으로 바꾸고 검토를 마저 해 줘”라고
+말하세요. “리드를 GPT로 돌려 줘”라고 하면 반대로 전환합니다. 엔진이 바뀌면 같은 폴더의
+새 대화에 최근 대화와 작업 요점만 넘기고, 이미 실행 중인 작업 세션은 그대로 둡니다.
+[기본 모델 설정과 지원 범위](docs/config.md#google-antigravity)
 
 ## 평소 사용
 

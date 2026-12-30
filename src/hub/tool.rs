@@ -50,7 +50,10 @@ const BEFORE_WORK_MODEL: &str = "Cataly operations. Set op and the named fields 
     superkit.enable (message), superkit.disable (message): fresh original owner request, \
     new or restarted sessions only. \
     voice.reply (voice, text, title?): voice request ID instead of message. \
-    model.set (model, message), category.set (name, model, message, all?), category.clear (name, message). \
+    model.set (model, message, note?, follow_up?): chat only. Same engine: next start. \
+    Changing engines: fresh original owner request, brief work note, follow_up only to continue \
+    requested unfinished work. Queued until your reply posts and you are idle; no chat.restart. \
+    category.set (name, model, message, all?), category.clear (name, message). \
     review.reserve (message), review.release (message), review.status (message): fresh Discord \
     instruction in the affected room. persona.set (message, name and/or text: verbatim whole \
     sentences or lines), avatar.set (message: one attached JPEG, PNG or GIF). guidance.apply \
@@ -463,6 +466,14 @@ fn looks_like_room(room: &str) -> bool {
         })
 }
 
+pub(super) fn answer_relay<'a>(hub: &'a Hub, relay: &str) -> &'a crate::relay::intake::Shared {
+    match relay {
+        "discord" => &hub.discord,
+        "telegram" => &hub.telegram,
+        _ => &hub.slack,
+    }
+}
+
 /// Posts the lead's answer to one owner message through its relay (DISC-OUT req. 21), with the
 /// files it names (EVR req. 67-68): files leave this machine only on the owner's word, so the
 /// message answered must be his own.
@@ -518,12 +529,7 @@ async fn answer(hub: &Hub, input: &Value, restart_result: bool) -> Result<String
         roots.extend(hub.lanes.open_dirs().await?);
         crate::lanes::attach::check_answer(&hub.store, &named, cwd.as_deref(), &roots).await?
     };
-    let shared = match relay {
-        "discord" => &hub.discord,
-        "telegram" => &hub.telegram,
-        _ => &hub.slack,
-    };
-    shared
+    answer_relay(hub, relay)
         .answer(
             room,
             message,

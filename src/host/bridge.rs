@@ -124,6 +124,11 @@ impl Inner {
             }
         }
     }
+
+    fn remove_query(&mut self, handle: &str) {
+        self.queries.remove(handle);
+        self.asked.retain(|_, query| query.handle != handle);
+    }
 }
 
 /// Launch tokens and accepted bridge connections of this hub run.
@@ -224,11 +229,15 @@ impl Links {
         (expected == key).then_some(*role)
     }
 
-    /// An ACP session owns one MCP grant across its short-lived tool connections.
+    /// Retiring a launch withdraws its token, reconnect key and any ACP tool grant.
     pub(crate) fn revoke_handle(&self, handle: &str, pid: Option<u32>) {
         let mut inner = self.lock();
         inner.tokens.retain(|_, issued| issued.handle != handle);
         inner.mcp.remove(handle);
+        if let Some(link) = inner.links.remove(handle) {
+            inner.capabilities.remove(&link.key);
+        }
+        inner.remove_query(handle);
         inner.unplace(handle, pid);
     }
 
@@ -314,8 +323,7 @@ impl Links {
             link.view.since_ms = Some(now_ms());
         }
         if inner.queries.get(handle).is_some_and(|q| q.key == key) {
-            inner.queries.remove(handle);
-            inner.asked.retain(|_, query| query.handle != handle);
+            inner.remove_query(handle);
         }
     }
 
@@ -332,8 +340,7 @@ impl Links {
             .get(handle)
             .is_some_and(|query| query.key == key)
         {
-            inner.queries.remove(handle);
-            inner.asked.retain(|_, query| query.handle != handle);
+            inner.remove_query(handle);
         }
     }
 

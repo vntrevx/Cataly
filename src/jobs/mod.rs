@@ -123,8 +123,8 @@ pub(crate) struct Ctx {
     commands_tx: mpsc::Sender<Command>,
     commands: AsyncMutex<mpsc::Receiver<Command>>,
     route_wake: Arc<Notify>,
-    /// Serializes category changes and panel configuration edits through reload.
-    config_edit: AsyncMutex<()>,
+    /// Serializes category and lead settings changes through reload.
+    pub(crate) config_edit: AsyncMutex<()>,
     people: OnceLock<ops::PeopleFn>,
     pub(crate) ops: ops::panel::Ops,
 }
