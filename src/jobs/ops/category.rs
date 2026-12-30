@@ -102,9 +102,8 @@ impl Jobs {
         let mut models = Vec::new();
         models.extend(config.lead.as_ref().map(|l| l.model.clone()));
         models.extend(config.lanes.model.iter().cloned());
-        if let Ok(omp) = self.ctx.omp.session_path(&config.omp.path) {
-            models.extend(crate::omp::usage::chat_models(&omp).await);
-        }
+        let omp = self.ctx.omp.session_path(&config.omp.path).ok();
+        models.extend(crate::omp::usage::chat_models(omp.as_deref()).await);
         let mut seen = HashSet::new();
         models.retain(|m| crate::lanes::record::model_error(m).is_none() && seen.insert(m.clone()));
         models

@@ -271,6 +271,13 @@ Codex를 선택하면 자동 입장 여부도 묻습니다. 자동 입장을 켜
 실행하세요. `/voice stop`은 현재 통화를 끕니다. 음성 작업 지시는 `/voice start work`로 따로 시작합니다.
 API 방식은 키로 과금되며 기본 한도는 하루 30분, 3달러입니다. 글로만 대화할 때는 음성 키가 필요 없습니다.
 
+### Google Gemini 사용하기
+
+공식 [Antigravity CLI](https://antigravity.google/docs/cli)를 설치하고 `agy login`으로
+로그인하세요. `agy models`에 Neon이 보이면 기존 대화방에서 “이번 작업만 Neon으로 새 작업
+세션을 열어 줘. 모델은 `agy/gemini-4-neon:high`로 해 줘”라고 요청해 보세요.
+기존 대화는 그대로 유지됩니다. [기본 모델 설정과 지원 범위](docs/config.md#google-antigravity)
+
 ## 평소 사용
 
 | 명령 | 하는 일 |

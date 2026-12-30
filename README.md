@@ -285,6 +285,13 @@ channel, choose automatic joining or run `cataly setup --voice on --voice-provid
 Calls use subscription quota. Use `/voice stop` to end the call, then `/voice start work`
 if you want to delegate spoken instructions.
 
+### Use Google Gemini
+
+Install the official [Antigravity CLI](https://antigravity.google/docs/cli) and run
+`agy login`. If `agy models` lists Neon, ask in your current chat: “Open a new work
+session for this task using `agy/gemini-4-neon:high`.” Your current chat stays on
+its existing model. [Defaults and supported sessions](docs/config.md#google-antigravity)
+
 ## Everyday use
 
 | Command | What it does |

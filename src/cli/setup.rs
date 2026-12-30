@@ -247,22 +247,28 @@ impl Terminal {
         }
     }
 
-    /// Offer only providers this OMP profile actually lists. Never read or copy credentials.
+    /// Without OMP there are no browser logins. Otherwise the Setup version selects
+    /// the original ChatGPT-only login menu or the newer two-account menu.
     fn choose_chat(
         &self,
         mut models: Vec<String>,
         saved: Option<&str>,
         default: Option<&str>,
-        accounts: bool,
+        logins: impl Into<Option<bool>>,
         mut login: impl FnMut(ChatAccount) -> Result<Vec<String>, Failure>,
     ) -> Result<ChatChoice, Failure> {
         let cancelled = || Failure::Refused("Chat setup cancelled.".into());
         let belongs =
             |model: &str, provider: &str| model.split_once('/').is_some_and(|(p, _)| p == provider);
+        let logins = logins.into();
+        let accounts = logins.unwrap_or(false);
         let mut signed_in = None;
         loop {
-            let (title, selected, choices) =
+            let (title, selected, mut choices) =
                 chat_choices(&models, saved, default, accounts, signed_in);
+            if logins.is_none() {
+                choices.retain(|c| !matches!(c.0, Label::Login | Label::LoginClaude));
+            }
             let answer = self
                 .menu(title, selected, &choices, "Chat account:")
                 .ok_or_else(cancelled)?;
@@ -274,7 +280,11 @@ impl Terminal {
                 Label::KeepChat(model) => return Ok(ChatChoice::Other(model)),
                 Label::DefaultChat(model) => return Ok(ChatChoice::listed(model)),
                 Label::PanelOnly => return Ok(ChatChoice::Other(String::new())),
-                Label::Manual => return self.choose_model(&[]).map(ChatChoice::Other),
+                Label::Manual => {
+                    let model = self.choose_model(&[])?;
+                    check_agy_model(&models, &model)?;
+                    return Ok(ChatChoice::Other(model));
+                }
                 Label::Provider(provider) => {
                     models.retain(|id| belongs(id, &provider));
                     break;
@@ -300,7 +310,7 @@ impl Terminal {
         let selected = self.choose_model(&models)?;
         if !models.contains(&selected) {
             return Err(Failure::Refused(
-                "Choose a model from the selected OMP account.".into(),
+                "Choose a model from the selected account.".into(),
             ));
         }
         Ok(ChatChoice::listed(selected))
@@ -848,6 +858,11 @@ pub(super) fn run_setup(
             config::describe(&e)
         ))
     })?;
+    if let Some(model) = p.value("--model").map(str::trim)
+        && crate::host::agy::is_model(model)
+    {
+        check_agy_model(&block_on(crate::omp::usage::chat_models(None)), model)?;
+    }
     // Resolve desktop prerequisites before asking the owner for Discord credentials.
     let mut items = Vec::new();
     let text = if wizard {
@@ -1107,33 +1122,48 @@ fn discord_channels(planned: &Config, d: &Discord) -> Item {
     )
 }
 
+fn check_agy_model(models: &[String], model: &str) -> Result<(), Failure> {
+    if crate::host::agy::is_model(model) && crate::omp::usage::unlisted(models, model) {
+        return Err(Failure::Usage(format!(
+            "--model: Antigravity does not list {model}; check `agy models`."
+        )));
+    }
+    Ok(())
+}
+
 /// Read the catalog once. Only an explicit sign-in refreshes it.
 fn chat_model(
-    path: &Path,
+    path: Option<&Path>,
     saved: Option<&str>,
     wizard: Option<&Terminal>,
 ) -> Result<Option<ChatChoice>, Failure> {
     let models = block_on(crate::omp::usage::chat_models(path));
+    if path.is_none() && models.is_empty() {
+        return Ok(None);
+    }
     let default = if saved.is_some() {
         None
     } else if recommended_index(&models).is_some() {
         Some(ChatChoice::Recommended)
     } else {
-        block_on(crate::omp::usage::default_model(path)).map(ChatChoice::Other)
+        path.and_then(|omp| block_on(crate::omp::usage::default_model(omp)))
+            .map(ChatChoice::Other)
     };
     let Some(input) = wizard else {
         return Ok(default);
     };
     let offered = default.as_ref().map(ChatChoice::model);
-    let accounts = cfg!(windows) && std::env::var("CATALY_SETUP_CHAT_LOGIN").as_deref() == Ok("2");
+    let accounts = path
+        .map(|_| cfg!(windows) && std::env::var("CATALY_SETUP_CHAT_LOGIN").as_deref() == Ok("2"));
     let choice = input.choose_chat(models, saved, offered, accounts, |account| {
         #[cfg(windows)]
-        return super::windows_onboarding::login_chat(input, path, account);
+        if let Some(omp) = path {
+            return super::windows_onboarding::login_chat(input, omp, account);
+        }
         #[cfg(not(windows))]
         let _ = account;
-        #[cfg(not(windows))]
         Err(Failure::Refused(
-            "Browser sign-in needs Windows Setup.".into(),
+            "Browser sign-in needs OMP in Windows Setup.".into(),
         ))
     })?;
     Ok(Some(choice))
@@ -1161,17 +1191,12 @@ fn lead(
                 items.push(Item::new("omp", format!("OMP: {path}"), true));
             }
         } else {
-            items.push(Item::new(
-                "omp",
-                "OMP setup skipped. This does not turn on chat.",
-                false,
-            ));
+            items.push(Item::new("omp", "OMP setup skipped.", false));
         }
     }
     let saved = planned.lead.as_ref().map(|lead| lead.model.as_str());
-    if let Some(path) = omp.as_deref()
-        && (wizard.is_some() || saved.is_none())
-        && let Some(choice) = chat_model(path, saved, wizard)?
+    if (wizard.is_some() || saved.is_none())
+        && let Some(choice) = chat_model(omp.as_deref(), saved, wizard)?
         && !choice.model().is_empty()
         && Some(choice.model()) != saved
     {

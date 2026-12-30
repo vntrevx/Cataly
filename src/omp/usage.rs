@@ -920,22 +920,73 @@ pub(crate) async fn default_model(omp: &Path) -> Option<String> {
     parse_default_model(&bytes)
 }
 
-/// OMP's available chat models, in catalog order. A typed selector is still allowed
+/// Chat models in catalog order. A typed selector is still allowed
 /// when the catalog is unavailable or the owner has not signed in yet.
-pub(crate) async fn chat_models(omp: &Path) -> Vec<String> {
-    let Ok(bytes) = read_command(omp, &["models", "--json"], CONFIG_TIMEOUT).await else {
-        return Vec::new();
+pub(crate) async fn chat_models(omp: Option<&Path>) -> Vec<String> {
+    let Some(omp) = omp else {
+        return agy_models().await;
     };
-    parse_chat_models(&bytes)
+    let (omp, agy) = tokio::join!(
+        read_command(omp, &["models", "--json"], CONFIG_TIMEOUT),
+        agy_models(),
+    );
+    let mut models = omp
+        .as_deref()
+        .map_or_else(|_| Vec::new(), parse_chat_models);
+    models.extend(agy);
+    models
 }
 
-/// Whether OMP's catalog is readable and lacks `selector`. A literal ID wins over an effort
-/// suffix. An empty catalog proves nothing, so the selector is still allowed.
+async fn agy_models() -> Vec<String> {
+    let Some(cli) = crate::host::agy::executable() else {
+        return Vec::new();
+    };
+    if read_command(&cli, &["login", "--status"], CONFIG_TIMEOUT)
+        .await
+        .is_err()
+    {
+        return Vec::new();
+    }
+    agy_variants(&cli).await
+}
+
+/// CLI IDs combine the model and effort with a dash. Use Cataly's `:effort`
+/// syntax so ACP can verify and set both options separately. Other suffixes
+/// (e.g. the Neon orchestrator) are part of the literal model ID.
+pub(crate) async fn agy_variants(cli: &Path) -> Vec<String> {
+    let Ok(bytes) = read_command(cli, &["models"], CONFIG_TIMEOUT).await else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .filter(|id| id.starts_with("gemini-"))
+        .map(|id| match id.rsplit_once('-') {
+            Some((model, level)) if crate::config::session::THINKING.contains(&level) => {
+                format!("agy/{model}:{level}")
+            }
+            _ => format!("agy/{id}"),
+        })
+        .collect()
+}
+
+/// An absent engine catalog proves nothing. AGY lists the available efforts,
+/// but the bare model also works and leaves its native effort unchanged.
 pub(crate) fn unlisted(models: &[String], selector: &str) -> bool {
+    use crate::config::session::thinking_suffix;
+    use crate::host::agy::is_model;
+
     let listed = |name: &str| models.iter().any(|m| m == name);
-    !models.is_empty()
-        && !listed(selector)
-        && !crate::config::session::thinking_suffix(selector).is_some_and(|(base, _)| listed(base))
+    let agy = is_model(selector);
+    if listed(selector) || !models.iter().any(|m| is_model(m) == agy) {
+        return false;
+    }
+    if agy {
+        return !models
+            .iter()
+            .any(|m| thinking_suffix(m).is_some_and(|(base, _)| base == selector));
+    }
+    !thinking_suffix(selector).is_some_and(|(base, _)| listed(base))
 }
 
 fn parse_chat_models(bytes: &[u8]) -> Vec<String> {

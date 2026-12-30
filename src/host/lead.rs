@@ -1001,7 +1001,7 @@ impl<R: Runtime> Lead<R> {
         for row in rows {
             let update = match &row.session_id {
                 None => interrupted_startup(&self.env.state_dir, &row.handle).await,
-                Some(id) => match self.lease(id).await {
+                Some(id) => match self.lease(&row, id).await {
                     Lease::Free => SessionUpdate {
                         state: Some("lost".into()),
                         stop: Some(("lost".into(), Some("the hub stopped while it ran".into()))),
@@ -1040,7 +1040,15 @@ impl<R: Runtime> Lead<R> {
         }
     }
 
-    async fn lease(&self, id: &str) -> Lease {
+    async fn lease(&self, row: &SessionRow, id: &str) -> Lease {
+        // OMP cannot attest to an ACP conversation. Its local owner is the AGY
+        // process recorded against this exact launch, not an OMP session lease.
+        if super::agy::is_model(&row.model) {
+            return match ownership::reconcile(&self.env.state_dir, &row.handle).await {
+                Ok(cleanup) if cleanup.confirmed() => Lease::Free,
+                _ => Lease::Unknown,
+            };
+        }
         let Some(path) = self.env.omp.path() else {
             return Lease::Unknown;
         };
@@ -1066,8 +1074,17 @@ impl<R: Runtime> Lead<R> {
     /// Why a start must wait now, if it must (HOST req. 89; DESIGN 3.4): the session cap is the
     /// one limit, as for lanes.
     fn admission(&self, config: &Config) -> Result<PathBuf, String> {
-        let exe = self.env.omp.session_path(&config.omp.path)?;
-        (self.env.bridge_link)()?;
+        let exe = if config
+            .lead
+            .as_ref()
+            .is_some_and(|s| super::agy::is_model(&s.model))
+        {
+            super::agy::program()?
+        } else {
+            let omp = self.env.omp.session_path(&config.omp.path)?;
+            (self.env.bridge_link)()?;
+            omp
+        };
         let live = usize::from(self.current().is_some_and(|s| s.alive()));
         if live >= usize::try_from(config.sessions.cap).unwrap_or(usize::MAX) {
             return Err(format!(
@@ -1183,7 +1200,9 @@ impl<R: Runtime> Lead<R> {
             how,
             runtime,
         } = self.target(&settings, fresh, owner, again).await?;
-        self.overlay(&config)?;
+        if !super::agy::is_model(&settings.model) {
+            self.overlay(&config)?;
+        }
         if let Some(id) = &expected {
             self.recovery()
                 .admit(id, self.startup_cancel.subscribe())
@@ -1338,9 +1357,12 @@ impl<R: Runtime> Lead<R> {
         let last = self
             .resume_source(selected, fresh, owner, again)
             .inspect_err(|failure| self.set_hold(failure.clone()))?;
-        let lease = match last.as_ref().and_then(|r| r.session_id.as_deref()) {
-            Some(id) => self.lease(id).await,
-            None => Lease::Unknown,
+        let lease = if let Some(row) = &last
+            && let Some(id) = row.session_id.as_deref()
+        {
+            self.lease(row, id).await
+        } else {
+            Lease::Unknown
         };
         let dir = lead_transcripts(&self.env.state_dir)?;
         match plan(last.as_ref(), settings.session_id.as_deref(), fresh, lease) {

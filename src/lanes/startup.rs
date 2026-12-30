@@ -40,19 +40,24 @@ fn record_binding(
     ownership: &Ownership,
     session: &impl crate::host::Control,
 ) -> Option<String> {
-    // Fresh starts pass the entire selector to OMP. Only split off an effort for
-    // restart when OMP verified the shorter ID. Never reinterpret an existing pin.
+    // Fresh starts pass the entire selector to the engine. Only split off an effort
+    // after it verified the shorter ID. Never reinterpret an existing pin.
     if ownership.identity().is_none()
         && rec.thinking.is_none()
-        && let Some((base, level)) = thinking_suffix(&rec.model)
+        && let Some((base, level)) = (if rec.local_agy() {
+            rec.agy_suffix(&session.snapshot())
+        } else {
+            thinking_suffix(&rec.model)
+        })
         && let Some(model) = started.model.as_deref()
         && (same_model(base, model)
             || (base.contains('@') && session.snapshot().routed_model().as_deref() == Some(base)))
         && started.held.is_none()
         && session.model_check().is_none()
     {
+        let base_len = base.len();
         rec.thinking = Some(level.to_owned());
-        rec.model.truncate(base.len());
+        rec.model.truncate(base_len);
     }
     if rec.session_id.as_ref() != Some(&started.session_id) {
         rec.clear_model_choices();

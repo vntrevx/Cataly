@@ -12,7 +12,7 @@ use super::toml_string;
 /// What a model edit does to `[cataly] thinking`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Thinking<'a> {
-    /// Leaves it as it is (setup and `model.set` change only the model).
+    /// Keeps a compatible pin when setup or `model.set` edits the model.
     Keep,
     /// Sets this explicit level.
     Set(&'a str),
@@ -29,6 +29,16 @@ fn section_name(root: &DeTable<'_>) -> Result<&'static str, String> {
     CATALY_SECTION
         .select(|key| root.contains_key(key))
         .ok_or_else(|| "[cataly] and [lead] cannot be declared together".into())
+}
+
+// OMP pins can span models. AGY levels belong to one model, and a selector's
+// own effort supersedes any previous panel pin.
+fn keeps_level(old: Option<&str>, model: &str) -> bool {
+    if crate::host::agy::is_model(model) {
+        old == Some(model) && crate::config::session::thinking_suffix(model).is_none()
+    } else {
+        !old.is_some_and(crate::host::agy::is_model)
+    }
 }
 
 /// Sets Cataly's model and applies `thinking`, leaving other source bytes intact.
@@ -80,17 +90,18 @@ pub(crate) fn set_lead_model(
     let (model_key, model_value) = settings
         .get_key_value("model")
         .ok_or_else(|| format!("cannot save model in [{section}]"))?;
-    let thinking = match thinking {
-        Thinking::Keep => settings
-            .get("thinking")
-            .and_then(|field| field.get_ref().as_str()),
-        Thinking::Set(level) => Some(level),
-        Thinking::Clear => None,
-    };
     let old_model = model_value
         .get_ref()
         .as_str()
         .ok_or_else(|| format!("[{section}] model must be a string"))?;
+    let thinking = match thinking {
+        Thinking::Keep => settings
+            .get("thinking")
+            .filter(|_| keeps_level(inserted.is_none().then_some(old_model), model))
+            .and_then(|field| field.get_ref().as_str()),
+        Thinking::Set(level) => Some(level),
+        Thinking::Clear => None,
+    };
     let mut edits = Vec::with_capacity(3);
     if old_model != model {
         edits.push((model_value.span(), toml_string(model)));

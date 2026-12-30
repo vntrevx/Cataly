@@ -129,8 +129,12 @@ impl<R: Runtime> Lanes<R> {
                 prior,
             ));
         }
-        match self.lease_free(record.worker.as_deref(), id).await {
+        match self.lease_free(record, id, prior).await {
             Some(true) => Ok(()),
+            Some(false) if record.local_agy() => Err(rejected(
+                "previous AGY writer exit is unconfirmed; work retained".into(),
+                Cleanup::Unknown,
+            )),
             Some(false) => Err(rejected(
                 "session lease is held; work retained".into(),
                 prior.unwrap_or_default(),
@@ -196,9 +200,10 @@ impl<R: Runtime> Lanes<R> {
         cancel: watch::Receiver<bool>,
         attempt: u32,
     ) -> Result<(Arc<R::Session>, Started), StartError> {
-        // An untouched desk may have only a prospective file name. Recreate just that draft,
-        // after checking the previous writer and lease on its old identity.
+        // Only OMP can bind a prospective filename. An AGY desk already has a journal
+        // and a native conversation, even before its first input.
         if record.desk_draft == Some(true)
+            && !record.local_agy()
             && let crate::omp::launch::Target::Resume(file) = &spec.target
             && file
                 .symlink_metadata()

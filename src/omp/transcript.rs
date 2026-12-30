@@ -44,6 +44,11 @@ const SEARCH_BUDGET: Duration = Duration::from_secs(2);
 /// A marker search reads the whole file within this time, or proves nothing.
 pub(crate) const MARKER_BUDGET: Duration = Duration::from_secs(10);
 
+/// Reserved for Cataly's local ACP receipts, never a lane key or an OMP session directory.
+pub(crate) const AGY_JOURNAL_DIR: &str = ".cataly-agy";
+/// A terminal record in Cataly's journal, not a provider stop reason or an assistant answer.
+pub(crate) const AGY_NO_ANSWER: &str = "cataly:agy-no-answer";
+
 /// A session file could not be read safely.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TranscriptError {
@@ -978,9 +983,14 @@ pub(crate) enum Found {
     Absent,
     /// The file does not exist (yet).
     Missing,
-    /// Part of the file could not be checked (a partial or unparsable entry, an entry longer than
-    /// 8 MiB, the time budget): whether it holds the marker is not known.
+    /// The file is not authoritative for absence, or part could not be checked (a partial or
+    /// unparsable entry, an entry longer than 8 MiB, the time budget).
     Unknown(String),
+}
+
+fn agy_journal(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|dir| dir.ends_with(AGY_JOURNAL_DIR))
 }
 
 /// Looks for `marker` in the text of a user `message` entry anywhere in `path`: the newest 8 MiB
@@ -988,6 +998,15 @@ pub(crate) enum Found {
 /// does not count. Absence needs every line of the file read and parsed within [`MARKER_BUDGET`].
 /// On an oversized file only the bounded tail is checked, which can prove presence, not absence.
 pub(crate) fn find_marker(path: &Path, marker: &str) -> Result<Found> {
+    // ACP can take the prompt before its first update reaches Cataly. Even an intact journal
+    // cannot prove non-delivery, including for an early wake with no committed inbox row.
+    if agy_journal(path) {
+        return Ok(if has_marker(path, marker)? {
+            Found::Yes
+        } else {
+            Found::Unknown("the AGY receipt journal cannot prove non-delivery".into())
+        });
+    }
     marker_search(path, marker, true, &mut |entry| {
         user_texts(entry).any(|text| text.contains(marker))
     })
@@ -998,8 +1017,13 @@ pub(crate) fn find_marker(path: &Path, marker: &str) -> Result<Found> {
 /// that do not contain the marker are not parsed (and a search that `find_marker` would end on its
 /// time budget can finish). For a caller to which every other outcome means the same.
 fn has_marker(path: &Path, marker: &str) -> Result<bool> {
+    let receipt = agy_journal(path);
     Ok(marker_search(path, marker, false, &mut |entry| {
-        user_texts(entry).any(|text| text.contains(marker))
+        if receipt {
+            receipt_marker(entry) == Some(marker)
+        } else {
+            user_texts(entry).any(|text| text.contains(marker))
+        }
     })? == Found::Yes)
 }
 
@@ -1017,6 +1041,7 @@ pub(crate) fn present_markers(
     if pending.is_empty() {
         return Ok(found);
     }
+    let receipts = receipts || agy_journal(path);
     let mut hit = |candidate: &str| {
         if let Some(marker) = pending.take(candidate) {
             found.insert(marker.to_owned());
@@ -2084,6 +2109,9 @@ fn boundary_positions(
 }
 
 fn run_end_at(entry: &Said, bounds: &AnswerBounds) -> Option<TurnBoundary> {
+    if entry.stop.as_deref() == Some(AGY_NO_ANSWER) {
+        return Some(TurnBoundary::EndedWithoutAnswer);
+    }
     bounds
         .ends
         .get(entry.id.as_deref()?)

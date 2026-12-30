@@ -48,6 +48,7 @@ pub(super) fn decode_prompt(text: &str) -> Option<Prompt<String>> {
 
 fn provider_card(provider: &str, korean: bool) -> String {
     let name = match provider {
+        "agy" => "Google Antigravity",
         "openai-codex" => "ChatGPT (OpenAI Codex)",
         "anthropic" => "Claude (Anthropic)",
         "openai" => "OpenAI API",
@@ -55,6 +56,8 @@ fn provider_card(provider: &str, korean: bool) -> String {
         other => other,
     };
     let hint = match (korean, provider) {
+        (true, "agy") => "agy login으로 연결한 Google 계정에서 모델을 고르세요",
+        (false, "agy") => "Choose a model for the Google account signed in with agy login.",
         (true, "openai" | "anthropic-api") => {
             "OMP에 연결한 계정으로 모델 선택 · 별도 요금이 발생할 수 있어요"
         }
@@ -113,8 +116,8 @@ pub(super) fn localize(Choice(label, value): Choice<String>, korean: bool) -> (S
         .into(),
         Label::UseOmp => tr("Set up OMP for chat", "채팅에 쓸 OMP 준비하기").into(),
         Label::SkipOmp => tr(
-            "Skip OMP setup\nContinue with Discord without setting up chat.",
-            "OMP 설정 건너뛰기\n채팅 설정 없이 Discord 연결을 계속해요.",
+            "Skip OMP setup\nContinue with Discord. Signed-in Antigravity models remain available.",
+            "OMP 설정 건너뛰기\nDiscord 연결을 계속합니다. 로그인한 Antigravity 모델은 사용할 수 있어요.",
         )
         .into(),
         Label::Start => tr("Start chat now", "지금 채팅 시작").into(),

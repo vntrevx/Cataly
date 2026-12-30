@@ -178,6 +178,24 @@ impl Record {
         self.state != State::Closed
     }
 
+    pub(super) fn local_agy(&self) -> bool {
+        self.worker.is_none()
+            && self.runtime == crate::config::session::RuntimeKind::Headless
+            && !self.look_only
+            && crate::host::agy::is_model(&self.model)
+    }
+
+    /// ACP tries a literal ID first. Split only on the first verified binding;
+    /// a saved literal ID ending in `:level` must stay literal on resume.
+    pub(super) fn agy_suffix(&self, snap: &crate::host::Snapshot) -> Option<(&str, &str)> {
+        let (base, level) = self.model.rsplit_once(':')?;
+        (self.session_id.is_none()
+            && self.thinking.is_none()
+            && snap.model.as_deref() == Some(base)
+            && snap.thinking.as_deref() == Some(level))
+        .then_some((base, level))
+    }
+
     pub(super) fn unbound_empty_open(&self) -> bool {
         self.empty_workspace.is_some()
             && matches!(self.state, State::Starting | State::Held)

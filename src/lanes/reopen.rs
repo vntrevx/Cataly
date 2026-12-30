@@ -53,9 +53,7 @@ impl<R: Runtime> Lanes<R> {
         let (id, file) = self.reopen_source(&rec, note, owner.is_some()).await?;
         let config = self.cfg();
         let authorized = owner.is_some() || rec.pending_reopen.as_ref().is_some_and(|p| p.owner);
-        let admission = self
-            .admission(&config, Some(key), rec.worker.as_deref(), authorized)
-            .await?;
+        let admission = self.admit_restart(&config, &rec, authorized).await?;
         if let Some(word) = &owner {
             crate::hub::owner::once(&self.env.store, word, &format!("lane.reopen:{key}")).await?;
         }

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 
+use super::agy;
 use super::headless::{self, Headless};
 use super::tern::{self, Tern};
 use super::{
@@ -23,6 +24,7 @@ pub(crate) enum Hosted {
 pub(crate) enum Hosting {
     Headless(Arc<headless::Session>),
     Tern(Arc<tern::Session>),
+    Agy(Arc<agy::Session>),
 }
 
 impl Runtime for Hosted {
@@ -40,6 +42,15 @@ impl Runtime for Hosted {
         spec: StartSpec,
         cancel: watch::Receiver<bool>,
     ) -> Result<(Arc<Hosting>, Started), StartError> {
+        if agy::selected(&spec)? {
+            let Self::Headless(runtime) = self else {
+                return Err(StartError::Refused(
+                    "Antigravity requires the local headless runtime, not Tern".into(),
+                ));
+            };
+            let (session, started) = agy::start(runtime, spec, cancel).await?;
+            return Ok((Arc::new(Hosting::Agy(session)), started));
+        }
         match self {
             Self::Headless(runtime) => runtime
                 .start_supervised(spec, cancel)
@@ -59,6 +70,7 @@ macro_rules! each {
         match $self {
             Hosting::Headless($s) => $call,
             Hosting::Tern($s) => $call,
+            Hosting::Agy($s) => $call,
         }
     };
 }

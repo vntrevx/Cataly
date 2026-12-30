@@ -107,6 +107,21 @@ Targets are budgets for review, not promises; each is measured before anything i
 | CLI round trip (`cataly status`) | p50 ≤ 20 ms | CI benchmark, 100 calls. |
 | Bridge cost in an ordinary (non-Cataly) OMP session | < 5 ms added start-up | Contract suite: OMP start with and without the extension link (EXT problems section). |
 
+### 2.4 Optional local Antigravity sessions
+
+For `agy/` selectors the headless host starts the installed, unmodified `agy acp`
+instead of OMP. Checked against Antigravity CLI 1.6.6, ACP 1. The CLI owns login,
+the native conversation, tools and inference. Cataly uses `agy models` for effort
+choices across models and checks the selected model and effort against ACP
+`configOptions`. A private stdio MCP child exposes only the current role's Cataly
+tool. It presents the launch grant to the same hub, not to an external service.
+
+The hub binds the ACP session ID and keeps local delivery and final-answer
+records in `.cataly-agy` for the existing inbox and relay readers. Missing records
+cannot prove absence in the native conversation. Resume requires the original
+engine, the saved identity and confirmed process exit, not an OMP lease or goal.
+OMP remains the default; Tern and worker sessions use the OMP contract below.
+
 ## 3. OMP boundary
 
 ### 3.1 Rule
