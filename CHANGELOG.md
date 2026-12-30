@@ -8,7 +8,8 @@
 - Cataly can ask your [Bot Hub bots](docs/config.md#bot-hub-bots-in-discord) by
   name, have them take turns in one Discord thread and follow up as often as
   needed. You can talk to a bot directly in its project channel or task thread.
-  Bot Hub's permissions, queues and usage limits still apply.
+  Each bot answers under its own name and picture if Cataly has Manage Webhooks
+  in the server. Bot Hub's permissions, queues and usage limits still apply.
 - Before rolling back, finish or stop bot tasks and remove `[cataly.bothub]` if
   you added it. Older hubs reject that table and cannot resume bot tasks.
 

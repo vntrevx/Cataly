@@ -87,11 +87,6 @@ impl Job {
         self.state == "queued"
     }
 
-    /// The bot works on it now.
-    pub(super) fn running(&self) -> bool {
-        matches!(self.state.as_str(), "sending" | "running")
-    }
-
     /// How it ended, once it did: the answer, or the code of what went wrong.
     pub(super) fn ended(self) -> Option<Result<String, String>> {
         match self.state.as_str() {

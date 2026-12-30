@@ -32,7 +32,7 @@ use crate::relay::discord::bots::{BotRooms, Mark, NAME_MAX};
 use crate::store::Store;
 use crate::sys::{now_ms, secrets};
 use peer::Failure;
-use words::{address, calls, channel_name, fits, needs_owner, plain_name, title_of};
+use words::{address, calls, channel_name, channel_topic, fits, needs_owner, plain_name, title_of};
 
 /// Document kinds of `store::coord`: a bot's place on Discord, and one task.
 const HOME: &str = "bot";
@@ -96,7 +96,6 @@ enum Stage {
 /// One bot's part in a request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Turn {
-    /// The job's key in Bot Hub.
     id: String,
     queued_ms: i64,
     round: u32,
@@ -108,7 +107,28 @@ struct Turn {
     text: String,
     /// The request is in the thread.
     shown: bool,
+    /// Cataly's message that shows it there.
+    #[serde(default)]
+    post: Option<String>,
+    /// How many of the bot's accounts could not take it.
+    #[serde(default)]
+    passed: u32,
     stage: Stage,
+}
+
+impl Turn {
+    /// The job's key in Bot Hub, which keeps a job that failed under its key.
+    fn job(&self) -> String {
+        match self.passed {
+            0 => self.id.clone(),
+            passed => format!("{}.{passed}", self.id),
+        }
+    }
+
+    /// The message that asked, the owner's or Cataly's.
+    fn request(&self) -> Option<&str> {
+        self.message.as_deref().or(self.post.as_deref())
+    }
 }
 
 /// One message of the thread.
@@ -121,6 +141,7 @@ struct Said {
     at_ms: i64,
     /// A request rather than an answer.
     asked: bool,
+    /// Its message in Discord, once there is one.
     message: Option<String>,
     /// No answer: `text` is Bot Hub's code for why.
     failed: bool,
@@ -194,6 +215,8 @@ impl Task {
                 message: message.map(str::to_string),
                 text: text.to_string(),
                 shown: place > 0 || message.is_some(),
+                post: None,
+                passed: 0,
                 stage: Stage::Waiting,
             });
         }
@@ -203,6 +226,22 @@ impl Task {
         let turns = self.turns.iter().map(|t| t.message.as_deref());
         let said = self.said.iter().map(|s| s.message.as_deref());
         turns.chain(said).any(|m| m == Some(message))
+    }
+
+    /// The message in the thread that asked in this round; none when the thread starts from it.
+    fn request(&self, round: u32) -> Option<&str> {
+        let said = self.said.iter().filter(|s| s.asked && s.round == round);
+        let turns = self.turns.iter().filter(|t| t.round == round);
+        said.filter_map(|s| s.message.as_deref())
+            .chain(turns.filter_map(Turn::request))
+            .find(|m| *m != self.thread)
+    }
+
+    /// The last message known of what was said so far.
+    fn newest(&self) -> &str {
+        let said = self.said.iter().filter_map(|s| s.message.as_deref());
+        said.max_by_key(|m| Snowflake::parse(m))
+            .unwrap_or(&self.thread)
     }
 
     /// Keeps the newest words within [`SAID_BYTES`].
@@ -719,7 +758,11 @@ impl Bots {
         let at = if let Some(at) = known.filter(|p| server.in_category(&p.channel, &category)) {
             at
         } else {
-            let (channel, since_ms) = self.rooms.channel(&server, &category, project).await?;
+            let topic = channel_topic(self.language());
+            let (channel, since_ms) = self
+                .rooms
+                .channel(&server, &category, project, topic)
+                .await?;
             Project { channel, since_ms }
         };
         let place = Place {
@@ -873,7 +916,8 @@ impl Bots {
             self.withdraw(job).await;
         }
         for turn in &dropped {
-            if let Some(message) = turn.message.as_deref().filter(|m| *m != task.thread) {
+            let asked = task.request(turn.round).or_else(|| turn.request());
+            if let Some(message) = asked.filter(|m| *m != task.thread) {
                 self.show(&task.thread, message, None, Some(Mark::Working))
                     .await;
             }

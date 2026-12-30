@@ -8,16 +8,16 @@ use std::time::Duration;
 use serde_json::json;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep};
+use tokio::time::sleep;
 
 use super::peer::{self, Failure, Route};
-use super::words::{self, clip, needs_owner, trouble};
+use super::words::{self, clip, needs_owner};
 use super::{Bots, CATALY, Guest, OWNER, Said, Stage, Task, ThreadStatus, Turn, lock};
 use crate::config::Language;
 use crate::lanes::oversight;
 use crate::log;
 use crate::relay::discord::RestError;
-use crate::relay::discord::bots::Mark;
+use crate::relay::discord::bots::{Answer, Mark};
 use crate::sys::backoff::Backoff;
 use crate::sys::{now_ms, secrets};
 
@@ -28,15 +28,15 @@ const RETRY: Backoff = Backoff::new(Duration::from_secs(2), Duration::from_mins(
 const AWAY_TRIES: u32 = 4;
 /// The thread says why a request still waits in Bot Hub after this long (ms).
 const QUEUED_MS: i64 = 60_000;
-/// Discord shows typing for about 10 s.
-const TYPING: Duration = Duration::from_secs(8);
+/// A request moves on to another account of its bot at most this often. Bot Hub holds an account
+/// that is out of quota, so it ends by itself; this is for a hold that does not stick.
+const ACCOUNTS: u32 = 8;
 /// The most one earlier message takes up in a request.
 const CONTEXT_BYTES: usize = 8 * 1024;
 
 /// What one task's runner remembers of the turn it is on.
 #[derive(Default)]
 struct Run {
-    typed: Option<Instant>,
     away: u32,
     /// The thread says what the request waits for in Bot Hub.
     queued: bool,
@@ -137,6 +137,7 @@ impl Bots {
             first.stage = Stage::Ready {
                 prompt: prompt.clone(),
             };
+            let message = first.request().map(str::to_string);
             if !t.said.iter().any(|s| s.asked && s.round == turn.round) {
                 let by = if turn.message.is_some() {
                     OWNER
@@ -149,7 +150,7 @@ impl Bots {
                     text: turn.text.clone(),
                     at_ms: now_ms(),
                     asked: true,
-                    message: turn.message.clone(),
+                    message,
                     failed: false,
                 });
             }
@@ -176,6 +177,7 @@ impl Bots {
             })
             .await;
         }
+        let mut asked = turn.request().map(str::to_string);
         if !turn.shown {
             let to = self.names(&turn.with);
             let head = match self.language() {
@@ -183,19 +185,22 @@ impl Bots {
                 Language::English => format!("**To {to}**"),
             };
             let seed = format!("bot-ask:{}", turn.id);
-            self.rooms
+            let post = self
+                .rooms
                 .say(&task.thread, &format!("{head}\n{}", turn.text), &seed, None)
                 .await?;
             self.keep(&task.key, |t| {
                 if let Some(first) = t.first(&turn.id) {
                     first.shown = true;
+                    first.post = Some(post.clone());
                 }
             })
             .await;
+            asked = Some(post);
         }
         let begins = !task.said.iter().any(|s| s.round == turn.round);
-        if begins && let Some(message) = turn.message.as_deref().filter(|m| *m != task.thread) {
-            self.show(&task.thread, message, Some(Mark::Working), None)
+        if begins && let Some(message) = asked.filter(|m| *m != task.thread) {
+            self.show(&task.thread, &message, Some(Mark::Working), None)
                 .await;
         }
         self.show_card(&task.key, Some(Mark::Working)).await;
@@ -313,7 +318,7 @@ impl Bots {
         prompt: &str,
         run: &mut Run,
     ) -> Result<(), String> {
-        let job = match peer::ask(&self.bothub()?, &turn.id, &turn.bot, prompt).await {
+        let job = match peer::ask(&self.bothub()?, &turn.job(), &turn.bot, prompt).await {
             Ok(job) => job,
             Err(Failure::Refused(code)) => return self.answered(task, turn, Err(code), 0).await,
             Err(failure) => {
@@ -374,12 +379,6 @@ impl Bots {
         if job.waiting() && waited >= QUEUED_MS && !run.queued {
             run.queued = true;
             self.queued(task, turn).await;
-        }
-        if job.running() && run.typed.is_none_or(|at| at.elapsed() >= TYPING) {
-            run.typed = Some(Instant::now());
-            if let Err(e) = self.rooms.typing(&task.thread).await {
-                log::debug("typing not shown", &[("error", &e.why)]);
-            }
         }
         if let Some(end) = job.ended() {
             self.answered(task, turn, end, waited / 1000).await
@@ -442,14 +441,14 @@ impl Bots {
             }
             (None, Some(cap)) => (
                 format!(
-                    "봇허브에 정해 둔 5시간 {cap}회 한도를 다 써서 {name}의 차례를 기다리고 있습니다."
+                    "봇허브에 정해 둔 5시간 {cap}회 한도를 다 써서 {name} 차례를 기다리고 있습니다."
                 ),
                 format!(
                     "This waits: {name} has had the {cap} requests in 5 hours that Bot Hub is set to."
                 ),
             ),
             (None, None) => (
-                format!("봇허브에서 {name}의 차례를 기다리고 있습니다."),
+                format!("봇허브에서 {name} 차례를 기다리고 있습니다."),
                 format!("This waits for {name}'s turn in Bot Hub."),
             ),
         };
@@ -485,6 +484,22 @@ impl Bots {
         }
     }
 
+    /// Whether the bot can still take the request: only one of its accounts could not, and Bot Hub
+    /// holds that one and not the bot.
+    async fn another_account(&self, turn: &Turn, code: &str) -> bool {
+        if !matches!(code, "quota_exhausted" | "login_required") || turn.passed >= ACCOUNTS {
+            return false;
+        }
+        let Ok(bothub) = self.bothub() else {
+            return false;
+        };
+        peer::routes(&bothub).await.is_ok_and(|routes| {
+            routes
+                .get(&turn.bot)
+                .is_some_and(|route| route.paused.is_none())
+        })
+    }
+
     async fn answered(
         &self,
         task: &Task,
@@ -492,6 +507,17 @@ impl Bots {
         end: Result<String, String>,
         seconds: i64,
     ) -> Result<(), String> {
+        if let Err(code) = &end
+            && self.another_account(turn, code).await
+        {
+            let moved = self.change(&task.key, |t| {
+                if let Some(first) = t.first(&turn.id) {
+                    first.passed += 1;
+                    first.stage = Stage::Waiting;
+                }
+            });
+            return moved.await.map(drop);
+        }
         let (text, problem) = match end {
             Ok(text) => (secrets::mask(&text).into_owned(), None),
             Err(code) => (code.clone(), Some(code)),
@@ -542,14 +568,14 @@ impl Bots {
         }
         let task = &current;
         let last = !task.turns.iter().skip(1).any(|t| t.round == turn.round);
-        let guest = match self.publish(task, turn).await {
-            Ok(guest) => guest,
+        let (guest, posted) = match self.publish(task, turn).await {
+            Ok(done) => done,
             Err(e) if e.lasting() => {
                 log::warn(
                     "bot answer not shown",
                     &[("task", &task.key), ("error", &e.why)],
                 );
-                task.guest
+                (task.guest, None)
             }
             Err(e) => {
                 // Cataly need not wait for Discord.
@@ -569,7 +595,7 @@ impl Bots {
             } else {
                 Mark::Blocked
             };
-            if let Some(message) = turn.message.as_deref().filter(|m| *m != task.thread) {
+            if let Some(message) = task.request(turn.round) {
                 self.show(&task.thread, message, Some(mark), Some(Mark::Working))
                     .await;
             }
@@ -578,6 +604,10 @@ impl Bots {
             }
         }
         self.change(&task.key, |t| {
+            let mut answers = t.said.iter_mut().rev().filter(|s| !s.asked);
+            if let Some(answer) = answers.find(|s| s.round == turn.round && s.by == turn.bot) {
+                answer.message.clone_from(&posted);
+            }
             if t.first(&turn.id).is_some() {
                 t.turns.pop_front();
             }
@@ -589,35 +619,46 @@ impl Bots {
         .map(drop)
     }
 
-    /// Posts the answer, or why there is none. The owner comes in first when only he can unblock
-    /// the bot, so that he is notified of the message, and is out again once it answers. Returns
-    /// why he is in the thread after that.
-    async fn publish(&self, task: &Task, turn: &Turn) -> Result<Option<Guest>, RestError> {
+    /// Posts the answer as the bot's, or as Cataly why there is none. The owner comes in first when
+    /// only he can unblock the bot, so that he is notified of the message, and is out again once it
+    /// answers. Returns why he is in the thread after that, and the message.
+    async fn publish(
+        &self,
+        task: &Task,
+        turn: &Turn,
+    ) -> Result<(Option<Guest>, Option<String>), RestError> {
         let Stage::Answered {
             text,
             problem,
             seconds,
         } = &turn.stage
         else {
-            return Ok(task.guest);
+            return Ok((task.guest, None));
         };
         self.present(task, turn).await?;
         let mut guest = task.guest;
         let name = self.name(&turn.bot);
-        let (shown, file) = match problem {
-            Some(code) => {
-                if guest.is_none() && needs_owner(code) && self.bring(task).await {
-                    guest = Some(Guest::Called);
-                }
-                let why = trouble(code, &turn.bot, self.language());
-                (format!("**{name}**\n{why}\n-# {code}"), None)
-            }
-            None => words::answer(&name, &turn.bot, text, *seconds),
-        };
         let seed = format!("bot-answer:{}", turn.id);
-        self.rooms
-            .say(&task.thread, &shown, &seed, file.as_ref())
-            .await?;
+        let posted = if let Some(code) = problem {
+            if guest.is_none() && needs_owner(code) && self.bring(task).await {
+                guest = Some(Guest::Called);
+            }
+            let why = words::no_answer(&name, &turn.bot, code, self.language());
+            self.rooms.say(&task.thread, &why, &seed, None).await?
+        } else {
+            let (text, file) = words::answer(&turn.bot, text, *seconds);
+            let answer = Answer {
+                bot: &turn.bot,
+                name: &name,
+                text: &text,
+                file: file.as_ref(),
+                after: task.newest(),
+                seed: &seed,
+            };
+            self.rooms
+                .answer(&task.channel, &task.thread, &answer)
+                .await?
+        };
         if !task.problem().is_some_and(needs_owner) && guest == Some(Guest::Called) {
             match self.rooms.dismiss(&task.thread).await {
                 Ok(()) => guest = None,
@@ -627,7 +668,7 @@ impl Bots {
                 ),
             }
         }
-        Ok(guest)
+        Ok((guest, Some(posted)))
     }
 
     /// Cataly hears the answers to its own request together, once the last bot is done.

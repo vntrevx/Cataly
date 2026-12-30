@@ -486,11 +486,16 @@ limits. A task needs one Discord thread and no OMP process or worktree of its ow
 The hub stores the bot's category, project channels and each task's turns in the coordination
 store. Tasks can run concurrently. Within a task each bot gets the request and bounded recent
 history, including earlier replies as data. The lead receives its round as a `work.message`.
+A bot answers under its own name through one webhook per project channel. Requests and notices
+are Cataly's own messages.
 
 For restart recovery (**stable**), the hub saves the prompt and a stable key before delegating,
-then the returned job ID before polling. Retrying the same request finds the same job. Stop
-drops pending turns and tries to withdraw queued jobs. Work already running can finish in Bot
-Hub. See [Bot Hub bots in Discord](docs/config.md#bot-hub-bots-in-discord) for routing and setup.
+then the returned job ID before polling. Retrying the same request finds the same job. A request
+refused for one account's quota or sign-in goes out under a new key while Bot Hub has another
+account for the bot. A webhook takes no nonce, so a repeated post first looks for the same words
+after the last message the hub knows. Stop drops pending turns and tries to withdraw queued
+jobs. Work already running can finish in Bot Hub. See
+[Bot Hub bots in Discord](docs/config.md#bot-hub-bots-in-discord) for routing and setup.
 
 ## 6. Job engine
 

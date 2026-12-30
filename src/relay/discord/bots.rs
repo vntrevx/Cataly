@@ -2,29 +2,43 @@
 //! gave it, a text channel in it for each project, and a thread for each task, started from a
 //! message of that channel. They show to whoever sees the home channel and to no one else. The
 //! owner is brought into a thread when it needs him and taken out when it no longer does; he can
-//! read it from its channel either way.
+//! read it from its channel either way. A bot answers under its own name, so that a thread reads
+//! as a conversation; what Cataly asks and reports there is its own message.
 
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::sync::watch;
+use tokio::sync::{Mutex, watch};
 use twilight_model::channel::{ChannelType, thread::AutoArchiveDuration};
 use twilight_model::guild::Permissions;
 
 use super::threads::MakeRest;
 use super::{
-    Body, DONE, FAILED, Rest, RestError, Route, SEEN, Snowflake, Upload, channel_kind, nonce, put,
+    Body, Created, DONE, FAILED, Rest, RestError, Route, SEEN, Snowflake, Upload, channel_kind,
+    nonce, put,
 };
 use crate::config::Config;
 use crate::lanes::attach::File;
+use crate::log;
 use crate::relay::http::Kind;
 use crate::relay::text::{self, DISCORD_LIMIT};
+use crate::sys::secrets;
 
 /// Discord's error code for a message that already started a thread.
 const HAS_THREAD: u64 = 160_004;
 /// Discord's error code for a permission the bot lacks.
 const NO_PERMISSION: u64 = 50_013;
+/// Discord's error codes for a webhook that is gone or whose token no longer counts.
+const NO_WEBHOOK: [u64; 2] = [10_015, 50_027];
+/// What a channel's settings call the webhook the bots speak through.
+const WEBHOOK: &str = "Cataly bots";
+/// The longest name Discord puts on a webhook's message, in characters.
+const SPEAKER_MAX: usize = 80;
+/// Discord's own default pictures; a bot always has the one its Bot Hub name gives it.
+const PICTURES: u32 = 6;
 /// The longest name Discord takes for a category, channel or thread, in characters.
 pub(crate) const NAME_MAX: usize = 100;
 /// What the bots' channels take over from the home channel's permissions: who sees them and may
@@ -118,14 +132,81 @@ impl Server {
     }
 }
 
+/// A project channel's webhook. Discord tells its token only to the bot that made it.
+#[derive(Clone)]
+struct Webhook {
+    id: Snowflake,
+    token: String,
+}
+
+impl Webhook {
+    fn of(made: &Value) -> Option<Self> {
+        let token = made.get("token")?.as_str()?;
+        secrets::learn(token);
+        Some(Self {
+            id: id_field(made, "id")?,
+            token: token.to_string(),
+        })
+    }
+}
+
+/// What a bot says in a thread.
+pub(crate) struct Answer<'a> {
+    /// The bot in Bot Hub.
+    pub(crate) bot: &'a str,
+    /// Its name for the owner.
+    pub(crate) name: &'a str,
+    pub(crate) text: &'a str,
+    pub(crate) file: Option<&'a File>,
+    /// The last message known before it. The same words after that one are this answer, posted by
+    /// an attempt that was cut short.
+    pub(crate) after: &'a str,
+    pub(crate) seed: &'a str,
+}
+
+impl Answer<'_> {
+    fn picture(&self) -> String {
+        // These numbers give the usual bots of a Bot Hub different pictures.
+        let of = self
+            .bot
+            .bytes()
+            .fold(0_u32, |h, b| h.wrapping_mul(55).wrapping_add(b.into()));
+        format!(
+            "https://cdn.discordapp.com/embed/avatars/{}.png",
+            (of >> 9) % PICTURES
+        )
+    }
+}
+
+/// `text` in parts Discord takes, with `file` on the last one.
+fn parts<'a>(
+    text: &str,
+    file: Option<&'a File>,
+) -> Result<Vec<(String, Vec<Upload<'a>>)>, RestError> {
+    let parts = text::split(&text::render_tables(text.trim()), DISCORD_LIMIT)
+        .ok_or_else(|| RestError::refused("empty text"))?;
+    let count = parts.len();
+    let with_file = |(index, part)| {
+        let file = file.filter(|_| index + 1 == count);
+        (part, file.into_iter().map(Upload::of).collect())
+    };
+    Ok(parts.into_iter().enumerate().map(with_file).collect())
+}
+
 pub(crate) struct BotRooms {
     config: watch::Receiver<Arc<Config>>,
     rest: MakeRest,
+    /// By channel. Held while one is made, so that a channel does not get two.
+    webhooks: Mutex<HashMap<Snowflake, Webhook>>,
 }
 
 impl BotRooms {
     pub(crate) fn new(config: watch::Receiver<Arc<Config>>, rest: MakeRest) -> Self {
-        Self { config, rest }
+        Self {
+            config,
+            rest,
+            webhooks: Mutex::default(),
+        }
     }
 
     fn client(&self) -> Result<(Arc<Rest>, Arc<Config>), RestError> {
@@ -176,8 +257,11 @@ impl BotRooms {
         server: &Server,
         category: &str,
         name: &str,
+        topic: &str,
     ) -> Result<(String, i64), String> {
-        let body = json!({ "name": name, "type": ChannelType::GuildText, "parent_id": category });
+        let body = json!({
+            "name": name, "topic": topic, "type": ChannelType::GuildText, "parent_id": category,
+        });
         let made = self.create(server, body).await?;
         Ok((made.to_string(), made.sent_ms()))
     }
@@ -247,16 +331,8 @@ impl BotRooms {
     ) -> Result<String, RestError> {
         let (rest, _) = self.client()?;
         let room = id(room)?;
-        let parts = text::split(&text::render_tables(text.trim()), DISCORD_LIMIT)
-            .ok_or_else(|| RestError::refused("empty text"))?;
-        let uploads: Vec<Upload<'_>> = file.into_iter().map(Upload::of).collect();
         let mut last = None;
-        for (index, part) in parts.iter().enumerate() {
-            let files = if index + 1 == parts.len() {
-                uploads.as_slice()
-            } else {
-                &[]
-            };
+        for (index, (part, files)) in parts(text, file)?.iter().enumerate() {
             let post = || {
                 rest.create_with(
                     room,
@@ -277,6 +353,74 @@ impl BotRooms {
             .ok_or_else(|| RestError::refused("empty text"))
     }
 
+    /// Posts a bot's answer under the bot's name and returns its last part's ID. Where Cataly may
+    /// not manage webhooks, or Discord takes no such name, Cataly posts it with the name on top.
+    pub(crate) async fn answer(
+        &self,
+        channel: &str,
+        thread: &str,
+        answer: &Answer<'_>,
+    ) -> Result<String, RestError> {
+        let (rest, _) = self.client()?;
+        let (parent, room) = (id(channel)?, id(thread)?);
+        let mut refused = String::new();
+        // Someone can have deleted the webhook; the second time it is a new one.
+        for _ in 0..2 {
+            let spoken = match self.webhook(&rest, parent).await {
+                Ok(webhook) => speak(&rest, &webhook, room, answer).await,
+                Err(e) => Err(e),
+            };
+            match spoken {
+                Err(e) if e.code.is_some_and(|code| NO_WEBHOOK.contains(&code)) => {
+                    self.webhooks.lock().await.remove(&parent);
+                    refused = e.why;
+                }
+                Err(e) if e.lasting() => {
+                    refused = e.why;
+                    break;
+                }
+                other => return other,
+            }
+        }
+        log::info(
+            "a bot's answer is posted as Cataly's",
+            &[("bot", &answer.bot), ("error", &refused)],
+        );
+        let text = format!("**{}**\n{}", answer.name, answer.text);
+        self.say(thread, &text, answer.seed, answer.file).await
+    }
+
+    /// The webhook the bots speak through in `channel`, made when it has none.
+    async fn webhook(&self, rest: &Rest, channel: Snowflake) -> Result<Webhook, RestError> {
+        let mut webhooks = self.webhooks.lock().await;
+        if let Some(known) = webhooks.get(&channel) {
+            return Ok(known.clone());
+        }
+        let all = rest
+            .get(route!(GET, "/channels/{channel}/webhooks", Some(channel)))
+            .await?;
+        let ours = all
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|w| w["name"] == WEBHOOK)
+            .find_map(Webhook::of);
+        let webhook = if let Some(ours) = ours {
+            ours
+        } else {
+            let made = rest
+                .call(
+                    route!(POST, "/channels/{channel}/webhooks", Some(channel)),
+                    Some(Body::Json(json!({ "name": WEBHOOK }))),
+                    Kind::Once,
+                )
+                .await?;
+            Webhook::of(&made).ok_or_else(|| RestError::refused("Discord named no new webhook"))?
+        };
+        webhooks.insert(channel, webhook.clone());
+        Ok(webhook)
+    }
+
     /// Shows `mark` on a message, then takes off the one before, so it never shows none.
     pub(crate) async fn mark(
         &self,
@@ -294,11 +438,6 @@ impl BotRooms {
             Some(was) => rest.unreact(room, message, was.emoji()).await,
             None => Ok(()),
         }
-    }
-
-    pub(crate) async fn typing(&self, thread: &str) -> Result<(), RestError> {
-        let (rest, _) = self.client()?;
-        rest.typing(id(thread)?).await
     }
 
     /// Brings the owner into the thread: Discord lists it for him and notifies him of what is posted
@@ -354,4 +493,47 @@ impl BotRooms {
         }
         Ok(())
     }
+}
+
+/// Posts the parts of an answer that are not in the thread yet and returns the last one's ID. A
+/// webhook takes no nonce, so an attempt that was cut short is told by what it left there.
+async fn speak(
+    rest: &Rest,
+    webhook: &Webhook,
+    thread: Snowflake,
+    answer: &Answer<'_>,
+) -> Result<String, RestError> {
+    let Webhook { id: hook, token } = webhook;
+    let mut since = route!(GET, "/channels/{thread}/messages", Some(thread));
+    let _ = write!(since.path.to_mut(), "?limit=100&after={}", answer.after);
+    let since = rest.get(since).await?;
+    let mut there: Vec<(Snowflake, &str)> = since
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|m| id_field(m, "webhook_id") == Some(*hook))
+        .filter_map(|m| Some((id_field(m, "id")?, m.get("content")?.as_str()?.trim())))
+        .collect();
+    let name: String = answer.name.chars().take(SPEAKER_MAX).collect();
+    let mut last = None;
+    for (part, files) in parts(answer.text, answer.file)? {
+        if let Some(at) = there.iter().position(|(_, said)| *said == part.trim()) {
+            last = Some(there.swap_remove(at).0);
+            continue;
+        }
+        let mut post = route!(POST, "/webhooks/{hook}/{token}", Some(*hook));
+        let _ = write!(post.path.to_mut(), "?wait=true&thread_id={thread}");
+        let body = json!({
+            "content": part,
+            "username": name,
+            "avatar_url": answer.picture(),
+            "allowed_mentions": { "parse": [] },
+        });
+        let made = rest
+            .call(post, Some(Body::message(body, &files)), Kind::Once)
+            .await?;
+        last = Some(Created::confirm(thread, made)?.id);
+    }
+    last.map(|id| id.to_string())
+        .ok_or_else(|| RestError::refused("empty text"))
 }

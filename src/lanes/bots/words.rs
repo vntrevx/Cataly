@@ -57,6 +57,19 @@ pub(super) fn channel_name(project: &str) -> String {
     name.trim_end_matches('-').to_string()
 }
 
+/// What Discord shows on top of a project's channel. It leaves out the bot's name, which can change.
+pub(super) fn channel_topic(language: Language) -> &'static str {
+    match language {
+        Language::Korean => {
+            "카테고리 이름의 봇에게 이 프로젝트 일을 맡기는 채널입니다. 여기에 글을 쓰면 그 봇이 스레드에서 답합니다."
+        }
+        Language::English => {
+            "This project's work for the bot this category is named after. Write here and that bot \
+             answers in a thread."
+        }
+    }
+}
+
 /// The start of the owner's words, as the title of the thread they open.
 pub(super) fn title_of(text: &str) -> Option<String> {
     let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
@@ -91,7 +104,7 @@ pub(super) fn fits(text: &str) -> Result<(), String> {
 }
 
 /// A bot's answer as the thread shows it, with how long it took; a long one as a file.
-pub(super) fn answer(name: &str, bot: &str, text: &str, seconds: i64) -> (String, Option<File>) {
+pub(super) fn answer(bot: &str, text: &str, seconds: i64) -> (String, Option<File>) {
     let took = if seconds < 60 {
         format!("{seconds}s")
     } else {
@@ -99,7 +112,7 @@ pub(super) fn answer(name: &str, bot: &str, text: &str, seconds: i64) -> (String
     };
     let foot = format!("-# {bot} · {took}");
     if text.chars().count() <= LONG {
-        return (format!("**{name}**\n{text}\n{foot}"), None);
+        return (format!("{text}\n{foot}"), None);
     }
     let mut start: String = text.chars().take(LONG_SHOWN).collect();
     start.push('…');
@@ -111,7 +124,16 @@ pub(super) fn answer(name: &str, bot: &str, text: &str, seconds: i64) -> (String
         mime: "text/markdown",
         bytes: text.as_bytes().to_vec(),
     };
-    (format!("**{name}**\n{start}\n{foot}"), Some(file))
+    (format!("{start}\n{foot}"), Some(file))
+}
+
+/// Cataly's word in the thread that a bot gave no answer.
+pub(super) fn no_answer(name: &str, bot: &str, code: &str, language: Language) -> String {
+    let why = trouble(code, bot, language);
+    match language {
+        Language::Korean => format!("{name}에게서 답을 받지 못했습니다. {why}\n-# {code}"),
+        Language::English => format!("No answer from {name}. {why}\n-# {code}"),
+    }
 }
 
 /// Only the owner lifts these, in Bot Hub or in the bot's own app.
@@ -147,29 +169,29 @@ pub(super) fn needs_owner(code: &str) -> bool {
     )
 }
 
-/// What the thread says when a bot gave no answer: why, and what the owner can do about it.
-pub(super) fn trouble(code: &str, bot: &str, language: Language) -> String {
+/// Why a bot gave no answer, and what the owner can do about it.
+fn trouble(code: &str, bot: &str, language: Language) -> String {
     let resume = format!("`python3 -B bothub.py resume {bot}`");
     let (korean, english) = match code {
         "quota_exhausted" => (
             format!(
-                "사용 한도를 다 써서 답하지 못했습니다. 한도가 돌아오면 봇허브에서 {resume} 명령을 실행해 주세요."
+                "사용 한도를 다 썼습니다. 한도가 돌아오면 봇허브에서 {resume} 명령을 실행해 주세요."
             ),
             format!(
-                "It is out of quota and could not answer. Once the quota is back, run {resume} in Bot Hub."
+                "It is out of quota. Once the quota is back, run {resume} in Bot Hub."
             ),
         ),
         "login_required" | "modu_login_required" => (
             format!(
-                "로그인이 풀려서 답하지 못했습니다. 다시 로그인한 뒤 봇허브에서 {resume} 명령을 실행해 주세요."
+                "로그인이 풀려 있습니다. 다시 로그인한 뒤 봇허브에서 {resume} 명령을 실행해 주세요."
             ),
             format!(
-                "It is signed out and could not answer. Sign in again, then run {resume} in Bot Hub."
+                "It is signed out. Sign in again, then run {resume} in Bot Hub."
             ),
         ),
         "uncertain" => (
             format!(
-                "요청은 갔지만 답을 확인하지 못했습니다. 봇의 앱에 답이 와 있을 수 있습니다. 확인한 뒤 봇허브에서 {resume} 명령을 실행해 주세요."
+                "요청은 전달됐지만 답이 왔는지 알 수 없습니다. 봇의 앱에 답이 와 있을 수 있습니다. 확인한 뒤 봇허브에서 {resume} 명령을 실행해 주세요."
             ),
             format!(
                 "The request went out, but no answer could be confirmed. It may be in the bot's own app. \
@@ -178,7 +200,7 @@ pub(super) fn trouble(code: &str, bot: &str, language: Language) -> String {
         ),
         "route_paused" | "accounts_paused" | "accounts_unavailable" => (
             format!(
-                "봇허브에서 멈춰 있는 상태라 답하지 못했습니다. 이유를 확인한 뒤 {resume} 명령으로 풀어 주세요."
+                "봇허브에 멈춰 있습니다. 이유를 확인한 뒤 {resume} 명령으로 풀어 주세요."
             ),
             format!("Bot Hub has it on hold. Check why, then lift the hold with {resume}."),
         ),
@@ -192,7 +214,7 @@ pub(super) fn trouble(code: &str, bot: &str, language: Language) -> String {
             "The bot stopped with a question. Answer it in the sub-dots hub.".into(),
         ),
         "duet_credit_source_unverified" | "duet_consent_unbound" => (
-            "요금 사용 승인이 없어서 답하지 못했습니다. Duetomation에서 승인해 주세요.".into(),
+            "요금 사용 승인이 없습니다. Duetomation에서 승인해 주세요.".into(),
             "Its plan use is not approved. Approve it in Duetomation.".into(),
         ),
         "peer_key_unavailable" => (
@@ -232,8 +254,8 @@ pub(super) fn trouble(code: &str, bot: &str, language: Language) -> String {
             "Its turn did not come within a day, so the request expired.".into(),
         ),
         _ => (
-            "답하지 못했습니다.".into(),
-            "It could not answer.".into(),
+            "봇허브가 알린 이유는 아래와 같습니다.".into(),
+            "Bot Hub gives the reason below.".into(),
         ),
     };
     match language {
@@ -272,11 +294,11 @@ mod tests {
 
     #[test]
     fn a_long_answer_is_a_file_with_its_start_in_the_thread() {
-        let (shown, file) = answer("민지", "muse", "짧은 답", 133);
-        assert_eq!(shown, "**민지**\n짧은 답\n-# muse · 2m 13s");
+        let (shown, file) = answer("muse", "짧은 답", 133);
+        assert_eq!(shown, "짧은 답\n-# muse · 2m 13s");
         assert!(file.is_none());
         let long = format!("```\n{}\n```", "가".repeat(LONG));
-        let (shown, file) = answer("민지", "muse", &long, 5);
+        let (shown, file) = answer("muse", &long, 5);
         assert_eq!(shown.matches("```").count(), 2, "the cut fence is closed");
         assert!(shown.chars().count() < 2_000);
         assert_eq!(file.unwrap().bytes, long.as_bytes());

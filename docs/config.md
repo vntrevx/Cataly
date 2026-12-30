@@ -849,8 +849,12 @@ Use the same port number on both ends. Bot Hub refuses requests addressed to a d
 checklist for the launch project.” Cataly opens a task (`work.open`) in the first bot's Discord
 category, with one text channel per project and one public thread per task. Cataly watches the
 project channel automatically. Rename the category or ask Cataly to give the bot a name. You can
-use that name or its Bot Hub ID. The Discord sender is Cataly. Each answer starts with the
-bot's name.
+use that name or its Bot Hub ID.
+
+Give Cataly's role in the server **Manage Webhooks** so that each bot answers under its own name
+and picture. The setup invite does not ask for this permission because only this feature uses it.
+Cataly makes one webhook per project channel. Without the permission, Cataly posts the answers
+with the bot's name on top. Requests and notices in the thread always come from Cataly.
 
 Check who can see the home channel before you start. Cataly reuses rooms by their saved IDs.
 An unrelated room with the same name stays separate. When Cataly creates a room, it
@@ -880,9 +884,11 @@ A channel's external review assignment leaves existing task threads with their b
 **Limits and stopping.** Once registered, Cataly can follow up without a turn cap or approval
 for each request. Each turn can use provider quota. Bot Hub enforces its own permissions, queues,
 provider restrictions and five-hour dispatch limits on built-in routes. A registered worker
-reserves its own jobs. Each prompt can include up to 32 KiB of request and context. The request
-takes priority. Cataly keeps 128 KiB of recent thread text for context and includes up to 8 KiB
-per previous message. Check tasks with `cataly status work --all`.
+reserves its own jobs. When one of a bot's accounts is out of quota or signed out, Cataly asks
+again while Bot Hub has another account for that bot. Each prompt can include up to 32 KiB of
+request and context. The request takes priority. Cataly keeps 128 KiB of recent thread text for
+context and includes up to 8 KiB per previous message. Check tasks with
+`cataly status work --all`.
 
 Use **Stop** on the ops panel or ask Cataly to stop a task (`work.stop`). In rooms that go
 directly to a bot, send a configured `stop_words` entry alone to stop that thread's task or,
