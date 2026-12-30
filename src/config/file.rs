@@ -16,7 +16,7 @@ mod lead_model;
 mod source;
 
 pub(crate) use lead_model::{
-    Thinking, add_lead_instructions, cataly_section, set_cataly_cwd, set_lead_model,
+    ModelUndo, Thinking, add_lead_instructions, cataly_section, set_cataly_cwd, set_lead_model,
 };
 
 /// Device, inode, mode, owner, group, size and the modification and change times.

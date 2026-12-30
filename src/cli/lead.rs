@@ -10,7 +10,7 @@ use super::{CALL_TIMEOUT, Failure, exit, out, show};
 use crate::cli::args::Parsed;
 use crate::proto::method;
 
-/// A start binds within 30 s and a stop ends within 22 s (DESIGN 9.4); both with margin.
+/// One session start or stop, with margin.
 pub(super) const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(75);
 /// A Slack upload: ticket and completion calls plus the 60 s transfer.
 const UPLOAD_TIMEOUT: Duration = Duration::from_secs(150);
@@ -252,9 +252,9 @@ pub(super) fn print_tools(report: &crate::proto::ToolCapabilities) {
 }
 
 fn simple(hub: &mut Client, name: &str, params: Value, as_json: bool) -> Result<(), Failure> {
-    // A model switch can wait for the current turn before resolving and verifying the model.
     let timeout = if name == method::LEAD_MODEL {
-        LIFECYCLE_TIMEOUT
+        // An engine switch starts the replacement, then retires the previous lead.
+        LIFECYCLE_TIMEOUT * 2
     } else {
         CALL_TIMEOUT
     };

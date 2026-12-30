@@ -50,12 +50,12 @@ pub(crate) const IN_DOUBT_PREFIX: &str = "in-doubt:";
 /// Identity of the lead's one notice about its entries in doubt: a newer one replaces it while it
 /// waits, and it may come again once delivered.
 pub(crate) const IN_DOUBT_NOTICE: &str = "latest:in-doubt";
-/// Durable rollover memo, sent ahead of ordinary queued work in the successor.
+/// Durable lead handoff, sent ahead of ordinary queued work in the successor.
 pub(crate) const HANDOFF_PREFIX: &str = "lead-handoff:";
 /// Undelivered messages per target that are not the owner's. To admit one more, retire the
 /// oldest ordinary message or lead watch first, then the oldest urgent one. Failed rows
 /// remain for 7 days for their receipts.
-/// Owner messages and the rollover memo are never retired and do not count.
+/// Owner messages and lead handoffs are never retired and do not count.
 pub(crate) const INBOX_CAP: i64 = 200;
 
 // Older hubs flush ordinary prompts and some also flush workflow: rows. Neither may
@@ -72,6 +72,10 @@ fn mailbox(target: &str) -> [&str; 3] {
 
 pub(crate) fn reset_target(target: &str) -> String {
     format!("{RESET_TARGET_PREFIX}{target}")
+}
+
+pub(crate) fn engine_handoff_identity(previous: &str) -> String {
+    format!("{HANDOFF_PREFIX}engine:{previous}")
 }
 
 fn inbox_target<'a>(target: &'a str, sender: &str, identity: Option<&str>) -> Cow<'a, str> {
@@ -269,6 +273,8 @@ pub(crate) enum HostWrite {
     Session(SessionUpdate),
     /// Validated lead binding and anchor advancement in one commit.
     BindLead(SessionUpdate),
+    /// Record the fresh lead, replace the expected anchor and queue the handoff in one commit.
+    SwitchLead(Box<anchor::Switch>),
     /// A new/fork/branch identity of the current lead, without creating another launch attempt.
     ContinueLead(SessionUpdate),
     LeadIntent(anchor::Intent),
@@ -401,7 +407,8 @@ fn update(tx: &Transaction<'_>, u: &SessionUpdate, now: i64) -> rusqlite::Result
     let rows = tx.execute(
         "UPDATE sessions SET state = COALESCE(?2, state), session_id = COALESCE(?3, session_id), \
          session_file = COALESCE(?4, session_file), pid = COALESCE(?5, pid), \
-         fault = COALESCE(?6, fault), stop_how = COALESCE(?7, stop_how), \
+         fault = COALESCE(?6, fault), \
+         stop_how = CASE WHEN stop_how = 'rolled_over' THEN stop_how ELSE COALESCE(?7, stop_how) END, \
          stop_detail = COALESCE(?8, stop_detail), stop_ms = COALESCE(?9, stop_ms), updated_ms = ?10 \
          WHERE handle = ?1",
         params![
@@ -429,6 +436,7 @@ pub(super) fn write(
         HostWrite::Record(row) => record(tx, row),
         HostWrite::Session(u) => update(tx, u, now),
         HostWrite::BindLead(u) => anchor::bound(tx, u, now),
+        HostWrite::SwitchLead(change) => anchor::switched(tx, change, now),
         HostWrite::ContinueLead(u) => anchor::continued(tx, u, now),
         HostWrite::LeadIntent(i) => anchor::intent(tx, *i),
         HostWrite::Episode(change) => episode::write(tx, change, now),
@@ -1217,6 +1225,18 @@ impl Reads {
              AND state IN ('pending', 'sent', 'in_doubt') AND state IS 'pending' ORDER BY id"
         ))?;
         stmt.query_map(mailbox(target), inbox_from_row)?.collect()
+    }
+
+    /// Match outstanding replies in a waiting handoff, without loading the queued texts.
+    pub(crate) fn pending_engine_handoff(&self, digest: &str) -> rusqlite::Result<bool> {
+        let pattern = format!("{}:{digest}", engine_handoff_identity("*"));
+        self.0
+            .prepare_cached(
+                "SELECT 1 FROM inbox WHERE target = ?1 AND sender = ?2 AND owner = 0 \
+                 AND state IN ('pending', 'sent', 'in_doubt') AND state IS 'pending' \
+                 AND identity GLOB ?3",
+            )?
+            .exists(params![LEAD, HUB_SENDER, pattern])
     }
 
     /// Whether a pending urgent or owner message waits for the target.

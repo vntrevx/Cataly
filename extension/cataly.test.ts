@@ -141,8 +141,8 @@ test("only final assistant answers exclude commentary; user and general previews
 
 test.each([
 	["lane", "rpc", false, 1], ["lane", "rpc", true, 0], ["lane", "tui", false, 0],
-	["lead", "rpc", false, 0], ["none", "rpc", false, 0],
-] as const)("first acceptance persists only fresh headless lanes (%s, %s, marked=%s)", async (role, mode, marked, expected) => {
+	["lead", "rpc", false, 1], ["none", "rpc", false, 0],
+] as const)("first acceptance persists fresh headless sessions (%s, %s, marked=%s)", async (role, mode, marked, expected) => {
 	const pi = fakePi();
 	const ctx = ctxOf(pi);
 	ctx.mode = mode;

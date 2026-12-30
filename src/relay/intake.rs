@@ -136,10 +136,17 @@ pub(crate) struct Shared {
     pub(crate) tries: Arc<RwLock<()>>,
 }
 
-/// Only the hub can supply a pre-cut preview. It shares the outbox with ordinary answers.
+/// Only the hub can supply a pre-cut preview or a switch result bound to its acknowledgment.
 pub(crate) enum AnswerText {
     Plain(String),
-    Guidance { text: String, parts: Arc<[String]> },
+    Guidance {
+        text: String,
+        parts: Arc<[String]>,
+    },
+    Switch {
+        text: String,
+        route: Box<crate::store::relay::SwitchRoute>,
+    },
 }
 
 /// An answer the lead gave with its tool's `answer` operation, waiting for the relay's round.

@@ -614,6 +614,13 @@ async fn stream_cwd(config: &Config, store: &Store) -> std::path::PathBuf {
 
 #[allow(clippy::too_many_lines)]
 async fn serve(paths: &Paths, config: Config, store: Store) -> u8 {
+    let config = match crate::host::lead::recover_config(&store, &paths.config_file, config).await {
+        Ok(config) => config,
+        Err(error) => {
+            refuse(&format!("cataly hub: interrupted lead switch: {error}"));
+            return exit::FAILED;
+        }
+    };
     let (signals, listener) = match open(paths) {
         Ok(opened) => opened,
         Err(code) => return code,

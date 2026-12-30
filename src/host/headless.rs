@@ -2877,6 +2877,9 @@ async fn event_loop(inner: Arc<Inner>, mut events: mpsc::Receiver<Value>) {
     while let Some(frame) = events.recv().await {
         inner.on_frame(frame).await;
     }
+    // If EOF wins a race with retirement, keep the local child claimed through
+    // record_stop. A second reaper must see its exit proof, not an empty slot.
+    let mut proc = inner.proc.lock().await;
     {
         let mut st = inner.lock();
         if st.stopping {
@@ -2889,8 +2892,7 @@ async fn event_loop(inner: Arc<Inner>, mut events: mpsc::Receiver<Value>) {
             return;
         }
     }
-    let proc = inner.proc.lock().await.take();
-    let (detail, cleanup) = match proc {
+    let (detail, cleanup) = match proc.take() {
         Some(Proc::Child(child)) => {
             inner.rpc.end_input().await;
             let (exit, _) = child.close(CLOSE_WAIT, KILL_GRACE).await;
@@ -2904,6 +2906,7 @@ async fn event_loop(inner: Arc<Inner>, mut events: mpsc::Receiver<Value>) {
             )
         }
         Some(Proc::Remote(mut remote)) => {
+            drop(proc);
             // The worker reaps an OMP whose output ended, and acknowledges it.
             let (state, _) = remote.reaped().await;
             (
@@ -3261,6 +3264,12 @@ impl Control for Session {
 
     fn model_check(&self) -> Option<String> {
         self.inner.lock().model_check.clone()
+    }
+
+    async fn retire(&self) -> Result<StopRecord, String> {
+        let inner = &self.inner;
+        inner.settings.links.revoke_handle(&inner.handle, inner.pid);
+        Ok(inner.end("clean", None).await)
     }
 
     async fn close(&self, force: bool) -> Result<StopRecord, String> {

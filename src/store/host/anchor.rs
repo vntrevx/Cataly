@@ -83,6 +83,81 @@ pub(super) fn bound(
     Ok(done)
 }
 
+/// A file edit without a committed replacement binding must be undone on startup.
+pub(crate) const SWITCH_UNDO: &str = "lead_switch_undo";
+
+#[derive(Debug, Clone)]
+pub(crate) struct Switch {
+    pub(crate) previous: String,
+    pub(crate) candidate: SessionRow,
+    pub(crate) update: SessionUpdate,
+    pub(crate) handoff: Option<super::Admit>,
+    pub(crate) route: Option<crate::store::relay::SwitchRoute>,
+}
+
+/// The source of outstanding answers changes at the same time as the live binding.
+pub(super) fn switched(
+    tx: &Transaction<'_>,
+    change: &Switch,
+    now: i64,
+) -> rusqlite::Result<HostDone> {
+    let Switch {
+        previous,
+        candidate,
+        update,
+        handoff,
+        route,
+    } = change;
+    if let Some(route) = route {
+        route.verify(tx)?;
+    }
+    let (Some(id), Some(file)) = (&update.session_id, &update.session_file) else {
+        return Err(rusqlite::Error::InvalidQuery);
+    };
+    if candidate.handle != update.handle
+        || handoff.as_ref().is_some_and(|memo| {
+            let prefix = super::engine_handoff_identity(previous);
+            !memo.identity.as_deref().is_some_and(|id| {
+                id == prefix
+                    || id
+                        .strip_prefix(&prefix)
+                        .is_some_and(|tail| tail.starts_with(':'))
+            })
+        })
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    // Unlike a resume, an engine switch must not reuse any proven conversation or file.
+    if !tx
+        .prepare(
+            "SELECT 1 FROM lead_anchor WHERE handle = ?1 AND NOT EXISTS (\
+             SELECT 1 FROM lead_bindings WHERE session_id = ?2 OR session_file = ?3)",
+        )?
+        .exists(params![previous, id, file])?
+    {
+        return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+            std::io::Error::other("lead anchor changed or switch candidate is not fresh"),
+        )));
+    }
+    super::record(tx, candidate)?;
+    bound(tx, update, now)?;
+    // The old process no longer owns the lead. Until its exit is proven, keep its handle
+    // separate from ordinary live-session recovery (an OMP lease is not an exit receipt).
+    tx.execute(
+        "UPDATE sessions SET state = 'held', stop_how = 'rolled_over' WHERE handle = ?1",
+        [previous],
+    )?;
+    if let Some(memo) = handoff
+        && !matches!(super::admit(tx, memo, now)?, super::Admitted::Stored(_))
+    {
+        return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+            std::io::Error::other("lead switch handoff was not admitted"),
+        )));
+    }
+    tx.execute("DELETE FROM meta WHERE key = ?1", [SWITCH_UNDO])?;
+    Ok(HostDone::Done)
+}
+
 /// A continuation replaces the current anchor's identity, never a newer launch's anchor.
 /// The binding and session row move together, including selection by a configured session ID.
 /// The original launch's ownership provenance, runtime and binding time stay unchanged.
@@ -142,6 +217,22 @@ pub(super) fn maintain(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 }
 
 impl Reads {
+    pub(crate) fn retiring_leads(&self) -> rusqlite::Result<Vec<String>> {
+        self.0
+            .prepare_cached(
+                "SELECT handle FROM sessions WHERE role = 'lead' \
+                 AND stop_how = 'rolled_over' AND stop_ms IS NULL",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect()
+    }
+
+    pub(crate) fn is_lead_handle(&self, handle: &str) -> rusqlite::Result<bool> {
+        self.0
+            .prepare_cached("SELECT 1 FROM lead_anchor WHERE handle = ?1")?
+            .exists([handle])
+    }
+
     /// The only resolver for current and pinned lead identity. Unbound attempts are never candidates.
     pub(crate) fn lead_target(&self, pin: Option<&str>) -> rusqlite::Result<Selection> {
         let (current, ever_started, intent, hold): (Option<String>, bool, String, Option<String>) =

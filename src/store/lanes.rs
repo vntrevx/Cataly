@@ -455,6 +455,21 @@ fn report_row(r: &Row<'_>) -> rusqlite::Result<ReportRow> {
     })
 }
 
+/// A work session can journal a thread before it has a lane record (including while
+/// queued for a worker). Check both claims in one snapshot, also at lead cutover.
+pub(super) fn claims_thread(
+    db: &rusqlite::Connection,
+    thread: &str,
+    origin: &str,
+) -> rusqlite::Result<bool> {
+    db.prepare_cached(
+        "SELECT 1 FROM thread_journal j WHERE j.source = ?2 \
+         AND NOT EXISTS (SELECT 1 FROM lanes WHERE key = j.lane) \
+         UNION ALL SELECT 1 FROM lanes WHERE thread = ?1 AND state != 'closed'",
+    )?
+    .exists(params![thread, origin])
+}
+
 impl Reads {
     pub(crate) fn lane(&self, key: &str) -> rusqlite::Result<Option<LaneRow>> {
         self.0
@@ -486,6 +501,10 @@ impl Reads {
             .query_row([key], |r| r.get::<_, Option<i64>>(0))
             .optional()
             .map(Option::flatten)
+    }
+
+    pub(crate) fn claims_thread(&self, thread: &str, origin: &str) -> rusqlite::Result<bool> {
+        claims_thread(&self.0, thread, origin)
     }
 
     /// The run seen when routing pins a new hand-off until the writer records it.

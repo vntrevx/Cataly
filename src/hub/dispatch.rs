@@ -722,7 +722,7 @@ async fn lead_status(hub: &Hub, caller: &Authority) -> Result<Value, Failure> {
     Ok(value)
 }
 
-/// Only an interrupted saved switch should change the lead's settings from the CLI.
+/// An engine change also saves the setting: the new anchor cannot resume on the old engine.
 async fn lead_model(hub: &Hub, selector: &str, caller: &Authority) -> Result<String, String> {
     if Recovery::parse(selector).is_some() {
         let session = hub.lead.live()?;
@@ -736,6 +736,15 @@ async fn lead_model(hub: &Hub, selector: &str, caller: &Authority) -> Result<Str
                 })
                 .await;
         }
+    } else if *caller == Authority::Owner
+        && let Some(source) = hub.lead.snapshot()
+        && source.changes_engine(selector)
+    {
+        return Box::pin(
+            hub.lead
+                .switch_engine(&hub.jobs, &source, selector, None, None, None),
+        )
+        .await;
     }
     hub.lead.set_model(selector).await
 }

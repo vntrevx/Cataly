@@ -198,6 +198,10 @@ impl Control for Hosting {
         each!(self, s => s.model_check())
     }
 
+    async fn retire(&self) -> Result<StopRecord, String> {
+        each!(self, s => s.retire().await)
+    }
+
     async fn close(&self, force: bool) -> Result<StopRecord, String> {
         each!(self, s => s.close(force).await)
     }

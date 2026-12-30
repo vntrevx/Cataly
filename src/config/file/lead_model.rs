@@ -48,6 +48,49 @@ pub(crate) fn set_lead_model(
     model: &str,
     thinking: Thinking<'_>,
 ) -> Result<String, String> {
+    edit_model(text, model, thinking, None)
+}
+
+type ModelEdits = Vec<(std::ops::Range<usize>, String)>;
+
+/// Only the replaced TOML fields, not a second copy of the owner's configuration.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct ModelUndo {
+    published: String,
+    changes: ModelEdits,
+}
+
+impl ModelUndo {
+    pub(crate) fn prepare(text: &str, model: &str) -> Result<(String, Self), String> {
+        let mut changes = Vec::new();
+        let edited = edit_model(text, model, Thinking::Clear, Some(&mut changes))?;
+        let published = crate::config::sha256_hex(edited.as_bytes());
+        Ok((edited, Self { published, changes }))
+    }
+
+    pub(crate) fn published(&self) -> &str {
+        &self.published
+    }
+
+    /// Reverse the same edits in reverse order, only against the exact file we published.
+    pub(crate) fn restore(self, mut text: String) -> Result<String, String> {
+        if crate::config::sha256_hex(text.as_bytes()) != self.published {
+            return Err("the lead configuration changed during the switch".into());
+        }
+        for (range, old) in self.changes.into_iter().rev() {
+            text.get(range.clone()).ok_or("invalid lead model edit")?;
+            text.replace_range(range, &old);
+        }
+        Ok(text)
+    }
+}
+
+fn edit_model(
+    text: &str,
+    model: &str,
+    thinking: Thinking<'_>,
+    undo: Option<&mut ModelEdits>,
+) -> Result<String, String> {
     let parsed = document(text)?;
     let section = section_name(parsed.get_ref())?;
     let inserted = match parsed.get_ref().get(section) {
@@ -140,10 +183,22 @@ pub(crate) fn set_lead_model(
         }
         (None, None) => {}
     }
+    apply_model_edits(text, edits, undo)
+}
+
+fn apply_model_edits(
+    text: &str,
+    mut edits: ModelEdits,
+    mut undo: Option<&mut ModelEdits>,
+) -> Result<String, String> {
     // Order by descending source position so edits never shift the remaining spans.
     edits.sort_unstable_by_key(|(range, _)| Reverse(range.start));
     let mut output = text.to_owned();
     for (range, replacement) in edits {
+        if let Some(changes) = &mut undo {
+            let old = output.get(range.clone()).ok_or("invalid lead model span")?;
+            changes.push((range.start..range.start + replacement.len(), old.to_owned()));
+        }
         output.replace_range(range, &replacement);
     }
     Ok(output)

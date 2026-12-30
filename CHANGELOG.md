@@ -5,6 +5,9 @@
 - Use Google Gemini for local headless chat or individual work sessions through
   the official Antigravity CLI. Sign in with `agy login` and choose a model from
   `agy models`. Existing OMP sessions and defaults stay on OMP.
+- Ask Cataly to switch the lead between OMP and Antigravity. It checks the new
+  engine before handing off recent work context to a new conversation. Existing
+  work sessions stay on their own models.
 - Cataly can ask your [Bot Hub bots](docs/config.md#bot-hub-bots-in-discord) by
   name, have them take turns in one Discord thread and follow up as often as
   needed. You can talk to a bot directly in its project channel or task thread.

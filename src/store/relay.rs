@@ -96,6 +96,93 @@ pub(crate) struct HandoffRow {
     pub(crate) created_ms: i64,
 }
 
+/// The authenticated request before the lead chooses where to post its acknowledgment.
+#[derive(Debug, Clone)]
+pub(crate) struct SwitchRoute {
+    binding: lead::ResetBinding,
+    room: String,
+    message: String,
+    digest: String,
+    admitted_ms: i64,
+    discord: Option<crate::lanes::ReplyThreads>,
+}
+
+impl SwitchRoute {
+    /// Only the request's own answer counts, not a joined answer or a follow-up. A closed
+    /// thread can move the remaining parts back to the original room, but nowhere else.
+    fn confirmed(&self, db: &Transaction<'_>) -> rusqlite::Result<String> {
+        // A Discord thread started from the request has its snowflake, but a work
+        // session can claim it even while the replacement is starting.
+        let thread = match &self.discord {
+            Some(policy) => {
+                let claimed = super::lanes::claims_thread(
+                    db,
+                    &format!("discord:{}", self.message),
+                    &format!("discord:{}/{}", self.room, self.message),
+                )?;
+                policy.permits(claimed).then(|| self.message.clone())
+            }
+            None if self.binding.relay == "slack" => {
+                crate::relay::slack::answer_thread(&self.room, &self.message)
+            }
+            None => None,
+        };
+        db.query_row(
+            "SELECT p.destination FROM handoffs h JOIN bindings b USING (relay) \
+             JOIN outbox_parts p ON p.relay = h.relay AND p.room = h.room \
+             AND p.source = h.message AND p.turn = 0 \
+             WHERE h.relay = ?1 AND h.room = ?2 AND h.message = ?3 AND h.target = ?4 \
+             AND h.digest = ?5 AND h.created_ms = ?6 AND h.state IN ('handed', 'delivered') \
+             AND b.account = ?7 AND b.owner = ?8 AND b.created_ms = ?9 \
+             AND h.answer = 'posted' AND NOT EXISTS (\
+                 SELECT 1 FROM outbox_parts a WHERE a.relay = h.relay AND a.room = h.room \
+                 AND a.source = h.message AND a.turn = 0 AND (a.state <> 'confirmed' \
+                     OR a.uncertain OR a.destination IS NULL OR a.destination NOT IN (?2, ?10))) \
+             ORDER BY p.idx DESC LIMIT 1",
+            params![
+                self.binding.relay,
+                self.room,
+                self.message,
+                inbox::LEAD,
+                self.digest,
+                self.admitted_ms,
+                self.binding.account,
+                self.binding.owner,
+                self.binding.created_ms,
+                thread.as_ref().unwrap_or(&self.room),
+            ],
+            |r| r.get(0),
+        )
+    }
+
+    /// Recheck under the writer lock before changing the anchor or admitting a continuation.
+    pub(crate) fn verify(&self, tx: &Transaction<'_>) -> rusqlite::Result<()> {
+        self.confirmed(tx).map(drop)
+    }
+
+    /// Both starting a replacement and posting its result need the same proof as cutover.
+    pub(crate) async fn destination(
+        &mut self,
+        store: &super::Store,
+        lanes: &crate::lanes::Lanes<impl crate::host::Runtime>,
+    ) -> Result<String, String> {
+        if self.binding.relay == "discord" {
+            self.discord = lanes.reply_threads(&self.room).await;
+        }
+        let route = self.clone();
+        store
+            .read(move |r| {
+                let snapshot = r.0.unchecked_transaction()?;
+                let destination = route.confirmed(&snapshot).optional()?;
+                snapshot.commit()?;
+                Ok(destination)
+            })
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "no confirmed acknowledgment on the original reply route".into())
+    }
+}
+
 /// Only an answer or its replacement final settles the request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Report {
@@ -2099,6 +2186,36 @@ impl Reads {
             .optional()
     }
 
+    pub(crate) fn switch_route(
+        &self,
+        relay: &str,
+        room: &str,
+        message: &str,
+        admitted_ms: i64,
+    ) -> rusqlite::Result<Option<SwitchRoute>> {
+        let Some(binding) = self.reset_binding(relay)? else {
+            return Ok(None);
+        };
+        let Some(hand) = self.handoff(relay, room, message)? else {
+            return Ok(None);
+        };
+        if hand.target != inbox::LEAD
+            || hand.created_ms != admitted_ms
+            || !matches!(hand.state.as_str(), "handed" | "delivered")
+            || hand.answer != "waiting"
+        {
+            return Ok(None);
+        }
+        Ok(Some(SwitchRoute {
+            binding,
+            room: hand.room,
+            message: hand.message,
+            digest: hand.digest,
+            admitted_ms,
+            discord: None,
+        }))
+    }
+
     /// The owner's own words of a message handed off to `target`, and when it was admitted: the
     /// proof an owner-bound lead op cites (plan §7). `None` when no such hand-off exists; the text
     /// is empty when the owner wrote nothing of his own (a forward, an attachment alone).
@@ -2553,7 +2670,8 @@ impl Reads {
         Ok(out)
     }
 
-    /// Original transcripts of recently delivered requests, restricted to proven retired leads.
+    /// A turn can outlive the follow-up window without posting progress. Its first answer
+    /// still belongs to the transcript that received the request.
     pub(crate) fn retired_answer_files(
         &self,
         relay: &str,
@@ -2564,16 +2682,13 @@ impl Reads {
              JOIN receipts r ON (r.target, r.request_id) = (h.target, h.request_id) \
              JOIN inbox i ON i.id = r.inbox_id \
              JOIN deliveries d ON d.id = i.delivery_id AND d.target = h.target \
-             WHERE h.relay = ?1 AND h.target = ?2 AND (h.created_ms >= ?3 OR \
-               (h.answer = 'waiting' AND EXISTS (SELECT 1 FROM outbox_parts p \
-                WHERE p.relay = h.relay AND p.room = h.room \
-                AND p.source BETWEEN h.message || ?4 AND h.message || ?4 || '~'))) \
-               AND h.answer IN ('waiting', 'posting', 'posted') \
+             WHERE h.relay = ?1 AND h.target = ?2 AND (h.answer = 'waiting' OR \
+               (h.created_ms >= ?3 AND h.answer IN ('posting', 'posted'))) \
                AND h.state IN ('handed', 'delivered') \
                AND EXISTS (SELECT 1 FROM sessions s WHERE s.session_file = d.session_file \
                            AND s.role = 'lead' AND s.stop_how = 'rolled_over')",
         )?;
-        stmt.query_map(params![relay, inbox::LEAD, since, PROGRESS_SUFFIX], |r| {
+        stmt.query_map(params![relay, inbox::LEAD, since], |r| {
             Ok((r.get(0)?, r.get(1)?))
         })?
         .collect()
