@@ -19,7 +19,7 @@ use crate::store::lead::LeadWrite;
 /// (DESIGN 9.3, COORD-13), besides the reply the relay posts in the room; intake stops are the
 /// owner's to fix and stay with him. Configured dialog cancellations likewise go only to the
 /// owner: even an older urgent notice must not prompt the lead to try again.
-const TO_LEAD: [EventKind; 25] = [
+const TO_LEAD: [EventKind; 26] = [
     EventKind::LaneAlert,
     EventKind::ModelFallback,
     EventKind::ModelRestored,
@@ -38,6 +38,7 @@ const TO_LEAD: [EventKind; 25] = [
     EventKind::PrCheckFailed,
     EventKind::PrMerged,
     EventKind::PrClosed,
+    EventKind::PrReadyForReview,
     EventKind::RelayHeld,
     EventKind::WorkSubmitted,
     EventKind::WorkMessage,
@@ -69,6 +70,10 @@ fn initial_ci(e: &EventRecord) -> Option<String> {
 fn routed(e: &EventRecord, cataly_threads: bool) -> bool {
     if e.kind == EventKind::PrBaseline.name() {
         return initial_ci(e).is_some();
+    }
+    if e.kind == EventKind::PrReadyForReview.name() {
+        // The follower only requests a wake when it has no direct destination.
+        return e.urgent;
     }
     e.kind != EventKind::LaneAlert.name()
         || cataly_threads
@@ -746,6 +751,18 @@ mod tests {
             dry: false,
             fields: fields.map(str::to_string),
         }
+    }
+
+    #[test]
+    fn a_ready_notice_only_wakes_the_lead_without_direct_delivery() {
+        let mut e = record(
+            EventKind::PrReadyForReview,
+            Some(r#"{"lane":"a","run_id":"b"}"#),
+        );
+        assert!(!routed(&e, true));
+        e.urgent = true;
+        assert!(routed(&e, false));
+        assert!(job_route(&e).lane.is_none());
     }
 
     #[test]

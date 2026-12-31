@@ -3450,14 +3450,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn voice_reports_follow_the_current_run_after_reopen() {
+    async fn voice_and_status_reports_follow_the_current_run_after_reopen() {
         let (store, _writer, dir) = crate::store::tests::open_temp("voice-reports");
-        let (lanes, mut rec) = registration_lane(store.clone(), &dir).await;
+        let (lanes, mut rec) = registration_lane(store, &dir).await;
         let base = rec.opened_ms;
         for (key, thread, state) in [
             ("alpha", "t2", State::Running),
             ("omega", "t1", State::Running),
-            ("closed", "t3", State::Closed),
+            ("closed", "t1", State::Closed),
         ] {
             let mut other = rec.clone();
             other.key = key.into();
@@ -3501,28 +3501,31 @@ mod tests {
         let (_, rev) = lanes.load(&rec.key).await.unwrap();
         rec.run_id = "reopened".into();
         rec.opened_ms = base + 150;
-        assert!(matches!(
-            store
-                .lanes(LaneWrite::Save {
-                    key: rec.key.clone(),
-                    state: rec.state.name().into(),
-                    outcome: None,
-                    thread: rec.thread.clone(),
-                    opened_ms: rec.opened_ms,
-                    closed_ms: None,
-                    record: serde_json::to_string(&rec).unwrap(),
-                    expect: Some(rev),
-                    note: Some("reopened".into()),
-                    owner: None,
-                })
-                .await
-                .unwrap(),
-            LaneDone::Saved(_)
-        ));
+        lanes
+            .save(&rec, Some(rev), Some("reopened".into()))
+            .await
+            .unwrap();
         assert_eq!(
             lanes.newest_reports(8, 350).await.unwrap(),
             [omega.as_str(), alpha.as_str()].join("\n")
         );
+
+        let check = async |row: &Value, key: &str, expected: Value| {
+            let single = lanes.status(Some(key), false).await.unwrap();
+            assert_eq!(row["key"], key);
+            assert_eq!(row.get("last_report"), Some(&expected));
+            assert!(row.get("report_error").is_none(), "{row}");
+            assert!(single[0].get("report_error").is_none(), "{single}");
+            assert_eq!(row.get("last_report"), single[0].get("last_report"));
+            assert_eq!(row["status"], single[0]["status"].as_str().unwrap());
+        };
+        let latest = |text: &str| json!({ "at_ms": base + 200, "text": text });
+        let open = lanes.status(None, false).await.unwrap();
+        assert_eq!(open.as_array().unwrap().len(), 3);
+        assert_eq!(open[0]["run_id"], "reopened");
+        check(&open[0], "registration", Value::Null).await;
+        check(&open[1], "omega", latest("omega")).await;
+        check(&open[2], "alpha", latest("alpha")).await;
 
         report(
             "registration",
@@ -3541,6 +3544,45 @@ mod tests {
             lanes.newest_reports(2, 350).await.unwrap(),
             [new.as_str(), omega.as_str()].join("\n")
         );
+        let all = lanes.status(None, true).await.unwrap();
+        assert_eq!(all.as_array().unwrap().len(), 4);
+        check(&all[0], "registration", latest("new run")).await;
+        let closed = json!({ "at_ms": base + 350, "text": "closed" });
+        check(&all[1], "closed", closed).await;
+        check(&all[2], "omega", latest("omega")).await;
+        check(&all[3], "alpha", latest("alpha")).await;
+    }
+
+    #[tokio::test]
+    async fn unavailable_reports_leave_inbox_and_hold_clocks_readable() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("status-reports");
+        let (lanes, mut held) = registration_lane(store, &dir).await;
+        held.key = "waiting".into();
+        held.state = State::Held;
+        lanes.save(&held, None, Some("held".into())).await.unwrap();
+
+        let db = rusqlite::Connection::open(dir.join("cataly.db")).unwrap();
+        db.execute_batch(
+            "INSERT INTO inbox (target, sender, text, urgent, owner, state, created_ms, updated_ms)
+             VALUES ('registration', 'lead', 'check', 0, 0, 'in_doubt', 10, 20);
+             ALTER TABLE reports RENAME TO unavailable_reports;",
+        )
+        .unwrap();
+        let rows = lanes.status(None, false).await.unwrap();
+        let check = |row: &Value, state: &str| {
+            assert_eq!(row["state"], state);
+            assert_eq!(row.get("last_report"), Some(&Value::Null));
+            assert!(
+                row["report_error"].as_str().is_some_and(|e| !e.is_empty()),
+                "{row}"
+            );
+        };
+        check(&rows[0], "running");
+        check(&rows[1], "held");
+        assert_eq!(rows[0]["waits"][0]["reason"], "in_doubt");
+        assert_eq!(rows[0]["waits"][0]["since_ms"], 20);
+        assert_eq!(rows[1]["waits"][0]["reason"], "work_held");
+        assert!(rows[1]["waits"][0]["since_ms"].is_number());
     }
 
     #[tokio::test]

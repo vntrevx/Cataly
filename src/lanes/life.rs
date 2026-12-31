@@ -450,6 +450,20 @@ impl<R: Runtime> Lanes<R> {
         self.stop_run(key, run, reason, None).await
     }
 
+    /// A stop receipt must not describe a replacement run, even if it has the same work key.
+    pub(crate) async fn parked_cleanup(
+        &self,
+        key: &str,
+        run: &str,
+    ) -> Option<crate::host::startup::Cleanup> {
+        let (rec, _) = self.load(key).await.ok()?;
+        (rec.run_id == run
+            && rec.state == State::Closed
+            && rec.outcome.as_deref() == Some("parked")
+            && rec.pending_reopen.is_none())
+        .then(|| rec.startup_cleanup.unwrap_or_default())
+    }
+
     pub(super) async fn stop_run(
         &self,
         key: &str,

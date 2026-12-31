@@ -577,7 +577,7 @@ mod tests {
         let mut commands = ctx.commands.lock().await;
         let mut next = || commands.try_recv().unwrap();
         for pr in ["o/r#1", "o/r#1", "o/r#2"] {
-            jobs.pr_follow(pr, None, None, None).await.unwrap();
+            jobs.pr_follow(pr, None, None, None, None).await.unwrap();
             sched.command(&ctx, next()).await.unwrap();
             sched.reconcile(&ctx, &ctx.config()).await.unwrap();
             assert_eq!(sched.heap.len(), 1);
@@ -608,7 +608,9 @@ mod tests {
         assert!(sched.slots.is_empty());
 
         // A late completion cannot advance a new slot's first read.
-        jobs.pr_follow("o/r#1", None, None, None).await.unwrap();
+        jobs.pr_follow("o/r#1", None, None, None, None)
+            .await
+            .unwrap();
         sched.command(&ctx, next()).await.unwrap();
         let row = stored().await.unwrap().unwrap();
         let stale = Command::Finished {

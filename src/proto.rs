@@ -809,8 +809,22 @@ pub(crate) struct TargetParams {
     /// own thread.
     #[serde(default)]
     pub(crate) thread: Option<String>,
+    /// `pr.follow`: omit to keep the current preference, initially off.
+    #[serde(
+        default,
+        deserialize_with = "ready_preference",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(crate) notify_ready: Option<bool>,
     #[serde(default)]
     pub(crate) request_id: Option<String>,
+}
+
+/// A supplied preference must be a boolean. `Option<bool>` alone would accept null as omission.
+fn ready_preference<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    bool::deserialize(d)
+        .map(Some)
+        .map_err(|_| serde::de::Error::custom("notify_ready must be a boolean"))
 }
 
 /// One followed PR.
@@ -828,6 +842,9 @@ pub(crate) struct PrView {
     /// The thread the follow named for that work session, `none` included; absent: its own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) thread: Option<String>,
+    /// Whether to report a transition from draft to ready for review.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) notify_ready: bool,
 }
 
 /// `pr.list` reply.
@@ -890,6 +907,30 @@ mod tests {
             code::BAD_REQUEST
         );
         assert_eq!(decode(r#"{"v":1,"id":3}"#).unwrap_err().id, 3);
+    }
+
+    #[test]
+    fn pr_ready_preference_distinguishes_omission_from_a_boolean() {
+        let parse = |raw| serde_json::from_value::<TargetParams>(raw).map(|p| p.notify_ready);
+        assert_eq!(parse(serde_json::json!({})).unwrap(), None);
+        for flag in [true, false] {
+            let params = serde_json::json!({ "notify_ready": flag });
+            assert_eq!(parse(params).unwrap(), Some(flag));
+        }
+        for invalid in [Value::Null, 1.into(), "false".into()] {
+            let err = parse(serde_json::json!({ "notify_ready": invalid })).unwrap_err();
+            assert!(err.to_string().contains("notify_ready"), "{err}");
+        }
+    }
+
+    #[test]
+    fn pr_list_without_a_ready_preference_still_round_trips() {
+        let old = serde_json::json!({
+            "pr": "o/r#1", "job": "@pr", "since_ms": 1000, "state": "open", "error": null
+        });
+        let view: PrView = serde_json::from_value(old.clone()).unwrap();
+        assert!(!view.notify_ready);
+        assert_eq!(serde_json::to_value(view).unwrap(), old);
     }
 
     #[test]

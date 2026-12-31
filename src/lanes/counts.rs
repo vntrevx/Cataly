@@ -133,7 +133,7 @@ impl<R: Runtime> Lanes<R> {
         let newest = self
             .env
             .store
-            .read(crate::store::Reads::newest_open_reports)
+            .read(|r| r.newest_reports(true))
             .await
             .map_err(|e| e.to_string())?;
         let lines: Vec<String> = newest

@@ -1,5 +1,8 @@
 //! Shared work-session summaries and the owner-only stop control on proof cards and the panel.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+
 use super::status::{cut, t};
 use crate::config::Language;
 use crate::lanes::ThreadStatus;
@@ -7,6 +10,64 @@ use serde_json::{Value, json};
 
 const STOP: &str = "ops:stop:";
 pub(super) const LIST: &str = "ops:work:";
+
+/// A linked command can register and be retired between the two reads of the
+/// stream table. Remember that registration only for the overlapping Stop.
+#[derive(Default)]
+pub(crate) struct Stops(Mutex<Vec<Arc<Observation>>>);
+
+struct Observation {
+    key: String,
+    run: String,
+    registered: AtomicBool,
+}
+
+pub(crate) struct Stop<'a> {
+    stops: &'a Stops,
+    observation: Arc<Observation>,
+}
+
+impl Stops {
+    pub(crate) fn observe(&self, key: &str, run: &str) -> Stop<'_> {
+        let observation = Arc::new(Observation {
+            key: key.into(),
+            run: run.into(),
+            registered: AtomicBool::new(false),
+        });
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Arc::clone(&observation));
+        Stop {
+            stops: self,
+            observation,
+        }
+    }
+
+    pub(crate) fn registered(&self, key: &str, run: &str) {
+        for stop in self.0.lock().unwrap_or_else(PoisonError::into_inner).iter() {
+            if stop.key == key && stop.run == run {
+                stop.registered.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+impl Stop<'_> {
+    pub(crate) fn saw_registration(&self) -> bool {
+        self.observation.registered.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.stops
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|stop| !Arc::ptr_eq(stop, &self.observation));
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) enum Action<'a> {

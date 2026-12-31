@@ -38,7 +38,7 @@ const BEFORE_WORK_MODEL: &str = "Cataly operations. Set op and the named fields 
     timers, timer.set (name, text, at or cron + zone, message?), timer.cancel (name, reason?). \
     promise.set (message, one of at within 36h, every or key), promise.end (message). \
     pr.follow (pr, name?, key?: responsible work session; feedback and new failures, not CI approval, \
-    thread?: discord:<thread> or none), pr.unfollow (pr, name?). \
+    thread?: discord:<thread> or none, notify_ready?), pr.unfollow (pr, name?). \
     pr.list: all followed PRs and their work session and thread links.\n\
     Records: digest (since?), inbox, inbox.confirm (index): verify delivery without resending. \
     relay.recover (room): release an uncertain hand-off without dropping queued messages. \

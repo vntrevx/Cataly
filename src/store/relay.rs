@@ -2186,13 +2186,14 @@ impl Reads {
             .optional()
     }
 
+    /// The pending reply route and the inbox request from that same hand-off.
     pub(crate) fn switch_route(
         &self,
         relay: &str,
         room: &str,
         message: &str,
         admitted_ms: i64,
-    ) -> rusqlite::Result<Option<SwitchRoute>> {
+    ) -> rusqlite::Result<Option<(SwitchRoute, String)>> {
         let Some(binding) = self.reset_binding(relay)? else {
             return Ok(None);
         };
@@ -2206,14 +2207,15 @@ impl Reads {
         {
             return Ok(None);
         }
-        Ok(Some(SwitchRoute {
+        let route = SwitchRoute {
             binding,
             room: hand.room,
             message: hand.message,
             digest: hand.digest,
             admitted_ms,
             discord: None,
-        }))
+        };
+        Ok(Some((route, hand.request_id)))
     }
 
     /// The owner's own words of a message handed off to `target`, and when it was admitted: the

@@ -326,6 +326,7 @@ pub(super) async fn tick(
     if matches!(owner, Owner::Pr(_)) {
         state.pr_follows = memory.take_condition(pr::FOLLOW);
         state.pr_links = memory.take_condition(pr::LINK);
+        state.pr_ready = memory.take_condition(pr::READY);
         state.pr_destinations = job.destinations.len();
     }
     state.memory = memory.into_writes();
