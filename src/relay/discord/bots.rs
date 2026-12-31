@@ -229,7 +229,14 @@ impl BotRooms {
             .or(config.discord.channels.first().copied())
             .ok_or("bots work in Discord threads: set [discord] owner and channels first")?;
         let mut room = rest.channel(home).await.map_err(|e| e.why)?;
-        // A thread is seen by whoever sees its channel.
+        if channel_kind(&room) == Some(ChannelType::PrivateThread) {
+            return Err(
+                "the bots' channels show to whoever sees the home channel, and [discord] home is a \
+                 private thread: set a channel as home"
+                    .into(),
+            );
+        }
+        // A public thread is seen by whoever sees its channel.
         if channel_kind(&room).is_some_and(ChannelType::is_thread)
             && let Some(parent) = id_field(&room, "parent_id")
         {

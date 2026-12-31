@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use hyper::Method;
 use hyper::header::{AUTHORIZATION, HeaderValue};
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use crate::config::session::Bothub;
@@ -43,6 +43,25 @@ impl Failure {
     }
 }
 
+/// Whether this is one of Bot Hub's own codes. Prose can hold anything, and a code is shown.
+fn is_code(text: &str) -> bool {
+    text.len() <= 80
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn coded<'de, D: Deserializer<'de>>(from: D) -> Result<Option<String>, D::Error> {
+    let reason = Option::<String>::deserialize(from)?;
+    Ok(reason.map(|r| {
+        if is_code(&r) {
+            r
+        } else {
+            "other_reason".into()
+        }
+    }))
+}
+
 /// One bot Bot Hub lets Cataly ask.
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct Route {
@@ -50,6 +69,7 @@ pub(super) struct Route {
     pub(super) configured: bool,
     #[serde(default)]
     peer: bool,
+    #[serde(default, deserialize_with = "coded")]
     pub(super) paused: Option<String>,
     #[serde(default)]
     pub(super) queued: u64,
@@ -79,6 +99,7 @@ pub(super) struct Job {
     state: String,
     sent_at: Option<i64>,
     output: Option<String>,
+    #[serde(default, deserialize_with = "coded")]
     error: Option<String>,
 }
 
@@ -103,7 +124,8 @@ impl Job {
                     .ok_or_else(|| "empty_answer".into()),
             ),
             "failed" | "blocked" => Some(Err(self.error.unwrap_or(self.state))),
-            _ => Some(Err(self.state)),
+            state if is_code(state) => Some(Err(self.state)),
+            _ => Some(Err("other_reason".into())),
         }
     }
 }
@@ -123,15 +145,11 @@ fn authorization(bothub: &Bothub) -> Result<HeaderValue, Failure> {
     Ok(header)
 }
 
-/// Bot Hub's own code for a refusal, never its prose.
+/// Bot Hub's own code for a refusal.
 fn code(answer: &Response) -> Option<String> {
     let body: Value = serde_json::from_slice(&answer.body).ok()?;
     let code = body.pointer("/error/code")?.as_str()?;
-    (code.len() <= 80
-        && code
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'))
-    .then(|| code.to_string())
+    is_code(code).then(|| code.to_string())
 }
 
 async fn post<T: DeserializeOwned>(
@@ -242,6 +260,15 @@ mod tests {
             ended(json!({ "id": "1", "state": "blocked", "error": "dots_not_active" })),
             Err("dots_not_active".into())
         );
+        // Only a code is shown to the owner.
+        assert_eq!(
+            ended(json!({ "id": "1", "state": "failed", "error": "see /home/me/key: abc" })),
+            Err("other_reason".into())
+        );
+        assert_eq!(
+            ended(json!({ "id": "1", "state": "Gave up." })),
+            Err("other_reason".into())
+        );
         // A state that holds the bot says more than the provider's own code.
         assert_eq!(
             ended(json!({ "id": "1", "state": "quota_exhausted", "error": "gemini_limit" })),
@@ -257,5 +284,23 @@ mod tests {
         assert_eq!(route(json!(24)).used_up(), None);
         assert_eq!(route(json!(25)).used_up(), Some(25));
         assert_eq!(route(Value::Null).used_up(), None);
+    }
+
+    #[test]
+    fn a_hold_stays_one_whatever_its_reason() {
+        let paused = |why: Value| -> Option<String> {
+            serde_json::from_value::<Route>(json!({ "paused": why }))
+                .unwrap()
+                .paused
+        };
+        assert_eq!(
+            paused(json!("quota_exhausted")).as_deref(),
+            Some("quota_exhausted")
+        );
+        assert_eq!(
+            paused(json!("Ask me first.")).as_deref(),
+            Some("other_reason")
+        );
+        assert_eq!(paused(Value::Null), None);
     }
 }

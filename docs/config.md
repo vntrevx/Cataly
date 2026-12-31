@@ -854,10 +854,13 @@ If Bot Hub runs on another machine, copy `peer-cataly.key` to Cataly's machine, 
 the account that runs Cataly. Then forward the peer port from Bot Hub's machine over SSH:
 
 ```sh
-ssh -N -R 127.0.0.1:8092:127.0.0.1:8092 <cataly-host>
+ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
+  -R 127.0.0.1:8092:127.0.0.1:8092 <cataly-host>
 ```
 
 Use the same port number on both ends. Bot Hub refuses requests addressed to a different port.
+Let your service manager keep this command running. If it reports that the port is taken after a
+lost connection, end the earlier SSH session on Cataly's machine.
 
 | `[cataly.bothub]` key | Default | What to set |
 |---|---|---|
@@ -868,7 +871,7 @@ Use the same port number on both ends. Bot Hub refuses requests addressed to a d
 bot you registered it for. A bot you connect later gets its channel in about a minute. Each channel
 carries the bot's name: the one you gave it, or its Bot Hub ID until then. A Dot keeps its name
 from Bot Hub when both hubs run on the same machine. Rename the channel or ask Cataly to give
-the bot a name. Discord writes channel names in lower case with hyphens. A name you tell Cataly
+the bot a name that no other bot has. Discord writes channel names in lower case with hyphens. A name you tell Cataly
 keeps its spelling in answers. You can call a bot by its name or its Bot Hub ID.
 
 **Start a task.** Ask “Which bots can you use?” (`work.bots`), then “Have Pickle draft a
@@ -885,7 +888,7 @@ you can rename the category or move a channel. An unrelated room with the same n
 separate. A channel you delete comes back only when its bot gets new work. When Cataly creates a
 room, it copies the home channel's role and member overrides for viewing, posting, creating public threads,
 posting in threads, reading history, reacting, attaching files and embedding links. If home is a
-thread, its parent supplies the overrides. Later changes to home do not update those copies.
+public thread, its parent supplies the overrides. A private thread cannot be home here. Later changes to home do not update those copies.
 
 **Talk to a bot.** Write in its channel to start a task. Cataly adds you to its thread. Write there
 to continue. By default the room's bot answers. Start with “Cataly, …” to reach Cataly instead.

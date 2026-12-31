@@ -624,11 +624,11 @@ impl Bots {
         }
     }
 
-    /// The one among `known` that `word` means: its Bot Hub name or what the owner calls it.
+    /// The one among `known` that `word` means: by its Bot Hub name, else by what the owner calls it.
     fn find(&self, known: &[String], word: &str) -> Option<String> {
-        known
-            .iter()
-            .find(|bot| calls(word, bot) || calls(word, &self.name(bot)))
+        let mut bots = known.iter();
+        bots.find(|bot| calls(word, bot))
+            .or_else(|| known.iter().find(|bot| calls(word, &self.name(bot))))
             .cloned()
     }
 
@@ -705,9 +705,14 @@ impl Bots {
         let _making = self.making.lock().await;
         let server = self.rooms.server().await?;
         let (homes, _) = docs::all::<Home>(&self.store, HOME).await?;
+        let bots: Vec<String> = homes.iter().map(|(home, _)| home.bot.clone()).collect();
         for (mut home, version) in homes {
             let now = home.channel.as_deref().and_then(|c| server.name(c));
-            if let Some(now) = now.filter(|n| home.shown.as_deref() != Some(*n)) {
+            let Some(now) = now.filter(|n| home.shown.as_deref() != Some(*n)) else {
+                continue;
+            };
+            // What is meant for another bot must not come here.
+            if self.find(&bots, now).is_none_or(|bot| bot == home.bot) {
                 home.name = Some(now.to_string());
                 home.shown = home.name.clone();
                 self.store_home(&home, version).await?;
@@ -725,12 +730,15 @@ impl Bots {
         let Ok(routes) = peer::routes(&bothub).await else {
             return Ok(());
         };
+        let mut all = Ok(());
         for (bot, _) in routes.iter().filter(|(_, route)| route.configured) {
-            if self.home(bot).await?.0.channel.is_none() {
-                self.place(bot).await?;
+            if self.home(bot).await?.0.channel.is_none()
+                && let Err(e) = self.place(bot).await
+            {
+                all = Err(e);
             }
         }
-        Ok(())
+        all
     }
 
     /// The bot's channel, made when it has none or Discord has it no more.
@@ -776,7 +784,7 @@ impl Bots {
             return Err(why);
         }
         self.free(key).await?;
-        let title = p::TITLE.need(input, NAME_MAX, true)?;
+        let title = &*secrets::mask(p::TITLE.need(input, NAME_MAX, true)?);
         let text = self.request(input).await?;
         let bots = self.called(&p::BOTS.list(input)).await?;
         let first = bots.first().ok_or("bots: name at least one")?;

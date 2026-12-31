@@ -16,15 +16,23 @@ struct Bots {
 impl Bots {
     /// A hub registered with the fake Bot Hub, once both connected bots have their channel.
     fn start() -> Self {
+        let bots = Self::with_home(0, None);
+        bots.fake
+            .wait(WAIT, |f| (rooms(f)?.1.len() == 2).then_some(()));
+        bots
+    }
+
+    /// The same with this type and parent of the home channel.
+    fn with_home(kind: u64, parent: Option<&str>) -> Self {
         let fake = FakeDiscord::start();
         let bothub = FakeBothub::start();
         let mut hub = relay_hub(&fake, &[], "");
+        fake.channel(CH, kind, parent);
         let config = std::fs::read_to_string(hub.config_path()).unwrap();
         let config = config.replace("[lead]", "[cataly]");
         hub.write_config(&format!("{config}{}", bothub.config(&hub)));
         hub.start();
         ready(&hub);
-        fake.wait(WAIT, |f| (rooms(f)?.1.len() == 2).then_some(()));
         let (lead, _) = LeadBridge::connect(&hub);
         Self {
             fake,
@@ -279,14 +287,17 @@ fn every_connected_bot_has_its_own_channel() {
     assert!(before.keys().eq(["dots", "modu"]), "{before:?}");
     let (dots, modu) = (before["dots"].clone(), before["modu"].clone());
 
-    // A channel he renames names its bot. A name Cataly is told keeps its spelling.
+    // A channel he renames names its bot, unless another bot goes by that name. A name Cataly is
+    // told keeps its spelling.
     bots.fake.rename_channel(&dots, "rem17");
+    bots.fake.rename_channel(&modu, "dots");
     let called = |bots: &mut Bots, bot: &str| {
         let all = bots.tool(&json!({ "op": "work.bots" }));
         let mut all = all.as_array().unwrap().iter();
         all.find(|b| b["bot"] == bot).unwrap()["name"].clone()
     };
     assert_eq!(called(&mut bots, "dots"), "rem17");
+    assert_eq!(called(&mut bots, "modu"), "Modu");
     bots.tool(&json!({ "op": "work.bots", "bots": ["rem17"], "name": "REM17" }));
     assert_eq!(called(&mut bots, "dots"), "REM17");
     assert_eq!(named(&bots.fake, &dots), "rem17");
@@ -378,5 +389,18 @@ fn a_task_closed_during_the_look_at_its_bot_stays_quiet() {
     bots.said(&other, "답: OTHER");
     assert_eq!(bots.count(&thread, "-# "), 0);
     assert_eq!(bots.members("PUT", &thread), 0);
+    bots.end();
+}
+
+/// The bots' channels show to whoever sees the home channel. A private thread shows to its members.
+#[test]
+fn a_private_thread_as_home_gives_the_bots_no_channels() {
+    let mut bots = Bots::with_home(12, Some("600000000000000077"));
+    let (why, refused) = bots.lead.tool(&json!({
+        "op": "work.open", "bots": ["modu"], "key": "talk", "title": "talk", "request": "FIRST",
+    }));
+    assert!(refused && why.contains("private thread"), "{why}");
+    assert!(rooms(&bots.fake).is_none());
+    assert_eq!(bots.bothub.asked("FIRST").len(), 0);
     bots.end();
 }
