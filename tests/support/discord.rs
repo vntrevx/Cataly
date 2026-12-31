@@ -2,7 +2,8 @@
 //! identity, the Gateway URL, channels, history, single messages, active threads, message create and
 //! edit, pins, reactions, typing, interaction callbacks and edits of their originals, thread and
 //! forum-post edits with their tags, and the bot account with its avatar and banner, intent flags,
-//! guilds and channel creation for setup, forums with their tags among it) and a Gateway
+//! guilds and channel creation for setup, forums with their tags among it, webhooks with the
+//! messages they post in threads, and thread members) and a Gateway
 //! WebSocket server. It records
 //! every request, deduplicates creates by their enforced nonce as Discord does, keeps a history per
 //! channel, answers a reply with message type 19 and its reference, and lets a test script the next
@@ -10,7 +11,7 @@
 //! thread start, a history read or a message create, push dispatches, and send op 7, op 9 or a
 //! close code. With a bot token set, bot-authenticated routes check it.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -155,6 +156,16 @@ struct State {
     files: HashMap<String, Served>,
     /// Statuses for the next profile changes, answered after they were applied.
     profile_script: Vec<u16>,
+    webhooks: Webhooks,
+}
+
+#[derive(Default)]
+struct Webhooks {
+    made: Vec<Value>,
+    /// The bot may not manage them.
+    refused: bool,
+    /// The next message one posts is there, but the answer is lost.
+    lose_answer: bool,
 }
 
 pub struct FakeDiscord {
@@ -684,6 +695,38 @@ impl FakeDiscord {
         );
     }
 
+    /// The server's channels of this type under `parent`, by name.
+    pub fn channels(&self, kind: u64, parent: Option<&str>) -> BTreeMap<String, String> {
+        let s = self.state.lock().unwrap();
+        let text = |v: &Value| v.as_str().unwrap().to_string();
+        s.channels
+            .values()
+            .filter(|c| c["type"] == kind && c["parent_id"].as_str() == parent)
+            .filter(|c| c.get("name").is_some())
+            .map(|c| (text(&c["name"]), text(&c["id"])))
+            .collect()
+    }
+
+    /// The owner renames a channel in Discord.
+    pub fn rename_channel(&self, id: &str, name: &str) {
+        let mut s = self.state.lock().unwrap();
+        s.channels.get_mut(id).unwrap()["name"] = json!(name);
+    }
+
+    /// Deletes every webhook, as the owner can in Discord; `refuse` also takes Manage Webhooks from
+    /// the bot.
+    pub fn delete_webhooks(&self, refuse: bool) {
+        self.state.lock().unwrap().webhooks = Webhooks {
+            refused: refuse,
+            ..Webhooks::default()
+        };
+    }
+
+    /// The next message a webhook posts is created, but the answer that says so is lost.
+    pub fn lose_webhook_answer(&self) {
+        self.state.lock().unwrap().webhooks.lose_answer = true;
+    }
+
     /// A named text channel exposed both in the guild listing and by channel lookup.
     pub fn in_category(&self, id: &str, name: &str, parent: &str) {
         self.state.lock().unwrap().channels.insert(
@@ -720,17 +763,15 @@ impl FakeDiscord {
 
     /// The messages the bot created in a channel, oldest first.
     pub fn bot_messages(&self, channel: &str) -> Vec<Value> {
-        self.state
-            .lock()
-            .unwrap()
-            .history
-            .get(channel)
-            .map_or_else(Vec::new, |l| {
-                l.iter()
-                    .filter(|m| m["author"]["id"] == BOT)
-                    .cloned()
-                    .collect()
-            })
+        let mut all = self.messages_in(channel);
+        all.retain(|m| m["author"]["id"] == BOT);
+        all
+    }
+
+    /// Every message of a channel, oldest first.
+    pub fn messages_in(&self, channel: &str) -> Vec<Value> {
+        let s = self.state.lock().unwrap();
+        s.history.get(channel).cloned().unwrap_or_default()
     }
 
     /// The config lines that point the hub at this fake.
@@ -1041,7 +1082,8 @@ fn setup_route(
         ("POST", ["guilds", guild, "channels"]) => {
             s.next_id += 1;
             let id = s.next_id.to_string();
-            let mut channel = json!({ "id": id, "type": body["type"], "name": body["name"],
+            let name = channel_name(&body["type"], &body["name"]);
+            let mut channel = json!({ "id": id, "type": body["type"], "name": name,
                 "topic": body["topic"], "guild_id": guild });
             if let Some(parent) = body.get("parent_id") {
                 channel["parent_id"] = parent.clone();
@@ -1060,6 +1102,87 @@ fn setup_route(
         }
         _ => return None,
     })
+}
+
+/// Discord writes a text channel's name in lower case with hyphens.
+fn channel_name(kind: &Value, name: &Value) -> Value {
+    match name.as_str() {
+        Some(name) if *kind == 0 => json!(name.to_lowercase().replace(' ', "-")),
+        _ => name.clone(),
+    }
+}
+
+/// A channel's webhooks, what they post, and the members of a thread.
+fn webhook_route(
+    s: &mut State,
+    method: &str,
+    parts: &[&str],
+    query: &str,
+    body: &Value,
+) -> Option<Response<Full<Bytes>>> {
+    Some(match (method, parts) {
+        ("GET" | "POST", ["channels", _, "webhooks"]) if s.webhooks.refused => reply(
+            403,
+            &json!({ "message": "Missing Permissions", "code": 50013 }),
+        ),
+        ("GET", ["channels", id, "webhooks"]) => {
+            let all = s.webhooks.made.iter().filter(|w| w["channel_id"] == *id);
+            reply(200, &Value::Array(all.cloned().collect()))
+        }
+        ("POST", ["channels", id, "webhooks"]) => {
+            s.next_id += 1;
+            let made = json!({ "id": s.next_id.to_string(), "type": 1, "channel_id": id,
+                "application_id": APP, "name": body["name"],
+                "token": format!("webhook-token-{}", s.next_id) });
+            s.webhooks.made.push(made.clone());
+            reply(200, &made)
+        }
+        ("POST", ["webhooks", id, token]) => webhook_message(s, id, token, query, body),
+        ("PUT" | "DELETE", ["channels", _, "thread-members", _]) => reply(204, &Value::Null),
+        _ => return None,
+    })
+}
+
+/// A message under the name and picture it asks for, in a thread of the webhook's own channel.
+fn webhook_message(
+    s: &mut State,
+    id: &str,
+    token: &str,
+    query: &str,
+    body: &Value,
+) -> Response<Full<Bytes>> {
+    let of = |w: &&Value| w["id"] == id && w["token"] == token;
+    let Some(channel) = s
+        .webhooks
+        .made
+        .iter()
+        .find(of)
+        .map(|w| w["channel_id"].clone())
+    else {
+        return reply(404, &json!({ "message": "Unknown Webhook", "code": 10015 }));
+    };
+    let thread = param(query, "thread_id").unwrap().to_string();
+    if s.channels[&thread]["parent_id"] != channel {
+        return reply(404, &json!({ "message": "Unknown Channel", "code": 10003 }));
+    }
+    let made = create(s, &thread, body);
+    if made.status() != 200 {
+        return made;
+    }
+    let message = s.history.get_mut(&thread).unwrap().last_mut().unwrap();
+    message["webhook_id"] = json!(id);
+    message["author"] = json!({ "id": id, "bot": true, "username": body["username"],
+        "avatar": body["avatar_url"] });
+    let message = message.clone();
+    if std::mem::take(&mut s.webhooks.lose_answer) {
+        return reply(502, &json!({ "message": "Bad Gateway", "code": 0 }));
+    }
+    // Without `wait` the answer does not hold the message.
+    if query.contains("wait=true") {
+        reply(200, &message)
+    } else {
+        reply(204, &Value::Null)
+    }
 }
 
 /// The scripted failure of a read (`FakeDiscord::fail_reads`).
@@ -1165,6 +1288,7 @@ fn respond(
     if let Some(r) = failed
         .or_else(|| setup_route(&mut s, method, &parts, body))
         .or_else(|| access(&s, method, &parts))
+        .or_else(|| webhook_route(&mut s, method, &parts, query, body))
     {
         return (r, false);
     }
@@ -1243,15 +1367,18 @@ fn served(s: &State, name: &str) -> Response<Full<Bytes>> {
     }
 }
 
-/// One page of a channel's history, newest first, as `limit` and `before` ask.
+/// One page of a channel's history, newest first, as `limit`, `before` and `after` ask.
 fn history_page(s: &State, id: &str, query: &str) -> Response<Full<Bytes>> {
     let limit = usize::try_from(param(query, "limit").unwrap_or(50)).unwrap();
-    let before = param(query, "before");
+    let (before, after) = (param(query, "before"), param(query, "after"));
     let list = s.history.get(id).cloned().unwrap_or_default();
     let page: Vec<Value> = list
         .iter()
         .rev()
-        .filter(|m| before.is_none_or(|b| m["id"].as_str().unwrap().parse::<u64>().unwrap() < b))
+        .filter(|m| {
+            let id: u64 = m["id"].as_str().unwrap().parse().unwrap();
+            before.is_none_or(|b| id < b) && after.is_none_or(|a| id > a)
+        })
         .take(limit)
         .cloned()
         .collect();
@@ -1367,6 +1494,8 @@ fn patch_channel(s: &mut State, id: &str, body: &Value) -> Response<Full<Bytes>>
         if let Some(v) = body.get(key) {
             if key == "archived" {
                 channel["thread_metadata"] = json!({ "archived": v });
+            } else if key == "name" {
+                channel[key] = channel_name(&channel["type"], v);
             } else {
                 channel[key] = v.clone();
             }

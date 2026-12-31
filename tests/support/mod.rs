@@ -23,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+pub mod bothub;
 pub mod discord;
 pub mod github;
 pub mod model;

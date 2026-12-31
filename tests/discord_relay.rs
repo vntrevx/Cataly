@@ -12,6 +12,8 @@
 // The relay sessions use the POSIX fake OMP engine.
 #![cfg(unix)]
 
+#[path = "discord_relay/bots.rs"]
+mod bots;
 #[path = "discord_relay/category_answer_restart.rs"]
 mod category_answer_restart;
 #[path = "discord_relay/decisions.rs"]
