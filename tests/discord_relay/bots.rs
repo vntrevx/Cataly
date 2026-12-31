@@ -568,10 +568,16 @@ fn a_task_closed_during_the_look_at_its_bot_stays_quiet() {
     bots.end();
 }
 
-/// Discord makes the category and a channel, but Cataly hears neither. It takes them over.
+/// Discord makes the category and a channel, but Cataly hears neither. It takes them over, but no
+/// channel that shows to more people than home does.
 #[test]
 fn a_channel_made_without_an_answer_is_not_made_again() {
-    let mut bots = Bots::with(|f| f.lose_channel_answers(2));
+    let hidden = json!([{ "id": GUILD, "type": 0, "allow": "0", "deny": "1024" }]);
+    let mut bots = Bots::with(|f| {
+        f.channel(CH, 0, None);
+        f.overwrites(CH, hidden.clone());
+        f.lose_channel_answers(2);
+    });
     bots.fake.wait(WAIT, |f| (made(f) == 2).then_some(()));
     let (category, half) = rooms(&bots.fake).unwrap();
     assert!(half.keys().eq(["modu"]), "{half:?}");
@@ -584,6 +590,20 @@ fn a_channel_made_without_an_answer_is_not_made_again() {
     assert_eq!((same, &all["modu"]), (category, &half["modu"]));
     let thread = bots.fake.channel_now(&thread).unwrap();
     assert_eq!(thread["parent_id"], half["modu"].as_str());
+
+    // Someone clones the channel for all to see and deletes it.
+    let clone = bots.fake.clone_channel(&half["modu"]);
+    bots.fake.overwrites(&clone, json!([]));
+    bots.fake.delete_channel(&half["modu"]);
+    let thread = bots.open("three", "modu", "THREE");
+    bots.said(&thread, "답: THREE");
+    assert_eq!(made(&bots.fake), 4);
+    let thread = bots.fake.channel_now(&thread).unwrap();
+    let own = thread["parent_id"].as_str().unwrap();
+    assert_ne!(own, clone);
+    let own = bots.fake.channel_now(own).unwrap();
+    assert_eq!(own["permission_overwrites"], hidden);
+    bots.settled("three");
     bots.end();
 }
 

@@ -742,6 +742,17 @@ impl FakeDiscord {
         );
     }
 
+    /// Clones channel `id`, as Discord does: all of it but the messages. Returns the clone's ID.
+    pub fn clone_channel(&self, id: &str) -> String {
+        let mut s = self.state.lock().unwrap();
+        s.next_id += 1;
+        let clone = s.next_id.to_string();
+        let mut channel = s.channels[id].clone();
+        channel["id"] = json!(clone);
+        s.channels.insert(clone.clone(), channel);
+        clone
+    }
+
     /// Deletes channel `id`, as the owner does in Discord: it leaves the server's list and
     /// reading it answers unknown channel.
     pub fn delete_channel(&self, id: &str) {
@@ -1092,8 +1103,10 @@ fn setup_route(
             let name = channel_name(&body["type"], &body["name"]);
             let mut channel = json!({ "id": id, "type": body["type"], "name": name,
                 "topic": body["topic"], "guild_id": guild });
-            if let Some(parent) = body.get("parent_id") {
-                channel["parent_id"] = parent.clone();
+            for field in ["parent_id", "permission_overwrites"] {
+                if let Some(value) = body.get(field) {
+                    channel[field] = value.clone();
+                }
             }
             // A forum's tags get their IDs.
             if let Some(tags) = body["available_tags"].as_array() {

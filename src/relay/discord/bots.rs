@@ -105,6 +105,17 @@ fn shared(overwrite: &Value) -> Option<Value> {
     })
 }
 
+/// Who sees a channel and may take part in it, as far as [`SHARED`] goes.
+fn audience(channel: &Value) -> Vec<Value> {
+    let overwrites = channel.get("permission_overwrites");
+    let overwrites = overwrites.and_then(Value::as_array);
+    overwrites
+        .into_iter()
+        .flatten()
+        .filter_map(shared)
+        .collect()
+}
+
 /// The server's channels as one listing shows them, and who sees the home channel.
 pub(crate) struct Server {
     guild: Snowflake,
@@ -132,7 +143,14 @@ impl Server {
             .collect()
     }
 
-    /// The channel of `category` with this topic whose ID and name are `wanted`.
+    /// Whether a channel shows to the same people as the ones made here.
+    fn shows_alike(&self, channel: &Value) -> bool {
+        let there = audience(channel);
+        there.len() == self.audience.len() && there.iter().all(|o| self.audience.contains(o))
+    }
+
+    /// The text channel of `category` with this topic whose ID and name are `wanted`. One that shows
+    /// to other people than the ones made here is not ours, whatever it is called.
     pub(crate) fn channel(
         &self,
         category: &str,
@@ -142,6 +160,7 @@ impl Server {
         self.channels
             .iter()
             .filter(|c| c["parent_id"] == category && c["topic"] == topic)
+            .filter(|c| channel_kind(c) == Some(ChannelType::GuildText) && self.shows_alike(c))
             .filter_map(Made::of)
             .find(|made| wanted(&made.id, &made.name))
     }
@@ -285,17 +304,10 @@ impl BotRooms {
         }
         let guild = id_field(&room, "guild_id")
             .ok_or("bots need categories, so [discord] home must be a channel of a server")?;
-        let audience = room
-            .get("permission_overwrites")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(shared)
-            .collect();
         Ok(Server {
             guild,
             channels: rest.guild_channels(guild).await.map_err(|e| e.why)?,
-            audience,
+            audience: audience(&room),
         })
     }
 
