@@ -626,6 +626,12 @@ impl Bots {
             return Ok(());
         };
         let last = !task.turns.iter().skip(1).any(|t| t.round == turn.round);
+        // The answer itself is the newest one kept. The others have their messages by now.
+        let answers = task.said.iter().rev();
+        let mut others = answers
+            .filter(|s| !s.asked && s.round == turn.round)
+            .skip(1);
+        let others = others.all(|s| s.message.is_some());
         let (guest, posted) = match self.publish(task, turn).await {
             Ok(done) => done,
             Err(e) if e.lasting() => {
@@ -638,18 +644,13 @@ impl Bots {
             Err(e) => {
                 // Cataly need not wait for Discord.
                 if last {
-                    self.tell(task, turn, true).await?;
+                    self.tell(task, turn, others).await?;
                 }
                 return Err(e.why);
             }
         };
         if last {
-            // Its own answer is the newest one kept, and its message is not noted there yet.
-            let answers = task.said.iter().rev();
-            let mut earlier = answers
-                .filter(|s| !s.asked && s.round == turn.round)
-                .skip(1);
-            let shown = posted.is_some() && earlier.all(|s| s.message.is_some());
+            let shown = others && posted.is_some();
             self.tell(task, turn, shown).await?;
             let mark = if shown && task.problems.is_empty() {
                 Mark::Done
@@ -713,6 +714,8 @@ impl Bots {
                 &[("task", &task.key), ("error", &why)],
             );
             let held_back = words::held_back(&name, self.language());
+            // Not the answer's own seed: the owner can lift the block before a repeat.
+            let seed = format!("bot-held-back:{}", turn.id);
             self.rooms
                 .say(&task.thread, &held_back, &seed, None)
                 .await?;

@@ -725,8 +725,8 @@ impl Bots {
     }
 
     async fn rename(&self, bot: &str, name: &str) -> Result<(), String> {
-        let known = self.known().await?;
         let _making = self.making.lock().await;
+        let known = self.known().await?;
         if let Some(other) = self.find(&known, name).filter(|other| other != bot) {
             return Err(format!("the bot {other} already goes by {name}"));
         }
@@ -1246,29 +1246,33 @@ impl Bots {
     /// The bots the owner turns to by starting with their names, as in "REM17, ..." or
     /// "Muse, REM17, ...".
     async fn addressed(&self, text: &str) -> Vec<String> {
-        let mut bots = Vec::new();
-        let Some(mut next) = address(text.trim_start()) else {
-            return bots;
-        };
-        let known = self.known().await.unwrap_or_default();
-        let mut reread = false;
-        loop {
-            if let Some(bot) = self.find(&known, next.0) {
-                bots.push(bot);
-                match address(next.1) {
-                    Some(more) => next = more,
-                    None => return bots,
-                }
-            } else if reread {
-                return bots;
-            } else {
-                // The owner may have renamed a channel since.
-                reread = true;
-                if let Err(e) = self.reread_names().await {
-                    log::debug("bot names not read from Discord", &[("error", &e)]);
-                }
-            }
+        let text = text.trim_start();
+        if address(text).is_none() {
+            return Vec::new();
         }
+        let known = self.known().await.unwrap_or_default();
+        let (bots, stranger) = self.named(&known, text);
+        if !stranger {
+            return bots;
+        }
+        // The owner may have renamed channels since.
+        if let Err(e) = self.reread_names().await {
+            log::debug("bot names not read from Discord", &[("error", &e)]);
+        }
+        self.named(&known, text).0
+    }
+
+    /// The bots that `text` starts with, and whether it goes on with what could be one more name.
+    fn named(&self, known: &[String], mut text: &str) -> (Vec<String>, bool) {
+        let mut bots = Vec::new();
+        while let Some((name, words)) = address(text) {
+            let Some(bot) = self.find(known, name) else {
+                return (bots, true);
+            };
+            bots.push(bot);
+            text = words;
+        }
+        (bots, false)
     }
 
     /// The owner's stop word `message` in the room `at`: a thread's task stops, or in a bot's
@@ -1296,7 +1300,10 @@ impl Bots {
             } => lock(self.index().await?)
                 .tasks
                 .iter()
-                .filter(|(_, t)| t.channel == *channel && t.status == Some(ThreadStatus::Working))
+                .filter(|(_, t)| {
+                    let open = [ThreadStatus::Working, ThreadStatus::NeedsYou].map(Some);
+                    t.channel == *channel && open.contains(&t.status)
+                })
                 .map(|(key, _)| key.clone())
                 .collect(),
         };

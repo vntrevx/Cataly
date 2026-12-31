@@ -206,6 +206,11 @@ pub(crate) struct Answer<'a> {
 }
 
 impl Answer<'_> {
+    /// The name on the bot's own messages.
+    fn speaker(&self) -> String {
+        self.name.chars().take(SPEAKER_MAX).collect()
+    }
+
     fn picture(&self) -> String {
         // These numbers give the usual bots of a Bot Hub different pictures.
         let of = self
@@ -443,7 +448,7 @@ impl BotRooms {
             "a bot's answer is posted as Cataly's",
             &[("bot", &answer.bot), ("error", &refused)],
         );
-        let text = match unsaid(&rest, room, answer).await {
+        let text = match unsaid(&rest, room, answer, None).await {
             Ok((left, Some(last))) if left.is_empty() => return Ok(last.to_string()),
             Ok((left, Some(_))) => {
                 let left: Vec<String> = left.into_iter().map(|(part, _)| part).collect();
@@ -568,21 +573,27 @@ impl BotRooms {
 }
 
 /// The parts of an answer that the thread does not show yet, and the last message that shows one. A
-/// webhook takes no nonce, so an attempt that was cut short is told by what a webhook left there:
-/// this one, or one that is gone.
+/// webhook takes no nonce, so an attempt that was cut short is told by what `hook` left there, or one
+/// before it under the bot's name.
 async fn unsaid<'a>(
     rest: &Rest,
     thread: Snowflake,
     answer: &Answer<'a>,
+    hook: Option<Snowflake>,
 ) -> Result<(Vec<Part<'a>>, Option<Snowflake>), RestError> {
     let mut since = route!(GET, "/channels/{thread}/messages", Some(thread));
     let _ = write!(since.path.to_mut(), "?limit=100&after={}", answer.after);
     let since = rest.get(since).await?;
+    let name = answer.speaker();
     let mut there: Vec<(Snowflake, &str)> = since
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|m| id_field(m, "webhook_id").is_some())
+        .filter(|m| {
+            let by = id_field(m, "webhook_id");
+            let speaker = m.pointer("/author/username").and_then(Value::as_str);
+            by.is_some() && (by == hook || speaker == Some(name.as_str()))
+        })
         .filter_map(|m| Some((id_field(m, "id")?, m.get("content")?.as_str()?.trim())))
         .collect();
     let mut last = None;
@@ -605,14 +616,13 @@ async fn speak(
     answer: &Answer<'_>,
 ) -> Result<String, RestError> {
     let Webhook { id: hook, token } = webhook;
-    let (left, mut last) = unsaid(rest, thread, answer).await?;
-    let name: String = answer.name.chars().take(SPEAKER_MAX).collect();
+    let (left, mut last) = unsaid(rest, thread, answer, Some(*hook)).await?;
     for (part, files) in left {
         let mut post = route!(POST, "/webhooks/{hook}/{token}", Some(*hook));
         let _ = write!(post.path.to_mut(), "?wait=true&thread_id={thread}");
         let body = json!({
             "content": part,
-            "username": name,
+            "username": answer.speaker(),
             "avatar_url": answer.picture(),
             "allowed_mentions": { "parse": [] },
         });

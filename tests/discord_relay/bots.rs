@@ -307,7 +307,7 @@ fn an_answer_that_is_not_in_the_thread_is_not_marked_done() {
 
     // `[outgoing]` keeps out what a bot says as it does what Cataly says.
     let secret = json!({ "state": "completed", "output": "Lorem ipsum dolor" });
-    bots.bothub.goes("NEXT", secret);
+    bots.bothub.goes("NEXT", secret.clone());
     bots.send("talk", "NEXT");
     bots.said(&thread, "`[outgoing]`");
     let request = bots.said(&thread, "NEXT")["id"]
@@ -329,6 +329,26 @@ fn an_answer_that_is_not_in_the_thread_is_not_marked_done() {
     }
     assert_eq!(bots.count(&thread, "lorem"), 0);
     assert_eq!(bots.members("PUT", &thread), 0);
+
+    // Cataly hears of the first bot's missing answer although the second one's is still on its way.
+    bots.fake.delete_webhooks(false);
+    bots.bothub.goes("BOTH", secret);
+    bots.bothub.goes("BOTH", json!({ "state": "running" }));
+    bots.tool(
+        &json!({ "op": "work.send", "key": "talk", "bots": ["modu", "dots"], "text": "BOTH" }),
+    );
+    bots.hub.until(WAIT, || {
+        (bots.bothub.asked("BOTH").len() == 2).then_some(())
+    });
+    bots.asked("talk");
+    bots.fake.script_in(&thread, &[502]);
+    bots.bothub.finish("BOTH");
+    assert!(spoke(&bots.said(&thread, "답: BOTH"), "Dots"));
+    bots.settled("talk");
+    assert_eq!(
+        bots.heard("답: BOTH\n\nThe thread does not show all of this."),
+        1
+    );
     bots.end();
 }
 
@@ -357,13 +377,18 @@ fn only_a_bot_that_cannot_go_on_calls_the_owner() {
     bots.said(&thread, "resume modu --account");
     assert_eq!(bots.settled("talk")["owner_in_thread"], true);
     assert_eq!(bots.members("PUT", &thread), 1);
-    // His stop ends the hold as well: nothing of the task needs him any more.
-    assert_eq!(bots.settled("talk")["state"], "held");
-    let stop = FakeDiscord::message(&thread, now_id(), OWNER, "중지");
-    bots.fake.say(stop);
-    bots.hub.until(WAIT, || {
-        (bots.settled("talk")["state"] == "idle").then_some(())
-    });
+    // His stop ends the hold as well, in the thread or in the bot's channel.
+    let modu = rooms(&bots.fake).unwrap().1["modu"].clone();
+    for room in [&thread, &modu] {
+        bots.bothub.refuse("HELD", "accounts_paused");
+        bots.send("talk", "HELD");
+        assert_eq!(bots.settled("talk")["state"], "held");
+        bots.fake
+            .say(FakeDiscord::message(room, now_id(), OWNER, "중지"));
+        bots.hub.until(WAIT, || {
+            (bots.settled("talk")["state"] == "idle").then_some(())
+        });
+    }
     bots.send("talk", "BACK");
     bots.said(&thread, "답: BACK");
     bots.fake.wait(WAIT, |_| {
@@ -444,17 +469,15 @@ fn every_connected_bot_has_its_own_channel() {
         assert_eq!(thread["parent_id"], modu.as_str());
     }
 
-    // He can call several bots by the names he has just given their channels.
+    // He can call several bots by the names he has just given their channels, also by one that
+    // another bot had.
     bots.fake.rename_channel(&dots, "nova");
+    bots.fake.rename_channel(&modu, "rem17");
     let own = now_id();
-    bots.fake.say(FakeDiscord::message(
-        &modu,
-        own,
-        OWNER,
-        "모두의 AI, nova, BOTH",
-    ));
+    bots.fake
+        .say(FakeDiscord::message(&modu, own, OWNER, "rem17, nova, BOTH"));
     let own = own.to_string();
-    for name in ["모두의 AI", "nova"] {
+    for name in ["rem17", "nova"] {
         bots.fake.wait(WAIT, |f| {
             let mut all = f.messages_in(&own).into_iter();
             all.find(|m| words_of(m).contains("BOTH") && spoke(m, name))
@@ -471,9 +494,9 @@ fn every_connected_bot_has_its_own_channel() {
     bots.open("back", "nova", "BACK");
     let (same, after) = rooms(&bots.fake).unwrap();
     assert_eq!(same, category);
-    assert!(after.keys().eq(["nova", "모두의-ai"]), "{after:?}");
+    assert!(after.keys().eq(["nova", "rem17"]), "{after:?}");
     assert_ne!(after["nova"], dots);
-    assert_eq!(after["모두의-ai"], modu);
+    assert_eq!(after["rem17"], modu);
     bots.settled("back");
     bots.end();
 }
