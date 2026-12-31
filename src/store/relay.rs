@@ -781,7 +781,11 @@ fn reset(tx: &Transaction<'_>, relay: &str) -> rusqlite::Result<()> {
         tx.execute(&format!("DELETE FROM {table} WHERE relay = ?1"), [relay])?;
     }
     if relay == "discord" {
-        tx.execute("DELETE FROM coord WHERE kind = ?1", [review::KIND])?;
+        use crate::lanes::bots;
+        tx.execute(
+            "DELETE FROM coord WHERE kind IN (?1, ?2, ?3, ?4)",
+            [review::KIND, bots::HOME, bots::CATEGORY, bots::TASK],
+        )?;
     }
     Ok(())
 }

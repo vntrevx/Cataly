@@ -33,9 +33,6 @@ const QUEUED_MS: i64 = 60_000;
 /// The thread says that a bot is late this long after the request went to it (ms). Bot Hub does not
 /// tell whether the bot's app or worker is connected, so one without it looks like one at work.
 const LATE_MS: i64 = 600_000;
-/// A request moves on to another account of its bot at most this often. Bot Hub holds an account
-/// that is out of quota, so it ends by itself; this is for a hold that does not stick.
-const ACCOUNTS: u32 = 8;
 /// How soon a bot connected in Bot Hub gets its channel. When Discord refuses it, Cataly tries less
 /// and less often.
 const ARRANGE: Backoff = Backoff::new(Duration::from_mins(1), Duration::from_hours(1));
@@ -54,19 +51,22 @@ fn notice(key: &str, text: &str) -> NewEvent {
 
 impl Bots {
     /// Runs the tasks side by side, each one's turns in order.
-    pub(crate) async fn run(
-        self: Arc<Self>,
-        mut stop: watch::Receiver<bool>,
-    ) -> Result<(), String> {
+    pub(crate) async fn run(self: Arc<Self>, writer: watch::Receiver<()>) -> Result<(), String> {
         let mut running = HashSet::new();
         let mut tasks = JoinSet::new();
         let channels = self.keep_channels();
         tokio::pin!(channels);
         loop {
+            if !self.ready() {
+                return Ok(());
+            }
             for key in self.working().await? {
                 if running.insert(key.clone()) {
                     let bots = Arc::clone(&self);
+                    let writer = writer.clone();
                     tasks.spawn(async move {
+                        // Dropping the intake aborts this set. Reset waits for the abort to finish.
+                        let _writer = writer;
                         bots.work(&key).await;
                         key
                     });
@@ -74,7 +74,6 @@ impl Bots {
             }
             tokio::select! {
                 biased;
-                _ = stop.changed() => return Ok(()),
                 Some(done) = tasks.join_next() => {
                     running.remove(&done.map_err(|e| e.to_string())?);
                 }
@@ -160,17 +159,17 @@ impl Bots {
         if let Err(e) = self.reread_names().await {
             log::debug("bot names not read from Discord", &[("error", &e)]);
         }
-        let Some((_posting, task)) = &self.hold(task, turn).await? else {
+        let Some((_posting, mut task)) = self.hold(task, turn).await? else {
             return Ok(());
         };
         // Discord being away does not hold the bot up; the answer's post makes up for it.
-        if let Err(e) = self.present(task, turn).await {
+        if let Err(e) = self.present(&mut task, turn).await {
             log::info(
                 "bot request not shown yet",
                 &[("task", &task.key), ("error", &e.why)],
             );
         }
-        let prompt = self.prompt(task, turn);
+        let prompt = self.prompt(&task, turn);
         self.change(&task.key, |t| {
             let Some(first) = t.first(&turn.id) else {
                 return;
@@ -201,7 +200,7 @@ impl Bots {
     }
 
     /// Makes the thread, shows Cataly's request in it and marks the request as under way, each once.
-    async fn present(&self, task: &Task, turn: &Turn) -> Result<(), RestError> {
+    async fn present(&self, task: &mut Task, turn: &Turn) -> Result<(), RestError> {
         if !task.made {
             self.rooms
                 .thread(&task.channel, &task.thread, &task.title)
@@ -218,30 +217,72 @@ impl Bots {
             })
             .await;
         }
-        let mut asked = turn.request().map(str::to_string);
         if !turn.shown {
-            let to = self.names(&turn.with);
-            let head = match self.language() {
-                Language::Korean => format!("**{to}에게**"),
-                Language::English => format!("**To {to}**"),
-            };
-            let seed = format!("bot-ask:{}", turn.id);
-            let post = self
-                .rooms
-                .say(&task.thread, &format!("{head}\n{}", turn.text), &seed, None)
-                .await?;
-            self.keep(&task.key, |t| {
-                if let Some(first) = t.first(&turn.id) {
-                    first.shown = true;
-                    first.post = Some(post.clone());
+            let head = turn.post_head.clone().unwrap_or_else(|| {
+                let to = self.names(&turn.with);
+                match self.language() {
+                    Language::Korean => format!("**{to}에게**"),
+                    Language::English => format!("**To {to}**"),
                 }
-            })
-            .await;
-            asked = Some(post);
+            });
+            let seed = format!("bot-ask:{}", turn.id);
+            let text = format!("{head}\n{}", turn.text);
+            let parts = crate::relay::discord::bots::parts(&text, None)?;
+            let store_error = |why| RestError {
+                why,
+                status: None,
+                code: None,
+                uncertain: false,
+            };
+            let mut pending = turn.post_attempted_ms;
+            for (index, part) in parts.iter().enumerate().skip(turn.post_part) {
+                // Claim before sending. Neither a restart nor a refused retry renews a nonce.
+                let retry = pending.take();
+                let at = retry.unwrap_or_else(now_ms);
+                if retry.is_none() {
+                    self.change(&task.key, |t| {
+                        if let Some(first) = t.first(&turn.id) {
+                            first.post_head = Some(head.clone());
+                            first.post_attempted_ms = Some(at);
+                        }
+                    })
+                    .await
+                    .map_err(store_error)?;
+                }
+                let post = self.rooms.say_part(&task.thread, part, &seed, index);
+                let sent = match crate::relay::discord::replay(Some(at), post).await {
+                    None => {
+                        log::warn("bot request post unconfirmed", &[("task", &task.key)]);
+                        break;
+                    }
+                    Some(Err(e)) if retry.is_some() || e.uncertain => return Err(e),
+                    Some(sent) => sent,
+                };
+                let last = index + 1 == parts.len();
+                let saved = self.change(&task.key, |t| {
+                    let Some(first) = t.first(&turn.id) else {
+                        return;
+                    };
+                    first.post_attempted_ms = None;
+                    let Ok(post) = &sent else { return };
+                    first.post_part = index + 1;
+                    if last {
+                        first.shown = true;
+                        first.post = Some(post.clone());
+                        // The request may only have reached Discord at answer time.
+                        let request = t.said.iter_mut().find(|s| s.asked && s.round == turn.round);
+                        if let Some(request) = request {
+                            request.message = Some(post.clone());
+                        }
+                    }
+                });
+                *task = saved.await.map_err(store_error)?.0;
+                sent?;
+            }
         }
         let begins = !task.said.iter().any(|s| s.round == turn.round);
-        if begins && let Some(message) = asked.filter(|m| *m != task.thread) {
-            self.show(&task.thread, &message, Some(Mark::Working), None)
+        if begins && let Some(message) = task.request(turn.round) {
+            self.show(&task.thread, message, Some(Mark::Working), None)
                 .await;
         }
         self.show_card(&task.key, Some(Mark::Working)).await;
@@ -357,7 +398,7 @@ impl Bots {
         prompt: &str,
         failures: &mut u32,
     ) -> Result<(), String> {
-        let job = match peer::ask(&self.bothub()?, &turn.job(), &turn.bot, prompt).await {
+        let job = match peer::ask(&self.bothub()?, &turn.id, &turn.bot, prompt).await {
             Ok(job) => job,
             Err(Failure::Refused(code)) => return self.answered(task, turn, Err(code), 0).await,
             Err(failure) => {
@@ -556,12 +597,8 @@ impl Bots {
         }
     }
 
-    /// Whether the bot goes on after this failure: Bot Hub holds the account that had the request and
-    /// not the bot.
-    async fn goes_on(&self, turn: &Turn, code: &str) -> bool {
-        if !matches!(code, "quota_exhausted" | "login_required" | "uncertain") {
-            return false;
-        }
+    /// An uncertain job is never repeated. Check only whether the owner needs to lift a hold.
+    async fn still_available(&self, turn: &Turn) -> bool {
         let Ok(bothub) = self.bothub() else {
             return false;
         };
@@ -582,19 +619,8 @@ impl Bots {
         let (text, problem) = match end {
             Ok(text) => (secrets::mask(&text).into_owned(), None),
             Err(mut code) => {
-                if self.goes_on(turn, &code).await {
-                    if code == "uncertain" {
-                        // The bot may have done it, so whoever asked decides about asking again.
-                        code = words::UNCONFIRMED.into();
-                    } else if turn.passed < ACCOUNTS {
-                        let moved = self.change(&task.key, |t| {
-                            if let Some(first) = t.first(&turn.id) {
-                                first.passed += 1;
-                                first.stage = Stage::Waiting;
-                            }
-                        });
-                        return moved.await.map(drop);
-                    }
+                if code == "uncertain" && self.still_available(turn).await {
+                    code = words::UNCONFIRMED.into();
                 }
                 (code.clone(), Some(code))
             }
@@ -610,6 +636,11 @@ impl Bots {
             };
             t.touched_ms = now_ms();
             if let Some(code) = &problem {
+                if words::stops_request(code) {
+                    // Finish this turn and report it, without passing the request to the next bot.
+                    t.turns
+                        .retain(|next| next.id == turn.id || next.round != turn.round);
+                }
                 t.problems.insert(turn.bot.clone(), code.clone());
             } else {
                 t.problems.remove(&turn.bot);
@@ -630,7 +661,7 @@ impl Bots {
 
     /// Posts the answer, tells Cataly once its request is answered in full, and ends the turn.
     async fn finish(&self, task: &Task, turn: &Turn) -> Result<(), String> {
-        let Some((_posting, task)) = &self.hold(task, turn).await? else {
+        let Some((_posting, mut task)) = self.hold(task, turn).await? else {
             return Ok(());
         };
         let last = !task.turns.iter().skip(1).any(|t| t.round == turn.round);
@@ -640,7 +671,7 @@ impl Bots {
             .filter(|s| !s.asked && s.round == turn.round)
             .skip(1);
         let others = others.all(|s| s.message.is_some());
-        let (guest, posted) = match self.publish(task, turn).await {
+        let (guest, posted) = match self.publish(&mut task, turn).await {
             Ok(done) => done,
             Err(e) if e.lasting() => {
                 log::warn(
@@ -652,14 +683,14 @@ impl Bots {
             Err(e) => {
                 // Cataly need not wait for Discord.
                 if last {
-                    self.tell(task, turn, others).await?;
+                    self.tell(&task, turn, false).await?;
                 }
                 return Err(e.why);
             }
         };
         if last {
             let shown = others && posted.is_some();
-            self.tell(task, turn, shown).await?;
+            self.tell(&task, turn, shown).await?;
             let mark = if shown && task.problems.is_empty() {
                 Mark::Done
             } else {
@@ -695,7 +726,7 @@ impl Bots {
     /// itself is not in the thread.
     async fn publish(
         &self,
-        task: &Task,
+        task: &mut Task,
         turn: &Turn,
     ) -> Result<(Option<Guest>, Option<String>), RestError> {
         let Stage::Answered {
@@ -768,10 +799,12 @@ impl Bots {
                 match s.text.as_str() {
                     text if !s.failed => format!("{name}: {text}"),
                     words::UNCONFIRMED => format!(
-                        "It is unclear whether {name} got this. {name} still takes requests: ask again \
-                         unless doing it twice would do harm."
+                        "It is unclear whether {name} got this. Check with the owner before repeating it."
                     ),
-                    code => format!("{name} gave no answer ({code}). Another bot can take it over."),
+                    code if words::stops_request(code) => format!(
+                        "{name} stopped this request ({code}). Do not retry or switch accounts or bots."
+                    ),
+                    code => format!("{name} gave no answer ({code})."),
                 }
             })
             .collect();

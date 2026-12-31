@@ -130,7 +130,7 @@ impl Job {
     }
 }
 
-fn authorization(bothub: &Bothub) -> Result<HeaderValue, Failure> {
+pub(super) fn authorization(bothub: &Bothub) -> Result<HeaderValue, Failure> {
     let missing = || Failure::Refused("peer_key_unavailable".into());
     let bytes = fs::read_private(&bothub.key, KEY_BYTES)
         .map_err(|_| missing())?
@@ -186,6 +186,10 @@ async fn post<T: DeserializeOwned>(
         Outcome::Uncertain(why) | Outcome::Failed(why) => why,
     };
     Err(match named {
+        // A terminal code still counts when it comes with a retryable HTTP status.
+        Some(code) if super::words::stops_request(&code) || code == "uncertain" => {
+            Failure::Refused(code)
+        }
         // These 503s need the owner to fix the configuration.
         Some(code)
             if matches!(

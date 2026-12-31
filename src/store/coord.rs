@@ -56,6 +56,13 @@ pub(crate) enum CoordWrite {
         write: Box<CoordWrite>,
         notice: Box<super::NewEvent>,
     },
+    /// Admit the request with the document change, never on a lost compare-and-swap.
+    WithReceipt {
+        write: Box<CoordWrite>,
+        target: String,
+        request_id: String,
+        digest: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,6 +151,21 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &CoordWrite, now: i64) -> rusqlite:
             }
             Ok(done)
         }
+        CoordWrite::WithReceipt {
+            write: inner,
+            target,
+            request_id,
+            digest,
+        } => {
+            let done = write(tx, inner, now)?;
+            if done != CoordDone::Moved {
+                tx.execute(
+                    "INSERT INTO receipts (target, request_id, digest, created_ms) VALUES (?1, ?2, ?3, ?4)",
+                    params![target, request_id, digest, now],
+                )?;
+            }
+            Ok(done)
+        }
     }
 }
 
@@ -167,18 +189,30 @@ impl Reads {
 
     /// Every document of a kind, by id.
     pub(crate) fn coord_all(&self, kind: &str) -> rusqlite::Result<Vec<Doc>> {
+        let mut docs = Vec::new();
+        self.coord_each(kind, |doc| docs.push(doc))?;
+        Ok(docs)
+    }
+
+    /// Visits documents in id order without collecting their bodies.
+    pub(crate) fn coord_each(
+        &self,
+        kind: &str,
+        mut visit: impl FnMut(Doc),
+    ) -> rusqlite::Result<()> {
         let mut stmt = self.0.prepare_cached(
             "SELECT id, version, at_ms, doc FROM coord WHERE kind = ?1 ORDER BY id",
         )?;
-        stmt.query_map(params![kind], |r| {
-            Ok(Doc {
+        let mut rows = stmt.query(params![kind])?;
+        while let Some(r) = rows.next()? {
+            visit(Doc {
                 id: r.get(0)?,
                 version: r.get(1)?,
                 at_ms: r.get(2)?,
                 body: r.get(3)?,
-            })
-        })?
-        .collect()
+            });
+        }
+        Ok(())
     }
 }
 

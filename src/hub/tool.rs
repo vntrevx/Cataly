@@ -64,8 +64,10 @@ const BEFORE_WORK_MODEL: &str = "Cataly operations. Set op and the named fields 
     resume: chat or work:<key>), \
     omp.reset.schedules (message), omp.reset.cancel (message, id), \
     secret.show (text, message): requested original text to the owner's private DM on that relay only.\n\
-    Bot Hub: work.bots (bots?, name?), work.open (key, title, bots, request or origin), \
-    work.send (key, text, bots?), work.invite (key, text?), work.dismiss (key). \
+    Bot Hub: work.bots (bots?, name?), work.open (key, title, bots, request, request_id?), \
+    work.send (key, text, bots?, id?), work.invite (key, text?), work.dismiss (key). \
+    Public Discord thread: share only an explicit brief. Up to eight speakers per request. \
+    Bot work.stop and work.close require the owner's message. \
     Work: work.open (key, title, ";
 const AFTER_WORK_MODEL: &str = ", request? or request_file?, origin?, note?, thread? or thread_from?, \
     kickoff?, cwd?, worktree?, worker?, workspace?, look_only? or workflow?, checks?, request_id?, \

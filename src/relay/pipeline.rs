@@ -1912,16 +1912,12 @@ impl<T: Runtime> Core<T> {
         if review::addressed(&inbound.text) || bots.cataly_takes() {
             return Ok(Some(Continue((LaneRoute::Lead, bots.describe(&room)))));
         }
-        let mut text = inbound.text.clone();
-        for line in inbound.attachments.iter().chain(&inbound.data) {
-            text.push('\n');
-            text.push_str(line);
-        }
         if stop {
             let sent = Self::fresh_stop(row, inbound, read_at);
             bots.halt(&room, at, &row.message, sent).await?;
-        } else if !text.trim().is_empty() {
-            bots.hear(&room, &row.message, text.trim()).await?;
+        } else if inbound.authenticated_owner && !inbound.edited && !inbound.text.trim().is_empty()
+        {
+            bots.hear(&room, at, inbound).await?;
         }
         self.finish(&row.room, &row.message, None).await?;
         Ok(Some(Break(Step::Done)))

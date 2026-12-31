@@ -487,8 +487,9 @@ cap, and writes only the last four digits of the number to records.
 ### 5.4 Bot Hub tasks in Discord
 
 The lead uses `work.open` and `work.send` with an ordered `bots` list. The Rust hub calls
-Bot Hub as the owner's registered `cataly` peer. Bot Hub owns permissions, queues and usage
-limits. A task needs one Discord thread and no OMP process or worktree of its own (**light**).
+Bot Hub as the owner's registered `cataly` peer only after explicit `[cataly.bothub]` opt-in and
+Discord binding. Bot Hub owns permissions, queues and usage limits. A task needs one Discord
+thread and no OMP process or worktree of its own (**light**).
 All bots share one Discord category with a channel each. A task is a thread in its bot's
 channel. The hub stores the category, the channels and each task's turns in the coordination
 store. Tasks can run concurrently. Within a task each bot gets the request and bounded recent
@@ -496,13 +497,15 @@ history, including earlier replies as data. The lead receives its round as one `
 stored together with the task. A bot answers under its own name through one webhook per
 channel. Requests and notices are Cataly's own messages. The outgoing text checks cover both.
 
+The lead gives a shareable brief, never a private message reference. Each request has up to
+eight speakers. Open IDs use the work-session ledger. Send receipts commit with the task.
 For restart recovery (**stable**), the hub saves the prompt and a stable key before delegating,
 then the returned job ID before polling. Retrying the same request finds the same job. Each turn
 records which wait notices it has issued. The hub saves that record and any event for the lead
 in one transaction before posting to Discord, so losing the reply cannot repeat the notice on
-restart. As with other status updates, a missed post does not hold up the answer. A request
-refused for one account's quota or sign-in goes out under a new key while Bot Hub has another
-account for the bot. One that may have arrived does not: whoever asked decides. A webhook takes
+restart. As with other status updates, a missed post does not hold up the answer. Discord
+request parts retry only within the original nonce window. Quota or sign-in refusals stop
+the request rather than switching accounts. An uncertain job is not repeated. A webhook takes
 no nonce, so a repeated post first looks for the same words after the last message the hub
 knows. Stop drops pending turns and tries to withdraw queued jobs. Work already running can
 finish in Bot Hub. See [Bot Hub bots in Discord](docs/config.md#bot-hub-bots-in-discord) for

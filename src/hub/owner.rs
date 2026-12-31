@@ -423,21 +423,6 @@ async fn review_word(
     Ok((word, message.seq()))
 }
 
-/// The owner's words alone in a request as [`request`] returns it, then what came with them. A bot
-/// is told nothing of rooms and relays. `None` when the request only names the file it was saved to.
-pub(crate) fn words(request: &str) -> Option<String> {
-    let (head, quoted) = request.split_once("\nThe owner wrote:\n")?;
-    let said = quoted
-        .lines()
-        .map_while(|line| line.strip_prefix('>'))
-        .map(|line| line.strip_prefix(' ').unwrap_or(line));
-    let came = head.lines().filter_map(|line| {
-        line.strip_prefix("[data] ")
-            .or_else(|| line.strip_prefix("[file] "))
-    });
-    Some(said.chain(came).collect::<Vec<_>>().join("\n"))
-}
-
 /// Unlike a control, a persona can cite a whole sentence anywhere in the original.
 async fn persona_word(store: &Store, input: &Value) -> Result<(Word, bool), String> {
     let (relay, room, message) = citation(input)?;

@@ -1154,15 +1154,16 @@ impl<R: Runtime> Lanes<R> {
         let op = p::OP.text(input).unwrap_or_default();
         let key = || p::KEY.some(input);
         let text = |t: String| Ok(json!(t));
-        if let Some(bots) = self.bots() {
-            let _opening = if op == "open" && p::BOTS.raw(input).is_some() {
-                Some(Opening::enter(&self.opening, key()?)?)
-            } else {
-                None
-            };
-            if let Some(answer) = Box::pin(bots.call(op, input)).await {
-                return answer;
-            }
+        if let Some(bots) = self.bots()
+            && let Some(_writer) = bots.writer()
+            && let Some(answer) = Box::pin(bots.call(self, &caller, op, input)).await
+        {
+            return answer;
+        }
+        if op == "bots" || p::BOTS.raw(input).is_some() {
+            return Err(
+                "Bot Hub needs [cataly.bothub], a peer key and a connected Discord intake".into(),
+            );
         }
         match op {
             "open" => Box::pin(self.open(&caller, input)).await,
@@ -1807,7 +1808,7 @@ impl<R: Runtime> Lanes<R> {
             owner_tag.as_deref(),
         );
         let _opening = Opening::enter(&self.opening, &valid.key)?;
-        if let Some(bots) = self.bots() {
+        if let Some(bots) = self.bots().filter(|b| b.ready()) {
             bots.check_open(&valid.key, valid.thread.as_deref()).await?;
         }
         let _request = open

@@ -214,22 +214,21 @@ pub(crate) struct Bothub {
     pub(crate) key: PathBuf,
 }
 
-/// `[cataly.bothub]`: unset, Bot Hub on this machine as its own setup leaves it.
+/// Only `[cataly.bothub]` opts in. An empty table uses Bot Hub's local defaults.
 fn bothub(errors: &mut Vec<ConfigError>, l: &mut Section<'_>) -> Option<Bothub> {
+    let mut s = l.table(errors, "bothub")?;
     let mut url = "http://127.0.0.1:8092".to_string();
     let mut key = std::env::home_dir().map(|home| home.join(".bothub/peer-cataly.key"));
-    if let Some(mut s) = l.table(errors, "bothub") {
-        if let Some(v) = s.string(errors, "url") {
-            url = v.trim().trim_end_matches('/').to_string();
-            if let Err(e) = Base::parse(&url) {
-                errors.push(s.error("url", &e));
-            }
+    if let Some(v) = s.string(errors, "url") {
+        url = v.trim().trim_end_matches('/').to_string();
+        if let Err(e) = Base::parse(&url) {
+            errors.push(s.error("url", &e));
         }
-        if let Some(v) = s.string(errors, "key_file") {
-            key = absolute(errors, &s, "key_file", v);
-        }
-        s.finish(errors);
     }
+    if let Some(v) = s.string(errors, "key_file") {
+        key = absolute(errors, &s, "key_file", v);
+    }
+    s.finish(errors);
     Some(Bothub {
         base: Base::parse(&format!("{url}/peer")).ok()?,
         key: key?,

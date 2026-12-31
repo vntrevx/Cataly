@@ -959,10 +959,6 @@ fn sessions(
             Arc::clone(&lanes).run(stop.clone(), restart_notice)
         });
     }
-    if let Some(bots) = lanes.bots() {
-        let (bots, stop) = (Arc::clone(bots), shutdown.clone());
-        supervisor.spawn("bots", move || Arc::clone(&bots).run(stop.clone()));
-    }
     let (voice, tap) = voice_task(
         paths,
         jobs,
@@ -1135,7 +1131,7 @@ fn lanes(
         config.clone(),
         store.clone(),
         jobs.stream().clone(),
-        crate::relay::discord::bots::BotRooms::new(config.clone(), Arc::clone(&rest)),
+        crate::relay::discord::bots::BotRooms::new(config.clone()),
     );
     let lanes = crate::lanes::Lanes::new(crate::lanes::Env {
         config: config.clone(),

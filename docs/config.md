@@ -847,8 +847,9 @@ python3 -B bothub.py peers list
 
 Start Bot Hub and its workers again and check them with `python3 -B bothub.py doctor`.
 Cataly calls the peer API directly. You can skip Bot Hub's OMP extension and Discord bridge.
-If both hubs use the same account and the defaults below, omit `[cataly.bothub]`. Restart
-Cataly so its chat learns about the bots.
+Enable the connection by adding `[cataly.bothub]` to your configuration, even when using
+both defaults below. A peer key alone does not enable it. Reload the configuration or restart
+Cataly. The bot channels and pending turns start only after Discord verifies the bot and owner.
 
 If Bot Hub runs on another machine, copy `peer-cataly.key` to Cataly's machine, readable only by
 the account that runs Cataly. Then forward the peer port from Bot Hub's machine over SSH:
@@ -877,7 +878,9 @@ ID.
 
 **Start a task.** Ask “Which bots can you use?” (`work.bots`), then “Have Pickle draft a
 checklist for the launch.” Cataly opens a task (`work.open`) as a public thread in the first
-bot's channel, one thread per task. Cataly watches these channels automatically.
+bot's channel, one thread per task. Cataly watches these channels automatically. Write a title
+and `request` suitable for everyone in the channel. An `origin` or file cannot stand in for that
+brief. Repeat the same `request_id` on an open or `id` on a send to avoid a second request.
 
 Give Cataly's role in the server **Manage Webhooks** so that each bot answers under its own name
 and picture. The setup invite does not ask for this permission because only this feature uses it.
@@ -890,7 +893,8 @@ separate. A channel you delete comes back only when its bot gets new work. When 
 room, it copies the home channel's role and member overrides for viewing, posting, creating public
 threads, posting in threads, reading history, reacting, attaching files and embedding links. If home
 is a public thread, its parent supplies the overrides. A private thread cannot be home here. Later
-changes to home do not update those copies.
+changes to home do not update those copies. If the permissions no longer match, Cataly stops
+posting in the old room. Match them again to restore delivery there.
 
 **Talk to a bot.** Write in its channel to start a task. Cataly adds you to its thread. Write there
 to continue. By default the room's bot answers. Start with “Cataly, …” to reach Cataly instead.
@@ -902,22 +906,23 @@ A channel's external review assignment leaves existing task threads with their b
 - Start with one or more names, as in “Pickle, Keyring, Pickle, draft the checklist, review it,
   then revise it.” Each bot answers in order with as much recent thread text as fits. Repeat a
   name for another turn. Cataly can do the same with `bots` on `work.open` or `work.send` and
-  gets the answers together when its round ends.
-- Bots receive text. Discord attachments travel as file details and links. Bots get no access
+  gets the answers together when its round ends. A request can name up to eight speakers,
+  counting repeats.
+- Write your request in the message itself. Attachments and quoted context alone do not start
+  a turn. File details and links travel with your text as data. Bots get no access
   to Cataly's working files through this connection. Include any excerpts they need. Answers
   over 6,000 characters appear as a preview with the full `answer.md` attached.
 - Ask Cataly to invite you (`work.invite`, optionally with a reason) or take you out
   (`work.dismiss`). Cataly also invites you when a bot cannot go on without you, such as after an
-  expired login on its only account. An automatic invitation lasts until the affected bots
+  expired login. An automatic invitation lasts until the affected bots
   recover, even if a different bot answers. Dismissal changes thread membership. Anyone who can
   read the channel can still read the thread.
 
-**Limits and stopping.** Once registered, Cataly can follow up without a turn cap or approval
-for each request. Each turn can use provider quota. Bot Hub enforces its own permissions, queues,
+**Limits and stopping.** Each turn can use provider quota. Bot Hub enforces its own permissions, queues,
 provider restrictions and five-hour dispatch limits on built-in routes. A registered worker
-reserves its own jobs. When one of a bot's accounts is out of quota or signed out, Cataly asks
-again while Bot Hub has another account for that bot. If it is unclear whether a request arrived,
-the thread says so and Cataly decides whether to repeat its own request. Bot Hub does not tell
+reserves its own jobs. A quota or login refusal ends that request, including later speakers.
+Cataly tells you instead of trying another account. If delivery is uncertain, check the bot's
+app before deciding whether to ask again. Bot Hub does not tell
 Cataly whether a bot's app or worker is connected. The thread says once when a bot has had a
 request for 10 minutes without an answer. Queue time does not count. Restarting Cataly does
 not repeat a wait notice. A new request or a different reason for waiting gets its own notice.
@@ -932,10 +937,12 @@ in the bot's channel, every active task there. Cataly drops pending turns and tr
 jobs it sees queued in Bot Hub. If a worker takes a job between the check and cancellation,
 Bot Hub can pause that route as uncertain. A job already seen running can finish and consume
 usage. Cataly drops its later answer. Stop cannot recall a post already sent to Discord.
-Write again in the thread to continue. `work.close` also dismisses you.
+Write again in the thread to continue. `work.close` also dismisses you. Cataly must cite your
+message to stop or close a bot task on your behalf.
 
-Before rollback, finish or stop bot tasks and remove `[cataly.bothub]` if present. Earlier
-versions cannot resume these tasks. Removing the table restores the local defaults. To revoke
+Before rollback, finish or stop bot tasks and remove `[cataly.bothub]`. Earlier versions cannot
+resume these tasks. Removing the table disables the connection; enabling it again resumes
+pending work. Resetting Discord forgets the bot rooms and tasks on this hub. To revoke
 access, stop Bot Hub, run `python3 -B bothub.py peers unlink cataly pickle` for each target
 using its Bot Hub ID, then restart Bot Hub.
 

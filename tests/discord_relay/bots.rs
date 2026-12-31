@@ -77,6 +77,16 @@ impl Bots {
         self.tool(&json!({ "op": "work.send", "key": key, "text": text }));
     }
 
+    /// Both operations cancel pending work. The lead has to cite the owner's request.
+    fn ending(&mut self, op: &str, key: &str) -> Value {
+        let mut input = json!({ "op": op, "key": key });
+        let (text, refused) = self.lead.tool(&input);
+        assert!(refused, "uncited {op}: {text}");
+        let id = ask_tool_lead(&self.hub, &self.fake, now_id(), &format!("{op} {key}"));
+        input["message"] = json!(format!("discord:{CH}/{id}"));
+        input
+    }
+
     /// The first message of the thread with these words.
     fn said(&self, thread: &str, words: &str) -> Value {
         self.fake.wait(WAIT, |f| {
@@ -286,18 +296,81 @@ fn an_answer_goes_on_where_its_webhook_was_lost() {
 fn cataly_hears_an_answer_once_even_over_a_restart() {
     let mut bots = Bots::start();
     bots.bothub.goes("ASK", json!({ "state": "running" }));
-    let thread = bots.open("talk", "modu", "ASK");
+    let mut open = json!({
+        "op": "work.open", "bots": ["modu"], "key": "talk", "title": "talk",
+        "request": "ASK", "request_id": "open.1",
+    });
+    let opened = bots.tool(&open);
+    let thread = opened["thread"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("discord:")
+        .unwrap()
+        .to_string();
     bots.said(&thread, "ASK");
     bots.asked("talk");
     bots.fake.script_in(&thread, &[502; 100]);
     bots.bothub.finish("ASK");
     bots.hub
         .until(WAIT, || (bots.heard("답: ASK") == 1).then_some(()));
+    assert_eq!(
+        bots.heard("답: ASK\n\nThe thread does not show all of this."),
+        1
+    );
+    let mut send = json!({ "op": "work.send", "key": "talk", "text": "NEXT", "id": "next.1" });
+    bots.tool(&send);
     bots.restart(|_| {});
     bots.fake.unscript_in(&thread);
+    assert_eq!(bots.tool(&open)["repeat"], true);
+    assert!(bots.tool(&send).as_str().unwrap().contains("Duplicate"));
+    open["key"] = json!("another");
+    send["bots"] = json!(["dots"]);
+    for op in [open, send] {
+        let (why, refused) = bots.lead.tool(&op);
+        assert!(refused && why.contains("request ID"), "{op}: {why}");
+    }
     bots.settled("talk");
+    assert_eq!(bots.bothub.asked("ASK").len(), 1);
+    assert_eq!(bots.bothub.asked("NEXT").len(), 1);
     assert_eq!(bots.count(&thread, "답: ASK"), 1);
     assert_eq!(bots.heard("답: ASK"), 1);
+    bots.end();
+}
+
+#[test]
+fn a_lost_request_acknowledgement_does_not_renew_its_nonce() {
+    let mut bots = Bots::start();
+    let thread = bots.open("talk", "modu", "FIRST");
+    bots.settled("talk");
+    let reply = bots.fake.hold_create(&thread);
+    bots.send("talk", "LOST");
+    bots.said(&thread, "LOST");
+    bots.hub.crash();
+    drop(reply);
+    let db = rusqlite::Connection::open(bots.hub.state().join("cataly.db")).unwrap();
+    let changed = db
+        .execute(
+            "UPDATE coord SET doc = json_set(doc, '$.turns[0].post_attempted_ms', 1)
+         WHERE kind = 'bot_task' AND doc ->> '$.turns[0].post_attempted_ms' IS NOT NULL",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    drop(db);
+    bots.resume();
+    bots.said(&thread, "답: LOST");
+    bots.settled("talk");
+    let posts = bots
+        .fake
+        .calls("POST", &format!("/channels/{thread}/messages"));
+    assert_eq!(
+        posts
+            .iter()
+            .filter(|p| words_of(&p.body).contains("LOST"))
+            .count(),
+        1
+    );
+    assert_eq!(bots.bothub.asked("LOST").len(), 1);
     bots.end();
 }
 
@@ -375,13 +448,35 @@ fn an_answer_that_is_not_in_the_thread_is_not_marked_done() {
 #[test]
 fn only_a_bot_that_cannot_go_on_calls_the_owner() {
     let mut bots = Bots::start();
-    // One account is out of quota: the request goes to the bot's next one as a new job.
+    // A quota refusal stops the whole request, even if another account or speaker is available.
     let used_up = json!({ "state": "quota_exhausted", "error": "modu_limit" });
     bots.bothub.goes("QUOTA", used_up);
-    let thread = bots.open("talk", "modu", "QUOTA");
-    assert!(spoke(&bots.said(&thread, "답: QUOTA"), "Modu"));
-    let keys = bots.bothub.asked("QUOTA");
-    assert!(keys.len() == 2 && keys[0] != keys[1], "{keys:?}");
+    let opened = bots.tool(&json!({
+        "op": "work.open", "key": "talk", "title": "talk", "bots": ["modu", "dots"],
+        "request": "QUOTA", "request_id": "first",
+    }));
+    let thread = opened["thread"]
+        .as_str()
+        .unwrap()
+        .trim_start_matches("discord:")
+        .to_string();
+    bots.said(&thread, "사용 한도를 다 써서 요청을 중단했습니다");
+    let task = bots.settled("talk");
+    assert_eq!(task["state"], "held");
+    assert_eq!(task["owner_in_thread"], true);
+    assert_eq!(bots.members("PUT", &thread), 1);
+    assert_eq!(bots.count(&thread, "답: QUOTA"), 0);
+    assert_eq!(bots.bothub.asked("QUOTA").len(), 1);
+    bots.bothub
+        .goes("LOGIN", json!({ "state": "login_required" }));
+    bots.send("talk", "LOGIN");
+    bots.said(&thread, "로그인이 풀려 이번 요청을 중단했습니다");
+    assert_eq!(bots.settled("talk")["state"], "held");
+    assert_eq!(bots.bothub.asked("LOGIN").len(), 1);
+    bots.send("talk", "RESUMED");
+    assert!(spoke(&bots.said(&thread, "답: RESUMED"), "Modu"));
+    assert_eq!(bots.settled("talk")["owner_in_thread"], false);
+    assert_eq!(bots.members("DELETE", &thread), 1);
 
     // One that may have arrived is not sent again; the bot itself still takes requests.
     bots.bothub.goes("UNSURE", json!({ "state": "uncertain" }));
@@ -389,14 +484,14 @@ fn only_a_bot_that_cannot_go_on_calls_the_owner() {
     bots.said(&thread, "다시 부탁해도 됩니다");
     assert_eq!(bots.settled("talk")["owner_in_thread"], false);
     assert_eq!(bots.bothub.asked("UNSURE").len(), 1);
-    assert_eq!(bots.members("PUT", &thread), 0);
+    assert_eq!(bots.members("PUT", &thread), 1);
 
     // No account is left: only the owner can lift that. He is let go once the bot answers again.
     bots.bothub.refuse("HELD", "accounts_paused");
     bots.send("talk", "HELD");
     bots.said(&thread, "resume modu --account");
     assert_eq!(bots.settled("talk")["owner_in_thread"], true);
-    assert_eq!(bots.members("PUT", &thread), 1);
+    assert_eq!(bots.members("PUT", &thread), 2);
     // His stop ends the hold as well, in the thread or in the bot's channel.
     let modu = rooms(&bots.fake).unwrap().1["modu"].clone();
     for room in [&thread, &modu] {
@@ -412,7 +507,7 @@ fn only_a_bot_that_cannot_go_on_calls_the_owner() {
     bots.send("talk", "BACK");
     bots.said(&thread, "답: BACK");
     bots.fake.wait(WAIT, |_| {
-        (bots.members("DELETE", &thread) > 0).then_some(())
+        (bots.members("DELETE", &thread) > 1).then_some(())
     });
     assert_eq!(bots.settled("talk")["owner_in_thread"], false);
     bots.end();
@@ -555,6 +650,7 @@ fn a_request_stopped_while_it_is_posted_keeps_no_mark() {
     let mut bots = Bots::start();
     let thread = bots.open("talk", "modu", "FIRST");
     bots.settled("talk");
+    let op = bots.ending("work.stop", "talk");
     let posted = bots.fake.hold_create(&thread);
     bots.send("talk", "NEXT");
     bots.send("talk", "SECOND");
@@ -565,7 +661,7 @@ fn a_request_stopped_while_it_is_posted_keeps_no_mark() {
     // The stop waits for the post, which Discord has but has not confirmed.
     std::thread::scope(|scope| {
         let Bots { lead, hub, .. } = &mut bots;
-        let stop = scope.spawn(|| lead.tool(&json!({ "op": "work.stop", "key": "talk" })));
+        let stop = scope.spawn(|| lead.tool(&op));
         hub.json(&["status", "work", "talk", "--json"]);
         posted.send(()).unwrap();
         let (text, refused) = stop.join().unwrap();
@@ -598,7 +694,8 @@ fn a_task_closed_during_the_look_at_its_bot_stays_quiet() {
     // One is for the channels, the other for this task.
     bots.hub
         .until(WAIT, || (bots.bothub.held() == 2).then_some(()));
-    bots.tool(&json!({ "op": "work.close", "key": "held" }));
+    let close = bots.ending("work.close", "held");
+    bots.tool(&close);
     drop(look);
     let other = bots.open("other", "modu", "OTHER");
     bots.said(&other, "답: OTHER");
@@ -643,6 +740,17 @@ fn a_channel_made_without_an_answer_is_not_made_again() {
     let own = bots.fake.channel_now(own).unwrap();
     assert_eq!(own["permission_overwrites"], hidden);
     bots.settled("three");
+    // Widening a recorded room is no safer than a public clone, even if its ID is unchanged.
+    bots.fake.overwrites(own["id"].as_str().unwrap(), json!([]));
+    bots.send("three", "PRIVATE");
+    bots.settled("three");
+    assert_eq!(bots.count(thread["id"].as_str().unwrap(), "PRIVATE"), 0);
+    let next = bots.open("four", "modu", "FOUR");
+    bots.said(&next, "답: FOUR");
+    assert_ne!(
+        bots.fake.channel_now(&next).unwrap()["parent_id"],
+        own["id"]
+    );
     bots.end();
 }
 
@@ -659,11 +767,11 @@ fn a_task_closed_while_its_thread_is_made_lets_the_owner_go() {
     bots.fake
         .wait(WAIT, |f| (f.calls("POST", &start).len() == 1).then_some(()));
     let key = format!("modu-{own}");
+    let op = bots.ending("work.close", &key);
     std::thread::scope(|scope| {
         let Bots {
             lead, hub, fake, ..
         } = &mut bots;
-        let op = json!({ "op": "work.close", "key": key });
         let close = scope.spawn(move || lead.tool(&op));
         hub.json(&["status", "work", &key, "--json"]);
         fake.hold_thread_starts(false);
@@ -704,5 +812,39 @@ fn a_private_thread_as_home_gives_the_bots_no_channels() {
     assert!(refused && why.contains("private thread"), "{why}");
     assert!(rooms(&bots.fake).is_none());
     assert_eq!(bots.bothub.asked("FIRST").len(), 0);
+    bots.end();
+}
+
+#[test]
+fn a_bot_needs_a_shareable_request_and_an_enabled_connection() {
+    let mut bots = Bots::start();
+    let id = ask_tool_lead(&bots.hub, &bots.fake, now_id(), "private notes");
+    let mut op = json!({ "op": "work.open", "bots": ["modu"], "key": "one", "title": "one",
+                         "origin": format!("discord:{CH}/{id}") });
+    let (why, refused) = bots.lead.tool(&op);
+    assert!(refused && why.contains("request"), "{why}");
+    op["request"] = json!("PUBLIC");
+    op["bots"] = json!(vec!["modu"; 9]);
+    let (why, refused) = bots.lead.tool(&op);
+    assert!(refused && why.contains("8 speakers"), "{why}");
+    assert_eq!(bots.bothub.asked("private notes").len(), 0);
+    assert_eq!(bots.bothub.asked("PUBLIC").len(), 0);
+
+    bots.open("one", "modu", "FIRST");
+    bots.settled("one");
+    assert!(bots.hub.stop().success());
+    let config = std::fs::read_to_string(bots.hub.config_path()).unwrap();
+    let (config, _) = config.split_once("[cataly.bothub]").unwrap();
+    bots.hub.write_config(config);
+    bots.resume();
+    let (why, refused) = bots.lead.tool(&json!({
+        "op": "work.send", "key": "one", "text": "DISABLED", "bots": ["modu"],
+    }));
+    assert!(refused && why.contains("[cataly.bothub]"), "{why}");
+    assert_eq!(
+        bots.hub.json(&["status", "work", "--all", "--json"]),
+        json!([])
+    );
+    assert_eq!(bots.bothub.asked("DISABLED").len(), 0);
     bots.end();
 }

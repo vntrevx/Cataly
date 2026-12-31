@@ -24,11 +24,13 @@ use super::tap::{DISPATCHES, Seen, Tap};
 use super::threadless::Threadless;
 use super::types::{self, CommandInteraction, Gate, NativeCommand};
 use super::{CALLBACK_BUDGET, DONE, Rest, RestError, SEEN, Snowflake, nonce};
+use crate::config::session::Bothub;
 use crate::config::{Config, DiscordSettings, Language};
 use crate::host::lead::{Events, Lead};
 use crate::host::{Runtime, SessionEvent, Snapshot, Workflow};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::jobs::ops::status::LeadState;
+use crate::lanes::bots::Bots;
 use crate::log;
 use crate::relay::http::{Base, status_class};
 pub(crate) use crate::relay::intake::Shared;
@@ -523,10 +525,11 @@ impl From<RestError> for HistoryError {
 
 /// `[discord]` with the bots' channels (`lanes::bots`) watched too. Cataly made those, so
 /// the config does not list them; the home stays the one the config gives.
-pub(crate) fn with_bots(
-    bots: Option<&Arc<crate::lanes::bots::Bots>>,
-    config: &DiscordSettings,
-) -> DiscordSettings {
+pub(crate) fn with_bots(bots: Option<&Arc<Bots>>, config: &DiscordSettings) -> DiscordSettings {
+    watched(bots.filter(|b| b.ready()), config)
+}
+
+fn watched(bots: Option<&Arc<Bots>>, config: &DiscordSettings) -> DiscordSettings {
     let mut settings = config.clone();
     settings.home = config.home();
     if let Some(bots) = bots {
@@ -537,6 +540,17 @@ pub(crate) fn with_bots(
         }
     }
     settings
+}
+
+/// A change to channels or home alone keeps the verified connection.
+pub(super) fn rooms_only(now: &DiscordSettings, new: &DiscordSettings) -> bool {
+    if now == new {
+        return true;
+    }
+    let mut same = new.clone();
+    same.channels.clone_from(&now.channels);
+    same.home = now.home;
+    same == *now
 }
 
 /// Maps a REST failure at start to how intake stops.
@@ -580,21 +594,36 @@ pub(crate) async fn run<T: Runtime>(
             );
             async move {
                 shared.set(|h| {
+                    h.bot = None;
+                    h.buttons = false;
                     h.owner = config.discord.owner.map(|o| o.to_string());
                     h.watched_channels = None;
+                    h.followed_threads = 0;
                     h.last_round_ms = None;
                     h.connected_ms = None;
                     h.caught_up = false;
                 });
-                let started = Intake::start(&shared, &env, &config, &stop).await;
+                let intake = match Intake::start(&shared, &env, &config, &stop).await {
+                    Ok(intake) => intake,
+                    Err(stop) => return stop,
+                };
+                // Only this successful attempt can arrange rooms, serve bot tools or resume turns.
+                let bots = env.lanes.bots().zip(intake.bothub.as_ref());
+                let _active = bots.map(|(bots, hub)| {
+                    bots.bind(&config, hub, Arc::clone(&intake.rest), shared.writer())
+                });
                 // This connection can outlive many unrelated config reloads.
                 drop(config);
-                match started {
-                    Ok(intake) => tokio::select! {
-                        stop = Arc::clone(&intake).serve(stop, rx) => stop,
-                        end = intake.resolve_threads() => match end {},
-                    },
-                    Err(stop) => stop,
+                let work = async {
+                    match bots {
+                        Some((bots, _)) => Arc::clone(bots).run(shared.writer()).await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    stop = Arc::clone(&intake).serve(stop, rx) => stop,
+                    end = intake.resolve_threads() => match end {},
+                    result = work => result.map_or_else(Stop::Retry, |()| Stop::Again),
                 }
             }
         },
@@ -615,6 +644,7 @@ pub(crate) struct Intake<T: Runtime> {
     /// The running `[discord]` settings; the watched channels and home change in place
     /// ([`Intake::rewatch`]), any other change restarts intake.
     settings: Mutex<DiscordSettings>,
+    bothub: Option<Bothub>,
     /// The owner's language for fixed card wording (DESIGN 12.2 A19).
     pub(super) language: crate::config::Language,
     pub(super) rest: Arc<Rest>,
@@ -697,10 +727,7 @@ impl<T: Runtime> Intake<T> {
         config: &Config,
         stop: &watch::Receiver<bool>,
     ) -> Result<Arc<Self>, Stop> {
-        if let Some(bots) = env.lanes.bots() {
-            bots.load().await.map_err(Stop::Retry)?;
-        }
-        let settings = &with_bots(env.lanes.bots(), &config.discord);
+        let settings = &config.discord;
         let owners = settings.owners();
         let owner = settings
             .owner
@@ -722,6 +749,12 @@ impl<T: Runtime> Intake<T> {
             )));
         }
         let gateway_url = gateway_url(&rest, settings).await?;
+        let bothub = Bots::configured(config).cloned();
+        let bots = env.lanes.bots().filter(|_| bothub.is_some());
+        if let Some(bots) = bots {
+            bots.load().await.map_err(Stop::Retry)?;
+        }
+        let settings = &watched(bots, settings);
         let threadless = Arc::new(Threadless::default());
         let pipeline = Core::new(
             Arc::new(DiscordRelay {
@@ -757,6 +790,7 @@ impl<T: Runtime> Intake<T> {
             tap_retired: Mutex::new(false),
             events: Arc::clone(&env.events),
             settings: Mutex::new(settings.clone()),
+            bothub,
             language: config.hub.language,
             rest,
             bot,
@@ -1024,16 +1058,16 @@ impl<T: Runtime> Intake<T> {
         self.settings.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether `new` differs from the running settings in the watched channels and home only.
     fn rooms_only(&self, new: &DiscordSettings) -> bool {
-        let now = self.settings();
-        if *now == *new {
-            return true;
-        }
-        let mut same = new.clone();
-        same.channels.clone_from(&now.channels);
-        same.home = now.home;
-        same == *now
+        rooms_only(&self.settings(), new)
+    }
+
+    /// Only watch changes can keep the current Discord and Bot Hub bindings.
+    fn can_rewatch(&self, config: &Config) -> bool {
+        config.discord.intake()
+            && Tap::wanted(config) == self.voice
+            && self.rooms_only(&config.discord)
+            && Bots::configured(config) == self.bothub.as_ref()
     }
 
     /// Applies a new list of watched channels on the running connection (the ops
@@ -1180,16 +1214,16 @@ impl<T: Runtime> Intake<T> {
                 () = self.shared.kick.notified() => break Stop::Again,
                 _ = config.changed() => {
                     let config = Arc::clone(&config.borrow_and_update());
-                    let discord = with_bots(self.lanes.bots(), &config.discord);
-                    if Tap::wanted(&config) != self.voice || !self.rooms_only(&discord) {
+                    if !self.can_rewatch(&config) {
                         break Stop::Again;
                     }
+                    let discord = with_bots(self.lanes.bots(), &config.discord);
                     if let Err(stop) = self.rewatch(&discord, config.applied_ms).await {
                         break stop;
                     }
                 }
                 () = self.bot_channel() => {
-                    let discord = with_bots(self.lanes.bots(), &config.borrow().discord);
+                    let discord = self.in_force();
                     if let Err(stop) = self.rewatch(&discord, now_ms()).await {
                         break stop;
                     }
@@ -1219,11 +1253,13 @@ impl<T: Runtime> Intake<T> {
 
     /// `[discord]` now in force, with the bots' channels.
     fn in_force(&self) -> DiscordSettings {
-        with_bots(self.lanes.bots(), &self.jobs.ctx().config.borrow().discord)
+        let config = Arc::clone(&self.jobs.ctx().config.borrow());
+        with_bots(self.lanes.bots(), &config.discord)
     }
 
     /// Messages above this ID in a bot's channel are for the bot; `None` for any other channel.
     fn bot_since(&self, channel: Snowflake) -> Option<i64> {
+        self.bothub.as_ref()?;
         let since = self.lanes.bots()?.since(channel)?;
         Some(Snowflake::at_ms(since) - 1)
     }

@@ -24,13 +24,14 @@
   work sessions stay on their own models. For a switch from Antigravity to OMP,
   Cataly accepts the owner's verified request in the current messenger message
   as permission for that one tool call instead of asking twice.
-- Cataly can ask your [Bot Hub bots](docs/config.md#bot-hub-bots-in-discord) by
-  name, have them take turns in one Discord thread and follow up as often as
-  needed. Each bot has a channel in one category, with a thread per task. You can
+- Enable `[cataly.bothub]` to ask your [Bot Hub bots](docs/config.md#bot-hub-bots-in-discord)
+  by name and have them take turns in a Discord thread. Each bot has a channel
+  in one category, with a thread per task. You can
   talk to a bot directly in either.
   Each bot answers under its own name and picture if Cataly has Manage Webhooks
   in the server. Bot Hub's permissions, queues and usage limits still apply.
-  Restarting Cataly no longer repeats a wait notice in the thread or to the lead.
+  A quota or sign-in refusal stops the request instead of switching accounts.
+  Restarting Cataly does not repeat a wait notice in the thread or to the lead.
 - Before rolling back, finish or stop bot tasks and remove `[cataly.bothub]` if
   you added it. Older hubs reject that table and cannot resume bot tasks.
 

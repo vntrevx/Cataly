@@ -149,14 +149,22 @@ pub(super) fn held_back(name: &str, language: Language) -> String {
 /// The bot itself goes on, so nobody has to lift anything.
 pub(super) const UNCONFIRMED: &str = "uncertain_account";
 
-/// Only the owner lifts these, in Bot Hub or in the bot's own app.
-pub(super) fn needs_owner(code: &str) -> bool {
+/// Neither another account nor the next bot should take over this request.
+pub(super) fn stops_request(code: &str) -> bool {
     matches!(
         code,
-        "quota_exhausted"
-            | "login_required"
-            | "modu_login_required"
-            | "uncertain"
+        "quota_exhausted" | "login_required" | "modu_login_required"
+    )
+}
+
+/// Only the owner lifts these, in Bot Hub or in the bot's own app.
+pub(super) fn needs_owner(code: &str) -> bool {
+    if stops_request(code) {
+        return true;
+    }
+    matches!(
+        code,
+        "uncertain"
             | "route_paused"
             | "accounts_paused"
             | "accounts_unavailable"
@@ -199,16 +207,12 @@ fn held(code: &str, bot: &str) -> Option<(String, String)> {
     let resume = format!("`python3 -B bothub.py resume {bot}`");
     Some(match code {
         "quota_exhausted" => (
-            format!(
-                "사용 한도를 다 썼습니다. 한도가 돌아오면 봇허브에서 {resume} 명령을 실행해 주세요."
-            ),
-            format!("It is out of quota. Once the quota is back, run {resume} in Bot Hub."),
+            "사용 한도를 다 써서 요청을 중단했습니다. 한도가 돌아오면 다시 요청해 주세요.".into(),
+            "The bot ran out of quota. This request stopped. Ask again when quota returns.".into(),
         ),
         "login_required" | "modu_login_required" => (
-            format!(
-                "로그인이 풀려 있습니다. 다시 로그인한 뒤 봇허브에서 {resume} 명령을 실행해 주세요."
-            ),
-            format!("It is signed out. Sign in again, then run {resume} in Bot Hub."),
+            "로그인이 풀려 이번 요청을 중단했습니다. 다시 로그인한 뒤 새로 요청해 주세요.".into(),
+            "This request stopped because the bot is signed out. Sign in, then ask again.".into(),
         ),
         "uncertain" => (
             format!(

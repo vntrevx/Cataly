@@ -15,12 +15,12 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use twilight_model::channel::{ChannelType, thread::AutoArchiveDuration};
 use twilight_model::guild::Permissions;
 
-use super::threads::MakeRest;
 use super::{
     Body, Created, DONE, FAILED, Rest, RestError, Route, SEEN, Snowflake, Upload, channel_kind,
     nonce, put,
 };
-use crate::config::Config;
+use crate::config::session::Bothub;
+use crate::config::{Config, DiscordSettings};
 use crate::lanes::attach::File;
 use crate::log;
 use crate::relay::http::Kind;
@@ -35,6 +35,7 @@ const NO_PERMISSION: u64 = 50_013;
 const NO_WEBHOOK: [u64; 2] = [10_015, 50_027];
 /// What a channel's settings call the webhook the bots speak through.
 const WEBHOOK: &str = "Cataly bots";
+const OTHER_AUDIENCE: &str = "the bot's channel no longer shares the audience of [discord] home";
 /// The longest name Discord puts on a webhook's message, in characters.
 const SPEAKER_MAX: usize = 80;
 /// Discord's own default pictures; a bot always has the one its Bot Hub name gives it.
@@ -73,10 +74,12 @@ impl Mark {
 }
 
 impl RestError {
-    /// Discord itself said no: asking again gets the same answer.
+    /// Neither a refusal nor a change of audience is a reason to retry a post.
     pub(crate) fn lasting(&self) -> bool {
-        self.status
-            .is_some_and(|s| (400..500).contains(&s) && s != 429)
+        self.why == OTHER_AUDIENCE
+            || self
+                .status
+                .is_some_and(|s| (400..500).contains(&s) && s != 429)
     }
 }
 
@@ -91,29 +94,28 @@ fn id_field(channel: &Value, key: &str) -> Option<Snowflake> {
         .and_then(Snowflake::parse)
 }
 
-/// One permission overwrite of the home channel as the bots' channels carry it; `None` when it says
-/// nothing about [`SHARED`].
-fn shared(overwrite: &Value) -> Option<Value> {
-    let bits = |key: &str| -> u64 {
-        let set = overwrite.get(key).and_then(Value::as_str);
-        set.and_then(|s| s.parse().ok()).unwrap_or(0) & SHARED.bits()
-    };
-    let (allow, deny) = (bits("allow"), bits("deny"));
-    (allow | deny != 0).then(|| {
-        json!({ "id": overwrite["id"], "type": overwrite["type"],
-            "allow": allow.to_string(), "deny": deny.to_string() })
-    })
+/// Who sees a channel and may take part in it. Never treat an unreadable deny as zero.
+fn audience(channel: &Value) -> Option<Vec<Value>> {
+    let mut shared = Vec::new();
+    if let Some(overwrites) = channel.get("permission_overwrites") {
+        for entry in overwrites.as_array()? {
+            let bits = |key: &str| entry.get(key)?.as_str()?.parse::<u64>().ok();
+            let allow = bits("allow")? & SHARED.bits();
+            let deny = bits("deny")? & SHARED.bits();
+            if allow | deny != 0 {
+                let id = id_field(entry, "id")?;
+                let kind = entry.get("type")?.as_u64()?;
+                shared.push(json!({ "id": id.to_string(), "type": kind,
+                    "allow": allow.to_string(), "deny": deny.to_string() }));
+            }
+        }
+    }
+    Some(shared)
 }
 
-/// Who sees a channel and may take part in it, as far as [`SHARED`] goes.
-fn audience(channel: &Value) -> Vec<Value> {
-    let overwrites = channel.get("permission_overwrites");
-    let overwrites = overwrites.and_then(Value::as_array);
-    overwrites
-        .into_iter()
-        .flatten()
-        .filter_map(shared)
-        .collect()
+fn shows_alike(channel: &Value, home: &[Value]) -> bool {
+    audience(channel)
+        .is_some_and(|there| there.len() == home.len() && home.iter().all(|o| there.contains(o)))
 }
 
 /// The server's channels as one listing shows them, and who sees the home channel.
@@ -124,7 +126,7 @@ pub(crate) struct Server {
 }
 
 impl Server {
-    /// What a category or channel is called now; `None` when it is gone.
+    /// What a category or channel is called now; `None` when gone or no longer safe.
     pub(crate) fn name(&self, id: &str) -> Option<&str> {
         self.channels
             .iter()
@@ -143,12 +145,6 @@ impl Server {
             .collect()
     }
 
-    /// Whether a channel shows to the same people as the ones made here.
-    fn shows_alike(&self, channel: &Value) -> bool {
-        let there = audience(channel);
-        there.len() == self.audience.len() && there.iter().all(|o| self.audience.contains(o))
-    }
-
     /// The text channel of `category` with this topic whose ID and name are `wanted`. One that shows
     /// to other people than the ones made here is not ours, whatever it is called.
     pub(crate) fn channel(
@@ -160,7 +156,7 @@ impl Server {
         self.channels
             .iter()
             .filter(|c| c["parent_id"] == category && c["topic"] == topic)
-            .filter(|c| channel_kind(c) == Some(ChannelType::GuildText) && self.shows_alike(c))
+            .filter(|c| channel_kind(c) == Some(ChannelType::GuildText))
             .filter_map(Made::of)
             .find(|made| wanted(&made.id, &made.name))
     }
@@ -247,7 +243,7 @@ impl Answer<'_> {
 type Part<'a> = (String, Vec<Upload<'a>>);
 
 /// `text` in parts Discord takes, with `file` on the last one.
-fn parts<'a>(text: &str, file: Option<&'a File>) -> Result<Vec<Part<'a>>, RestError> {
+pub(crate) fn parts<'a>(text: &str, file: Option<&'a File>) -> Result<Vec<Part<'a>>, RestError> {
     let parts = text::split(&text::render_tables(text.trim()), DISCORD_LIMIT)
         .ok_or_else(|| RestError::refused("empty text"))?;
     let count = parts.len();
@@ -260,55 +256,137 @@ fn parts<'a>(text: &str, file: Option<&'a File>) -> Result<Vec<Part<'a>>, RestEr
 
 pub(crate) struct BotRooms {
     config: watch::Receiver<Arc<Config>>,
-    rest: MakeRest,
+    bound: Mutex<Option<Arc<Binding>>>,
     /// By channel. Each is locked while it is made, so that its channel does not get two and no
     /// other channel waits.
     webhooks: Mutex<HashMap<Snowflake, Arc<AsyncMutex<Option<Webhook>>>>>,
 }
 
+/// Use the very client whose account intake checked, not a fresh read of the token file.
+pub(crate) struct Binding {
+    rest: Arc<Rest>,
+    discord: DiscordSettings,
+    pub(crate) bothub: Bothub,
+    pub(crate) writer: watch::Receiver<()>,
+}
+
+pub(crate) struct Active<'a>(&'a BotRooms);
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        *self.0.bound.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
 impl BotRooms {
-    pub(crate) fn new(config: watch::Receiver<Arc<Config>>, rest: MakeRest) -> Self {
+    pub(crate) fn new(config: watch::Receiver<Arc<Config>>) -> Self {
         Self {
             config,
-            rest,
+            bound: Mutex::default(),
             webhooks: Mutex::default(),
         }
     }
 
+    pub(crate) fn bind(
+        &self,
+        discord: &DiscordSettings,
+        bothub: &Bothub,
+        rest: Arc<Rest>,
+        writer: watch::Receiver<()>,
+    ) -> Active<'_> {
+        self.webhooks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        *self.bound.lock().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(Binding {
+            rest,
+            discord: discord.clone(),
+            bothub: bothub.clone(),
+            writer,
+        }));
+        Active(self)
+    }
+
+    pub(crate) fn binding(&self, config: &Config) -> Option<Arc<Binding>> {
+        let bound = self
+            .bound
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        (config.discord.intake()
+            && super::intake::rooms_only(&bound.discord, &config.discord)
+            && config.lead.as_ref()?.bothub.as_ref() == Some(&bound.bothub))
+        .then_some(bound)
+    }
+
     fn client(&self) -> Result<(Arc<Rest>, Arc<Config>), RestError> {
         let config = Arc::clone(&self.config.borrow());
-        let rest = (self.rest)(&config).map_err(|e| RestError::refused(&e))?;
-        Ok((rest, config))
+        let bound = self
+            .binding(&config)
+            .ok_or_else(|| RestError::refused("bot intake stopped"))?;
+        Ok((Arc::clone(&bound.rest), config))
+    }
+
+    async fn home(rest: &Rest, config: &Config) -> Result<(Snowflake, Vec<Value>), RestError> {
+        let home = config
+            .discord
+            .home()
+            .ok_or_else(|| RestError::refused("set [discord] home for the bots' channels"))?;
+        let room = rest.channel(home).await?;
+        if channel_kind(&room) == Some(ChannelType::PrivateThread) {
+            return Err(RestError::refused(
+                "[discord] home is a private thread: set a channel as home for the bots",
+            ));
+        }
+        // A public thread is seen by whoever sees its channel.
+        let room = Self::parent(rest, room).await?;
+        let guild = id_field(&room, "guild_id")
+            .ok_or_else(|| RestError::refused("[discord] home must be a channel of a server"))?;
+        let shared = audience(&room)
+            .ok_or_else(|| RestError::refused("cannot read [discord] home permissions"))?;
+        Ok((guild, shared))
+    }
+
+    async fn parent(rest: &Rest, room: Value) -> Result<Value, RestError> {
+        if channel_kind(&room).is_some_and(ChannelType::is_thread) {
+            let parent = id_field(&room, "parent_id")
+                .ok_or_else(|| RestError::refused("Discord named no parent for the thread"))?;
+            rest.channel(parent).await
+        } else {
+            Ok(room)
+        }
     }
 
     pub(crate) async fn server(&self) -> Result<Server, String> {
         let (rest, config) = self.client().map_err(|e| e.why)?;
-        let home = config
-            .discord
-            .home()
-            .or(config.discord.channels.first().copied())
-            .ok_or("bots work in Discord threads: set [discord] owner and channels first")?;
-        let mut room = rest.channel(home).await.map_err(|e| e.why)?;
-        if channel_kind(&room) == Some(ChannelType::PrivateThread) {
-            return Err(
-                "the bots' channels show to whoever sees the home channel, and [discord] home is a \
-                 private thread: set a channel as home"
-                    .into(),
-            );
-        }
-        // A public thread is seen by whoever sees its channel.
-        if channel_kind(&room).is_some_and(ChannelType::is_thread)
-            && let Some(parent) = id_field(&room, "parent_id")
-        {
-            room = rest.channel(parent).await.map_err(|e| e.why)?;
-        }
-        let guild = id_field(&room, "guild_id")
-            .ok_or("bots need categories, so [discord] home must be a channel of a server")?;
+        let (guild, audience) = Self::home(&rest, &config).await.map_err(|e| e.why)?;
+        let mut channels = rest.guild_channels(guild).await.map_err(|e| e.why)?;
+        channels.retain(|c| shows_alike(c, &audience));
         Ok(Server {
             guild,
-            channels: rest.guild_channels(guild).await.map_err(|e| e.why)?,
-            audience: audience(&room),
+            channels,
+            audience,
         })
+    }
+
+    /// Stored rooms can outlive a change to either channel's permissions.
+    async fn destination(&self, room: &str) -> Result<(Arc<Rest>, Snowflake), RestError> {
+        let (rest, config) = self.client()?;
+        let room = id(room)?;
+        Self::check(&rest, &config, room).await?;
+        Ok((rest, room))
+    }
+
+    async fn check(rest: &Rest, config: &Config, room: Snowflake) -> Result<(), RestError> {
+        let (guild, home) = Self::home(rest, config).await?;
+        let channel = Self::parent(rest, rest.channel(room).await?).await?;
+        if id_field(&channel, "guild_id") != Some(guild)
+            || channel_kind(&channel) != Some(ChannelType::GuildText)
+            || !shows_alike(&channel, &home)
+        {
+            return Err(RestError::refused(OTHER_AUDIENCE));
+        }
+        Ok(())
     }
 
     /// Only stored IDs identify our rooms. Unrelated rooms can have the same name.
@@ -347,13 +425,15 @@ impl BotRooms {
                     e.why
                 }
             })?;
+        if !shows_alike(&made, &server.audience) {
+            return Err(OTHER_AUDIENCE.into());
+        }
         Made::of(&made).ok_or_else(|| "Discord named no new channel".into())
     }
 
     /// Renames a channel; returns the name as Discord writes it.
     pub(crate) async fn rename(&self, channel: &str, name: &str) -> Result<String, RestError> {
-        let (rest, _) = self.client()?;
-        let channel = id(channel)?;
+        let (rest, channel) = self.destination(channel).await?;
         let renamed = rest
             .call(
                 route!(PATCH, "/channels/{channel}", Some(channel)),
@@ -371,8 +451,8 @@ impl BotRooms {
         message: &str,
         title: &str,
     ) -> Result<(), RestError> {
-        let (rest, _) = self.client()?;
-        let (channel, message) = (id(channel)?, id(message)?);
+        let (rest, channel) = self.destination(channel).await?;
+        let message = id(message)?;
         let name: String = title.chars().take(NAME_MAX).collect();
         let started = rest
             .call(
@@ -402,28 +482,37 @@ impl BotRooms {
         seed: &str,
         file: Option<&File>,
     ) -> Result<String, RestError> {
-        let (rest, _) = self.client()?;
-        let room = id(room)?;
         let mut last = None;
-        for (index, (part, files)) in parts(text, file)?.iter().enumerate() {
-            let post = || {
-                rest.create_with(
-                    room,
-                    json!({ "content": part, "nonce": nonce(seed, index) }),
-                    files,
-                )
-            };
-            let sent = match post().await {
-                Err(e) if e.archived() => {
-                    rest.unarchive(room).await?;
-                    post().await?
-                }
-                result => result?,
-            };
-            last = Some(sent.id);
+        for (index, part) in parts(text, file)?.iter().enumerate() {
+            last = Some(self.say_part(room, part, seed, index).await?);
         }
-        last.map(|id| id.to_string())
-            .ok_or_else(|| RestError::refused("empty text"))
+        last.ok_or_else(|| RestError::refused("empty text"))
+    }
+
+    /// A request records progress after each part, before sending the next one.
+    pub(crate) async fn say_part(
+        &self,
+        room: &str,
+        (part, files): &Part<'_>,
+        seed: &str,
+        index: usize,
+    ) -> Result<String, RestError> {
+        let (rest, room) = self.destination(room).await?;
+        let post = || {
+            rest.create_with(
+                room,
+                json!({ "content": part, "nonce": nonce(seed, index) }),
+                files,
+            )
+        };
+        let sent = match post().await {
+            Err(e) if e.archived() => {
+                rest.unarchive(room).await?;
+                post().await?
+            }
+            result => result?,
+        };
+        Ok(sent.id.to_string())
     }
 
     /// Posts a bot's answer under the bot's name and returns its last part's ID. Where Cataly may
@@ -435,13 +524,13 @@ impl BotRooms {
         thread: &str,
         answer: &Answer<'_>,
     ) -> Result<String, RestError> {
-        let (rest, _) = self.client()?;
+        let (rest, config) = self.client()?;
         let (parent, room) = (id(channel)?, id(thread)?);
         let mut refused = String::new();
         // Someone can have deleted the webhook; the second time it is a new one.
         for _ in 0..2 {
             let spoken = match self.webhook(&rest, parent).await {
-                Ok(webhook) => speak(&rest, &webhook, room, answer).await,
+                Ok(webhook) => speak(&rest, &config, &webhook, room, answer).await,
                 Err(e) => Err(e),
             };
             match spoken {
@@ -519,7 +608,8 @@ impl BotRooms {
         was: Option<Mark>,
     ) -> Result<(), RestError> {
         let (rest, _) = self.client()?;
-        let (room, message) = (id(room)?, id(message)?);
+        let room = id(room)?;
+        let message = id(message)?;
         if let Some(mark) = mark {
             rest.react(room, message, mark.emoji()).await?;
         }
@@ -534,6 +624,7 @@ impl BotRooms {
     pub(crate) async fn invite(&self, thread: &str) -> Result<(), RestError> {
         let (rest, config) = self.client()?;
         let thread = id(thread)?;
+        Self::check(&rest, &config, thread).await?;
         let owner = config
             .discord
             .owner
@@ -623,6 +714,7 @@ async fn unsaid<'a>(
 /// Posts the parts of an answer that are not in the thread yet and returns the last one's ID.
 async fn speak(
     rest: &Rest,
+    config: &Config,
     webhook: &Webhook,
     thread: Snowflake,
     answer: &Answer<'_>,
@@ -630,6 +722,8 @@ async fn speak(
     let Webhook { id: hook, token } = webhook;
     let (left, mut last) = unsaid(rest, thread, answer, Some(*hook)).await?;
     for (part, files) in left {
+        // The webhook or a previous part may have kept us waiting.
+        BotRooms::check(rest, config, thread).await?;
         let mut post = route!(POST, "/webhooks/{hook}/{token}", Some(*hook));
         let _ = write!(post.path.to_mut(), "?wait=true&thread_id={thread}");
         let body = json!({

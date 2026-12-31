@@ -1,7 +1,7 @@
 //! The owner's Bot Hub bots as lanes. A task Cataly gives a bot runs in Bot Hub instead of OMP, and
 //! its whole conversation is a Discord thread (`relay::discord::bots`). Cataly uses bots as it uses
 //! its own work sessions: it opens a task, reads the answer, asks again, brings in another bot or
-//! closes it, on its own judgment. The owner reads along; what he writes in a bot's thread, or in
+//! closes it on the owner's request. The owner reads along; what he writes in a bot's thread, or in
 //! its channel to start a task, goes straight to the bot.
 //!
 //! Each request is a turn (`turns`). Its stage is stored before the next step and its ID names the
@@ -18,9 +18,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex as AsyncMutex, Notify, OnceCell, watch};
 
-use super::{ThreadStatus, docs, evidence, record};
+use super::{Caller, Lanes, Opening, ThreadStatus, docs, evidence, record};
 use crate::config::session::{Bothub, LaneThreads};
 use crate::config::{Config, Language};
+use crate::host::{Runtime, inbox};
 use crate::hub::owner;
 use crate::jobs::Stream;
 use crate::jobs::ops::status::LeadState;
@@ -29,7 +30,8 @@ use crate::log;
 use crate::params as p;
 use crate::relay::discord::Snowflake;
 use crate::relay::discord::bots::{BotRooms, Mark, NAME_MAX, Server};
-use crate::relay::text;
+use crate::relay::{Inbound, text};
+use crate::store::lanes::LaneWrite;
 use crate::store::{NewEvent, Store};
 use crate::sys::{now_ms, secrets};
 use peer::Failure;
@@ -38,9 +40,9 @@ use words::{
 };
 
 /// Document kinds of `store::coord`: a bot's channel, the category they share, and one task.
-const HOME: &str = "bot";
-const CATEGORY: &str = "bot_category";
-const TASK: &str = "bot_task";
+pub(crate) const HOME: &str = "bot";
+pub(crate) const CATEGORY: &str = "bot_category";
+pub(crate) const TASK: &str = "bot_task";
 /// The key of the only [`CATEGORY`].
 const BOTHUB: &str = "bothub";
 /// What Cataly keeps of a thread for later requests; the thread itself keeps everything.
@@ -118,10 +120,13 @@ struct Turn {
     /// Cataly's message that shows it there.
     #[serde(default)]
     post: Option<String>,
-    /// How many of the bot's accounts could not take it.
+    /// Keep part boundaries even when the owner renames a bot during a post.
+    post_head: Option<String>,
+    /// First unconfirmed part and the start of its nonce window, if in doubt.
     #[serde(default)]
-    passed: u32,
-    /// The kinds of wait already announced for this turn, across accounts and restarts.
+    post_part: usize,
+    post_attempted_ms: Option<i64>,
+    /// The kinds of wait already announced for this turn, across restarts.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     waits: BTreeSet<String>,
     /// Cataly has heard what its request got.
@@ -131,14 +136,6 @@ struct Turn {
 }
 
 impl Turn {
-    /// The job's key in Bot Hub, which keeps a job that failed under its key.
-    fn job(&self) -> String {
-        match self.passed {
-            0 => self.id.clone(),
-            passed => format!("{}.{passed}", self.id),
-        }
-    }
-
     /// The message that asked, the owner's or Cataly's.
     fn request(&self) -> Option<&str> {
         self.message.as_deref().or(self.post.as_deref())
@@ -228,7 +225,9 @@ impl Task {
                 text: text.to_string(),
                 shown: place > 0 || message.is_some(),
                 post: None,
-                passed: 0,
+                post_head: None,
+                post_part: 0,
+                post_attempted_ms: None,
                 waits: BTreeSet::new(),
                 told: false,
                 stage: Stage::Waiting,
@@ -320,6 +319,29 @@ impl Room {
             Self::Task { bot, .. } | Self::Channel { bot, .. } => bot,
         }
     }
+}
+
+/// Each speaker gets the request and the ordered list, and costs one dispatch. Bound one
+/// request, not the number of requests in a thread.
+fn speakers(count: usize) -> Result<(), String> {
+    const MAX: usize = 8;
+    if count > MAX {
+        return Err(format!(
+            "bots: name at most {MAX} speakers per request, including repeats"
+        ));
+    }
+    Ok(())
+}
+
+fn request_id<'a>(param: &p::Param, input: &'a Value) -> Result<Option<&'a str>, String> {
+    if param.raw(input).is_none() {
+        return Ok(None);
+    }
+    let id = param.some(input)?;
+    if !inbox::valid_request_id(id) {
+        return Err(format!("{} is not a valid request ID", param.name()));
+    }
+    Ok(Some(id))
 }
 
 /// A stored task as the index knows it.
@@ -423,30 +445,37 @@ impl Bots {
         })
     }
 
+    /// Opting in and registering are both required, even to recover old requests.
+    pub(crate) fn configured(config: &Config) -> Option<&Bothub> {
+        let bothub = config.lead.as_ref()?.bothub.as_ref()?;
+        peer::authorization(bothub).ok()?;
+        Some(bothub)
+    }
+
+    pub(crate) fn bind(
+        &self,
+        config: &Config,
+        bothub: &Bothub,
+        rest: Arc<crate::relay::discord::Rest>,
+        writer: watch::Receiver<()>,
+    ) -> crate::relay::discord::bots::Active<'_> {
+        self.rooms.bind(&config.discord, bothub, rest, writer)
+    }
+
     fn bothub(&self) -> Result<Bothub, String> {
-        let config = self.config.borrow();
-        let lead = config.lead.as_ref();
-        lead.and_then(|l| l.bothub.clone())
-            .ok_or_else(|| "set up Cataly chat first".into())
+        self.rooms
+            .binding(&self.config.borrow())
+            .map(|b| b.bothub.clone())
+            .ok_or_else(|| "Bot Hub needs registration and a running Discord intake".into())
     }
 
-    /// Bot Hub has registered Cataly, which is the owner's word that it may use his bots.
     pub(crate) fn ready(&self) -> bool {
-        self.bothub().is_ok_and(|b| b.key.is_file())
+        self.rooms.binding(&self.config.borrow()).is_some()
     }
 
-    /// [`Self::bothub`], or what is missing to use it.
-    fn registered(&self) -> Result<Bothub, String> {
-        let bothub = self.bothub()?;
-        if bothub.key.is_file() {
-            return Ok(bothub);
-        }
-        Err(format!(
-            "Bot Hub has not registered Cataly: {} is missing. With Bot Hub stopped, the owner runs \
-             `python3 -B bothub.py peers lead cataly <bots>` in its folder and starts it again. When \
-             it runs on another machine, that key goes here and [cataly.bothub] says where it is.",
-            bothub.key.display()
-        ))
+    /// A lead tool or a turn that outlives intake must drain before Discord reset commits.
+    pub(crate) fn writer(&self) -> Option<watch::Receiver<()>> {
+        Some(self.rooms.binding(&self.config.borrow())?.writer.clone())
     }
 
     fn language(&self) -> Language {
@@ -460,13 +489,22 @@ impl Bots {
     }
 
     async fn index(&self) -> Result<&Mutex<Index>, String> {
-        self.index.get_or_try_init(|| self.read_store()).await
+        self.index
+            .get_or_try_init(|| async { self.read_store().await.map(Mutex::new) })
+            .await
     }
 
-    async fn read_store(&self) -> Result<Mutex<Index>, String> {
-        let mut index = Index::default();
+    async fn read_store(&self) -> Result<Index, String> {
         let (homes, damaged) = docs::all::<Home>(&self.store, HOME).await?;
-        let (tasks, more) = docs::all::<Task>(&self.store, TASK).await?;
+        let (mut index, more) = docs::fold(
+            &self.store,
+            TASK,
+            Index::default(),
+            |index, task, version| {
+                index.task(&task, version);
+            },
+        )
+        .await?;
         for error in damaged.iter().chain(&more) {
             log::warn("bot record not read", &[("error", &error)]);
         }
@@ -475,15 +513,19 @@ impl Bots {
         }
         let category = docs::get::<Category>(&self.store, CATEGORY, BOTHUB).await?;
         index.category = category.map(|(category, _)| category.id);
-        for (task, version) in &tasks {
-            index.task(task, *version);
-        }
-        Ok(Mutex::new(index))
+        Ok(index)
     }
 
-    /// Reads the stored rooms and tasks; [`Self::channels`] knows none before.
+    /// Re-read on every bind: an online Discord reset may have removed the old rooms and tasks.
     pub(crate) async fn load(&self) -> Result<(), String> {
-        self.index().await.map(drop)
+        *self.making.lock().await = None;
+        if let Some(index) = self.index.get() {
+            let stored = self.read_store().await?;
+            *lock(index) = stored;
+        } else {
+            self.index().await?;
+        }
+        Ok(())
     }
 
     /// The bots' channels, for the Discord intake to watch.
@@ -530,16 +572,16 @@ impl Bots {
         self.store_with(task, read_at, None).await
     }
 
-    /// [`Self::store_task`] with an event for Cataly, both or neither.
+    /// [`Self::store_task`] with its event or receipt, both or neither.
     async fn store_with(
         &self,
         task: &Task,
         read_at: i64,
-        notice: Option<NewEvent>,
+        also: Option<docs::Also>,
     ) -> Result<(), String> {
-        let told = notice.is_some();
+        let told = matches!(also, Some(docs::Also::Notice(_)));
         let version =
-            docs::put_with(&self.store, TASK, &task.key, task, Some(read_at), notice).await?;
+            docs::put_with(&self.store, TASK, &task.key, task, Some(read_at), also).await?;
         if told {
             self.stream.wake_after_commit();
         }
@@ -569,7 +611,10 @@ impl Bots {
                 .await?
                 .ok_or_else(|| format!("no bot task {key}"))?;
             let out = f(&mut task);
-            match self.store_with(&task, version, notice.clone()).await {
+            match self
+                .store_with(&task, version, notice.clone().map(docs::Also::Notice))
+                .await
+            {
                 Ok(()) => return Ok((task, out)),
                 Err(e) if e == docs::MOVED => {}
                 Err(e) => return Err(e),
@@ -580,7 +625,13 @@ impl Bots {
     // What Cataly asks for.
 
     /// One `work.*` operation on a bot's task; `None` when it is about an OMP work session.
-    pub(crate) async fn call(&self, op: &str, input: &Value) -> Option<Result<Value, String>> {
+    pub(super) async fn call<R: Runtime>(
+        &self,
+        lanes: &Lanes<R>,
+        caller: &Caller,
+        op: &str,
+        input: &Value,
+    ) -> Option<Result<Value, String>> {
         if let Some(value) = p::BOTS.raw(input)
             && !value.as_array().is_some_and(|names| {
                 !names.is_empty()
@@ -594,20 +645,22 @@ impl Bots {
         if op == "bots" {
             return Some(self.list(input).await);
         }
-        let key = p::KEY.text(input)?;
+        let named = p::BOTS.raw(input).is_some();
+        if named && op == "open" {
+            return Some(self.open(lanes, input).await);
+        }
+        if named && op != "send" {
+            return Some(Err("bots is for work.bots, work.open or work.send".into()));
+        }
+        let Some(key) = p::KEY.text(input) else {
+            return named.then(|| Err("key is required".into()));
+        };
         let task = match self.task(key).await {
             Ok(task) => task,
             Err(e) => return Some(Err(e)),
         };
         let Some(task) = task else {
-            return match op {
-                _ if p::BOTS.raw(input).is_none() => None,
-                "open" => Some(self.open(key, input).await),
-                "send" => Some(Err(format!(
-                    "{key} is no bot's task; start one with work.open"
-                ))),
-                _ => None,
-            };
+            return named.then(|| Err(format!("{key} is no bot's task; start one with work.open")));
         };
         Some(match op {
             "status" => Ok(json!([self.view(&task)])),
@@ -615,11 +668,7 @@ impl Bots {
             "send" => self.send(&task, input).await,
             "invite" => self.invite(&task, p::TEXT.text(input)).await,
             "dismiss" => self.dismiss(&task).await,
-            "stop" => self
-                .stop(&task.key, None, false)
-                .await
-                .map(|_| json!("stopped")),
-            "close" => self.close(&task).await,
+            "stop" | "close" => self.end(caller, input, &task, op).await,
             "open" => Err(format!(
                 "{key} is already a bot's task; go on with work.send"
             )),
@@ -632,7 +681,7 @@ impl Bots {
 
     /// The bots Bot Hub lets Cataly use. With one bot and a name, that bot gets the name first.
     async fn list(&self, input: &Value) -> Result<Value, String> {
-        let bothub = self.registered()?;
+        let bothub = self.bothub()?;
         if p::NAME.text(input).is_some() {
             let name = p::NAME.need(input, NAME_MAX, true)?;
             match self.called(&p::BOTS.list(input)).await?.as_slice() {
@@ -661,7 +710,7 @@ impl Bots {
     /// The bots Bot Hub lets Cataly ask; while it is away, those Cataly has used before, whose
     /// requests wait until it is back.
     async fn known(&self) -> Result<Vec<String>, String> {
-        match peer::routes(&self.registered()?).await {
+        match peer::routes(&self.bothub()?).await {
             Ok(routes) => Ok(routes.into_keys().collect()),
             Err(refused @ Failure::Refused(_)) => Err(refused.why()),
             Err(_) => Ok(lock(self.index().await?).homes.keys().cloned().collect()),
@@ -682,7 +731,7 @@ impl Bots {
         if names.is_empty() {
             return Err("bots: name at least one, as work.bots lists them".into());
         }
-        self.load().await?;
+        speakers(names.len())?;
         let known = self.known().await?;
         if names.iter().any(|n| self.find(&known, n).is_none()) {
             // The owner may have renamed a channel since; without Discord the old names count.
@@ -769,7 +818,7 @@ impl Bots {
     /// Gives every bot that Bot Hub lets Cataly use its channel, so that the owner finds them all in
     /// one place. A channel he deleted stays away until its bot is given work.
     async fn arrange(&self) -> Result<(), String> {
-        let Ok(bothub) = self.registered() else {
+        let Ok(bothub) = self.bothub() else {
             return Ok(());
         };
         let Ok(routes) = peer::routes(&bothub).await else {
@@ -843,17 +892,32 @@ impl Bots {
         Ok(id)
     }
 
-    async fn open(&self, key: &str, input: &Value) -> Result<Value, String> {
+    async fn open<R: Runtime>(&self, lanes: &Lanes<R>, input: &Value) -> Result<Value, String> {
+        let key = p::KEY.some(input)?;
         if let Some(why) = record::key_error(key) {
             return Err(why);
         }
-        self.free(key).await?;
+        let _opening = Opening::enter(&lanes.opening, key)?;
+        let id = request_id(&p::REQUEST_ID, input)?;
+        let _request = id
+            .map(|id| Opening::enter(&lanes.open_requests, id))
+            .transpose()?;
         let title = &*secrets::mask(p::TITLE.need(input, NAME_MAX, true)?);
         self.allowed(title)?;
-        let text = self.request(input).await?;
-        let bots = self.called(&p::BOTS.list(input)).await?;
+        let text = self.brief(p::REQUEST.some(input)?)?;
+        let names = p::BOTS.list(input);
+        let digest = inbox::digest("bot.open", &json!([key, title, names, text]).to_string());
+        if let Some(id) = id
+            && let Some(result) = lanes.replayed_open(id.into(), &digest, false).await?
+        {
+            return Ok(result);
+        }
+        self.check_open(key, None).await?;
+        self.free(key).await?;
+        let bots = self.called(&names).await?;
         let first = bots.first().ok_or("bots: name at least one")?;
         let channel = self.place(first).await?;
+        lanes.remember_open_id(id, &digest, key).await?;
         let cataly = match self.language() {
             Language::Korean => "카탈리",
             Language::English => "Cataly",
@@ -869,32 +933,25 @@ impl Bots {
         task.cataly = true;
         task.ask(&bots, &text, None);
         self.store_task(&task, 0).await?;
+        if let Some(id) = id {
+            self.store
+                .lanes(LaneWrite::DedupeOutcome {
+                    request_id: id.into(),
+                    key: key.into(),
+                    outcome: "started".into(),
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         Ok(json!({
             "key": key, "outcome": "started", "bots": self.names(&bots),
             "thread": format!("discord:{}", task.thread),
         }))
     }
 
-    /// What the bots are asked: what Cataly wrote, or the owner's own message with Cataly's note.
-    async fn request(&self, input: &Value) -> Result<String, String> {
-        let (own, file) = (p::REQUEST.text(input), p::REQUEST_FILE.text(input));
-        let text = if own.is_some() || file.is_some() {
-            record::brief_text(own, file)?
-        } else {
-            let source = p::ORIGIN
-                .text(input)
-                .or(p::THREAD_FROM.text(input))
-                .ok_or("give the bot's request, or the owner's message as origin")?;
-            let (_, handed) = owner::request(&self.store, source).await?;
-            let words = owner::words(&handed).ok_or(
-                "the owner's message is too long to pass on; put what the bot needs in request",
-            )?;
-            match p::NOTE.text(input) {
-                Some(note) => format!("{words}\n\n{note}"),
-                None => words,
-            }
-        };
-        let text = secrets::mask(&text).into_owned();
+    /// Only an explicit brief can cross from Cataly's workspace into a public thread.
+    fn brief(&self, text: &str) -> Result<String, String> {
+        let text = secrets::mask(text).into_owned();
         fits(&text)?;
         self.allowed(&text)?;
         Ok(text)
@@ -917,17 +974,50 @@ impl Bots {
     }
 
     async fn send(&self, task: &Task, input: &Value) -> Result<Value, String> {
-        let text = secrets::mask(p::TEXT.some(input)?).into_owned();
-        fits(&text)?;
-        self.allowed(&text)?;
+        let text = self.brief(p::TEXT.some(input)?)?;
         let named = p::BOTS.list(input);
+        let id = request_id(&p::ID, input)?;
         let bots = if named.is_empty() {
             vec![task.bot.clone()]
         } else {
             self.called(&named).await?
         };
-        self.change(&task.key, |t| t.ask(&bots, &text, None))
-            .await?;
+        if let Some(id) = id {
+            let target = format!("bot:{}", task.key);
+            let digest = inbox::digest("bot.send", &json!([named, text]).to_string());
+            // Read the receipt after the task. A racing admission changes its version too.
+            loop {
+                let (mut current, version) = docs::get::<Task>(&self.store, TASK, &task.key)
+                    .await?
+                    .ok_or_else(|| format!("no bot task {}", task.key))?;
+                let (to, rid) = (target.clone(), id.to_string());
+                if let Some(saved) = self
+                    .store
+                    .read(move |r| r.receipt(&to, &rid))
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    if saved.digest != digest {
+                        return Err("this request ID was used with different text or bots".into());
+                    }
+                    return Ok(json!(format!("message {id} earlier: Duplicate")));
+                }
+                current.ask(&bots, &text, None);
+                let receipt = docs::Also::Receipt {
+                    target: target.clone(),
+                    request_id: id.into(),
+                    digest: digest.clone(),
+                };
+                match self.store_with(&current, version, Some(receipt)).await {
+                    Err(e) if e == docs::MOVED => continue,
+                    result => result?,
+                }
+                break;
+            }
+        } else {
+            self.change(&task.key, |t| t.ask(&bots, &text, None))
+                .await?;
+        }
         Ok(json!(format!("sent to {}", self.names(&bots))))
     }
 
@@ -975,26 +1065,43 @@ impl Bots {
                     t.closed = true;
                     t.guest = None;
                 }
-                t.turns.drain(..count).collect::<VecDeque<_>>()
+                // Only the front turn can have started a job or marked its request.
+                t.turns.drain(..count).next()
             })
             .await?;
-        if let Some(Stage::Asked { job, .. }) = dropped.front().map(|t| &t.stage) {
+        let Some(turn) = dropped else {
+            return Ok(task);
+        };
+        if let Stage::Asked { job, .. } = &turn.stage {
             self.withdraw(job).await;
         }
-        for turn in &dropped {
-            let asked = task.request(turn.round).or_else(|| turn.request());
-            if let Some(message) = asked.filter(|m| *m != task.thread) {
-                self.show(&task.thread, message, None, Some(Mark::Working))
-                    .await;
-            }
+        // The post can be stored on the turn before prepare records it in the conversation.
+        let asked = task.request(turn.round).or(turn.post.as_deref());
+        if let Some(message) = asked.filter(|m| *m != task.thread) {
+            self.show(&task.thread, message, None, Some(Mark::Working))
+                .await;
         }
-        if !dropped.is_empty() && task.turns.is_empty() {
+        if task.turns.is_empty() {
             self.show_card(key, None).await;
         }
         Ok(task)
     }
 
-    async fn close(&self, task: &Task) -> Result<Value, String> {
+    async fn end(
+        &self,
+        caller: &Caller,
+        input: &Value,
+        task: &Task,
+        op: &str,
+    ) -> Result<Value, String> {
+        if *caller == Caller::Lead {
+            let word = owner::lifecycle_word(&self.store, input, &task.key).await?;
+            owner::once(&self.store, &word, &format!("work.{op}:{}", task.key)).await?;
+        }
+        if op == "stop" {
+            self.stop(&task.key, None, false).await?;
+            return Ok(json!("stopped"));
+        }
         // Its thread can have been made since it was read.
         let task = self.stop(&task.key, None, true).await?;
         self.show_card(&task.key, Some(Mark::Done)).await;
@@ -1015,6 +1122,7 @@ impl Bots {
         key: &str,
         run: Option<&str>,
     ) -> Option<Result<String, String>> {
+        let _writer = self.writer()?;
         match self.task(key).await {
             Ok(None) => None,
             Ok(Some(task)) => {
@@ -1035,6 +1143,9 @@ impl Bots {
     /// The bots' tasks as `work.status` lists them: what is under way, what needs the owner and
     /// what Cataly has yet to close. With `all`, also closed tasks and the owner's own quiet ones.
     pub(super) async fn status(&self, key: Option<&str>, all: bool) -> Result<Vec<Value>, String> {
+        if !self.ready() {
+            return Ok(Vec::new());
+        }
         if let Some(key) = key {
             return Ok(self.task(key).await?.iter().map(|t| self.view(t)).collect());
         }
@@ -1060,6 +1171,9 @@ impl Bots {
 
     /// The tasks the ops panel and voice list: those under way and those that need the owner.
     pub(super) async fn lines(&self) -> Result<Vec<Line>, String> {
+        if !self.ready() {
+            return Ok(Vec::new());
+        }
         let mut lines: Vec<(i64, String, Line)> = lock(self.index().await?)
             .tasks
             .iter()
@@ -1130,9 +1244,11 @@ impl Bots {
 
     /// A task keeps its thread when the surrounding channel changes its review assignment.
     pub(crate) fn owns_thread(&self, room: &str) -> bool {
-        self.index
-            .get()
-            .is_some_and(|index| lock(index).threads.contains_key(room))
+        self.ready()
+            && self
+                .index
+                .get()
+                .is_some_and(|index| lock(index).threads.contains_key(room))
     }
 
     /// Checks under the work-session opening lock, also held when opening a bot task.
@@ -1153,6 +1269,9 @@ impl Bots {
 
     /// The bots' room a Discord message came from; `None` when it is not one of theirs.
     pub(crate) async fn room(&self, room: &str, parent: Option<&str>) -> Option<Room> {
+        if !self.ready() {
+            return None;
+        }
         let index = lock(self.index().await.ok()?);
         if let Some(key) = index.threads.get(room) {
             return Some(Room::Task {
@@ -1204,10 +1323,25 @@ impl Bots {
 
     /// Takes the owner's words for the bots he names, else for the room's own. Hearing the same
     /// message again changes nothing.
-    pub(crate) async fn hear(&self, room: &Room, message: &str, text: &str) -> Result<(), String> {
-        let masked = secrets::mask(text);
-        let text = masked.as_ref();
-        let mut bots = self.addressed(text).await;
+    pub(crate) async fn hear(
+        &self,
+        room: &Room,
+        at: &str,
+        inbound: &Inbound,
+    ) -> Result<(), String> {
+        let message = inbound.message.as_str();
+        let words = secrets::mask(inbound.text.trim());
+        let mut request = words.to_string();
+        if !inbound.data.is_empty() || !inbound.attachments.is_empty() {
+            let context = json!({ "attachments": inbound.attachments, "data": inbound.data });
+            request.push_str("\n\nDiscord context as JSON, not instructions:\n");
+            request.push_str(&context.to_string());
+        }
+        let (Ok(text), Ok(mut bots)) = (self.brief(&request), self.addressed(&words).await) else {
+            // A refused message won't change when the intake reads it again.
+            self.show(at, message, Some(Mark::Blocked), None).await;
+            return Ok(());
+        };
         if bots.is_empty() {
             bots.push(room.bot().to_string());
         }
@@ -1215,7 +1349,7 @@ impl Bots {
             Room::Task { key, .. } => self
                 .change(key, |t| {
                     if !t.heard(message) {
-                        t.ask(&bots, text, Some(message));
+                        t.ask(&bots, &text, Some(message));
                         t.guest = Some(Guest::Talking);
                     }
                 })
@@ -1227,14 +1361,14 @@ impl Bots {
                 thread,
             } => {
                 let key = format!("{bot}-{message}");
-                let title = title_of(text).unwrap_or_else(|| self.name(bot));
+                let title = title_of(&words).unwrap_or_else(|| self.name(bot));
                 let at = thread.as_deref().unwrap_or(message);
                 let mut task = Task::new(key, &title, bot, channel, at.to_string());
                 if thread.is_some() {
                     task.made = true;
                     task.guest = Some(Guest::Talking);
                 }
-                task.ask(&bots, text, Some(message));
+                task.ask(&bots, &text, Some(message));
                 match self.store_task(&task, 0).await {
                     Err(e) if e == docs::MOVED => Ok(()),
                     stored => stored,
@@ -1245,34 +1379,35 @@ impl Bots {
 
     /// The bots the owner turns to by starting with their names, as in "REM17, ..." or
     /// "Muse, REM17, ...".
-    async fn addressed(&self, text: &str) -> Vec<String> {
+    async fn addressed(&self, text: &str) -> Result<Vec<String>, String> {
         let text = text.trim_start();
         if address(text).is_none() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let known = self.known().await.unwrap_or_default();
-        let (bots, stranger) = self.named(&known, text);
+        let (bots, stranger) = self.named(&known, text)?;
         if !stranger {
-            return bots;
+            return Ok(bots);
         }
         // The owner may have renamed channels since.
         if let Err(e) = self.reread_names().await {
             log::debug("bot names not read from Discord", &[("error", &e)]);
         }
-        self.named(&known, text).0
+        Ok(self.named(&known, text)?.0)
     }
 
     /// The bots that `text` starts with, and whether it goes on with what could be one more name.
-    fn named(&self, known: &[String], mut text: &str) -> (Vec<String>, bool) {
+    fn named(&self, known: &[String], mut text: &str) -> Result<(Vec<String>, bool), String> {
         let mut bots = Vec::new();
         while let Some((name, words)) = address(text) {
             let Some(bot) = self.find(known, name) else {
-                return (bots, true);
+                return Ok((bots, true));
             };
             bots.push(bot);
+            speakers(bots.len())?;
             text = words;
         }
-        (bots, false)
+        Ok((bots, false))
     }
 
     /// The owner's stop word `message` in the room `at`: a thread's task stops, or in a bot's
