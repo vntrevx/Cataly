@@ -88,6 +88,14 @@ manual dispatch, on the four release targets: `linux-x64` (`ubuntu-latest`), `li
   for extended checks on Linux and Windows or Apple Silicon respectively. `ci:all`
   runs all four targets.
   After changing labels, re-run all jobs so `targets` reads the new labels.
+- `ci:perf` alone adds a Linux x64 comparison, without expanding the platform matrix.
+  It builds the event's base and head commits separately on the same hosted runner,
+  verifies the binaries' commit IDs and reports bytes and five alternating idle samples
+  per side in the Actions summary. Each fresh hub settles for ten seconds. Compare the
+  medians and ranges; a difference within the spread isn't evidence of a regression.
+  This compares the two revisions, not the merge result. It doesn't change the release
+  limits or gate on the delta. A toolchain mismatch or missing measurement fails the
+  comparison instead of reporting a number.
 - Pushes to `main` and manual dispatches with `os=release` (the default) run all checks on
   both Linux architectures, Apple Silicon and Windows.
   A dispatch can instead select one family: `linux`, `macos` or `windows`.

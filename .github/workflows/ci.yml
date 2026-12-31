@@ -86,6 +86,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       essentials: ${{ steps.pick.outputs.essentials }}
+      perf: ${{ steps.pick.outputs.perf }}
       matrix: ${{ steps.pick.outputs.matrix }}
       build_matrix: ${{ steps.pick.outputs.build_matrix }}
       contract_matrix: ${{ steps.pick.outputs.contract_matrix }}
@@ -109,6 +110,7 @@ jobs:
           # Read at run time, not from the event, so that a re-run sees the labels as they are then.
           if [ "$EVENT" = pull_request ]; then
             labels=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels" --jq '.[].name')
+            if grep -qx 'ci:perf' <<< "$labels"; then echo 'perf=true' >> "$GITHUB_OUTPUT"; fi
             if grep -qx 'ci:all' <<< "$labels"; then
               echo "pull request #$PR labeled ci:all: every target runs"
             else
@@ -258,6 +260,50 @@ jobs:
         shell: pwsh
         run: *parse-powershell
 
+  # Opt in separately from the platform matrix. Neither side is the synthetic PR merge.
+  compare:
+    name: compare idle memory (linux-x64)
+    needs: [targets, deny]
+    if: github.event_name == 'pull_request' && needs.targets.outputs.perf == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.BASE_SHA }}
+          path: base
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          path: head
+          persist-credentials: false
+      - name: Build both revisions in separate target directories
+        run: |
+          set -euo pipefail
+          cmp base/rust-toolchain.toml head/rust-toolchain.toml
+          for side in base head; do
+            sha=$BASE_SHA
+            if [ "$side" = head ]; then sha=$HEAD_SHA; fi
+            test "$(git -C "$side" rev-parse HEAD)" = "$sha"
+            (cd "$side" && CATALY_COMMIT="$sha" cargo build --locked --release --target-dir target)
+          done
+      - name: Check out the measurement script from the workflow revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: workflow
+          sparse-checkout: scripts/ci-idle.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Compare the release binaries
+        run: python3 workflow/scripts/ci-idle.py base/target/release/cataly head/target/release/cataly
+      - if: failure()
+        run: echo 'Idle comparison unavailable. Check the builds, toolchains and samples above.' >> "$GITHUB_STEP_SUMMARY"
+
   # Queue the three long Apple Silicon build/contract jobs first. Release builds
   # follow the short deny job, even if it failed, without waiting for the tests.
   release:
@@ -298,29 +344,7 @@ jobs:
         env:
           MAX_IDLE_KB: ${{ matrix.max_idle_kb }}
           MAX_IDLE_ANON_KB: ${{ matrix.max_idle_anon_kb }}
-        run: |
-          set -euo pipefail
-          B="$PWD/target/release/cataly"
-          n=$(wc -c < "$B" | tr -d ' ')
-          echo "release binary bytes: $n"
-          R=$(mktemp -d /tmp/cy.XXXXXX)
-          mkdir -p "$R/home" "$R/config/cataly" "$R/state" "$R/run"
-          : > "$R/config/cataly/config.toml"
-          chmod 600 "$R/config/cataly/config.toml"
-          export HOME="$R/home" XDG_CONFIG_HOME="$R/config" XDG_STATE_HOME="$R/state" XDG_RUNTIME_DIR="$R/run"
-          "$B" hub 2> "$R/hub.err" &
-          P=$!
-          for _ in $(seq 500); do "$B" status > /dev/null 2>&1 && break; sleep 0.02; done
-          sleep 10
-          kb=$(ps -o rss= -p "$P" | tr -d ' ')
-          echo "hub idle resident memory kB: $kb (limit $MAX_IDLE_KB)"
-          # The hub's own data, without the pages of the program file (Linux tells them apart).
-          anon=$(awk '/^RssAnon:/ {print $2}' "/proc/$P/status" 2> /dev/null || true)
-          echo "hub idle anonymous memory kB: ${anon:-not told by this OS} (limit $MAX_IDLE_ANON_KB)"
-          kill -TERM "$P"
-          wait "$P"
-          [ "$kb" -le "$MAX_IDLE_KB" ] || { echo "::error::the idle hub's memory grew past its limit"; exit 1; }
-          [ -z "$anon" ] || [ "$anon" -le "$MAX_IDLE_ANON_KB" ] || { echo "::error::the idle hub's own data grew past its limit"; exit 1; }
+        run: python3 scripts/ci-idle.py target/release/cataly
       # Keep the normal size and RSS measurements above independent of the
       # throwaway key. The release gate checks this step's conclusion by name.
       - name: release smoke (darwin-arm64)
