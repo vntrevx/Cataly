@@ -608,6 +608,71 @@ fn a_bun_install_updates_through_bun() {
     assert!(binary.exists(), "the package manager's files are its own");
 }
 
+/// `cataly update --no-restart` replaces the package's bridge under the running hub. That hub
+/// refuses to start a chat and says to restart it, `status --install` names both versions, and an
+/// ordinary `cataly update` finishes the switch.
+#[test]
+#[cfg(unix)]
+fn an_old_hub_over_a_newer_package_names_the_restart() {
+    let v2 = bump(V1, 1);
+    let github = FakeGithub::start();
+    let mut hub = TestHub::new(&format!(
+        "[hub]\nlanguage = \"en\"\n[cataly]\nmodel = \"fake/chat\"\nautostart = false\n\
+         [update]\napi_base = \"{}\"\ncheck = false\n",
+        github.base()
+    ));
+    trust_test_key(&mut hub);
+    hub.install_fake("omp");
+    hub.fixture("omp", "rpc", Some(""));
+    let new = variant(&v2, false);
+    github.publish(&format!("v{v2}"), release(&hub.root.join("r2"), &new, &v2));
+    let home = std::fs::canonicalize(&hub.root).unwrap().join("bun");
+    let dir = home.join(format!("install/global/node_modules/cataly-{}", target()));
+    let binary = place_package(&dir);
+    fake_manager(&hub, "bun", "add --global", &dir, &[(&v2, &new)]);
+    let mut first = with_env(&hub, &binary)
+        .env("PATH", fake_path(&hub))
+        .arg("hub")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    hub.until(Duration::from_secs(30), || {
+        (hub_version(&hub).as_deref() == Some(V1)).then_some(())
+    });
+    let out = run_with(&hub, &binary, &["update", "--no-restart"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(hub_version(&hub).as_deref(), Some(V1));
+
+    let out = run_with(&hub, &binary, &["chat", "start"]);
+    assert!(!out.status.success(), "{}", text(&out));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains(&format!("file declares VERSION {v2}, this binary is {V1}"))
+            && said.contains("restart the hub"),
+        "{said}"
+    );
+    let out = run_with(&hub, &binary, &["status", "--install", "--json"]);
+    assert!(!out.status.success(), "{}", text(&out));
+    let status: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(status["current"]["version"], v2.as_str(), "{status}");
+    assert_eq!(status["manager"], "bun", "{status}");
+    let problems = status["problems"].as_array().unwrap();
+    assert_eq!(problems.len(), 1, "{status}");
+    assert!(
+        problems[0]["what"].as_str().unwrap().contains(V1),
+        "{status}"
+    );
+
+    let out = run_with(&hub, &binary, &["update"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(first.wait().unwrap().success());
+    assert_eq!(hub_version(&hub).as_deref(), Some(v2.as_str()));
+    let out = run_with(&hub, &binary, &["status", "--install"]);
+    assert!(out.status.success(), "{}", text(&out));
+    stop_hub(&hub);
+}
+
 /// The service definition file of a test hub's home, as `cataly service enable` records it.
 #[cfg(unix)]
 fn service_file(hub: &TestHub) -> String {

@@ -129,7 +129,7 @@ pub(crate) fn run(p: &Parsed, paths: &Paths) -> Option<Result<(), Failure>> {
             out::text(crate::omp::extension::file());
             return Some(Ok(()));
         }
-        ["status"] if p.flag("--install") => return Some(status(p)),
+        ["status"] if p.flag("--install") => return Some(status(p, paths)),
         ["check"] => return Some(block_on(check(p, paths))),
         ["install"] => {
             let say = owner();
@@ -2250,8 +2250,13 @@ async fn check(p: &Parsed, paths: &Paths) -> Result<(), Failure> {
 }
 
 /// `cataly status --install` (IR req. 31): repairs records and the runtime only; reports the rest
-/// with a command.
-fn status(p: &Parsed) -> Result<(), Failure> {
+/// with a command. An npm or Bun install has no program folder; its package is checked instead.
+fn status(p: &Parsed, paths: &Paths) -> Result<(), Failure> {
+    if p.value("--prefix").is_none()
+        && let Some(package) = Package::of_running()
+    {
+        return package_status(p, paths, &package);
+    }
     let l = layout(p).map_err(Failure::Refused)?;
     let locked = lock::acquire(&l.lock());
     let (repaired, problems) = match locked {
@@ -2292,13 +2297,63 @@ fn status(p: &Parsed) -> Result<(), Failure> {
         for r in &repaired {
             out::line(&format!("repaired: {r}"));
         }
-        for pr in &problems {
-            out::line(&format!(
-                "problem: {}: {}; repair: {}",
-                pr.path, pr.what, pr.repair
-            ));
-        }
+        problem_lines(&problems);
     }
+    problems_found(&problems)
+}
+
+/// `status --install` of an npm or Bun install: the bridge OMP loads and the running hub must
+/// both be this version's. The package manager owns the files, so nothing is repaired here.
+fn package_status(p: &Parsed, paths: &Paths, package: &Package) -> Result<(), Failure> {
+    let own = release::VERSION;
+    let mut problems = Vec::new();
+    if let Err(what) = crate::omp::extension::check() {
+        problems.push(layout_ops::Problem {
+            path: package.dir.display().to_string(),
+            what,
+            repair: "start or restart the hub; it links its package's bridge when it starts".into(),
+        });
+    }
+    if let Some(running) = hub_version(paths).filter(|running| running != own) {
+        problems.push(layout_ops::Problem {
+            path: paths.socket.display().to_string(),
+            what: format!("the running hub is still {running}, and {own} is installed"),
+            repair: "restart the hub, or run `cataly update` if the hub is older".into(),
+        });
+    }
+    let manager = package.manager.as_ref().map(Manager::name);
+    if p.flag("--json") {
+        out::json(&json!({
+            "root": package.dir.display().to_string(),
+            "runtime": package.binary().display().to_string(),
+            "manager": manager,
+            "current": release::report(),
+            "previous": null,
+            "repaired": [],
+            "problems": problems,
+        }));
+    } else {
+        out::line(&format!("package folder {}", package.dir.display()));
+        out::line(&format!(
+            "current  {own} (commit {}, from {})",
+            release::report().commit,
+            manager.unwrap_or("an unknown package manager")
+        ));
+        problem_lines(&problems);
+    }
+    problems_found(&problems)
+}
+
+fn problem_lines(problems: &[layout_ops::Problem]) {
+    for pr in problems {
+        out::line(&format!(
+            "problem: {}: {}; repair: {}",
+            pr.path, pr.what, pr.repair
+        ));
+    }
+}
+
+fn problems_found(problems: &[layout_ops::Problem]) -> Result<(), Failure> {
     if problems.is_empty() {
         Ok(())
     } else {
