@@ -431,6 +431,7 @@ fn wait_lead(hub: &TestHub, pred: impl Fn(&Value) -> bool) -> Value {
 #[test]
 fn a_surviving_writer_blocks_resume_after_hub_sigkill() {
     use rustix::fs::{Mode, OFlags, open};
+    use rustix::process::{Pid, test_kill_process};
     use std::os::unix::fs::PermissionsExt;
     if !enabled() {
         return;
@@ -488,11 +489,8 @@ exec '{real}' "$@"
     hub.write_config(&config);
     hub.start();
     wait_lead(&hub, |v| v["phase"] == "live");
-    assert!(
-        hub.cli(&["chat", "send", "before the crash"])
-            .status
-            .success()
-    );
+    let sent = hub.cli(&["chat", "send", "before the crash"]);
+    assert!(sent.status.success(), "{sent:?}");
     let live = wait_lead(&hub, |v| {
         v["sent"] == 0 && v["waiting"] == 0 && v["session"]["status"] == "idle"
     });
@@ -507,12 +505,16 @@ exec '{real}' "$@"
     assert_eq!(held["attempt"]["lease"]["lease"], "held", "{held}");
     assert_eq!(held["anchor"]["session_file"], file, "{held}");
     assert!(!hub.cli(&["chat", "start"]).status.success());
-    assert_eq!(
-        std::fs::read_to_string(&starts).unwrap(),
-        format!("{pid}\n")
-    );
+    let launches = std::fs::read_to_string(&starts).unwrap();
+    assert_eq!(launches, format!("{pid}\n"));
     drop((input, output));
+    // The lease can be free before the old writer is reaped. Resume requires both.
+    let writer = Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
     hub.until(CASE, || {
+        match test_kill_process(writer) {
+            Ok(()) => return None,
+            Err(e) => assert_eq!(e, rustix::io::Errno::SRCH),
+        }
         let out = hub
             .sandboxed(&real)
             .args(["session", "lease", "--json", "--", id])
@@ -522,7 +524,8 @@ exec '{real}' "$@"
         let state: Value = serde_json::from_slice(&out.stdout).unwrap();
         (state["held"] == json!([]) && state["unknown"] == json!([])).then_some(())
     });
-    assert!(hub.cli(&["chat", "start"]).status.success());
+    let start = hub.cli(&["chat", "start"]);
+    assert!(start.status.success(), "{start:?}");
     let resumed = wait_lead(&hub, |v| v["phase"] == "live");
     assert_eq!(resumed["session"]["session_id"], id);
     assert_eq!(resumed["session"]["session_file"], file);
