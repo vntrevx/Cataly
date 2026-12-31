@@ -382,9 +382,14 @@ turn memory off for these hosted sessions, use `memory_backend = "mnemopi"` or `
 The selector sets only `memory.backend` in the launch overlay, which **outranks** OMP's global
 and project files. An SSH worker uses its own OMP profile with the same Cataly overlay; this
 selects a backend in each process and does not transfer memory between machines.
-The selector does not set Mnemopi's Harrier endpoint, model, or any other embedding options. Look-only
-work always keeps memory off. Restart the hub to change the hosted selection.
+The selector does not set Mnemopi's Harrier endpoint, model, or any other embedding options.
+Look-only work keeps memory and OMP's `learn` and `manage_skill` off. Restart the hub to
+change the hosted selection.
 Before rolling back to a Cataly release without this key, remove it from your Cataly config.
+
+To reuse a verified check, ask the session working in that project to remember it.
+It uses an available OMP memory tool, not a second Cataly store. This request doesn't
+turn on automatic learning, change your instructions or authorize future actions.
 
 OMP's `eval` tool runs Python and JavaScript cells, and OMP's browser and computer-use helpers
 run inside it. Both runtimes, including on remote workers, use `[cataly] eval` and `[work] eval`:
@@ -1381,6 +1386,13 @@ confirming it or specifying a change. The work session is told to wait for your 
 before doing more work or submitting again. Closing still waits for message delivery.
 Worktree preservation and checks before deleting an empty workspace apply even without proof.
 
+For a reported problem, ask for investigation alone or for a fix. Cataly compares the
+reported path before and after a fix and names any gaps. A closed session alone doesn't
+mean the problem was reproduced or resolved. `work.status` with a key (or `cataly status
+work <key> --json`) includes `submission` for the latest submission of that run, not a
+previous run or the entire list. `evidence` is the session's account, `checks` are the
+recorded results and `phase` is the submission stage. Even `Ready` can have no checks.
+
 When failed checks return a submission and the work session then sits idle for 15 minutes, Cataly
 tries to send one urgent work alert asking whether to continue or close it. No active goal is
 required. The wait starts when Cataly first sees the session idle after the failure. A new turn,
@@ -2134,6 +2146,10 @@ whole matching line, not the preview. For a shortened preview, read the masked l
 with `cataly events --body <id>`. Output too large to fit in memory gets a separate
 file notice rather than being compared by its preview.
 
+For a recurrence alert, specify what counts as failing and recovering. Watch a read-only
+source that emits stable states, not timestamps. Include recovery in the filter so the
+next failure is distinguishable. A notice is evidence, not a new request to make a fix.
+
 With a work session's `key`, the watch belongs to that run and stops when it closes.
 Without a `key`, the lead gets changes between turns, not as interruptions while
 answering. `low` notices wait for another wake. Questions and scheduled reminders
@@ -2230,6 +2246,11 @@ Without a configured `pr` job, `pr.follow` uses the same follower on demand. It 
 the hub, needs no config edit and appears as `@pr` in `cataly pr list`. Existing follows survive
 restarts and stay with that follower if you later configure a job. Unfollow with `pr.unfollow`
 without a job name. No check runs when there are no outstanding follows.
+
+The lead's `pr.list` reads those same follows and their work keys, not all PRs on GitHub.
+`work.status` includes the original message reference (`origin`) when recorded. These are
+matching clues, not permission to act: one message can start independent assignments,
+and a PR can outlive the work session that followed it.
 
 Cataly can follow a PR for a work session, with that session's key and optionally a thread
 (`discord:<thread>`, or `none`; by default the session's own thread, else the room it started

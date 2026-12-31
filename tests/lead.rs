@@ -1471,6 +1471,16 @@ fn the_lead_gets_the_proof_and_end_without_a_lane_start_notice() {
     assert_eq!(user_entries(file, "[event work.submitted]"), 1);
     assert_eq!(user_entries(file, "lead-proof-tail"), 1);
     assert_eq!(user_entries(file, "[event work.started]"), 0);
+    let work = hub.json(&["status", "work", key, "--json"]);
+    let run = work[0]["run_id"].as_str().unwrap();
+    let text = std::fs::read_to_string(file.as_str().unwrap()).unwrap();
+    for event in ["work.submitted", "work.ended"] {
+        let line = text
+            .lines()
+            .find(|line| line.contains(&format!("[event {event}]")))
+            .unwrap();
+        assert!(line.contains(&format!("Work run_id: {run}")), "{line}");
+    }
     assert!(hub.stop().success());
 }
 

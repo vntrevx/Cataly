@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Ask Cataly to investigate a problem without changing anything, or to fix it and
+  compare the same steps before and after. Work status by key separates the latest
+  submission's evidence from its checks. Reports and linked alerts identify their
+  original run so a reopened session isn't mistaken for the previous one.
+- Cataly can look up existing PR follows and use your requested watches for recurrence
+  alerts. Look-only work disables OMP learning tools as well as memory.
 - Use Google Gemini for local headless chat or individual work sessions through
   the official Antigravity CLI. Sign in with `agy login` and choose a model from
   `agy models`. Existing OMP sessions and defaults stay on OMP.

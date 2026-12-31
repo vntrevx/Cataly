@@ -87,6 +87,7 @@ impl<R: Runtime> Lanes<R> {
                 "key": rec.key,
                 "title": rec.title,
                 "summary": work::summary(&rec.title, tag, language),
+                "origin": rec.origin,
                 "thread": rec.thread,
                 "worker": rec.worker,
                 "cwd": rec.cwd,
@@ -125,6 +126,11 @@ impl<R: Runtime> Lanes<R> {
             mark_model(&mut entry, &rec, snap.as_deref());
             mark_empty(&mut entry, &rec, queue_error);
             if key.is_some() {
+                if let Some(submission) = rec.submission_status()
+                    && let Some(object) = entry.as_object_mut()
+                {
+                    object.insert("submission".into(), submission);
+                }
                 mark_workflows(&mut entry, &rec, session.as_deref()).await;
             }
             if let (Err(error), Some(object)) = (details.report, entry.as_object_mut()) {

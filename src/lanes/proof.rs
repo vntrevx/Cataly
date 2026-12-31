@@ -196,6 +196,18 @@ impl Record {
         s.run == self.run_id && self.submissions.last().is_some_and(|last| last.id == s.id)
     }
 
+    pub(super) fn submission_status(&self) -> Option<serde_json::Value> {
+        let s = self
+            .submissions
+            .last()
+            .filter(|s| self.current_submission(s))?;
+        Some(serde_json::json!({
+            "phase": s.phase,
+            "evidence": s.note,
+            "checks": lines(&s.results),
+        }))
+    }
+
     /// A work session without a thread posts no proof result in the owner's home room: Cataly
     /// hears it (`work.submitted`). Only a card the owner must answer goes there, and a card
     /// already posted (or whose create was attempted) is kept up to date. The same applies
@@ -386,6 +398,7 @@ impl<R: Runtime> Lanes<R> {
         };
         let emit = Emit::new(EventKind::WorkSubmitted, Severity::Info, true, &rec.key)
             .with("lane", &rec.key)
+            .with("run_id", &rec.run_id)
             .with("proof", body);
         let write = super::LaneWrite::SaveWithNotice {
             save: Box::new(save),

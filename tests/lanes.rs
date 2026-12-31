@@ -1840,8 +1840,24 @@ fn git(dir: &Path, args: &[&str]) -> Vec<u8> {
     output.stdout
 }
 
-/// Reopening after a successful proof resumes the conversation without a stale wait notice.
+/// Reopening resumes the conversation without inheriting the proof or a stale wait notice.
 fn reopen_after_proof(hub: &TestHub) {
+    let closed = hub.until(WAIT, || {
+        let r = record(hub, "c-ok");
+        (r["state"] == "closed").then_some(r)
+    });
+    assert_eq!(closed["outcome"], "completed");
+    assert!(closed.get("submission").is_none(), "{closed}");
+    let status = || lane(hub, "status", &json!({"key": "c-ok"})).unwrap();
+    assert_eq!(
+        status()[0]["submission"],
+        json!({
+            "phase": "Ready",
+            "evidence": "report 1, log [path removed]",
+            "checks": ["pass command sh: exit 0: [path removed]"]
+        })
+    );
+
     let followup = "one more thing";
     hub.fixture("omp", "hold", Some(followup));
     let note = json!({ "key": "c-ok", "note": followup });
@@ -1850,6 +1866,9 @@ fn reopen_after_proof(hub: &TestHub) {
         reopened.as_str().unwrap().starts_with("resumed on session"),
         "{reopened}"
     );
+    let resumed = status();
+    assert_eq!(resumed[0]["key"], "c-ok");
+    assert!(resumed[0].get("submission").is_none(), "{resumed}");
     let file = record(hub, "c-ok")["session_file"]
         .as_str()
         .unwrap()
@@ -1893,6 +1912,7 @@ fn quiet_proof_reaches_the_lead_once_after_a_crash_before_the_stream_wake() {
     hub.wait_exit(WAIT);
     let saved = stored_record(&hub, "quiet");
     assert_eq!(saved["submissions"][0]["receipt"]["render"], "Result");
+    let run = saved["run_id"].as_str().unwrap();
     let db = recovery::db(&hub);
     let notices = || {
         db.query_row(
@@ -1912,18 +1932,19 @@ fn quiet_proof_reaches_the_lead_once_after_a_crash_before_the_stream_wake() {
         (record(&hub, "quiet")["state"] == "closed").then_some(())
     });
     let delivered = hub.until(WAIT, || {
-        let count: i64 = db
+        let counts: (i64, i64) = db
             .query_row(
-                "SELECT COUNT(*) FROM inbox WHERE target = 'lead'
+                "SELECT COUNT(*), COUNT(*) FILTER (WHERE instr(text, ?1) > 0)
+                 FROM inbox WHERE target = 'lead'
                  AND instr(text, '[event work.submitted]') > 0
                  AND instr(text, 'private proof [path removed]') > 0",
-                [],
-                |row| row.get(0),
+                [format!("Work run_id: {run}")],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        (count > 0).then_some(count)
+        (counts.0 > 0).then_some(counts)
     });
-    assert_eq!(delivered, 1);
+    assert_eq!(delivered, (1, 1));
     assert_eq!(notices(), (1, 0));
     hub.stop();
 }
@@ -2068,6 +2089,11 @@ fn submission_without_checks_keeps_dirty_and_unpushed_worktrees() {
             (r["state"] == "closed").then_some(r)
         });
         assert_eq!(closed["outcome"], "completed", "{closed}");
+        let status = lane(&hub, "status", &json!({"key": key})).unwrap();
+        assert_eq!(
+            status[0]["submission"],
+            json!({"phase": "Ready", "evidence": "", "checks": []})
+        );
         assert_eq!(closed["worktrees"], json!([tree]));
         assert!(closed["receipt"].to_string().contains("kept"), "{closed}");
         assert_eq!(
@@ -2139,7 +2165,10 @@ fn submission_returns_failures_and_close_survives_a_crash() {
     assert!(retried["receipt"].to_string().contains("pass command git"));
     assert_eq!(git(&repo, &["show", ":a.txt"]), b"2");
     // Successful proof needs no vote. The submitted evidence is masked before it leaves the hub.
-    let check = json!({"kind": "command", "argv": ["sh", "-c", "echo checked >> c-ok-proof"]});
+    let check = json!({
+        "kind": "command",
+        "argv": ["sh", "-c", "echo checked >> c-ok-proof && printf /home/someone/output"]
+    });
     open(&hub, "c-ok", &json!({"checks": [check]}));
     let evidence = "report 1, log /home/someone/proj/test.log";
     lane(
@@ -2157,11 +2186,6 @@ fn submission_returns_failures_and_close_survives_a_crash() {
         shown.contains("report 1, log [path removed]") && !shown.contains("/home/someone"),
         "{shown}"
     );
-    let closed = hub.until(WAIT, || {
-        let r = record(&hub, "c-ok");
-        (r["state"] == "closed").then_some(r)
-    });
-    assert_eq!(closed["outcome"], "completed");
     reopen_after_proof(&hub);
     // A crash right after the close intent: the next hub finishes the close.
     open(&hub, "c-crash", &json!({}));
@@ -2767,6 +2791,7 @@ fn in_catalys_thread_lane_text_goes_to_cataly_not_the_thread() {
     assert!(words.0.len() < long.len(), "{}", words.0);
     assert_eq!(words.3.as_deref(), Some(long.as_str()));
     let rec = record(&hub, "c-1");
+    assert_eq!(words.2["run_id"], rec["run_id"]);
     let (mut b, _) = hello(&hub, &rec);
     let reply = b.lane_tool(
         "c1",
@@ -2790,6 +2815,7 @@ fn in_catalys_thread_lane_text_goes_to_cataly_not_the_thread() {
             .find(|(text, ..)| text == "halfway")
     });
     assert!(report.1, "a report in Cataly's thread wakes Cataly");
+    assert_eq!(report.2["run_id"], rec["run_id"]);
     assert_eq!(report.2["thread"], "cataly");
     assert_eq!(report.2["needs"], "lead");
     assert_eq!(report.2.get("turn"), None);
@@ -6436,8 +6462,12 @@ fn a_second_work_session_from_one_message_gets_a_thread_of_its_own() {
     assert_eq!(beside.len(), 1, "one thread of its own");
     assert_eq!(beside[0].body["name"], "Docs");
     assert_eq!(beside[0].body["type"], 11);
-    assert_eq!(record(&hub, "login")["thread"], format!("discord:{asked}"));
-    let docs = record(&hub, "docs")["thread"]
+    let login = record(&hub, "login");
+    let docs = record(&hub, "docs");
+    assert_eq!(login["origin"], format!("discord:{CH}/{asked}"));
+    assert_eq!(docs["origin"], login["origin"]);
+    assert_eq!(login["thread"], format!("discord:{asked}"));
+    let docs = docs["thread"]
         .as_str()
         .and_then(|t| t.strip_prefix("discord:"))
         .unwrap()
