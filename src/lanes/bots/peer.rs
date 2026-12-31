@@ -77,6 +77,7 @@ impl Route {
 pub(super) struct Job {
     pub(super) id: String,
     state: String,
+    sent_at: Option<i64>,
     output: Option<String>,
     error: Option<String>,
 }
@@ -85,6 +86,11 @@ impl Job {
     /// It waits in Bot Hub and has not gone to the bot.
     pub(super) fn waiting(&self) -> bool {
         self.state == "queued"
+    }
+
+    /// When Bot Hub handed it to the bot's own program (ms).
+    pub(super) fn sent_ms(&self) -> Option<i64> {
+        self.sent_at.map(|s| s.saturating_mul(1000))
     }
 
     /// How it ended, once it did: the answer, or the code of what went wrong.

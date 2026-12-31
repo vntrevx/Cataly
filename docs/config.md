@@ -901,7 +901,9 @@ for each request. Each turn can use provider quota. Bot Hub enforces its own per
 provider restrictions and five-hour dispatch limits on built-in routes. A registered worker
 reserves its own jobs. When one of a bot's accounts is out of quota or signed out, Cataly asks
 again while Bot Hub has another account for that bot. If it is unclear whether a request arrived,
-the thread says so and Cataly decides whether to repeat its own request. Each prompt can include
+the thread says so and Cataly decides whether to repeat its own request. Bot Hub does not tell
+Cataly whether a bot's app or worker is connected. The thread says once when a bot has had a
+request for 10 minutes without an answer. Each prompt can include
 up to 32 KiB of request and context. The request takes priority. Cataly keeps 128 KiB of recent
 thread text for context and includes up to 8 KiB per previous message. Check tasks with
 `cataly status work --all`.

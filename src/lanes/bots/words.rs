@@ -231,8 +231,8 @@ fn failed(code: &str) -> (&'static str, &'static str) {
             "It is unclear whether the request arrived. The answer may be in the bot's own app. You can ask again.",
         ),
         "accounts_unavailable" => (
-            "이 봇의 계정이나 연결된 기기를 지금 쓸 수 없습니다. 봇허브에서 `python3 -B bothub.py status`로 확인해 주세요.",
-            "None of this bot's accounts or devices can be used now. Check `python3 -B bothub.py status` in Bot Hub.",
+            "이 봇의 계정이나 연결된 기기를 지금 쓸 수 없습니다. 봇허브에서 `python3 -B bothub.py doctor`로 확인해 주세요.",
+            "None of this bot's accounts or devices can be used now. Check `python3 -B bothub.py doctor` in Bot Hub.",
         ),
         "provider_preflight" | "dots_not_active" => (
             "봇 쪽 프로그램이 꺼져 있어서 요청이 가지 않았습니다. 켠 뒤 다시 보내 주세요.",

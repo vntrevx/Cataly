@@ -28,6 +28,9 @@ const RETRY: Backoff = Backoff::new(Duration::from_secs(2), Duration::from_mins(
 const AWAY_TRIES: u32 = 4;
 /// The thread says why a request still waits in Bot Hub after this long (ms).
 const QUEUED_MS: i64 = 60_000;
+/// The thread says that a bot is late this long after the request went to it (ms). Bot Hub does not
+/// tell whether the bot's app or worker is connected, so one without it looks like one at work.
+const LATE_MS: i64 = 600_000;
 /// A request moves on to another account of its bot at most this often. Bot Hub holds an account
 /// that is out of quota, so it ends by itself; this is for a hold that does not stick.
 const ACCOUNTS: u32 = 8;
@@ -43,6 +46,8 @@ struct Run {
     away: u32,
     /// The thread says what the request waits for in Bot Hub.
     queued: bool,
+    /// The thread says that the bot is late.
+    late: bool,
     /// Cataly has the answer although Discord has not taken it yet.
     told: bool,
 }
@@ -414,12 +419,16 @@ impl Bots {
             run.queued = true;
             self.queued(task, turn).await;
         }
+        let late = job.sent_ms().is_some_and(|at| now_ms() - at >= LATE_MS);
         if let Some(end) = job.ended() {
-            self.answered(task, turn, end, waited / 1000).await
-        } else {
-            sleep(POLL).await;
-            Ok(())
+            return self.answered(task, turn, end, waited / 1000).await;
         }
+        if late && !run.late {
+            run.late = true;
+            self.late(task, turn).await;
+        }
+        sleep(POLL).await;
+        Ok(())
     }
 
     /// Says why the request has not gone out: Bot Hub or the bot's program is away.
@@ -478,6 +487,20 @@ impl Bots {
         };
         self.waits(task, turn, "queued", paused.is_some(), &said, &said.1)
             .await;
+    }
+
+    async fn late(&self, task: &Task, turn: &Turn) {
+        let name = self.name(&turn.bot);
+        let said = (
+            format!(
+                "{name}의 답이 10분 넘게 오지 않았습니다. 오래 걸리는 일이거나 봇의 앱이나 작업자가 연결돼 있지 않을 수 있습니다. 답이 오면 이어서 진행합니다."
+            ),
+            format!(
+                "{name} has not answered for over 10 minutes. This may take long, or the bot's app or worker may \
+                 not be connected. It goes on when the answer comes."
+            ),
+        );
+        self.waits(task, turn, "late", false, &said, &said.1).await;
     }
 
     /// Says once what a request waits for: in the thread, and to Cataly when it asked. The owner is
