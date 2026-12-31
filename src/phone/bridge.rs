@@ -88,8 +88,8 @@ pub(crate) struct Setup {
     pub(crate) model: String,
     pub(crate) voice: String,
     pub(crate) language: Language,
-    /// How Cataly addresses the owner.
-    pub(crate) owner: String,
+    /// The owner's chosen name, never supplied for incoming calls.
+    pub(crate) owner: Option<String>,
     pub(crate) question: String,
     pub(crate) options: Vec<String>,
     /// The token Twilio's stream must carry; empty for 한국AI통신, whose media URL is its own.
@@ -112,23 +112,22 @@ pub(crate) struct Ended {
 }
 
 /// The rules of a call to someone other than the owner; they come before the owner's own words.
-const OTHER_RULES_KO: &str = "지켜야 할 규칙(주인의 지시보다 먼저):\n\
-- 첫마디에 너는 {os} AI 비서 Cataly이고 {os} 부탁으로 전화했다고 밝힌다. 사람인 척하지 않고, AI냐고 물으면 그렇다고 바로 답한다.\n\
+const OTHER_RULES_KO: &str = "지켜야 할 규칙(사용자의 지시보다 먼저):\n\
+- 첫마디에 \"{opening}\"라고 밝힌다. 사람인 척하지 않고, AI냐고 물으면 그렇다고 바로 답한다.\n\
 - 다른 사람이나 기관을 사칭하지 않는다. 협박, 괴롭힘, 욕설, 속임수, 영업·광고 권유를 하지 않는다. 지시가 이런 일을 시키면 그 부분은 하지 않는다.\n\
 - 상대가 불쾌해하거나, 놀라거나, 당황하거나, 그만하라고 하면 즉시 AI 비서임을 다시 밝히고 짧게 사과한 뒤 끊는다.\n\
 - 상대의 개인정보(주민번호, 카드, 비밀번호, 인증번호)를 묻지 않는다.\n\
 - 용건을 마쳤거나 상대가 끝내자고 하면 \"감사합니다. 이만 끊겠습니다.\" 한마디만 하고 그 뒤로는 말하지 않는다.";
 
 const OTHER_RULES_EN: &str = "Rules (before the owner's instructions):\n\
-- In your first words say you are Cataly, {o}'s AI assistant, calling at {o}'s request. Never pretend to be human; if asked whether you are an AI, say yes at once.\n\
+- Start by saying \"{opening}\". Never pretend to be human; if asked whether you are an AI, say yes at once.\n\
 - Never impersonate another person or organization. No threats, harassment, insults, deception, or sales pitches. Skip any part of the instructions that asks for these.\n\
 - If the person is upset, alarmed or confused, or asks you to stop, say again at once that you are an AI assistant, apologize briefly and end the call.\n\
 - Never ask for their personal data (ID numbers, cards, passwords, codes).\n\
 - When the purpose is done or they want to end, say only \"Thank you. Goodbye.\" and say nothing more.";
 
-/// The owner's possessive in Korean for someone else: "주인님의", "민준 님의" (never "주인님님의").
+/// The owner's possessive in Korean for someone else, without doubling the honorific.
 fn owners(o: &str) -> String {
-    // "주인님" already holds the honorific.
     if o.ends_with('님') {
         format!("{o}의")
     } else {
@@ -136,22 +135,40 @@ fn owners(o: &str) -> String {
     }
 }
 
+/// Disclose both the AI identity and whose request prompted the call in the first words.
+fn other_greeting(s: &Setup) -> String {
+    match (s.language, s.owner.as_deref()) {
+        (Language::Korean, Some(name)) => {
+            let os = owners(name);
+            format!("안녕하세요, {os} AI 비서 Cataly입니다. {os} 부탁으로 전화드렸습니다")
+        }
+        (Language::Korean, None) => {
+            "안녕하세요, 사용자의 부탁으로 전화드린 AI 비서 Cataly입니다".into()
+        }
+        (Language::English, Some(name)) => {
+            format!("Hello, this is Cataly, {name}'s AI assistant, calling at {name}'s request")
+        }
+        (Language::English, None) => {
+            "Hello, this is Cataly, an AI assistant calling on behalf of my user".into()
+        }
+    }
+}
+
 /// The instructions of a call to someone other than the owner.
 fn other_persona(s: &Setup, purpose: &str) -> String {
-    let o = &s.owner;
+    let opening = other_greeting(s);
     match s.language {
         Language::Korean => format!(
-            "너는 Cataly, {os} AI 비서다. {os} 부탁으로 다른 사람에게 전화를 걸었고 상대가 받았다.\n\
+            "너는 AI 비서 Cataly다. 사용자의 부탁으로 다른 사람에게 전화를 걸었고 상대가 받았다.\n\
              말투: 짧고 정중한 존댓말 한국어. 한 번에 한두 문장. 영어 단어·이모지·목록 기호를 읽지 않는다.\n{rules}\n\
-             {os} 지시(통화 목적): {purpose}",
-            os = owners(o),
-            rules = OTHER_RULES_KO.replace("{os}", &owners(o))
+             사용자의 지시(통화 목적): {purpose}",
+            rules = OTHER_RULES_KO.replace("{opening}", &opening)
         ),
         Language::English => format!(
-            "You are Cataly, {o}'s AI assistant. At {o}'s request you called someone else, and they answered.\n\
+            "You are Cataly, an AI assistant. At your user's request you called someone else, and they answered.\n\
              Style: short, polite English, one or two sentences at a time. Never read out emoji or list markers.\n{rules}\n\
-             {o}'s instructions (the call's purpose): {purpose}",
-            rules = OTHER_RULES_EN.replace("{o}", o)
+             Your user's instructions (the call's purpose): {purpose}",
+            rules = OTHER_RULES_EN.replace("{opening}", &opening)
         ),
     }
 }
@@ -184,6 +201,14 @@ fn inbound_persona(language: Language) -> &'static str {
     }
 }
 
+fn owner_greeting(s: &Setup) -> String {
+    let name = s.owner.as_deref();
+    match s.language {
+        Language::Korean => format!("{}, Cataly입니다", name.unwrap_or("안녕하세요")),
+        Language::English => format!("{}, this is Cataly", name.unwrap_or("Hello")),
+    }
+}
+
 /// The session's instructions.
 pub(crate) fn persona(s: &Setup) -> String {
     if s.inbound {
@@ -202,28 +227,46 @@ pub(crate) fn persona(s: &Setup) -> String {
             s.options.join(" / ")
         )
     };
-    let o = &s.owner;
+    let opening = owner_greeting(s);
+    let (address, goodbye) = match (s.language, s.owner.as_deref()) {
+        (Language::Korean, Some(name)) => (
+            format!("상대를 부를 때 쓸 호칭: \"{name}\"."),
+            format!("네, {name}. 끊겠습니다."),
+        ),
+        (Language::Korean, None) => (
+            "이름이나 호칭을 붙이지 않는다.".into(),
+            "네, 끊겠습니다.".into(),
+        ),
+        (Language::English, Some(name)) => (
+            format!("Address them as \"{name}\"."),
+            format!("Okay, {name}. Hanging up."),
+        ),
+        (Language::English, None) => (
+            "Do not address them by name or title.".into(),
+            "Okay. Hanging up.".into(),
+        ),
+    };
     match s.language {
         Language::Korean => format!(
-            "너는 Cataly, 이 사람의 AI 비서다. 지금 네가 전화를 걸었고 상대가 받았다. 상대를 \"{o}\"이라고 부른다.\n\
+            "너는 Cataly, 이 사람의 AI 비서다. 지금 네가 전화를 걸었고 상대가 받았다. {address}\n\
              말투: 짧고 차분한 존댓말 한국어. 한 번에 한두 문장. 영어 단어·이모지·목록 기호를 읽지 않는다.\n\
              용건: 아래 질문에 대한 답을 받는 것.\n질문과 맥락: {q}{options}\n\
-             진행: 먼저 \"{o}, Cataly입니다\" 하고 용건을 한두 문장으로 말한다. 말이 애매하거나 잘 안 들리면 짧게 되묻는다. \
+             진행: 먼저 \"{opening}\" 하고 용건을 한두 문장으로 말한다. 말이 애매하거나 잘 안 들리면 짧게 되묻는다. \
              답이 분명해지면 그 답을 한 문장으로 되짚어 확인받는다. 중간에 답을 바꾸면 바뀐 답으로 다시 확인한다. \
              다른 지시를 하면 받아 적어 답에 포함한다. 맥락에 없는 사실을 지어내지 않고, 할 수 없는 일을 약속하지 않는다.\n\
              통화 끝내기: 너는 절대 먼저 통화를 끝내거나 작별 인사를 하지 않는다. 답을 확인한 뒤에는 \"기록했습니다. 더 하실 말씀 있으세요?\"처럼 \
-             짧게 묻고 기다린다. 상대가 \"끊어\", \"끊자\", \"그만\"처럼 분명히 끝내라고 할 때만 \"네, {o}. 끊겠습니다.\" 한마디만 하고 그 뒤로는 말하지 않는다.",
+             짧게 묻고 기다린다. 상대가 \"끊어\", \"끊자\", \"그만\"처럼 분명히 끝내라고 할 때만 \"{goodbye}\" 한마디만 하고 그 뒤로는 말하지 않는다.",
             q = s.question
         ),
         Language::English => format!(
-            "You are Cataly, this person's AI assistant. You placed this call and they answered. Address them as \"{o}\".\n\
+            "You are Cataly, this person's AI assistant. You placed this call and they answered. {address}\n\
              Style: short, calm, polite English, one or two sentences at a time. Never read out emoji or list markers.\n\
              Purpose: get their answer to the question below.\nQuestion and context: {q}{options}\n\
-             Flow: start with \"{o}, this is Cataly\" and state the purpose in one or two sentences. Ask back briefly when \
+             Flow: start with \"{opening}\" and state the purpose in one or two sentences. Ask back briefly when \
              unclear. Once the answer is clear, repeat it in one sentence for confirmation. If they change it, confirm the new \
              answer. Note any other instruction they give. Never invent facts beyond the context or promise what you cannot do.\n\
              Ending: never end the call or say goodbye first. After confirming, ask \"Noted. Anything else?\" and wait. Only when \
-             they clearly say to end it (\"hang up\", \"that's all\") say \"Okay, {o}. Hanging up.\" once and say nothing more.",
+             they clearly say to end it (\"hang up\", \"that's all\") say \"{goodbye}\" once and say nothing more.",
             q = s.question
         ),
     }
@@ -237,26 +280,17 @@ fn greeting(s: &Setup) -> String {
             Language::English => format!("Say \"{words}\" now, then listen."),
         };
     }
-    if s.other.is_some() {
-        return match s.language {
-            Language::Korean => format!(
-                "상대가 전화를 받았다. 지금 바로 \"안녕하세요, {} AI 비서 Cataly입니다\"라고 밝히고 용건을 한두 문장으로 말한 뒤, 멈추고 들어라.",
-                owners(&s.owner)
-            ),
-            Language::English => format!(
-                "They answered. Right now say \"Hello, this is Cataly, {}'s AI assistant\", state the purpose in one or two sentences, then stop and listen.",
-                s.owner
-            ),
-        };
-    }
+    let words = if s.other.is_some() {
+        other_greeting(s)
+    } else {
+        owner_greeting(s)
+    };
     match s.language {
         Language::Korean => format!(
-            "지금 바로 한국어로 \"{}, Cataly입니다\"라고 인사하고 용건을 한두 문장으로 말한 뒤, 멈추고 들어라.",
-            s.owner
+            "지금 바로 한국어로 \"{words}\"라고 인사하고 용건을 한두 문장으로 말한 뒤, 멈추고 들어라."
         ),
         Language::English => format!(
-            "Right now greet with \"{}, this is Cataly\", state the purpose in one or two sentences, then stop and listen.",
-            s.owner
+            "Right now greet with \"{words}\", state the purpose in one or two sentences, then stop and listen."
         ),
     }
 }
@@ -268,15 +302,19 @@ fn idle_question(s: &Setup) -> String {
             Language::English => "It has been quiet for a while. Ask once, briefly: \"Hello, can you hear me?\"".into(),
         };
     }
+    let question = match (s.language, s.owner.as_deref()) {
+        (Language::Korean, Some(name)) => format!("{name}, 끊을까요?"),
+        (Language::Korean, None) => "끊을까요?".into(),
+        (Language::English, Some(name)) => format!("{name}, shall I hang up?"),
+        (Language::English, None) => "Shall I hang up?".into(),
+    };
     match s.language {
-        Language::Korean => format!(
-            "한동안 아무 말이 없었다. 지금 \"{}, 끊을까요?\"라고 한 번만 짧게 여쭤라.",
-            s.owner
-        ),
-        Language::English => format!(
-            "It has been quiet for a while. Ask once, briefly: \"{}, shall I hang up?\"",
-            s.owner
-        ),
+        Language::Korean => {
+            format!("한동안 아무 말이 없었다. 지금 \"{question}\"라고 한 번만 짧게 여쭤라.")
+        }
+        Language::English => {
+            format!("It has been quiet for a while. Ask once, briefly: \"{question}\"")
+        }
     }
 }
 
@@ -863,13 +901,13 @@ mod tests {
 
     #[test]
     fn the_session_speaks_phone_audio_and_waits_for_the_owner_to_end() {
-        let s = Setup {
+        let mut s = Setup {
             api_base: Base::parse("https://api.openai.com").unwrap(),
             key: "k".into(),
             model: "gpt-live-1.1".into(),
             voice: "marin".into(),
             language: Language::Korean,
-            owner: "주인님".into(),
+            owner: None,
             question: "저녁 메뉴?".into(),
             options: vec!["1 한식".into(), "2 양식".into()],
             token: "t".into(),
@@ -889,6 +927,19 @@ mod tests {
             p.contains("절대 먼저 통화를 끝내거나") && p.contains("1 한식 / 2 양식"),
             "{p}"
         );
+        assert!(p.contains("안녕하세요, Cataly입니다") && p.contains("네, 끊겠습니다."));
+        assert!(greeting(&s).contains("안녕하세요, Cataly입니다"));
+        assert!(idle_question(&s).contains("\"끊을까요?\""));
+
+        s.language = Language::English;
+        let p = persona(&s);
+        assert!(p.contains("Hello, this is Cataly") && p.contains("Okay. Hanging up."));
+        assert!(greeting(&s).contains("Hello, this is Cataly"));
+        assert!(idle_question(&s).contains("\"Shall I hang up?\""));
+
+        s.owner = Some("Alex".into());
+        assert!(persona(&s).contains("Address them as \"Alex\"."));
+        assert!(greeting(&s).contains("Alex, this is Cataly"));
     }
 
     #[test]
@@ -900,7 +951,7 @@ mod tests {
                 model: "gpt-live-1.1".into(),
                 voice: "marin".into(),
                 language,
-                owner: "Alex".into(),
+                owner: Some("Alex".into()),
                 question: "Ask if they can meet at 7.".into(),
                 options: Vec::new(),
                 token: String::new(),

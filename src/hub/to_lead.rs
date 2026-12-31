@@ -147,10 +147,12 @@ async fn deliver(
         identity: Some(identity),
         request_id: None,
     };
-    if let (Some(key), Some(run)) = (job.lane, job.run_id)
-        && hub.lanes.job_notice(key, run, &mut message).await?
-    {
-        return Ok(());
+    if let (Some(key), Some(run)) = (job.lane, job.run_id) {
+        if hub.lanes.job_notice(key, run, &mut message).await? {
+            return Ok(());
+        }
+        // A linked watch can fall back to chat. The key alone may now name another run.
+        let _ = write!(message.text, "\nLinked work: {key}, run_id: {run}");
     }
     hub.lead.deliver(message).await.map(drop)
 }
@@ -249,17 +251,31 @@ async fn report_files(
         .map_err(|e| e.to_string())
 }
 
-/// The text the lead receives for one event, including the proof rather than just its preview, and
-/// the body of a restart notice (the open 0.2.10 requests it hands over once).
-fn text_of(e: &EventRecord, executable: &std::path::Path, files: Option<&ReportFiles>) -> String {
-    let proof = submitted_proof(e);
+fn event_heading(e: &EventRecord, has_proof: bool) -> String {
     let mut text = if e.kind == EventKind::HubResumed.name() {
         format!("[event] {}", e.text)
-    } else if proof.is_some() {
+    } else if has_proof {
         format!("[event {}] work session {} submitted", e.kind, e.subject)
     } else {
         format!("[event {}] {}", e.kind, e.text)
     };
+    // A delayed notice belongs to the run that emitted it, not whoever now owns the key.
+    // Older events have no run tag; never infer one from the live session.
+    if (e.kind == EventKind::WorkSubmitted.name()
+        || e.kind == EventKind::WorkMessage.name()
+        || e.kind == EventKind::WorkEnded.name())
+        && let Some(run) = field(e.fields.as_deref(), "run_id")
+    {
+        let _ = write!(text, "\nWork run_id: {run}");
+    }
+    text
+}
+
+/// The text the lead receives for one event, including the proof rather than just its preview, and
+/// the body of a restart notice (the open 0.2.10 requests it hands over once).
+fn text_of(e: &EventRecord, executable: &std::path::Path, files: Option<&ReportFiles>) -> String {
+    let proof = submitted_proof(e);
+    let mut text = event_heading(e, proof.is_some());
     if e.kind == EventKind::HubResumed.name() && e.urgent {
         text.push_str(
             "\nCheck the current status of existing work using read-only evidence. Do not \

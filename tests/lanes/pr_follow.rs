@@ -117,9 +117,12 @@ impl Lead {
         }
     }
 
-    /// `op` on o/r#1 unless `more` names another PR: the tool's text, as an error when it refused.
+    /// Follow and unfollow default to o/r#1. A refusal returns the tool's text as an error.
     fn pr(&mut self, op: &str, more: &Value) -> Result<String, String> {
-        let mut input = json!({ "op": op, "pr": "o/r#1" });
+        let mut input = json!({ "op": op });
+        if op != "pr.list" {
+            input["pr"] = json!("o/r#1");
+        }
         for (k, v) in more.as_object().unwrap() {
             input[k] = v.clone();
         }
@@ -309,6 +312,8 @@ fn without_a_pr_job_a_follow_survives_reload_and_restart_and_reports_ci_to_its_l
     });
     assert_eq!(listed["prs"][0]["pr"], "o/r#1");
     assert_eq!(listed["prs"][0]["lane"], "pr-work");
+    let text = lead.pr("pr.list", &json!({})).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), listed);
     assert_eq!(events_of(&hub, "pr.baseline").len(), 1);
     assert!(hub.cli(&["config", "reload"]).status.success());
     assert_eq!(hub.json(&["pr", "list", "--json"]), listed);
@@ -341,10 +346,14 @@ fn without_a_pr_job_a_follow_survives_reload_and_restart_and_reports_ci_to_its_l
     });
     drop(writer);
     hub.until(WAIT, || holds(&file, "check Build failure").then_some(()));
+    let mut lead = Lead::new(&hub);
+    let text = lead.pr("pr.list", &json!({})).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), listed);
     assert_eq!(events_of(&hub, "pr.check_failed").len(), 1);
     assert_eq!(events_of(&hub, "pr.baseline").len(), 1);
     assert_eq!(hub.json(&["pr", "list", "--json"]), listed);
-    Lead::new(&hub).pr("pr.unfollow", &json!({})).unwrap();
+    lead.pr("pr.unfollow", &json!({})).unwrap();
+    drop(lead);
     assert_eq!(hub.json(&["pr", "list", "--json"])["prs"], json!([]));
     assert_eq!(std::fs::read_to_string(hub.config_path()).unwrap(), config);
     hub.stop();
@@ -618,6 +627,7 @@ fn unfollow_during_a_pr_read_discards_its_events_cursor_and_failure_state() {
 fn a_pr_read_in_progress_cannot_wake_a_reopened_run() {
     let (_fake, mut hub, job, _) = model_pr();
     job.tick(&hub);
+    let previous = record(&hub, "m-1");
     comments(&hub, &["review for the previous run"]);
     check_runs(
         &hub,
@@ -628,8 +638,15 @@ fn a_pr_read_in_progress_cannot_wake_a_reopened_run() {
         lane(&hub, "reopen", &json!({"key":"m-1"})).unwrap();
     });
     let work = record(&hub, "m-1");
+    assert_ne!(work["run_id"], previous["run_id"]);
+    let run = previous["run_id"].as_str().unwrap();
     for words in ["review for the previous run", "check Build failure"] {
-        lead_received(&hub, words);
+        let (_, transcript) = lead_received(&hub, words);
+        let notice = transcript
+            .lines()
+            .find(|line| line.contains(words))
+            .unwrap();
+        assert!(notice.contains(&format!("Linked work: m-1, run_id: {run}")));
         assert!(!holds(&work["session_file"], words));
     }
     hub.stop();

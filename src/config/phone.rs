@@ -142,7 +142,7 @@ pub(crate) struct PhoneSettings {
     pub(crate) twilio_base: Base,
     pub(crate) koreaaitel_base: Base,
     pub(crate) tunnel: TunnelKind,
-    /// How Cataly addresses the owner on the phone; `None`: by the hub language's default.
+    /// How Cataly addresses the owner on the phone; `None`: no name or title.
     pub(crate) name: Option<String>,
     /// The call's language when it differs from `[hub] language`: `ko` or `en`.
     pub(crate) language: Option<super::Language>,

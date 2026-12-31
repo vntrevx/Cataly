@@ -498,6 +498,20 @@ mod tests {
             let o = overlay(None, role, Eval::On, MemoryBackend::default());
             assert!(o["tools"]["approval"].get("goal").is_none());
             assert!(o.get("goal").is_none());
+            if role == Role::LookOnly {
+                assert_eq!(o["autolearn"]["enabled"], false);
+                for name in ["learn", "manage_skill"] {
+                    assert_eq!(o["tools"]["approval"][name], "deny", "{name}");
+                }
+            } else {
+                assert!(o.get("autolearn").is_none(), "{role:?}");
+                for name in ["learn", "manage_skill"] {
+                    assert!(
+                        o["tools"]["approval"].get(name).is_none(),
+                        "{name} {role:?}"
+                    );
+                }
+            }
         }
         assert!(plain.get("ask").is_none());
         for (section, key) in [

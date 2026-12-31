@@ -688,7 +688,7 @@ async fn place_with(
             model: "gpt-live-1.1".into(),
             voice: "marin".into(),
             language: Language::Korean,
-            owner: "주인님".into(),
+            owner: Some("주인님".into()),
             question: "오늘 저녁 메뉴".into(),
             options: vec!["1 한식".into(), "2 양식".into()],
             token: String::new(),

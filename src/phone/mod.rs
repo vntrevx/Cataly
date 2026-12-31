@@ -119,17 +119,6 @@ impl Keys {
     }
 }
 
-/// How Cataly addresses the owner on the phone.
-pub(crate) fn owner_name(settings: &PhoneSettings, language: Language) -> String {
-    settings.name.clone().unwrap_or_else(|| {
-        match language {
-            Language::Korean => "주인님",
-            Language::English => "Master",
-        }
-        .to_string()
-    })
-}
-
 /// Silence on a call to someone else before Cataly asks "hello?", and again before it ends.
 const OTHER_IDLE: std::time::Duration = std::time::Duration::from_secs(15);
 
@@ -150,10 +139,12 @@ pub(crate) fn plan(
     let other = ask.callee.is_some().then(|| ask.question.clone());
     let inbound = ask.incoming.is_some();
     let language = settings.language.unwrap_or(hub_language);
-    let owner = if inbound {
-        String::new()
-    } else {
-        owner_name(settings, language)
+    // The answer model needs a speaker label even when Cataly says no name.
+    let name = settings.name.as_deref();
+    let (owner, speaker) = match (inbound, other.is_some()) {
+        (true, _) => (None, ""),
+        (false, true) => (name, "Callee"),
+        (false, false) => (name, name.unwrap_or("Owner")),
     };
     Ok(call::Plan {
         id: id.to_string(),
@@ -175,7 +166,7 @@ pub(crate) fn plan(
             model: settings.speech_model.clone(),
             voice: settings.voice.clone(),
             language,
-            owner: owner.clone(),
+            owner: owner.map(str::to_string),
             question: ask.question.clone(),
             options: ask.options.clone(),
             token: String::new(),
@@ -197,7 +188,7 @@ pub(crate) fn plan(
             base: settings.api_base.clone(),
             key: keys.openai,
             model: settings.answer_model.clone(),
-            owner,
+            owner: speaker.to_string(),
             other: other.is_some(),
         },
         why: why.to_string(),

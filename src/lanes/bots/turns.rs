@@ -545,7 +545,7 @@ impl Bots {
                 "The request to {} waits and goes on by itself. {told} Another bot can take it over.",
                 self.name(&turn.bot)
             );
-            (self.events)(oversight::lane_words(&task.key, &text, true));
+            (self.events)(oversight::words(&task.key, &text, true));
         }
     }
 
@@ -752,6 +752,6 @@ impl Bots {
             })
             .collect();
         let answers = answers.join("\n\n");
-        (self.events)(oversight::lane_words(&task.key, &answers, true));
+        (self.events)(oversight::words(&task.key, &answers, true));
     }
 }

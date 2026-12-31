@@ -226,7 +226,7 @@ const READABLE_WITHIN: Duration = Duration::from_secs(2);
 /// The refusal for anyone but the owner, in the owner's language.
 pub(crate) fn refusal(lang: Language) -> &'static str {
     match lang {
-        Language::Korean => "이 버튼은 주인님만 누를 수 있어요.",
-        Language::English => "Only Master can use these buttons.",
+        Language::Korean => "이 버튼은 소유자만 누를 수 있어요.",
+        Language::English => "Only the owner can use these buttons.",
     }
 }

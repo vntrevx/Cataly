@@ -120,7 +120,7 @@ impl<R: Runtime> Lanes<R> {
         let id = format!("{}#{number}", rec.key);
         // In Cataly's thread the report is its only way to the owner, so it wakes Cataly.
         self.emit(report_event(
-            &rec.key,
+            rec,
             text,
             number,
             !uploads.is_empty(),
@@ -237,14 +237,7 @@ impl<R: Runtime> Lanes<R> {
         let Some(thread) = &rec.thread else {
             return;
         };
-        let emit = report_event(
-            &rec.key,
-            &row.text,
-            row.number,
-            has_attachments,
-            true,
-            needs,
-        );
+        let emit = report_event(rec, &row.text, row.number, has_attachments, true, needs);
         for delay in HOLD_RETRIES.iter().copied().map(Some).chain([None]) {
             // A reload stops the next attempt; an already queued write keeps its route.
             if self.starts.stopping.load(Ordering::Acquire) || !self.cataly_thread(rec).await {
@@ -323,7 +316,7 @@ impl<R: Runtime> Lanes<R> {
         let language = self.cfg().hub.language;
         let (head, mark) = match (language, needs) {
             (Language::Korean, None) => ("작업 세션 소식", ""),
-            (Language::Korean, Some(Needs::Owner)) => ("작업 세션 소식", "[주인님 답 필요] "),
+            (Language::Korean, Some(Needs::Owner)) => ("작업 세션 소식", "[소유자 답 필요] "),
             (Language::Korean, Some(Needs::Lead)) => ("작업 세션 소식", "[Cataly 답 필요] "),
             (Language::English, None) => ("Work session update", ""),
             (Language::English, Some(Needs::Owner)) => ("Work session update", "[needs: owner] "),
@@ -506,15 +499,16 @@ impl<R: Runtime> Lanes<R> {
         {
             return None;
         }
+        let (k, run) = (rec.key.clone(), rec.run_id.clone());
         let number = self
             .env
             .store
-            .read(move |r| r.quiet_turn_report(&rec.key, &rec.run_id, after, until))
+            .read(move |r| r.quiet_turn_report(&k, &run, after, until))
             .await
             .ok()??;
         paused().then(|| {
             report_event(
-                key,
+                &rec,
                 &format!(
                     "Goal paused after progress #{number}. Check work.reports for next steps."
                 ),
@@ -564,11 +558,11 @@ impl<R: Runtime> Lanes<R> {
         // Without a thread the words reach nobody unless Cataly hears them; like a report that
         // needs nobody, they wait for its next wake.
         let Some(thread) = rec.discord_thread() else {
-            self.emit(lane_words(key, &turn.words, false).with("turn", "ended"));
+            self.emit(lane_words(&rec, &turn.words, false).with("turn", "ended"));
             return Ok(());
         };
         if self.cataly_thread(&rec).await {
-            self.emit(to_cataly(key, &turn.words).with("turn", "ended"));
+            self.emit(to_cataly(&rec, &turn.words).with("turn", "ended"));
             return Ok(());
         }
         let mut text = crate::sys::secrets::mask(&turn.words);
@@ -943,25 +937,34 @@ impl<R: Runtime> Lanes<R> {
     }
 }
 
-/// The `work.message` for lane text no thread shows: it is for Cataly, and carries the whole masked
-/// text as its body, since the event's own text is cut.
-pub(super) fn lane_words(key: &str, text: &str, wakes: bool) -> Emit {
-    let masked = crate::sys::secrets::mask(text);
-    let shown = evidence::cut(&evidence::display(&masked), super::WAKE_TEXT);
-    let mut event = Emit::new(EventKind::WorkMessage, Severity::Info, wakes, key)
+fn work_message(key: &str, masked: &str, wakes: bool) -> Emit {
+    let shown = evidence::cut(&evidence::display(masked), super::WAKE_TEXT);
+    Emit::new(EventKind::WorkMessage, Severity::Info, wakes, key)
         .with("lane", key)
-        .with("text", shown);
+        .with("text", shown)
+}
+
+/// The `work.message` for words of a work session or a bot's task that Cataly hears: it carries the
+/// whole masked text as its body, since the event's own text is cut.
+pub(super) fn words(key: &str, text: &str, wakes: bool) -> Emit {
+    let masked = crate::sys::secrets::mask(text);
+    let mut event = work_message(key, &masked, wakes);
     event.body = Some(masked.into_owned());
     event
 }
 
+/// [`words`] of a lane that no thread shows, from this run of it.
+fn lane_words(rec: &Record, text: &str, wakes: bool) -> Emit {
+    words(&rec.key, text, wakes).with("run_id", &rec.run_id)
+}
+
 /// [`lane_words`] for lane text held from Cataly's thread: it wakes Cataly, marked for that thread.
-fn to_cataly(key: &str, text: &str) -> Emit {
-    lane_words(key, text, true).with("thread", "cataly")
+fn to_cataly(rec: &Record, text: &str) -> Emit {
+    lane_words(rec, text, true).with("thread", "cataly")
 }
 
 fn report_event(
-    key: &str,
+    rec: &Record,
     text: &str,
     number: i64,
     has_attachments: bool,
@@ -969,7 +972,7 @@ fn report_event(
     needs: Option<Needs>,
 ) -> Emit {
     let event = if cataly {
-        let event = to_cataly(key, text);
+        let event = to_cataly(rec, text);
         // Carry only the report identity. The lead reads its validated paths from the report row.
         if has_attachments {
             event.with("report_number", number)
@@ -977,13 +980,8 @@ fn report_event(
             event
         }
     } else {
-        let shown = evidence::cut(
-            &evidence::display(&crate::sys::secrets::mask(text)),
-            super::WAKE_TEXT,
-        );
-        Emit::new(EventKind::WorkMessage, Severity::Info, needs.is_some(), key)
-            .with("lane", key)
-            .with("text", shown)
+        work_message(&rec.key, &crate::sys::secrets::mask(text), needs.is_some())
+            .with("run_id", &rec.run_id)
     };
     match needs {
         Some(who) => event.with("needs", who.as_str()),

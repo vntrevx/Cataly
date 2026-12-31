@@ -514,7 +514,7 @@ impl<T: Runtime> Intake<T> {
                 if !self.acknowledge_answer(&card, &press, None).await {
                     return;
                 }
-                let done = format!("{}\n\nAnswered by Master.", card.body);
+                let done = format!("{}\n\n{}", card.body, words.submitted);
                 self.submit_value(card, value, done).await;
             }
         }

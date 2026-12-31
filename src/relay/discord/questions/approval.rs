@@ -41,7 +41,7 @@ const KOREAN: Words = Words {
     command: "명령",
     cut: "(명령이 길어 앞부분 {}자만 보여 줍니다)",
     buttons: ["이번만 허용", "거부"],
-    answered: ["주인님이 허용했습니다", "주인님이 거부했습니다"],
+    answered: ["소유자가 허용했습니다", "소유자가 거부했습니다"],
     run_ended: "답을 받기 전에 실행이 끝나 거부되었습니다.",
 };
 
@@ -54,8 +54,8 @@ const ENGLISH: Words = Words {
     cut: "(long command: the first {} characters are shown)",
     buttons: ["Approve once", "Deny"],
     answered: [
-        "Answered by Master: Approve once",
-        "Answered by Master: Deny",
+        "Answered by the owner: Approve once",
+        "Answered by the owner: Deny",
     ],
     run_ended: "Denied: the run ended before an answer.",
 };
@@ -191,13 +191,13 @@ mod tests {
         assert_eq!(w.buttons, ["이번만 허용", "거부"]);
         assert_eq!(
             w.answered,
-            ["주인님이 허용했습니다", "주인님이 거부했습니다"]
+            ["소유자가 허용했습니다", "소유자가 거부했습니다"]
         );
         assert_eq!(
             words(Language::English).answered,
             [
-                "Answered by Master: Approve once",
-                "Answered by Master: Deny"
+                "Answered by the owner: Approve once",
+                "Answered by the owner: Deny"
             ]
         );
         let english = text(OWNER_LINE, Language::English);

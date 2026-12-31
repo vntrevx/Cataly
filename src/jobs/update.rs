@@ -761,7 +761,7 @@ mod tests {
         assert_eq!(
             event.text,
             format!(
-                "새로운 버전이 나왔습니다, 주인님! \"업데이트해\"라고 말씀해 주시면 바로 설치하겠습니다.\n\
+                "새로운 버전이 나왔습니다! \"업데이트해\"라고 말씀해 주시면 바로 설치하겠습니다.\n\
                  {} -> 99.0.0 https://github.com/{}/releases/tag/v99.0.0",
                 release::VERSION,
                 release::REPOSITORY
@@ -792,9 +792,9 @@ mod tests {
         let config = config::parse("[hub]\nlanguage = \"en\"\n").unwrap();
         let event = notice(&mut memory, &release("v99.2.0"), None, &config).unwrap();
         assert!(
-            event.text.starts_with(
-                "A new version is out, Master. Say \"update\" and I will install it.\n"
-            )
+            event
+                .text
+                .starts_with("A new version is out. Say \"update\" and I will install it.\n")
         );
         for bad in [
             "[update]\ntemplate = \"{version}\"\n",
@@ -837,7 +837,7 @@ mod tests {
         assert_eq!(
             event.text,
             format!(
-                "{v} 버전으로 업데이트했습니다. 주인님, 감사합니다!\n{older} -> {v}\n\
+                "{v} 버전으로 업데이트했습니다. 감사합니다!\n{older} -> {v}\n\
                  Cataly를 이어서 열었습니다. 작업 세션 2개를 이어서 열었습니다: build, docs."
             )
         );
@@ -877,7 +877,7 @@ mod tests {
         assert_eq!(
             event.text,
             format!(
-                "Updated to {v}. Thank you, Master!\n{older} -> {v}\nResumed Cataly. Resumed 1 work session: build."
+                "Updated to {v}. Thank you!\n{older} -> {v}\nResumed Cataly. Resumed 1 work session: build."
             )
         );
         assert_eq!(
@@ -1028,14 +1028,14 @@ mod tests {
         let only = notice(&mut memory, &latest, None, &off).unwrap();
         assert!(
             only.text
-                .starts_with("A new version is out, Master. Say \"update\"")
+                .starts_with("A new version is out. Say \"update\"")
         );
         assert_eq!(install(&latest, None, &off), None, "off installs nothing");
         let mut memory = Memory::new(JOB, false, Vec::new());
         let line = notice(&mut memory, &latest, None, &on).unwrap();
         assert!(
             line.text
-                .starts_with("A new version is out, Master. Installing it now;"),
+                .starts_with("A new version is out. Installing it now;"),
             "{}",
             line.text
         );

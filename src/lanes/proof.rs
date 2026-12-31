@@ -100,7 +100,7 @@ fn marked(results: &[Outcome], language: Language, quiet: bool) -> Vec<String> {
                 (Language::English, false, true) => {
                     return format!("owner confirmation: {}", detail());
                 }
-                (Language::Korean, false, true) => return format!("주인님 확인: {}", detail()),
+                (Language::Korean, false, true) => return format!("소유자 확인: {}", detail()),
                 (Language::English, true, _) => "pass",
                 (Language::English, false, false) => "fail",
                 (Language::Korean, true, _) => "통과",
@@ -194,6 +194,18 @@ impl Record {
 
     fn current_submission(&self, s: &Submission) -> bool {
         s.run == self.run_id && self.submissions.last().is_some_and(|last| last.id == s.id)
+    }
+
+    pub(super) fn submission_status(&self) -> Option<serde_json::Value> {
+        let s = self
+            .submissions
+            .last()
+            .filter(|s| self.current_submission(s))?;
+        Some(serde_json::json!({
+            "phase": s.phase,
+            "evidence": s.note,
+            "checks": lines(&s.results),
+        }))
     }
 
     /// A work session without a thread posts no proof result in the owner's home room: Cataly
@@ -386,6 +398,7 @@ impl<R: Runtime> Lanes<R> {
         };
         let emit = Emit::new(EventKind::WorkSubmitted, Severity::Info, true, &rec.key)
             .with("lane", &rec.key)
+            .with("run_id", &rec.run_id)
             .with("proof", body);
         let write = super::LaneWrite::SaveWithNotice {
             save: Box::new(save),

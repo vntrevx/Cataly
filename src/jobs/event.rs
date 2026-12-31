@@ -554,14 +554,14 @@ event_kinds! {
         UpdateAvailable,
         "update.available",
         &["current", "latest", "url"],
-        "A new version is out, Master. Say \"update\" and I will install it. {current} -> {latest} {url}",
+        "A new version is out. Say \"update\" and I will install it. {current} -> {latest} {url}",
     ),
     /// The hub runs a newer version than its previous run.
     (
         UpdateDone,
         "update.done",
         &["previous", "latest", "sessions"],
-        "Updated to {latest}. Thank you, Master! {previous} -> {latest} {sessions}",
+        "Updated to {latest}. Thank you! {previous} -> {latest} {sessions}",
     ),
     /// The hub runs an older version than its previous run.
     (
@@ -644,7 +644,7 @@ impl EventKind {
 }
 
 /// [`EventKind::OwnerOp`] for an owner whose language is Korean.
-const OWNER_OP_KOREAN: &str = "주인님 메시지 {message}에 따른 {op}: {result}";
+const OWNER_OP_KOREAN: &str = "보내신 메시지 {message}에 따른 {op}: {result}";
 /// [`EventKind::UpdateAuto`] for an owner whose language is Korean.
 const UPDATE_AUTO_KOREAN: &str = "{latest} 자동 업데이트가 설치되지 않았습니다: {result}";
 
@@ -1042,7 +1042,7 @@ mod tests {
             (
                 "ko",
                 "다시 시작했습니다",
-                "주인님 메시지 discord:10/20에 따른 chat.restart: 다시 시작했습니다",
+                "보내신 메시지 discord:10/20에 따른 chat.restart: 다시 시작했습니다",
             ),
             (
                 "en",

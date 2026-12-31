@@ -384,9 +384,14 @@ turn memory off for these hosted sessions, use `memory_backend = "mnemopi"` or `
 The selector sets only `memory.backend` in the launch overlay, which **outranks** OMP's global
 and project files. An SSH worker uses its own OMP profile with the same Cataly overlay; this
 selects a backend in each process and does not transfer memory between machines.
-The selector does not set Mnemopi's Harrier endpoint, model, or any other embedding options. Look-only
-work always keeps memory off. Restart the hub to change the hosted selection.
+The selector does not set Mnemopi's Harrier endpoint, model, or any other embedding options.
+Look-only work keeps memory and OMP's `learn` and `manage_skill` off. Restart the hub to
+change the hosted selection.
 Before rolling back to a Cataly release without this key, remove it from your Cataly config.
+
+To reuse a verified check, ask the session working in that project to remember it.
+It uses an available OMP memory tool, not a second Cataly store. This request doesn't
+turn on automatic learning, change your instructions or authorize future actions.
 
 OMP's `eval` tool runs Python and JavaScript cells, and OMP's browser and computer-use helpers
 run inside it. Both runtimes, including on remote workers, use `[cataly] eval` and `[work] eval`:
@@ -649,8 +654,14 @@ Within one engine `cataly chat model` changes the live model without saving it.
 
 Antigravity uses the local `headless` runtime. SSH workers, Tern sessions,
 look-only work and OMP-specific workflows still use OMP. OMP-specific settings
-and budgets do not configure Antigravity. Approve only the individual tool
-operation you intend; the existing chat and work approval controls apply.
+and budgets do not configure Antigravity.
+
+If you ask to switch the lead from Antigravity to OMP, Cataly verifies that
+the request comes from you, the owner, in the current messenger message.
+The first matching `model.set` call needs no extra prompt. A retry using the
+same message asks for approval, even if the first model was unavailable.
+Other chat and work approvals stay the same. Approve only the individual
+operation you intend.
 
 ## `[cataly]`
 
@@ -1364,7 +1375,7 @@ for incoming message intake. When enabled, `to`, `from` and `call_hours` are req
 | `speech_model` | `"gpt-live-1.1"` | The speech model. |
 | `voice` | `"marin"` | The voice. |
 | `answer_model` | `"gpt-6-luna"` | The Responses model that reads your answer from the conversation. |
-| `name` | by `[hub]` language | How Cataly addresses you on the phone (1 to 40 characters, one line). |
+| `name` | none | Name or title to use when Cataly calls you (1 to 40 characters, one line). If omitted, Cataly greets you without a name or title. |
 | `language` | `[hub]` language | `"ko"` or `"en"`. |
 | `cloudflared` | `"cloudflared"` | Program name or path. Twilio only. |
 | `twilio_file` | `secrets/twilio` | Absolute path. Lines `account_sid=AC…` and `auth_token=…` (or `account_sid`, `api_key=SK…` and `api_secret=…`). |
@@ -1486,6 +1497,13 @@ check, only you can finish or send the work back. **Continue** returns the submi
 confirming it or specifying a change. The work session is told to wait for your instructions
 before doing more work or submitting again. Closing still waits for message delivery.
 Worktree preservation and checks before deleting an empty workspace apply even without proof.
+
+For a reported problem, ask for investigation alone or for a fix. Cataly compares the
+reported path before and after a fix and names any gaps. A closed session alone doesn't
+mean the problem was reproduced or resolved. `work.status` with a key (or `cataly status
+work <key> --json`) includes `submission` for the latest submission of that run, not a
+previous run or the entire list. `evidence` is the session's account, `checks` are the
+recorded results and `phase` is the submission stage. Even `Ready` can have no checks.
 
 When failed checks return a submission and the work session then sits idle for 15 minutes, Cataly
 tries to send one urgent work alert asking whether to continue or close it. No active goal is
@@ -1703,20 +1721,20 @@ in the store is lost. Install the current version again to get the hub and the c
 Default notice, in `[hub] language` (`ko`, then `en`):
 
 ```text
-새로운 버전이 나왔습니다, 주인님! "업데이트해"라고 말씀해 주시면 바로 설치하겠습니다.
+새로운 버전이 나왔습니다! "업데이트해"라고 말씀해 주시면 바로 설치하겠습니다.
 {current} -> {latest} {url}
 
-A new version is out, Master. Say "update" and I will install it.
+A new version is out. Say "update" and I will install it.
 {current} -> {latest} {url}
 ```
 
 With `auto = true`:
 
 ```text
-새로운 버전이 나와 바로 설치합니다, 주인님. 바쁜 세션이 있으면 다음 일일 확인 때 다시 시도합니다.
+새로운 버전이 나와 바로 설치합니다. 바쁜 세션이 있으면 다음 일일 확인 때 다시 시도합니다.
 {current} -> {latest} {url}
 
-A new version is out, Master. Installing it now; if sessions are busy, the next daily check tries again.
+A new version is out. Installing it now; if sessions are busy, the next daily check tries again.
 {current} -> {latest} {url}
 ```
 
@@ -1731,7 +1749,7 @@ result once known, or points to status if recovery still continues after another
 final line.
 
 ```text
-{latest} 버전으로 업데이트했습니다. 주인님, 감사합니다!
+{latest} 버전으로 업데이트했습니다. 감사합니다!
 {previous} -> {latest}
 {sessions}
 
@@ -1739,7 +1757,7 @@ final line.
 {previous} -> {latest}
 {sessions}
 
-Updated to {latest}. Thank you, Master!
+Updated to {latest}. Thank you!
 {previous} -> {latest}
 {sessions}
 
@@ -2240,6 +2258,10 @@ whole matching line, not the preview. For a shortened preview, read the masked l
 with `cataly events --body <id>`. Output too large to fit in memory gets a separate
 file notice rather than being compared by its preview.
 
+For a recurrence alert, specify what counts as failing and recovering. Watch a read-only
+source that emits stable states, not timestamps. Include recovery in the filter so the
+next failure is distinguishable. A notice is evidence, not a new request to make a fix.
+
 With a work session's `key`, the watch belongs to that run and stops when it closes.
 Without a `key`, the lead gets changes between turns, not as interruptions while
 answering. `low` notices wait for another wake. Questions and scheduled reminders
@@ -2336,6 +2358,11 @@ Without a configured `pr` job, `pr.follow` uses the same follower on demand. It 
 the hub, needs no config edit and appears as `@pr` in `cataly pr list`. Existing follows survive
 restarts and stay with that follower if you later configure a job. Unfollow with `pr.unfollow`
 without a job name. No check runs when there are no outstanding follows.
+
+The lead's `pr.list` reads those same follows and their work keys, not all PRs on GitHub.
+`work.status` includes the original message reference (`origin`) when recorded. These are
+matching clues, not permission to act: one message can start independent assignments,
+and a PR can outlive the work session that followed it.
 
 Cataly can follow a PR for a work session, with that session's key and optionally a thread
 (`discord:<thread>`, or `none`; by default the session's own thread, else the room it started

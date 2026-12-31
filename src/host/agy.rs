@@ -281,6 +281,7 @@ pub(super) async fn start(
     let session = Arc::new(Session {
         id,
         client,
+        store: runtime.store.clone(),
         states,
         events: broadcast::channel(super::EVENT_KEEP).0,
         log: Mutex::default(),
@@ -301,6 +302,7 @@ pub(super) async fn start(
 pub(crate) struct Session {
     id: String,
     client: Client,
+    store: crate::store::Store,
     states: watch::Sender<Arc<Snapshot>>,
     events: broadcast::Sender<(u64, SessionEvent)>,
     log: Mutex<EventLog>,

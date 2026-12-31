@@ -1579,7 +1579,7 @@ impl<T: Runtime> Intake<T> {
                 if index == 0 { approved } else { denied }
             )
         } else {
-            format!("{}\n\nAnswered by Master: {}", card.body, neutral(&label))
+            format!("{}\n\n{}: {}", card.body, words.chosen, neutral(&label))
         };
         self.submit(card, index, done).await;
     }
@@ -2296,7 +2296,7 @@ mod tests {
             ko.hint,
             "이 메시지에 파일 없이 답장해 주세요. 선택지가 있으면 번호나 이름만 보내셔도 돼요."
         );
-        assert_eq!(ko.answered, "주인님이 채팅으로 답했습니다.");
+        assert_eq!(ko.answered, "소유자가 채팅으로 답했습니다.");
         assert_eq!(
             ko.retry("x"),
             "그 답은 받을 수 없어요: x. 다시 보내 주세요."

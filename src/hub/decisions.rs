@@ -597,13 +597,13 @@ impl Decisions {
     /// `decisions`, `decision.open` and `decision.close`.
     pub(crate) async fn op(
         &self,
+        hub: &super::Hub,
         op: &str,
         input: &Value,
-        bots: Option<&Arc<crate::lanes::bots::Bots>>,
     ) -> Result<String, String> {
         match op {
             "decisions" => self.list().await,
-            "decision.open" => self.open(input, bots).await,
+            "decision.open" => self.open(input, hub.lanes.bots()).await,
             _ => self.close(input).await,
         }
     }

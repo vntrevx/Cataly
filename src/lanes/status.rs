@@ -87,6 +87,7 @@ impl<R: Runtime> Lanes<R> {
                 "key": rec.key,
                 "title": rec.title,
                 "summary": work::summary(&rec.title, tag, language),
+                "origin": rec.origin,
                 "thread": rec.thread,
                 "worker": rec.worker,
                 "cwd": rec.cwd,
@@ -125,6 +126,11 @@ impl<R: Runtime> Lanes<R> {
             mark_model(&mut entry, &rec, snap.as_deref());
             mark_empty(&mut entry, &rec, queue_error);
             if key.is_some() {
+                if let Some(submission) = rec.submission_status()
+                    && let Some(object) = entry.as_object_mut()
+                {
+                    object.insert("submission".into(), submission);
+                }
                 mark_workflows(&mut entry, &rec, session.as_deref()).await;
             }
             if let (Err(error), Some(object)) = (details.report, entry.as_object_mut()) {
@@ -132,12 +138,22 @@ impl<R: Runtime> Lanes<R> {
             }
             out.push(entry);
         }
+        Ok(Value::Array(self.and_bots(out, key, all).await?))
+    }
+
+    /// The bots' tasks after the sessions; an exact key is one or the other.
+    async fn and_bots(
+        &self,
+        mut rows: Vec<Value>,
+        key: Option<&str>,
+        all: bool,
+    ) -> Result<Vec<Value>, String> {
         if let Some(bots) = self.bots()
-            && (key.is_none() || out.is_empty())
+            && (key.is_none() || rows.is_empty())
         {
-            out.extend(bots.status(key, all).await?);
+            rows.extend(bots.status(key, all).await?);
         }
-        Ok(Value::Array(out))
+        Ok(rows)
     }
 
     /// One read pool visit for the report and the clocks of this lane. A failed read

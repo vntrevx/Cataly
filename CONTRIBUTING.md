@@ -51,6 +51,31 @@ An optional pre-commit hook runs the format check and clippy before each commit:
 git config core.hooksPath .githooks
 ```
 
+### Verify a reported problem by user action
+
+Start with the [report](.github/ISSUE_TEMPLATE/bug_report.yml): version, platform, steps,
+expected result and observation. Pick the matching row, not the entire table. Run
+`cargo test --locked --test TARGET FILTER` before and after the change; check that the
+named test actually ran. If it already passed before, it doesn't demonstrate the fix.
+Repeat the original trigger safely and check a neighboring case. For intermittent failures
+or slowdowns, keep conditions fixed and give counts or timings, not just a passing run.
+
+| Trigger | What to observe | Target | Filter |
+|---|---|---|---|
+| A thread opens between request and answer | The answer goes to the thread and settles the original request. | `discord_relay` | `an_answer_goes_into_the_thread_started_from_the_request` |
+| A connection drops during delivery | Uncertain input isn't sent twice; the next message gets through. | `workers` | `a_delivery_in_flight_at_a_drop_ends_in_doubt` |
+| A worker reconnects | It resumes the same session, not a new checkout. | `workers` | `a_dropped_worker_lane_resumes_on_its_session` |
+| The owner stops one of two sessions | Only the receiving session accepts the instruction. | `discord_relay` | `thread_owner_controls_only_the_receiving_work_session` |
+| The owner changes direction after a report | The earlier report doesn't settle the later request. | `lanes` | `an_earlier_report_does_not_answer_a_later_thread_steer` |
+| A thread assigns work to another PC | The named worker runs the check and appears in its receipt. | `workers` | `a_worker_lane_runs_from_a_thread_and_checks_there` |
+| Work is submitted, then reopened | The note and check results are distinct; the new run inherits no proof. | `lanes` | `submission_returns_failures_and_close_survives_a_crash` |
+| The hub dies after recording private proof | Cataly gets one result; nothing leaks to a relay. | `lanes` | `quiet_proof_reaches_the_lead_once_after_a_crash_before_the_stream_wake` |
+| The hub restarts after a reply | An answered request stays answered and isn't run again. | `discord_relay` | `a_tool_answer_before_terminal_refusal_stays_answered_after_restart` |
+
+These fixtures don't prove live Discord or SSH delivery. For real network changes use the
+[two-PC checklist](docs/workers-checklist.md) (A6–10, B9–10) on authorized test machines.
+Report which path you observed and which environment you couldn't check.
+
 ## Continuous integration
 
 `.github/workflows/ci.yml` runs on every pull request, every push to `main`, nightly and on a

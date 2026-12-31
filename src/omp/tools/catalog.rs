@@ -164,16 +164,22 @@ pub(crate) const STOCK: &[Tool] = &[
             Hiding::Features(&[("memory.backend", SettingValue::Text("off"))])
         )
     },
-    tool!(
-        "learn",
-        "optional owner learning",
-        off!("autolearn.enabled")
-    ),
-    tool!(
-        "manage_skill",
-        "optional owner learning",
-        off!("autolearn.enabled")
-    ),
+    Tool {
+        offered_in: MEMORY_ROLES,
+        ..tool!(
+            "learn",
+            "optional owner learning",
+            off!("autolearn.enabled")
+        )
+    },
+    Tool {
+        offered_in: MEMORY_ROLES,
+        ..tool!(
+            "manage_skill",
+            "optional owner learning",
+            off!("autolearn.enabled")
+        )
+    },
     tool!(
         "security_scan",
         "optional security workflow; may consume allowance",
