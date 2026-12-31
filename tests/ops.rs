@@ -1123,6 +1123,16 @@ fn disabling_the_panel_closes_the_work_list_but_keeps_proof_stop() {
 fn stopping_from_the_work_list_keeps_the_conversation_and_rejects_old_buttons() {
     let fake = FakeDiscord::start();
     let mut hub = model_hub(&fake);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&format!(
+        "{config}\n[jobs.pr]\nkind = \"pr\"\nenabled = false\ngh = {}\n",
+        support::toml_path(&hub.install_fake("gh"))
+    ));
+    let reload = hub.cli(&["config", "reload"]);
+    assert!(reload.status.success(), "{reload:?}");
+    hub.call("pr.follow", json!({"target": "o/r#128", "lane": LANE}))
+        .unwrap();
+    hub.call("pr.follow", json!({"target": "o/r#129"})).unwrap();
     let panel = live_model_panel(&hub, &fake);
     let before = stored_lane(&hub);
     let stop = format!("ops:stop:{}:{LANE}", before["run_id"].as_str().unwrap());
@@ -1154,9 +1164,24 @@ fn stopping_from_the_work_list_keeps_the_conversation_and_rejects_old_buttons() 
     );
     let accepted = callback(&fake, || fake.press(OWNER, OPS, message, &stop));
     assert_eq!(accepted.body["type"], 5);
+    let reply = support::panel_models::original_edit(&fake, &accepted);
+    let text = reply["content"].as_str().unwrap();
+    assert!(text.contains("Work stopped."), "{text}");
+    assert!(text.contains("PR tracking kept"), "{text}");
+    assert!(text.contains("o/r#128"), "{text}");
+    assert!(!text.contains("o/r#129"), "{text}");
     hub.until(WAIT, || {
         (stored_lane(&hub)["state"] == "closed").then_some(())
     });
+    let listed = hub.call("pr.list", json!({})).unwrap();
+    assert!(
+        listed["prs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|pr| pr["pr"] == "o/r#128" && pr["lane"] == LANE),
+        "{listed}"
+    );
     let stopped = stored_lane(&hub);
     assert_eq!(stopped["session_file"], before["session_file"]);
     assert!(std::path::Path::new(before["session_file"].as_str().unwrap()).exists());

@@ -73,6 +73,29 @@ struct Spec {
     owner: Owner,
 }
 
+/// Non-ended registrations for this work run, not a count of live processes.
+pub(crate) async fn work_watches(ctx: &crate::jobs::Ctx, key: &str, run: &str) -> Option<usize> {
+    // A start can have seen the run open but not yet saved its row. After
+    // closure, wait for that registration before taking the final snapshot.
+    let _registry = ctx.stream_registry.read().await;
+    let rows = ctx
+        .store
+        .read(crate::store::Reads::stream_jobs)
+        .await
+        .ok()?;
+    let mut count = 0;
+    for (name, saved) in rows {
+        let spec: Spec = serde_json::from_str(&saved).ok()?;
+        if spec.name != name {
+            return None;
+        }
+        if !spec.ended && spec.work.is_some_and(|(k, r)| k == key && r == run) {
+            count += 1;
+        }
+    }
+    Some(count)
+}
+
 /// A command can outlive a killed Unix hub. Windows children die with their Job Object.
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -157,7 +180,7 @@ pub(crate) struct Streams {
     /// `running`: a name and a slot are taken or given back together with the job's row, so
     /// concurrent starts never pass `JOBS_MAX` and a stop's removal never lands after a new start.
     /// Event writes take a read guard through their commit, so none can outlive a successful stop.
-    registry: tokio::sync::RwLock<()>,
+    registry: Arc<tokio::sync::RwLock<()>>,
     shutdown: watch::Receiver<bool>,
 }
 
@@ -221,13 +244,13 @@ impl Streams {
         shutdown: watch::Receiver<bool>,
     ) -> Arc<Self> {
         Arc::new(Self {
+            registry: Arc::clone(&jobs.ctx().stream_registry),
             jobs,
             store,
             cwd,
             files,
             running: Mutex::new(HashMap::new()),
             stderr_owners: Mutex::new(HashMap::new()),
-            registry: tokio::sync::RwLock::new(()),
             shutdown,
         })
     }
@@ -404,6 +427,10 @@ impl Streams {
                 "a saved stream job named {} already exists; inspect it before starting another",
                 spec.name
             ));
+        }
+        // Still under the registry guard: WorkEnded cannot retire this row first.
+        if let Some((key, run)) = &spec.work {
+            self.jobs.ctx().ops.stops.registered(key, run);
         }
         let name = spec.name.clone();
         if watching {
@@ -1585,7 +1612,19 @@ mod tests {
         // A persisted command belongs to the original run, not another run of the same key.
         let mut stale = spec_of(&input).unwrap();
         stale.work = Some(("build".into(), "earlier".into()));
+        // Start accepted the earlier run before it closed. Its row isn't committed yet.
+        let registering = streams.registry.write().await;
+        let count = work_watches(&ctx, "build", "earlier");
+        tokio::pin!(count);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut count)
+                .await
+                .is_err()
+        );
         save(&ctx, &stale).await;
+        drop(registering);
+        assert_eq!(count.await, Some(1));
+        assert_eq!(work_watches(&ctx, "build", "first").await, Some(0));
         streams.resume().await;
         assert!(kept_specs(&ctx).await.is_empty());
         assert!(streams.lock().is_empty());
@@ -1616,8 +1655,15 @@ mod tests {
 
         let mut running = sleeper("running");
         running["key"] = json!("build");
+        let stop = ctx.ops.stops.observe("build", "first");
+        let previous = ctx.ops.stops.observe("build", "earlier");
+        let other = ctx.ops.stops.observe("other", "first");
+        assert_eq!(work_watches(&ctx, "build", "first").await, Some(0));
         streams.start(&running).await.unwrap();
         streams.start(&sleeper("build")).await.unwrap();
+        // Neither the exhausted ci job nor the independent job named build counts.
+        assert_eq!(work_watches(&ctx, "build", "first").await, Some(1));
+        assert_eq!(work_watches(&ctx, "other", "first").await, Some(0));
         streams.stop_for_work("build", "earlier").await.unwrap();
         assert_eq!(listed(&streams), ["build", "ci", "running"]);
         streams.stop_for_work("build", "first").await.unwrap();
@@ -1626,6 +1672,12 @@ mod tests {
         streams.start(&sleeper("running")).await.unwrap();
         streams.stop_for_work("build", "first").await.unwrap();
         assert_eq!(listed(&streams), ["build", "running"]);
+        assert_eq!(work_watches(&ctx, "build", "first").await, Some(0));
+        // Both snapshots were empty, but a registration came and went during Stop.
+        assert!(stop.saw_registration());
+        assert!(!previous.saw_registration());
+        assert!(!other.saw_registration());
+        assert!(!ctx.ops.stops.observe("build", "first").saw_registration());
         agree_and_stop_all(&ctx, &streams).await;
     }
 

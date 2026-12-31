@@ -645,9 +645,14 @@ impl<R: Runtime> Lanes<R> {
         Ok(rec)
     }
 
-    async fn proof_candidates(&self) -> Vec<crate::store::lanes::LaneRow> {
+    async fn proof_candidates(&self) -> Vec<Record> {
+        fn candidate(row: &crate::store::lanes::LaneRow) -> Option<Record> {
+            let rec: Record = serde_json::from_str(&row.record).ok()?;
+            rec.needs_proof_card().then_some(rec)
+        }
+
         let mut queue = self.proof_queue.lock().await;
-        let rows = if let Some(keys) = queue.as_ref() {
+        let records = if let Some(keys) = queue.as_ref() {
             let keys = keys.clone();
             drop(queue);
             if keys.is_empty() {
@@ -656,43 +661,44 @@ impl<R: Runtime> Lanes<R> {
             self.env
                 .store
                 .read(move |r| {
-                    let mut rows = Vec::new();
+                    let mut records = Vec::new();
                     for key in keys {
-                        if let Some(row) = r.lane(&key)? {
-                            rows.push(row);
+                        if let Some(rec) = r.lane(&key)?.as_ref().and_then(candidate) {
+                            records.push(rec);
                         }
                     }
-                    Ok(rows)
+                    Ok(records)
                 })
                 .await
         } else {
-            let rows = self.env.store.read(|r| r.lanes(false)).await;
-            if let Ok(rows) = &rows {
-                *queue = Some(
-                    rows.iter()
-                        .filter_map(|row| {
-                            let rec: Record = serde_json::from_str(&row.record).ok()?;
-                            rec.needs_proof_card().then_some(rec.key)
-                        })
-                        .collect(),
-                );
+            // Even a closed lane can still owe Discord its final edit.
+            let records = self
+                .env
+                .store
+                .read(|r| {
+                    let rows = r.lanes(false)?;
+                    Ok(rows
+                        .into_iter()
+                        .filter_map(|row| candidate(&row))
+                        .collect::<Vec<_>>())
+                })
+                .await;
+            if let Ok(records) = &records {
+                *queue = Some(records.iter().map(|rec| rec.key.clone()).collect());
             }
             drop(queue);
-            rows
+            records
         };
-        rows.unwrap_or_default()
+        records.unwrap_or_else(|error| {
+            crate::log::warn("could not read proof candidates", &[("error", &error)]);
+            Vec::new()
+        })
     }
 
     pub(crate) async fn proof_cards(&self) -> Vec<ProofCard> {
         let mut cards = Vec::new();
         let language = self.cfg().hub.language;
-        for row in self.proof_candidates().await {
-            let Ok(mut rec) = serde_json::from_str::<Record>(&row.record) else {
-                continue;
-            };
-            if !rec.needs_proof_card() {
-                continue;
-            }
+        for mut rec in self.proof_candidates().await {
             let mut unresolved = false;
             if rec
                 .submissions
@@ -980,6 +986,41 @@ mod tests {
         };
         let valid = validate(&input, &config.lanes).unwrap();
         Lanes::<crate::host::headless::Headless>::build(&valid, &config, "run".into())
+    }
+
+    #[tokio::test]
+    async fn a_closed_lane_keeps_its_pending_card_until_the_final_receipt() {
+        let (store, _writer, dir) = crate::store::tests::open_temp("closed-proof");
+        let (lanes, mut rec) = super::super::tests::registration_lane(store, &dir).await;
+        let (_, rev) = lanes.load(&rec.key).await.unwrap();
+        rec.state = State::Closed;
+        rec.closed_ms = Some(now_ms());
+        rec.outcome = Some("completed".into());
+        let mut s = Submission::new(rec.run_id.clone(), "done", true);
+        s.phase = Phase::Ready;
+        s.attempt_room = Some("7".into());
+        rec.submissions.push(s);
+        lanes.save(&rec, Some(rev), None).await.unwrap();
+
+        let cold = lanes.proof_cards().await;
+        assert!(matches!(cold.as_slice(), [card] if card.status == ProofStatus::Finished));
+        let id = &cold[0].id;
+        let mut receipt = ProofReceipt {
+            channel: "7".into(),
+            message: "8".into(),
+            render: ProofRender::Closing,
+            quiet: true,
+        };
+        lanes
+            .proof_posted(&rec.key, id, receipt.clone())
+            .await
+            .unwrap();
+        let warm = lanes.proof_cards().await;
+        assert!(matches!(warm.as_slice(), [card] if card.receipt.as_ref() == Some(&receipt)));
+
+        receipt.render = ProofRender::Result;
+        lanes.proof_posted(&rec.key, id, receipt).await.unwrap();
+        assert!(lanes.proof_cards().await.is_empty());
     }
 
     #[test]

@@ -230,7 +230,7 @@ impl Owner {
 
     /// The event kinds this job may emit.
     pub(crate) fn events(&self) -> &'static [EventKind] {
-        const PR: [EventKind; 9] = [
+        const PR: [EventKind; 10] = [
             COMMON[0],
             COMMON[1],
             EventKind::PrBaseline,
@@ -240,6 +240,7 @@ impl Owner {
             EventKind::PrMerged,
             EventKind::PrClosed,
             EventKind::PrReopened,
+            EventKind::PrReadyForReview,
         ];
         const GITHUB: [EventKind; 11] = [
             COMMON[0],

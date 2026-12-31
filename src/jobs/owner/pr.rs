@@ -25,6 +25,9 @@ pub(crate) const FOLLOW: &str = "follow";
 /// Memory condition of a followed PR linked to a work session (value: a [`Link`] as JSON), apart
 /// from [`FOLLOW`], whose value earlier versions read as the start time.
 pub(crate) const LINK: &str = "link";
+/// Opt-in generation, scoped to one follow: `since:activation`.
+pub(crate) const READY: &str = "notify_ready";
+
 /// The thread of a link that posts in no thread.
 pub(crate) const NO_THREAD: &str = "none";
 const CURSOR: &str = "cursor";
@@ -32,7 +35,7 @@ const ERROR: &str = "error";
 /// Failures in a row of one followed PR.
 const FAILURES: &str = "failures";
 /// State owned by one follow, not by the PR across separate follows.
-pub(crate) const FOLLOW_STATE: [&str; 3] = [CURSOR, ERROR, FAILURES];
+pub(crate) const FOLLOW_STATE: [&str; 4] = [CURSOR, ERROR, FAILURES, READY];
 /// Memory subject caching the authenticated `gh` login.
 const OWN: &str = "_own";
 /// Until when a failed change probe stays off (memory condition of [`OWN`]).
@@ -45,6 +48,27 @@ const FAILED_CHECKS: [&str; 6] = [
     "action_required",
     "startup_failure",
 ];
+
+pub(crate) fn ready_for_follow(ticket: &str, since: &str) -> bool {
+    ticket
+        .split_once(':')
+        .is_some_and(|(start, activation)| start == since && !activation.is_empty())
+}
+
+pub(crate) fn ready_ticket<'a>(
+    job: &super::Job,
+    memory: &'a super::Memory,
+    pr: &str,
+) -> Option<&'a str> {
+    // A reload can keep the follow but switch its job to GitHub discovery.
+    if !matches!(job.work, crate::config::Work::Owner(super::Owner::Pr(_))) {
+        return None;
+    }
+    let since = memory.get(pr, FOLLOW)?;
+    memory
+        .get(pr, READY)
+        .filter(|ticket| ready_for_follow(ticket, since))
+}
 
 /// What the follower remembers of one PR.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,6 +85,31 @@ pub(crate) struct Cursor {
     /// When the pull request was last read in full.
     #[serde(default)]
     pub(crate) read_ms: i64,
+    /// Last full read for this opt-in. Neither an older cursor nor a different
+    /// activation can establish a transition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) readiness: Option<Readiness>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Readiness {
+    ticket: String,
+    draft: Option<bool>,
+}
+
+impl Readiness {
+    fn observed(ticket: &str, state: &str, pull: &Value) -> Self {
+        let open = state == "open" && pull.get("state").and_then(Value::as_str) == Some("open");
+        Self {
+            ticket: ticket.to_string(),
+            draft: pull.get("draft").and_then(Value::as_bool).filter(|_| open),
+        }
+    }
+
+    fn became_ready(&self, previous: Option<&Self>) -> bool {
+        self.draft == Some(false)
+            && previous.is_some_and(|old| old.ticket == self.ticket && old.draft == Some(true))
+    }
 }
 
 /// The work session a followed PR also reports to (WS req. 40).
@@ -99,12 +148,19 @@ pub(crate) fn route(
     let unlinked = event.kind == EventKind::PrBaseline.name()
         && Link::for_follow(original, since).is_none()
         && Link::for_follow(current, since).is_none();
-    if original == current && !unlinked {
+    let relinked = original != current;
+    if relinked {
+        // Keep only the job's own destinations (build appends the thread after them).
+        event.destinations.truncate(destinations);
+    }
+    if event.kind == EventKind::PrReadyForReview.name() {
+        // Ask the lead to notify the owner only if no direct delivery survives.
+        event.urgent = event.destinations.is_empty();
+    }
+    if !relinked && !unlinked {
         return;
     }
-    // No run can claim a read across a relink. Keep the job's own destinations
-    // (build appends the thread after them), and let the lead take the notice.
-    event.destinations.truncate(destinations);
+    // No run can claim a read across a relink.
     event.fields = event.fields.take().and_then(|json| {
         let mut fields: serde_json::Map<String, Value> = serde_json::from_str(&json).ok()?;
         for name in ["lane", "run_id", "thread", "failure_ticket"] {
@@ -504,6 +560,8 @@ pub(super) async fn follow_one(
             .map_or_else(Default::default, |c| std::mem::take(&mut c.checks)),
         print: visit.print.unwrap_or_default().to_string(),
         read_ms: t.now,
+        readiness: ready_ticket(t.job, &t.memory, pr)
+            .map(|ticket| Readiness::observed(ticket, state, &got.pull)),
     };
     let mut emits = Vec::new();
     let feedback = feedback(&got);
@@ -516,6 +574,13 @@ pub(super) async fn follow_one(
     }
     if let Some(c) = &cursor {
         emits.extend(news(pr, c, &who, &feedback));
+        if next
+            .readiness
+            .as_ref()
+            .is_some_and(|r| r.became_ready(c.readiness.as_ref()))
+        {
+            emits.push(ready_notice(pr, repo, number, &got.check_runs));
+        }
         let push = got
             .commits
             .as_deref()
@@ -534,25 +599,7 @@ pub(super) async fn follow_one(
             }
         }
     } else if visit.announce {
-        let title = got
-            .pull
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let mut baseline = Emit::new(EventKind::PrBaseline, Severity::Info, false, pr)
-            .with("pr", pr)
-            .with("title", clean(title))
-            .with("state", state);
-        // The first link may still arrive before commit. Keep the candidate
-        // private: the event body would also go to the job's destinations.
-        if state == "open" && !failed.is_empty() {
-            let summary = format!(
-                "CI already has {} failed check(s) on {pr} at {}. Verify the current head.",
-                failed.len(),
-                clean(head)
-            );
-            baseline.values.push(("ci_summary", summary));
-        }
+        let mut baseline = starting_point(pr, state, &got, failed.len());
         if let Some((link, rec)) = linked_lane(t, pr).await {
             tell_lane(
                 std::slice::from_mut(&mut baseline),
@@ -569,6 +616,43 @@ pub(super) async fn follow_one(
     t.memory.clear(pr, ERROR);
     t.emits.extend(emits);
     Ok(())
+}
+
+fn starting_point(pr: &str, state: &str, got: &Read, failures: usize) -> Emit {
+    let title = got
+        .pull
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mut baseline = Emit::new(EventKind::PrBaseline, Severity::Info, false, pr)
+        .with("pr", pr)
+        .with("title", clean(title))
+        .with("state", state);
+    // The first link may still arrive before commit. Keep the candidate
+    // private: the event body would also go to the job's destinations.
+    if state == "open" && failures != 0 {
+        let summary = format!(
+            "CI already has {failures} failed check(s) on {pr} at {}. Verify the current head.",
+            clean(&got.head)
+        );
+        baseline.values.push(("ci_summary", summary));
+    }
+    baseline
+}
+
+fn ready_notice(pr: &str, repo: &str, number: &str, checks: &[Value]) -> Emit {
+    let ci = if checks
+        .iter()
+        .any(|run| run.get("status").and_then(Value::as_str) == Some("in_progress"))
+    {
+        " Checks are still running."
+    } else {
+        ""
+    };
+    Emit::new(EventKind::PrReadyForReview, Severity::Attention, true, pr)
+        .with("pr", pr)
+        .with("ci", ci)
+        .with("url", format!("https://github.com/{repo}/pull/{number}"))
 }
 
 /// Feedback by others that the cursor has not seen.
@@ -693,7 +777,12 @@ pub(super) async fn follow_all(
         let print = prints.get(&pr);
         // A pull request whose last read failed is read again whatever the probe says.
         if t.memory.get(&pr, FAILURES).is_none()
-            && cursor_of(t, &pr).is_some_and(|c| pr_probe::unchanged(&c, print, t.now))
+            && cursor_of(t, &pr).is_some_and(|c| {
+                pr_probe::unchanged(&c, print, t.now)
+                    && (!announce
+                        || ready_ticket(t.job, &t.memory, &pr)
+                            == c.readiness.as_ref().map(|r| r.ticket.as_str()))
+            })
         {
             continue;
         }
@@ -822,6 +911,30 @@ pub(super) async fn tick(t: &mut Tick<'_>, p: &Pr) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readiness_needs_two_known_open_observations_in_the_same_subscription() {
+        let observed =
+            |ticket: &str, pull: Value| Readiness::observed(ticket, state_of(&pull), &pull);
+        let draft = observed("1:2", serde_json::json!({"state": "open", "draft": true}));
+        let ready = observed("1:2", serde_json::json!({"state": "open", "draft": false}));
+        assert!(ready.became_ready(Some(&draft)));
+        assert!(!ready.became_ready(None));
+        assert!(!ready.became_ready(Some(&ready)));
+        assert!(!draft.became_ready(Some(&ready)));
+        assert!(!ready.became_ready(Some(&observed(
+            "1:3",
+            serde_json::json!({"state": "open", "draft": true})
+        ))));
+        for pull in [
+            serde_json::json!({"state": "closed", "draft": false}),
+            serde_json::json!({"state": "open", "merged": true, "draft": false}),
+            serde_json::json!({"draft": false}),
+            serde_json::json!({"state": "open", "draft": "false"}),
+        ] {
+            assert!(!observed("1:2", pull).became_ready(Some(&draft)));
+        }
+    }
 
     #[test]
     fn status_upgrade_does_not_replay_or_hide_the_next_post() {

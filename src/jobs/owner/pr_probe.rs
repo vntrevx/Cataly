@@ -15,7 +15,7 @@ use std::fmt::Write as _;
 
 use serde_json::Value;
 
-use super::pr::{Cursor, Gh};
+use super::pr::{Cursor, Gh, ready_ticket};
 
 /// An unchanged pull request is still read in full this often.
 pub(super) const BACKSTOP_MS: i64 = 30 * 60_000;
@@ -54,12 +54,13 @@ fn parts(pr: &str) -> Option<(&str, &str, i32)> {
 }
 
 /// The query for `prs`, one alias (`p0`, `p1`, ...) each, in order.
-fn query(prs: &[(&str, &str, i32)]) -> String {
+fn query(prs: &[((&str, &str, i32), bool)]) -> String {
     let mut text = String::from("query{");
-    for (i, (owner, name, number)) in prs.iter().enumerate() {
+    for (i, ((owner, name, number), ready)) in prs.iter().enumerate() {
+        let draft = if *ready { "isDraft " } else { "" };
         let _ = write!(
             text,
-            "p{i}:repository(owner:\"{owner}\",name:\"{name}\"){{pullRequest(number:{number}){{...F}}}}"
+            "p{i}:repository(owner:\"{owner}\",name:\"{name}\"){{pullRequest(number:{number}){{{draft}...F}}}}"
         );
     }
     let _ = write!(text, "}} fragment F on PullRequest{{{FIELDS}}}");
@@ -88,7 +89,10 @@ pub(super) async fn read(
         .collect();
     let mut prints = HashMap::with_capacity(asked.len());
     for chunk in asked.chunks(CHUNK) {
-        let refs: Vec<(&str, &str, i32)> = chunk.iter().map(|(_, p)| *p).collect();
+        let refs: Vec<_> = chunk
+            .iter()
+            .map(|(pr, p)| (*p, ready_ticket(gh.t.job, &gh.t.memory, pr).is_some()))
+            .collect();
         let field = format!("query={}", query(&refs));
         // The endpoint goes last, as in every other `gh api` call.
         let mut answer = gh.json(&["api", "-f", &field, "graphql"]).await?;
@@ -147,6 +151,11 @@ mod tests {
             print(&pull(false, &checks("FAILURE", false))).unwrap(),
             quiet
         );
+        let mut draft = pull(false, &checks("SUCCESS", false));
+        draft["isDraft"] = json!(true);
+        let before = print(&draft).unwrap();
+        draft["isDraft"] = json!(false);
+        assert_ne!(before, print(&draft).unwrap());
         // A pull request without checks has a print too, and another one.
         assert_ne!(print(&pull(false, &Value::Null)).unwrap(), quiet);
         // More than a page of reviews or checks, or no answer: never called unchanged.
@@ -208,10 +217,12 @@ mod tests {
         ] {
             assert_eq!(parts(odd), None, "{odd}");
         }
-        let q = query(&[("me", "tool", 12), ("o", "r.x", 3)]);
+        let q = query(&[(("me", "tool", 12), false), (("o", "r.x", 3), true)]);
         assert!(
             q.contains(r#"p0:repository(owner:"me",name:"tool"){pullRequest(number:12){...F}}"#)
         );
-        assert!(q.contains(r#"p1:repository(owner:"o",name:"r.x"){pullRequest(number:3){...F}}"#));
+        assert!(q.contains(
+            r#"p1:repository(owner:"o",name:"r.x"){pullRequest(number:3){isDraft ...F}}"#
+        ));
     }
 }

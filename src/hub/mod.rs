@@ -62,6 +62,7 @@ use crate::sys::paths::Paths;
 use crate::sys::stall::{self, Heartbeat};
 use crate::sys::{host, now_ms};
 use dispatch::Dedupe;
+pub(crate) use streams::work_watches;
 use supervisor::Supervisor;
 
 /// The main loop must advance within this time (OJ req. 47).

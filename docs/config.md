@@ -1838,6 +1838,11 @@ with every limit, cut at the end to fit one message), 🔄 refresh (once a minut
 (silences new alerts for `mute`; while muted it turns green and unmutes; the panel keeps
 updating), 📡 watched channels, and Models.
 
+The **Stop** button on a work list or proof card replies privately. It names PR tracking
+registrations kept for that work key, not unrelated follows. Command watches belong to
+one run: the reply distinguishes pending cleanup from a removed registration. Neither
+is proof that an external command exited. An old button cannot stop a reopened run.
+
 **Models** opens a private list of the running sessions, including Cataly. Select a session to see its current
 model and suggestions from the hub configuration and that session's OMP host. You can also enter
 an exact `provider/id` with an optional thinking level such as `:high` or `:auto`. Cataly verifies
@@ -2367,6 +2372,15 @@ The lead's `pr.list` reads those same follows and their work keys, not all PRs o
 matching clues, not permission to act: one message can start independent assignments,
 and a PR can outlive the work session that followed it.
 
+Ask to be notified when a particular draft is ready for review. The lead sets
+`notify_ready: true` on `pr.follow`; `pr.list` shows it when enabled. It's off by default,
+including for existing follows, and doesn't apply to PRs discovered by a `github` job.
+Only a confirmed change from draft to ready on an open PR counts. The first observation
+after enabling it is silent. A return to draft allows another notification. This neither
+approves a review nor says CI passed or the PR can merge. Set `notify_ready: false` to
+stop just these notices. Changing this setting without a work key keeps the existing link;
+omitting the setting keeps its value.
+
 Cataly can follow a PR for a work session, with that session's key and optionally a thread
 (`discord:<thread>`, or `none`; by default the session's own thread, else the room it started
 from, as its alerts). While the session is open, the PR's urgent events (all but `pr.baseline`)
@@ -2375,7 +2389,9 @@ again replaces the session and thread and keeps the start; unfollowing ends both
 
 New feedback and failed checks go to the linked work session instead of the lead when
 that run can take them. Otherwise the lead gets them. Merge and close still go to the
-lead. This doesn't change the job's destinations; `thread = "none"` turns off the
+lead. A ready notice goes to the job's destinations and linked thread, or to the lead
+if neither is set. It never starts a review in the work session.
+This doesn't change the job's destinations; `thread = "none"` turns off the
 thread post, not delivery to the work session.
 
 If the first read of a linked open PR finds failed checks, the work session or the lead
@@ -2394,7 +2410,8 @@ one call fails every open PR is read in full on each tick, as before, for the ne
 Events: `pr.baseline` (`pr`, `title`, `state`), `pr.feedback` (`pr`, `author`, `what`, `excerpt`,
 `url`), `pr.check_failed` (`pr`, `check`, `conclusion`, `head`), `pr.pushed` (`pr`, `authors`,
 `count`, `old`, `new`, `rewritten`), `pr.merged` (`pr`, `commit`), `pr.closed` (`pr`),
-`pr.reopened` (`pr`).
+`pr.reopened` (`pr`), and, only on explicit opt-in, `pr.ready_for_review` (`pr`, `ci`, `url`).
+`ci` mentions running checks only when observed on the current head.
 
 #### `quota`: provider usage alerts
 

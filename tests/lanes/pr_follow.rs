@@ -65,17 +65,26 @@ fn head(number: u8) -> String {
     number.to_string().repeat(40)
 }
 
+fn pull_info(hub: &TestHub, number: u8, draft: Option<bool>) {
+    let mut info = json!({ "number": number, "state": "open", "merged": false,
+                           "title": format!("Change {number}"),
+                           "head": { "sha": head(number) } });
+    if let Some(draft) = draft {
+        info["draft"] = json!(draft);
+    }
+    hub.fixture(
+        "gh",
+        &format!("repos_o_r_pulls_{number}.json"),
+        Some(&info.to_string()),
+    );
+}
+
 fn pull(hub: &TestHub, number: u8, bodies: &[&str], checks: &Value) {
     let fixture = |file: &str, value: Value| {
         hub.fixture("gh", &format!("{file}.json"), Some(&value.to_string()));
     };
     let sha = head(number);
-    fixture(
-        &format!("repos_o_r_pulls_{number}"),
-        json!({ "number": number, "state": "open", "merged": false,
-                "title": format!("Change {number}"),
-                "head": { "sha": sha } }),
-    );
+    pull_info(hub, number, None);
     for list in ["comments", "reviews", "commits"] {
         fixture(&format!("repos_o_r_pulls_{number}_{list}"), json!([]));
     }
@@ -187,6 +196,91 @@ fn said_in(fake: &FakeDiscord, room: &str, words: &str) -> usize {
         .iter()
         .filter(|m| m["content"].as_str().unwrap_or_default().contains(words))
         .count()
+}
+
+#[test]
+fn a_follow_reports_ready_once_for_a_draft_transition_on_the_same_head() {
+    let (_fake, mut hub, _) = discord_lane_hub();
+    let job = PrJob::new(&hub);
+    let mut lead = Lead::new(&hub);
+    lead.pr("pr.follow", &json!({ "notify_ready": true }))
+        .unwrap();
+    let listed = hub.call("pr.list", json!({})).unwrap();
+    assert_eq!(listed["prs"][0]["notify_ready"], true);
+
+    let observe = |draft: Option<bool>| {
+        pull_info(&hub, 1, draft);
+        let probe = json!({"data": {"p0": {"pullRequest": {
+            "state": "OPEN", "isDraft": draft,
+            "reviews": {"pageInfo": {"hasNextPage": false}},
+            "reviewThreads": {"pageInfo": {"hasNextPage": false}},
+            "commits": {"nodes": [{"commit": {"statusCheckRollup": null}}]}
+        }}}});
+        hub.fixture("gh", "graphql.json", Some(&probe.to_string()));
+        job.tick(&hub);
+    };
+    // Already ready at baseline, then a draft interrupted by an unknown flag: neither counts.
+    for draft in [Some(false), Some(true), None, Some(false), Some(true)] {
+        observe(draft);
+    }
+    assert_eq!(events_of(&hub, "pr.ready_for_review"), Vec::<Value>::new());
+    check_runs(&hub, &json!([{ "status": "in_progress" }]));
+    observe(Some(false));
+    let ready = events_of(&hub, "pr.ready_for_review");
+    assert_eq!(ready.len(), 1, "{ready:?}");
+    assert_eq!(ready[0]["subject"], "o/r#1");
+    assert_eq!(
+        ready[0]["text"],
+        "o/r#1 is ready for review. Checks are still running. https://github.com/o/r/pull/1"
+    );
+    let calls = || std::fs::read_to_string(hub.root.join("bin/gh-data/calls.log")).unwrap();
+    let count = calls().lines().count();
+    job.tick(&hub);
+    assert_eq!(calls().lines().count(), count + 1, "only the change probe");
+    assert_eq!(events_of(&hub, "pr.ready_for_review").len(), 1);
+    check_runs(&hub, &json!([]));
+    for draft in [true, false] {
+        observe(Some(draft));
+    }
+    let ready = events_of(&hub, "pr.ready_for_review");
+    assert_eq!(ready.len(), 2);
+    assert!(
+        ready
+            .iter()
+            .any(|e| e["text"] == "o/r#1 is ready for review. https://github.com/o/r/pull/1")
+    );
+
+    let db = recovery::db(&hub);
+    hub.until(WAIT, || {
+        db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM event_deliveries d JOIN events e ON e.id = d.event_id \
+             WHERE e.kind = 'pr.ready_for_review' AND d.destination = 'room' AND d.state = 'sent')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+        .then_some(())
+    });
+    // Notification only: no `gh pr review`, write method or GraphQL mutation.
+    let calls = calls();
+    assert!(calls.contains("isDraft"));
+    let write_flags = [
+        "-X",
+        "--method",
+        "-f",
+        "-F",
+        "--field",
+        "--raw-field",
+        "--input",
+    ];
+    for call in calls.lines() {
+        let read = call.starts_with("api ")
+            && !call
+                .split_whitespace()
+                .any(|arg| write_flags.contains(&arg));
+        assert!(read || call.starts_with("api -f query=query"), "{call}");
+    }
+    hub.stop();
 }
 
 /// Followed for an open work session, new feedback reaches its thread as well as the job's room;
@@ -301,17 +395,23 @@ fn without_a_pr_job_a_follow_survives_reload_and_restart_and_reports_ci_to_its_l
     hub.env.push(("PATH".into(), path.into()));
     hub.fixture("gh", "user.json", Some(r#"{"login":"me"}"#));
     comments(&hub, &[]);
+    pull_info(&hub, 1, Some(true));
     start(&mut hub);
     open(&hub, "pr-work", &json!({ "cwd": work }));
     let file = record(&hub, "pr-work")["session_file"].clone();
     let mut lead = Lead::new(&hub);
-    lead.pr("pr.follow", &json!({ "key": "pr-work" })).unwrap();
+    lead.pr(
+        "pr.follow",
+        &json!({ "key": "pr-work", "notify_ready": true }),
+    )
+    .unwrap();
     let listed = hub.until(WAIT, || {
         let list = hub.call("pr.list", json!({})).unwrap();
         (list["prs"][0]["state"] == "open").then_some(list)
     });
     assert_eq!(listed["prs"][0]["pr"], "o/r#1");
     assert_eq!(listed["prs"][0]["lane"], "pr-work");
+    assert_eq!(listed["prs"][0]["notify_ready"], true);
     let text = lead.pr("pr.list", &json!({})).unwrap();
     assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), listed);
     assert_eq!(events_of(&hub, "pr.baseline").len(), 1);
@@ -335,6 +435,7 @@ fn without_a_pr_job_a_follow_survives_reload_and_restart_and_reports_ci_to_its_l
         &hub,
         &json!([{ "id": 1, "name": "Build", "conclusion": "failure" }]),
     );
+    pull_info(&hub, 1, Some(false));
     // A notice that beats session recovery belongs to the lead. Release GitHub's
     // response when the original run can take it, regardless of startup speed.
     let gate = status_gate(&hub, 1);
@@ -350,6 +451,9 @@ fn without_a_pr_job_a_follow_survives_reload_and_restart_and_reports_ci_to_its_l
     let text = lead.pr("pr.list", &json!({})).unwrap();
     assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), listed);
     assert_eq!(events_of(&hub, "pr.check_failed").len(), 1);
+    assert_eq!(events_of(&hub, "pr.ready_for_review").len(), 1);
+    lead_received(&hub, "pr.ready_for_review");
+    assert!(!holds(&file, "ready for review"));
     assert_eq!(events_of(&hub, "pr.baseline").len(), 1);
     assert_eq!(hub.json(&["pr", "list", "--json"]), listed);
     lead.pr("pr.unfollow", &json!({})).unwrap();
@@ -474,6 +578,48 @@ fn during_status(hub: &TestHub, job: &PrJob, number: u8, action: impl FnOnce()) 
         let _writer = pending_status(hub, &gate);
         action();
     });
+}
+
+#[test]
+fn a_ready_transition_belongs_only_to_the_opt_in_that_observed_it() {
+    let (_fake, mut hub, _) = discord_lane_hub();
+    let job = PrJob::new(&hub);
+    let mut lead = Lead::new(&hub);
+    let on = json!({ "notify_ready": true });
+    let off = json!({ "notify_ready": false });
+    lead.pr("pr.follow", &json!({})).unwrap();
+    for draft in [true, false] {
+        pull_info(&hub, 1, Some(draft));
+        job.tick(&hub);
+    }
+    assert_eq!(events_of(&hub, "pr.ready_for_review"), Vec::<Value>::new());
+
+    // The read has seen ready, but the owner cancels and replaces the opt-in before commit.
+    lead.pr("pr.follow", &on).unwrap();
+    pull_info(&hub, 1, Some(true));
+    job.tick(&hub);
+    pull_info(&hub, 1, Some(false));
+    during_status(&hub, &job, 1, || {
+        lead.pr("pr.follow", &off).unwrap();
+        let listed = hub.call("pr.list", json!({})).unwrap();
+        assert!(listed["prs"][0].get("notify_ready").is_none(), "{listed}");
+        lead.pr("pr.follow", &on).unwrap();
+    });
+    job.tick(&hub);
+    assert_eq!(events_of(&hub, "pr.ready_for_review"), Vec::<Value>::new());
+
+    pull_info(&hub, 1, Some(true));
+    job.tick(&hub);
+    pull_info(&hub, 1, Some(false));
+    during_status(&hub, &job, 1, || {
+        lead.pr("pr.unfollow", &json!({})).unwrap();
+    });
+    lead.pr("pr.follow", &json!({})).unwrap();
+    job.tick(&hub);
+    let listed = hub.call("pr.list", json!({})).unwrap();
+    assert!(listed["prs"][0].get("notify_ready").is_none(), "{listed}");
+    assert_eq!(events_of(&hub, "pr.ready_for_review"), Vec::<Value>::new());
+    hub.stop();
 }
 
 #[test]

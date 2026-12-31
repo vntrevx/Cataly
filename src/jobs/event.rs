@@ -207,6 +207,12 @@ event_kinds! {
         "{pr} reopened",
     ),
     (
+        PrReadyForReview,
+        "pr.ready_for_review",
+        &["pr", "ci", "url"],
+        "{pr} is ready for review.{ci} {url}",
+    ),
+    (
         QuotaLevel,
         "quota.level",
         &[

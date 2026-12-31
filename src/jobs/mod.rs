@@ -102,6 +102,8 @@ pub(crate) enum Command {
 pub(crate) struct Ctx {
     pub(crate) store: Store,
     pub(crate) stream: Stream,
+    /// Shared by command registration and the private Stop receipt's snapshots.
+    pub(crate) stream_registry: Arc<tokio::sync::RwLock<()>>,
     pub(crate) config: watch::Receiver<Arc<Config>>,
     /// Applies a reloaded config (`config.reload`, SIGHUP, the ops panel's channel picker).
     config_tx: watch::Sender<Arc<Config>>,
@@ -185,6 +187,7 @@ impl Ctx {
         let (commands_tx, commands) = mpsc::channel(64);
         Arc::new(Self {
             stream: Stream::new(store.clone(), Arc::clone(&route_wake)),
+            stream_registry: Arc::default(),
             store,
             config: config_tx.subscribe(),
             config_tx,
@@ -737,13 +740,15 @@ impl Jobs {
 
     /// Follows a PR (WS req. 40), linked to the open work session `lane` when given, which then
     /// hears its events in `thread` (`discord:<thread>`, or `none` for no thread; by default the
-    /// session's own). Following again keeps the original start and replaces the link.
+    /// session's own). Following again keeps the start. Changing only the ready notification
+    /// keeps the link; an ordinary follow replaces it.
     pub(crate) async fn pr_follow(
         &self,
         reference: &str,
         job: Option<&str>,
         lane: Option<&str>,
         thread: Option<&str>,
+        notify_ready: Option<bool>,
     ) -> Result<String, JobsError> {
         let pr = owner::pr::parse_ref(reference).ok_or_else(|| {
             JobsError::Refused(format!(
@@ -752,7 +757,10 @@ impl Jobs {
         })?;
         let job = self.pr_job(job, &pr).await?;
         let (lane, thread) = self.pr_lane(lane, thread).await?;
-        self.ctx.store.follow_pr(&job, &pr, lane, thread).await?;
+        self.ctx
+            .store
+            .follow_pr(&job, &pr, lane, thread, notify_ready)
+            .await?;
         self.refresh_pr(&job).await?;
         Ok(pr)
     }
@@ -808,12 +816,13 @@ impl Jobs {
     pub(crate) async fn pr_list(&self) -> Result<Vec<crate::proto::PrView>, JobsError> {
         let config = self.ctx.config();
         let mut out = Vec::new();
-        let names = config
+        let jobs = config
             .jobs
             .values()
             .filter(|j| matches!(j.work, Work::Owner(Owner::Pr(_) | Owner::Github(_))))
-            .map(|j| j.name.as_str());
-        for name in names.chain([DEFAULT_PR]) {
+            .map(Arc::as_ref);
+        for job in jobs.chain([&crate::config::owner::default_pr()]) {
+            let name = job.name.as_str();
             let key = name.to_string();
             let rows = self.ctx.store.read(move |r| r.memory(&key, false)).await?;
             let memory = Memory::new(name, false, rows);
@@ -831,6 +840,7 @@ impl Jobs {
                     error: memory.get(&pr, "error").map(str::to_string),
                     lane: link.as_ref().map(|l| l.lane.clone()),
                     thread: link.and_then(|l| l.thread),
+                    notify_ready: owner::pr::ready_ticket(job, &memory, &pr).is_some(),
                 });
             }
         }
@@ -1171,7 +1181,7 @@ pub(crate) mod tests {
         let (ctx, _stop, _dir) = ctx_with(github, "jobs-pr-choice");
         let jobs = jobs_of(&ctx);
         for name in ["pr", DEFAULT_PR, "missing"] {
-            let err = jobs.pr_follow("o/r#1", Some(name), None, None).await;
+            let err = jobs.pr_follow("o/r#1", Some(name), None, None, None).await;
             assert!(
                 err.unwrap_err()
                     .to_string()
@@ -1179,15 +1189,21 @@ pub(crate) mod tests {
             );
         }
         assert!(jobs.pr_list().await.unwrap().is_empty());
-        jobs.pr_follow("o/r#1", None, None, None).await.unwrap();
+        jobs.pr_follow("o/r#1", None, None, None, None)
+            .await
+            .unwrap();
         let first = jobs.pr_list().await.unwrap();
         assert_eq!(first[0].job, DEFAULT_PR);
 
         let one = "[jobs.watch]\nkind = 'pr'\nenabled = false\n";
         ctx.config_tx
             .send_replace(config::parse(one).unwrap().applied());
-        jobs.pr_follow("O/R#1", None, None, None).await.unwrap();
-        jobs.pr_follow("o/r#2", None, None, None).await.unwrap();
+        jobs.pr_follow("O/R#1", None, None, None, None)
+            .await
+            .unwrap();
+        jobs.pr_follow("o/r#2", None, None, None, None)
+            .await
+            .unwrap();
         let listed = jobs.pr_list().await.unwrap();
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0].job, "watch");
@@ -1201,9 +1217,9 @@ pub(crate) mod tests {
         let two = format!("{one}[jobs.second]\nkind = 'pr'\n");
         ctx.config_tx
             .send_replace(config::parse(&two).unwrap().applied());
-        let err = jobs.pr_follow("o/r#3", None, None, None).await;
+        let err = jobs.pr_follow("o/r#3", None, None, None, None).await;
         assert!(err.unwrap_err().to_string().contains("several pr jobs"));
-        jobs.pr_follow("o/r#3", Some("second"), None, None)
+        jobs.pr_follow("o/r#3", Some("second"), None, None, None)
             .await
             .unwrap();
         let listed = jobs.pr_list().await.unwrap();
@@ -1226,7 +1242,7 @@ pub(crate) mod tests {
             ),
             (Some("w-1"), None, "no open work session 'w-1'"),
         ] {
-            match jobs.pr_follow("o/r#1", None, lane, thread).await {
+            match jobs.pr_follow("o/r#1", None, lane, thread, None).await {
                 Err(JobsError::Refused(said)) => assert!(said.contains(why), "{said}"),
                 other => panic!("{lane:?} {thread:?}: {other:?}"),
             }
@@ -1240,7 +1256,7 @@ pub(crate) mod tests {
         jobs.write_memory("prs", "o/r#1", [(owner::pr::FOLLOW, Some("1000".into()))])
             .await
             .unwrap();
-        let pr = jobs.pr_follow("https://github.com/O/R/pull/1", None, None, Some(" "));
+        let pr = jobs.pr_follow("https://github.com/O/R/pull/1", None, None, Some(" "), None);
         assert_eq!(pr.await.unwrap(), "o/r#1");
         let kept = (
             "o/r#1".to_string(),
@@ -1248,15 +1264,23 @@ pub(crate) mod tests {
             "1000".to_string(),
         );
         assert_eq!(rows().await.unwrap(), [kept]);
-        // A link an earlier version left behind after its unfollow belongs to another follow.
+        // A link or preference left behind after an unfollow belongs to another follow.
         for (since, lane) in [("999", None), ("1000", Some("w-1"))] {
             let link = format!(r#"{{"lane":"w-1","since":"{since}"}}"#);
-            jobs.write_memory("prs", "o/r#1", [(owner::pr::LINK, Some(link))])
-                .await
-                .unwrap();
+            jobs.write_memory(
+                "prs",
+                "o/r#1",
+                [
+                    (owner::pr::LINK, Some(link)),
+                    (owner::pr::READY, Some(format!("{since}:123"))),
+                ],
+            )
+            .await
+            .unwrap();
             let listed = jobs.pr_list().await.unwrap();
             assert_eq!(listed.len(), 1);
             assert_eq!(listed[0].lane.as_deref(), lane, "since {since}");
+            assert_eq!(listed[0].notify_ready, since == "1000");
         }
 
         let merged = owner::pr::Cursor {
@@ -1267,10 +1291,13 @@ pub(crate) mod tests {
         jobs.write_memory("prs", "o/r#1", [("cursor", Some(cursor.clone()))])
             .await
             .unwrap();
-        jobs.pr_follow("o/r#1", None, None, None).await.unwrap();
+        jobs.pr_follow("o/r#1", None, None, None, None)
+            .await
+            .unwrap();
         let listed = jobs.pr_list().await.unwrap();
         assert_eq!(listed[0].lane, None);
         assert_eq!(listed[0].since_ms, 1000);
+        assert!(listed[0].notify_ready);
         assert_eq!(listed[0].state, "merged");
 
         // A pre-fix tick could restore its cursor after the follow was removed.
@@ -1278,8 +1305,44 @@ pub(crate) mod tests {
         jobs.write_memory("prs", "o/r#1", [("cursor", Some(cursor))])
             .await
             .unwrap();
-        jobs.pr_follow("o/r#1", None, None, None).await.unwrap();
-        assert_eq!(jobs.pr_list().await.unwrap()[0].state, "not read yet");
+        jobs.pr_follow("o/r#1", None, None, None, None)
+            .await
+            .unwrap();
+        let listed = jobs.pr_list().await.unwrap();
+        assert_eq!(listed[0].state, "not read yet");
+        assert!(!listed[0].notify_ready);
+    }
+
+    #[tokio::test]
+    async fn toggling_ready_notifications_keeps_the_follow_and_its_link() {
+        let config = "[jobs.prs]\nkind = 'pr'\nenabled = false\n";
+        let (ctx, _stop, _dir) = ctx_with(config, "jobs-pr-ready");
+        let jobs = jobs_of(&ctx);
+        ctx.store
+            .follow_pr(
+                "prs",
+                "o/r#1",
+                Some("w-1".into()),
+                Some("none".into()),
+                None,
+            )
+            .await
+            .unwrap();
+        let first = jobs.pr_list().await.unwrap();
+        assert!(!first[0].notify_ready);
+        for enabled in [true, true, false, false] {
+            jobs.pr_follow("o/r#1", None, None, None, Some(enabled))
+                .await
+                .unwrap();
+            let listed = jobs.pr_list().await.unwrap();
+            let pr = &listed[0];
+            assert_eq!(pr.since_ms, first[0].since_ms);
+            assert_eq!(pr.lane.as_deref(), Some("w-1"));
+            assert_eq!(pr.thread.as_deref(), Some("none"));
+            let wire = serde_json::to_value(pr).unwrap();
+            let expected = enabled.then_some(serde_json::Value::Bool(true));
+            assert_eq!(wire.get("notify_ready"), expected.as_ref());
+        }
     }
 
     /// The Discord token is masked once read, and the earlier one stays masked after it changes.
