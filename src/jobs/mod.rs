@@ -102,6 +102,8 @@ pub(crate) enum Command {
 pub(crate) struct Ctx {
     pub(crate) store: Store,
     pub(crate) stream: Stream,
+    /// Shared by command registration and the private Stop receipt's snapshots.
+    pub(crate) stream_registry: Arc<tokio::sync::RwLock<()>>,
     pub(crate) config: watch::Receiver<Arc<Config>>,
     /// Applies a reloaded config (`config.reload`, SIGHUP, the ops panel's channel picker).
     config_tx: watch::Sender<Arc<Config>>,
@@ -185,6 +187,7 @@ impl Ctx {
         let (commands_tx, commands) = mpsc::channel(64);
         Arc::new(Self {
             stream: Stream::new(store.clone(), Arc::clone(&route_wake)),
+            stream_registry: Arc::default(),
             store,
             config: config_tx.subscribe(),
             config_tx,

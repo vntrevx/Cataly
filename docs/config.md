@@ -1723,6 +1723,11 @@ with every limit, cut at the end to fit one message), 🔄 refresh (once a minut
 (silences new alerts for `mute`; while muted it turns green and unmutes; the panel keeps
 updating), 📡 watched channels, and Models.
 
+The **Stop** button on a work list or proof card replies privately. It names PR tracking
+registrations kept for that work key, not unrelated follows. Command watches belong to
+one run: the reply distinguishes pending cleanup from a removed registration. Neither
+is proof that an external command exited. An old button cannot stop a reopened run.
+
 **Models** opens a private list of the running sessions, including Cataly. Select a session to see its current
 model and suggestions from the hub configuration and that session's OMP host. You can also enter
 an exact `provider/id` with an optional thinking level such as `:high` or `:auto`. Cataly verifies

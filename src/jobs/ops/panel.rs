@@ -58,6 +58,8 @@ type VoiceFn = Arc<dyn Fn() -> BoxFut<'static, Option<voice::Voice>> + Send + Sy
 pub(crate) struct Ops {
     /// Routine events have no alert or recent line, but still take a slot for FIFO eviction.
     inbox: Mutex<VecDeque<Option<Recent>>>,
+    /// Only while a private Stop receipt is being prepared.
+    pub(crate) stops: super::work::Stops,
     pub(super) wake: Notify,
     voice: OnceLock<VoiceFn>,
     /// The owner asked for a refresh.
