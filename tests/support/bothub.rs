@@ -21,6 +21,8 @@ struct Job {
     words: String,
     /// How it goes, when not answered at once.
     goes: Option<Value>,
+    /// How often Cataly has looked at it.
+    looks: usize,
 }
 
 #[derive(Default)]
@@ -95,11 +97,23 @@ impl FakeBothub {
         s.script.entry(words.into()).or_default().push_back(job);
     }
 
-    /// The jobs with `words` that did not end are answered now.
-    pub fn finish(&self, words: &str) {
+    /// The jobs with `words` go like this from now on.
+    pub fn now(&self, words: &str, job: Option<&Value>) {
         let mut s = self.state.lock().unwrap();
         let jobs = s.jobs.iter_mut().filter(|j| j.words == words);
-        jobs.for_each(|j| j.goes = None);
+        jobs.for_each(|j| j.goes = job.cloned());
+    }
+
+    /// The jobs with `words` that did not end are answered now.
+    pub fn finish(&self, words: &str) {
+        self.now(words, None);
+    }
+
+    /// How often Cataly has looked at the jobs with `words`.
+    pub fn looks(&self, words: &str) -> usize {
+        let s = self.state.lock().unwrap();
+        let jobs = s.jobs.iter().filter(|j| j.words == words);
+        jobs.map(|j| j.looks).sum()
     }
 
     /// The next request whose last line is `words` is refused with `code`.
@@ -191,7 +205,8 @@ fn respond(s: &mut State, call: &str, body: &Value) -> Response<Full<Bytes>> {
         "peer/hub_delegate" => delegate(s, body),
         "peer/hub_result" => {
             let id = body["id"].as_str().unwrap();
-            let job = &s.jobs[id.parse::<usize>().unwrap()];
+            let job = &mut s.jobs[id.parse::<usize>().unwrap()];
+            job.looks += 1;
             let mut now = job.goes.clone().unwrap_or_else(
                 || json!({ "state": "completed", "output": format!("답: {}", job.words) }),
             );
@@ -215,6 +230,7 @@ fn delegate(s: &mut State, body: &Value) -> Response<Full<Bytes>> {
             key: body["key"].clone(),
             words: words.into(),
             goes,
+            looks: 0,
         });
         s.jobs.len() - 1
     });

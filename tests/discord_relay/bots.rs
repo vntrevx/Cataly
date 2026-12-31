@@ -401,11 +401,21 @@ fn only_a_bot_that_cannot_go_on_calls_the_owner() {
 #[test]
 fn a_waiting_request_says_why_once() {
     let mut bots = Bots::start();
-    // Nothing tells whether the bot's app is there, so its silence is told after a while.
-    bots.bothub
-        .goes("SLOW", json!({ "state": "running", "sent_at": 1_000_000 }));
+    // Nothing tells whether the bot's app is there, so its silence is told after ten minutes.
+    let sent = |minutes_ago: u64| {
+        let since_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        json!({ "state": "running", "sent_at": since_epoch.as_secs() - minutes_ago * 60 })
+    };
+    bots.bothub.goes("SLOW", sent(9));
     let slow = bots.open("slow", "dots", "SLOW");
     let late = "10분 넘게 오지 않았습니다";
+    // The second look comes after all that the first one led to.
+    bots.hub
+        .until(WAIT, || (bots.bothub.looks("SLOW") > 1).then_some(()));
+    assert_eq!(bots.count(&slow, late), 0);
+    bots.bothub.now("SLOW", Some(&sent(11)));
     bots.said(&slow, late);
     bots.bothub.finish("SLOW");
     assert!(spoke(&bots.said(&slow, "답: SLOW"), "Dots"));
