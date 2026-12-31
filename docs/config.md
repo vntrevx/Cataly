@@ -1263,7 +1263,7 @@ for incoming message intake. When enabled, `to`, `from` and `call_hours` are req
 | `speech_model` | `"gpt-live-1.1"` | The speech model. |
 | `voice` | `"marin"` | The voice. |
 | `answer_model` | `"gpt-6-luna"` | The Responses model that reads your answer from the conversation. |
-| `name` | by `[hub]` language | How Cataly addresses you on the phone (1 to 40 characters, one line). |
+| `name` | none | Name or title to use when Cataly calls you (1 to 40 characters, one line). If omitted, Cataly greets you without a name or title. |
 | `language` | `[hub]` language | `"ko"` or `"en"`. |
 | `cloudflared` | `"cloudflared"` | Program name or path. Twilio only. |
 | `twilio_file` | `secrets/twilio` | Absolute path. Lines `account_sid=AC…` and `auth_token=…` (or `account_sid`, `api_key=SK…` and `api_secret=…`). |
@@ -1609,20 +1609,20 @@ in the store is lost. Install the current version again to get the hub and the c
 Default notice, in `[hub] language` (`ko`, then `en`):
 
 ```text
-새로운 버전이 나왔습니다, 주인님! "업데이트해"라고 말씀해 주시면 바로 설치하겠습니다.
+새로운 버전이 나왔습니다! "업데이트해"라고 말씀해 주시면 바로 설치하겠습니다.
 {current} -> {latest} {url}
 
-A new version is out, Master. Say "update" and I will install it.
+A new version is out. Say "update" and I will install it.
 {current} -> {latest} {url}
 ```
 
 With `auto = true`:
 
 ```text
-새로운 버전이 나와 바로 설치합니다, 주인님. 바쁜 세션이 있으면 다음 일일 확인 때 다시 시도합니다.
+새로운 버전이 나와 바로 설치합니다. 바쁜 세션이 있으면 다음 일일 확인 때 다시 시도합니다.
 {current} -> {latest} {url}
 
-A new version is out, Master. Installing it now; if sessions are busy, the next daily check tries again.
+A new version is out. Installing it now; if sessions are busy, the next daily check tries again.
 {current} -> {latest} {url}
 ```
 
@@ -1637,7 +1637,7 @@ result once known, or points to status if recovery still continues after another
 final line.
 
 ```text
-{latest} 버전으로 업데이트했습니다. 주인님, 감사합니다!
+{latest} 버전으로 업데이트했습니다. 감사합니다!
 {previous} -> {latest}
 {sessions}
 
@@ -1645,7 +1645,7 @@ final line.
 {previous} -> {latest}
 {sessions}
 
-Updated to {latest}. Thank you, Master!
+Updated to {latest}. Thank you!
 {previous} -> {latest}
 {sessions}
 

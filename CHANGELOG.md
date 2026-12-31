@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Cataly no longer uses a title for you by default in chat, work sessions,
+  notifications or calls. It still uses a name or title you specify.
 - Ask Cataly to investigate a problem without changing anything, or to fix it and
   compare the same steps before and after. Work status by key separates the latest
   submission's evidence from its checks. Reports and linked alerts identify their

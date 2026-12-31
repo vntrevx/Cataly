@@ -3755,7 +3755,7 @@ fn questions_are_answered_by_the_owner_once() {
         edited["content"]
             .as_str()
             .unwrap()
-            .contains("Answered by Master: Red")
+            .contains("소유자의 답변: Red")
     );
 
     // The local answer wins this time; the Discord question closes and a later press is refused.
@@ -4924,7 +4924,7 @@ fn an_omp_ask_masks_secrets_without_changing_its_answer() {
             .find(|m| m["id"] == id && m["components"] == json!([]))
     });
     let content = closed["content"].as_str().unwrap();
-    assert!(content.contains("Answered by Master:"), "{closed}");
+    assert!(content.contains("소유자의 답변:"), "{closed}");
     assert!(!content.contains(secret), "{closed}");
     // The card closes once the hub sends the answer; the fake OMP records it just after.
     let responses = hub.until(WAIT, || {

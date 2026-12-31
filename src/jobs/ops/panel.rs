@@ -1255,8 +1255,8 @@ fn picked(now: &DiscordSettings, chosen: &[Snowflake]) -> Picked {
 /// The refusal of a watched-channel change by anyone but the owner, or from another server.
 pub(crate) fn watch_refusal(lang: Language) -> &'static str {
     match lang {
-        Language::Korean => "감시 채널은 주인님만 바꿀 수 있어요.",
-        Language::English => "Only Master may change the watched channels.",
+        Language::Korean => "감시 채널은 소유자만 바꿀 수 있어요.",
+        Language::English => "Only the owner may change the watched channels.",
     }
 }
 

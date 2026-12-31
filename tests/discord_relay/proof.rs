@@ -612,7 +612,7 @@ fn a_close_keeps_the_recorded_proof_and_waits_for_the_owner() {
     submit(&hub, "stale", "");
     let first = review_card(&fake, &thread, review);
     assert!(
-        contains(&first, &format!("주인님 확인: {review}")),
+        contains(&first, &format!("소유자 확인: {review}")),
         "{first}"
     );
     std::fs::remove_file(work.join("pr-open")).unwrap();

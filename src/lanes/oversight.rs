@@ -316,7 +316,7 @@ impl<R: Runtime> Lanes<R> {
         let language = self.cfg().hub.language;
         let (head, mark) = match (language, needs) {
             (Language::Korean, None) => ("작업 세션 소식", ""),
-            (Language::Korean, Some(Needs::Owner)) => ("작업 세션 소식", "[주인님 답 필요] "),
+            (Language::Korean, Some(Needs::Owner)) => ("작업 세션 소식", "[소유자 답 필요] "),
             (Language::Korean, Some(Needs::Lead)) => ("작업 세션 소식", "[Cataly 답 필요] "),
             (Language::English, None) => ("Work session update", ""),
             (Language::English, Some(Needs::Owner)) => ("Work session update", "[needs: owner] "),

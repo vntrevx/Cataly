@@ -179,7 +179,7 @@ fn the_panel_is_one_pinned_message_with_owner_only_buttons() {
     assert_eq!(refused["data"]["flags"], 64);
     assert_eq!(
         refused["data"]["content"],
-        "이 버튼은 주인님만 누를 수 있어요."
+        "이 버튼은 소유자만 누를 수 있어요."
     );
     // The owner's presses: the usage table, a refresh too soon, the mute.
     let usage = press(&fake, OWNER, &message, "ops:usage");
@@ -655,7 +655,7 @@ fn models_picker_changes_only_the_lead_and_persists_the_selection() {
                 ));
             })
         };
-    let owner_refusal = "Only Master";
+    let owner_refusal = "Only the owner";
     let room_refusal = "currently configured ops channel";
     for (n, (guard, expected, actor)) in [
         ("owner", owner_refusal, (OTHER, APP, OPS, GUILD)),
@@ -868,7 +868,7 @@ fn models_apply_refuses_an_owner_revoked_during_acknowledgement() {
     let result = submission_result(&fake, &picker, &answer);
     assert_eq!(result["id"], working["id"]);
     let text = result["content"].as_str().unwrap();
-    assert!(text.contains("Only Master"), "{result}");
+    assert!(text.contains("Only the owner"), "{result}");
     let after = lead_session(&hub);
     assert_same_session(&before, &after);
     assert_eq!(after["model"], PRIMARY);
@@ -1142,7 +1142,7 @@ fn stopping_from_the_work_list_keeps_the_conversation_and_rejects_old_buttons() 
         refused["data"]["content"]
             .as_str()
             .unwrap()
-            .contains("Only Master")
+            .contains("Only the owner")
     );
     assert_ne!(stored_lane(&hub)["state"], "closed");
     fake.script_callbacks(&[403]);
@@ -1218,7 +1218,7 @@ fn a_stop_press_rechecks_the_owner_after_its_acknowledgement() {
         f.original(token).filter(|v| {
             v["content"]
                 .as_str()
-                .is_some_and(|s| s.contains("Only Master"))
+                .is_some_and(|s| s.contains("Only the owner"))
         })
     });
     assert_private(&result);
@@ -1308,7 +1308,7 @@ fn worker_details_answer_the_owner_only() {
         assert_eq!(refused["data"]["flags"], 64);
         assert_eq!(
             refused["data"]["content"],
-            "이 버튼은 주인님만 누를 수 있어요."
+            "이 버튼은 소유자만 누를 수 있어요."
         );
     }
     let details = press(&fake, OWNER, &message, "ops:worker:w1");

@@ -31,7 +31,7 @@ pub(crate) struct Reader {
     pub(crate) base: Base,
     pub(crate) key: String,
     pub(crate) model: String,
-    /// What the transcript calls the owner.
+    /// The owner's or callee's speaker label in the answer model's transcript.
     pub(crate) owner: String,
     /// The call went to someone other than the owner, on his request.
     pub(crate) other: bool,

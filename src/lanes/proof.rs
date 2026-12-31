@@ -100,7 +100,7 @@ fn marked(results: &[Outcome], language: Language, quiet: bool) -> Vec<String> {
                 (Language::English, false, true) => {
                     return format!("owner confirmation: {}", detail());
                 }
-                (Language::Korean, false, true) => return format!("주인님 확인: {}", detail()),
+                (Language::Korean, false, true) => return format!("소유자 확인: {}", detail()),
                 (Language::English, true, _) => "pass",
                 (Language::English, false, false) => "fail",
                 (Language::Korean, true, _) => "통과",

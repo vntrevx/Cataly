@@ -8,24 +8,23 @@ use crate::jobs::event::{EventKind, Template};
 use crate::relay::http::Base;
 
 /// The default notice in Korean; `{current}`, `{latest}` and `{url}` are filled in.
-const KOREAN: &str = "새로운 버전이 나왔습니다, 주인님! \"업데이트해\"라고 말씀해 주시면 바로 설치하겠습니다.\n\
+const KOREAN: &str = "새로운 버전이 나왔습니다! \"업데이트해\"라고 말씀해 주시면 바로 설치하겠습니다.\n\
                       {current} -> {latest} {url}";
 /// The default notice in English.
-const ENGLISH: &str = "A new version is out, Master. Say \"update\" and I will install it.\n\
+const ENGLISH: &str = "A new version is out. Say \"update\" and I will install it.\n\
                        {current} -> {latest} {url}";
 /// The notice with `[update] auto` on, in Korean and English: the update starts with it.
-const AUTO_KOREAN: &str = "새로운 버전이 나와 바로 설치합니다, 주인님. \
+const AUTO_KOREAN: &str = "새로운 버전이 나와 바로 설치합니다. \
                            바쁜 세션이 있으면 다음 일일 확인 때 다시 시도합니다.\n\
                            {current} -> {latest} {url}";
-const AUTO_ENGLISH: &str = "A new version is out, Master. Installing it now; \
+const AUTO_ENGLISH: &str = "A new version is out. Installing it now; \
                             if sessions are busy, the next daily check tries again.\n\
                             {current} -> {latest} {url}";
 /// After the hub first runs a newer version, in Korean and English; `{previous}`, `{latest}` and
 /// `{sessions}` (the sessions resumed, a sentence or nothing).
-const UPDATED_KOREAN: &str = "{latest} 버전으로 업데이트했습니다. 주인님, 감사합니다!\n\
+const UPDATED_KOREAN: &str = "{latest} 버전으로 업데이트했습니다. 감사합니다!\n\
                               {previous} -> {latest}\n{sessions}";
-const UPDATED_ENGLISH: &str =
-    "Updated to {latest}. Thank you, Master!\n{previous} -> {latest}\n{sessions}";
+const UPDATED_ENGLISH: &str = "Updated to {latest}. Thank you!\n{previous} -> {latest}\n{sessions}";
 /// After the hub first runs an older version (a rollback).
 const ROLLED_BACK_KOREAN: &str =
     "{latest} 버전으로 되돌렸습니다.\n{previous} -> {latest}\n{sessions}";

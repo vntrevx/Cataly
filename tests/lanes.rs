@@ -1679,7 +1679,7 @@ fn report_citations_are_context_only() {
     assert_eq!(rows[0]["text"], "Ready to switch?");
     assert_eq!(rows[1]["text"], "Still here.");
     let posts = thread_posts(&fake);
-    assert!(posts.contains(&"작업 세션 소식: [주인님 답 필요] Ready to switch?".into()));
+    assert!(posts.contains(&"작업 세션 소식: [소유자 답 필요] Ready to switch?".into()));
     assert!(posts.contains(&"작업 세션 소식: Still here.".into()));
     assert_eq!(fake.bot_messages(OTHER), Vec::<Value>::new());
     let after = record(&hub, "m-1");
@@ -3073,7 +3073,7 @@ fn reports_reach_the_thread_at_once() {
         all[1],
         "작업 세션 소식: [Cataly 답 필요] blocked on ~/notes.txt and [path removed], see https://ci.example/run"
     );
-    assert_eq!(all[2], "작업 세션 소식: [주인님 답 필요] which photo?");
+    assert_eq!(all[2], "작업 세션 소식: [소유자 답 필요] which photo?");
     assert_eq!(
         all[3],
         "작업 세션 소식: all done.\n\n- fmt: ok\n- tests: 91 passed"
@@ -3243,7 +3243,7 @@ fn a_progress_report_held_back_before_an_update_posts_once() {
     let owner_posted = |fake: &FakeDiscord| {
         thread_posts(fake)
             .iter()
-            .filter(|p| *p == "작업 세션 소식: [주인님 답 필요] held back")
+            .filter(|p| *p == "작업 세션 소식: [소유자 답 필요] held back")
             .count()
     };
     start(&mut hub);
@@ -3375,7 +3375,7 @@ fn report_attachments_reach_the_thread() {
     );
     let content = post.body["content"].as_str().unwrap();
     assert!(
-        content.starts_with("작업 세션 소식: [주인님 답 필요] which mockup?"),
+        content.starts_with("작업 세션 소식: [소유자 답 필요] which mockup?"),
         "{content}"
     );
     assert_eq!(post.body["attachments"][1]["filename"], "a.webp");
@@ -3970,7 +3970,7 @@ fn the_lead_updates_only_on_the_owners_word() {
     });
     assert!(
         told.contains(&format!(
-            "주인님 메시지 {}에 따른 update.install: ",
+            "보내신 메시지 {}에 따른 update.install: ",
             said.own
         )) && told.contains("허브는 그대로 실행 중입니다"),
         "{told}"
