@@ -49,6 +49,10 @@ impl Bots {
     fn restart(&mut self, meanwhile: impl FnOnce(&rusqlite::Connection)) {
         assert!(self.hub.stop().success());
         meanwhile(&rusqlite::Connection::open(self.hub.state().join("cataly.db")).unwrap());
+        self.resume();
+    }
+
+    fn resume(&mut self) {
         self.hub.start();
         ready(&self.hub);
         self.lead = LeadBridge::connect(&self.hub).0;
@@ -85,6 +89,22 @@ impl Bots {
     fn count(&self, thread: &str, words: &str) -> usize {
         let all = self.fake.messages_in(thread);
         all.iter().filter(|m| words_of(m).contains(words)).count()
+    }
+
+    /// Let the restarted hub see the same wait through at least one whole poll. The fake keeps
+    /// nonces forever, so count posts as well as the messages Discord actually shows.
+    fn wait_said_once(&self, request: &str, thread: &str, notice: &str, lead: &str) {
+        let looks = self.bothub.looks(request);
+        self.hub.until(WAIT, || {
+            (self.bothub.looks(request) >= looks + 2).then_some(())
+        });
+        let posts = self
+            .fake
+            .calls("POST", &format!("/channels/{thread}/messages"));
+        let sent = posts.iter().filter(|p| words_of(&p.body).contains(notice));
+        assert_eq!((sent.count(), self.heard(lead)), (1, 1));
+        assert_eq!(self.count(thread, notice), 1);
+        assert_eq!(self.bothub.asked(request).len(), 1);
     }
 
     /// The task once none of its requests is under way.
@@ -417,26 +437,45 @@ fn a_waiting_request_says_why_once() {
     assert_eq!(bots.count(&slow, late), 0);
     bots.bothub.now("SLOW", Some(&sent(11)));
     bots.said(&slow, late);
+    let heard = "has not answered for over 10 minutes";
+    bots.hub
+        .until(WAIT, || (bots.heard(heard) == 1).then_some(()));
+    bots.restart(|_| {});
+    bots.wait_said_once("SLOW", &slow, late, heard);
     bots.bothub.finish("SLOW");
     assert!(spoke(&bots.said(&slow, "답: SLOW"), "Dots"));
     assert_eq!(bots.count(&slow, late), 1);
     assert_eq!(bots.members("PUT", &slow), 0);
     bots.settled("slow");
+    assert_eq!(bots.heard("답: SLOW"), 1);
 
     // A bot on hold is for the owner to look at. The request goes on when the hold is lifted.
     bots.bothub.goes("HELD", json!({ "state": "queued" }));
     let held = bots.open("held", "modu", "HELD");
     bots.asked("held");
     bots.bothub.pause(Some("quota_exhausted"));
+    let acknowledgement = bots.fake.hold_create(&held);
     bots.restart(|db| asked_earlier(db, 60_000));
     let notice = bots.said(&held, "`quota_exhausted`");
     assert_eq!(notice["author"]["id"], BOT, "{notice}");
+    // Discord has the notice, but the hub never gets its reply.
+    bots.hub.crash();
+    drop(acknowledgement);
+    bots.resume();
+    bots.wait_said_once("HELD", &held, "`quota_exhausted`", "Bot Hub paused Modu");
     assert_eq!(bots.members("PUT", &held), 1);
     bots.bothub.pause(None);
+    // A different reason still gets its own notice on the same turn.
+    bots.bothub.now("HELD", Some(&sent(11)));
+    bots.said(&held, late);
     bots.bothub.finish("HELD");
     assert!(spoke(&bots.said(&held, "답: HELD"), "Modu"));
     bots.settled("held");
     assert_eq!(bots.count(&held, "`quota_exhausted`"), 1);
+    assert_eq!(bots.count(&held, late), 1);
+    assert_eq!(bots.heard(heard), 2);
+    assert_eq!(bots.heard("답: HELD"), 1);
+    assert_eq!(bots.members("DELETE", &held), 1);
     bots.end();
 }
 

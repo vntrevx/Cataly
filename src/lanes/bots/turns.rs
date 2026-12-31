@@ -19,6 +19,7 @@ use crate::lanes::oversight;
 use crate::log;
 use crate::relay::discord::RestError;
 use crate::relay::discord::bots::{Answer, Mark};
+use crate::store::NewEvent;
 use crate::sys::backoff::Backoff;
 use crate::sys::{now_ms, secrets};
 
@@ -41,14 +42,14 @@ const ARRANGE: Backoff = Backoff::new(Duration::from_mins(1), Duration::from_hou
 /// The most one earlier message takes up in a request.
 const CONTEXT_BYTES: usize = 8 * 1024;
 
-/// What one task's runner remembers of the turn it is on.
-#[derive(Default)]
-struct Run {
-    away: u32,
-    /// The thread says what the request waits for in Bot Hub.
-    queued: bool,
-    /// The thread says that the bot is late.
-    late: bool,
+// Stored with the turn and also part of each Discord nonce.
+const AWAY: &str = "away";
+const QUEUED: &str = "queued";
+const LATE: &str = "late";
+
+fn notice(key: &str, text: &str) -> NewEvent {
+    let heard = oversight::words(key, text, true);
+    event::build("hub", heard, &[], false, &[], now_ms())
 }
 
 impl Bots {
@@ -105,10 +106,10 @@ impl Bots {
     }
 
     async fn work(&self, key: &str) {
-        let mut run = Run::default();
+        let mut failures = 0;
         let mut retry = RETRY;
         loop {
-            match self.step(key, &mut run).await {
+            match self.step(key, &mut failures).await {
                 Ok(true) => retry = RETRY,
                 Ok(false) => return,
                 Err(why) => {
@@ -120,7 +121,7 @@ impl Bots {
     }
 
     /// Takes the first turn one stage further; `false` when none is left.
-    async fn step(&self, key: &str, run: &mut Run) -> Result<bool, String> {
+    async fn step(&self, key: &str, failures: &mut u32) -> Result<bool, String> {
         let Some(task) = self.task(key).await? else {
             return Ok(false);
         };
@@ -129,11 +130,11 @@ impl Bots {
         };
         match &turn.stage {
             Stage::Waiting => {
-                *run = Run::default();
+                *failures = 0;
                 self.prepare(&task, turn).await?;
             }
-            Stage::Ready { prompt } => self.ask(&task, turn, prompt, run).await?,
-            Stage::Asked { job, at_ms } => self.follow(&task, turn, job, *at_ms, run).await?,
+            Stage::Ready { prompt } => self.ask(&task, turn, prompt, failures).await?,
+            Stage::Asked { job, at_ms } => self.follow(&task, turn, job, *at_ms, failures).await?,
             Stage::Answered { .. } => self.finish(&task, turn).await?,
         }
         Ok(true)
@@ -354,17 +355,17 @@ impl Bots {
         task: &Task,
         turn: &Turn,
         prompt: &str,
-        run: &mut Run,
+        failures: &mut u32,
     ) -> Result<(), String> {
         let job = match peer::ask(&self.bothub()?, &turn.job(), &turn.bot, prompt).await {
             Ok(job) => job,
             Err(Failure::Refused(code)) => return self.answered(task, turn, Err(code), 0).await,
             Err(failure) => {
-                self.away(task, turn, &failure, run).await;
+                self.away(task, turn, &failure, failures).await;
                 return Err(failure.why());
             }
         };
-        run.away = 0;
+        *failures = 0;
         let (_, wanted) = self
             .change(&task.key, |t| {
                 t.first(&turn.id).is_some_and(|first| {
@@ -402,28 +403,26 @@ impl Bots {
         turn: &Turn,
         job: &str,
         at_ms: i64,
-        run: &mut Run,
+        failures: &mut u32,
     ) -> Result<(), String> {
         let job = match peer::job(&self.bothub()?, job).await {
             Ok(job) => job,
             Err(Failure::Refused(code)) => return self.answered(task, turn, Err(code), 0).await,
             Err(failure) => {
-                self.away(task, turn, &failure, run).await;
+                self.away(task, turn, &failure, failures).await;
                 return Err(failure.why());
             }
         };
-        run.away = 0;
+        *failures = 0;
         let waited = (now_ms() - at_ms).max(0);
-        if job.waiting() && waited >= QUEUED_MS && !run.queued {
-            run.queued = true;
+        if job.waiting() && waited >= QUEUED_MS && !turn.waits.contains(QUEUED) {
             self.queued(task, turn).await;
         }
         let late = job.sent_ms().is_some_and(|at| now_ms() - at >= LATE_MS);
         if let Some(end) = job.ended() {
             return self.answered(task, turn, end, waited / 1000).await;
         }
-        if late && !run.late {
-            run.late = true;
+        if late && !turn.waits.contains(LATE) {
             self.late(task, turn).await;
         }
         sleep(POLL).await;
@@ -431,9 +430,9 @@ impl Bots {
     }
 
     /// Says why the request has not gone out: Bot Hub or the bot's program is away.
-    async fn away(&self, task: &Task, turn: &Turn, failure: &Failure, run: &mut Run) {
-        run.away += 1;
-        if run.away != AWAY_TRIES {
+    async fn away(&self, task: &Task, turn: &Turn, failure: &Failure, failures: &mut u32) {
+        *failures += 1;
+        if *failures < AWAY_TRIES || turn.waits.contains(AWAY) {
             return;
         }
         let name = self.name(&turn.bot);
@@ -449,7 +448,7 @@ impl Bots {
                 "Bot Hub does not answer. This goes on when it is back.".into(),
             ),
         };
-        self.waits(task, turn, "away", false, &said, &failure.why())
+        self.waits(task, turn, AWAY, false, &said, &failure.why())
             .await;
     }
 
@@ -484,7 +483,7 @@ impl Bots {
                 format!("This waits for {name}'s turn in Bot Hub."),
             ),
         };
-        self.waits(task, turn, "queued", paused.is_some(), &said, &said.1)
+        self.waits(task, turn, QUEUED, paused.is_some(), &said, &said.1)
             .await;
     }
 
@@ -499,7 +498,7 @@ impl Bots {
                  not be connected. It goes on when the answer comes."
             ),
         );
-        self.waits(task, turn, "late", false, &said, &said.1).await;
+        self.waits(task, turn, LATE, false, &said, &said.1).await;
     }
 
     /// Says once what a request waits for: in the thread, and to Cataly when it asked. The owner is
@@ -523,11 +522,27 @@ impl Bots {
             }
         };
         let (_posting, task) = &held;
-        if blocked && task.guest.is_none() && self.bring(task).await {
-            self.keep(&task.key, |t| {
+        let called = blocked && task.guest.is_none() && self.bring(task).await;
+        let lead = turn.message.is_none().then(|| {
+            let text = format!(
+                "The request to {} waits and goes on by itself. {told} Another bot can take it over.",
+                self.name(&turn.bot)
+            );
+            notice(&task.key, &text)
+        });
+        // Claim the notice with the lead's event before posting. If Discord takes it but loses
+        // the reply, a restart after its nonce expires must not send it again.
+        let saved = self.change_with(&task.key, lead, |t| {
+            if let Some(first) = t.first(&turn.id) {
+                first.waits.insert(what.to_string());
+            }
+            if called {
                 t.guest.get_or_insert(Guest::Called);
-            })
-            .await;
+            }
+        });
+        if let Err(e) = saved.await {
+            log::warn("bot wait not recorded", &[("error", &e)]);
+            return;
         }
         let (korean, english) = said;
         let shown = match self.language() {
@@ -538,13 +553,6 @@ impl Bots {
         let shown = format!("-# {shown}");
         if let Err(e) = self.rooms.say(&task.thread, &shown, &seed, None).await {
             log::debug("bot wait not shown", &[("error", &e.why)]);
-        }
-        if turn.message.is_none() {
-            let text = format!(
-                "The request to {} waits and goes on by itself. {told} Another bot can take it over.",
-                self.name(&turn.bot)
-            );
-            (self.events)(oversight::words(&task.key, &text, true));
         }
     }
 
@@ -771,8 +779,7 @@ impl Bots {
             answers
                 .push("The thread does not show all of this. Tell the owner what matters.".into());
         }
-        let heard = oversight::words(&task.key, &answers.join("\n\n"), true);
-        let notice = event::build("hub", heard, &[], false, &[], now_ms());
+        let notice = notice(&task.key, &answers.join("\n\n"));
         self.change_with(&task.key, Some(notice), |t| {
             if let Some(first) = t.first(&turn.id) {
                 first.told = true;

@@ -11,7 +11,7 @@ mod peer;
 mod turns;
 mod words;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
@@ -21,7 +21,6 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, OnceCell, watch};
 use super::{ThreadStatus, docs, evidence, record};
 use crate::config::session::{Bothub, LaneThreads};
 use crate::config::{Config, Language};
-use crate::host::lead::Events;
 use crate::hub::owner;
 use crate::jobs::Stream;
 use crate::jobs::ops::status::LeadState;
@@ -122,6 +121,9 @@ struct Turn {
     /// How many of the bot's accounts could not take it.
     #[serde(default)]
     passed: u32,
+    /// The kinds of wait already announced for this turn, across accounts and restarts.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    waits: BTreeSet<String>,
     /// Cataly has heard what its request got.
     #[serde(default)]
     told: bool,
@@ -227,6 +229,7 @@ impl Task {
                 shown: place > 0 || message.is_some(),
                 post: None,
                 passed: 0,
+                waits: BTreeSet::new(),
                 told: false,
                 stage: Stage::Waiting,
             });
@@ -386,7 +389,6 @@ fn lock(index: &Mutex<Index>) -> MutexGuard<'_, Index> {
 pub(crate) struct Bots {
     config: watch::Receiver<Arc<Config>>,
     store: Store,
-    events: Events,
     /// Woken for an event stored together with a task.
     stream: Stream,
     rooms: BotRooms,
@@ -405,14 +407,12 @@ impl Bots {
     pub(crate) fn new(
         config: watch::Receiver<Arc<Config>>,
         store: Store,
-        events: Events,
         stream: Stream,
         rooms: BotRooms,
     ) -> Arc<Self> {
         Arc::new(Self {
             config,
             store,
-            events,
             stream,
             rooms,
             index: OnceCell::new(),

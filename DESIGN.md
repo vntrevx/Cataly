@@ -497,7 +497,10 @@ stored together with the task. A bot answers under its own name through one webh
 channel. Requests and notices are Cataly's own messages. The outgoing text checks cover both.
 
 For restart recovery (**stable**), the hub saves the prompt and a stable key before delegating,
-then the returned job ID before polling. Retrying the same request finds the same job. A request
+then the returned job ID before polling. Retrying the same request finds the same job. Each turn
+records which wait notices it has issued. The hub saves that record and any event for the lead
+in one transaction before posting to Discord, so losing the reply cannot repeat the notice on
+restart. As with other status updates, a missed post does not hold up the answer. A request
 refused for one account's quota or sign-in goes out under a new key while Bot Hub has another
 account for the bot. One that may have arrived does not: whoever asked decides. A webhook takes
 no nonce, so a repeated post first looks for the same words after the last message the hub

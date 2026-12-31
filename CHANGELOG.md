@@ -30,6 +30,7 @@
   talk to a bot directly in either.
   Each bot answers under its own name and picture if Cataly has Manage Webhooks
   in the server. Bot Hub's permissions, queues and usage limits still apply.
+  Restarting Cataly no longer repeats a wait notice in the thread or to the lead.
 - Before rolling back, finish or stop bot tasks and remove `[cataly.bothub]` if
   you added it. Older hubs reject that table and cannot resume bot tasks.
 
