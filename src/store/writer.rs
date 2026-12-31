@@ -44,6 +44,7 @@ pub(crate) enum Request {
         pr: String,
         lane: Option<String>,
         thread: Option<String>,
+        notify_ready: Option<bool>,
         reply: Reply<()>,
     },
     Delivery {
@@ -214,8 +215,11 @@ fn execute(tx: &Transaction<'_>, req: Request) -> rusqlite::Result<Finisher> {
             pr,
             lane,
             thread,
+            notify_ready,
             reply,
-        } => step(tx, reply, |t| follow_pr(t, &job, &pr, lane, thread)),
+        } => step(tx, reply, |t| {
+            follow_pr(t, &job, &pr, lane, thread, notify_ready)
+        }),
         Request::Delivery {
             event_id,
             destination,
@@ -521,23 +525,32 @@ fn write_memory(tx: &Transaction<'_>, writes: &[MemoryWrite]) -> rusqlite::Resul
     Ok(())
 }
 
+/// In-flight ticks must distinguish re-follows and re-enables in the same millisecond.
+fn follow_stamp() -> i64 {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    static NEXT: AtomicI64 = AtomicI64::new(0);
+    NEXT.fetch_max(crate::sys::now_ms(), Ordering::Relaxed);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 fn follow_pr(
     tx: &Transaction<'_>,
     job: &str,
     pr: &str,
     lane: Option<String>,
     thread: Option<String>,
+    notify_ready: Option<bool>,
 ) -> rusqlite::Result<()> {
-    use std::sync::atomic::{AtomicI64, Ordering};
+    use crate::jobs::owner::pr::{FOLLOW, FOLLOW_STATE, LINK, Link, READY, ready_for_follow};
 
-    use crate::jobs::owner::pr::{FOLLOW, FOLLOW_STATE, LINK, Link};
-
-    let current: Option<String> = tx
-        .prepare_cached(
+    let read = |condition: &str| -> rusqlite::Result<Option<String>> {
+        tx.prepare_cached(
             "SELECT value FROM job_memory WHERE job = ?1 AND subject = ?2 AND condition = ?3 AND dry = 0",
         )?
-        .query_row(params![job, pr, FOLLOW], |r| r.get(0))
-        .optional()?;
+        .query_row(params![job, pr, condition], |r| r.get(0))
+        .optional()
+    };
     let write = |condition: &str, value| MemoryWrite {
         job: job.into(),
         subject: pr.into(),
@@ -546,59 +559,83 @@ fn follow_pr(
         value,
     };
     let mut changes = Vec::new();
+    let current = read(FOLLOW)?;
+    let fresh = current.is_none();
     let since = if let Some(start) = current {
         start
     } else {
-        // An in-flight tick must distinguish a re-follow in the same millisecond.
-        static NEXT: AtomicI64 = AtomicI64::new(0);
-        NEXT.fetch_max(crate::sys::now_ms(), Ordering::Relaxed);
-        let start = NEXT.fetch_add(1, Ordering::Relaxed).to_string();
-        // An older tick may have left a cursor or failure state after unfollow.
+        let start = follow_stamp().to_string();
+        // An older version may have left state behind after unfollow.
         changes.extend(FOLLOW_STATE.map(|key| write(key, None)));
         changes.push(write(FOLLOW, Some(start.clone())));
         start
     };
-    let link = lane
-        .map(|lane| {
-            serde_json::to_string(&Link {
-                lane,
-                thread,
-                since,
+    if notify_ready == Some(true) {
+        if fresh || !read(READY)?.is_some_and(|ticket| ready_for_follow(&ticket, &since)) {
+            changes.push(write(READY, Some(format!("{since}:{}", follow_stamp()))));
+        }
+    } else if notify_ready == Some(false) && !fresh {
+        changes.push(write(READY, None));
+    }
+    // A preference alone leaves a live link in place. A plain follow still replaces it.
+    if fresh || lane.is_some() || notify_ready.is_none() {
+        let link = lane
+            .map(|lane| {
+                serde_json::to_string(&Link {
+                    lane,
+                    thread,
+                    since,
+                })
             })
-        })
-        .transpose()
-        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-    changes.push(write(LINK, link));
+            .transpose()
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        changes.push(write(LINK, link));
+    }
     write_memory(tx, &changes)
 }
 
 /// Every PR change writes its cursor or failure state. Check each changed subject once,
 /// in the same transaction as its events, leaving other PRs and job bookkeeping alone.
 fn retain_followed(tx: &Transaction<'_>, a: &mut Apply) -> rusqlite::Result<()> {
+    use crate::jobs::event::EventKind;
+    use crate::jobs::owner::pr::{self, FOLLOW, LINK, READY};
+
     let mut checked = std::collections::HashMap::new();
     let mut current = tx.prepare_cached(
-        "SELECT (SELECT value FROM job_memory WHERE job=?1 AND subject=?2 AND dry=?3 AND condition='link') \
-         FROM job_memory WHERE job=?1 AND subject=?2 AND dry=?3 AND condition='follow' AND value=?4",
+        "SELECT (SELECT value FROM job_memory WHERE job=?1 AND subject=?2 AND dry=?3 AND condition=?5), \
+                (SELECT value FROM job_memory WHERE job=?1 AND subject=?2 AND dry=?3 AND condition=?6) \
+         FROM job_memory WHERE job=?1 AND subject=?2 AND dry=?3 AND condition=?7 AND value=?4",
     )?;
     for w in &a.memory {
         let Some((pr, start)) = a.pr_follows.remove_entry(&w.subject) else {
             continue;
         };
-        let key = params![w.job, w.subject, w.dry, start];
+        let key = params![w.job, w.subject, w.dry, start, LINK, READY, FOLLOW];
         // No row: that follow ended. A NULL link still belongs to a live follow.
         let follow = current
-            .query_row(key, |r| r.get::<_, Option<String>>(0))
+            .query_row(key, |r| {
+                let link: Option<String> = r.get(0)?;
+                let ready: Option<String> = r.get(1)?;
+                let same_ticket = ready.as_ref().is_some_and(|ticket| {
+                    pr::ready_for_follow(ticket, &start) && a.pr_ready.get(&pr) == Some(ticket)
+                });
+                Ok((link, same_ticket))
+            })
             .optional()?;
-        checked.insert(pr, follow.map(|link| (start, link)));
+        checked.insert(pr, follow.map(|(link, ready)| (start, link, ready)));
     }
     a.memory
         .retain(|w| !matches!(checked.get(&w.subject), Some(None)));
     a.events.retain_mut(|e| match checked.get(&e.subject) {
         None => true,
         Some(None) => false,
-        Some(Some((start, link))) => {
+        Some(Some((start, link, same_ticket))) => {
+            // A toggle invalidates only this notice, never other feedback or the cursor.
+            if !same_ticket && e.kind == EventKind::PrReadyForReview.name() {
+                return false;
+            }
             let original = a.pr_links.get(&e.subject).map(String::as_str);
-            crate::jobs::owner::pr::route(e, start, original, link.as_deref(), a.pr_destinations);
+            pr::route(e, start, original, link.as_deref(), a.pr_destinations);
             true
         }
     });
@@ -784,6 +821,60 @@ fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn toggling_ready_during_a_tick_suppresses_only_the_old_notice() {
+        use crate::jobs::event::EventKind;
+        use crate::jobs::owner::pr::{FOLLOW, READY};
+        use crate::store::tests::{event, open_temp};
+
+        const PR: &str = "o/r#1";
+        let (store, _writer, _dir) = open_temp("pr-ready");
+        let read = |key: &'static str| store.read(move |r| r.memory_value("watch", PR, key, false));
+        let toggle = |flag| store.follow_pr("watch", PR, None, None, Some(flag));
+        toggle(true).await.unwrap();
+        let start = read(FOLLOW).await.unwrap().unwrap();
+        let ticket = read(READY).await.unwrap().unwrap();
+        let notice = |kind: EventKind| NewEvent {
+            subject: PR.into(),
+            ..event("watch", kind.name(), &[])
+        };
+        let tick = Apply {
+            pr_follows: [(PR.into(), start)].into(),
+            pr_ready: [(PR.into(), ticket)].into(),
+            memory: vec![MemoryWrite {
+                job: "watch".into(),
+                subject: PR.into(),
+                condition: "cursor".into(),
+                dry: false,
+                value: Some("new cursor".into()),
+            }],
+            events: vec![
+                notice(EventKind::PrReadyForReview),
+                notice(EventKind::PrFeedback),
+            ],
+            ..Apply::default()
+        };
+
+        toggle(false).await.unwrap();
+        assert_eq!(read(READY).await.unwrap(), None);
+        toggle(true).await.unwrap();
+        let next = read(READY).await.unwrap().unwrap();
+        let mut current = tick.clone();
+        current.pr_ready.insert(PR.into(), next);
+        let stale = store.commit(tick).await.unwrap();
+        assert!(matches!(&stale[..], [e] if e.kind == "pr.feedback"));
+        assert_eq!(read("cursor").await.unwrap().as_deref(), Some("new cursor"));
+
+        // An idempotent enable and a plain follow must not invalidate a current notice.
+        toggle(true).await.unwrap();
+        store
+            .follow_pr("watch", PR, None, None, None)
+            .await
+            .unwrap();
+        let kept = store.commit(current).await.unwrap();
+        assert!(matches!(&kept[..], [e, _] if e.kind == "pr.ready_for_review"));
+    }
 
     #[tokio::test]
     async fn pruning_retires_only_retries_whose_event_is_gone() {

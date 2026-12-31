@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Ask Cataly to tell you when a particular draft PR becomes ready for review.
+  Existing follows stay quiet about this unless you opt in.
+- Discord's Stop button tells you which PRs stay linked to the work and when
+  a process exit or command watch cleanup is still unconfirmed.
+- Contributors can use the `ci:perf` PR label to compare release size and idle
+  memory against the base commit on the same Linux runner.
 - Cataly no longer uses a title for you by default in chat, work sessions,
   notifications or calls. It still uses a name or title you specify.
 - Ask Cataly to investigate a problem without changing anything, or to fix it and

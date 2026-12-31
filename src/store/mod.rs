@@ -268,9 +268,10 @@ pub(crate) struct Apply {
     /// Replaces the run's recorded outcome (a probe success that fired).
     pub(crate) outcome: Option<String>,
     pub(crate) memory: Vec<MemoryWrite>,
-    /// Explicit PR tick: each subject's follow start and optional link at tick start.
+    /// Explicit PR tick: follow starts, links and ready-notification tickets at tick start.
     pub(crate) pr_follows: std::collections::BTreeMap<String, String>,
     pub(crate) pr_links: std::collections::BTreeMap<String, String>,
+    pub(crate) pr_ready: std::collections::BTreeMap<String, String>,
     /// Number of configured destinations before any linked thread was appended.
     pub(crate) pr_destinations: usize,
     /// Events and their delivery rows, committed with this state before live fan-out.
@@ -571,19 +572,21 @@ impl Store {
         self.call(|r| Request::Apply(apply, r)).await
     }
 
-    /// Start a follow or replace only its link if another request already started it.
+    /// Start a follow or update its link and notification preference without restarting it.
     pub(crate) async fn follow_pr(
         &self,
         job: &str,
         pr: &str,
         lane: Option<String>,
         thread: Option<String>,
+        notify_ready: Option<bool>,
     ) -> Result<(), StoreError> {
         self.call(|reply| Request::FollowPr {
             job: job.into(),
             pr: pr.into(),
             lane,
             thread,
+            notify_ready,
             reply,
         })
         .await

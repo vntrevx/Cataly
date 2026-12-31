@@ -407,6 +407,8 @@ params! {
     REPO: "repo", Type::Text, "the repository, as owner/name; worker.add: its origins, comma-separated", [Lead], false;
     /// A pull request.
     PR: "pr", Type::Text, "the pull request, as owner/name#N", [Lead], false;
+    /// A followed PR leaving draft.
+    NOTIFY_READY: "notify_ready", Type::Flag, "pr.follow: notify when the PR goes from draft to ready for review; false turns it off, omit to keep the setting (off by default)", [Lead], false;
     /// A close note.
     NOTE: "note", Type::Text, "work.open: one line after the owner's words; model.set: brief work context for the new engine", [Lead], false;
     /// A work session's revision.

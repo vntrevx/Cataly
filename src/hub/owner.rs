@@ -584,12 +584,18 @@ pub(crate) async fn follow(hub: &Hub, op: &str, input: &Value) -> Result<String,
         method::PR_UNFOLLOW
     };
     // Unfollowing reads no link: the work session and thread are for following only.
-    let params = json!({
+    let mut params = json!({
         "target": p::PR.need(input, 200, true)?,
         "job": p::NAME.text(input),
         "lane": p::KEY.text(input),
         "thread": p::THREAD.text(input),
     });
+    // Preserve omission and let TargetParams check the value, just as for direct calls.
+    if verb == method::PR_FOLLOW
+        && let Some(value) = p::NOTIFY_READY.raw(input)
+    {
+        p::NOTIFY_READY.set(&mut params, value.clone());
+    }
     call(hub, verb, params).await
 }
 

@@ -1033,8 +1033,13 @@ fn owner_verbs(p: &Parsed, hub: &mut Client, as_json: bool) -> Option<Result<(),
                             let thread = pr.thread.as_deref().unwrap_or("its own");
                             format!("  work session {l}, thread {thread}")
                         });
+                        let ready = if pr.notify_ready {
+                            "  notify when ready for review"
+                        } else {
+                            ""
+                        };
                         out::line(&format!(
-                            "{:<32} {:<12} {:<8} since {}{lane}{error}",
+                            "{:<32} {:<12} {:<8} since {}{lane}{ready}{error}",
                             pr.pr,
                             pr.job,
                             pr.state,
