@@ -1,5 +1,7 @@
 //! The lane's operational status, including unresolved delivery outcomes.
 
+use std::collections::HashMap;
+
 use serde_json::{Value, json};
 
 use super::record::Record;
@@ -9,6 +11,61 @@ use crate::host::{Control, Runtime, Snapshot};
 use crate::hub::dispatch::waits::At;
 use crate::jobs::ops::work;
 use crate::proto::Wait;
+use crate::store::host::{InboxStatus, episode::Episode};
+use crate::store::lanes::{LaneRow, LatestReport};
+use crate::store::{Reads, StoreError};
+
+struct Stored {
+    inbox: InboxStatus,
+    since: Option<i64>,
+    episode: Option<Episode>,
+    report: rusqlite::Result<Option<LatestReport>>,
+}
+
+type Batch = HashMap<String, Result<Stored, StoreError>>;
+
+impl Stored {
+    fn clocks(r: &Reads, key: &str, held: bool) -> rusqlite::Result<Self> {
+        Ok(Self {
+            since: if held { r.held_since(key)? } else { None },
+            inbox: r.inbox_status(key)?,
+            episode: None,
+            report: Ok(None),
+        })
+    }
+}
+
+/// Read list facts on one snapshot. A malformed report or recovery row must
+/// only fail its own lane: use the individual reads if a batch cannot decode.
+fn listing(r: &Reads, open_only: bool) -> rusqlite::Result<(Vec<LaneRow>, Batch)> {
+    let snapshot = r.0.unchecked_transaction()?;
+    let rows = r.lanes(open_only)?;
+    let mut batch = Batch::new();
+    if rows.len() > 1
+        && let Ok(reports) = r.newest_reports(open_only)
+        && let Ok(episodes) = r.startup_episodes()
+    {
+        batch.reserve(rows.len());
+        for row in &rows {
+            let clocks = Stored::clocks(r, &row.key, row.state == State::Held.name());
+            batch.insert(row.key.clone(), clocks.map_err(StoreError::from));
+        }
+        for report in reports {
+            if let Some(Ok(stored)) = batch.get_mut(&report.key) {
+                stored.report = Ok(Some(report));
+            }
+        }
+        for episode in episodes {
+            if let Some(key) = episode.target.strip_prefix("lane:")
+                && let Some(Ok(stored)) = batch.get_mut(key)
+            {
+                stored.episode = Some(episode);
+            }
+        }
+    }
+    snapshot.commit()?;
+    Ok((rows, batch))
+}
 
 struct Details {
     report: Result<Option<Value>, String>,
@@ -42,12 +99,12 @@ impl<R: Runtime> Lanes<R> {
 
     /// Stored and live status together, for an open list, all lanes, or an exact key.
     pub(crate) async fn status(&self, key: Option<&str>, all: bool) -> Result<Value, String> {
-        let rows = match key {
-            Some(k) => self.row(k).await?.into_iter().collect(),
+        let (rows, mut batch) = match key {
+            Some(k) => (self.row(k).await?.into_iter().collect(), Batch::new()),
             None => self
                 .env
                 .store
-                .read(move |r| r.lanes(!all))
+                .read(move |r| listing(r, !all))
                 .await
                 .map_err(|e| e.to_string())?,
         };
@@ -60,7 +117,9 @@ impl<R: Runtime> Lanes<R> {
             };
             let session = self.session(&rec.key);
             let snap = session.as_ref().map(|s| s.snapshot());
-            let details = self.details(&rec, snap.as_deref()).await;
+            let details = self
+                .details(&rec, snap.as_deref(), batch.remove(&rec.key))
+                .await;
             let (tag, status) = details.display(&rec, language);
             let agent = match &snap {
                 Some(s) => format!("{:?}", s.status).to_lowercase(),
@@ -71,17 +130,7 @@ impl<R: Runtime> Lanes<R> {
                 Some(g) => format!("{:?}", g.status).to_lowercase(),
                 None => "unknown".into(),
             };
-            let dialogs: Vec<_> = snap
-                .iter()
-                .flat_map(|s| &s.dialogs)
-                .map(|dialog| {
-                    json!({
-                        "id": dialog.id,
-                        "kind": dialog.kind,
-                        "title": dialog.title.as_deref().map(|title| evidence::cut(title, 120)),
-                    })
-                })
-                .collect();
+            let dialogs = dialog_summaries(snap.as_deref());
             let (next, queue_error) = self.next_step(&rec, details.recovering).await;
             let mut entry = json!({
                 "key": rec.key,
@@ -141,14 +190,14 @@ impl<R: Runtime> Lanes<R> {
         Ok(Value::Array(out))
     }
 
-    /// One read pool visit for the report and the clocks of this lane. A failed read
-    /// must not make an empty inbox look confirmed or hide a live turn.
-    async fn details(&self, rec: &Record, snap: Option<&Snapshot>) -> Details {
-        let (k, run, held) = (
-            rec.key.clone(),
-            rec.run_id.clone(),
-            rec.state == State::Held,
-        );
+    /// A failed read must not make an empty inbox look confirmed or hide a live turn.
+    async fn details(
+        &self,
+        rec: &Record,
+        snap: Option<&Snapshot>,
+        stored: Option<Result<Stored, StoreError>>,
+    ) -> Details {
+        let held = rec.state == State::Held;
         // A pending reopen retains its old state and run until the exact
         // conversation binds. A historical episode never overrides a stop or close.
         let unbound = snap.is_none()
@@ -156,41 +205,42 @@ impl<R: Runtime> Lanes<R> {
             && rec.intent.is_none()
             && rec.session_id.is_some()
             && (!held || rec.pending_reopen.is_some());
-        let result = self
-            .env
-            .store
-            .read(move |r| {
-                let episode = if unbound {
-                    r.startup_episode(&format!("lane:{k}"))?
-                } else {
-                    None
-                };
-                let since = if held { r.held_since(&k)? } else { None };
-                Ok((
-                    r.inbox_status(&k)?,
-                    since,
-                    r.reports(&k, Some(&run), 1),
-                    episode,
-                ))
-            })
-            .await;
+        let result = if let Some(stored) = stored {
+            stored
+        } else {
+            let (k, run) = (rec.key.clone(), rec.run_id.clone());
+            self.env
+                .store
+                .read(move |r| {
+                    let mut stored = Stored::clocks(r, &k, held)?;
+                    if unbound {
+                        stored.episode = r.startup_episode(&format!("lane:{k}"))?;
+                    }
+                    stored.report = r
+                        .reports(&k, Some(&run), 1)
+                        .map(|mut rows| rows.pop().map(LatestReport::from));
+                    Ok(stored)
+                })
+                .await
+        };
         let delivery = super::preservation::delivery_note(
             rec,
             result
                 .as_ref()
-                .map(|(inbox, ..)| i64::try_from(inbox.in_doubt).unwrap_or(i64::MAX)),
+                .map(|s| i64::try_from(s.inbox.in_doubt).unwrap_or(i64::MAX)),
         );
-        let (inbox, since, reports, episode) = match result {
-            Ok((inbox, since, reports, episode)) => (
-                Some(inbox),
-                since,
-                reports.map_err(|e| e.to_string()),
-                episode,
+        let (inbox, since, report, episode) = match result {
+            Ok(s) => (
+                Some(s.inbox),
+                s.since,
+                s.report.map_err(|e| e.to_string()),
+                s.episode,
             ),
             Err(e) => (None, None, Err(e.to_string()), None),
         };
         let active = episode.filter(|e| {
-            e.state == "active"
+            unbound
+                && e.state == "active"
                 && rec.session_id.as_ref() == Some(&e.session_id)
                 && rec
                     .pending_reopen
@@ -215,8 +265,8 @@ impl<R: Runtime> Lanes<R> {
         {
             waits.push(at.wait("goal", "idle", Some(idle.since)));
         }
-        let report = reports.map(|reports| {
-            reports.into_iter().next().map(|r| {
+        let report = report.map(|report| {
+            report.filter(|r| r.run_id == rec.run_id).map(|r| {
                 json!({
                     "at_ms": r.at_ms,
                     "text": evidence::cut(&evidence::display(&r.text), 120),
@@ -272,6 +322,19 @@ impl<R: Runtime> Lanes<R> {
             .ok_or_else(|| format!("no such pending dialog '{id}'"))?;
         serde_json::to_string(dialog).map_err(|e| e.to_string())
     }
+}
+
+fn dialog_summaries(snap: Option<&Snapshot>) -> Vec<Value> {
+    snap.into_iter()
+        .flat_map(|s| &s.dialogs)
+        .map(|dialog| {
+            json!({
+                "id": dialog.id,
+                "kind": dialog.kind,
+                "title": dialog.title.as_deref().map(|title| evidence::cut(title, 120)),
+            })
+        })
+        .collect()
 }
 
 async fn mark_workflows<S: Control>(entry: &mut Value, rec: &Record, session: Option<&S>) {

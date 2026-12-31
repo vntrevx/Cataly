@@ -44,6 +44,27 @@ pub(crate) struct ReportRow {
     pub(crate) evidence: String,
 }
 
+/// List and voice reads need the latest text, not every report's attachment evidence.
+pub(crate) struct LatestReport {
+    pub(crate) key: String,
+    pub(crate) run_id: String,
+    pub(crate) at_ms: i64,
+    pub(crate) kind: String,
+    pub(crate) text: String,
+}
+
+impl From<ReportRow> for LatestReport {
+    fn from(row: ReportRow) -> Self {
+        Self {
+            key: row.key,
+            run_id: row.run_id,
+            at_ms: row.at_ms,
+            kind: row.kind,
+            text: row.text,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct JournalRow {
     pub(crate) source: String,
@@ -414,6 +435,7 @@ pub(crate) fn write(tx: &Transaction<'_>, w: LaneWrite, now: i64) -> rusqlite::R
 }
 
 const LANE_COLUMNS: &str = "key, state, outcome, thread, opened_ms, closed_ms, revision, record";
+const LANE_FILTER: &str = "(NOT ?1 OR state != 'closed')";
 
 /// The run lookups (indexes `lanes_handle` and `lanes_session`, migration 0015). Their filters
 /// repeat each partial index's condition so SQLite can use it.
@@ -473,25 +495,17 @@ pub(super) fn claims_thread(
 impl Reads {
     pub(crate) fn lane(&self, key: &str) -> rusqlite::Result<Option<LaneRow>> {
         self.0
-            .query_row(
-                &format!("SELECT {LANE_COLUMNS} FROM lanes WHERE key = ?1"),
-                [key],
-                lane_row,
-            )
+            .prepare_cached(&format!("SELECT {LANE_COLUMNS} FROM lanes WHERE key = ?1"))?
+            .query_row([key], lane_row)
             .optional()
     }
 
     /// Lanes ordered by thread then key; open ones only, or all.
     pub(crate) fn lanes(&self, open_only: bool) -> rusqlite::Result<Vec<LaneRow>> {
-        let filter = if open_only {
-            "WHERE state != 'closed'"
-        } else {
-            ""
-        };
-        let mut stmt = self.0.prepare(&format!(
-            "SELECT {LANE_COLUMNS} FROM lanes {filter} ORDER BY COALESCE(thread, ''), key"
+        let mut stmt = self.0.prepare_cached(&format!(
+            "SELECT {LANE_COLUMNS} FROM lanes WHERE {LANE_FILTER} ORDER BY COALESCE(thread, ''), key"
         ))?;
-        stmt.query_map([], lane_row)?.collect()
+        stmt.query_map([open_only], lane_row)?.collect()
     }
 
     /// When the lane `key` closed, if it did.
@@ -569,7 +583,7 @@ impl Reads {
         run: Option<&str>,
         limit: u32,
     ) -> rusqlite::Result<Vec<ReportRow>> {
-        let mut stmt = self.0.prepare(&format!(
+        let mut stmt = self.0.prepare_cached(&format!(
             "SELECT {REPORT_COLUMNS} FROM (SELECT * FROM reports WHERE key = ?1 \
              AND (?2 IS NULL OR run_id = ?2) ORDER BY number DESC LIMIT ?3) ORDER BY number"
         ))?;
@@ -577,16 +591,17 @@ impl Reads {
             .collect()
     }
 
-    /// One newest current-run report per open lane, newest first, with ties in lane listing order.
-    pub(crate) fn newest_open_reports(&self) -> rusqlite::Result<Vec<ReportRow>> {
-        let mut stmt = self.0.prepare(&format!(
+    /// One newest current-run report per listed lane, newest first, with ties in lane listing order.
+    pub(crate) fn newest_reports(&self, open_only: bool) -> rusqlite::Result<Vec<LatestReport>> {
+        let mut stmt = self.0.prepare_cached(&format!(
             "SELECT {REPORT_COLUMNS} FROM lanes l JOIN reports USING (key) \
-             WHERE l.state != 'closed' AND number = (SELECT number FROM reports \
+             WHERE {LANE_FILTER} AND number = (SELECT number FROM reports \
              WHERE key = l.key AND run_id = CASE WHEN json_valid(l.record) \
              THEN json_extract(l.record, '$.run_id') END ORDER BY number DESC LIMIT 1) \
              ORDER BY at_ms DESC, COALESCE(l.thread, ''), l.key"
         ))?;
-        stmt.query_map([], report_row)?.collect()
+        stmt.query_map([open_only], |row| report_row(row).map(LatestReport::from))?
+            .collect()
     }
 
     /// The run and evidence of exactly the named report, while it is in the given relay state.
