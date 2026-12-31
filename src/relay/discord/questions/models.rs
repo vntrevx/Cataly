@@ -45,8 +45,12 @@ fn channel_refusal(room: &Result<bool, String>, lang: Language) -> Option<&'stat
     match room {
         Ok(true) => None,
         Ok(false) => Some(match lang {
-            Language::Korean => "현재 설정된 상황판 채널에서 모델 버튼을 다시 열어 주세요.",
-            Language::English => "Open Models in the currently configured ops channel.",
+            Language::Korean => {
+                "상황판 채널이나 설정된 서버의 감시 채널에서 모델을 다시 열어 주세요."
+            }
+            Language::English => {
+                "Open Models in the ops channel or a watched channel of the configured server."
+            }
         }),
         Err(error) => {
             log::warn(
@@ -94,16 +98,21 @@ impl<T: Runtime> Intake<T> {
             .collect()
     }
 
-    async fn is_model_channel(
+    /// Both the pinned panel and a private /board picker can submit the same controls.
+    pub(super) async fn in_panel_room(
         &self,
         press: &Press,
-        destination: Option<&Destination>,
-        guild: Option<Snowflake>,
+        config: &Config,
+        watched: bool,
     ) -> Result<bool, String> {
-        let Some(Destination::Discord { channel }) = destination else {
+        let Some(Destination::Discord { channel }) = ops_destination(config) else {
             return Ok(false);
         };
-        let channel = match channel {
+        if watched {
+            return Ok(true);
+        }
+        let guild = config.discord.guild;
+        let channel = match &channel {
             ChannelRef::Id(id) => *id,
             ChannelRef::Name(name) => {
                 let Some(guild) = guild.filter(|id| press.guild == Some(*id)) else {
@@ -116,6 +125,26 @@ impl<T: Runtime> Intake<T> {
             }
         };
         Ok(press.channel == channel)
+    }
+
+    /// A watched room of the configured server, where `/board` opens these controls.
+    pub(super) fn watched_panel_room(&self, press: &Press) -> bool {
+        let guild = self.jobs.ctx().config.borrow().discord.guild;
+        guild.is_some() && press.guild == guild && self.command_allowed(press.channel)
+    }
+
+    /// The first page of running sessions, for `/board models` sent from `guild`.
+    pub(in crate::relay::discord) fn models_page(
+        &self,
+        guild: Option<Snowflake>,
+        lang: Language,
+    ) -> Value {
+        let home = self.jobs.ctx().config.borrow().discord.guild;
+        // A choice from this list would be refused there.
+        if let Some(text) = channel_refusal(&Ok(home.is_some() && guild == home), lang) {
+            return line(text);
+        }
+        Value::Object(ui::targets(&self.model_targets(), 0, lang))
     }
 
     fn authorized_model_press(
@@ -140,10 +169,14 @@ impl<T: Runtime> Intake<T> {
         let config = Arc::clone(&self.jobs.ctx().config.borrow());
         let destination = ops_destination(&config);
         let desk = matches!(action, Action::Desk(_));
-        let authorized = || self.authorized_model_press(press, &config, destination.as_ref(), desk);
+        let watched = self.watched_panel_room(press);
+        // A press from a watched room stays authorized only while the room is watched.
+        let authorized = || {
+            self.authorized_model_press(press, &config, destination.as_ref(), desk)
+                && (!watched || self.watched_panel_room(press))
+        };
         let room = if authorized() {
-            self.is_model_channel(press, destination.as_ref(), config.discord.guild)
-                .await
+            self.in_panel_room(press, &config, watched).await
         } else {
             Ok(false)
         };
@@ -153,7 +186,11 @@ impl<T: Runtime> Intake<T> {
             return;
         }
         let (handle, requested) = match action {
-            Action::Desk(suffix) => return self.desk_press(press, suffix, &config, lang).await,
+            Action::Desk(suffix) => {
+                return self
+                    .desk_press(press, suffix, &config, lang, authorized)
+                    .await;
+            }
             Action::Invalid => {
                 let text = match lang {
                     Language::Korean => "모델 또는 세션을 다시 선택해 주세요.",

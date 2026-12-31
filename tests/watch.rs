@@ -291,6 +291,61 @@ fn category_panel_assigns_only_for_owner_and_rejects_stale_choices() {
     assert!(hub.stop().success());
 }
 
+#[test]
+fn assignments_opened_by_command_work_in_a_watched_room_of_the_server() {
+    use support::panel_models::{assert_private, callback, original_edit};
+    let fake = FakeDiscord::start();
+    let mut hub = hub(&fake, &[CH, NEW], &format!("home = \"{CH}\""));
+    fake.named(CATEGORY, "Development", 4, GUILD);
+    fake.in_category(NEW, "development", CATEGORY);
+    hub.start();
+    ready(&hub, &fake);
+    let open = |id: &str, guild: &str| {
+        fake.gw(Gw::Dispatch(
+            "INTERACTION_CREATE",
+            json!({
+                "id": id, "application_id": support::discord::APP, "type": 2,
+                "channel_id": CH, "guild_id": guild, "token": id,
+                "member": {"user": {"id": OWNER}},
+                "data": {"name": "board", "type": 1,
+                    "options": [{"name": "assignments", "type": 1}]}
+            }),
+        ));
+        let answer = fake.wait(WAIT, |f| {
+            f.original(id).filter(|m| m["content"].is_string())
+        });
+        assert_private(&answer);
+        answer
+    };
+    let foreign = open("710000000000000001", "500000000000000098");
+    assert!(
+        foreign["content"]
+            .as_str()
+            .unwrap()
+            .starts_with("Reopen Assignments"),
+        "{foreign}"
+    );
+    let choose = |menu: &Value, prefix: &str, value: &str| {
+        let id = menu["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|row| row["components"].as_array().unwrap())
+            .filter_map(|part| part["custom_id"].as_str())
+            .find(|id| id.starts_with(prefix))
+            .unwrap_or_else(|| panic!("{prefix} missing: {menu}"));
+        let data = json!({"component_type": 3, "custom_id": id, "values": [value]});
+        let message = menu["id"].as_str().unwrap();
+        let pressed = callback(&fake, || fake.interact(OWNER, CH, message, 3, &data));
+        original_edit(&fake, &pressed)
+    };
+    let menu = open("710000000000000002", GUILD);
+    let models = choose(&menu, "ops:desk:category:", CATEGORY);
+    let applied = choose(&models, "ops:desk:pick:", "fake/primary");
+    assert!(config_text(&hub).contains("answer_work"), "{applied}");
+    assert!(hub.stop().success());
+}
+
 /// The owner picks two channels: the file and the running intake follow on the same connection,
 /// and his message in the new channel reaches the lead and is answered there. Dropping the first
 /// channel then stops intake from it at once and moves the home to a watched channel.

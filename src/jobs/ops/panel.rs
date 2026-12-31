@@ -1040,34 +1040,22 @@ impl Jobs {
         let ctx = &self.ctx;
         let config = ctx.config();
         let lang = config.hub.language;
-        let now = now_ms();
         let t = |ko: &str, en: &str| match lang {
             Language::Korean => ko.to_string(),
             Language::English => en.to_string(),
         };
         match action {
-            PanelAction::Refresh => {
-                let key = panel_key(channel);
-                let at = docs::get::<Post>(&ctx.store, BOARD, &key)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map_or(0, |(p, _)| p.at_ms);
-                let wait = (at + EVERY_MS - now).div_euclid(1000);
-                if wait > 0 {
-                    return render::private(&match lang {
-                        Language::Korean => {
-                            format!("⏳ 방금 갱신했어요. {wait}초 뒤에 다시 눌러 주세요.")
-                        }
-                        Language::English => {
-                            format!("⏳ Just updated. Press again in {wait} s.")
-                        }
-                    });
-                }
-                ctx.ops.refresh.store(true, Ordering::SeqCst);
-                ctx.ops.wake.notify_one();
-                json!({ "type": 6 })
-            }
+            PanelAction::Refresh => match self.request_refresh(channel).await {
+                Some(wait) => render::private(&match lang {
+                    Language::Korean => {
+                        format!("⏳ 방금 갱신했어요. {wait}초 뒤에 다시 눌러 주세요.")
+                    }
+                    Language::English => {
+                        format!("⏳ Just updated. Press again in {wait} s.")
+                    }
+                }),
+                None => json!({ "type": 6 }),
+            },
             PanelAction::Usage => {
                 let snapshot = ctx.omp.usage.last();
                 let limits: Option<Vec<Limit>> = snapshot
@@ -1076,35 +1064,19 @@ impl Jobs {
                 render::usage_table(limits.as_deref(), snapshot.map(|s| s.fetched_ms), lang)
             }
             PanelAction::Mute => {
-                let muted = muted_until(&ctx.store, now).await.is_some();
-                let until = (!muted)
-                    .then(|| now + i64::try_from(config.ops.mute.as_millis()).unwrap_or(HOUR_MS));
-                if let Err(e) =
-                    docs::put(&ctx.store, STATE, MUTE_ID, &Mute { until_ms: until }, None).await
-                {
-                    log::warn("ops mute not saved", &[("error", &e)]);
-                    return render::private(&t("저장하지 못했어요.", "Could not save that."));
-                }
-                ctx.ops.refresh.store(true, Ordering::SeqCst);
-                ctx.ops.wake.notify_one();
-                render::private(&match (lang, until) {
-                    (_, None) => t("🔔 알림을 다시 켰어요.", "🔔 Alerts are on again."),
-                    (Language::Korean, Some(u)) => format!(
-                        "🔕 {} 동안 알림을 끌게요 ({}까지). 상황판은 계속 갱신돼요.",
-                        render::minutes_words(config.ops.mute.as_secs() / 60, lang),
-                        render::when(u, 't')
-                    ),
-                    (Language::English, Some(u)) => format!(
-                        "🔕 Alerts muted for {} (until {}). The panel keeps updating.",
-                        render::minutes_words(config.ops.mute.as_secs() / 60, lang),
-                        render::when(u, 't')
-                    ),
-                })
+                let muted = muted_until(&ctx.store, now_ms()).await.is_some();
+                self.set_alerts(muted).await
             }
             PanelAction::Watch => render::watch_picker(&config.discord.channels, lang),
-            PanelAction::Watched(values) => self.watch_channels(values).await,
             PanelAction::Workers => {
                 let workers = self.workers().await;
+                if workers.is_empty() {
+                    // Discord refuses a select without options.
+                    return render::private(&t(
+                        "설정된 워커가 없어요.",
+                        "No workers are configured.",
+                    ));
+                }
                 render::worker_picker(&workers, lang)
             }
             PanelAction::Worker(Some(name)) => self.worker_details(name).await,
@@ -1115,6 +1087,85 @@ impl Jobs {
                 render::private(&t("알 수 없는 버튼이에요.", "Unknown button."))
             }
         }
+    }
+
+    /// Asks for a new panel in `channel`, or returns the seconds until it may be drawn again.
+    async fn request_refresh(&self, channel: Snowflake) -> Option<i64> {
+        let ctx = &self.ctx;
+        let at = docs::get::<Post>(&ctx.store, BOARD, &panel_key(channel))
+            .await
+            .ok()
+            .flatten()
+            .map_or(0, |(p, _)| p.at_ms);
+        let wait = (at + EVERY_MS - now_ms()).div_euclid(1000);
+        if wait > 0 {
+            return Some(wait);
+        }
+        ctx.ops.refresh.store(true, Ordering::SeqCst);
+        ctx.ops.wake.notify_one();
+        None
+    }
+
+    /// Refreshes the panel for a command, which may come from another channel than the panel's.
+    pub(crate) async fn refresh_panel(&self) -> Value {
+        let config = self.ctx.config();
+        let lang = config.hub.language;
+        let dest = config.ops.destination.as_deref().unwrap_or_default();
+        let text = match room(&self.ctx, &config, dest).await {
+            Ok(Some((_, channel))) => match (self.request_refresh(channel).await, lang) {
+                (None, Language::Korean) => "🔄 상황판을 갱신할게요.".into(),
+                (None, Language::English) => "🔄 Refreshing the panel.".into(),
+                (Some(wait), Language::Korean) => {
+                    format!("⏳ 방금 갱신했어요. {wait}초 뒤에 다시 시도해 주세요.")
+                }
+                (Some(wait), Language::English) => {
+                    format!("⏳ Just updated. Try again in {wait} s.")
+                }
+            },
+            unavailable => {
+                if let Err(e) = unavailable {
+                    log::warn("ops panel refresh: channel unavailable", &[("error", &e)]);
+                }
+                match lang {
+                    Language::Korean => "상황판 채널을 확인하지 못했어요.".into(),
+                    Language::English => "Could not find the panel's channel.".into(),
+                }
+            }
+        };
+        render::private(&text)
+    }
+
+    /// Turns alerts on, or off for `[ops] mute` from now.
+    pub(crate) async fn set_alerts(&self, on: bool) -> Value {
+        let ctx = &self.ctx;
+        let config = ctx.config();
+        let lang = config.hub.language;
+        let until =
+            (!on).then(|| now_ms() + i64::try_from(config.ops.mute.as_millis()).unwrap_or(HOUR_MS));
+        if let Err(e) = docs::put(&ctx.store, STATE, MUTE_ID, &Mute { until_ms: until }, None).await
+        {
+            log::warn("ops mute not saved", &[("error", &e)]);
+            return render::private(match lang {
+                Language::Korean => "저장하지 못했어요.",
+                Language::English => "Could not save that.",
+            });
+        }
+        ctx.ops.refresh.store(true, Ordering::SeqCst);
+        ctx.ops.wake.notify_one();
+        render::private(&match (lang, until) {
+            (Language::Korean, None) => "🔔 알림을 다시 켰어요.".into(),
+            (Language::English, None) => "🔔 Alerts are on again.".into(),
+            (Language::Korean, Some(u)) => format!(
+                "🔕 {} 동안 알림을 끌게요 ({}까지). 상황판은 계속 갱신돼요.",
+                render::minutes_words(config.ops.mute.as_secs() / 60, lang),
+                render::when(u, 't')
+            ),
+            (Language::English, Some(u)) => format!(
+                "🔕 Alerts muted for {} (until {}). The panel keeps updating.",
+                render::minutes_words(config.ops.mute.as_secs() / 60, lang),
+                render::when(u, 't')
+            ),
+        })
     }
 
     /// Every worker as the panel shows it, from the hub's own state.
@@ -1157,7 +1208,11 @@ impl Jobs {
     /// that is still watched; the result is checked as
     /// `cataly config check` does and applied as `cataly config reload` does. A refused check or
     /// an invalid result writes nothing.
-    async fn watch_channels(&self, values: &[String]) -> Value {
+    pub(crate) async fn watch_channels(
+        &self,
+        values: &[String],
+        authorized: impl Fn() -> bool,
+    ) -> Value {
         let config = self.ctx.config();
         let lang = config.hub.language;
         let chosen: Vec<Snowflake> = values.iter().filter_map(|v| Snowflake::parse(v)).collect();
@@ -1186,6 +1241,10 @@ impl Jobs {
             };
             return render::watch_failed(why, lang);
         };
+        // The source room or owner may have changed while Discord checked readability.
+        if !authorized() {
+            return render::private(watch_refusal(lang));
+        }
         let mut applied = Picked::default();
         let written = file::edit(&self.ctx.config_file, "", |text| {
             let now = crate::config::parse(text)

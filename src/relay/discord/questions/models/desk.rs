@@ -1,28 +1,55 @@
 //! Assignment controls use the Models room check, plus the configured guild and config snapshot.
 
-use super::{Arc, Config, Intake, Language, Press, Runtime, line, secrets, ui};
+use super::{Arc, Config, Intake, Language, Press, Runtime, Snowflake, Value, line, secrets, ui};
 use crate::relay::discord::{nonce, private_response};
 use ui::desk::{Action, Control};
 
 pub(super) fn retry(lang: Language) -> &'static str {
     match lang {
-        Language::Korean => "현재 설정된 상황판 채널에서 ‘담당자’를 다시 눌러 주세요.",
-        Language::English => "Reopen Assignments in the currently configured ops channel.",
+        Language::Korean => {
+            "상황판 채널이나 설정된 서버의 감시 채널에서 ‘담당자’를 다시 열어 주세요."
+        }
+        Language::English => {
+            "Reopen Assignments in the ops channel or a watched channel of the configured server."
+        }
     }
 }
 
+/// Binds a card to the config version the owner saw.
+fn stamp(config: &Config) -> String {
+    let digest = config.source_digest.as_deref().unwrap_or_default();
+    nonce(&format!("{}:{digest}", config.applied_ms), 0)
+}
+
 impl<T: Runtime> Intake<T> {
+    /// The first page of categories, for `/board assignments` sent from `guild`.
+    pub(in crate::relay::discord) async fn assignments_page(
+        &self,
+        guild: Option<Snowflake>,
+        lang: Language,
+    ) -> Value {
+        let config = Arc::clone(&self.jobs.ctx().config.borrow());
+        if guild.is_none() || guild != config.discord.guild {
+            return line(retry(lang));
+        }
+        match self.jobs.category_desks(&self.lanes).await {
+            Ok(desks) => ui::desk::categories(&desks, 0, &stamp(&config), lang),
+            Err(why) => line(&secrets::mask(&why)),
+        }
+    }
+
     pub(super) async fn desk_press(
         &self,
         press: &Press,
         suffix: &str,
         config: &Arc<Config>,
         lang: Language,
+        authorized: impl Fn() -> bool + Send + Sync,
     ) {
         // Bind every follow-up (including modal submission) to the version the owner saw.
-        let digest = config.source_digest.as_deref().unwrap_or_default();
-        let stamp = nonce(&format!("{}:{digest}", config.applied_ms), 0);
-        let current = || Arc::ptr_eq(config, &self.jobs.ctx().config.borrow());
+        let stamp = stamp(config);
+        // A followed thread can leave scope without a config reload.
+        let current = || authorized() && Arc::ptr_eq(config, &self.jobs.ctx().config.borrow());
         let retry = retry(lang);
         if !current() {
             return self.refuse(press, retry).await;
@@ -69,6 +96,9 @@ impl<T: Runtime> Intake<T> {
                         .into_iter()
                         .find(|m| ui::desk::model_value(m) == value)
                         .ok_or(retry)?;
+                    if !current() {
+                        return Err(retry.to_string());
+                    }
                     (id, Some(selected))
                 }
                 Action::Set(id, model) => {

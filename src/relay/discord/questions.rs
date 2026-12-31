@@ -1465,37 +1465,42 @@ impl<T: Runtime> Intake<T> {
     }
 
     /// A press on the ops panel, or a choice in one of its selects: the owner's is answered by the
-    /// panel, anyone else's refused. The watched-channel button and picker also refuse a press from
-    /// outside `[discord] guild`.
+    /// panel, anyone else's refused. Watched-channel controls require the configured guild and
+    /// either the current panel channel or a room still watched by this intake.
     async fn ops_press(&self, press: &Press, action: OpsAction<'_>) {
-        let (lang, guild) = {
-            let config = self.jobs.ctx().config.borrow();
-            (config.hub.language, config.discord.guild)
-        };
+        let config = Arc::clone(&self.jobs.ctx().config.borrow());
+        let lang = config.hub.language;
         let watch = matches!(
             action,
-            OpsAction::Panel(PanelAction::Watch | PanelAction::Watched(_))
+            OpsAction::Panel(PanelAction::Watch) | OpsAction::Watched(_)
         );
-        if watch && (guild.is_none() || press.guild != guild) {
-            return self
-                .refuse(press, crate::jobs::ops::panel::watch_refusal(lang))
-                .await;
-        }
-        if !press.by_owner(self.application, &self.owners) {
-            let refusal = if watch {
-                crate::jobs::ops::panel::watch_refusal(lang)
-            } else {
-                crate::jobs::ops::refusal(lang)
-            };
-            return self.refuse(press, refusal).await;
-        }
-        match action {
-            OpsAction::Model(action) => self.model_press(press, action, lang).await,
-            OpsAction::Panel(action) => {
-                let body = self.jobs.ops_press(action, press.channel).await;
-                self.reply(press, body).await;
+        let owner = press.by_owner(self.application, &self.owners);
+        let watched = watch && self.watched_panel_room(press);
+        let current = || {
+            (!watched || self.watched_panel_room(press))
+                && Arc::ptr_eq(&config, &self.jobs.ctx().config.borrow())
+        };
+        if watch {
+            if !owner
+                || !press.by_owner(self.application, &config.discord.owners())
+                || press.guild.is_none()
+                || press.guild != config.discord.guild
+                || !matches!(self.in_panel_room(press, &config, watched).await, Ok(true))
+                || !current()
+            {
+                return self
+                    .refuse(press, crate::jobs::ops::panel::watch_refusal(lang))
+                    .await;
             }
+        } else if !owner {
+            return self.refuse(press, crate::jobs::ops::refusal(lang)).await;
         }
+        let body = match action {
+            OpsAction::Model(action) => return self.model_press(press, action, lang).await,
+            OpsAction::Watched(values) => self.jobs.watch_channels(values, current).await,
+            OpsAction::Panel(action) => self.jobs.ops_press(action, press.channel).await,
+        };
+        self.reply(press, body).await;
     }
 
     async fn refuse(&self, press: &Press, text: &str) {

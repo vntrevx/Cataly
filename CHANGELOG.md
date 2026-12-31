@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- On Discord, use `/board` in a watched server channel or thread to open the
+  ops panel's controls privately. Channels, Models and Assignments require
+  the configured server.
+- `cataly status --install` now checks npm and Bun installs instead of suggesting
+  a standalone install. If an update or rollback leaves the previous hub running,
+  Cataly names both versions and tells you to restart the hub.
 - Ask Cataly to tell you when a particular draft PR becomes ready for review.
   Existing follows stay quiet about this unless you opt in.
 - Discord's Stop button tells you which PRs stay linked to the work and when

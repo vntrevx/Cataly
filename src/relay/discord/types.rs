@@ -425,8 +425,24 @@ impl Press {
     }
 }
 
+/// A `/board` subcommand: what an ops panel button does, from any watched room.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BoardCommand {
+    Work,
+    Usage,
+    Workers,
+    /// Alerts on, or off for `[ops] mute`.
+    Alerts(bool),
+    Refresh,
+    Channels,
+    Models,
+    Assignments,
+}
+
 #[derive(Clone)]
 pub(super) enum NativeCommand {
+    /// `None` when the options are not exactly one known subcommand.
+    Board(Option<BoardCommand>),
     Superkit(Command),
     UsageReset(usage_reset::Command),
     WorkResume,
@@ -444,6 +460,39 @@ fn only_string(data: &Value, name: &str) -> Option<String> {
             name: given,
             value: CommandOptionValue::String(value),
         } if given == name => Some(value),
+        _ => None,
+    }
+}
+
+fn board_command(data: &Value) -> Option<BoardCommand> {
+    let [sub] = data.get("options")?.as_array()?.as_slice() else {
+        return None;
+    };
+    if CommandOptionType::deserialize(sub.get("type")?).ok()? != CommandOptionType::SubCommand {
+        return None;
+    }
+    let name = text_of(sub, "name")?;
+    if name == "alerts" {
+        return match only_string(sub, "state")?.as_str() {
+            "on" => Some(BoardCommand::Alerts(true)),
+            "off" => Some(BoardCommand::Alerts(false)),
+            _ => None,
+        };
+    }
+    if !sub
+        .get("options")
+        .is_none_or(|options| options.as_array().is_some_and(Vec::is_empty))
+    {
+        return None;
+    }
+    match name {
+        "work" => Some(BoardCommand::Work),
+        "usage" => Some(BoardCommand::Usage),
+        "workers" => Some(BoardCommand::Workers),
+        "refresh" => Some(BoardCommand::Refresh),
+        "channels" => Some(BoardCommand::Channels),
+        "models" => Some(BoardCommand::Models),
+        "assignments" => Some(BoardCommand::Assignments),
         _ => None,
     }
 }
@@ -483,6 +532,8 @@ pub(super) struct CommandInteraction {
     pub(super) token: String,
     pub(super) application: Snowflake,
     pub(super) channel: Snowflake,
+    /// The server it came from; `None` in a direct message.
+    pub(super) guild: Option<Snowflake>,
     pub(super) command: NativeCommand,
     pub(super) user: Option<Snowflake>,
     pub(super) user_is_bot: bool,
@@ -498,6 +549,7 @@ impl CommandInteraction {
             return None;
         }
         let command = match text_of(data, "name")? {
+            "board" => NativeCommand::Board(board_command(data)),
             "superkit" => NativeCommand::Superkit(Command::arguments(
                 &only_string(data, "setting").unwrap_or_default(),
             )),
@@ -524,6 +576,7 @@ impl CommandInteraction {
             application: id_of(raw.get("application_id"))?,
             channel: id_of(raw.get("channel_id"))
                 .or_else(|| id_of(raw.get("channel").and_then(|ch| ch.get("id"))))?,
+            guild: id_of(raw.get("guild_id")),
             command,
             user,
             user_is_bot,
@@ -690,6 +743,56 @@ mod tests {
             json!([{"name": "account", "type": 4, "value": "openai-codex/2"}, count]),
         ] {
             assert!(matches!(parse(options), usage_reset::Command::Help));
+        }
+    }
+
+    #[test]
+    fn board_commands_take_exactly_one_known_subcommand() {
+        let parse = |options: Value| {
+            let raw = json!({
+                "id": "1", "token": "abc", "application_id": "8", "channel_id": "7",
+                "type": 2, "user": {"id": "42"},
+                "data": {"type": 1, "name": "board", "options": options}
+            });
+            match CommandInteraction::parse(&raw).unwrap().command {
+                NativeCommand::Board(command) => command,
+                _ => panic!("another command"),
+            }
+        };
+        let state = |value: &str| json!([{"name": "state", "type": 3, "value": value}]);
+        for (name, command) in [
+            ("work", BoardCommand::Work),
+            ("usage", BoardCommand::Usage),
+            ("workers", BoardCommand::Workers),
+            ("refresh", BoardCommand::Refresh),
+            ("channels", BoardCommand::Channels),
+            ("models", BoardCommand::Models),
+            ("assignments", BoardCommand::Assignments),
+        ] {
+            assert_eq!(parse(json!([{"name": name, "type": 1}])), Some(command));
+            assert_eq!(
+                parse(json!([{"name": name, "type": 1, "options": state("on")}])),
+                None
+            );
+        }
+        for (value, command) in [
+            ("on", Some(BoardCommand::Alerts(true))),
+            ("off", Some(BoardCommand::Alerts(false))),
+            ("toggle", None),
+        ] {
+            assert_eq!(
+                parse(json!([{"name": "alerts", "type": 1, "options": state(value)}])),
+                command
+            );
+        }
+        for options in [
+            json!([]),
+            json!([{"name": "alerts", "type": 1}]),
+            json!([{"name": "stop", "type": 1}]),
+            json!([{"name": "work", "type": 3, "value": "work"}]),
+            json!([{"name": "work", "type": 1}, {"name": "usage", "type": 1}]),
+        ] {
+            assert_eq!(parse(options), None);
         }
     }
 

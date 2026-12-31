@@ -41,6 +41,7 @@ pub(crate) const WORKER_PICK: &str = "ops:worker-pick";
 #[derive(Clone, Copy)]
 pub(crate) enum Action<'a> {
     Model(models::Action<'a>),
+    Watched(&'a [String]),
     Panel(PanelAction<'a>),
 }
 
@@ -50,7 +51,6 @@ pub(crate) enum PanelAction<'a> {
     Usage,
     Mute,
     Watch,
-    Watched(&'a [String]),
     Workers,
     Worker(Option<&'a str>),
     Unknown,
@@ -73,7 +73,7 @@ impl<'a> Action<'a> {
             USAGE => PanelAction::Usage,
             MUTE => PanelAction::Mute,
             WATCH => PanelAction::Watch,
-            WATCHED => PanelAction::Watched(values),
+            WATCHED => return Some(Self::Watched(values)),
             WORKERS => PanelAction::Workers,
             WORKER_PICK => PanelAction::Worker(values.first().map(String::as_str)),
             _ => id

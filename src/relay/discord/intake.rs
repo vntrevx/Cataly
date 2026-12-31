@@ -22,12 +22,13 @@ use super::gateway::{self, Gateway, Handler};
 use super::questions::Cards;
 use super::tap::{DISPATCHES, Seen, Tap};
 use super::threadless::Threadless;
-use super::types::{self, CommandInteraction, Gate, NativeCommand};
+use super::types::{self, BoardCommand, CommandInteraction, Gate, NativeCommand};
 use super::{CALLBACK_BUDGET, DONE, Rest, RestError, SEEN, Snowflake, nonce};
 use crate::config::{Config, DiscordSettings, Language};
 use crate::host::lead::{Events, Lead};
 use crate::host::{Runtime, SessionEvent, Snapshot, Workflow};
 use crate::jobs::event::{Emit, EventKind, Severity};
+use crate::jobs::ops::render::{self, PanelAction};
 use crate::jobs::ops::status::LeadState;
 use crate::log;
 use crate::relay::http::{Base, status_class};
@@ -582,6 +583,7 @@ pub(crate) async fn run<T: Runtime>(
 }
 
 enum CommandAction {
+    Board(BoardCommand),
     Superkit(Command),
     UsageReset(usage_reset::Command),
     Resume(String, Arc<Snapshot>),
@@ -2044,7 +2046,7 @@ impl<T: Runtime> Intake<T> {
     }
 
     /// The room is watched now, and the owner's accounts are still those this intake started with.
-    fn command_allowed(&self, channel: Snowflake) -> bool {
+    pub(super) fn command_allowed(&self, channel: Snowflake) -> bool {
         self.watches_command_room(channel, false)
             && self.rooms_only(&self.jobs.ctx().config.borrow().discord)
     }
@@ -2064,6 +2066,20 @@ impl<T: Runtime> Intake<T> {
         sent_ms: i64,
     ) -> CommandAction {
         match command {
+            NativeCommand::Board(_) | NativeCommand::Workflow(..)
+                if !owner || !self.command_allowed(channel) =>
+            {
+                CommandAction::Refuse(self.command_refused())
+            }
+            NativeCommand::Board(Some(command)) => CommandAction::Board(command),
+            NativeCommand::Board(None) => CommandAction::Refuse(match self.language {
+                Language::Korean => {
+                    "사용법: /board work, usage, workers, alerts, refresh, channels, models 또는 assignments".into()
+                }
+                Language::English => {
+                    "Usage: /board work, usage, workers, alerts, refresh, channels, models or assignments".into()
+                }
+            }),
             NativeCommand::Superkit(command) => CommandAction::Superkit(if !owner {
                 Command::OwnerOnly
             } else if !self.watches_command_room(channel, false) {
@@ -2094,9 +2110,6 @@ impl<T: Runtime> Intake<T> {
                     Err(why) => CommandAction::Refuse(why),
                 }
             }
-            NativeCommand::Workflow(..) if !owner || !self.command_allowed(channel) => {
-                CommandAction::Refuse(self.command_refused())
-            }
             NativeCommand::Workflow(workflow, _)
                 if !crate::relay::stop::fresh(Some(sent_ms), now_ms()) =>
             {
@@ -2125,6 +2138,66 @@ impl<T: Runtime> Intake<T> {
                     ),
                 })
             }
+        }
+    }
+
+    /// The message a `/board` command shows: the card the panel's button opens.
+    async fn board_reply(
+        &self,
+        command: BoardCommand,
+        channel: Snowflake,
+        guild: Option<Snowflake>,
+    ) -> Value {
+        let (lang, enabled, home) = {
+            let config = self.jobs.ctx().config.borrow();
+            (
+                config.hub.language,
+                config.ops.destination.is_some(),
+                config.discord.guild,
+            )
+        };
+        let mut answer = if enabled {
+            let panel = |action| self.jobs.ops_press(action, channel);
+            match command {
+                BoardCommand::Work => return self.work_page(0, lang).await,
+                BoardCommand::Models => return self.models_page(guild, lang),
+                BoardCommand::Assignments => return self.assignments_page(guild, lang).await,
+                BoardCommand::Usage => panel(PanelAction::Usage).await,
+                BoardCommand::Workers => panel(PanelAction::Workers).await,
+                BoardCommand::Alerts(on) => self.jobs.set_alerts(on).await,
+                BoardCommand::Refresh => self.jobs.refresh_panel().await,
+                BoardCommand::Channels if home.is_none() || guild != home => {
+                    render::private(crate::jobs::ops::panel::watch_refusal(lang))
+                }
+                BoardCommand::Channels => panel(PanelAction::Watch).await,
+            }
+        } else {
+            // The buttons on these cards work only with a panel.
+            render::private(match lang {
+                Language::Korean => "상황판이 꺼져 있어요. `[ops] destination`을 설정해 주세요.",
+                Language::English => "The ops panel is off. Set `[ops] destination` to use it.",
+            })
+        };
+        answer.get_mut("data").map_or_default(Value::take)
+    }
+
+    async fn resume_reply(
+        &self,
+        channel: Snowflake,
+        key: &str,
+        selected: &Arc<Snapshot>,
+    ) -> String {
+        // The watch list may have changed while Discord acknowledged.
+        if !self.watches_command_room(channel, true) {
+            return "The Discord work thread is no longer watched.".into();
+        }
+        match self
+            .lanes
+            .resume_paused_thread(&channel.to_string(), key, selected)
+            .await
+        {
+            Ok(()) => "The Tern goal resumed.".into(),
+            Err(why) => format!("The Tern goal was not confirmed resumed: {why}"),
         }
     }
 
@@ -2161,7 +2234,8 @@ impl<T: Runtime> Intake<T> {
             .await;
         let deferred = matches!(
             action,
-            CommandAction::Superkit(Command::Set(_))
+            CommandAction::Board(_)
+                | CommandAction::Superkit(Command::Set(_))
                 | CommandAction::UsageReset(_)
                 | CommandAction::Resume(..)
                 | CommandAction::Workflow(..)
@@ -2180,6 +2254,13 @@ impl<T: Runtime> Intake<T> {
                     .await?;
             }
             let reply = match action {
+                CommandAction::Board(command) if self.command_allowed(channel) => {
+                    let message = self.board_reply(command, channel, interaction.guild).await;
+                    return self
+                        .rest
+                        .edit_original(self.application, &interaction.token, message)
+                        .await;
+                }
                 CommandAction::Superkit(command) => {
                     self.pipeline
                         .superkit_reply(
@@ -2206,22 +2287,12 @@ impl<T: Runtime> Intake<T> {
                     self.workflow_reply(channel, interaction.id, workflow, &task)
                         .await
                 }
-                CommandAction::UsageReset(_) | CommandAction::Workflow(..) => {
-                    self.command_refused()
+                CommandAction::Board(_)
+                | CommandAction::UsageReset(_)
+                | CommandAction::Workflow(..) => self.command_refused(),
+                CommandAction::Resume(key, selected) => {
+                    self.resume_reply(channel, &key, &selected).await
                 }
-                CommandAction::Resume(key, selected)
-                    if self.watches_command_room(channel, true) =>
-                {
-                    match self
-                        .lanes
-                        .resume_paused_thread(&channel.to_string(), &key, &selected)
-                        .await
-                    {
-                        Ok(()) => "The Tern goal resumed.".into(),
-                        Err(why) => format!("The Tern goal was not confirmed resumed: {why}"),
-                    }
-                }
-                CommandAction::Resume(..) => "The Discord work thread is no longer watched.".into(),
                 CommandAction::Refuse(why) => why,
             };
             if deferred {
@@ -2324,6 +2395,46 @@ fn workflow_command(workflow: Workflow, description: &str) -> (&'static str, Val
     (name, command)
 }
 
+/// `/board`: a subcommand for each ops panel view or action it offers.
+fn board_command() -> (&'static str, Value) {
+    let name = "board";
+    let view = |name: &str, description: &str| {
+        json!({
+            "type": CommandOptionType::SubCommand,
+            "name": name,
+            "description": description
+        })
+    };
+    let command = json!({
+        "type": CommandType::ChatInput,
+        "name": name,
+        "description": "Use the ops panel from this channel",
+        "contexts": [InteractionContextType::Guild],
+        "options": [
+            view("work", "List work sessions, with Stop buttons"),
+            view("usage", "Show every usage limit"),
+            view("workers", "Choose a worker to see its details"),
+            {
+                "type": CommandOptionType::SubCommand,
+                "name": "alerts",
+                "description": "Turn alerts on, or off for a while",
+                "options": [{
+                    "type": CommandOptionType::String,
+                    "name": "state",
+                    "description": "On, or off for the configured mute time",
+                    "required": true,
+                    "choices": [{"name": "on", "value": "on"}, {"name": "off", "value": "off"}]
+                }]
+            },
+            view("refresh", "Refresh the ops panel"),
+            view("channels", "Choose the channels Cataly watches"),
+            view("models", "Change the model of a running session"),
+            view("assignments", "Choose the model that handles a category")
+        ]
+    });
+    (name, command)
+}
+
 /// Registration must not hold up ordinary Gateway intake.
 async fn register_commands(rest: Arc<Rest>, application: Snowflake) {
     let superkit = "superkit";
@@ -2380,6 +2491,7 @@ async fn register_commands(rest: Arc<Rest>, application: Snowflake) {
         ),
     ]
     .into_iter()
+    .chain([board_command()])
     .chain(types::WORKFLOWS.map(|(workflow, description)| workflow_command(workflow, description)))
     {
         match tokio::time::timeout(

@@ -685,8 +685,8 @@ has no chat session to answer messages.
 
 **Assign a category without editing the file.** Tell Cataly “Have Opus handle the
 Development category”, “Who handles each category?” or “Unassign Development”.
-Or open **Assignments** on the Ops panel, choose the category and pick a model or
-clear the assignment. Only the owner can change it. Cataly opens a local headless work
+Or open **Assignments** on the Ops panel or with `/board assignments`, choose the category
+and pick a model or clear the assignment. Only the owner can change it. Cataly opens a local headless work
 session and saves its key as `answer_work`. No separate bot or manual reload is needed.
 The session counts against the usual work limits. Use the home channel for management.
 
@@ -1728,6 +1728,21 @@ Buttons, for the owner only (anyone else gets a private refusal): 📊 details (
 with every limit, cut at the end to fit one message), 🔄 refresh (once a minute at most), 🔕 mute
 (silences new alerts for `mute`; while muted it turns green and unmutes; the panel keeps
 updating), 📡 watched channels, and Models.
+
+When Discord sends interactions through the Gateway and `[ops] destination` is set, the owner
+can use `/board` in any watched server channel or thread. Replies are private:
+
+- `/board work`: list open work sessions with their Stop buttons;
+- `/board usage`: show every usage limit;
+- `/board workers`: choose a worker to see its details;
+- `/board alerts` with `on` or `off`: `off` silences new alerts for `mute` from now;
+- `/board refresh`: refresh the panel, once a minute at most;
+- `/board channels`: choose the watched channels;
+- `/board models`: open Models;
+- `/board assignments`: open Assignments.
+
+The last three commands require the configured `guild`. Models and Assignments controls
+also work in watched channels and threads of that server.
 
 The **Stop** button on a work list or proof card replies privately. It names PR tracking
 registrations kept for that work key, not unrelated follows. Command watches belong to
