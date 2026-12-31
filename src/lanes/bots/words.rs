@@ -132,6 +132,19 @@ pub(super) fn no_answer(name: &str, bot: &str, code: &str, language: Language) -
     }
 }
 
+/// Cataly's word in the thread that `[outgoing]` keeps a bot's answer out of it.
+pub(super) fn held_back(name: &str, language: Language) -> String {
+    match language {
+        Language::Korean => format!(
+            "{name}의 답에 `[outgoing]`에서 막아 둔 말이 있어 여기에 올리지 않았습니다. 카탈리에게 물어보면 내용을 알려 드립니다."
+        ),
+        Language::English => format!(
+            "{name}'s answer has something that `[outgoing]` blocks, so it is not shown here. Ask \
+             Cataly what it says."
+        ),
+    }
+}
+
 /// Bot Hub cannot tell whether the request reached one of the bot's accounts and holds that account.
 /// The bot itself goes on, so nobody has to lift anything.
 pub(super) const UNCONFIRMED: &str = "uncertain_account";

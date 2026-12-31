@@ -1135,6 +1135,7 @@ fn lanes(
         config.clone(),
         store.clone(),
         Arc::clone(events),
+        jobs.stream().clone(),
         crate::relay::discord::bots::BotRooms::new(config.clone(), Arc::clone(&rest)),
     );
     let lanes = crate::lanes::Lanes::new(crate::lanes::Env {

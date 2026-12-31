@@ -4,8 +4,8 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::store::Store;
 use crate::store::coord::{CoordDone, CoordWrite};
+use crate::store::{NewEvent, Store};
 
 /// Record kinds.
 pub(crate) const QUEUED: &str = "queued";
@@ -61,17 +61,32 @@ pub(crate) async fn put<T: Serialize>(
     doc: &T,
     expect: Option<i64>,
 ) -> Result<i64, String> {
+    put_with(store, kind, id, doc, expect, None).await
+}
+
+/// [`put`] with an event in the same transaction, recorded only when the document was written.
+pub(crate) async fn put_with<T: Serialize>(
+    store: &Store,
+    kind: &str,
+    id: &str,
+    doc: &T,
+    expect: Option<i64>,
+    notice: Option<NewEvent>,
+) -> Result<i64, String> {
     let doc = serde_json::to_string(doc).map_err(|e| e.to_string())?;
-    match store
-        .coord(CoordWrite::Put {
-            kind: kind.into(),
-            id: id.into(),
-            doc,
-            expect,
-        })
-        .await
-        .map_err(|e| e.to_string())?
-    {
+    let mut write = CoordWrite::Put {
+        kind: kind.into(),
+        id: id.into(),
+        doc,
+        expect,
+    };
+    if let Some(notice) = notice {
+        write = CoordWrite::WithNotice {
+            write: Box::new(write),
+            notice: Box::new(notice),
+        };
+    }
+    match store.coord(write).await.map_err(|e| e.to_string())? {
         CoordDone::Saved(v) => Ok(v),
         CoordDone::Moved => Err(MOVED.into()),
         CoordDone::Done => Err("unexpected store answer".into()),

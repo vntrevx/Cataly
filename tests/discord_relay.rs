@@ -202,6 +202,8 @@ fn reactions(fake: &FakeDiscord, message: &str) -> Vec<String> {
                 "⏳"
             } else if s.path.ends_with("/%E2%9C%85/@me") {
                 "✅"
+            } else if s.path.ends_with("/%E2%9A%A0%EF%B8%8F/@me") {
+                "⚠️"
             } else {
                 "?"
             };

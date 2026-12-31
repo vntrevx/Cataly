@@ -16,21 +16,24 @@ struct Bots {
 impl Bots {
     /// A hub registered with the fake Bot Hub, once both connected bots have their channel.
     fn start() -> Self {
-        let bots = Self::with_home(0, None);
+        let bots = Self::with(|_| {});
         bots.fake
             .wait(WAIT, |f| (rooms(f)?.1.len() == 2).then_some(()));
         bots
     }
 
-    /// The same with this type and parent of the home channel.
-    fn with_home(kind: u64, parent: Option<&str>) -> Self {
+    /// The same with `before` done to Discord first, and no wait for the channels.
+    fn with(before: impl FnOnce(&FakeDiscord)) -> Self {
         let fake = FakeDiscord::start();
         let bothub = FakeBothub::start();
         let mut hub = relay_hub(&fake, &[], "");
-        fake.channel(CH, kind, parent);
+        before(&fake);
         let config = std::fs::read_to_string(hub.config_path()).unwrap();
-        let config = config.replace("[lead]", "[cataly]");
-        hub.write_config(&format!("{config}{}", bothub.config(&hub)));
+        let config = config.replace("[lead]", "[cataly]\nstop_words = [\"중지\"]");
+        hub.write_config(&format!(
+            "{config}{}[outgoing]\nplaceholder_words = [\"lorem ipsum\"]\n",
+            bothub.config(&hub)
+        ));
         hub.start();
         ready(&hub);
         let (lead, _) = LeadBridge::connect(&hub);
@@ -106,6 +109,17 @@ impl Bots {
         });
     }
 
+    /// How many events told Cataly these words.
+    fn heard(&self, words: &str) -> i64 {
+        let db = rusqlite::Connection::open(self.hub.state().join("cataly.db")).unwrap();
+        db.query_row(
+            "SELECT count(*) FROM events WHERE kind = 'work.message' AND instr(body, ?1) > 0",
+            [words],
+            |row| row.get(0),
+        )
+        .unwrap()
+    }
+
     /// How often Cataly brought the owner into the thread (`PUT`) or took him out (`DELETE`).
     fn members(&self, method: &str, thread: &str) -> usize {
         let path = format!("/channels/{thread}/thread-members/{OWNER}");
@@ -124,6 +138,12 @@ fn rooms(fake: &FakeDiscord) -> Option<(String, BTreeMap<String, String>)> {
     let category = categories.into_values().next()?;
     let channels = fake.channels(0, Some(&category));
     Some((category, channels))
+}
+
+/// How many categories and channels Cataly has made.
+fn made(fake: &FakeDiscord) -> usize {
+    let path = format!("/guilds/{GUILD}/channels");
+    fake.calls("POST", &path).len()
 }
 
 fn words_of(message: &Value) -> &str {
@@ -212,6 +232,106 @@ fn an_answer_shows_once_whatever_happens_to_the_webhook() {
     bots.end();
 }
 
+/// The webhook goes while its first part of a long answer is posted. The rest comes through a new
+/// one, or from Cataly where it may make none.
+#[test]
+fn an_answer_goes_on_where_its_webhook_was_lost() {
+    let mut bots = Bots::start();
+    let thread = bots.open("talk", "modu", "FIRST");
+    bots.settled("talk");
+    for (words, refuse) in [("가나 ", false), ("다라 ", true)] {
+        let long = json!({ "state": "completed", "output": words.repeat(900) });
+        bots.bothub.goes(words.trim(), long);
+        let hook = bots.fake.calls("POST", "/webhooks/").pop().unwrap().path;
+        let first = bots.fake.hold("POST", &hook);
+        bots.send("talk", words.trim());
+        bots.said(&thread, words);
+        bots.fake.delete_webhooks(refuse);
+        first.send(()).unwrap();
+        bots.settled("talk");
+        let all = bots.fake.messages_in(&thread);
+        let parts: Vec<&Value> = all.iter().filter(|m| words_of(m).contains(words)).collect();
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert!(spoke(parts[0], "Modu"), "{parts:?}");
+        assert_eq!(spoke(parts[1], "Modu"), !refuse, "{parts:?}");
+        if refuse {
+            assert!(words_of(parts[1]).starts_with("**Modu**\n"), "{parts:?}");
+        }
+    }
+    bots.end();
+}
+
+/// Discord cannot show the answer for now. Cataly need not wait for that and hears it once.
+#[test]
+fn cataly_hears_an_answer_once_even_over_a_restart() {
+    let mut bots = Bots::start();
+    bots.bothub.goes("ASK", json!({ "state": "running" }));
+    let thread = bots.open("talk", "modu", "ASK");
+    bots.said(&thread, "ASK");
+    bots.asked("talk");
+    bots.fake.script_in(&thread, &[502; 100]);
+    bots.bothub.finish("ASK");
+    bots.hub
+        .until(WAIT, || (bots.heard("답: ASK") == 1).then_some(()));
+    bots.restart(|_| {});
+    bots.fake.unscript_in(&thread);
+    bots.settled("talk");
+    assert_eq!(bots.count(&thread, "답: ASK"), 1);
+    assert_eq!(bots.heard("답: ASK"), 1);
+    bots.end();
+}
+
+#[test]
+fn an_answer_that_is_not_in_the_thread_is_not_marked_done() {
+    let mut bots = Bots::start();
+    let blocked = ["PUT ⏳", "PUT ⚠️", "DELETE ⏳"];
+    // Discord takes it neither from the bot nor from Cataly.
+    bots.bothub.goes("ASK", json!({ "state": "running" }));
+    let thread = bots.open("talk", "modu", "ASK");
+    let request = bots.said(&thread, "ASK")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    bots.asked("talk");
+    bots.fake.delete_webhooks(true);
+    bots.fake.script_in(&thread, &[403]);
+    bots.bothub.finish("ASK");
+    bots.fake
+        .wait(WAIT, |f| (reactions(f, &request) == blocked).then_some(()));
+    assert_eq!(bots.count(&thread, "답: ASK"), 0);
+    bots.settled("talk");
+    assert_eq!(
+        bots.heard("답: ASK\n\nThe thread does not show all of this."),
+        1
+    );
+
+    // `[outgoing]` keeps out what a bot says as it does what Cataly says.
+    let secret = json!({ "state": "completed", "output": "Lorem ipsum dolor" });
+    bots.bothub.goes("NEXT", secret);
+    bots.send("talk", "NEXT");
+    bots.said(&thread, "`[outgoing]`");
+    let request = bots.said(&thread, "NEXT")["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    bots.fake
+        .wait(WAIT, |f| (reactions(f, &request) == blocked).then_some(()));
+    bots.settled("talk");
+    assert_eq!(bots.count(&thread, "Lorem"), 0);
+    assert_eq!(bots.heard("Lorem ipsum dolor"), 1);
+    for op in [
+        json!({ "op": "work.send", "key": "talk", "text": "lorem ipsum" }),
+        json!({ "op": "work.invite", "key": "talk", "text": "lorem ipsum" }),
+        json!({ "op": "work.open", "key": "new", "bots": ["modu"], "title": "new", "request": "lorem ipsum" }),
+    ] {
+        let (why, refused) = bots.lead.tool(&op);
+        assert!(refused && why.contains("lorem ipsum"), "{op}: {why}");
+    }
+    assert_eq!(bots.count(&thread, "lorem"), 0);
+    assert_eq!(bots.members("PUT", &thread), 0);
+    bots.end();
+}
+
 #[test]
 fn only_a_bot_that_cannot_go_on_calls_the_owner() {
     let mut bots = Bots::start();
@@ -237,6 +357,13 @@ fn only_a_bot_that_cannot_go_on_calls_the_owner() {
     bots.said(&thread, "resume modu --account");
     assert_eq!(bots.settled("talk")["owner_in_thread"], true);
     assert_eq!(bots.members("PUT", &thread), 1);
+    // His stop ends the hold as well: nothing of the task needs him any more.
+    assert_eq!(bots.settled("talk")["state"], "held");
+    let stop = FakeDiscord::message(&thread, now_id(), OWNER, "중지");
+    bots.fake.say(stop);
+    bots.hub.until(WAIT, || {
+        (bots.settled("talk")["state"] == "idle").then_some(())
+    });
     bots.send("talk", "BACK");
     bots.said(&thread, "답: BACK");
     bots.fake.wait(WAIT, |_| {
@@ -317,19 +444,35 @@ fn every_connected_bot_has_its_own_channel() {
         assert_eq!(thread["parent_id"], modu.as_str());
     }
 
+    // He can call several bots by the names he has just given their channels.
+    bots.fake.rename_channel(&dots, "nova");
+    let own = now_id();
+    bots.fake.say(FakeDiscord::message(
+        &modu,
+        own,
+        OWNER,
+        "모두의 AI, nova, BOTH",
+    ));
+    let own = own.to_string();
+    for name in ["모두의 AI", "nova"] {
+        bots.fake.wait(WAIT, |f| {
+            let mut all = f.messages_in(&own).into_iter();
+            all.find(|m| words_of(m).contains("BOTH") && spoke(m, name))
+        });
+    }
+
     // A restart makes no channel again. One he deleted comes back with new work for its bot.
     bots.fake.delete_channel(&dots);
-    let made = |f: &FakeDiscord| f.calls("POST", &format!("/guilds/{GUILD}/channels")).len();
     let first = made(&bots.fake);
     bots.restart(|_| {});
     bots.send("one", "AFTER");
     bots.said(&one, "답: AFTER");
     assert_eq!(made(&bots.fake), first);
-    bots.open("back", "REM17", "BACK");
+    bots.open("back", "nova", "BACK");
     let (same, after) = rooms(&bots.fake).unwrap();
     assert_eq!(same, category);
-    assert!(after.keys().eq(["rem17", "모두의-ai"]), "{after:?}");
-    assert_ne!(after["rem17"], dots);
+    assert!(after.keys().eq(["nova", "모두의-ai"]), "{after:?}");
+    assert_ne!(after["nova"], dots);
     assert_eq!(after["모두의-ai"], modu);
     bots.settled("back");
     bots.end();
@@ -392,10 +535,77 @@ fn a_task_closed_during_the_look_at_its_bot_stays_quiet() {
     bots.end();
 }
 
+/// Discord makes the category and a channel, but Cataly hears neither. It takes them over.
+#[test]
+fn a_channel_made_without_an_answer_is_not_made_again() {
+    let mut bots = Bots::with(|f| f.lose_channel_answers(2));
+    bots.fake.wait(WAIT, |f| (made(f) == 2).then_some(()));
+    let (category, half) = rooms(&bots.fake).unwrap();
+    assert!(half.keys().eq(["modu"]), "{half:?}");
+    let thread = bots.open("one", "modu", "ONE");
+    bots.said(&thread, "답: ONE");
+    bots.open("two", "dots", "TWO");
+    bots.settled("two");
+    assert_eq!(made(&bots.fake), 3);
+    let (same, all) = rooms(&bots.fake).unwrap();
+    assert_eq!((same, &all["modu"]), (category, &half["modu"]));
+    let thread = bots.fake.channel_now(&thread).unwrap();
+    assert_eq!(thread["parent_id"], half["modu"].as_str());
+    bots.end();
+}
+
+/// He is brought into the thread he started while Cataly closes its task.
+#[test]
+fn a_task_closed_while_its_thread_is_made_lets_the_owner_go() {
+    let mut bots = Bots::start();
+    let modu = rooms(&bots.fake).unwrap().1["modu"].clone();
+    let own = now_id();
+    bots.fake.hold_thread_starts(true);
+    bots.fake
+        .say(FakeDiscord::message(&modu, own, OWNER, "HELLO"));
+    let start = format!("/channels/{modu}/messages/{own}/threads");
+    bots.fake
+        .wait(WAIT, |f| (f.calls("POST", &start).len() == 1).then_some(()));
+    let key = format!("modu-{own}");
+    std::thread::scope(|scope| {
+        let Bots {
+            lead, hub, fake, ..
+        } = &mut bots;
+        let op = json!({ "op": "work.close", "key": key });
+        let close = scope.spawn(move || lead.tool(&op));
+        hub.json(&["status", "work", &key, "--json"]);
+        fake.hold_thread_starts(false);
+        let (text, refused) = close.join().unwrap();
+        assert!(!refused, "{text}");
+    });
+    let own = own.to_string();
+    assert_eq!(bots.members("PUT", &own), 1);
+    assert_eq!(bots.members("DELETE", &own), 1);
+    bots.end();
+}
+
+/// Discord takes its time over one channel's webhook. The bots elsewhere answer all the same.
+#[test]
+fn a_slow_channel_holds_up_no_other() {
+    let mut bots = Bots::start();
+    let dots = rooms(&bots.fake).unwrap().1["dots"].clone();
+    let hooks = format!("/channels/{dots}/webhooks");
+    let slow = bots.fake.hold("GET", &hooks);
+    let one = bots.open("one", "dots", "ONE");
+    bots.fake
+        .wait(WAIT, |f| (f.calls("GET", &hooks).len() == 1).then_some(()));
+    let two = bots.open("two", "modu", "TWO");
+    bots.said(&two, "답: TWO");
+    assert_eq!(bots.count(&one, "답: ONE"), 0);
+    slow.send(()).unwrap();
+    bots.said(&one, "답: ONE");
+    bots.end();
+}
+
 /// The bots' channels show to whoever sees the home channel. A private thread shows to its members.
 #[test]
 fn a_private_thread_as_home_gives_the_bots_no_channels() {
-    let mut bots = Bots::with_home(12, Some("600000000000000077"));
+    let mut bots = Bots::with(|f| f.channel(CH, 12, Some("600000000000000077")));
     let (why, refused) = bots.lead.tool(&json!({
         "op": "work.open", "bots": ["modu"], "key": "talk", "title": "talk", "request": "FIRST",
     }));

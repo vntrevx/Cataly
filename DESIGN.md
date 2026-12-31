@@ -492,9 +492,9 @@ limits. A task needs one Discord thread and no OMP process or worktree of its ow
 All bots share one Discord category with a channel each. A task is a thread in its bot's
 channel. The hub stores the category, the channels and each task's turns in the coordination
 store. Tasks can run concurrently. Within a task each bot gets the request and bounded recent
-history, including earlier replies as data. The lead receives its round as a `work.message`.
-A bot answers under its own name through one webhook per channel. Requests and notices
-are Cataly's own messages.
+history, including earlier replies as data. The lead receives its round as one `work.message`,
+stored together with the task. A bot answers under its own name through one webhook per
+channel. Requests and notices are Cataly's own messages. The outgoing text checks cover both.
 
 For restart recovery (**stable**), the hub saves the prompt and a stable key before delegating,
 then the returned job ID before polling. Retrying the same request finds the same job. A request

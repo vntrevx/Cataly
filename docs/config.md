@@ -871,8 +871,9 @@ lost connection, end the earlier SSH session on Cataly's machine.
 bot you registered it for. A bot you connect later gets its channel in about a minute. Each channel
 carries the bot's name: the one you gave it, or its Bot Hub ID until then. A Dot keeps its name
 from Bot Hub when both hubs run on the same machine. Rename the channel or ask Cataly to give
-the bot a name that no other bot has. Discord writes channel names in lower case with hyphens. A name you tell Cataly
-keeps its spelling in answers. You can call a bot by its name or its Bot Hub ID.
+the bot a name that no other bot has. Discord writes channel names in lower case with hyphens. A
+name you tell Cataly keeps its spelling in answers. You can call a bot by its name or its Bot Hub
+ID.
 
 **Start a task.** Ask “Which bots can you use?” (`work.bots`), then “Have Pickle draft a
 checklist for the launch.” Cataly opens a task (`work.open`) as a public thread in the first
@@ -886,9 +887,10 @@ with the bot's name on top. Requests and notices in the thread always come from 
 Check who can see the home channel before you start. Cataly reuses rooms by their saved IDs, so
 you can rename the category or move a channel. An unrelated room with the same name stays
 separate. A channel you delete comes back only when its bot gets new work. When Cataly creates a
-room, it copies the home channel's role and member overrides for viewing, posting, creating public threads,
-posting in threads, reading history, reacting, attaching files and embedding links. If home is a
-public thread, its parent supplies the overrides. A private thread cannot be home here. Later changes to home do not update those copies.
+room, it copies the home channel's role and member overrides for viewing, posting, creating public
+threads, posting in threads, reading history, reacting, attaching files and embedding links. If home
+is a public thread, its parent supplies the overrides. A private thread cannot be home here. Later
+changes to home do not update those copies.
 
 **Talk to a bot.** Write in its channel to start a task. Cataly adds you to its thread. Write there
 to continue. By default the room's bot answers. Start with “Cataly, …” to reach Cataly instead.
@@ -1620,7 +1622,8 @@ queue_expiry = "24h"
 ## `[outgoing]`
 
 Only words and characters you list here block outgoing text. The refusal names the match.
-A literal `{field}` in a reply is ordinary text.
+A literal `{field}` in a reply is ordinary text. When a Bot Hub bot's answer matches, its thread
+says that the answer was kept out, and Cataly can still tell you what it says.
 
 | Key | Type | Default | Allowed | What it does |
 |---|---|---|---|---|

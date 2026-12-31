@@ -156,6 +156,8 @@ struct State {
     files: HashMap<String, Served>,
     /// Statuses for the next profile changes, answered after they were applied.
     profile_script: Vec<u16>,
+    /// How many of the next channels are made without an answer that says so.
+    lost_channels: usize,
     webhooks: Webhooks,
 }
 
@@ -722,6 +724,11 @@ impl FakeDiscord {
         };
     }
 
+    /// The next `times` channels are created, but the answers that say so are lost.
+    pub fn lose_channel_answers(&self, times: usize) {
+        self.state.lock().unwrap().lost_channels = times;
+    }
+
     /// The next message a webhook posts is created, but the answer that says so is lost.
     pub fn lose_webhook_answer(&self) {
         self.state.lock().unwrap().webhooks.lose_answer = true;
@@ -1098,6 +1105,10 @@ fn setup_route(
                 channel["available_tags"] = Value::Array(made);
             }
             s.channels.insert(id, channel.clone());
+            if s.lost_channels > 0 {
+                s.lost_channels -= 1;
+                return Some(reply(500, &json!({ "message": "scripted", "code": 0 })));
+            }
             reply(201, &channel)
         }
         _ => return None,

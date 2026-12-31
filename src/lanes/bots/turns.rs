@@ -14,6 +14,7 @@ use super::peer::{self, Failure, Route};
 use super::words::{self, clip, needs_owner};
 use super::{Bots, CATALY, Guest, OWNER, Said, Stage, Task, ThreadStatus, Turn, lock};
 use crate::config::Language;
+use crate::jobs::event;
 use crate::lanes::oversight;
 use crate::log;
 use crate::relay::discord::RestError;
@@ -48,8 +49,6 @@ struct Run {
     queued: bool,
     /// The thread says that the bot is late.
     late: bool,
-    /// Cataly has the answer although Discord has not taken it yet.
-    told: bool,
 }
 
 impl Bots {
@@ -135,7 +134,7 @@ impl Bots {
             }
             Stage::Ready { prompt } => self.ask(&task, turn, prompt, run).await?,
             Stage::Asked { job, at_ms } => self.follow(&task, turn, job, *at_ms, run).await?,
-            Stage::Answered { .. } => self.finish(&task, turn, run).await?,
+            Stage::Answered { .. } => self.finish(&task, turn).await?,
         }
         Ok(true)
     }
@@ -622,7 +621,7 @@ impl Bots {
     }
 
     /// Posts the answer, tells Cataly once its request is answered in full, and ends the turn.
-    async fn finish(&self, task: &Task, turn: &Turn, run: &mut Run) -> Result<(), String> {
+    async fn finish(&self, task: &Task, turn: &Turn) -> Result<(), String> {
         let Some((_posting, task)) = &self.hold(task, turn).await? else {
             return Ok(());
         };
@@ -638,18 +637,21 @@ impl Bots {
             }
             Err(e) => {
                 // Cataly need not wait for Discord.
-                if last && !run.told {
-                    run.told = true;
-                    self.tell(task, turn);
+                if last {
+                    self.tell(task, turn, true).await?;
                 }
                 return Err(e.why);
             }
         };
-        if last && !run.told {
-            self.tell(task, turn);
-        }
         if last {
-            let mark = if task.problems.is_empty() {
+            // Its own answer is the newest one kept, and its message is not noted there yet.
+            let answers = task.said.iter().rev();
+            let mut earlier = answers
+                .filter(|s| !s.asked && s.round == turn.round)
+                .skip(1);
+            let shown = posted.is_some() && earlier.all(|s| s.message.is_some());
+            self.tell(task, turn, shown).await?;
+            let mark = if shown && task.problems.is_empty() {
                 Mark::Done
             } else {
                 Mark::Blocked
@@ -680,7 +682,8 @@ impl Bots {
 
     /// Posts the answer as the bot's, or as Cataly why there is none. The owner comes in first when
     /// only he can unblock the bot, so that he is notified of the message, and is out again once it
-    /// answers. Returns why he is in the thread after that, and the message.
+    /// answers. Returns why he is in the thread after that, and the message; none when the answer
+    /// itself is not in the thread.
     async fn publish(
         &self,
         task: &Task,
@@ -703,7 +706,17 @@ impl Bots {
                 guest = Some(Guest::Called);
             }
             let why = words::no_answer(&name, &turn.bot, code, self.language());
-            self.rooms.say(&task.thread, &why, &seed, None).await?
+            Some(self.rooms.say(&task.thread, &why, &seed, None).await?)
+        } else if let Err(why) = self.allowed(text) {
+            log::info(
+                "bot answer not shown",
+                &[("task", &task.key), ("error", &why)],
+            );
+            let held_back = words::held_back(&name, self.language());
+            self.rooms
+                .say(&task.thread, &held_back, &seed, None)
+                .await?;
+            None
         } else {
             let (text, file) = words::answer(&turn.bot, text, *seconds);
             let answer = Answer {
@@ -714,9 +727,8 @@ impl Bots {
                 after: task.newest(),
                 seed: &seed,
             };
-            self.rooms
-                .answer(&task.channel, &task.thread, &answer)
-                .await?
+            let rooms = &self.rooms;
+            Some(rooms.answer(&task.channel, &task.thread, &answer).await?)
         };
         if !task.problem().is_some_and(needs_owner) && guest == Some(Guest::Called) {
             match self.rooms.dismiss(&task.thread).await {
@@ -727,15 +739,16 @@ impl Bots {
                 ),
             }
         }
-        Ok((guest, Some(posted)))
+        Ok((guest, posted))
     }
 
-    /// Cataly hears the answers to its own request together, once the last bot is done.
-    fn tell(&self, task: &Task, turn: &Turn) {
-        if turn.message.is_some() {
-            return;
+    /// Cataly hears the answers to its own request together, once the last bot is done. The task
+    /// says so in the same transaction: a restart neither repeats nor loses them.
+    async fn tell(&self, task: &Task, turn: &Turn, shown: bool) -> Result<(), String> {
+        if turn.message.is_some() || turn.told {
+            return Ok(());
         }
-        let answers: Vec<String> = task
+        let mut answers: Vec<String> = task
             .said
             .iter()
             .filter(|s| s.round == turn.round && !s.asked)
@@ -751,7 +764,18 @@ impl Bots {
                 }
             })
             .collect();
-        let answers = answers.join("\n\n");
-        (self.events)(oversight::words(&task.key, &answers, true));
+        if !shown {
+            answers
+                .push("The thread does not show all of this. Tell the owner what matters.".into());
+        }
+        let heard = oversight::words(&task.key, &answers.join("\n\n"), true);
+        let notice = event::build("hub", heard, &[], false, &[], now_ms());
+        self.change_with(&task.key, Some(notice), |t| {
+            if let Some(first) = t.first(&turn.id) {
+                first.told = true;
+            }
+        })
+        .await
+        .map(drop)
     }
 }
