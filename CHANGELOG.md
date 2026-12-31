@@ -13,7 +13,9 @@
   `agy models`. Existing OMP sessions and defaults stay on OMP.
 - Ask Cataly to switch the lead between OMP and Antigravity. It checks the new
   engine before handing off recent work context to a new conversation. Existing
-  work sessions stay on their own models.
+  work sessions stay on their own models. For a switch from Antigravity to OMP,
+  Cataly accepts the owner's verified request in the current messenger message
+  as permission for that one tool call instead of asking twice.
 
 ## 0.3.4 (2026-12-30)
 

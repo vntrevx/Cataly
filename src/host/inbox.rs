@@ -372,6 +372,36 @@ fn handoff_matches(request_id: &str, row: &InboxRow) -> bool {
             .is_some_and(|line| line.starts_with(transcript::REQUEST_FROM_OWNER))
 }
 
+/// A live prompt can ask permission before its transcript receipt is confirmed.
+/// Prove membership from the hand-off's admission, never a tag in the prompt.
+pub(crate) async fn current_handoff(
+    store: &Store,
+    request_id: String,
+    delivery: &str,
+    source: &Snapshot,
+) -> bool {
+    let id = delivery.to_owned();
+    let batch = store
+        .read(move |r| {
+            let Some(Admission::Inbox(row)) = r.admission(LEAD, &request_id)? else {
+                return Ok(None);
+            };
+            if row.delivery_id.as_deref() != Some(id.as_str())
+                || !matches!(row.state.as_str(), "sent" | "delivered")
+                || !handoff_matches(&request_id, &row)
+            {
+                return Ok(None);
+            }
+            r.delivery(&id)
+        })
+        .await;
+    matches!(batch, Ok(Some(d)) if d.target == LEAD
+        && matches!(d.state.as_str(), "sent" | "delivered")
+        && d.handle == source.handle
+        && source.stop.is_none()
+        && same_session(&d, source))
+}
+
 /// A journal input may combine a previous handoff, notices and several requests. Trust
 /// the stored sender of each part, never headings in the prompt. Newest words first.
 pub(super) fn handoff_inputs(
@@ -2286,6 +2316,143 @@ mod tests {
             db.execute_batch("DELETE FROM inbox; DELETE FROM receipts")
                 .unwrap();
         }
+    }
+
+    async fn admit_switch_requests(mailbox: &Mailbox) {
+        use crate::store::relay::{OwnerWords, RelayWrite};
+
+        let store = &mailbox.store;
+        store
+            .relay(RelayWrite::Bind {
+                relay: "discord".into(),
+                account: "bot".into(),
+                owner: "owner".into(),
+            })
+            .await
+            .unwrap();
+        let now = now_ms();
+        let words = "Switch to openai-codex/gpt-6.2-sol";
+        // One batch: valid, stale, not original, bare tag, non-owner, answered, valid.
+        for seq in 1..=7 {
+            let id = format!("discord:7:{seq}");
+            let sent = match seq {
+                2 => Some(1),
+                3 => None,
+                _ => Some(now),
+            };
+            store
+                .relay(RelayWrite::Handed {
+                    relay: "discord".into(),
+                    room: "7".into(),
+                    message: seq.to_string(),
+                    seq,
+                    target: LEAD.into(),
+                    request_id: id.clone(),
+                    digest: digest("relay", words),
+                    words: Some(OwnerWords::Lead {
+                        text: words.into(),
+                        original_owner_sent_ms: sent,
+                        superkit_text: None,
+                    }),
+                })
+                .await
+                .unwrap();
+            let tag = format!("[discord 7/{seq}]");
+            let text = if seq == 4 {
+                tag
+            } else {
+                format!("{tag} request from the owner\nThe owner wrote:\n> {words}")
+            };
+            let mut message = owner(&text, Some(&id));
+            message.owner = seq != 5;
+            mailbox.admit(&message).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn engine_switch_requires_the_current_unspent_original_handoff() {
+        use crate::hub::owner::{once, take_engine_switch, word};
+        use crate::store::relay::RelayWrite;
+
+        let (mailbox, fake, session, _dir) = box_and_session("switch-proof").await;
+        streaming(&fake, &session).await;
+        let store = &mailbox.store;
+        admit_switch_requests(&mailbox).await;
+        mailbox.flush(Some(&*session)).await.unwrap();
+        let sent = mailbox.lookup("discord:7:1").await.unwrap().unwrap();
+        assert_eq!(sent.state, ReceiptState::Sent);
+        let delivery = sent.delivery_id.unwrap();
+        let mut source = (*session.snapshot()).clone();
+        source.requested_model = "agy/gemini-4-neon".into();
+        let input = |id| {
+            serde_json::json!({
+                "op": "model.set", "message": format!("discord:7/{id}"),
+                "model": "openai-codex/gpt-6.2-sol", "note": "Continue here"
+            })
+        };
+        let valid = input(1);
+        let take = async |input: &serde_json::Value, approved: &mut HashSet<String>| {
+            take_engine_switch(store, input, &delivery, &source, approved).await
+        };
+        // Catalog rejection leaves no restart claim. Even then, changing the
+        // selector or the citation spelling cannot earn a second permission.
+        let mut approved = HashSet::new();
+        let mut unlisted = valid.clone();
+        unlisted["model"] = "openai-codex/unlisted".into();
+        assert!(take(&unlisted, &mut approved).await);
+        assert!(!take(&unlisted, &mut approved).await);
+        assert!(!take(&valid, &mut approved).await);
+        let mut alternate = valid.clone();
+        alternate["message"] = "[discord 7/1]".into();
+        assert!(!take(&alternate, &mut approved).await);
+        assert!(take(&alternate, &mut HashSet::new()).await);
+        assert!(take(&input(7), &mut approved).await);
+        assert!(!take(&input(7), &mut approved).await);
+
+        store
+            .relay(RelayWrite::Answer {
+                relay: "discord".into(),
+                room: "7".into(),
+                message: "6".into(),
+                answer: "posted".into(),
+            })
+            .await
+            .unwrap();
+        for id in [2, 3, 4, 5, 6, 8] {
+            assert!(!take(&input(id), &mut HashSet::new()).await, "request {id}");
+        }
+        for (key, value) in [
+            ("model", "agy/gemini-4-neon"),
+            ("model", "no-provider"),
+            ("model", ""),
+            ("model", "foo/*"),
+            ("note", "a\nb"),
+            ("extra", "x"),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[key] = value.into();
+            assert!(!take(&invalid, &mut HashSet::new()).await);
+        }
+        let mut other = source.clone();
+        other.handle.push('2');
+        assert!(!take_engine_switch(store, &valid, &delivery, &other, &mut HashSet::new()).await);
+        other.handle.clone_from(&source.handle);
+        other.session_id = Some("other".into());
+        assert!(!take_engine_switch(store, &valid, &delivery, &other, &mut HashSet::new()).await);
+        let (_, row, _) = mailbox
+            .deliver(&owner("See [discord 7/1]", None), Some(&*session))
+            .await
+            .unwrap();
+        let later = mailbox
+            .receipt(None, row.unwrap())
+            .await
+            .delivery_id
+            .unwrap();
+        assert!(!take_engine_switch(store, &valid, &later, &source, &mut HashSet::new()).await);
+        let request = word(store, &valid).await.unwrap();
+        assert!(take(&valid, &mut HashSet::new()).await);
+        once(store, &request, "lead.restart").await.unwrap();
+        assert!(!take(&valid, &mut HashSet::new()).await);
     }
 
     #[tokio::test]

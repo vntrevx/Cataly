@@ -14,6 +14,7 @@ use super::client::{Client, ClientError};
 use crate::hub::bridge;
 
 pub(super) const ENV: &str = "CATALY_AGY_MCP";
+pub(crate) const SERVER_NAME: &str = "cataly";
 
 /// One ACP `mcpServers` entry. Neither the launch token nor the reconnect key goes on argv.
 pub(crate) fn server(
@@ -27,7 +28,7 @@ pub(crate) fn server(
     let socket = socket.to_str().ok_or("Cataly's socket path is not UTF-8")?;
     let config = json!({"socket": socket, "token": token, "handle": handle, "model": model});
     Ok(json!({
-        "name": "cataly", "command": command, "args": [],
+        "name": SERVER_NAME, "command": command, "args": [],
         "env": [{"name": ENV, "value": config.to_string()}]
     }))
 }
@@ -138,7 +139,7 @@ impl Server {
             );
             return Ok(json!({
                 "protocolVersion": version, "capabilities": {"tools": {}},
-                "serverInfo": {"name": "cataly", "version": env!("CARGO_PKG_VERSION")}
+                "serverInfo": {"name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION")}
             }));
         }
         let welcome = self.welcome.as_ref().ok_or((-32600, "Initialize first"))?;

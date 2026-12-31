@@ -116,6 +116,12 @@ choices across models and checks the selected model and effort against ACP
 `configOptions`. A private stdio MCP child exposes only the current role's Cataly
 tool. It presents the launch grant to the same hub, not to an external service.
 
+After the spend check, the host can select `allow_once` without a dialog only
+for the Antigravity lead's `model.set` call to switch to OMP through the
+`cataly` MCP tool. The hub must verify it against the owner's original request in
+the current messenger delivery. Other requests follow the usual dialog path.
+The hub still validates the call before queuing the switch.
+
 The hub binds the ACP session ID and keeps local delivery and final-answer
 records in `.cataly-agy` for the existing inbox and relay readers. Missing records
 cannot prove absence in the native conversation. Resume requires the original

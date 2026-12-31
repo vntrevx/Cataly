@@ -652,8 +652,14 @@ Within one engine `cataly chat model` changes the live model without saving it.
 
 Antigravity uses the local `headless` runtime. SSH workers, Tern sessions,
 look-only work and OMP-specific workflows still use OMP. OMP-specific settings
-and budgets do not configure Antigravity. Approve only the individual tool
-operation you intend; the existing chat and work approval controls apply.
+and budgets do not configure Antigravity.
+
+If you ask to switch the lead from Antigravity to OMP, Cataly verifies that
+the request comes from you, the owner, in the current messenger message.
+The first matching `model.set` call needs no extra prompt. A retry using the
+same message asks for approval, even if the first model was unavailable.
+Other chat and work approvals stay the same. Approve only the individual
+operation you intend.
 
 ## `[cataly]`
 

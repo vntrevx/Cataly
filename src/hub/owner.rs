@@ -848,19 +848,25 @@ async fn voice_reply(hub: &Hub, input: &Value) -> Result<String, String> {
     call(hub, method::VOICE_REPLY, params).await
 }
 
+fn engine_change(source: &crate::host::Snapshot, selector: &str) -> Result<bool, String> {
+    if !source.changes_engine(selector) {
+        return Ok(false);
+    }
+    if selector.len() > 256
+        || crate::lanes::record::model_error(selector).is_some()
+        || selector.contains("://")
+        || crate::sys::secrets::mask_all(selector) != selector
+    {
+        return Err("model: give one exact provider/id with optional :effort".into());
+    }
+    Ok(true)
+}
+
 /// Only same-engine selections can be saved for the next start of this conversation.
 async fn model(hub: &Arc<Hub>, word: &Word, input: &Value) -> Result<String, String> {
     let selector = p::MODEL.some(input)?;
     let source = hub.lead.snapshot().ok_or("no current chat to change")?;
-    let switch = source.changes_engine(selector);
-    if switch
-        && (selector.len() > 256
-            || crate::lanes::record::model_error(selector).is_some()
-            || selector.contains("://")
-            || crate::sys::secrets::mask_all(selector) != selector)
-    {
-        return Err("model: give one exact provider/id with optional :effort".into());
-    }
+    let switch = engine_change(&source, selector)?;
     // After a successful switch the very same selector is now a same-engine write.
     // A replay must not save it again, even if the owner has since changed the default.
     preflight(&hub.store, word, "lead.restart").await?;
@@ -897,13 +903,18 @@ async fn model(hub: &Arc<Hub>, word: &Word, input: &Value) -> Result<String, Str
     )
 }
 
-async fn queue_switch(
-    hub: &Arc<Hub>,
+struct SwitchRequest {
+    route: crate::store::relay::SwitchRoute,
+    request_id: String,
+    note: Option<String>,
+    follow_up: Option<String>,
+}
+
+async fn switch_request(
+    store: &Store,
     word: &Word,
-    source: Arc<crate::host::Snapshot>,
-    selector: &str,
     input: &Value,
-) -> Result<String, String> {
+) -> Result<SwitchRequest, String> {
     let note = p::NOTE
         .raw(input)
         .map(|_| p::NOTE.need(input, 1000, true).map(str::to_owned))
@@ -922,13 +933,12 @@ async fn queue_switch(
     if input.as_object().is_none_or(|args| args.len() != fields) {
         return Err("model.set takes only model, message, note? and follow_up?".into());
     }
-    let (original, sent) = original_word_at(&hub.store, &tag).await?;
+    let (original, sent) = original_word_at(store, &tag).await?;
     let now = crate::sys::now_ms();
     if original != *word || !(now - crate::store::relay::OWED_WINDOW_MS..=now).contains(&sent) {
         return Err("switching engines needs a fresh original owner instruction".into());
     }
-    let mut route = hub
-        .store
+    let (route, request_id) = store
         .read(move |r| {
             r.switch_route(
                 &original.relay,
@@ -940,7 +950,58 @@ async fn queue_switch(
         .await
         .map_err(|e| e.to_string())?
         .ok_or("cite the pending owner request before acknowledging the switch")?;
+    Ok(SwitchRequest {
+        route,
+        request_id,
+        note,
+        follow_up,
+    })
+}
+
+/// Grant a cross-engine `model.set` once per owner message in this prompt.
+/// Both citation forms share the verified word's canonical tag. Execution
+/// rechecks the request and takes the separate durable restart claim.
+pub(crate) async fn take_engine_switch(
+    store: &Store,
+    input: &Value,
+    delivery: &str,
+    source: &crate::host::Snapshot,
+    approved: &mut std::collections::HashSet<String>,
+) -> bool {
+    let Some(selector) = p::MODEL.text(input) else {
+        return false;
+    };
+    if engine_change(source, selector) != Ok(true) {
+        return false;
+    }
+    let Ok(word) = word(store, input).await else {
+        return false;
+    };
+    if preflight(store, &word, "lead.restart").await.is_err() {
+        return false;
+    }
+    let Ok(request) = switch_request(store, &word, input).await else {
+        return false;
+    };
+    crate::host::inbox::current_handoff(store, request.request_id, delivery, source).await
+        && approved.insert(word.tag())
+}
+
+async fn queue_switch(
+    hub: &Arc<Hub>,
+    word: &Word,
+    source: Arc<crate::host::Snapshot>,
+    selector: &str,
+    input: &Value,
+) -> Result<String, String> {
+    let SwitchRequest {
+        mut route,
+        note,
+        follow_up,
+        ..
+    } = switch_request(&hub.store, word, input).await?;
     claim_lead_restart(hub, word, "a chat engine switch").await?;
+    let tag = word.tag();
     let said = format!(
         "Switch to {selector} queued, not active yet. Acknowledge it in a separate final \
          reply to {tag} in place and end this turn now. Do not call chat.restart. Cataly will \
