@@ -28,22 +28,49 @@ fn install_worker_git(worker: &WorkerBox, origin: &Path) {
 
 // The real bridge also receives the hub's periodic transport heartbeat. No other
 // frame, including a command combined with a ping, may bypass the assertions.
-fn memory_frame(bridge: &mut Bridge) -> Value {
+fn heartbeat() -> Value {
+    json!({"v": 1, "id": 0, "item": {"ping": true}})
+}
+
+#[track_caller]
+fn memory_frame(bridge: &mut Bridge, expected: &str) -> Value {
     loop {
-        let frame = bridge.receive();
-        if frame != json!({"v": 1, "id": 0, "item": {"ping": true}}) {
+        let frame = bridge.receive(expected);
+        if frame != heartbeat() {
             return frame;
         }
     }
 }
 
+#[track_caller]
 fn memory_command(bridge: &mut Bridge, op: &str, session: &Value) -> Value {
-    let frame = memory_frame(bridge);
+    assert_memory_command(&memory_frame(bridge, op), op, session)
+}
+
+#[track_caller]
+fn assert_memory_command(frame: &Value, op: &str, session: &Value) -> Value {
     let cmd = &frame["item"]["cmd"];
     assert_eq!(cmd["op"], op, "{frame}");
     assert_eq!(&cmd["session"], session, "{frame}");
     assert!(cmd["n"].as_u64().is_some_and(|n| n > 0), "{frame}");
     cmd.clone()
+}
+
+#[track_caller]
+fn offer_memory(source: &mut Bridge, offer: &Value, lead: &mut Bridge, lead_session: &Value) {
+    // A hello reply can precede query registration, and a visible held cursor can
+    // precede permit release. Repeat just the watermark on heartbeats until ready.
+    let ready = loop {
+        source.send("bridge.memory", offer.clone());
+        let frame = lead.receive("memory.ready");
+        if frame != heartbeat() {
+            break assert_memory_command(&frame, "memory.ready", lead_session);
+        }
+    };
+    lead.send(
+        "bridge.memory_reply",
+        json!({ "n": ready["n"], "ready": true, "bank": BANK }),
+    );
 }
 
 fn assert_quiet(bridge: &mut Bridge, scenario: &str) {
@@ -60,7 +87,7 @@ fn assert_quiet(bridge: &mut Bridge, scenario: &str) {
             Ok(0) => panic!("{scenario}: bridge closed"),
             Ok(_) => assert_eq!(
                 serde_json::from_str::<Value>(&line).unwrap(),
-                json!({"v": 1, "id": 0, "item": {"ping": true}}),
+                heartbeat(),
                 "{scenario}: unexpected bridge output: {line}"
             ),
         }
@@ -68,11 +95,12 @@ fn assert_quiet(bridge: &mut Bridge, scenario: &str) {
     bridge.reader.get_ref().set_read_timeout(before).unwrap();
 }
 
+#[track_caller]
 fn assert_no_transfer(source: &mut Bridge, lead: &mut Bridge, scenario: &str) {
     // The watermark has no response. This reply on the same channel proves the source's
     // preceding frame made it through the worker to the hub before the silence check.
     let barrier = source.send("bridge.form", json!({}));
-    let reply = memory_frame(source);
+    let reply = memory_frame(source, "bridge.form");
     assert_eq!(reply["id"], barrier, "{scenario}: {reply}");
     assert!(reply["ok"].is_object(), "{scenario}: {reply}");
     assert_quiet(source, scenario);
@@ -166,12 +194,7 @@ fn idle_worker_memory_transfers_once_to_the_matching_lead() {
 
     let offer = json!({ "session": source_session, "latest": 1 });
     let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
-    source.send("bridge.memory", offer.clone());
-    let ready = memory_command(&mut lead, "memory.ready", lead_session);
-    lead.send(
-        "bridge.memory_reply",
-        json!({ "n": ready["n"], "ready": true, "bank": BANK }),
-    );
+    offer_memory(&mut source, &offer, &mut lead, lead_session);
     let export = memory_command(&mut source, "memory.export", source_session);
     assert_eq!(export["after"], 0, "{export}");
     assert_eq!(export["through"], 1, "{export}");
@@ -219,12 +242,7 @@ fn idle_worker_memory_transfers_once_to_the_matching_lead() {
 
     let second = "The fixture's second note has a violet tag.";
     let offer = json!({ "session": source_session, "latest": 2 });
-    source.send("bridge.memory", offer.clone());
-    let ready = memory_command(&mut lead, "memory.ready", lead_session);
-    lead.send(
-        "bridge.memory_reply",
-        json!({ "n": ready["n"], "ready": true, "bank": BANK }),
-    );
+    offer_memory(&mut source, &offer, &mut lead, lead_session);
     let export = memory_command(&mut source, "memory.export", source_session);
     assert_eq!(export["after"], 1);
     source.send(
@@ -241,12 +259,7 @@ fn idle_worker_memory_transfers_once_to_the_matching_lead() {
         let cursor: Value = serde_json::from_str(&rows.first()?.3).unwrap();
         (cursor["held"] == lost_id).then_some(())
     });
-    source.send("bridge.memory", offer);
-    let ready = memory_command(&mut lead, "memory.ready", lead_session);
-    lead.send(
-        "bridge.memory_reply",
-        json!({ "n": ready["n"], "ready": true, "bank": BANK }),
-    );
+    offer_memory(&mut source, &offer, &mut lead, lead_session);
     let recovery = memory_command(&mut lead, "memory.confirm", lead_session);
     assert_eq!(recovery["id"], lost_id);
     lead.send(

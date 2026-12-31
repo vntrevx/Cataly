@@ -1339,17 +1339,20 @@ impl Bridge {
         id
     }
 
-    fn receive(&mut self) -> Value {
+    #[track_caller]
+    fn receive(&mut self, expected: &str) -> Value {
         let mut reply = String::new();
-        let bytes = self.reader.read_line(&mut reply).unwrap();
-        assert_ne!(bytes, 0, "bridge closed without a reply");
-        serde_json::from_str(&reply).unwrap()
+        match self.reader.read_line(&mut reply) {
+            Ok(0) => panic!("bridge closed while waiting for {expected}"),
+            Err(err) => panic!("bridge read failed while waiting for {expected}: {err}"),
+            Ok(_) => serde_json::from_str(&reply).unwrap(),
+        }
     }
 
     fn call(&mut self, method: &str, params: Value) -> Value {
         let id = self.send(method, params);
         loop {
-            let v = self.receive();
+            let v = self.receive(method);
             if v["id"] == id {
                 return v["ok"].clone();
             }
