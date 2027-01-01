@@ -195,12 +195,9 @@ async fn source(
         return Err(out_of_scope());
     }
     if let Some(bots) = &threads.bots {
-        let at = watched.to_string();
-        if bots.room(&at, None).is_some() {
-            bots.check_room(&at)
-                .await
-                .map_err(|(_, why)| (false, why))?;
-        }
+        bots.check_lane(Some(watched))
+            .await
+            .map_err(|why| (false, why))?;
     }
     Ok((channel, parent))
 }
@@ -447,6 +444,7 @@ impl DiscordThreads {
                 seed,
                 &config.outgoing,
                 &uploads,
+                self.bots.as_deref(),
             )
             .await
             .outcome

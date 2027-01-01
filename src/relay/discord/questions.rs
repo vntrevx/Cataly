@@ -1101,6 +1101,36 @@ impl<T: Runtime> Intake<T> {
         body
     }
 
+    /// Check the actual destination before each write. A thread's parent is stable;
+    /// its audience can change even between creating and editing a placeholder.
+    async fn check_card_room(&self, channel: Snowflake) -> Result<(), String> {
+        let Some(bots) = self.lanes.bots().filter(|b| b.has_rooms()) else {
+            return Ok(());
+        };
+        let (kind, parent) = self.rest.channel_type(channel).await?;
+        let at = if kind.is_thread() {
+            parent
+        } else {
+            Some(channel)
+        };
+        bots.check_lane(at).await
+    }
+
+    async fn create_question(
+        &self,
+        pending: &Pending,
+        channel: Snowflake,
+        body: Value,
+    ) -> Result<Snowflake, String> {
+        if let Err(e) = self.check_card_room(channel).await {
+            // A refused part must not send the prompt elsewhere as a local notice.
+            self.cards.lock().skipped.insert(pending.key.clone());
+            return Err(e);
+        }
+        let created = self.rest.create(channel, body).await.map_err(|e| e.why)?;
+        Ok(created.id)
+    }
+
     /// Posts a card without controls: the approval reply or the question's placeholder.
     /// Returns its ID so the card can be registered before its controls are shown.
     async fn first_message(
@@ -1112,27 +1142,26 @@ impl<T: Runtime> Intake<T> {
         stamp: &str,
     ) -> Option<Snowflake> {
         let approval = pending.dialog.kind == DialogKind::Approval;
-        let posted = if approval {
+        let create = if approval {
             let mut create = json!({
                 "content": body,
                 "nonce": nonce(&format!("approval:{}:{}:{stamp}", self.bot, pending.key), 0),
             });
             super::link_reply(&mut create, channel, reply_to, true);
-            self.rest.create(channel, create).await
+            create
         } else {
             // A placeholder first, so the question's ID is known before any answer (DISC-OUT req. 66).
-            let placeholder = json!({
+            json!({
                 "content": pending.lane_key().map_or_else(
                     || typed::words(self.language).follows.to_string(),
                     |key| work_head(self.language, key),
                 ),
                 // Dialog IDs may repeat across sessions; the random stamp keeps each question its own.
                 "nonce": nonce(&format!("question:{}:{}:{stamp}", self.bot, pending.key), 0),
-            });
-            self.rest.create(channel, placeholder).await
+            })
         };
-        match posted {
-            Ok(created) => Some(created.id),
+        match self.create_question(pending, channel, create).await {
+            Ok(id) => Some(id),
             Err(e) => {
                 log::warn("question not posted; it stays local", &[("error", &e)]);
                 None
@@ -1161,6 +1190,12 @@ impl<T: Runtime> Intake<T> {
         let channel = card.channel;
         let message = card.message;
         let registered = self.mark_question(channel, message, true).await;
+        if let Err(e) = self.check_card_room(channel).await {
+            log::warn("question not shown", &[("error", &e)]);
+            self.cards.lock().skipped.insert(card.dialog);
+            self.edit_closing(channel, message, "Closed.").await;
+            return false;
+        }
         let restart = matches!(card.kind, Kind::Restart { .. });
         // Even a commands-only offer must be recoverable at startup. A new turn may have
         // withdrawn it while Discord created the placeholder or the store recorded its ID.
@@ -1223,7 +1258,7 @@ impl<T: Runtime> Intake<T> {
             "nonce": nonce(&format!("local:{}:{}", self.bot, pending.key), 0),
         });
         super::link_reply(&mut create, channel, reply_to, false);
-        if let Err(e) = self.rest.create(channel, create).await {
+        if let Err(e) = self.create_question(pending, channel, create).await {
             log::warn("local dialog notice not posted", &[("error", &e)]);
         }
     }
@@ -1374,8 +1409,8 @@ impl<T: Runtime> Intake<T> {
             let part = typed::words(self.language).part(n + 2);
             let part = json!({"content": part,
                 "nonce": nonce(&seed, 0), "components": rows});
-            let id = match self.rest.create(channel, part).await {
-                Ok(created) => created.id,
+            let id = match self.create_question(pending, channel, part).await {
+                Ok(id) => id,
                 Err(e) => {
                     log::warn("question part not posted", &[("error", &e)]);
                     // Missing pages would shift the part numbers used by typed replies.
@@ -1456,12 +1491,8 @@ impl<T: Runtime> Intake<T> {
             inner.timers.remove(dialog);
             inner.open.remove(dialog);
         }
-        self.edit_closing(
-            card.channel,
-            card.message,
-            &format!("{}\n\n{status}", card.body),
-        )
-        .await;
+        self.close(&card, &format!("{}\n\n{status}", card.body))
+            .await;
     }
 
     /// A press on the ops panel, or a choice in one of its selects: the owner's is answered by the
@@ -1693,6 +1724,11 @@ impl<T: Runtime> Intake<T> {
 
     /// Edits a card's question into its final text and clears the components of its other parts.
     async fn close(&self, card: &Card, content: &str) {
+        let content = if self.check_card_room(card.channel).await.is_ok() {
+            content
+        } else {
+            "Closed."
+        };
         self.edit_closing(card.channel, card.message, content).await;
         for part in &card.extra {
             let body = json!({ "content": "Closed.", "components": [] });
@@ -1850,6 +1886,10 @@ impl<T: Runtime> Intake<T> {
         text: &str,
         seed: &str,
     ) {
+        if let Err(e) = self.check_card_room(channel).await {
+            log::info("question notice not posted", &[("error", &e)]);
+            return;
+        }
         if let crate::relay::PartOutcome::Rejected(e)
         | crate::relay::PartOutcome::Closed(e)
         | crate::relay::PartOutcome::Uncertain(e) = self

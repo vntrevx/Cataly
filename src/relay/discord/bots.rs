@@ -130,21 +130,27 @@ pub(crate) struct Server {
 }
 
 impl Server {
+    /// A room with a different audience still exists and may have pending replies.
+    pub(crate) fn contains(&self, id: &str) -> bool {
+        self.channels.iter().any(|c| c["id"] == id)
+    }
+
     /// What a category or channel is called now; `None` when gone or no longer safe.
     pub(crate) fn name(&self, id: &str) -> Option<&str> {
         self.channels
             .iter()
-            .find(|c| c["id"] == id)?
+            .find(|c| c["id"] == id && shows_alike(c, &self.audience))?
             .get("name")?
             .as_str()
     }
 
     /// Only a single new match can account for an unanswered create.
     fn created(&self, after: i64, matches: impl Fn(&Value) -> bool) -> Option<Made> {
-        let mut found = self
-            .channels
-            .iter()
-            .filter(|c| matches(c) && id_field(c, "id").is_some_and(|id| id.seq() > after));
+        let mut found = self.channels.iter().filter(|c| {
+            matches(c)
+                && id_field(c, "id").is_some_and(|id| id.seq() > after)
+                && shows_alike(c, &self.audience)
+        });
         let only = found.next()?;
         if found.next().is_some() {
             return None;
@@ -226,25 +232,32 @@ impl Webhook {
     }
 }
 
+/// Recorded before posting, so a rename or a replacement webhook cannot change who spoke.
+/// Keep only IDs, never webhook tokens.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Delivery {
+    pub(crate) name: String,
+    pub(crate) hooks: Vec<String>,
+    /// The last message before Cataly took over from the webhook.
+    pub(crate) plain_after: Option<String>,
+}
+
 /// What a bot says in a thread.
 pub(crate) struct Answer<'a> {
     /// The bot in Bot Hub.
     pub(crate) bot: &'a str,
-    /// Its name for the owner.
-    pub(crate) name: &'a str,
+    pub(crate) delivery: &'a Delivery,
     pub(crate) text: &'a str,
     pub(crate) file: Option<&'a File>,
     /// Search for posts from an interrupted attempt only after this message.
     pub(crate) after: &'a str,
-    /// The webhook ID recorded before sending each part.
-    pub(crate) hooks: &'a [String],
     pub(crate) seed: &'a str,
 }
 
 impl Answer<'_> {
     /// The name on the bot's own messages.
     fn speaker(&self) -> String {
-        self.name.chars().take(SPEAKER_MAX).collect()
+        self.delivery.name.chars().take(SPEAKER_MAX).collect()
     }
 
     fn picture(&self) -> String {
@@ -398,13 +411,12 @@ impl BotRooms {
     pub(crate) async fn server(&self) -> Result<Server, String> {
         let (rest, config) = self.client().map_err(|e| e.why)?;
         let (guild, audience) = Self::home(&rest, &config).await.map_err(|e| e.why)?;
-        let mut channels = rest.guild_channels(guild).await.map_err(|e| e.why)?;
+        let channels = rest.guild_channels(guild).await.map_err(|e| e.why)?;
         let newest = channels
             .iter()
             .filter_map(|c| id_field(c, "id"))
             .max()
             .map_or(0, Snowflake::seq);
-        channels.retain(|c| shows_alike(c, &audience));
         Ok(Server {
             guild,
             channels,
@@ -572,7 +584,7 @@ impl BotRooms {
         channel: &str,
         thread: &str,
         answer: &Answer<'_>,
-        remember: impl Fn(Vec<String>) -> Fut,
+        remember: impl Fn(Delivery) -> Fut,
     ) -> Result<String, RestError>
     where
         Fut: Future<Output = Result<(), String>> + Send,
@@ -583,22 +595,23 @@ impl BotRooms {
         let body = parts(&config, answer.text, answer.file)?;
         let count = body.len();
         let mut pending = unsaid(&rest, &config, room, answer, body).await?;
-        if pending.plain == 0 && !pending.left.is_empty() {
-            let mut hooks = answer.hooks.to_vec();
+        if answer.delivery.plain_after.is_none() && !pending.left.is_empty() {
+            let mut delivery = answer.delivery.clone();
             for attempt in 0..2 {
                 let spoken = match self.webhook(&rest, parent).await {
                     Ok(hook) => {
                         // A replacement speaks only for the parts not yet confirmed.
                         let sent = count - pending.left.len();
                         let id = hook.id.to_string();
+                        let hooks = &mut delivery.hooks;
                         if hooks.len() != count || hooks.iter().skip(sent).any(|old| old != &id) {
                             hooks.truncate(sent);
                             hooks.resize(count, id);
-                            remember(hooks.clone())
+                            remember(delivery.clone())
                                 .await
                                 .map_err(|why| RestError::refused(&why))?;
                         }
-                        speak(&rest, &config, &hook, room, answer, &mut pending).await
+                        speak(self, &hook, thread, answer, &mut pending).await
                     }
                     Err(e) => Err(e),
                 };
@@ -615,7 +628,21 @@ impl BotRooms {
                     "a bot's answer is posted as Cataly's",
                     &[("bot", &answer.bot), ("error", &e.why)],
                 );
+                delivery.hooks.truncate(count - pending.left.len());
                 pending.left = pending.fallback(&config, answer)?;
+                // Even an earlier message from Cataly can have this exact heading and text.
+                let mut latest = route!(GET, "/channels/{room}/messages", Some(room));
+                latest.path.to_mut().push_str("?limit=1");
+                let history = super::list(rest.get(latest).await?, "Discord sent no message list")?;
+                let boundary = match history.first() {
+                    Some(message) => id_field(message, "id")
+                        .ok_or_else(|| RestError::refused("Discord sent no message ID"))?,
+                    None => id(answer.after)?,
+                };
+                delivery.plain_after = Some(boundary.to_string());
+                remember(delivery)
+                    .await
+                    .map_err(|why| RestError::refused(&why))?;
                 break;
             }
         }
@@ -765,7 +792,7 @@ impl<'a> Pending<'a> {
         } else {
             answer.text.to_string()
         };
-        let text = format!("**{}**\n{text}", answer.name);
+        let text = format!("**{}**\n{text}", answer.delivery.name);
         Ok(parts(config, &text, answer.file)?.into())
     }
 }
@@ -789,70 +816,88 @@ async fn unsaid<'a>(
     answer: &Answer<'a>,
     body: Vec<Part<'a>>,
 ) -> Result<Pending<'a>, RestError> {
-    let after = id(answer.after)?;
-    let mut since = route!(GET, "/channels/{thread}/messages", Some(thread));
-    let _ = write!(since.path.to_mut(), "?limit=100&after={after}");
-    let history = super::list(rest.get(since).await?, "Discord sent no message list")?;
-    let name = answer.speaker();
-    let head = format!("**{}**", answer.name);
-    let mut hooks = answer.hooks;
     let mut pending = Pending {
         left: body.into(),
         last: None,
         plain: 0,
     };
-    for message in history.iter().rev() {
+    let mut hooks = answer.delivery.hooks.as_slice();
+    let plain_after = answer.delivery.plain_after.as_deref().map(id).transpose()?;
+    let after = match plain_after {
+        Some(boundary) if hooks.is_empty() => boundary,
+        None if hooks.is_empty() => return Ok(pending),
+        _ => id(answer.after)?,
+    };
+    let name = answer.speaker();
+    // Discord pages backwards. Keep only possible speakers, then match the prefix forwards,
+    // including across a change of webhook or the switch to Cataly.
+    let mut history = Vec::new();
+    let mut before = None;
+    'pages: loop {
+        let page = rest.messages(thread, before, 100).await?;
+        if page.is_empty() {
+            rest.history_readable(thread).await?;
+            break;
+        }
+        for message in page {
+            let (id, room) = super::types::ids(&message)
+                .ok_or_else(|| RestError::uncertain("Discord sent no message ID"))?;
+            if room != thread || before.is_some_and(|cursor| id >= cursor) {
+                return Err(RestError::uncertain("inconsistent Discord thread history"));
+            }
+            if id <= after {
+                break 'pages;
+            }
+            before = Some(id);
+            let author = message
+                .get("author")
+                .and_then(|author| id_field(author, "id"))
+                .ok_or_else(|| RestError::uncertain("Discord sent no message author"))?;
+            if plain_after.is_some_and(|boundary| id > boundary) {
+                let bot = rest
+                    .bot_id()
+                    .await
+                    .map_err(|why| RestError::refused(&why))?;
+                if author != bot || message.get("webhook_id").is_some_and(|id| !id.is_null()) {
+                    continue;
+                }
+            } else if id_field(&message, "webhook_id") != Some(author)
+                || message.pointer("/author/username").and_then(Value::as_str)
+                    != Some(name.as_str())
+                || !hooks
+                    .iter()
+                    .any(|hook| Snowflake::parse(hook) == Some(author))
+            {
+                continue;
+            }
+            // Bound retained history to the answer and one extra page, never drop evidence.
+            if history.len() >= pending.left.len() + 100 {
+                return Err(RestError::uncertain(
+                    "too many possible posts for one answer",
+                ));
+            }
+            history.push((id, author, message));
+        }
+    }
+    let mut plain = false;
+    for (id, author, message) in history.into_iter().rev() {
+        if !plain && plain_after.is_some_and(|boundary| id > boundary) {
+            pending.left = pending.fallback(config, answer)?;
+            plain = true;
+        }
         let Some(part) = pending.left.front() else {
             break;
         };
-        let Some((id, room)) = super::types::ids(message) else {
-            continue;
-        };
-        if room != thread || id <= pending.last.unwrap_or(after) {
+        if !matches_part(&message, part) {
             continue;
         }
-        let Some(author) = id_field(&message["author"], "id") else {
-            continue;
-        };
-        if message["webhook_id"].is_null() {
-            // Do not look up our account for unrelated conversation in the thread.
-            if pending.plain == 0
-                && message["content"].as_str().and_then(|s| s.lines().next()) != Some(head.as_str())
-            {
-                continue;
-            }
-            if author
-                != rest
-                    .bot_id()
-                    .await
-                    .map_err(|why| RestError::refused(&why))?
-            {
-                continue;
-            }
-            if pending.plain == 0 {
-                let plain = pending.fallback(config, answer)?;
-                if !plain
-                    .front()
-                    .is_some_and(|first| matches_part(message, first))
-                {
-                    continue;
-                }
-                pending.left = plain;
-            } else if !matches_part(message, part) {
-                continue;
-            }
+        if plain {
             pending.plain += 1;
         } else {
             let Some((hook, remaining)) = hooks.split_first() else {
                 continue;
             };
-            if pending.plain != 0
-                || Snowflake::parse(hook) != Some(author)
-                || id_field(message, "webhook_id") != Some(author)
-                || message.pointer("/author/username").and_then(Value::as_str)
-                    != Some(name.as_str())
-                || !matches_part(message, part)
-            {
+            if Snowflake::parse(hook) != Some(author) {
                 continue;
             }
             hooks = remaining;
@@ -860,22 +905,24 @@ async fn unsaid<'a>(
         pending.left.pop_front();
         pending.last = Some(id);
     }
+    if plain_after.is_some() && !plain {
+        pending.left = pending.fallback(config, answer)?;
+    }
     Ok(pending)
 }
 
 /// Posts the parts of an answer that are not in the thread yet and returns the last one's ID.
 async fn speak(
-    rest: &Rest,
-    config: &Config,
+    rooms: &BotRooms,
     webhook: &Webhook,
-    thread: Snowflake,
+    thread: &str,
     answer: &Answer<'_>,
     pending: &mut Pending<'_>,
 ) -> Result<String, RestError> {
     let Webhook { id: hook, token } = webhook;
     while let Some((part, files)) = pending.left.front() {
         // The webhook or a previous part may have kept us waiting.
-        BotRooms::check(rest, config, thread).await?;
+        let (rest, thread) = rooms.destination(thread).await?;
         let mut post = route!(POST, "/webhooks/{hook}/{token}", Some(*hook));
         let _ = write!(post.path.to_mut(), "?wait=true&thread_id={thread}");
         let body = json!({

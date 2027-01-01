@@ -674,7 +674,7 @@ impl Timers {
                 entry.retry_ms = 0;
                 true
             }
-            CoordDone::Done => false,
+            CoordDone::Done | CoordDone::Refused(_) => false,
             CoordDone::Moved => {
                 // Nothing fired: the stored timer is no longer the one this run read.
                 log::warn(

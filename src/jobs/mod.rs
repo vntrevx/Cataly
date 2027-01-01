@@ -666,7 +666,7 @@ impl Jobs {
                 notice: Box::new(notice),
             })
             .await?;
-        if done != CoordDone::Moved {
+        if done.applied() {
             self.ctx.stream.wake_after_commit();
         }
         Ok(done)

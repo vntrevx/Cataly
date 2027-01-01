@@ -15,10 +15,10 @@ use super::words::{self, clip, needs_owner};
 use super::{Bots, CATALY, Guest, OWNER, Said, Stage, Task, ThreadStatus, Turn, lock};
 use crate::config::Language;
 use crate::jobs::event;
-use crate::lanes::oversight;
+use crate::lanes::{docs, oversight};
 use crate::log;
 use crate::relay::discord::RestError;
-use crate::relay::discord::bots::{Answer, Mark};
+use crate::relay::discord::bots::{Answer, Delivery, Mark};
 use crate::store::NewEvent;
 use crate::sys::backoff::Backoff;
 use crate::sys::{now_ms, secrets};
@@ -482,7 +482,14 @@ impl Bots {
     /// Says why the request has not gone out: Bot Hub or the bot's program is away.
     async fn away(&self, task: &Task, turn: &Turn, failure: &Failure, failures: &mut u32) {
         *failures += 1;
-        if *failures < AWAY_TRIES || turn.waits.contains(AWAY) {
+        if *failures < AWAY_TRIES {
+            return;
+        }
+        let kind = match failure {
+            Failure::Later(code) => format!("{AWAY}:{code}"),
+            _ => AWAY.to_string(),
+        };
+        if turn.waits.contains(&kind) {
             return;
         }
         let name = self.name(&turn.bot);
@@ -498,7 +505,7 @@ impl Bots {
                 "Bot Hub does not answer. This goes on when it is back.".into(),
             ),
         };
-        self.waits(task, turn, AWAY, false, &said, &failure.why())
+        self.waits(task, turn, &kind, false, &said, &failure.why())
             .await;
     }
 
@@ -587,7 +594,7 @@ impl Bots {
                 "The request to {} is still pending. {told} Do not submit it again.",
                 self.name(&turn.bot)
             );
-            notice(&task.key, &text)
+            docs::Also::Notice(notice(&task.key, &text))
         });
         // Claim the notice with the lead's event before posting. If Discord takes it but loses
         // the reply, a restart after its nonce expires must not send it again.
@@ -643,7 +650,6 @@ impl Bots {
                 (code.clone(), Some(code))
             }
         };
-        let name = self.name(&turn.bot);
         self.change(&task.key, |t| {
             let Some(first) = t.first(&turn.id) else {
                 return;
@@ -652,8 +658,7 @@ impl Bots {
                 text: text.clone(),
                 problem: problem.clone(),
                 seconds,
-                name: name.clone(),
-                hooks: Vec::new(),
+                delivery: None,
             };
             t.touched_ms = now_ms();
             if let Some(code) = &problem {
@@ -754,13 +759,17 @@ impl Bots {
             text,
             problem,
             seconds,
-            name,
-            hooks,
+            delivery,
         } = &turn.stage
         else {
             return Ok((task.guest, None));
         };
         self.present(task, turn).await?;
+        let delivery = delivery.clone().unwrap_or_else(|| Delivery {
+            name: self.name(&turn.bot),
+            ..Delivery::default()
+        });
+        let name = &delivery.name;
         let mut guest = task.guest;
         let seed = format!("bot-answer:{}", turn.id);
         let posted = if let Some(code) = problem {
@@ -785,20 +794,19 @@ impl Bots {
             let (text, file) = words::answer(&turn.bot, text, *seconds);
             let answer = Answer {
                 bot: &turn.bot,
-                name,
+                delivery: &delivery,
                 text: &text,
                 file: file.as_ref(),
                 after: task.newest(),
                 seed: &seed,
-                hooks,
             };
             let key = &task.key;
-            let remember = |ids: Vec<String>| async move {
+            let remember = |proof: Delivery| async move {
                 self.change(key, |t| {
                     if let Some(first) = t.first(&turn.id)
-                        && let Stage::Answered { hooks, .. } = &mut first.stage
+                        && let Stage::Answered { delivery, .. } = &mut first.stage
                     {
-                        hooks.clone_from(&ids);
+                        *delivery = Some(proof.clone());
                     }
                 })
                 .await
@@ -850,7 +858,7 @@ impl Bots {
             answers
                 .push("The thread does not show all of this. Tell the owner what matters.".into());
         }
-        let notice = notice(&task.key, &answers.join("\n\n"));
+        let notice = docs::Also::Notice(notice(&task.key, &answers.join("\n\n")));
         self.change_with(&task.key, Some(notice), |t| {
             if let Some(first) = t.first(&turn.id) {
                 first.told = true;

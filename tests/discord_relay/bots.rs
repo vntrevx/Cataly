@@ -162,7 +162,7 @@ impl Bots {
 }
 
 /// The bots' category and its channels by name, once there is one.
-fn rooms(fake: &FakeDiscord) -> Option<(String, BTreeMap<String, String>)> {
+pub(super) fn rooms(fake: &FakeDiscord) -> Option<(String, BTreeMap<String, String>)> {
     let categories = fake.channels(4, None);
     assert!(categories.len() <= 1, "{categories:?}");
     let category = categories.into_values().next()?;
@@ -236,6 +236,7 @@ fn a_bot_answers_under_its_own_name() {
     let read = bots.tool(&json!({ "op": "work.read", "key": "talk", "count": 1 }));
     let text = read[0]["text"].as_str().unwrap();
     assert!(text.starts_with("다라 ") && text.ends_with(" (cut)"));
+    assert!(text.len() <= 128 * 1024);
     bots.end();
 }
 
@@ -253,6 +254,21 @@ fn an_answer_shows_once_whatever_happens_to_the_webhook() {
     bots.send("talk", "FIRST");
     bots.settled("talk");
     assert_eq!(bots.count(&thread, "답: FIRST"), 2);
+
+    // An earlier invitation from Cataly can look exactly like the first ordinary part.
+    // It cannot force the real answer away from the webhook.
+    let (a, b) = ("A".repeat(1200), "B".repeat(1100));
+    bots.bothub.goes("INVITE", json!({ "state": "running" }));
+    bots.send("talk", "INVITE");
+    bots.asked("talk");
+    bots.tool(&json!({"op":"work.invite", "key":"talk", "text":format!("**Modu**\n{a}")}));
+    bots.bothub.now(
+        "INVITE",
+        Some(&json!({"state":"completed", "output":format!("{a}\n{b}")})),
+    );
+    bots.settled("talk");
+    assert!(spoke(&bots.said(&thread, &b), "Modu"));
+    assert_eq!(bots.count(&thread, &a), 2);
 
     bots.fake.delete_webhooks(false);
     bots.send("talk", "AGAIN");
@@ -277,6 +293,13 @@ fn an_answer_shows_once_whatever_happens_to_the_webhook() {
             posted["author"]["id"] = json!(OTHER);
             posted["webhook_id"] = json!(OTHER);
             bots.fake.put(posted);
+        } else {
+            // The lost ACK can be farther back than one Discord history page.
+            let last: u64 = posted["id"].as_str().unwrap().parse().unwrap();
+            for n in 1..=105 {
+                bots.fake
+                    .put(FakeDiscord::message(&thread, last + n, OTHER, "chatter"));
+            }
         }
         bots.resume();
         bots.settled("talk");
@@ -910,7 +933,7 @@ fn a_bot_needs_a_shareable_request_and_an_enabled_connection() {
     }));
     assert!(refused && why.contains("lorem ipsum"), "{why}");
 
-    bots.open("one", "modu", "FIRST");
+    let thread = bots.open("one", "modu", "FIRST");
     bots.settled("one");
     assert!(bots.hub.stop().success());
     let config = std::fs::read_to_string(bots.hub.config_path()).unwrap();
@@ -920,17 +943,19 @@ fn a_bot_needs_a_shareable_request_and_an_enabled_connection() {
         "{config}[work]\nmodel = \"fake/primary\"\ncwd = {cwd}\n"
     ));
     bots.resume();
-    let why = bots
-        .hub
-        .call(
-            "lane",
-            json!({
-                "op":"open", "key":"one", "title":"Local only", "brief":"LOCAL WORK",
-                "checks":[{"kind":"command","argv":["true"]}],
-            }),
-        )
-        .unwrap_err();
+    let mut local = json!({
+        "op":"open", "key":"one", "title":"Local only", "brief":"LOCAL WORK",
+        "checks":[{"kind":"command","argv":["true"]}],
+    });
+    let why = bots.hub.call("lane", local.clone()).unwrap_err();
     assert!(why.contains("reserved by a bot task"), "{why}");
+    local["key"] = json!("other");
+    local["thread"] = json!(format!("discord:{thread}"));
+    let why = bots.hub.call("lane", local).unwrap_err();
+    assert!(
+        why.contains("reserved by a bot task") && why.contains(&thread),
+        "{why}"
+    );
     let (why, refused) = bots.lead.tool(&json!({
         "op": "work.send", "key": "one", "text": "DISABLED", "bots": ["modu"],
     }));

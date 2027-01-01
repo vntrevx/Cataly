@@ -77,11 +77,15 @@ pub(super) fn title_of(text: &str) -> Option<String> {
 }
 
 pub(super) fn clip(text: &str, bytes: usize) -> String {
+    const CUT: &str = " (cut)";
     if text.len() <= bytes {
         return text.to_string();
     }
-    let end = text.floor_char_boundary(bytes);
-    format!("{} (cut)", text.get(..end).unwrap_or_default())
+    let Some(space) = bytes.checked_sub(CUT.len()) else {
+        return String::new();
+    };
+    let end = text.floor_char_boundary(space);
+    format!("{}{CUT}", text.get(..end).unwrap_or_default())
 }
 
 /// Bot Hub takes no longer request.

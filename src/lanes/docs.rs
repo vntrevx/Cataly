@@ -5,6 +5,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::store::coord::{CoordDone, CoordWrite};
+use crate::store::lead::OwnerAdmission;
 use crate::store::{NewEvent, Store};
 
 /// Record kinds.
@@ -75,9 +76,11 @@ pub(crate) async fn put<T: Serialize>(
     put_with(store, kind, id, doc, expect, None).await
 }
 
-/// An event or a delivery receipt recorded only when the document was written.
+/// A record committed only when the document was written.
+#[derive(Clone)]
 pub(super) enum Also {
     Notice(NewEvent),
+    Owner(OwnerAdmission),
     Receipt {
         target: String,
         request_id: String,
@@ -107,6 +110,10 @@ pub(super) async fn put_with<T: Serialize>(
             write: Box::new(write),
             notice: Box::new(notice),
         },
+        Some(Also::Owner(owner)) => CoordWrite::WithOwner {
+            put: Box::new(write),
+            owner,
+        },
         Some(Also::Receipt {
             target,
             request_id,
@@ -121,6 +128,7 @@ pub(super) async fn put_with<T: Serialize>(
     match store.coord(write).await.map_err(|e| e.to_string())? {
         CoordDone::Saved(v) => Ok(v),
         CoordDone::Moved => Err(MOVED.into()),
+        CoordDone::Refused(why) => Err(format!("{why}; this action runs once per owner message")),
         CoordDone::Done => Err("unexpected store answer".into()),
     }
 }

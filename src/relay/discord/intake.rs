@@ -2211,10 +2211,21 @@ impl<T: Runtime> Intake<T> {
         task: &str,
     ) -> String {
         let thread = self.watches_command_room(channel, true);
-        let (Ok(result) | Err(result)) = self
-            .lanes
-            .discord_workflow(channel, id, thread, workflow, task)
-            .await;
+        let run = async {
+            // Starting a new thread checks the source at creation. An existing
+            // work thread goes straight to work.send, bypassing message intake.
+            if thread && let Some(bots) = self.lanes.bots() {
+                let parent = {
+                    let scope = self.scope();
+                    scope.thread_parent(channel, scope.threads.get(&channel).copied())
+                };
+                bots.check_lane(parent).await?;
+            }
+            self.lanes
+                .discord_workflow(channel, id, thread, workflow, task)
+                .await
+        };
+        let (Ok(result) | Err(result)) = run.await;
         let mut reply = format!("/{} · {result}", workflow.name());
         if let Some((end, _)) = reply.char_indices().nth(1900) {
             reply.truncate(end);

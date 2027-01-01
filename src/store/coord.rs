@@ -50,8 +50,7 @@ pub(crate) enum CoordWrite {
         doc: Option<String>,
     },
     /// Applies `write` and appends `notice` in the same transaction, the notice only when the
-    /// write took effect (any answer but [`CoordDone::Moved`]): a stop between the two can neither
-    /// lose the event nor record it twice.
+    /// write took effect: a stop between the two can neither lose the event nor record it twice.
     WithNotice {
         write: Box<CoordWrite>,
         notice: Box<super::NewEvent>,
@@ -63,6 +62,11 @@ pub(crate) enum CoordWrite {
         request_id: String,
         digest: String,
     },
+    /// Spend the owner's word only if this [`CoordWrite::Put`] wins its compare-and-swap.
+    WithOwner {
+        put: Box<CoordWrite>,
+        owner: super::lead::OwnerAdmission,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,7 +75,15 @@ pub(crate) enum CoordDone {
     Saved(i64),
     /// The stored version differs from the one expected.
     Moved,
+    /// The owner message could not be spent.
+    Refused(String),
     Done,
+}
+
+impl CoordDone {
+    pub(crate) fn applied(&self) -> bool {
+        matches!(self, Self::Saved(_) | Self::Done)
+    }
 }
 
 pub(super) fn version(tx: &Transaction<'_>, kind: &str, id: &str) -> rusqlite::Result<Option<i64>> {
@@ -98,28 +110,45 @@ pub(super) fn replace(
     )
 }
 
+fn put(
+    tx: &Transaction<'_>,
+    write: &CoordWrite,
+    owner: Option<&super::lead::OwnerAdmission>,
+    now: i64,
+) -> rusqlite::Result<CoordDone> {
+    let CoordWrite::Put {
+        kind,
+        id,
+        doc,
+        expect,
+    } = write
+    else {
+        return Err(rusqlite::Error::InvalidQuery);
+    };
+    let stored = version(tx, kind, id)?;
+    if let Some(want) = expect
+        && stored.unwrap_or(0) != *want
+    {
+        return Ok(CoordDone::Moved);
+    }
+    if let Some(owner) = owner
+        && let super::lead::LeadDone::Refused(why) = super::lead::spend_once(tx, owner, now)?
+    {
+        return Ok(CoordDone::Refused(why));
+    }
+    let version = stored.unwrap_or(0) + 1;
+    tx.execute(
+        "INSERT INTO coord (kind, id, version, at_ms, doc) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (kind, id) DO UPDATE SET version = ?3, at_ms = ?4, doc = ?5",
+        params![kind, id, version, now, doc],
+    )?;
+    Ok(CoordDone::Saved(version))
+}
+
 pub(crate) fn write(tx: &Transaction<'_>, w: &CoordWrite, now: i64) -> rusqlite::Result<CoordDone> {
     match w {
-        CoordWrite::Put {
-            kind,
-            id,
-            doc,
-            expect,
-        } => {
-            let stored = version(tx, kind, id)?;
-            if let Some(want) = expect
-                && stored.unwrap_or(0) != *want
-            {
-                return Ok(CoordDone::Moved);
-            }
-            let version = stored.unwrap_or(0) + 1;
-            tx.execute(
-                "INSERT INTO coord (kind, id, version, at_ms, doc) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT (kind, id) DO UPDATE SET version = ?3, at_ms = ?4, doc = ?5",
-                params![kind, id, version, now, doc],
-            )?;
-            Ok(CoordDone::Saved(version))
-        }
+        CoordWrite::Put { .. } => put(tx, w, None, now),
+        CoordWrite::WithOwner { put: doc, owner } => put(tx, doc, Some(owner), now),
         CoordWrite::Delete { kind, id } => {
             tx.execute(
                 "DELETE FROM coord WHERE kind = ?1 AND id = ?2",
@@ -146,7 +175,7 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &CoordWrite, now: i64) -> rusqlite:
             notice,
         } => {
             let done = write(tx, inner, now)?;
-            if done != CoordDone::Moved {
+            if done.applied() {
                 super::writer::append_events(tx, vec![notice.as_ref().clone()])?;
             }
             Ok(done)
@@ -158,7 +187,7 @@ pub(crate) fn write(tx: &Transaction<'_>, w: &CoordWrite, now: i64) -> rusqlite:
             digest,
         } => {
             let done = write(tx, inner, now)?;
-            if done != CoordDone::Moved {
+            if done.applied() {
                 tx.execute(
                     "INSERT INTO receipts (target, request_id, digest, created_ms) VALUES (?1, ?2, ?3, ?4)",
                     params![target, request_id, digest, now],
@@ -257,6 +286,31 @@ mod tests {
         assert_eq!(ids, ["a", "b", "c", "d"]);
         let one = store.read(|r| r.coord("item", "d")).await.unwrap().unwrap();
         assert_eq!(one.version, 1);
+
+        // A stale task version does not consume the owner's stop. A replay cannot
+        // change even a newer version of the task.
+        let stop = |version| CoordWrite::WithOwner {
+            put: Box::new(put("d", Some(version))),
+            owner: crate::store::lead::OwnerAdmission {
+                identity: "work.stop:d:discord:123/456".into(),
+                admitted_ms: crate::sys::now_ms(),
+            },
+        };
+        assert_eq!(store.coord(stop(0)).await.unwrap(), CoordDone::Moved);
+        assert_eq!(store.coord(stop(1)).await.unwrap(), CoordDone::Saved(2));
+        assert!(matches!(
+            store.coord(stop(2)).await.unwrap(),
+            CoordDone::Refused(_)
+        ));
+        assert_eq!(
+            store
+                .read(|r| r.coord("item", "d"))
+                .await
+                .unwrap()
+                .unwrap()
+                .version,
+            2
+        );
     }
 
     #[tokio::test]

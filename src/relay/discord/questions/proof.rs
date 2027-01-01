@@ -221,6 +221,7 @@ impl<T: Runtime> Intake<T> {
             };
             at
         };
+        self.check_card_room(at.0).await?;
         // Discord delivers a press as soon as a button is visible: register the card first
         // (DISC-OUT req. 66, 69). A failed edit leaves no button to press, and the next pass
         // finds the message again by its marker.
@@ -287,6 +288,7 @@ impl<T: Runtime> Intake<T> {
         // Its buttons come with the edit after the card is registered (see `sync_proof`).
         super::super::put(&mut payload, "components", json!([]));
         super::super::put(&mut payload, "nonce", json!(view.stamp));
+        self.check_card_room(channel).await?;
         let posted = self
             .rest
             .create_with(channel, payload, view.upload().as_slice())

@@ -783,10 +783,7 @@ fn reset(tx: &Transaction<'_>, relay: &str) -> rusqlite::Result<()> {
     if relay == "discord" {
         use crate::lanes::bots;
         tx.execute("DELETE FROM receipts WHERE target GLOB 'bot:*'", [])?;
-        tx.execute(
-            "DELETE FROM open_dedupe WHERE key IN (SELECT id FROM coord WHERE kind = ?1)",
-            [bots::TASK],
-        )?;
+        tx.execute("DELETE FROM open_dedupe WHERE digest GLOB 'bot:*'", [])?;
         tx.execute(
             "DELETE FROM coord WHERE kind IN (?1, ?2, ?3, ?4)",
             [review::KIND, bots::HOME, bots::CATEGORY, bots::TASK],
@@ -1945,6 +1942,23 @@ fn read_original<T>(
 }
 
 impl Reads {
+    /// Check a suspended bot task's two reserved identifiers without loading task bodies.
+    pub(crate) fn bot_reservation(
+        &self,
+        key: &str,
+        thread: Option<&str>,
+    ) -> rusqlite::Result<Option<String>> {
+        self.0
+            .query_row(
+                "SELECT id FROM coord WHERE kind = ?1 AND id = ?2 \
+             UNION ALL SELECT 'discord:' || ?3 FROM coord \
+             WHERE ?3 IS NOT NULL AND kind = ?1 AND doc ->> '$.thread' = ?3 LIMIT 1",
+                params![crate::lanes::bots::TASK, key, thread],
+                |row| row.get(0),
+            )
+            .optional()
+    }
+
     pub(crate) fn restart_result_allowed(
         &self,
         relay: &str,
@@ -3864,7 +3878,9 @@ mod tests {
                ('bot_task', 'one', 1, 1, '{"turns":[{}]}'), ('bot_task', 'two', 1, 1, '{"turns":[]}');
                INSERT INTO receipts (target, request_id, digest, created_ms) VALUES
                ('bot:one', 'ask', 'd', 1), ('bot:two', 'ask', 'd', 1);
-               INSERT INTO open_dedupe (request_id, digest, key, created_ms) VALUES ('open','d','one',1);"#
+               INSERT INTO open_dedupe (request_id, digest, key, outcome, created_ms) VALUES
+               ('open','bot:d','one','started',1), ('unconfirmed','bot:e','three',NULL,1),
+               ('local','d','one','cancelled',1);"#
         )?;
         crate::store::host::maintain(&tx, crate::sys::now_ms())?;
         let remaining = || {
@@ -3878,9 +3894,12 @@ mod tests {
         reset(&tx, "discord")?;
         assert_eq!(remaining()?, 0);
         assert_eq!(
-            tx.query_row("SELECT count(*) FROM open_dedupe", [], |row| row
-                .get::<_, i64>(0))?,
-            0
+            tx.query_row(
+                "SELECT group_concat(request_id || ':' || outcome) FROM open_dedupe",
+                [],
+                |row| row.get::<_, String>(0)
+            )?,
+            "local:cancelled"
         );
         Ok(())
     }

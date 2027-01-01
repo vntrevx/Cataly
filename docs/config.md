@@ -942,8 +942,8 @@ Write again in the thread to continue. `work.close` also dismisses you. Cataly m
 message to stop or close a bot task on your behalf.
 
 Before rollback, finish or stop bot tasks and remove `[cataly.bothub]`. Earlier versions cannot
-resume these tasks. Removing the table disables the connection but leaves the task keys
-reserved. Enabling it again resumes pending work. Resetting Discord forgets bot rooms,
+resume these tasks. Removing the table disables the connection but leaves task keys and
+Discord threads reserved. Enabling it again resumes pending work. Resetting Discord forgets bot rooms,
 tasks and their receipts on this hub. To revoke
 access, stop Bot Hub, run `python3 -B bothub.py peers unlink cataly pickle` for each target
 using its Bot Hub ID, then restart Bot Hub.

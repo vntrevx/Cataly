@@ -31,8 +31,9 @@ use crate::params as p;
 use crate::relay::discord::Snowflake;
 use crate::relay::discord::bots::{BotRooms, Mark, NAME_MAX, Server};
 use crate::relay::{Inbound, text};
+use crate::store::Store;
 use crate::store::lanes::LaneWrite;
-use crate::store::{NewEvent, Store};
+use crate::store::lead::OwnerAdmission;
 use crate::sys::{now_ms, secrets};
 use peer::Failure;
 use words::{
@@ -60,6 +61,9 @@ struct Home {
     /// What the owner calls the bot, once he has said so to Cataly or on Discord.
     name: Option<String>,
     channel: Option<String>,
+    /// No longer watched, but previously admitted work may still address these channels.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    previous: BTreeSet<String>,
     /// The channel's name as Discord wrote it. Another one there now is the owner's.
     shown: Option<String>,
     /// What the owner writes in the channel from this instant on is for the bot.
@@ -111,10 +115,7 @@ enum Stage {
         text: String,
         problem: Option<String>,
         seconds: i64,
-        /// The name and webhook IDs used for these parts, even if the channel is renamed
-        /// or its webhook replaced before Discord confirms the post. Never store tokens.
-        name: String,
-        hooks: Vec<String>,
+        delivery: Option<crate::relay::discord::bots::Delivery>,
     },
 }
 
@@ -587,7 +588,7 @@ impl Bots {
         self.store_with(task, read_at, None).await
     }
 
-    /// [`Self::store_task`] with its event or receipt, both or neither.
+    /// [`Self::store_task`] with its companion record, both or neither.
     async fn store_with(
         &self,
         task: &Task,
@@ -614,11 +615,11 @@ impl Bots {
         self.change_with(key, None, f).await
     }
 
-    /// [`Self::change`] with an event for Cataly, both or neither.
+    /// [`Self::change`] with a companion record, both or neither.
     async fn change_with<T>(
         &self,
         key: &str,
-        notice: Option<NewEvent>,
+        also: Option<docs::Also>,
         mut f: impl FnMut(&mut Task) -> T,
     ) -> Result<(Task, T), String> {
         loop {
@@ -626,10 +627,7 @@ impl Bots {
                 .await?
                 .ok_or_else(|| format!("no bot task {key}"))?;
             let out = f(&mut task);
-            match self
-                .store_with(&task, version, notice.clone().map(docs::Also::Notice))
-                .await
-            {
+            match self.store_with(&task, version, also.clone()).await {
                 Ok(()) => return Ok((task, out)),
                 Err(e) if e == docs::MOVED => {}
                 Err(e) => return Err(e),
@@ -914,7 +912,10 @@ impl Bots {
                 }
             },
         };
-        home.channel = Some(made.id.clone());
+        if let Some(old) = home.channel.replace(made.id.clone()) {
+            home.previous.insert(old);
+            home.previous.retain(|id| server.contains(id));
+        }
         home.shown = Some(made.name);
         home.since_ms = made.since_ms;
         self.store_home(&home, version).await?;
@@ -967,7 +968,9 @@ impl Bots {
         self.allowed(title)?;
         let text = self.brief(p::REQUEST.some(input)?)?;
         let names = p::BOTS.list(input);
+        // Reset owns these opens, not every past use of the same work key.
         let digest = inbox::digest("bot.open", &json!([key, title, names, text]).to_string());
+        let digest = format!("bot:{digest}");
         if let Some(id) = id
             && let Some(result) = lanes.replayed_open(id.into(), &digest, false).await?
         {
@@ -979,13 +982,14 @@ impl Bots {
         }
         let bots = self.called(&names).await?;
         let first = bots.first().ok_or("bots: name at least one")?;
-        let channel = self.place(first).await?;
-        lanes.remember_open_id(id, &digest, key).await?;
         let cataly = match self.language() {
             Language::Korean => "카탈리",
             Language::English => "Cataly",
         };
         let card = format!("**{title}**\n-# {cataly} → {}", self.names(&bots));
+        self.allowed(&card)?;
+        let channel = self.place(first).await?;
+        lanes.remember_open_id(id, &digest, key).await?;
         let seed = format!("bot-task:{key}:{}", now_ms());
         let card = self
             .rooms
@@ -1106,10 +1110,16 @@ impl Bots {
 
     /// Drops the turns that have not ended and what the task was held up by; returns the task after
     /// that. What came after a stop was `sent` stays.
-    async fn stop(&self, key: &str, sent: Option<i64>, close: bool) -> Result<Task, String> {
+    async fn stop(
+        &self,
+        key: &str,
+        sent: Option<i64>,
+        close: bool,
+        owner: Option<OwnerAdmission>,
+    ) -> Result<Task, String> {
         let _posting = super::turn_lock(&self.posting, key).lock_owned().await;
         let (task, dropped) = self
-            .change(key, |t| {
+            .change_with(key, owner.map(docs::Also::Owner), |t| {
                 let count = t
                     .turns
                     .iter()
@@ -1152,16 +1162,17 @@ impl Bots {
         task: &Task,
         op: &str,
     ) -> Result<Value, String> {
-        if *caller == Caller::Lead {
+        let owner = if *caller == Caller::Lead {
             let word = owner::lifecycle_word(&self.store, input, &task.key).await?;
-            owner::once(&self.store, &word, &format!("work.{op}:{}", task.key)).await?;
-        }
+            Some(word.admission(&format!("work.{op}:{}", task.key)))
+        } else {
+            None
+        };
+        // Its thread can have been made since it was read.
+        let task = self.stop(&task.key, None, op == "close", owner).await?;
         if op == "stop" {
-            self.stop(&task.key, None, false).await?;
             return Ok(json!("stopped"));
         }
-        // Its thread can have been made since it was read.
-        let task = self.stop(&task.key, None, true).await?;
         self.show_card(&task.key, Some(Mark::Done)).await;
         if task.made
             && let Err(e) = self.rooms.dismiss(&task.thread).await
@@ -1189,7 +1200,7 @@ impl Bots {
                     return Some(Err("this button belongs to an earlier request".into()));
                 }
                 Some(
-                    self.stop(key, Some(task.touched_ms), false)
+                    self.stop(key, Some(task.touched_ms), false, None)
                         .await
                         .map(|_| STOPPED.into()),
                 )
@@ -1292,11 +1303,11 @@ impl Bots {
             .rev()
             .take(count.min(super::READ_MAX))
             .map_while(|s| {
-                if left == 0 {
+                let text = words::clip(&s.text, left);
+                if text.is_empty() {
                     return None;
                 }
-                let text = words::clip(&s.text, left);
-                left = left.saturating_sub(text.len());
+                left -= text.len();
                 Some(json!({ "from": self.speaker(&s.by), "text": text, "at_ms": s.at_ms }))
             })
             .collect();
@@ -1325,17 +1336,18 @@ impl Bots {
 
     /// Checks under the work-session opening lock, also held when opening a bot task.
     pub(super) async fn check_open(&self, key: &str, thread: Option<&str>) -> Result<(), String> {
-        // Disabling Bot Hub suspends delivery, not ownership of the key. Don't load the
-        // whole task index or expose its contents while intake is off.
+        // Disabling Bot Hub suspends delivery, not ownership of the key or thread.
+        let room = thread.and_then(|t| t.strip_prefix("discord:"));
         if !self.ready() {
             let wanted = key.to_string();
+            let room = room.map(str::to_string);
             let reserved = self
                 .store
-                .read(move |r| Ok(r.coord(TASK, &wanted)?.is_some()))
+                .read(move |r| r.bot_reservation(&wanted, room.as_deref()))
                 .await
                 .map_err(|e| e.to_string())?;
-            return if reserved {
-                Err(format!("{key} is reserved by a bot task"))
+            return if let Some(target) = reserved {
+                Err(format!("{target} is reserved by a bot task"))
             } else {
                 Ok(())
             };
@@ -1346,7 +1358,7 @@ impl Bots {
                 "{key} is already a bot's task; go on with work.send"
             ));
         }
-        if let Some(room) = thread.and_then(|t| t.strip_prefix("discord:"))
+        if let Some(room) = room
             && let Some(task) = index.threads.get(room)
         {
             return Err(format!("discord:{room} belongs to bot task {task}"));
@@ -1385,13 +1397,54 @@ impl Bots {
             .map_err(|e| (e.lasting() || !self.ready(), e.why))
     }
 
+    /// Retired rooms need the same checks as currently watched ones.
+    pub(crate) fn has_rooms(&self) -> bool {
+        self.index
+            .get()
+            .is_some_and(|index| !lock(index).homes.is_empty())
+    }
+
+    /// Replacing a channel changes intake, not the audience of a pending reply.
+    fn guarded_channel(&self, channel: &str) -> bool {
+        self.index.get().is_some_and(|index| {
+            lock(index).homes.values().any(|home| {
+                home.channel.as_deref() == Some(channel) || home.previous.contains(channel)
+            })
+        })
+    }
+
+    /// A work thread shares its parent channel's audience, even before intake has
+    /// saved a position for it. Only the parent ID is stable, not its permissions.
+    pub(crate) async fn check_lane(&self, channel: Option<Snowflake>) -> Result<(), String> {
+        // A recovered lane can post before Discord intake loads the bots.
+        if self.index.get().is_none() && Self::configured(&self.config.borrow()).is_none() {
+            return Ok(());
+        }
+        if lock(self.index().await?).homes.is_empty() {
+            return Ok(());
+        }
+        let at = channel.ok_or("missing Discord thread parent")?.to_string();
+        if !self.guarded_channel(&at) {
+            return Ok(());
+        }
+        self.check_room(&at).await.map_err(|(_, why)| why)
+    }
+
     /// An answer can wait in the outbox while permissions change. An ordinary thread
     /// in a bot's channel has no task record; intake kept its parent with its position.
     pub(crate) async fn check_reply(&self, room: &str) -> Result<(), (bool, String)> {
-        if self.room(room, None).is_none() {
-            if self.index.get().is_none_or(|i| lock(i).homes.is_empty()) {
+        let Some(index) = self.index.get() else {
+            return Ok(());
+        };
+        let task = {
+            let index = lock(index);
+            let task = index.threads.contains_key(room);
+            if !task && index.homes.is_empty() {
                 return Ok(());
             }
+            task
+        };
+        if !task && !self.guarded_channel(room) {
             let at = room.to_string();
             let position = self
                 .store
@@ -1399,7 +1452,7 @@ impl Bots {
                 .await
                 .map_err(|e| (false, e.to_string()))?;
             let parent = position.as_ref().and_then(|p| p.parent.as_deref());
-            if self.room(room, parent).is_none() {
+            if !parent.is_some_and(|id| self.guarded_channel(id)) {
                 return Ok(());
             }
         }
@@ -1565,7 +1618,7 @@ impl Bots {
                 .collect(),
         };
         for key in &keys {
-            self.stop(key, Some(sent), false).await?;
+            self.stop(key, Some(sent), false, None).await?;
         }
         self.show(at, message, Some(Mark::Done), None).await;
         Ok(())

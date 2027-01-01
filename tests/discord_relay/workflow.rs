@@ -2,6 +2,7 @@
 //! accepted command here ends in a refusal; a workflow that runs needs stock OMP.
 
 use super::*;
+use rusqlite::OptionalExtension;
 use std::fmt::Write as _;
 
 const NAMES: [&str; 5] = [
@@ -17,7 +18,14 @@ const UNWATCHED: &str = "600000000000000099";
 
 /// A live hub with work sessions and managed Superkit off; `local` declares a plugin folder.
 fn workflow_hub(fake: &FakeDiscord, local: bool) -> (TestHub, PathBuf) {
-    let mut hub = relay_hub(fake, &[], "\n[hub]\nlanguage = \"en\"\n");
+    let (mut hub, cwd) = workflow_setup(fake, local);
+    hub.start();
+    ready(&hub);
+    (hub, cwd)
+}
+
+fn workflow_setup(fake: &FakeDiscord, local: bool) -> (TestHub, PathBuf) {
+    let hub = relay_hub(fake, &[], "\n[hub]\nlanguage = \"en\"\n");
     let cwd = hub.root.join("work");
     let mut config = std::fs::read_to_string(hub.config_path()).unwrap();
     write!(
@@ -36,8 +44,6 @@ fn workflow_hub(fake: &FakeDiscord, local: bool) -> (TestHub, PathBuf) {
         .unwrap();
     }
     hub.write_config(&config);
-    hub.start();
-    ready(&hub);
     (hub, cwd)
 }
 
@@ -244,6 +250,91 @@ fn discord_workflow_in_a_channel_opens_one_thread_and_one_work_session() {
     let file = sessions[0]["session_file"].as_str().unwrap();
     let transcript = std::fs::read_to_string(file).unwrap_or_default();
     assert!(!transcript.contains(MARK), "{transcript}");
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn a_workflow_in_a_bot_channel_keeps_its_original_audience() {
+    let fake = FakeDiscord::start();
+    let bothub = support::bothub::FakeBothub::start();
+    let (mut hub, _) = workflow_setup(&fake, true);
+    let config = std::fs::read_to_string(hub.config_path())
+        .unwrap()
+        .replace("[lead]", "[cataly]");
+    hub.write_config(&format!("{config}{}", bothub.config(&hub)));
+    let hidden = json!([{"id":GUILD,"type":0,"allow":"0","deny":"1024"}]);
+    fake.overwrites(CH, hidden.clone());
+    hub.start();
+    ready(&hub);
+    // Discord creates the rooms before intake watches CH and both bot channels.
+    hub.until(WAIT, || {
+        (status(&hub)["health"]["watched_channels"] == 3).then_some(())
+    });
+    let modu = bots::rooms(&fake).unwrap().1.remove("modu").unwrap();
+    let id = id_now(1);
+    send(&fake, &slash(id, "start", "super-plan", &modu, &task(MARK)));
+    let result = answer(&fake, "start");
+    assert!(result.contains("does not advertise super-plan"), "{result}");
+    let key = format!("super-plan-{id}");
+    let lane = &work_sessions(&hub)[0];
+    let room = lane["thread"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("discord:")
+        .unwrap();
+    assert_eq!(fake.channel_now(room).unwrap()["parent_id"], modu);
+    fake.gw(Gw::Dispatch(
+        "THREAD_CREATE",
+        json!({"id":room,"parent_id":modu}),
+    ));
+    hub.call(
+        "lane",
+        json!({"op":"reopen","key":key,"note":"Ordinary work in this thread"}),
+    )
+    .unwrap();
+    desk_idle(&hub);
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    for (n, label) in [(2, "normal"), (3, "wider"), (4, "restored")] {
+        let wider = label == "wider";
+        fake.overwrites(&modu, if wider { json!([]) } else { hidden.clone() });
+        send(
+            &fake,
+            &slash(id_now(n), label, "super-plan", room, &task(MARK)),
+        );
+        let result = answer(&fake, label);
+        let expected = if wider {
+            "audience"
+        } else {
+            "does not advertise super-plan"
+        };
+        assert!(result.contains(expected), "{label}: {result}");
+        let marker = format!("LOCAL_LANE_REPLY_{label}");
+        hub.fixture("omp", "lane-answer.json", Some(&json!(marker).to_string()));
+        hub.call(
+            "lane",
+            json!({"op":"send","key":key,"text":format!("LOCAL_DIRECT_{label}")}),
+        )
+        .unwrap();
+        if wider {
+            hub.until(WAIT, || db.query_row(
+                "SELECT 1 FROM events WHERE kind = 'work.alert' AND fields ->> '$.what' = 'last words not posted' AND fields ->> '$.lane' = ?1",
+                [&key], |_| Ok(())
+            ).optional().unwrap());
+        } else {
+            fake.wait(WAIT, |f| {
+                f.bot_messages(room)
+                    .into_iter()
+                    .find(|m| m["content"].as_str().is_some_and(|s| s.contains(&marker)))
+            });
+        }
+        desk_idle(&hub);
+    }
+    assert!(
+        !fake
+            .calls("POST", &format!("/channels/{room}/messages"))
+            .iter()
+            .any(|call| call.body.to_string().contains("LOCAL_LANE_REPLY_wider"))
+    );
     assert!(hub.stop().success());
 }
 
