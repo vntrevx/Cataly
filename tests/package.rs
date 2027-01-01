@@ -637,8 +637,11 @@ fn an_old_hub_over_a_newer_package_names_the_restart() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
+    // The hub answers status before it can check the bridge on chat start.
     hub.until(Duration::from_secs(30), || {
-        (hub_version(&hub).as_deref() == Some(V1)).then_some(())
+        (hub_version(&hub).as_deref() == Some(V1)
+            && hub.json(&["status", "--json"])["omp"]["meets_minimum"] == true)
+            .then_some(())
     });
     let out = run_with(&hub, &binary, &["update", "--no-restart"]);
     assert!(out.status.success(), "{}", text(&out));
