@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 0.3.6 (2027-01-02)
+
+- When the owner reopens a work session, Cataly saves the request and its
+  recovery schedule together. If the save fails, you can retry the request.
+  Closing the session cancels the pending reopen, including its note and run.
+  Update and rollback notices list cancelled recoveries separately.
+- In a busy Discord thread, the read position could get stuck on the first
+  message even after the next one reached the session. Cataly now advances
+  in order without delaying new input. After a restart, it remembers deliveries
+  confirmed from the conversation history instead of sending them again.
+- No database or configuration migration is needed. Dependencies and supported
+  platforms are unchanged.
+- The [Apple Silicon download](https://github.com/vntrevx/Cataly/releases/tag/v0.3.6)
+  has Cataly's signed checksums but no Apple Developer ID signature or Apple
+  notarization. macOS may ask for approval or renewed privacy permissions.
+
 ## 0.3.5 (2027-01-01)
 
 - On Discord, use `/board` in a watched server channel or thread to open the
