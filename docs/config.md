@@ -909,7 +909,8 @@ A channel's external review assignment leaves existing task threads with their b
   gets the answers together when its round ends. A request can name up to eight speakers,
   counting repeats.
 - Write your request in the message itself. Attachments and quoted context alone do not start
-  a turn. File details and links travel with your text as data. Bots get no access
+  a turn. Cataly marks an attachment without a request as blocked. File details and links
+  travel with your text as data. Bots get no access
   to Cataly's working files through this connection. Include any excerpts they need. Answers
   over 6,000 characters appear as a preview with the full `answer.md` attached.
 - Ask Cataly to invite you (`work.invite`, optionally with a reason) or take you out
@@ -928,8 +929,8 @@ request for 10 minutes without an answer. Queue time does not count. Restarting 
 not repeat a wait notice. A new request or a different reason for waiting gets its own notice.
 Each prompt can include
 up to 32 KiB of request and context. The request takes priority. Cataly keeps 128 KiB of recent
-thread text for context and includes up to 8 KiB per previous message. Check tasks with
-`cataly status work --all`.
+thread text for context and includes up to 8 KiB per previous message. `work.read` returns up
+to 40 recent entries within a 128 KiB text budget. Check tasks with `cataly status work --all`.
 
 Use **Stop** on the ops panel or ask Cataly to stop a task (`work.stop`). In rooms that go
 directly to a bot, send a configured `stop_words` entry alone to stop that thread's task or,
@@ -941,8 +942,9 @@ Write again in the thread to continue. `work.close` also dismisses you. Cataly m
 message to stop or close a bot task on your behalf.
 
 Before rollback, finish or stop bot tasks and remove `[cataly.bothub]`. Earlier versions cannot
-resume these tasks. Removing the table disables the connection; enabling it again resumes
-pending work. Resetting Discord forgets the bot rooms and tasks on this hub. To revoke
+resume these tasks. Removing the table disables the connection but leaves the task keys
+reserved. Enabling it again resumes pending work. Resetting Discord forgets bot rooms,
+tasks and their receipts on this hub. To revoke
 access, stop Bot Hub, run `python3 -B bothub.py peers unlink cataly pickle` for each target
 using its Bot Hub ID, then restart Bot Hub.
 

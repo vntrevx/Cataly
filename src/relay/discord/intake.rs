@@ -750,11 +750,11 @@ impl<T: Runtime> Intake<T> {
         }
         let gateway_url = gateway_url(&rest, settings).await?;
         let bothub = Bots::configured(config).cloned();
-        let bots = env.lanes.bots().filter(|_| bothub.is_some());
+        let bots = env.lanes.bots();
         if let Some(bots) = bots {
-            bots.load().await.map_err(Stop::Retry)?;
+            bots.load(bothub.is_some()).await.map_err(Stop::Retry)?;
         }
-        let settings = &watched(bots, settings);
+        let settings = &watched(bots.filter(|_| bothub.is_some()), settings);
         let threadless = Arc::new(Threadless::default());
         let pipeline = Core::new(
             Arc::new(DiscordRelay {

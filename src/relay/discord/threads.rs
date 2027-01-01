@@ -166,6 +166,7 @@ async fn proven(
 /// The source message's channel when it is watched or a thread under a watched channel (DISC-OUT
 /// req. 49), with that watched parent for a thread.
 async fn source(
+    threads: &DiscordThreads,
     rest: &Rest,
     config: &Config,
     room: Snowflake,
@@ -178,19 +179,30 @@ async fn source(
     };
     // The source channel's type is always looked up, listed or not.
     let channel = rest.channel(room).await.map_err(|e| (false, e.why))?;
-    if channel_kind(&channel).is_some_and(ChannelType::is_thread) {
-        let parent = channel
-            .get("parent_id")
-            .and_then(Value::as_str)
-            .and_then(Snowflake::parse)
-            .filter(|p| config.discord.channels.contains(p))
-            .ok_or_else(out_of_scope)?;
-        Ok((channel, Some(parent)))
-    } else if config.discord.channels.contains(&room) {
-        Ok((channel, None))
+    let parent = if channel_kind(&channel).is_some_and(ChannelType::is_thread) {
+        Some(
+            channel
+                .get("parent_id")
+                .and_then(Value::as_str)
+                .and_then(Snowflake::parse)
+                .ok_or_else(out_of_scope)?,
+        )
     } else {
-        Err(out_of_scope())
+        None
+    };
+    let watched = parent.unwrap_or(room);
+    if !config.discord.channels.contains(&watched) {
+        return Err(out_of_scope());
     }
+    if let Some(bots) = &threads.bots {
+        let at = watched.to_string();
+        if bots.room(&at, None).is_some() {
+            bots.check_room(&at)
+                .await
+                .map_err(|(_, why)| (false, why))?;
+        }
+    }
+    Ok((channel, parent))
 }
 
 /// The type of a thread started without a message in a channel of type `kind`: an announcement
@@ -208,12 +220,13 @@ fn sibling(kind: Option<ChannelType>) -> ChannelType {
 /// the thread type (`None` for a forum or media post). `alone`: the message already has a thread,
 /// so a message in a listed channel gets one beside it in that channel.
 async fn beside(
+    threads: &DiscordThreads,
     rest: &Rest,
     config: &Config,
     room: Snowflake,
     alone: bool,
 ) -> Result<(Option<(Snowflake, Option<ChannelType>)>, Option<String>), (bool, String)> {
-    let (channel, parent) = source(rest, config, room).await?;
+    let (channel, parent) = source(threads, rest, config, room).await?;
     let guild = channel
         .get("guild_id")
         .and_then(Value::as_str)
@@ -336,6 +349,16 @@ impl DiscordThreads {
         Ok(((self.rest)(&config)?, config))
     }
 
+    /// Commands and message citations have the same watched sources as intake.
+    fn creation_client(&self) -> Result<(Arc<Rest>, Arc<Config>), (bool, String)> {
+        let (rest, mut config) = self.client().map_err(|e| (false, e))?;
+        let settings = super::intake::with_bots(self.bots.as_ref(), &config.discord);
+        if settings.channels != config.discord.channels {
+            Arc::make_mut(&mut config).discord = settings;
+        }
+        Ok((rest, config))
+    }
+
     /// The work-session forum of the configured server ([`work_forum`]). One listing of the
     /// server's channels finds it; the answer holds while the server and the watched channels stay
     /// the same.
@@ -381,7 +404,7 @@ impl DiscordThreads {
         room: Snowflake,
         f: Snowflake,
     ) -> Result<Option<(Snowflake, Vec<(String, ThreadStatus)>, String)>, (bool, String)> {
-        let (channel, parent) = source(rest, config, room).await?;
+        let (channel, parent) = source(self, rest, config, room).await?;
         let Some(guild) = channel.get("guild_id").and_then(Value::as_str) else {
             return Ok(None);
         };
@@ -505,9 +528,9 @@ impl DiscordThreads {
     // A command has no ordinary message to attach to. Keep the thread in the invoking
     // channel, with a generated name that never contains the private task option.
     async fn command_thread(&self, room: &str, title: &str) -> Result<NewThread, (bool, String)> {
-        let (rest, config) = self.client().map_err(|e| (false, e))?;
+        let (rest, config) = self.creation_client()?;
         let room = id(room).map_err(|e| (false, e))?;
-        let (channel, _) = source(&rest, &config, room).await?;
+        let (channel, _) = source(self, &rest, &config, room).await?;
         let Some(kind @ (ChannelType::GuildText | ChannelType::GuildAnnouncement)) =
             channel_kind(&channel)
         else {
@@ -538,11 +561,7 @@ impl DiscordThreads {
         title: &str,
         alone: bool,
     ) -> Result<NewThread, (bool, String)> {
-        let (rest, mut config) = self.client().map_err(|e| (false, e))?;
-        let settings = super::intake::with_bots(self.bots.as_ref(), &config.discord);
-        if settings.channels != config.discord.channels {
-            Arc::make_mut(&mut config).discord = settings;
-        }
+        let (rest, config) = self.creation_client()?;
         let (room, message) = (
             id(room).map_err(|e| (false, e))?,
             id(message).map_err(|e| (false, e))?,
@@ -564,7 +583,7 @@ impl DiscordThreads {
         // Without the forum, where the thread goes is known (and refused) before the proof.
         let place = match forum {
             Some(_) => None,
-            None => Some(beside(&rest, &config, room, alone).await?),
+            None => Some(beside(self, &rest, &config, room, alone).await?),
         };
         proven(&rest, room, message, &owners).await?;
         let threads = |channel| route!(POST, "/channels/{channel}/threads", Some(channel));
@@ -598,7 +617,7 @@ impl DiscordThreads {
         // Elsewhere the thread sits on or beside the source.
         let place = match place {
             Some(place) => place,
-            None => beside(&rest, &config, room, alone).await?,
+            None => beside(self, &rest, &config, room, alone).await?,
         };
         // A DM has no server; its link names `@me`.
         let link = || link(place.1.as_deref().unwrap_or("@me"), room, message);

@@ -782,6 +782,11 @@ fn reset(tx: &Transaction<'_>, relay: &str) -> rusqlite::Result<()> {
     }
     if relay == "discord" {
         use crate::lanes::bots;
+        tx.execute("DELETE FROM receipts WHERE target GLOB 'bot:*'", [])?;
+        tx.execute(
+            "DELETE FROM open_dedupe WHERE key IN (SELECT id FROM coord WHERE kind = ?1)",
+            [bots::TASK],
+        )?;
         tx.execute(
             "DELETE FROM coord WHERE kind IN (?1, ?2, ?3, ?4)",
             [review::KIND, bots::HOME, bots::CATEGORY, bots::TASK],
@@ -3847,6 +3852,37 @@ mod tests {
             .map(|p| (p.idx, p.turn, p.text.as_str()))
             .collect();
         assert_eq!(kept, [(0, 0, "a"), (1, 0, "b"), (2, 1, "turn 1")]);
+    }
+
+    #[test]
+    fn a_pending_bot_receipt_survives_retention_but_not_discord_reset() -> rusqlite::Result<()> {
+        let mut db = rusqlite::Connection::open_in_memory()?;
+        crate::store::schema::migrate(&mut db, std::path::Path::new("")).unwrap();
+        let tx = db.transaction()?;
+        tx.execute_batch(
+            r#"INSERT INTO coord (kind, id, version, at_ms, doc) VALUES
+               ('bot_task', 'one', 1, 1, '{"turns":[{}]}'), ('bot_task', 'two', 1, 1, '{"turns":[]}');
+               INSERT INTO receipts (target, request_id, digest, created_ms) VALUES
+               ('bot:one', 'ask', 'd', 1), ('bot:two', 'ask', 'd', 1);
+               INSERT INTO open_dedupe (request_id, digest, key, created_ms) VALUES ('open','d','one',1);"#
+        )?;
+        crate::store::host::maintain(&tx, crate::sys::now_ms())?;
+        let remaining = || {
+            tx.query_row("SELECT count(*) FROM receipts", [], |row| {
+                row.get::<_, i64>(0)
+            })
+        };
+        assert_eq!(remaining()?, 1);
+        let target: String = tx.query_row("SELECT target FROM receipts", [], |row| row.get(0))?;
+        assert_eq!(target, "bot:one");
+        reset(&tx, "discord")?;
+        assert_eq!(remaining()?, 0);
+        assert_eq!(
+            tx.query_row("SELECT count(*) FROM open_dedupe", [], |row| row
+                .get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
     }
 
     #[tokio::test]

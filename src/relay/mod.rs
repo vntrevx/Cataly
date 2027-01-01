@@ -80,7 +80,7 @@ fn citation_prose(text: &str) -> bool {
 pub(crate) enum PartOutcome {
     /// Created; `linked` when it is a confirmed reply to the requested message.
     Posted { id: String, linked: bool },
-    /// The message to reply to no longer exists: nothing more is posted for it.
+    /// The request was deleted or its audience is no longer available: nothing more is posted.
     SourceGone,
     /// Nothing was created.
     Rejected(String),

@@ -44,6 +44,13 @@ const AWAY: &str = "away";
 const QUEUED: &str = "queued";
 const LATE: &str = "late";
 
+/// Poll the job normally, but ask for the route's current hold only once a minute.
+#[derive(Default)]
+struct Polls {
+    failures: u32,
+    queued_minutes: i64,
+}
+
 fn notice(key: &str, text: &str) -> NewEvent {
     let heard = oversight::words(key, text, true);
     event::build("hub", heard, &[], false, &[], now_ms())
@@ -105,10 +112,10 @@ impl Bots {
     }
 
     async fn work(&self, key: &str) {
-        let mut failures = 0;
+        let mut polls = Polls::default();
         let mut retry = RETRY;
         loop {
-            match self.step(key, &mut failures).await {
+            match self.step(key, &mut polls).await {
                 Ok(true) => retry = RETRY,
                 Ok(false) => return,
                 Err(why) => {
@@ -120,7 +127,7 @@ impl Bots {
     }
 
     /// Takes the first turn one stage further; `false` when none is left.
-    async fn step(&self, key: &str, failures: &mut u32) -> Result<bool, String> {
+    async fn step(&self, key: &str, polls: &mut Polls) -> Result<bool, String> {
         let Some(task) = self.task(key).await? else {
             return Ok(false);
         };
@@ -129,11 +136,11 @@ impl Bots {
         };
         match &turn.stage {
             Stage::Waiting => {
-                *failures = 0;
+                *polls = Polls::default();
                 self.prepare(&task, turn).await?;
             }
-            Stage::Ready { prompt } => self.ask(&task, turn, prompt, failures).await?,
-            Stage::Asked { job, at_ms } => self.follow(&task, turn, job, *at_ms, failures).await?,
+            Stage::Ready { prompt } => self.ask(&task, turn, prompt, &mut polls.failures).await?,
+            Stage::Asked { job, at_ms } => self.follow(&task, turn, job, *at_ms, polls).await?,
             Stage::Answered { .. } => self.finish(&task, turn).await?,
         }
         Ok(true)
@@ -227,7 +234,7 @@ impl Bots {
             });
             let seed = format!("bot-ask:{}", turn.id);
             let text = format!("{head}\n{}", turn.text);
-            let parts = crate::relay::discord::bots::parts(&text, None)?;
+            let parts = crate::relay::discord::bots::parts(&self.config.borrow(), &text, None)?;
             let store_error = |why| RestError {
                 why,
                 status: None,
@@ -444,19 +451,21 @@ impl Bots {
         turn: &Turn,
         job: &str,
         at_ms: i64,
-        failures: &mut u32,
+        polls: &mut Polls,
     ) -> Result<(), String> {
         let job = match peer::job(&self.bothub()?, job).await {
             Ok(job) => job,
             Err(Failure::Refused(code)) => return self.answered(task, turn, Err(code), 0).await,
             Err(failure) => {
-                self.away(task, turn, &failure, failures).await;
+                self.away(task, turn, &failure, &mut polls.failures).await;
                 return Err(failure.why());
             }
         };
-        *failures = 0;
+        polls.failures = 0;
         let waited = (now_ms() - at_ms).max(0);
-        if job.waiting() && waited >= QUEUED_MS && !turn.waits.contains(QUEUED) {
+        let minutes = waited / QUEUED_MS;
+        if job.waiting() && minutes > polls.queued_minutes {
+            polls.queued_minutes = minutes;
             self.queued(task, turn).await;
         }
         let late = job.sent_ms().is_some_and(|at| now_ms() - at >= LATE_MS);
@@ -495,14 +504,23 @@ impl Bots {
 
     /// Says what a request waits for that Bot Hub has but has not sent to the bot.
     async fn queued(&self, task: &Task, turn: &Turn) {
-        let routes = match self.bothub() {
-            Ok(bothub) => peer::routes(&bothub).await.unwrap_or_default(),
-            Err(_) => return,
+        let Ok(bothub) = self.bothub() else { return };
+        let Ok(routes) = peer::routes(&bothub).await else {
+            return;
         };
-        let name = self.name(&turn.bot);
         let route = routes.get(&turn.bot);
         let paused = route.and_then(|r| r.paused.as_deref());
-        let said = match (paused, route.and_then(Route::used_up)) {
+        let cap = route.and_then(Route::used_up);
+        let kind = match (paused, cap) {
+            (Some(reason), _) => format!("{QUEUED}:paused:{reason}"),
+            (None, Some(_)) => format!("{QUEUED}:limit"),
+            _ => QUEUED.to_string(),
+        };
+        if turn.waits.contains(&kind) {
+            return;
+        }
+        let name = self.name(&turn.bot);
+        let said = match (paused, cap) {
             (Some(reason), _) => (
                 format!(
                     "봇허브에서 {name} 작업이 멈춰 있습니다(`{reason}`). 중지 사유를 확인해 주세요. 해제하면 이어서 진행합니다."
@@ -524,7 +542,7 @@ impl Bots {
                 format!("This waits for {name}'s turn in Bot Hub."),
             ),
         };
-        self.waits(task, turn, QUEUED, paused.is_some(), &said, &said.1)
+        self.waits(task, turn, &kind, paused.is_some(), &said, &said.1)
             .await;
     }
 
@@ -566,7 +584,7 @@ impl Bots {
         let called = blocked && task.guest.is_none() && self.bring(task).await;
         let lead = turn.message.is_none().then(|| {
             let text = format!(
-                "The request to {} waits and goes on by itself. {told} Another bot can take it over.",
+                "The request to {} is still pending. {told} Do not submit it again.",
                 self.name(&turn.bot)
             );
             notice(&task.key, &text)

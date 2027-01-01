@@ -1043,10 +1043,13 @@ pub(super) fn maintain(tx: &Transaction<'_>, now: i64) -> rusqlite::Result<()> {
     tx.execute(
         &format!(
             "DELETE FROM receipts AS r WHERE created_ms < ?1 \
+             AND (r.target NOT GLOB 'bot:*' OR NOT EXISTS (\
+                 SELECT 1 FROM coord WHERE kind = ?2 AND id = substr(r.target, 5) \
+                 AND json_valid(doc) AND json_array_length(doc, '$.turns') > 0)) \
              AND NOT EXISTS (SELECT 1 FROM inbox i WHERE i.id = r.inbox_id \
                              AND i.created_ms = r.created_ms) AND {SETTLED_RECEIPT}"
         ),
-        [finished],
+        params![finished, crate::lanes::bots::TASK],
     )?;
     tx.execute(
         "DELETE FROM once_ids WHERE at_ms < ?1",

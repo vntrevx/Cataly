@@ -1808,7 +1808,7 @@ impl<R: Runtime> Lanes<R> {
             owner_tag.as_deref(),
         );
         let _opening = Opening::enter(&self.opening, &valid.key)?;
-        if let Some(bots) = self.bots().filter(|b| b.ready()) {
+        if let Some(bots) = self.bots() {
             bots.check_open(&valid.key, valid.thread.as_deref()).await?;
         }
         let _request = open

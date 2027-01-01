@@ -28,7 +28,7 @@ fn reserve_parent(hub: &TestHub, fake: &FakeDiscord) {
 }
 
 /// Wait for intake to finish, not just receive, the feedback before testing for silence.
-fn passed(hub: &TestHub, room: &str, id: u64) {
+pub(super) fn passed(hub: &TestHub, room: &str, id: u64) {
     let id = i64::try_from(id).unwrap();
     let db = rusqlite::Connection::open_with_flags(
         hub.state().join("cataly.db"),

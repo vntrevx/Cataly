@@ -229,6 +229,13 @@ fn a_bot_answers_under_its_own_name() {
     );
     assert_eq!(file.clone().count(), 1);
     assert!(long.chain(file).all(|m| spoke(m, "Modu")), "{all:?}");
+    // The latest round is kept whole for delivery, even when it is too long for work.read.
+    bots.bothub.goes("HUGE", whole("다라 ", 20_000));
+    bots.send("talk", "HUGE");
+    bots.settled("talk");
+    let read = bots.tool(&json!({ "op": "work.read", "key": "talk", "count": 1 }));
+    let text = read[0]["text"].as_str().unwrap();
+    assert!(text.starts_with("다라 ") && text.ends_with(" (cut)"));
     bots.end();
 }
 
@@ -251,11 +258,21 @@ fn an_answer_shows_once_whatever_happens_to_the_webhook() {
     bots.send("talk", "AGAIN");
     assert!(spoke(&bots.said(&thread, "답: AGAIN"), "Modu"));
     // Without Manage Webhooks Cataly posts it and names the bot.
+    bots.settled("talk");
     bots.fake.delete_webhooks(true);
+    bots.bothub.goes("PLAIN", json!({ "state": "running" }));
     bots.send("talk", "PLAIN");
+    bots.asked("talk");
+    let reply = bots.fake.hold_create(&thread);
+    bots.bothub.finish("PLAIN");
     let plain = bots.said(&thread, "답: PLAIN");
     assert_eq!(plain["author"]["id"], BOT, "{plain}");
     assert!(words_of(&plain).starts_with("**Modu**\n"), "{plain}");
+    // The plain post arrived before the crash. Getting webhooks back cannot repeat it.
+    bots.hub.crash();
+    drop(reply);
+    bots.fake.delete_webhooks(false);
+    bots.resume();
     bots.settled("talk");
     assert_eq!(bots.count(&thread, "답: AGAIN"), 1);
     assert_eq!(bots.count(&thread, "답: PLAIN"), 1);
@@ -423,6 +440,15 @@ fn an_answer_that_is_not_in_the_thread_is_not_marked_done() {
     assert_eq!(bots.count(&thread, "lorem"), 0);
     assert_eq!(bots.members("PUT", &thread), 0);
 
+    // An attachment is not an instruction. Show the refusal without starting a turn.
+    let id = now_id();
+    let mut file = FakeDiscord::message(&thread, id, OWNER, "");
+    file["attachments"] = json!([{"filename":"a.txt","url":"https://cdn.example/a","size":1}]);
+    bots.fake.say(file);
+    review::passed(&bots.hub, &thread, id);
+    assert_eq!(reactions(&bots.fake, &id.to_string()), [blocked[1]]);
+    assert_eq!(bots.count(&thread, "cdn.example/a"), 0);
+
     // Cataly hears of the first bot's missing answer although the second one's is still on its way.
     bots.fake.delete_webhooks(false);
     bots.bothub.goes("BOTH", secret);
@@ -559,6 +585,12 @@ fn a_waiting_request_says_why_once() {
     bots.resume();
     bots.wait_said_once("HELD", &held, "`quota_exhausted`", "Bot Hub paused Modu");
     assert_eq!(bots.members("PUT", &held), 1);
+    assert_eq!(bots.heard("Another bot can take it over"), 0);
+    bots.bothub.pause(Some("login_required"));
+    bots.restart(|db| asked_earlier(db, 60_000));
+    bots.said(&held, "`login_required`");
+    assert_eq!(bots.bothub.asked("HELD").len(), 1);
+    assert_eq!(bots.members("PUT", &held), 1);
     bots.bothub.pause(None);
     // A different reason still gets its own notice on the same turn.
     bots.bothub.now("HELD", Some(&sent(11)));
@@ -617,6 +649,10 @@ fn every_connected_bot_has_its_own_channel() {
     // another bot had.
     bots.fake.rename_channel(&dots, "nova");
     bots.fake.rename_channel(&modu, "rem17");
+    // Even a single previously known name must resolve to its new channel.
+    let moved = bots.open("moved", "rem17", "MOVED");
+    bots.said(&moved, "답: MOVED");
+    assert_eq!(bots.fake.channel_now(&moved).unwrap()["parent_id"], modu);
     let own = now_id();
     bots.fake
         .say(FakeDiscord::message(&modu, own, OWNER, "rem17, nova, BOTH"));
@@ -730,6 +766,9 @@ fn a_channel_made_without_an_answer_is_not_made_again() {
     // Someone clones the channel for all to see and deletes it.
     let clone = bots.fake.clone_channel(&half["modu"]);
     bots.fake.overwrites(&clone, json!([]));
+    let same = bots.fake.clone_channel(&half["modu"]);
+    bots.fake
+        .put(FakeDiscord::message(&same, now_id(), OWNER, "BEFORE"));
     bots.fake.delete_channel(&half["modu"]);
     let thread = bots.open("three", "modu", "THREE");
     bots.said(&thread, "답: THREE");
@@ -737,11 +776,22 @@ fn a_channel_made_without_an_answer_is_not_made_again() {
     let thread = bots.fake.channel_now(&thread).unwrap();
     let own = thread["parent_id"].as_str().unwrap();
     assert_ne!(own, clone);
+    assert_ne!(own, same);
+    assert_eq!(bots.bothub.asked("BEFORE").len(), 0);
     let own = bots.fake.channel_now(own).unwrap();
     assert_eq!(own["permission_overwrites"], hidden);
     bots.settled("three");
     // Widening a recorded room is no safer than a public clone, even if its ID is unchanged.
     bots.fake.overwrites(own["id"].as_str().unwrap(), json!([]));
+    let room = thread["id"].as_str().unwrap();
+    let id = now_id();
+    bots.hub
+        .fixture("omp", "answer.json", Some(r#""LOCAL LEAD REPLY""#));
+    bots.fake
+        .say(FakeDiscord::message(room, id, OWNER, "카탈리야, 요약해줘"));
+    review::passed(&bots.hub, room, id);
+    assert_eq!(handoff_state(&bots.hub, &id.to_string()), None);
+    assert_eq!(bots.count(room, "LOCAL LEAD REPLY"), 0);
     bots.send("three", "PRIVATE");
     bots.settled("three");
     assert_eq!(bots.count(thread["id"].as_str().unwrap(), "PRIVATE"), 0);
@@ -830,13 +880,32 @@ fn a_bot_needs_a_shareable_request_and_an_enabled_connection() {
     assert_eq!(bots.bothub.asked("private notes").len(), 0);
     assert_eq!(bots.bothub.asked("PUBLIC").len(), 0);
 
+    let (why, refused) = bots.lead.tool(&json!({
+        "op":"work.bots", "bots":["modu"], "name":"lorem ipsum",
+    }));
+    assert!(refused && why.contains("lorem ipsum"), "{why}");
+
     bots.open("one", "modu", "FIRST");
     bots.settled("one");
     assert!(bots.hub.stop().success());
     let config = std::fs::read_to_string(bots.hub.config_path()).unwrap();
     let (config, _) = config.split_once("[cataly.bothub]").unwrap();
-    bots.hub.write_config(config);
+    let cwd = support::toml_path(&bots.hub.root.join("work"));
+    bots.hub.write_config(&format!(
+        "{config}[work]\nmodel = \"fake/primary\"\ncwd = {cwd}\n"
+    ));
     bots.resume();
+    let why = bots
+        .hub
+        .call(
+            "lane",
+            json!({
+                "op":"open", "key":"one", "title":"Local only", "brief":"LOCAL WORK",
+                "checks":[{"kind":"command","argv":["true"]}],
+            }),
+        )
+        .unwrap_err();
+    assert!(why.contains("reserved by a bot task"), "{why}");
     let (why, refused) = bots.lead.tool(&json!({
         "op": "work.send", "key": "one", "text": "DISABLED", "bots": ["modu"],
     }));
