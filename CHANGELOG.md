@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.5 (2027-01-01)
+
 - On Discord, use `/board` in a watched server channel or thread to open the
   ops panel's controls privately. Channels, Models and Assignments require
   the configured server.
@@ -16,6 +18,8 @@
   memory against the base commit on the same Linux runner.
 - Cataly no longer uses a title for you by default in chat, work sessions,
   notifications or calls. It still uses a name or title you specify.
+- Cataly sends finished results as soon as they're ready, even before an
+  estimate or deadline. If you schedule delivery for a specific time, it waits.
 - Ask Cataly to investigate a problem without changing anything, or to fix it and
   compare the same steps before and after. Work status by key separates the latest
   submission's evidence from its checks. Reports and linked alerts identify their
@@ -38,8 +42,15 @@
   in the server. Bot Hub's permissions, queues and usage limits still apply.
   A quota or sign-in refusal stops the request instead of switching accounts.
   Restarting Cataly does not repeat a wait notice in the thread or to the lead.
-- Before rolling back, finish or stop bot tasks and remove `[cataly.bothub]` if
+- OMP 19.9.1 is now marked as tested. The minimum remains 19.1.1.
+- Before rolling back, finish or stop Antigravity work sessions and switch
+  the lead back to OMP if you changed engines. Switching engines saves the
+  model. Replace any remaining `agy/` models in your configuration with OMP models.
+- Finish or stop bot tasks before rollback and remove `[cataly.bothub]` if
   you added it. Older hubs reject that table and cannot resume bot tasks.
+- The [Apple Silicon download](https://github.com/vntrevx/Cataly/releases/tag/v0.3.5)
+  has Cataly's signed checksums but no Apple Developer ID signature or Apple
+  notarization. macOS may ask for approval or renewed privacy permissions.
 
 ## 0.3.4 (2026-12-30)
 
