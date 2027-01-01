@@ -9,7 +9,9 @@ use crate::host::inbox::{self, Message, Receipt, ReceiptState};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
 use crate::relay::{Inbound, PartOutcome};
-use crate::store::relay::{HandoffRow, QueueRow, RelayDone, RelayWrite, SUPERKIT_TARGET};
+use crate::store::relay::{
+    DeliveryProof, HandoffRow, QueueRow, RelayDone, RelayWrite, STOP_TARGET, SUPERKIT_TARGET,
+};
 use crate::sys::now_ms;
 
 impl<T: Runtime> Core<T> {
@@ -23,11 +25,17 @@ impl<T: Runtime> Core<T> {
     ) -> Result<Option<Step>, String> {
         let found = self.handoff(&row.room, &row.message).await?;
         Ok(Some(match found {
-            Some(h) if h.target == SUPERKIT_TARGET || h.state == "delivered" => {
+            // Local controls claim the message before acting, without an inbox. Finish them
+            // immediately to prevent replay, but recheck a stop still in "handed" as usual.
+            Some(h)
+                if h.target == SUPERKIT_TARGET
+                    || (h.target == STOP_TARGET && h.state == "delivered") =>
+            {
                 self.finish(&row.room, &row.message, Some("delivered"))
                     .await?;
                 Step::Done
             }
+            Some(h) if h.state == "delivered" => self.confirm(row, DeliveryProof::Recorded).await?,
             Some(h) if h.state == "handed" => self.recheck(row, &h, inbound).await?,
             // A failed fresh launch can retire a hand-off before the relay sees
             // its receipt. Hold the queued failure for explicit owner release.
@@ -109,6 +117,30 @@ impl<T: Runtime> Core<T> {
         }
     }
 
+    /// Finish in room order without blocking later hand-offs while an earlier item waits.
+    pub(super) async fn confirm(
+        &self,
+        row: &QueueRow,
+        proof: DeliveryProof,
+    ) -> Result<Step, String> {
+        let done = self
+            .store
+            .relay(RelayWrite::Confirm {
+                relay: self.name.into(),
+                room: row.room.clone(),
+                message: row.message.clone(),
+                seq: row.seq,
+                proof,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(if done == RelayDone::EarlierQueued {
+            Step::Waiting
+        } else {
+            Step::Done
+        })
+    }
+
     /// Acts on the receipt of a hand-off to `target`, the lead or a lane key.
     pub(super) async fn apply(
         &self,
@@ -119,22 +151,7 @@ impl<T: Runtime> Core<T> {
         let (room, message) = (row.room.as_str(), row.message.as_str());
         match r.state {
             ReceiptState::Delivered | ReceiptState::Duplicate => {
-                let done = self
-                    .store
-                    .relay(RelayWrite::Confirm {
-                        relay: self.name.into(),
-                        room: room.into(),
-                        message: message.into(),
-                        seq: row.seq,
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?;
-                // Recheck the receipt next round without blocking later hand-offs in this room.
-                Ok(if done == RelayDone::EarlierQueued {
-                    Step::Waiting
-                } else {
-                    Step::Done
-                })
+                self.confirm(row, DeliveryProof::Recorded).await
             }
             ReceiptState::Waiting | ReceiptState::Sent => Ok(Step::Waiting),
             ReceiptState::InDoubt => {

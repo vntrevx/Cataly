@@ -10,7 +10,9 @@ use crate::host::inbox::{self, Message, Receipt, ReceiptState};
 use crate::log;
 use crate::omp::transcript;
 use crate::relay::{Inbound, context, review};
-use crate::store::relay::{HandoffRow, OwnerWords, QueueRow, RelayDone, RelayWrite, STOP_TARGET};
+use crate::store::relay::{
+    DeliveryProof, HandoffRow, OwnerWords, QueueRow, RelayDone, RelayWrite, STOP_TARGET,
+};
 use crate::sys::now_ms;
 
 /// Delivered text over this size goes to a private file (DISC-IN req. 45).
@@ -511,9 +513,7 @@ impl<T: Runtime> Core<T> {
                 Ok(Some(true)) => {
                     self.store.relay(handed).await.map_err(|e| e.to_string())?;
                     self.mark_seen(&row.room, &row.message);
-                    self.finish(&row.room, &row.message, Some("delivered"))
-                        .await?;
-                    return Ok(Step::Done);
+                    return self.confirm(row, DeliveryProof::Transcript).await;
                 }
                 Ok(Some(false)) => {}
             }

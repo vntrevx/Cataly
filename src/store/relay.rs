@@ -295,6 +295,15 @@ pub(crate) struct Recall {
     pub(crate) keep_ms: i64,
 }
 
+/// Where confirmation of a delivery came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeliveryProof {
+    /// An inbox receipt or a hand-off already marked delivered.
+    Recorded,
+    /// Only the lead's transcript records the delivery.
+    Transcript,
+}
+
 /// Every relay mutation.
 #[derive(Debug, Clone)]
 pub(crate) enum RelayWrite {
@@ -372,12 +381,13 @@ pub(crate) enum RelayWrite {
         message: String,
         state: Option<String>,
     },
-    /// Commit a confirmed inbox receipt only after older arrivals in the room have finished.
+    /// Finish a confirmed delivery only after older arrivals in the room have finished.
     Confirm {
         relay: String,
         room: String,
         message: String,
         seq: i64,
+        proof: DeliveryProof,
     },
     /// A hand-off failed or is in doubt; the queue item stays and, with a `reason`, the room is
     /// held.
@@ -1220,6 +1230,22 @@ fn failed_hold<'a>(
     Ok(failed.then_some(message))
 }
 
+fn set_handoff_state(
+    tx: &Transaction<'_>,
+    relay: &str,
+    room: &str,
+    message: &str,
+    state: &str,
+    now: i64,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "UPDATE handoffs SET state = ?4, updated_ms = ?5 WHERE relay = ?1 AND room = ?2 \
+         AND message = ?3",
+        params![relay, room, message, state, now],
+    )?;
+    Ok(())
+}
+
 /// Only the item removed here may advance the room, and never past an older queued item.
 fn finish_queue(
     tx: &Transaction<'_>,
@@ -1240,11 +1266,7 @@ fn finish_queue(
         advance(tx, relay, room, seq, now)?;
     }
     if let Some(state) = state {
-        tx.execute(
-            "UPDATE handoffs SET state = ?4, updated_ms = ?5 WHERE relay = ?1 AND room = ?2 \
-             AND message = ?3",
-            params![relay, room, message, state, now],
-        )?;
+        set_handoff_state(tx, relay, room, message, state, now)?;
     }
     Ok(RelayDone::Done)
 }
@@ -1262,9 +1284,9 @@ fn write_queue(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
             room,
             message,
             seq,
+            proof,
         } => {
-            // Inbox receipts can settle between reads. Keep this item until its position
-            // can advance in the same transaction as the delivered hand-off.
+            // Receipts can settle between reads. Check room order in the writer's savepoint.
             let earlier: bool = tx.query_row(
                 "SELECT EXISTS (SELECT 1 FROM arrival_queue \
                  WHERE relay = ?1 AND room = ?2 AND seq < ?3)",
@@ -1272,6 +1294,11 @@ fn write_queue(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
                 |r| r.get(0),
             )?;
             if earlier {
+                // Unlike a stored receipt, a transcript can rotate before the next round.
+                // Preserve its proof without removing the queue item or advancing the room.
+                if *proof == DeliveryProof::Transcript {
+                    set_handoff_state(tx, relay, room, message, "delivered", now)?;
+                }
                 return Ok(RelayDone::EarlierQueued);
             }
             finish_queue(tx, relay, room, message, Some("delivered"), now)
@@ -1283,10 +1310,7 @@ fn write_queue(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
             state,
             reason,
         } => {
-            tx.execute(
-                "UPDATE handoffs SET state = ?4, updated_ms = ?5 WHERE relay = ?1 AND room = ?2 AND message = ?3",
-                params![relay, room, message, state, now],
-            )?;
+            set_handoff_state(tx, relay, room, message, state, now)?;
             if let Some(reason) = reason {
                 tx.execute(
                     "UPDATE positions SET held = ?3, updated_ms = ?4 WHERE relay = ?1 AND room = ?2",
