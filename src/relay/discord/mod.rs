@@ -660,13 +660,15 @@ impl Rest {
             Ok(_) => Some(channel),
             Err(why) => return refuse(Some(channel), format!("channel not readable: {why}")),
         };
-        if let Some(bots) = bots
-            && let Err(why) = bots.check_lane(at).await
-        {
-            return refuse(Some(channel), why);
-        }
-        self.post_parts(channel, text, seed, files, Kind::Idempotent)
-            .await
+        self.post_parts(
+            channel,
+            text,
+            seed,
+            files,
+            Kind::Idempotent,
+            bots.map(|bots| (bots, at)),
+        )
+        .await
     }
 
     /// Sends to a caller-verified text channel, without retrying an uncertain POST.
@@ -676,7 +678,7 @@ impl Rest {
         text: PostText,
         seed: &str,
     ) -> Posted {
-        self.post_parts(channel, text, seed, &[], Kind::Single)
+        self.post_parts(channel, text, seed, &[], Kind::Single, None)
             .await
     }
 
@@ -687,6 +689,7 @@ impl Rest {
         seed: &str,
         files: &[Upload<'_>],
         kind: Kind,
+        lane: Option<(&crate::lanes::bots::Bots, Option<Snowflake>)>,
     ) -> Posted {
         let mut posted = Posted {
             channel: Some(channel),
@@ -694,6 +697,12 @@ impl Rest {
             outcome: Sent::Confirmed,
         };
         for (index, part) in parts.iter().enumerate() {
+            if let Some((bots, at)) = lane
+                && let Err(why) = bots.check_lane(at).await
+            {
+                posted.outcome = Sent::Rejected(why);
+                break;
+            }
             let body = json!({ "content": part, "nonce": nonce(seed, index) });
             let attached = if index + 1 == parts.len() { files } else { &[] };
             match self.create_as(channel, body, attached, kind).await {

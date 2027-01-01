@@ -130,11 +130,6 @@ pub(crate) struct Server {
 }
 
 impl Server {
-    /// A room with a different audience still exists and may have pending replies.
-    pub(crate) fn contains(&self, id: &str) -> bool {
-        self.channels.iter().any(|c| c["id"] == id)
-    }
-
     /// What a category or channel is called now; `None` when gone or no longer safe.
     pub(crate) fn name(&self, id: &str) -> Option<&str> {
         self.channels

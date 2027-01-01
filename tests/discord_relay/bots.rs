@@ -845,10 +845,48 @@ fn a_channel_made_without_an_answer_is_not_made_again() {
     assert_eq!(bots.count(thread["id"].as_str().unwrap(), "PRIVATE"), 0);
     let next = bots.open("four", "modu", "FOUR");
     bots.said(&next, "답: FOUR");
-    assert_ne!(
-        bots.fake.channel_now(&next).unwrap()["parent_id"],
-        own["id"]
-    );
+    let fourth = bots.fake.channel_now(&next).unwrap();
+    assert_ne!(fourth["parent_id"], own["id"]);
+    bots.settled("four");
+
+    // Moving home to another server leaves the old channel out of the new listing.
+    // Replacing it must not let a pending lead reply through there.
+    let old = fourth["parent_id"].as_str().unwrap();
+    let second = "600000000000000002";
+    let guild = "500000000000000004";
+    bots.fake.named(second, "second", 0, guild);
+    let config = std::fs::read_to_string(bots.hub.config_path()).unwrap();
+    let watch = |home: &str| {
+        config.replace(
+            &format!("channels = [\"{CH}\"]"),
+            &format!("channels = [\"{CH}\", \"{second}\"]\nhome = \"{home}\""),
+        )
+    };
+    bots.hub.write_config(&watch(CH));
+    bots.restart(|_| {});
+    bots.hub.fixture("omp", "hold", Some("OLD ROOM"));
+    let id = now_id();
+    bots.fake
+        .say(FakeDiscord::message(old, id, OWNER, "Cataly, OLD ROOM"));
+    let source = id.to_string();
+    bots.hub.until(WAIT, || {
+        (handoff_state(&bots.hub, &source).as_deref() == Some("delivered")).then_some(())
+    });
+    assert_eq!(answer_state(&bots.hub, &source), "waiting");
+    bots.hub.write_config(&watch(second));
+    assert!(bots.hub.cli(&["config", "reload"]).status.success());
+    bots.bothub.goes("FIVE", json!({ "state": "queued" }));
+    let next = bots.open("five", "modu", "FIVE");
+    let thread = bots.fake.wait(WAIT, |f| f.channel_now(&next));
+    let new = thread["parent_id"].as_str().unwrap();
+    assert_eq!(bots.fake.channel_now(new).unwrap()["guild_id"], guild);
+    bots.hub.fixture("omp", "release", Some(""));
+    let answer = bots.hub.until(WAIT, || {
+        let state = answer_state(&bots.hub, &source);
+        matches!(state.as_str(), "dropped" | "posted").then_some(state)
+    });
+    assert_eq!(bots.count(old, "LOCAL LEAD REPLY"), 0);
+    assert_eq!(answer, "dropped");
     bots.end();
 }
 

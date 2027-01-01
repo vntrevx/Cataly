@@ -893,8 +893,9 @@ separate. A channel you delete comes back only when its bot gets new work. When 
 room, it copies the home channel's role and member overrides for viewing, posting, creating public
 threads, posting in threads, reading history, reacting, attaching files and embedding links. If home
 is a public thread, its parent supplies the overrides. A private thread cannot be home here. Later
-changes to home do not update those copies. If the permissions no longer match, Cataly stops
-posting in the old room. Match them again to restore delivery there.
+changes to home do not update those copies. If you move home to another server or the permissions
+no longer match, Cataly stops posting in the old room, including replies already in progress.
+To restore delivery there, use a home on the same server with matching permissions.
 
 **Talk to a bot.** Write in its channel to start a task. Cataly adds you to its thread. Write there
 to continue. By default the room's bot answers. Start with “Cataly, …” to reach Cataly instead.

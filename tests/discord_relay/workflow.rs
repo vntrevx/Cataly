@@ -211,6 +211,14 @@ fn discord_workflow_in_a_thread_goes_only_to_its_open_work_session() {
     assert!(hub.stop().success());
 }
 
+fn session_thread(session: &Value) -> &str {
+    session["thread"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("discord:")
+        .unwrap()
+}
+
 #[test]
 fn discord_workflow_in_a_channel_opens_one_thread_and_one_work_session() {
     let fake = FakeDiscord::start();
@@ -237,10 +245,7 @@ fn discord_workflow_in_a_channel_opens_one_thread_and_one_work_session() {
     let sessions = work_sessions(&hub);
     assert_eq!(sessions.len(), 1, "{sessions:?}");
     assert_eq!(sessions[0]["key"], key.as_str());
-    let room = sessions[0]["thread"]
-        .as_str()
-        .and_then(|t| t.strip_prefix("discord:"))
-        .unwrap();
+    let room = session_thread(&sessions[0]);
     assert_eq!(fake.channel_now(room).unwrap()["parent_id"], CH);
     // The failed start retains the bound session and thread, not a delivery in doubt.
     assert_eq!(sessions[0]["state"], "held");
@@ -251,6 +256,17 @@ fn discord_workflow_in_a_channel_opens_one_thread_and_one_work_session() {
     let transcript = std::fs::read_to_string(file).unwrap_or_default();
     assert!(!transcript.contains(MARK), "{transcript}");
     assert!(hub.stop().success());
+}
+
+/// Aligning the table for Discord splits this short turn into multiple posts.
+fn multipart_reply(first: &str, last: &str) -> String {
+    let rows = (0..57)
+        .map(|i| format!("| step | {i} |"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "{first}\n| Project stage description for this work item | n |\n|---|---|\n{rows}\n{last}"
+    )
 }
 
 #[test]
@@ -271,17 +287,17 @@ fn a_workflow_in_a_bot_channel_keeps_its_original_audience() {
         (status(&hub)["health"]["watched_channels"] == 3).then_some(())
     });
     let modu = bots::rooms(&fake).unwrap().1.remove("modu").unwrap();
+    let check_command = |id, token: &str, channel: &str, expected: &str| {
+        send(&fake, &slash(id, token, "super-plan", channel, &task(MARK)));
+        let result = answer(&fake, token);
+        assert!(result.contains(expected), "{token}: {result}");
+    };
+    let refused = "does not advertise super-plan";
     let id = id_now(1);
-    send(&fake, &slash(id, "start", "super-plan", &modu, &task(MARK)));
-    let result = answer(&fake, "start");
-    assert!(result.contains("does not advertise super-plan"), "{result}");
+    check_command(id, "start", &modu, refused);
     let key = format!("super-plan-{id}");
-    let lane = &work_sessions(&hub)[0];
-    let room = lane["thread"]
-        .as_str()
-        .unwrap()
-        .strip_prefix("discord:")
-        .unwrap();
+    let sessions = work_sessions(&hub);
+    let room = session_thread(&sessions[0]);
     assert_eq!(fake.channel_now(room).unwrap()["parent_id"], modu);
     fake.gw(Gw::Dispatch(
         "THREAD_CREATE",
@@ -294,47 +310,72 @@ fn a_workflow_in_a_bot_channel_keeps_its_original_audience() {
     .unwrap();
     desk_idle(&hub);
     let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
-    for (n, label) in [(2, "normal"), (3, "wider"), (4, "restored")] {
-        let wider = label == "wider";
-        fake.overwrites(&modu, if wider { json!([]) } else { hidden.clone() });
-        send(
-            &fake,
-            &slash(id_now(n), label, "super-plan", room, &task(MARK)),
-        );
-        let result = answer(&fake, label);
-        let expected = if wider {
-            "audience"
-        } else {
-            "does not advertise super-plan"
-        };
-        assert!(result.contains(expected), "{label}: {result}");
-        let marker = format!("LOCAL_LANE_REPLY_{label}");
-        hub.fixture("omp", "lane-answer.json", Some(&json!(marker).to_string()));
+    let reply = |hub: &TestHub, label: &str, text: &str| -> i64 {
+        let before = db
+            .query_row("SELECT MAX(id) FROM events", [], |row| row.get(0))
+            .unwrap();
+        hub.fixture("omp", "lane-answer.json", Some(&json!(text).to_string()));
         hub.call(
             "lane",
             json!({"op":"send","key":key,"text":format!("LOCAL_DIRECT_{label}")}),
         )
         .unwrap();
-        if wider {
-            hub.until(WAIT, || db.query_row(
-                "SELECT 1 FROM events WHERE kind = 'work.alert' AND fields ->> '$.what' = 'last words not posted' AND fields ->> '$.lane' = ?1",
-                [&key], |_| Ok(())
-            ).optional().unwrap());
-        } else {
-            fake.wait(WAIT, |f| {
-                f.bot_messages(room)
-                    .into_iter()
-                    .find(|m| m["content"].as_str().is_some_and(|s| s.contains(&marker)))
-            });
-        }
-        desk_idle(&hub);
-    }
-    assert!(
-        !fake
-            .calls("POST", &format!("/channels/{room}/messages"))
-            .iter()
-            .any(|call| call.body.to_string().contains("LOCAL_LANE_REPLY_wider"))
+        before
+    };
+    let not_posted = |hub: &TestHub, after: i64, marker: &str| {
+        hub.until(WAIT, || db.query_row(
+            "SELECT 1 FROM events WHERE id > ?2 AND kind = 'work.alert' AND fields ->> '$.what' = 'last words not posted' AND fields ->> '$.lane' = ?1",
+            rusqlite::params![key, after], |_| Ok(())
+        ).optional().unwrap());
+        assert!(
+            !fake
+                .calls("POST", "/channels/")
+                .iter()
+                .any(|call| call.body.to_string().contains(marker)),
+            "{marker}"
+        );
+    };
+
+    check_command(id_now(2), "normal", room, refused);
+    reply(&hub, "normal", "NORMAL_REPLY");
+    fake.wait(WAIT, |f| posts_with(f, room, "NORMAL_REPLY").pop());
+    desk_idle(&hub);
+
+    // The first part is already visible, but Discord hasn't acknowledged it yet.
+    let visible = fake.bot_messages(room).len();
+    let ack = fake.hold_create(room);
+    let before = reply(
+        &hub,
+        "parts",
+        &multipart_reply("FIRST_OK", "FORBIDDEN_TAIL"),
     );
+    fake.wait(WAIT, |f| posts_with(f, room, "FIRST_OK").pop());
+    fake.overwrites(&modu, json!([]));
+    drop(ack);
+    not_posted(&hub, before, "FORBIDDEN_TAIL");
+    assert_eq!(fake.bot_messages(room).len(), visible + 1);
+    desk_idle(&hub);
+
+    check_command(id_now(3), "wider", room, "audience");
+    let before = reply(&hub, "wider", "WIDER_REPLY");
+    not_posted(&hub, before, "WIDER_REPLY");
+    desk_idle(&hub);
+
+    fake.overwrites(&modu, hidden);
+    check_command(id_now(4), "restored", room, refused);
+    reply(&hub, "restored", &multipart_reply("RESTORED", "TAIL_OK"));
+    fake.wait(WAIT, |f| posts_with(f, room, "TAIL_OK").pop());
+    desk_idle(&hub);
+    assert!(hub.stop().success());
+
+    // Keep Discord sending configured but resume without Bot Hub or Discord intake.
+    let intake = format!("owner = \"{OWNER}\"\nchannels = [\"{CH}\"]\n");
+    hub.write_config(&config.replace(&intake, ""));
+    fake.overwrites(&modu, json!([]));
+    hub.start();
+    desk_idle(&hub);
+    let before = reply(&hub, "resumed", "RESUMED_REPLY");
+    not_posted(&hub, before, "RESUMED_REPLY");
     assert!(hub.stop().success());
 }
 

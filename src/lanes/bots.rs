@@ -505,7 +505,7 @@ impl Bots {
 
     async fn index(&self) -> Result<&Mutex<Index>, String> {
         self.index
-            .get_or_try_init(|| async { self.read_store(true).await.map(Mutex::new) })
+            .get_or_try_init(|| async { self.read_store(self.ready()).await.map(Mutex::new) })
             .await
     }
 
@@ -913,8 +913,8 @@ impl Bots {
             },
         };
         if let Some(old) = home.channel.replace(made.id.clone()) {
+            // A new home can be on another server. Its listing says nothing about old IDs.
             home.previous.insert(old);
-            home.previous.retain(|id| server.contains(id));
         }
         home.shown = Some(made.name);
         home.since_ms = made.since_ms;
@@ -1416,10 +1416,7 @@ impl Bots {
     /// A work thread shares its parent channel's audience, even before intake has
     /// saved a position for it. Only the parent ID is stable, not its permissions.
     pub(crate) async fn check_lane(&self, channel: Option<Snowflake>) -> Result<(), String> {
-        // A recovered lane can post before Discord intake loads the bots.
-        if self.index.get().is_none() && Self::configured(&self.config.borrow()).is_none() {
-            return Ok(());
-        }
+        // A recovered lane can post with a Discord token alone, without starting intake.
         if lock(self.index().await?).homes.is_empty() {
             return Ok(());
         }
