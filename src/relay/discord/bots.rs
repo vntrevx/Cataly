@@ -236,6 +236,8 @@ pub(crate) struct Answer<'a> {
     pub(crate) file: Option<&'a File>,
     /// Search for posts from an interrupted attempt only after this message.
     pub(crate) after: &'a str,
+    /// The webhook ID recorded before sending each part.
+    pub(crate) hooks: &'a [String],
     pub(crate) seed: &'a str,
 }
 
@@ -565,34 +567,45 @@ impl BotRooms {
     /// Posts a bot's answer under the bot's name and returns its last part's ID. Where Cataly may
     /// not manage webhooks, or Discord takes no such name, Cataly posts it with the name on top, or
     /// what is missing of it.
-    pub(crate) async fn answer(
+    pub(crate) async fn answer<Fut>(
         &self,
         channel: &str,
         thread: &str,
         answer: &Answer<'_>,
-    ) -> Result<String, RestError> {
+        remember: impl Fn(Vec<String>) -> Fut,
+    ) -> Result<String, RestError>
+    where
+        Fut: Future<Output = Result<(), String>> + Send,
+    {
         let (rest, config) = self.client()?;
         let (parent, room) = (id(channel)?, id(thread)?);
         outgoing(&config, &answer.speaker())?;
         let body = parts(&config, answer.text, answer.file)?;
-        let mut webhook = match self.webhook(&rest, parent).await {
-            Err(e) if !e.lasting() => return Err(e),
-            other => other,
-        };
-        let hook = webhook.as_ref().ok().map(|w| w.id);
-        let mut pending = unsaid(&rest, &config, room, answer, hook, body).await?;
-        if pending.plain == 0 {
-            // Keep the confirmed prefix even if the webhook goes between two posts.
+        let count = body.len();
+        let mut pending = unsaid(&rest, &config, room, answer, body).await?;
+        if pending.plain == 0 && !pending.left.is_empty() {
+            let mut hooks = answer.hooks.to_vec();
             for attempt in 0..2 {
-                let spoken = match webhook {
-                    Ok(hook) => speak(&rest, &config, &hook, room, answer, &mut pending).await,
+                let spoken = match self.webhook(&rest, parent).await {
+                    Ok(hook) => {
+                        // A replacement speaks only for the parts not yet confirmed.
+                        let sent = count - pending.left.len();
+                        let id = hook.id.to_string();
+                        if hooks.len() != count || hooks.iter().skip(sent).any(|old| old != &id) {
+                            hooks.truncate(sent);
+                            hooks.resize(count, id);
+                            remember(hooks.clone())
+                                .await
+                                .map_err(|why| RestError::refused(&why))?;
+                        }
+                        speak(&rest, &config, &hook, room, answer, &mut pending).await
+                    }
                     Err(e) => Err(e),
                 };
                 let Err(e) = spoken else { return spoken };
                 if e.code.is_some_and(|code| NO_WEBHOOK.contains(&code)) {
                     *self.slot(parent).lock().await = None;
                     if attempt == 0 {
-                        webhook = self.webhook(&rest, parent).await;
                         continue;
                     }
                 } else if !e.lasting() {
@@ -774,7 +787,6 @@ async fn unsaid<'a>(
     config: &Config,
     thread: Snowflake,
     answer: &Answer<'a>,
-    hook: Option<Snowflake>,
     body: Vec<Part<'a>>,
 ) -> Result<Pending<'a>, RestError> {
     let after = id(answer.after)?;
@@ -783,6 +795,7 @@ async fn unsaid<'a>(
     let history = super::list(rest.get(since).await?, "Discord sent no message list")?;
     let name = answer.speaker();
     let head = format!("**{}**", answer.name);
+    let mut hooks = answer.hooks;
     let mut pending = Pending {
         left: body.into(),
         last: None,
@@ -829,13 +842,20 @@ async fn unsaid<'a>(
                 continue;
             }
             pending.plain += 1;
-        } else if pending.plain != 0
-            || Some(author) != hook
-            || id_field(message, "webhook_id") != hook
-            || message.pointer("/author/username").and_then(Value::as_str) != Some(name.as_str())
-            || !matches_part(message, part)
-        {
-            continue;
+        } else {
+            let Some((hook, remaining)) = hooks.split_first() else {
+                continue;
+            };
+            if pending.plain != 0
+                || Snowflake::parse(hook) != Some(author)
+                || id_field(message, "webhook_id") != Some(author)
+                || message.pointer("/author/username").and_then(Value::as_str)
+                    != Some(name.as_str())
+                || !matches_part(message, part)
+            {
+                continue;
+            }
+            hooks = remaining;
         }
         pending.left.pop_front();
         pending.last = Some(id);

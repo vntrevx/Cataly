@@ -111,6 +111,10 @@ enum Stage {
         text: String,
         problem: Option<String>,
         seconds: i64,
+        /// The name and webhook IDs used for these parts, even if the channel is renamed
+        /// or its webhook replaced before Discord confirms the post. Never store tokens.
+        name: String,
+        hooks: Vec<String>,
     },
 }
 

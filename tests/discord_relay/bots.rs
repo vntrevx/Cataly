@@ -257,8 +257,33 @@ fn an_answer_shows_once_whatever_happens_to_the_webhook() {
     bots.fake.delete_webhooks(false);
     bots.send("talk", "AGAIN");
     assert!(spoke(&bots.said(&thread, "답: AGAIN"), "Modu"));
-    // Without Manage Webhooks Cataly posts it and names the bot.
     bots.settled("talk");
+    // Discord takes the post, but the hub crashes before the ACK and the webhook goes
+    // away. The original still counts; a copy by another webhook with the same name does not.
+    for (words, copied) in [("COPY", true), ("REPLACED", false)] {
+        bots.bothub.goes(words, json!({ "state": "running" }));
+        bots.send("talk", words);
+        bots.asked("talk");
+        let hook = bots.fake.calls("POST", "/webhooks/").pop().unwrap().path;
+        let reply = bots.fake.hold("POST", &hook);
+        bots.bothub.finish(words);
+        let text = format!("답: {words}");
+        let mut posted = bots.said(&thread, &text);
+        bots.hub.crash();
+        drop(reply);
+        bots.fake.delete_webhooks(false);
+        if copied {
+            bots.fake.remove(&thread, posted["id"].as_str().unwrap());
+            posted["author"]["id"] = json!(OTHER);
+            posted["webhook_id"] = json!(OTHER);
+            bots.fake.put(posted);
+        }
+        bots.resume();
+        bots.settled("talk");
+        assert_eq!(bots.bothub.asked(words).len(), 1);
+        assert_eq!(bots.count(&thread, &text), 1 + usize::from(copied));
+    }
+    // Without Manage Webhooks Cataly posts it and names the bot.
     bots.fake.delete_webhooks(true);
     bots.bothub.goes("PLAIN", json!({ "state": "running" }));
     bots.send("talk", "PLAIN");

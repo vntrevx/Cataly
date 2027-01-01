@@ -643,6 +643,7 @@ impl Bots {
                 (code.clone(), Some(code))
             }
         };
+        let name = self.name(&turn.bot);
         self.change(&task.key, |t| {
             let Some(first) = t.first(&turn.id) else {
                 return;
@@ -651,6 +652,8 @@ impl Bots {
                 text: text.clone(),
                 problem: problem.clone(),
                 seconds,
+                name: name.clone(),
+                hooks: Vec::new(),
             };
             t.touched_ms = now_ms();
             if let Some(code) = &problem {
@@ -751,26 +754,27 @@ impl Bots {
             text,
             problem,
             seconds,
+            name,
+            hooks,
         } = &turn.stage
         else {
             return Ok((task.guest, None));
         };
         self.present(task, turn).await?;
         let mut guest = task.guest;
-        let name = self.name(&turn.bot);
         let seed = format!("bot-answer:{}", turn.id);
         let posted = if let Some(code) = problem {
             if guest.is_none() && needs_owner(code) && self.bring(task).await {
                 guest = Some(Guest::Called);
             }
-            let why = words::no_answer(&name, &turn.bot, code, self.language());
+            let why = words::no_answer(name, &turn.bot, code, self.language());
             Some(self.rooms.say(&task.thread, &why, &seed, None).await?)
         } else if let Err(why) = self.allowed(text) {
             log::info(
                 "bot answer not shown",
                 &[("task", &task.key), ("error", &why)],
             );
-            let held_back = words::held_back(&name, self.language());
+            let held_back = words::held_back(name, self.language());
             // Not the answer's own seed: the owner can lift the block before a repeat.
             let seed = format!("bot-held-back:{}", turn.id);
             self.rooms
@@ -781,14 +785,30 @@ impl Bots {
             let (text, file) = words::answer(&turn.bot, text, *seconds);
             let answer = Answer {
                 bot: &turn.bot,
-                name: &name,
+                name,
                 text: &text,
                 file: file.as_ref(),
                 after: task.newest(),
                 seed: &seed,
+                hooks,
             };
-            let rooms = &self.rooms;
-            Some(rooms.answer(&task.channel, &task.thread, &answer).await?)
+            let key = &task.key;
+            let remember = |ids: Vec<String>| async move {
+                self.change(key, |t| {
+                    if let Some(first) = t.first(&turn.id)
+                        && let Stage::Answered { hooks, .. } = &mut first.stage
+                    {
+                        hooks.clone_from(&ids);
+                    }
+                })
+                .await
+                .map(drop)
+            };
+            Some(
+                self.rooms
+                    .answer(&task.channel, &task.thread, &answer, remember)
+                    .await?,
+            )
         };
         if !task.problem().is_some_and(needs_owner) && guest == Some(Guest::Called) {
             match self.rooms.dismiss(&task.thread).await {
