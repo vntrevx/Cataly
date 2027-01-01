@@ -372,6 +372,13 @@ pub(crate) enum RelayWrite {
         message: String,
         state: Option<String>,
     },
+    /// Commit a confirmed inbox receipt only after older arrivals in the room have finished.
+    Confirm {
+        relay: String,
+        room: String,
+        message: String,
+        seq: i64,
+    },
     /// A hand-off failed or is in doubt; the queue item stays and, with a `reason`, the room is
     /// held.
     Doubt {
@@ -506,6 +513,8 @@ pub(crate) enum RelayWrite {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RelayDone {
     Done,
+    /// [`RelayWrite::Confirm`]: the hand-off and queue item stay for the next round.
+    EarlierQueued,
     /// The position this baseline inserted, possibly capped by the arrival queue.
     NewBaseline(i64),
     /// Only the first writer of a lead hand-off can report the owner's return.
@@ -858,6 +867,7 @@ pub(super) fn write(
         RelayWrite::DiscordReview(route) => route.apply(tx, now).map(RelayDone::DiscordReview),
         RelayWrite::SuperkitCommand { .. } => write_superkit(tx, change, now),
         RelayWrite::Finish { .. }
+        | RelayWrite::Confirm { .. }
         | RelayWrite::Doubt { .. }
         | RelayWrite::Hold { .. }
         | RelayWrite::ReleaseFailed { .. }
@@ -1216,8 +1226,9 @@ fn finish_queue(
     relay: &str,
     room: &str,
     message: &str,
+    state: Option<&str>,
     now: i64,
-) -> rusqlite::Result<()> {
+) -> rusqlite::Result<RelayDone> {
     let seq: Option<i64> = tx
         .query_row(
             "DELETE FROM arrival_queue WHERE relay = ?1 AND room = ?2 AND message = ?3 RETURNING seq",
@@ -1228,7 +1239,14 @@ fn finish_queue(
     if let Some(seq) = seq {
         advance(tx, relay, room, seq, now)?;
     }
-    Ok(())
+    if let Some(state) = state {
+        tx.execute(
+            "UPDATE handoffs SET state = ?4, updated_ms = ?5 WHERE relay = ?1 AND room = ?2 \
+             AND message = ?3",
+            params![relay, room, message, state, now],
+        )?;
+    }
+    Ok(RelayDone::Done)
 }
 
 fn write_queue(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite::Result<RelayDone> {
@@ -1238,16 +1256,25 @@ fn write_queue(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
             room,
             message,
             state,
+        } => finish_queue(tx, relay, room, message, state.as_deref(), now),
+        RelayWrite::Confirm {
+            relay,
+            room,
+            message,
+            seq,
         } => {
-            finish_queue(tx, relay, room, message, now)?;
-            if let Some(state) = state {
-                tx.execute(
-                    "UPDATE handoffs SET state = ?4, updated_ms = ?5 WHERE relay = ?1 AND room = ?2 \
-                     AND message = ?3",
-                    params![relay, room, message, state, now],
-                )?;
+            // Inbox receipts can settle between reads. Keep this item until its position
+            // can advance in the same transaction as the delivered hand-off.
+            let earlier: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM arrival_queue \
+                 WHERE relay = ?1 AND room = ?2 AND seq < ?3)",
+                params![relay, room, seq],
+                |r| r.get(0),
+            )?;
+            if earlier {
+                return Ok(RelayDone::EarlierQueued);
             }
-            Ok(RelayDone::Done)
+            finish_queue(tx, relay, room, message, Some("delivered"), now)
         }
         RelayWrite::Doubt {
             relay,
@@ -1302,7 +1329,7 @@ fn write_queue(tx: &Transaction<'_>, change: &RelayWrite, now: i64) -> rusqlite:
                 params![relay, room, now],
             )?;
             // Keep the failed hand-off: even a platform redelivery must not send it again.
-            finish_queue(tx, relay, room, message, now)?;
+            finish_queue(tx, relay, room, message, None, now)?;
             Ok(RelayDone::FailedReleased(true))
         }
         RelayWrite::ReleaseDoubts { only } => release_doubts(tx, only.as_ref(), now),

@@ -9,7 +9,7 @@ use crate::host::inbox::{self, Message, Receipt, ReceiptState};
 use crate::jobs::event::{Emit, EventKind, Severity};
 use crate::log;
 use crate::relay::{Inbound, PartOutcome};
-use crate::store::relay::{HandoffRow, QueueRow, RelayWrite, SUPERKIT_TARGET};
+use crate::store::relay::{HandoffRow, QueueRow, RelayDone, RelayWrite, SUPERKIT_TARGET};
 use crate::sys::now_ms;
 
 impl<T: Runtime> Core<T> {
@@ -119,8 +119,22 @@ impl<T: Runtime> Core<T> {
         let (room, message) = (row.room.as_str(), row.message.as_str());
         match r.state {
             ReceiptState::Delivered | ReceiptState::Duplicate => {
-                self.finish(room, message, Some("delivered")).await?;
-                Ok(Step::Done)
+                let done = self
+                    .store
+                    .relay(RelayWrite::Confirm {
+                        relay: self.name.into(),
+                        room: room.into(),
+                        message: message.into(),
+                        seq: row.seq,
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                // Recheck the receipt next round without blocking later hand-offs in this room.
+                Ok(if done == RelayDone::EarlierQueued {
+                    Step::Waiting
+                } else {
+                    Step::Done
+                })
             }
             ReceiptState::Waiting | ReceiptState::Sent => Ok(Step::Waiting),
             ReceiptState::InDoubt => {
