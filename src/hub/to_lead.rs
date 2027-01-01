@@ -153,7 +153,16 @@ async fn deliver(
         request_id: None,
     };
     if let (Some(key), Some(run)) = (job.lane, job.run_id) {
-        if hub.lanes.job_notice(key, run, &mut message).await? {
+        let failure_ticket = if e.kind == EventKind::PrCheckFailed.name() {
+            field(e.fields.as_deref(), "failure_ticket")
+        } else {
+            None
+        };
+        if hub
+            .lanes
+            .job_notice(key, run, &mut message, failure_ticket.as_deref())
+            .await?
+        {
             return Ok(());
         }
         // A linked watch can fall back to chat. The key alone may now name another run.
@@ -552,12 +561,6 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
                 && let Some(run) = field(e.fields.as_deref(), "run_id")
             {
                 hub.streams.stop_for_work(&e.subject, &run).await?;
-            }
-            if e.kind == EventKind::PrCheckFailed.name()
-                && let Some(key) = job.lane
-                && let Some(ticket) = field(e.fields.as_deref(), "failure_ticket")
-            {
-                hub.lanes.pr_check_failed(key, &ticket).await?;
             }
             if !retries.send(&hub, e, &job, &executable, 0).await && once_only(e) {
                 refused.push(e.id);

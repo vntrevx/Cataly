@@ -12,6 +12,8 @@
   message even after the next one reached the session. Cataly now advances
   in order without delaying new input. After a restart, it remembers deliveries
   confirmed from the conversation history instead of sending them again.
+- A failed PR check that triggers a model switch stays with the linked work
+  session. A slow switch no longer sends that notice to the main chat instead.
 - No database or configuration migration is needed. Dependencies and supported
   platforms are unchanged.
 - The [Apple Silicon download](https://github.com/vntrevx/Cataly/releases/tag/v0.3.6)

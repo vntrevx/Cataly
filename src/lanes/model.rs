@@ -496,14 +496,20 @@ impl<R: Runtime> Lanes<R> {
 
     /// Recovery can bind the session after the event. Queue against the recorded
     /// run now rather than dropping the event while its OMP process is absent.
-    pub(crate) async fn pr_check_failed(&self, key: &str, ticket: &str) -> Result<(), String> {
-        let _turn = self.turn(key).await?;
+    pub(super) async fn pr_check_failed(
+        &self,
+        key: &str,
+        run: &str,
+        ticket: &str,
+    ) -> Result<OwnedMutexGuard<()>, String> {
+        let turn = self.turn(key).await?;
         if let Some((mut rec, rev)) = self.open_row(key).await?
+            && rec.run_id == run
             && self.activate_failure(&mut rec, ticket).await
         {
             self.save(&rec, Some(rev), None).await?;
         }
-        Ok(())
+        Ok(turn)
     }
 
     /// Changes the live conversation the owner selected and saves its verified pin for restarts.

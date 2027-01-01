@@ -584,6 +584,7 @@ impl<R: Runtime> Lanes<R> {
         key: &str,
         run: &str,
         message: &mut Message,
+        failure_ticket: Option<&str>,
     ) -> Result<bool, String> {
         let event = message
             .identity
@@ -607,11 +608,20 @@ impl<R: Runtime> Lanes<R> {
             return Ok(on_lane);
         }
 
+        let gate = self.inboxes.gate(key);
+        // Keep the turn through admission so the model change this failure
+        // wakes cannot take the turn ahead of its own notice.
+        let failure_turn = match failure_ticket {
+            Some(ticket) => Some(self.pr_check_failed(key, run, ticket).await?),
+            None => None,
+        };
         // Let a flush or model switch finish between adjacent events. The
         // single router must not queue behind a whole lifecycle operation.
-        let gate = self.inboxes.gate(key);
         let access = tokio::time::timeout(Duration::from_secs(1), async {
-            let turn = self.wait_turn(key).await;
+            let turn = match failure_turn {
+                Some(turn) => turn,
+                None => self.wait_turn(key).await,
+            };
             (turn, gate.writer.lock().await)
         })
         .await;
@@ -3673,9 +3683,9 @@ mod tests {
                 identity: Some(format!("event:{run}")),
                 request_id: None,
             };
-            assert!(lanes.job_notice(key, run, &mut notice).await.unwrap());
+            assert!(lanes.job_notice(key, run, &mut notice, None).await.unwrap());
             notice.sender = HUB_SENDER.into();
-            assert!(!lanes.job_notice(key, run, &mut notice).await.unwrap());
+            assert!(!lanes.job_notice(key, run, &mut notice, None).await.unwrap());
         }
         assert!(lanes.mailbox(key).list().await.unwrap().is_empty());
     }
@@ -3708,23 +3718,24 @@ mod tests {
             identity: Some("event:1".into()),
             request_id: None,
         };
-        assert!(!lanes.job_notice(key, "run", &mut notice).await.unwrap());
+        let (old, new) = ("run", "new");
+        assert!(!lanes.job_notice(key, old, &mut notice, None).await.unwrap());
         lanes.mailbox(inbox::LEAD).admit(&notice).await.unwrap();
         fake.set(|s| s.goal = Some("active"));
         session.refresh().await.unwrap();
-        assert!(!lanes.job_notice(key, "run", &mut notice).await.unwrap());
+        assert!(!lanes.job_notice(key, old, &mut notice, None).await.unwrap());
 
         // Neither a lifecycle action nor an inbox flush may block the router.
         // The lead keeps this event when the lane becomes available again.
         notice.identity = Some("event:4".into());
         let turn = lanes.wait_turn(key).await;
-        assert!(!lanes.job_notice(key, "run", &mut notice).await.unwrap());
+        assert!(!lanes.job_notice(key, old, &mut notice, None).await.unwrap());
         drop(turn);
         let gate = lanes.inboxes.gate(key);
         let writer = gate.writer.lock().await;
         let routed = tokio::time::timeout(
             Duration::from_secs(5),
-            lanes.job_notice(key, "run", &mut notice),
+            lanes.job_notice(key, old, &mut notice, None),
         )
         .await
         .expect("router waited for the inbox writer");
@@ -3732,24 +3743,24 @@ mod tests {
         drop(writer);
         assert_eq!(notice.identity.as_deref(), Some("event:4"));
         lanes.mailbox(inbox::LEAD).admit(&notice).await.unwrap();
-        assert!(!lanes.job_notice(key, "run", &mut notice).await.unwrap());
+        assert!(!lanes.job_notice(key, old, &mut notice, None).await.unwrap());
 
         // Reopen keeps the transcript. Neither a delayed event nor an admitted
         // quiet note from the old run may join the new run's first wake.
         notice.identity = Some("event:2".into());
         notice.text = "old build".into();
         notice.urgent = false;
-        assert!(lanes.job_notice(key, "run", &mut notice).await.unwrap());
-        rec.run_id = "new".into();
+        assert!(lanes.job_notice(key, old, &mut notice, None).await.unwrap());
+        rec.run_id = new.into();
         lanes.save(&rec, Some(rev), None).await.unwrap();
-        assert!(lanes.job_notice(key, "run", &mut notice).await.unwrap());
+        assert!(lanes.job_notice(key, old, &mut notice, None).await.unwrap());
         notice.identity = Some("event:3".into());
         notice.text = "new build".into();
         notice.urgent = true;
-        assert!(!lanes.job_notice(key, "run", &mut notice).await.unwrap());
+        assert!(!lanes.job_notice(key, old, &mut notice, None).await.unwrap());
         notice.sender = inbox::WATCH_SENDER.into();
-        assert!(lanes.job_notice(key, "run", &mut notice).await.unwrap());
-        assert!(lanes.job_notice(key, "new", &mut notice).await.unwrap());
+        assert!(lanes.job_notice(key, old, &mut notice, None).await.unwrap());
+        assert!(lanes.job_notice(key, new, &mut notice, None).await.unwrap());
         lanes.flush_inbox(key, &session, false).await;
         let prompts = fake.seen("prompt");
         assert_eq!(prompts.len(), 1);
