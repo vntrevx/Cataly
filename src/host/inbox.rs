@@ -27,7 +27,10 @@
 //! Other entries in doubt share one notice ([`Mailbox::notify_in_doubt`]). At recovery,
 //! a late marker in the original file confirms the batch without sending anything.
 
-use std::collections::HashSet;
+mod admission;
+mod query;
+mod reconcile;
+
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
@@ -37,12 +40,12 @@ use super::continuation::Continuation;
 use super::{
     Activity, Control, DeliverOutcome, Delivery, Snapshot, Status, TEXT_MAX, Timing, Workflow,
 };
-use crate::omp::transcript::{self, Found};
+use crate::omp::transcript;
 use crate::store::host::{
-    Admission, Admit, Admitted, DeliveryRow, HANDOFF_PREFIX, HostDone, HostWrite, IN_DOUBT_NOTICE,
-    IN_DOUBT_PREFIX, InboxRow, LATEST_PREFIX,
+    Admission, DeliveryRow, HANDOFF_PREFIX, HostDone, HostWrite, IN_DOUBT_NOTICE, IN_DOUBT_PREFIX,
+    InboxRow, LATEST_PREFIX,
 };
-use crate::store::{Store, StoreError};
+use crate::store::{Reads, Store, StoreError};
 use crate::sys::now_ms;
 
 /// The lead's mailbox.
@@ -58,8 +61,6 @@ const RECHECKS: [Duration; 3] = [
     Duration::from_millis(300),
     Duration::from_millis(700),
 ];
-/// A record whose session the user left waits this long for it to be current again (PATCH-01 rule 13).
-const LEFT_KEEP_MS: i64 = 24 * 60 * 60 * 1000;
 /// Sender label of the hub's own notices.
 pub(crate) const HUB_SENDER: &str = "cataly";
 /// Monitoring updates, not input for a running lead.
@@ -73,8 +74,6 @@ const NOTICE_LISTED: u32 = 20;
 const PREVIEW_READ: u32 = 61;
 /// Identity prefix of notes that may reach a quota-blocked lead.
 pub(crate) const QUOTA_PREFIX: &str = "quota-blocked:";
-/// A delivery ID as wide as every real one: random and early-wake IDs are 16 hex digits.
-const ID_WIDTH: &str = "0000000000000000";
 // This sender is created only by the trusted lane dispatcher. Relay text is always below
 // the sender line, and lane keys cannot contain a colon.
 const WORKFLOW_SENDER: &str = "lead:workflow:";
@@ -335,25 +334,6 @@ fn preview(text: &str) -> String {
     out
 }
 
-fn receipt_of(request_id: Option<String>, row: Option<InboxRow>) -> Receipt {
-    let state = match row.as_ref().map(|r| r.state.as_str()) {
-        Some("pending") => ReceiptState::Waiting,
-        Some("sent") => ReceiptState::Sent,
-        Some("delivered") => ReceiptState::Delivered,
-        Some("failed") => ReceiptState::Failed,
-        _ => ReceiptState::InDoubt,
-    };
-    Receipt {
-        request_id,
-        inbox_id: row.as_ref().map(|r| r.id),
-        state,
-        reason: row
-            .is_none()
-            .then(|| "the original inbox entry cannot be verified".into()),
-        delivery_id: row.and_then(|r| r.delivery_id),
-    }
-}
-
 /// CLI and work.send request IDs are caller-supplied, even when they look like
 /// relay IDs. Match the owner's actual envelope. A room can itself contain ':'.
 fn handoff_matches(request_id: &str, row: &InboxRow) -> bool {
@@ -462,46 +442,15 @@ fn outgoing(batch: &DeliveryRow, timing: Timing) -> (String, Delivery) {
     )
 }
 
-/// What a check of a written batch found.
-enum Check {
-    Delivered(i64),
-    /// Still watching for this entry. Other entries can be confirmed independently.
-    Wait,
-    Parked,
-    Resend,
-    InDoubt(String),
-    Failed(String),
-    /// Found in the file of this other session.
-    Misdelivered(String),
-}
-
-/// A written batch with no entry in the file of the same process (PATCH-01 rules 4 and 10). While
-/// OMP's input queue holds it or the session is busy ([`super::Snapshot::in_turn`]) it waits, however
-/// long: OMP writes a steer's or a follow-up's entry only when it takes the message in (at a tool
-/// boundary, or once the turn would end), and a dialog holds both. Once the session is idle and OMP
-/// holds it no more it has [`CONFIRM_WITHIN_MS`]: a steer or follow-up from the end of the turn it
-/// went into (`turn_ended_ms`), a wake from its write.
-fn unconfirmed(
-    sent_ms: i64,
-    queued: bool,
-    now: i64,
-    busy: bool,
-    turn_ended_ms: Option<i64>,
-) -> Check {
-    if busy {
-        return Check::Wait;
-    }
-    let since = match turn_ended_ms {
-        Some(ended) if queued => ended.max(sent_ms),
-        _ => sent_ms,
-    };
-    if now - since < CONFIRM_WITHIN_MS {
-        Check::Wait
-    } else {
-        Check::InDoubt(
-            "its session went idle and no entry carrying it reached the session file within 30 s"
-                .into(),
-        )
+/// A workflow keeps its structured delivery path on both the first write and a replay.
+async fn dispatch(
+    session: &impl Control,
+    delivery: Delivery,
+    workflow: Option<Workflow>,
+) -> DeliverOutcome {
+    match workflow {
+        Some(workflow) => session.deliver_workflow(delivery, workflow).await,
+        None => session.deliver(delivery).await,
     }
 }
 
@@ -572,19 +521,6 @@ impl Limits {
     }
 }
 
-/// Only this running conversation can take more input without first settling a written batch.
-/// The ordinary batch and delivery checks still apply, including dialogs and paused goals.
-fn working_binding(s: &Snapshot) -> Option<(&str, &str, &str)> {
-    if s.status != Status::Working {
-        return None;
-    }
-    Some((
-        &s.handle,
-        s.session_id.as_deref()?,
-        s.session_file.as_deref()?,
-    ))
-}
-
 /// A stale binding must retire before batching. Otherwise the first bound row
 /// sets a batch boundary, even if there are more continuations behind it.
 enum Continuations {
@@ -632,438 +568,6 @@ struct Batch {
 }
 
 impl Mailbox {
-    /// Stores a message (COORD req. 15, 19; HOST req. 57-59). `Err` is a refusal; nothing was stored.
-    pub(crate) async fn admit(&self, req: &Message) -> Result<(Receipt, Option<i64>), String> {
-        let admit = self.offer(req)?;
-        let done = self
-            .store
-            .host(HostWrite::Admit(admit))
-            .await
-            .map_err(|e| e.to_string())?;
-        self.admitted(req, done).await
-    }
-
-    /// Stores a message and delivers what may go now (COORD req. 15, 24), committing it before it
-    /// is written ([`Mailbox::deliver_as`] without `live`).
-    pub(crate) async fn deliver<S: Control>(
-        &self,
-        req: &Message,
-        session: Option<&S>,
-    ) -> Result<(Receipt, Option<i64>, Vec<Note>), String> {
-        self.deliver_as(req, session, Limits::default(), false)
-            .await
-    }
-
-    /// Stores a message and delivers what may go now (COORD req. 15, 24). When the target can take
-    /// it at once, the message and the batch that carries it are stored in one commit (DESIGN 2.3,
-    /// 7.2). With `live` (the caller knows it was not written before), an owner request to the lead
-    /// that goes alone is written while that commit runs (decision 15, [`Mailbox::wake_early`]);
-    /// anything else after it. Otherwise it is stored and the inbox is flushed as usual. `Err` is a
-    /// refusal; nothing was stored.
-    pub(super) async fn deliver_as<S: Control>(
-        &self,
-        req: &Message,
-        session: Option<&S>,
-        limits: Limits,
-        live: bool,
-    ) -> Result<(Receipt, Option<i64>, Vec<Note>), String> {
-        // The lead's existing turn-end notification will drain these. Don't load every
-        // earlier watch or search the running transcript on each new observation.
-        let watch = self.target == LEAD && req.watch();
-        if watch && session.is_some_and(|s| s.snapshot().status == Status::Working) {
-            let (receipt, stored) = self.admit(req).await?;
-            return Ok((receipt, stored, Vec::new()));
-        }
-        let admit = self.offer(req)?;
-        let early = req
-            .request_id
-            .clone()
-            .filter(|_| live && self.target == LEAD && req.identity.is_none())
-            .map(|rid| (wake_id(&self.target, &rid), rid));
-        // Check run and conversation bindings even on the first write. A quiet
-        // watch must replace its old progress note before we choose a batch.
-        let bound = req.identity.as_deref().is_some_and(|id| {
-            Continuation::binding(id).is_some() || (self.target != LEAD && job_run(id).is_some())
-        });
-        let alive = session.filter(|s| !bound && (!watch || req.urgent) && s.alive());
-        // A running turn can queue more input without a transcript scan per earlier write.
-        // Use the same view to choose the batch: this exception must never admit an idle wake.
-        let (target, wake) = (self.target.clone(), early.clone());
-        let decided = match alive.map(Control::snapshot) {
-            Some(view) => self
-                .store
-                .read(move |r| {
-                    if r.has_sent_deliveries(&target, working_binding(&view))? {
-                        return Ok(None);
-                    }
-                    let rows = r.inbox_pending(&target)?;
-                    let at_once = match &wake {
-                        Some((id, rid)) => r.admits_at_once(&target, rid, id)?,
-                        None => false,
-                    };
-                    Ok(Some((view, rows, at_once)))
-                })
-                .await
-                .ok()
-                .flatten(),
-            None => None,
-        };
-        let batch = match decided {
-            Some((view, rows, at_once)) => self
-                .batch(
-                    &view,
-                    limits,
-                    Some(req),
-                    early.as_ref().map(|(id, _)| id.as_str()),
-                    Some(rows),
-                )
-                .await
-                .map_err(|e| e.to_string())?
-                .filter(|b| b.extra)
-                .map(|b| (b, at_once)),
-            _ => None,
-        };
-        let (Some((batch, at_once)), Some(session)) = (batch, alive) else {
-            let done = self
-                .store
-                .host(HostWrite::Admit(admit))
-                .await
-                .map_err(|e| e.to_string())?;
-            let (receipt, stored) = self.admitted(req, done).await?;
-            // A supervisor may have stopped between admission and the first flush.
-            let notes = if stored.is_some() || (bound && receipt.state == ReceiptState::Waiting) {
-                self.flush_with(session, limits).await
-            } else {
-                Ok(Vec::new())
-            };
-            return Ok((receipt, stored, self.stored_anyway(notes)));
-        };
-        if batch.early && at_once {
-            return self.wake_early(req, admit, batch, session).await;
-        }
-        let Batch {
-            delivery,
-            inbox,
-            timing,
-            ..
-        } = batch;
-        let (id, mut outgoing) = outgoing(&delivery, timing);
-        // The readback the write needs runs while the commit waits for its fsync.
-        let (done, refreshed) = tokio::join!(
-            self.store.host(HostWrite::AdmitSend {
-                admit,
-                delivery,
-                inbox: inbox.clone(),
-            }),
-            session.refresh()
-        );
-        let done = done.map_err(|e| e.to_string())?;
-        if let HostDone::Queued(id) = done {
-            // A selected notice retired before commit. The new input is already
-            // pending; let the ordinary flush build a current envelope for it.
-            let notes = self.flush_with(Some(session), limits).await;
-            let receipt = Receipt::waiting(req.request_id.clone(), id);
-            return Ok((receipt, Some(id), self.stored_anyway(notes)));
-        }
-        let (receipt, stored) = self.admitted(req, done).await?;
-        let Some(stored) = stored else {
-            // Not stored (a repeat or a duplicate): its batch was not recorded either.
-            return Ok((receipt, None, Vec::new()));
-        };
-        outgoing.fresh = refreshed.is_ok();
-        let mut inbox = inbox;
-        inbox.push(stored);
-        let note = self.write(session, id, outgoing, inbox).await;
-        let notes = self.stored_anyway(note.map(|n| n.into_iter().collect()));
-        Ok((receipt, Some(stored), notes))
-    }
-
-    /// The early wake (decision 15): the prompt goes to OMP at once and the commit of the message
-    /// and its batch runs alongside, so the wake does not wait for the fsync. It is taken only when
-    /// the store would admit the message and the batch carries nothing else, under the ID
-    /// [`wake_id`] derives from the request ID. A crash before the commit lands leaves the request
-    /// unrecorded in the inbox, and the relay's recovery looks for that marker in the transcript
-    /// before any resend (`Lead::written_earlier`); after the commit, the ordinary confirmation
-    /// applies. Written with no record is never repeated: the receipt is in doubt (DESIGN 9.3).
-    async fn wake_early<S: Control>(
-        &self,
-        req: &Message,
-        admit: Admit,
-        batch: Batch,
-        session: &S,
-    ) -> Result<(Receipt, Option<i64>, Vec<Note>), String> {
-        let Batch {
-            delivery,
-            inbox,
-            timing,
-            ..
-        } = batch;
-        let (id, mut outgoing) = outgoing(&delivery, timing);
-        #[cfg(debug_assertions)]
-        crate::sys::fault::point("wake_before_commit");
-        let commit = async {
-            // The crash tests after the write need a commit that has not landed (with the
-            // relay's arrival held back too for `arrival_after_write`).
-            #[cfg(debug_assertions)]
-            if crate::sys::fault::named("wake_after_write")
-                || crate::sys::fault::named("arrival_after_write")
-            {
-                std::future::pending::<()>().await;
-            }
-            self.store
-                .host(HostWrite::AdmitSend {
-                    admit,
-                    delivery,
-                    inbox,
-                })
-                .await
-        };
-        let write = async {
-            outgoing.fresh = session.refresh().await.is_ok();
-            let outcome = session.deliver(outgoing).await;
-            #[cfg(debug_assertions)]
-            {
-                crate::sys::fault::point("wake_after_write");
-                crate::sys::fault::point("arrival_after_write");
-            }
-            outcome
-        };
-        let (done, outcome) = tokio::join!(commit, write);
-        #[cfg(debug_assertions)]
-        crate::sys::fault::point("wake_after_commit");
-        let admitted = match done {
-            Ok(done) => self.admitted(req, done).await,
-            Err(e) => Err(e.to_string()),
-        };
-        let reached = matches!(
-            outcome,
-            DeliverOutcome::Delivered { .. } | DeliverOutcome::InDoubt(_)
-        );
-        match admitted {
-            Ok((receipt, Some(stored))) => {
-                let note = self.conclude(&id, outcome, None, vec![stored]).await;
-                let notes = self.stored_anyway(note.map(|n| n.into_iter().collect()));
-                Ok((receipt, Some(stored), notes))
-            }
-            // Nothing reached OMP: the store's answer stands.
-            other if !reached => other.map(|(receipt, _)| (receipt, None, Vec::new())),
-            other => {
-                let why =
-                    other.map_or_else(|e| e, |_| "its request ID has an earlier receipt".into());
-                crate::log::warn(
-                    "wake written without its record",
-                    &[("target", &self.target), ("error", &why)],
-                );
-                Ok((
-                    Receipt {
-                        request_id: req.request_id.clone(),
-                        inbox_id: None,
-                        state: ReceiptState::InDoubt,
-                        delivery_id: Some(id),
-                        reason: Some(format!(
-                            "written to the session, but its record was not stored ({why})"
-                        )),
-                    },
-                    None,
-                    Vec::new(),
-                ))
-            }
-        }
-    }
-
-    /// A store failure after the message was stored is logged, not reported as a refusal: the
-    /// message waits in the inbox for the next flush.
-    fn stored_anyway(&self, notes: Result<Vec<Note>, StoreError>) -> Vec<Note> {
-        notes.unwrap_or_else(|e| {
-            crate::log::warn(
-                "inbox flush failed",
-                &[("target", &self.target), ("error", &e)],
-            );
-            Vec::new()
-        })
-    }
-
-    /// Checks a message and turns it into its store record.
-    pub(crate) fn offer(&self, req: &Message) -> Result<Admit, String> {
-        if let Some(id) = &req.request_id
-            && !valid_request_id(id)
-        {
-            return Err("request IDs are 1-128 letters, digits, '.', '_', ':' or '-', starting with a letter or digit".into());
-        }
-        if req.text.trim().is_empty() {
-            return Err("the text is blank".into());
-        }
-        if !batch_fits(&marker(ID_WIDTH), &[(&req.sender, 0, &req.text)]) {
-            return Err("the text and its envelope are over 256 KiB".into());
-        }
-        Ok(Admit {
-            target: self.target.clone(),
-            request_id: req.request_id.clone(),
-            digest: prompt_digest(&req.sender, &req.text),
-            sender: req.sender.clone(),
-            text: req.text.clone(),
-            urgent: req.urgent,
-            owner: req.owner,
-            identity: req.identity.clone(),
-        })
-    }
-
-    /// The receipt for what the store did with an offered message.
-    async fn admitted(
-        &self,
-        req: &Message,
-        done: HostDone,
-    ) -> Result<(Receipt, Option<i64>), String> {
-        let rid = req.request_id.clone();
-        match done {
-            HostDone::Admitted(Admitted::Stored(id)) => Ok((Receipt::waiting(rid, id), Some(id))),
-            HostDone::Admitted(Admitted::Earlier(id)) => {
-                let row = match id {
-                    Some(id) => self
-                        .row(rid.as_deref(), id)
-                        .await
-                        .map_err(|e| e.to_string())?,
-                    None => None,
-                };
-                if let Some(row) = &row
-                    && (row.owner != req.owner
-                        || row.sender != req.sender
-                        || row.identity != req.identity)
-                {
-                    return Err(
-                        "this request ID was used before by another sender or identity".into(),
-                    );
-                }
-                Ok((receipt_of(rid, row), None))
-            }
-            HostDone::Admitted(Admitted::Mismatch) => {
-                Err("this request ID was used before with different text".into())
-            }
-            HostDone::Admitted(Admitted::RouteLost) => {
-                Err("the original work session moved on".into())
-            }
-            HostDone::Admitted(Admitted::Seen) => Ok((
-                Receipt {
-                    request_id: rid,
-                    inbox_id: None,
-                    state: ReceiptState::Duplicate,
-                    delivery_id: None,
-                    reason: Some(
-                        "an identical once-only message is pending or was delivered".into(),
-                    ),
-                },
-                None,
-            )),
-            other => Err(format!("unexpected store answer {other:?}")),
-        }
-    }
-
-    async fn row(&self, request_id: Option<&str>, id: i64) -> Result<Option<InboxRow>, StoreError> {
-        let Some(request_id) = request_id else {
-            return self.store.read(move |r| r.inbox_row(id)).await;
-        };
-        let (target, request) = (self.target.clone(), request_id.to_owned());
-        self.store
-            .read(move |r| {
-                Ok(match r.admission(&target, &request)? {
-                    Some(Admission::Inbox(row)) if row.id == id => Some(row),
-                    _ => None,
-                })
-            })
-            .await
-    }
-
-    /// A failed read is not a missing receipt: the relay must leave the hand-off queued.
-    pub(crate) async fn lookup(&self, request_id: &str) -> Result<Option<Receipt>, String> {
-        self.lookup_as(request_id, true).await
-    }
-
-    pub(super) async fn lookup_as(
-        &self,
-        request_id: &str,
-        handoff: bool,
-    ) -> Result<Option<Receipt>, String> {
-        let (target, request) = (self.target.clone(), request_id.to_owned());
-        self.store
-            .read(move |r| {
-                let receipt = match r.admission(&target, &request)? {
-                    // A steer never admitted a prompt. Retry normal admission, which
-                    // refuses conflicting request IDs while the reservation exists.
-                    None => return Ok(None),
-                    Some(Admission::Reserved) if handoff => return Ok(None),
-                    Some(Admission::Reserved) => Receipt {
-                        request_id: Some(request),
-                        inbox_id: None,
-                        state: ReceiptState::Duplicate,
-                        delivery_id: None,
-                        reason: None,
-                    },
-                    Some(Admission::Expired) => receipt_of(Some(request), None),
-                    Some(Admission::Inbox(row)) if handoff && !handoff_matches(&request, &row) => {
-                        Receipt {
-                            request_id: Some(request),
-                            inbox_id: None,
-                            state: ReceiptState::Failed,
-                            delivery_id: None,
-                            reason: Some("this request ID belongs to a different message".into()),
-                        }
-                    }
-                    Some(Admission::Inbox(row)) => receipt_of(Some(request), Some(row)),
-                };
-                Ok(Some(receipt))
-            })
-            .await
-            .map_err(|e| e.to_string())
-    }
-
-    /// Admission already committed. Do not signal refusal or delivery if readback fails.
-    pub(crate) async fn receipt(&self, request_id: Option<String>, id: i64) -> Receipt {
-        match self.row(request_id.as_deref(), id).await {
-            Ok(row) => receipt_of(request_id, row),
-            Err(error) => {
-                crate::log::warn(
-                    "inbox receipt not read",
-                    &[("target", &self.target), ("error", &error.to_string())],
-                );
-                Receipt {
-                    reason: Some("stored; delivery not yet verified".into()),
-                    ..Receipt::waiting(request_id, id)
-                }
-            }
-        }
-    }
-
-    /// Open entries with their 1-based index.
-    pub(crate) async fn list(&self) -> Result<Vec<(Listed, InboxRow)>, StoreError> {
-        let target = self.target.clone();
-        let rows = self.store.read(move |r| r.inbox_open(&target)).await?;
-        Ok(rows
-            .into_iter()
-            .enumerate()
-            .map(|(n, row)| {
-                (
-                    Listed {
-                        index: n + 1,
-                        state: row.state.clone(),
-                        sender: row.sender.clone(),
-                        queued_ms: row.created_ms,
-                        preview: preview(&row.text),
-                        wakes: row.urgent || row.owner,
-                    },
-                    row,
-                )
-            })
-            .collect())
-    }
-
-    /// The number of open entries whose delivery is uncertain.
-    pub(crate) async fn in_doubt_count(&self) -> Result<i64, StoreError> {
-        let target = self.target.clone();
-        self.store
-            .read(move |r| r.inbox_in_doubt_count(&target))
-            .await
-    }
-
     /// Ends every row not yet written; they belonged to a run that is over. Returns their count.
     pub(crate) async fn retire(&self) -> Result<usize, String> {
         let done = self
@@ -1076,213 +580,6 @@ impl Mailbox {
         Ok(match done {
             HostDone::Rows(n) => n,
             _ => 0,
-        })
-    }
-
-    /// Whether a written batch still waits for its entry.
-    pub(crate) async fn unconfirmed(&self) -> bool {
-        let target = self.target.clone();
-        self.store
-            .read(move |r| r.has_sent_deliveries(&target, None))
-            .await
-            .unwrap_or(false)
-    }
-
-    /// Whether a message that wakes the target (urgent or the owner's) still waits to be written.
-    pub(crate) async fn waking_pending(&self) -> bool {
-        self.waking_for(Status::Idle).await.unwrap_or(false)
-    }
-
-    pub(super) async fn waking_for(&self, status: Status) -> Result<bool, StoreError> {
-        let target = self.target.clone();
-        let skip = (target == LEAD && status == Status::Working).then_some(WATCH_SENDER);
-        self.store
-            .read(move |r| r.inbox_waking_pending(&target, skip))
-            .await
-    }
-
-    async fn sent(&self) -> Result<Vec<DeliveryRow>, StoreError> {
-        let target = self.target.clone();
-        self.store.read(move |r| r.sent_deliveries(&target)).await
-    }
-
-    /// Check each original transcript once at recovery. Unlike a sent batch,
-    /// a batch already in doubt can only be confirmed, never replayed.
-    pub(crate) async fn recover_doubted(&self) {
-        let target = self.target.clone();
-        let files = match self
-            .store
-            .read(move |r| r.doubted_deliveries(&target))
-            .await
-        {
-            Ok(files) => files,
-            Err(error) => {
-                crate::log::warn("uncertain deliveries not read", &[("error", &error)]);
-                return;
-            }
-        };
-        for (file, ids) in files {
-            let markers = ids.into_iter().map(|id| marker(&id)).collect();
-            let Ok(found) = transcript::late_receipts(file.into(), markers).await else {
-                continue;
-            };
-            if found.is_empty() {
-                continue;
-            }
-            let ids = found
-                .iter()
-                .filter_map(|m| delivery_id(m).map(str::to_owned))
-                .collect();
-            let write = HostWrite::ConfirmDoubted {
-                target: self.target.clone(),
-                ids,
-            };
-            if let Err(error) = self.store.host(write).await {
-                crate::log::warn("late receipts not recorded", &[("error", &error)]);
-            }
-        }
-    }
-
-    /// Confirm transcript evidence for a tool called by this conversation before
-    /// the regular inbox recheck. Never send pending work during authorization.
-    pub(crate) async fn confirm_received(&self, current: &Snapshot) -> Result<(), StoreError> {
-        let sent = self.sent().await?;
-        let live = live_receipts(&sent, Some(current)).await;
-        for delivery in sent {
-            if delivery.handle == current.handle
-                && current.session_id.as_ref() == Some(&delivery.session_id)
-                && matches!(
-                    self.check(&delivery, Some(current), live.as_ref()).await,
-                    Check::Delivered(_)
-                )
-            {
-                self.resolve(&delivery.id, "delivered", None).await?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Resolves written batches, then sends what may go now (PATCH-01 rules 4, 8-11, 16).
-    pub(crate) async fn flush<S: Control>(
-        &self,
-        session: Option<&S>,
-    ) -> Result<Vec<Note>, StoreError> {
-        self.flush_with(session, Limits::default()).await
-    }
-
-    pub(super) async fn flush_with<S: Control>(
-        &self,
-        session: Option<&S>,
-        limits: Limits,
-    ) -> Result<Vec<Note>, StoreError> {
-        let mut notes = Vec::new();
-        let sent = self.sent().await?;
-        // The check and the next batch must refer to one view, even across transcript I/O.
-        let current = session.map(Control::snapshot);
-        let working = current.as_deref().filter(|s| s.status == Status::Working);
-        let live = live_receipts(&sent, current.as_deref()).await;
-        let mut blocked = false;
-        for delivery in sent {
-            let mut check = self
-                .check(&delivery, current.as_deref(), live.as_ref())
-                .await;
-            // A transcript entry (even in another session) always beats a prompt result.
-            if matches!(check, Check::Wait | Check::InDoubt(_))
-                && let Some(reason) = current.as_deref().and_then(|s| refused_wake(&delivery, s))
-                && session.is_some_and(Control::alive)
-            {
-                let id = delivery.id.clone();
-                let rows = self.store.read(move |r| r.inbox_rows_of(&id)).await?;
-                if automatic_only(&rows) {
-                    if rows.iter().any(|row| row.urgent) {
-                        self.store
-                            .host(HostWrite::DeferWake {
-                                id: delivery.id,
-                                reason: reason.to_owned(),
-                            })
-                            .await?;
-                        blocked = true;
-                        continue;
-                    }
-                    // A size-limited prefix can be all quiet. Putting it back would have the
-                    // wake behind it send the same refused prefix over and over.
-                    check = Check::Failed(reason.to_owned());
-                }
-            }
-            match check {
-                Check::Delivered(after_ms) => {
-                    self.resolve(&delivery.id, "delivered", None).await?;
-                    notes.push(Note::Confirmed { after_ms });
-                }
-                Check::Wait => {
-                    // Serialize prompts, not confirmation: a later marker may appear first.
-                    blocked |= working.is_none_or(|s| !same_session(&delivery, s));
-                }
-                Check::Parked => {}
-                Check::Resend => {
-                    let (Some(session), Some(view)) = (session, current.as_deref()) else {
-                        return Ok(notes);
-                    };
-                    let Some(idle) = self.replay_timing(&delivery, view).await? else {
-                        continue;
-                    };
-                    if !blocked
-                        && let Some(note) =
-                            self.resend(&delivery, session, view, limits, idle).await?
-                    {
-                        notes.push(note);
-                    }
-                    return Ok(notes);
-                }
-                Check::InDoubt(reason) => {
-                    notes.push(self.in_doubt(&delivery.id, reason).await?);
-                }
-                Check::Failed(reason) => notes.push(self.failed(delivery, reason).await?),
-                Check::Misdelivered(found_session) => {
-                    let detail = format!(
-                        "misdelivered: meant for session {}, found in session {found_session}",
-                        delivery.session_id
-                    );
-                    self.resolve(&delivery.id, "misdelivered", Some(detail))
-                        .await?;
-                    crate::log::warn(
-                        "delivery misdelivered",
-                        &[
-                            ("target_session", &delivery.session_id),
-                            ("found_session", &found_session),
-                        ],
-                    );
-                    notes.push(Note::Misdelivered {
-                        delivery: delivery.id.clone(),
-                        target_session: delivery.session_id.clone(),
-                        found_session,
-                    });
-                }
-            }
-        }
-        if !blocked
-            && let (Some(session), Some(view)) = (session, current)
-            && session.alive()
-            && let Some(note) = self.send(session, &view, limits).await?
-        {
-            notes.push(note);
-        }
-        Ok(notes)
-    }
-
-    async fn failed(&self, delivery: DeliveryRow, reason: String) -> Result<Note, StoreError> {
-        self.resolve(&delivery.id, "failed", Some(reason.clone()))
-            .await?;
-        let id = delivery.id.clone();
-        let rows = self
-            .store
-            .read(move |r| Ok(r.inbox_rows_of(&id)?.len()))
-            .await?;
-        Ok(Note::Failed {
-            delivery: delivery.id,
-            rows,
-            workflow: batch_workflow(&delivery.text),
-            reason,
         })
     }
 
@@ -1302,20 +599,6 @@ impl Mailbox {
             .map(drop)
     }
 
-    async fn in_doubt(&self, id: &str, reason: String) -> Result<Note, StoreError> {
-        self.resolve(id, "in_doubt", Some(reason.clone())).await?;
-        let owned = id.to_string();
-        let rows = self.store.read(move |r| r.inbox_rows_of(&owned)).await?;
-        let notify =
-            !(rows.iter().all(is_notice) || (self.target == LEAD && automatic_only(&rows)));
-        Ok(Note::InDoubt {
-            delivery: id.to_string(),
-            rows,
-            reason,
-            notify,
-        })
-    }
-
     /// The lead's one notice about its entries in doubt (COORD req. 20), stored when due. One
     /// notice stands for every entry in doubt: a waiting one is brought up to date, and one being
     /// written covers what went in doubt since (the `cataly` tool's op `inbox` lists them all). It wakes
@@ -1333,15 +616,13 @@ impl Mailbox {
         tool_answers: bool,
         refresh_only: bool,
     ) -> Result<Told, String> {
-        let target = self.target.clone();
         let (state, count, entries) = self
-            .store
-            .read(move |r| {
-                let state = r.notice_state(&target, IN_DOUBT_NOTICE, refresh_only)?;
+            .read_target(move |r, target| {
+                let state = r.notice_state(target, IN_DOUBT_NOTICE, refresh_only)?;
                 if state.sent || (refresh_only && state.pending.is_none()) {
                     return Ok((state, 0, Vec::new()));
                 }
-                let (count, entries) = r.doubted_entries(&target, NOTICE_LISTED, PREVIEW_READ)?;
+                let (count, entries) = r.doubted_entries(target, NOTICE_LISTED, PREVIEW_READ)?;
                 Ok((state, count, entries))
             })
             .await
@@ -1379,217 +660,6 @@ impl Mailbox {
         } else {
             Told::Noted
         })
-    }
-
-    /// What became of a written batch. A resend needs proof: the whole session file read with no
-    /// entry carrying the batch, the process that took it gone, and the same session (ID and file)
-    /// bound again in a new process, which a resume admits only after the old one let go of it.
-    /// Anything less (a partial, unreadable or unsearched file) keeps the batch in doubt.
-    async fn check(
-        &self,
-        d: &DeliveryRow,
-        snapshot: Option<&Snapshot>,
-        live: Option<&HashSet<String>>,
-    ) -> Check {
-        let now = now_ms();
-        let age = now - d.sent_ms;
-        // While the process that took the batch runs, absence proves nothing: skip the full
-        // search until that process is gone.
-        let holds = |s: &Snapshot| s.handle == d.handle && s.stop.is_none();
-        let mut found = None;
-        if let Some(s) = snapshot.filter(|s| holds(s)) {
-            let present = match live {
-                Some(found) if s.session_file.as_ref() == Some(&d.session_file) => {
-                    !found.is_empty() && found.contains(&marker(&d.id))
-                }
-                _ => {
-                    transcript::present(d.session_file.clone().into(), marker(&d.id)).await
-                        == Ok(true)
-                }
-            };
-            if present {
-                return Check::Delivered(age);
-            }
-        } else {
-            let full = transcript::search(d.session_file.clone().into(), marker(&d.id)).await;
-            if full == Ok(Found::Yes) {
-                return Check::Delivered(age);
-            }
-            found = Some(full);
-        }
-        // PATCH-01 rule 9: the ID in the file of the session now current, which is another one.
-        if let Some(s) = snapshot
-            && let (Some(id), Some(file)) = (&s.session_id, &s.session_file)
-            && *file != d.session_file
-            && transcript::present(file.clone().into(), marker(&d.id)).await == Ok(true)
-        {
-            return Check::Misdelivered(id.clone());
-        }
-        if let Some(s) = snapshot.filter(|s| holds(s)) {
-            // PATCH-01 rule 13: the user left the target session; the record waits for it.
-            let left = s.session_id.as_ref().is_some_and(|id| *id != d.session_id);
-            return if left && age < LEFT_KEEP_MS {
-                Check::Parked
-            } else if left {
-                Check::Failed("its session was not current again within 24 h".into())
-            } else {
-                // OMP's queue holding it keeps the session busy: its readback counts the queue.
-                match unconfirmed(
-                    d.sent_ms,
-                    d.kind != "wake",
-                    now,
-                    s.in_turn(),
-                    s.turn_ended_ms,
-                ) {
-                    Check::InDoubt(why) if d.resent => {
-                        Check::InDoubt(format!("{why}, after its one resend; not resent again"))
-                    }
-                    other => other,
-                }
-            };
-        }
-        // The process that held the batch is gone, so its file is final. On a worker it ended with
-        // the connection, where the hub cannot see whether it took the batch: its file proves nothing.
-        let found = match found {
-            Some(found) => found,
-            None => transcript::search(d.session_file.clone().into(), marker(&d.id)).await,
-        };
-        let absent = match found {
-            Ok(Found::Absent) => Ok(()),
-            Ok(Found::Yes) => return Check::Delivered(age),
-            Ok(Found::Missing) => Err("its session file is missing".to_string()),
-            Ok(Found::Unknown(why)) => Err(why),
-            Err(e) => Err(format!("its session file could not be read: {e}")),
-        };
-        if d.resent {
-            return match absent {
-                Ok(()) => Check::Failed("resent once and still not in the session file".into()),
-                Err(why) => Check::InDoubt(format!(
-                    "resent once, and the session file does not prove it absent ({why}); not resent again"
-                )),
-            };
-        }
-        let Some(s) = snapshot.filter(|s| s.stop.is_none()) else {
-            return Check::Wait;
-        };
-        let same = same_session(d, s);
-        let remote = crate::worker::split_remote(std::path::Path::new(&d.session_file)).is_some();
-        let dropped = "its worker connection dropped before the session file showed it; not resent";
-        match (remote, same, absent) {
-            (true, _, _) => Check::InDoubt(dropped.into()),
-            // A resent batch returned above, so this is its first and only resend.
-            (false, true, Ok(())) => Check::Resend,
-            (false, true, Err(why)) => {
-                let why = format!("the session file does not prove it absent ({why}); not resent");
-                Check::InDoubt(why)
-            }
-            (false, false, _) => Check::InDoubt(
-                "its session is gone and the new one is another session; not resent there".into(),
-            ),
-        }
-    }
-
-    /// A proven-absent batch keeps its original destination and timing. A
-    /// deferred watch must not get in the way of later owner input.
-    async fn replay_timing(
-        &self,
-        delivery: &DeliveryRow,
-        view: &Snapshot,
-    ) -> Result<Option<Timing>, StoreError> {
-        let id = delivery.id.clone();
-        let rows = self.store.read(move |r| r.inbox_rows_of(&id)).await?;
-        if self.target != LEAD {
-            // A parked lane can reopen the same transcript under a new run.
-            if let Continuations::Stale(_) = self.continuations(&rows, view).await? {
-                self.resolve(&delivery.id, "superseded", None).await?;
-                return Ok(None);
-            }
-        } else if rows.iter().any(|r| r.sender == WATCH_SENDER) && !rows.iter().any(|r| r.owner) {
-            // A quiet watch can ride with owner input. Replay that original
-            // envelope as owner input, not as an independent monitor wake.
-            if view.status != Status::Idle
-                || view.quota_blocked.is_some()
-                || (rows.iter().any(|r| r.urgent && r.sender == WATCH_SENDER)
-                    && self.waking_for(Status::Working).await?)
-            {
-                return Ok(None);
-            }
-            return Ok(Some(Timing::Idle));
-        }
-        Ok(Some(Timing::Any))
-    }
-
-    /// Resends a batch once with the same ID into the same session (DISC-IN req. 50, DESIGN 9.3).
-    /// The resend is recorded first, alongside the readback the write needs, so a stop after the
-    /// write can never make it look unsent; when nothing was written the record is put back, and the
-    /// next flush tries again.
-    async fn resend<S: Control>(
-        &self,
-        d: &DeliveryRow,
-        session: &S,
-        snapshot: &Snapshot,
-        limits: Limits,
-        idle: Timing,
-    ) -> Result<Option<Note>, StoreError> {
-        let workflow = batch_workflow(&d.text);
-        let normal = match (snapshot.status, workflow) {
-            (Status::Idle, Some(_)) => Timing::Idle,
-            (Status::Idle, None) => idle,
-            // The previous batch may still be awaiting its marker. Don't race it with a wake.
-            (Status::Working, None) => Timing::Working,
-            _ => return Ok(None),
-        };
-        let Some(timing) = limits.timing(snapshot, normal) else {
-            return Ok(None);
-        };
-        let record = |handle: String, sent_ms: i64, resent: bool| HostWrite::Resend {
-            id: d.id.clone(),
-            handle,
-            sent_ms,
-            resent,
-        };
-        let into = snapshot.handle.clone();
-        let (done, refreshed) = tokio::join!(
-            self.store.host(record(into, now_ms(), true)),
-            session.refresh()
-        );
-        done?;
-        let delivery = Delivery {
-            expected_session: d.session_id.clone(),
-            text: d.text.clone(),
-            timing,
-            // A streaming turn takes an ordinary message at its next tool boundary.
-            steer: workflow.is_none() && session.snapshot().activity == Activity::Streaming,
-            fresh: refreshed.is_ok(),
-        };
-        let outcome = match workflow {
-            Some(workflow) => session.deliver_workflow(delivery, workflow).await,
-            None => session.deliver(delivery).await,
-        };
-        match outcome {
-            DeliverOutcome::Delivered {
-                written,
-                turn_started,
-            } => Ok(Some(Note::Sent {
-                written,
-                turn_started,
-                inbox: Vec::new(),
-            })),
-            refused @ (DeliverOutcome::Refused(_) | DeliverOutcome::TooLarge(_))
-                if workflow.is_some() =>
-            {
-                self.conclude(&d.id, refused, workflow, Vec::new()).await
-            }
-            DeliverOutcome::NotReady(..)
-            | DeliverOutcome::Refused(_)
-            | DeliverOutcome::TooLarge(_) => {
-                self.store
-                    .host(record(d.handle.clone(), d.sent_ms, false))
-                    .await?;
-                Ok(None)
-            }
-            DeliverOutcome::InDoubt(reason) => self.in_doubt(&d.id, reason).await.map(Some),
-        }
     }
 
     async fn send<S: Control>(
@@ -1642,8 +712,7 @@ impl Mailbox {
                 continue;
             }
             if self.target != LEAD && lane.is_none() {
-                let key = self.target.clone();
-                let stored = self.store.read(move |r| r.lane(&key)).await?;
+                let stored = self.read_target(Reads::lane).await?;
                 let Some(rec) = stored.and_then(|l| serde_json::from_str(&l.record).ok()) else {
                     return Ok(Continuations::Stale(index));
                 };
@@ -1715,8 +784,7 @@ impl Mailbox {
         let mut rows = if let Some(rows) = pending {
             rows
         } else {
-            let target = self.target.clone();
-            self.store.read(move |r| r.inbox_pending(&target)).await?
+            self.read_target(Reads::inbox_pending).await?
         };
         if quota_blocked {
             rows.retain(|r| may_go(r.owner, r.identity.as_deref()));
@@ -1810,10 +878,7 @@ impl Mailbox {
         inbox: Vec<i64>,
     ) -> Result<Option<Note>, StoreError> {
         let workflow = batch_workflow(&delivery.text);
-        let outcome = match workflow {
-            Some(workflow) => session.deliver_workflow(delivery, workflow).await,
-            None => session.deliver(delivery).await,
-        };
+        let outcome = dispatch(session, delivery, workflow).await;
         self.conclude(&id, outcome, workflow, inbox).await
     }
 
@@ -1826,13 +891,8 @@ impl Mailbox {
         inbox: Vec<i64>,
     ) -> Result<Option<Note>, StoreError> {
         // A row alone that is too large to write can never be delivered: it fails, not retries.
-        let alone = matches!(outcome, DeliverOutcome::TooLarge(_)) && {
-            let owned = id.to_string();
-            self.store
-                .read(move |r| Ok(r.inbox_rows_of(&owned)?.len()))
-                .await?
-                == 1
-        };
+        let alone =
+            matches!(outcome, DeliverOutcome::TooLarge(_)) && self.batch_len(id).await? == 1;
         match outcome {
             DeliverOutcome::Delivered {
                 written,
@@ -1875,40 +935,6 @@ impl Mailbox {
             }
         }
     }
-}
-
-/// One positive-only search for the live transcript. An unavailable search proves nothing:
-/// keep waiting under the same rules as a missing marker, never retry each ID separately.
-/// Other files and ended processes still need their own delivery or recovery evidence.
-async fn live_receipts(
-    sent: &[DeliveryRow],
-    current: Option<&Snapshot>,
-) -> Option<HashSet<String>> {
-    let current = current.filter(|s| sent.len() > 1 && s.stop.is_none())?;
-    let file = current.session_file.as_ref()?;
-    let pending = sent
-        .iter()
-        .filter(|d| d.handle == current.handle && d.session_file == *file);
-    pending.clone().nth(1)?;
-    let markers = pending.map(|d| marker(&d.id)).collect();
-    Some(
-        transcript::present_many(file.into(), markers)
-            .await
-            .unwrap_or_default(),
-    )
-}
-
-/// A negative result speaks only for the original wake on this live lead binding.
-fn refused_wake<'a>(d: &DeliveryRow, s: &'a Snapshot) -> Option<&'a str> {
-    let refusal = s.wake_refusal.as_ref()?;
-    (refusal.delivery == d.id
-        && d.target == LEAD
-        && d.kind == "wake"
-        && !d.resent
-        && s.handle == d.handle
-        && s.stop.is_none()
-        && same_session(d, s))
-    .then_some(refusal.reason.as_str())
 }
 
 fn same_session(d: &DeliveryRow, s: &Snapshot) -> bool {
@@ -2091,12 +1117,15 @@ pub(crate) fn in_doubt_identity(delivery: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::sync::Arc;
     use std::time::Duration;
 
+    use super::reconcile::{Check, unconfirmed};
     use super::*;
     use crate::host::headless::Session;
     use crate::host::testing::{Fake, spec};
+    use crate::store::host::{Admit, Admitted};
     use crate::store::tests::open_temp;
     use crate::sys::fs::tests::Scratch;
 

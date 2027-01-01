@@ -54,13 +54,9 @@ impl<R: Runtime> Lanes<R> {
         let config = self.cfg();
         let authorized = owner.is_some() || rec.pending_reopen.as_ref().is_some_and(|p| p.owner);
         let admission = self.admit_restart(&config, &rec, authorized).await?;
-        if let Some(word) = &owner {
-            crate::hub::owner::once(&self.env.store, word, &format!("lane.reopen:{key}")).await?;
-        }
-        let target = format!("lane:{key}");
         let recovery = Recovery {
             store: &self.env.store,
-            target: &target,
+            target: &format!("lane:{key}"),
         };
         // A manual retry may win the turn before the pass. It inherits the outstanding
         // thread result, but a retry after a terminal hold has a new requester only.
@@ -74,35 +70,8 @@ impl<R: Runtime> Lanes<R> {
         } else {
             Reply::Direct
         };
-        let episode = recovery
-            .begin(&id, crate::host::startup::Begin::Reset)
-            .await?;
-        let pending = rec.pending_reopen.get_or_insert_with(|| Pending {
-            episode_ms: episode.started_ms,
-            note: note.map(str::to_string),
-            step: Step::Starting {
-                run_id: crate::host::random_hex(8),
-            },
-            owner: authorized,
-        });
-        pending.episode_ms = episode.started_ms;
-        pending.owner = authorized;
-        // An explicit reopen of a retired conversation is a manual lane, not an orphan.
-        if rec.desk_draft.is_some() {
-            rec.desk_draft = self.assigned(key).then_some(false);
-        }
-        rec.intent = None;
-        rec.prev = Some(State::Running);
-        rec.state = State::Held;
-        rec.held_by = Some("reopen".into());
-        rec.hold_reason = None;
-        rec.start_note = None;
         rev = self
-            .save(
-                &rec,
-                Some(rev),
-                Some("reopen accepted; intent recorded before startup".into()),
-            )
+            .accept_reopen(&mut rec, rev, &id, note, owner.as_ref())
             .await?;
         drop(worktree_use);
         self.starts.unschedule(key);

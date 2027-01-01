@@ -100,7 +100,7 @@ fn citation(db: &Connection, id: i64, source: Source, same: bool, input: &mut Va
     if source == Source::Unknown {
         return;
     }
-    let now = now_ms();
+    let now = crate::sys::now_ms();
     let target = match source {
         Source::Lead => inbox::LEAD,
         _ if same => "registration",

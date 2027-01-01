@@ -4,6 +4,7 @@ use rusqlite::{OptionalExtension, Row, Transaction, params};
 use serde::Serialize;
 
 use super::Reads;
+use super::host::episode;
 
 /// The relay state of a report held because its thread is Cataly's (EVR req. 21, 24).
 pub(crate) const HELD_FOR_CATALY: &str = "held: Cataly's thread";
@@ -99,6 +100,12 @@ pub(crate) enum LaneWrite {
     SaveWithNotice {
         save: Box<LaneWrite>,
         notice: super::NewEvent,
+    },
+    /// The pending note, owner admission and recovery clock belong to one request.
+    BeginReopen {
+        save: Box<LaneWrite>,
+        session_id: String,
+        started_ms: i64,
     },
     /// Commit the pin, release its journal and resume interrupted work in one savepoint.
     ModelSave {
@@ -231,6 +238,25 @@ pub(crate) fn write(tx: &Transaction<'_>, w: LaneWrite, now: i64) -> rusqlite::R
             }
             result
         }
+        LaneWrite::BeginReopen {
+            save,
+            session_id,
+            started_ms,
+        } => {
+            let LaneWrite::Save { key, .. } = save.as_ref() else {
+                return Err(rusqlite::Error::InvalidQuery);
+            };
+            let reset = episode::Change::Begin {
+                target: format!("lane:{key}"),
+                session_id,
+                mode: episode::Begin::Reset,
+            };
+            let result = write(tx, *save, now)?;
+            if matches!(result, LaneDone::Saved(_)) {
+                episode::write(tx, &reset, started_ms)?;
+            }
+            result
+        }
         LaneWrite::ModelSave {
             save,
             change,
@@ -292,6 +318,15 @@ pub(crate) fn write(tx: &Transaction<'_>, w: LaneWrite, now: i64) -> rusqlite::R
                  revision = excluded.revision, record = excluded.record",
                 params![key, state, outcome, thread, opened_ms, closed_ms, length, record],
             )?;
+            if state == "closed" {
+                // The update report also reads episodes directly. Retain the attempt
+                // identity for cleanup, but never advertise a retry after close.
+                tx.execute(
+                    "UPDATE startup_episodes SET state = 'cancelled', next_ms = NULL \
+                     WHERE target = 'lane:' || ?1 AND state = 'active'",
+                    [&key],
+                )?;
+            }
             LaneDone::Saved((opened_ms, length))
         }
         LaneWrite::Delete { key, expect } => {

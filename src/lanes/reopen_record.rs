@@ -1,12 +1,71 @@
-//! The new run and the reopen checkpoint are committed atomically.
+//! Accept the reopen before interrupting a writer. Commit the new run only after binding.
 
-use super::{Lanes, Step};
+use super::{Lanes, Pending, Step};
 use crate::host::Runtime;
+use crate::hub::owner::{self, Word};
 use crate::lanes::record::{Record, State, Watch};
-use crate::store::lanes::{LaneDone, LaneWrite, Revision};
+use crate::store::lanes::{LaneWrite, Revision};
 use crate::sys::now_ms;
 
 impl<R: Runtime> Lanes<R> {
+    pub(super) async fn accept_reopen(
+        &self,
+        rec: &mut Record,
+        rev: Revision,
+        session_id: &str,
+        note: Option<&str>,
+        word: Option<&Word>,
+    ) -> Result<Revision, String> {
+        let owner = if let Some(word) = word {
+            let op = format!("lane.reopen:{}", rec.key);
+            owner::preflight(&self.env.store, word, &op).await?;
+            Some(word.admission(&op))
+        } else {
+            None
+        };
+        // A retry keeps the note and run it owns. The clock must move with
+        // the record or a refused save would orphan the previous recovery.
+        let started_ms = now_ms();
+        if let Some(pending) = &mut rec.pending_reopen {
+            pending.episode_ms = started_ms;
+            pending.owner |= owner.is_some();
+        } else {
+            rec.pending_reopen = Some(Pending {
+                episode_ms: started_ms,
+                note: note.map(str::to_string),
+                step: Step::Starting {
+                    run_id: crate::host::random_hex(8),
+                },
+                owner: owner.is_some(),
+            });
+        }
+        // An explicit reopen of a retired conversation is a manual lane, not an orphan.
+        if rec.desk_draft.is_some() {
+            rec.desk_draft = self.assigned(&rec.key).then_some(false);
+        }
+        rec.intent = None;
+        rec.prev = Some(State::Running);
+        rec.state = State::Held;
+        rec.held_by = Some("reopen".into());
+        rec.hold_reason = None;
+        rec.start_note = None;
+        let save = Self::record_save(
+            rec,
+            Some(rev),
+            Some("reopen accepted; intent recorded before startup".into()),
+            owner,
+        )?;
+        self.commit_record(
+            rec,
+            LaneWrite::BeginReopen {
+                save: Box::new(save),
+                session_id: session_id.into(),
+                started_ms,
+            },
+        )
+        .await
+    }
+
     pub(super) async fn commit_reopen(
         &self,
         rec: &mut Record,
@@ -20,31 +79,13 @@ impl<R: Runtime> Lanes<R> {
         else {
             return Err("the reopened run is already committed".into());
         };
-        let now = now_ms();
-        new_run(rec, now, run_id);
-        let write = LaneWrite::Save {
-            key: rec.key.clone(),
-            state: rec.state.name().into(),
-            outcome: None,
-            thread: rec.thread.clone(),
-            opened_ms: now,
-            closed_ms: None,
-            record: serde_json::to_string(rec).map_err(|e| e.to_string())?,
-            expect: Some(rev),
-            note: Some(format!("reopened with run {}", rec.run_id)),
-            owner: None,
-        };
-        match self
-            .env
-            .store
-            .lanes(write)
-            .await
-            .map_err(|e| e.to_string())?
-        {
-            LaneDone::Saved(rev) => Ok(rev),
-            LaneDone::Refused(why) => Err(why),
-            other => Err(format!("unexpected store answer {other:?}")),
-        }
+        new_run(rec, now_ms(), run_id);
+        self.save(
+            rec,
+            Some(rev),
+            Some(format!("reopened with run {}", rec.run_id)),
+        )
+        .await
     }
 }
 

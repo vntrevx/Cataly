@@ -409,6 +409,9 @@ pub(crate) struct Resumed {
     /// Lanes whose resume ended held, work kept, by name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) lanes_held: Vec<String>,
+    /// Names of lanes the update job saw recovering before cancellation, not part of hub status.
+    #[serde(skip)]
+    pub(crate) lanes_cancelled: Vec<String>,
 }
 
 impl Resumed {

@@ -55,7 +55,11 @@ fn millis(duration: std::time::Duration) -> i64 {
     i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
-pub(super) fn write(tx: &Transaction<'_>, change: &Change, now: i64) -> rusqlite::Result<HostDone> {
+pub(in crate::store) fn write(
+    tx: &Transaction<'_>,
+    change: &Change,
+    now: i64,
+) -> rusqlite::Result<HostDone> {
     match change {
         Change::Begin {
             target,

@@ -728,6 +728,8 @@ impl<R: Runtime> Lanes<R> {
         });
         rec.prev = Some(rec.state);
         rec.state = State::Closing;
+        // Completion supersedes a deferred reopen just as an explicit stop does.
+        rec.pending_reopen = None;
         self.save_record(rec, Some(rev), Some(format!("close intent: {note}")), owner)
             .await
     }

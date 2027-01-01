@@ -382,7 +382,7 @@ async fn settle(
     }
 }
 
-/// The hub's view of its sessions, with the lanes whose resume is recovering or ended held.
+/// The hub's view of its sessions, with recovery outcomes for the lanes seen active.
 async fn sessions(
     jobs: &Jobs,
     resumed: &ResumedView,
@@ -419,6 +419,12 @@ async fn sessions(
             if !r.lane_names.iter().any(|n| n == key) {
                 r.lane_names.push(key.to_string());
             }
+        } else if e.state == "cancelled" {
+            if let Some(i) = r.lane_names.iter().position(|n| n == key) {
+                r.lane_names.remove(i);
+                r.lanes = r.lanes.saturating_sub(1);
+            }
+            r.lanes_cancelled.push(key.to_string());
         } else {
             r.lanes_held.push(key.to_string());
         }
@@ -583,10 +589,18 @@ fn resumed_summary(language: Language, resumed: &Resumed) -> String {
             list(&resumed.lanes_held)
         )),
     };
-    lead.into_iter()
-        .chain(lanes)
-        .chain(recovering)
-        .chain(held)
+    let names = list(&resumed.lanes_cancelled);
+    let cancelled = match (resumed.lanes_cancelled.len(), korean) {
+        (0, _) => None,
+        (n, true) => Some(format!("작업 세션 {n}개의 복구를 중지했습니다: {names}.")),
+        (1, false) => Some(format!("Recovery cancelled for 1 work session: {names}.")),
+        (n, false) => Some(format!(
+            "Recovery cancelled for {n} work sessions: {names}."
+        )),
+    };
+    [lead, lanes, recovering, held, cancelled]
+        .into_iter()
+        .flatten()
         .collect::<Vec<_>>()
         .join(" ")
 }
