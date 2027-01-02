@@ -572,7 +572,6 @@ impl<R: Runtime> Lanes<R> {
                 _ => return,
             }
         }
-        self.recover_inbox(&mut rec, rev).await;
         if let Err(error) = self.finish_close(rec, rev).await {
             crate::log::warn(
                 "pending worker close held",

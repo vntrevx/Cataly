@@ -13,6 +13,9 @@
   Cataly's inbox while preserving report history, thread posts and requests
   for action. The default is unchanged. Remove the key before rolling back
   to a version that doesn't recognize it.
+- When a work session records a message late, Cataly checks the original
+  transcript again on session activity and at close. It updates confirmed
+  receipts without resending the message.
 
 ## 0.3.7 (2027-01-02)
 
