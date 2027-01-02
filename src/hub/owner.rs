@@ -968,6 +968,26 @@ async fn switch_request(
     })
 }
 
+/// Local coordination state the lead can inspect without a new owner decision.
+/// Keep the set positive: a new operation, including a sibling such as
+/// `inbox.confirm` or `job.run`, is not a snapshot by default.
+pub(crate) fn lead_snapshot(op: &str) -> bool {
+    matches!(
+        op,
+        "inbox"
+            | "timers"
+            | "jobs"
+            | "decisions"
+            | "pr.list"
+            | "work.status"
+            | "work.queued"
+            | "work.history"
+            | "work.reports"
+            | "work.subagents"
+            | "work.workers"
+    )
+}
+
 /// Grant a cross-engine `model.set` once per owner message in this prompt.
 /// Both citation forms share the verified word's canonical tag. Execution
 /// rechecks the request and takes the separate durable restart claim.
