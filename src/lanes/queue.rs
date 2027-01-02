@@ -85,15 +85,27 @@ impl<R: Runtime> Lanes<R> {
             .store
             .read(move |r| {
                 let snapshot = r.0.unchecked_transaction()?;
+                let other_worker =
+                    |name: &str| name != worker && crate::worker::enrol::name_ok(name);
                 let mut idle = r.lanes(true)?.iter().all(|row| {
-                    serde_json::from_str::<record::Record>(&row.record)
-                        .is_ok_and(|rec| rec.worker.as_deref() != Some(worker.as_str()))
+                    serde_json::from_str::<record::Record>(&row.record).is_ok_and(|rec| {
+                        match rec.worker.as_deref() {
+                            Some(name) => other_worker(name),
+                            // An empty workspace or memory enrolment requires a worker.
+                            None => {
+                                rec.empty_workspace.is_none()
+                                    && !rec.empty_owner_admitted
+                                    && !rec.empty_kickoff_pending
+                                    && rec.memory_origin.is_none()
+                            }
+                        }
+                    })
                 });
                 if idle {
                     r.coord_each(QUEUED, |doc| {
                         idle = idle
                             && serde_json::from_str::<Queued>(&doc.body).is_ok_and(|q| {
-                                !q.reserves() || q.worker().is_some_and(|name| name != worker)
+                                !q.reserves() || q.worker().is_some_and(other_worker)
                             });
                     })?;
                 }
@@ -431,8 +443,22 @@ mod tests {
         let (store, _writer, dir) = crate::store::tests::open_temp("worker-idle");
         let (lanes, mut rec) = crate::lanes::tests::registration_lane(store.clone(), &dir).await;
         assert!(lanes.worker_idle("box").await);
-        rec.worker = Some("box".into());
         let (_, mut rev) = lanes.load(&rec.key).await.unwrap();
+        for (token, admitted, kickoff) in [
+            (None, true, false),
+            (None, false, true),
+            (Some("token".into()), false, false),
+        ] {
+            rec.empty_workspace = token;
+            rec.empty_owner_admitted = admitted;
+            rec.empty_kickoff_pending = kickoff;
+            rev = lanes.save(&rec, Some(rev), None).await.unwrap();
+            assert!(!lanes.worker_idle("box").await);
+        }
+        rec.worker = Some("bad name".into());
+        rev = lanes.save(&rec, Some(rev), None).await.unwrap();
+        assert!(!lanes.worker_idle("box").await);
+        rec.worker = Some("box".into());
         for state in [
             State::Starting,
             State::Running,
@@ -450,14 +476,19 @@ mod tests {
         lanes.save(&rec, Some(rev), None).await.unwrap();
         assert!(lanes.worker_idle("box").await);
 
-        for state in [PENDING, STARTING, STARTED] {
+        for (state, worker) in [
+            (PENDING, "bad name"),
+            (PENDING, "box"),
+            (STARTING, "box"),
+            (STARTED, "box"),
+        ] {
             let q = json!({
-                "key": "later", "input": {"worker": "box"}, "state": state,
+                "key": "later", "input": {"worker": worker}, "state": state,
                 "after": [], "priority": 5, "created_ms": 1, "expires_ms": i64::MAX
             });
             docs::put(&store, QUEUED, "later", &q, None).await.unwrap();
             assert_eq!(lanes.worker_idle("box").await, state == STARTED, "{state}");
-            assert!(lanes.worker_idle("other").await);
+            assert_eq!(lanes.worker_idle("other").await, worker == "box");
         }
         docs::put(&store, QUEUED, "later", &json!({}), None)
             .await
