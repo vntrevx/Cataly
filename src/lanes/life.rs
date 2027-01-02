@@ -801,30 +801,17 @@ impl<R: Runtime> Lanes<R> {
         Ok(())
     }
 
-    /// The writer can append its last entry on exit. Preservation re-reads
-    /// the saved lane, so persist cleared doubt before any removal.
-    async fn preserve_on_close(
-        &self,
-        rec: &mut Record,
-        intent: &mut Intent,
-        mut rev: Revision,
-    ) -> Result<Revision, String> {
-        self.mailbox(&rec.key).recover_doubted().await;
-        let cleared = self.clear_delivered(rec).await?;
+    async fn preserve_on_close(&self, rec: &mut Record, intent: &mut Intent) {
         if rec.empty_workspace.is_some() {
             intent
                 .receipt
                 .push(format!("empty workspace {} kept", rec.cwd));
-        } else if intent.outcome == "completed" && !rec.worktrees.is_empty() {
-            if cleared {
-                rev = self.save(rec, Some(rev), None).await?;
-            }
+        } else if intent.outcome == "completed" {
             intent.receipt.extend(self.remove_worktrees(rec).await);
         }
         if let Some(doubt) = self.delivery_doubt(rec).await {
             intent.receipt.push(doubt);
         }
-        Ok(rev)
     }
 
     /// The close steps after the intent, each recorded; a crash resumes from the step reached
@@ -856,6 +843,10 @@ impl<R: Runtime> Lanes<R> {
             rev = self.save(&rec, Some(rev), None).await?;
         }
         self.record_close_exit(&rec, &intent)?;
+        // The writer can append its last entry on exit. Reconcile once here,
+        // including on recovery. Preservation re-reads the saved lane.
+        self.mailbox(&rec.key).recover_doubted().await;
+        let cleared = self.clear_delivered(&mut rec).await?;
         if intent.step == "gone" {
             let spend = self.read_spend(&rec);
             intent.receipt.push(match &spend {
@@ -866,9 +857,11 @@ impl<R: Runtime> Lanes<R> {
             intent.step = "hook".into();
             rec.intent = Some(intent.clone());
             rev = self.save(&rec, Some(rev), None).await?;
+        } else if cleared && intent.step == "hook" && !rec.worktrees.is_empty() {
+            rev = self.save(&rec, Some(rev), None).await?;
         }
         if intent.step == "hook" {
-            rev = self.preserve_on_close(&mut rec, &mut intent, rev).await?;
+            self.preserve_on_close(&mut rec, &mut intent).await;
             intent.step = "cleaned".into();
             rec.intent = Some(intent.clone());
             rev = self.save(&rec, Some(rev), None).await?;
@@ -975,11 +968,11 @@ impl<R: Runtime> Lanes<R> {
         &self,
         key: &str,
         session: &Arc<R::Session>,
-        unsaved: bool,
+        check_record: bool,
     ) -> Result<(), String> {
         let mailbox = self.mailbox(key);
         let ids = mailbox.late_receipts().await;
-        if ids.is_empty() && !unsaved {
+        if ids.is_empty() && !check_record {
             return Ok(());
         }
         let _turn = self.turn(key).await?;
@@ -1015,15 +1008,16 @@ impl<R: Runtime> Lanes<R> {
         let mut states = session.states();
         let mut rechecks = crate::host::inbox::Rechecks::default();
         let mut check_late = false;
-        let mut unsaved = false;
+        // A replacement watcher cannot assume its predecessor saved the lane.
+        let mut check_record = true;
         let mut spoken = Spoken::new(now_ms());
         loop {
             // Check late proof once per event burst, after the normal short
             // confirmation rechecks. An unsaved receipt needs no further proof.
             if check_late && !rechecks.pending() && events.is_empty() {
                 check_late = false;
-                let result = self.check_late_receipts(&key, &session, unsaved).await;
-                unsaved = result.is_err();
+                let result = self.check_late_receipts(&key, &session, check_record).await;
+                check_record = result.is_err();
                 if let Err(error) = result {
                     crate::log::warn(
                         "late work receipts not updated",
@@ -1569,10 +1563,7 @@ mod tests {
         // for that delivery. The next check still retires its saved reason.
         active.doubt.clone_from(&rec.doubt);
         lanes.save(&active, Some(rev), None).await.unwrap();
-        lanes
-            .check_late_receipts(&rec.key, &session, true)
-            .await
-            .unwrap();
+        quiet(session).await;
         assert!(lanes.load(&rec.key).await.unwrap().0.doubt.is_none());
 
         active.doubt = Some("unconfirmed; delivery second".into());

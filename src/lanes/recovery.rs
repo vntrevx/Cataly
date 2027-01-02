@@ -272,16 +272,6 @@ impl<R: Runtime> Lanes<R> {
         Ok(())
     }
 
-    pub(super) async fn recover_inbox(&self, rec: &mut Record, rev: Revision) {
-        self.mailbox(&rec.key).recover_doubted().await;
-        if let Err(error) = self.save_receipt(rec, rev).await {
-            log::warn(
-                "work receipt not updated",
-                &[("lane", &rec.key), ("error", &error)],
-            );
-        }
-    }
-
     /// Only a deferred local runtime or an already scheduled retry can remain waiting.
     pub(super) async fn recover_one(self: &Arc<Self>, key: &str, run: &str, why: Resume) -> bool {
         if self.starts.stopping.load(Ordering::Acquire) {
@@ -311,9 +301,6 @@ impl<R: Runtime> Lanes<R> {
         {
             return false;
         }
-        if !retry {
-            self.recover_inbox(&mut rec, rev).await;
-        }
         let resumable = rec.pending_reopen.is_some()
             || matches!(rec.state, State::Running | State::Rejected | State::Claimed);
         if retry && (!resumable || rec.intent.is_some() || rec.lost.is_none()) {
@@ -322,6 +309,17 @@ impl<R: Runtime> Lanes<R> {
         if rec.intent.is_some() {
             let _ = self.finish_close(rec, rev).await;
             return false;
+        }
+        // A scheduled retry need not rescan the transcript, but a previous
+        // watcher may have committed the mailbox proof and lost the lane save.
+        if !retry {
+            self.mailbox(key).recover_doubted().await;
+        }
+        if let Err(error) = self.save_receipt(&mut rec, rev).await {
+            log::warn(
+                "work receipt not updated",
+                &[("lane", &key), ("error", &error)],
+            );
         }
         if self.session(key).is_some() {
             return false;
