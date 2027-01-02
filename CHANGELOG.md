@@ -9,6 +9,8 @@
 - With Discord remote approvals on, a local `cataly chat send` (including
   cron), startup notice or unlinked timer can now ask for approval in the
   configured home channel instead of immediately denying the request.
+- Replies to other requests in the same room no longer delay a promised recurring update.
+  Rolling back restores the previous room-wide rule. No settings or data migration is needed.
 - Set `idle_alerts = false` under `[workers.<name>]` to keep connection changes out of
   the lead's inbox while that worker has no open or queued work. Checks and event history
   continue. Remove the setting to restore the default or before rolling back.
