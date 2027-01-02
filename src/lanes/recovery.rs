@@ -248,33 +248,33 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    /// Under the lane turn. The caller saves the record if its doubt cleared.
-    /// A prior recovery may already have confirmed the batch but not saved the lane.
-    pub(super) async fn reconcile_inbox(&self, rec: &mut Record) -> bool {
-        self.mailbox(&rec.key).recover_doubted().await;
-        let Some(id) = rec.doubted_delivery() else {
-            return false;
-        };
-        match self.delivery_state(&rec.key, id).await {
-            Ok(Some(state)) if state == "delivered" => {
-                rec.doubt = None;
-                true
-            }
-            Ok(_) => false,
-            Err(error) => {
-                log::warn(
-                    "work receipt not read",
-                    &[("lane", &rec.key), ("error", &error)],
-                );
-                false
-            }
+    /// Mailbox confirmation can outlive a failed lane save. Under the turn,
+    /// only retire the reason belonging to that exact delivered batch.
+    pub(super) async fn clear_delivered(&self, rec: &mut Record) -> Result<bool, String> {
+        if let Some(id) = rec.doubted_delivery()
+            && self
+                .delivery_state(&rec.key, id)
+                .await
+                .map_err(|e| e.to_string())?
+                .as_deref()
+                == Some("delivered")
+        {
+            rec.doubt = None;
+            return Ok(true);
         }
+        Ok(false)
+    }
+
+    pub(super) async fn save_receipt(&self, rec: &mut Record, rev: Revision) -> Result<(), String> {
+        if self.clear_delivered(rec).await? {
+            self.save(rec, Some(rev), None).await?;
+        }
+        Ok(())
     }
 
     pub(super) async fn recover_inbox(&self, rec: &mut Record, rev: Revision) {
-        if self.reconcile_inbox(rec).await
-            && let Err(error) = self.save(rec, Some(rev), None).await
-        {
+        self.mailbox(&rec.key).recover_doubted().await;
+        if let Err(error) = self.save_receipt(rec, rev).await {
             log::warn(
                 "work receipt not updated",
                 &[("lane", &rec.key), ("error", &error)],

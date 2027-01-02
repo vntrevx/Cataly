@@ -801,6 +801,32 @@ impl<R: Runtime> Lanes<R> {
         Ok(())
     }
 
+    /// The writer can append its last entry on exit. Preservation re-reads
+    /// the saved lane, so persist cleared doubt before any removal.
+    async fn preserve_on_close(
+        &self,
+        rec: &mut Record,
+        intent: &mut Intent,
+        mut rev: Revision,
+    ) -> Result<Revision, String> {
+        self.mailbox(&rec.key).recover_doubted().await;
+        let cleared = self.clear_delivered(rec).await?;
+        if rec.empty_workspace.is_some() {
+            intent
+                .receipt
+                .push(format!("empty workspace {} kept", rec.cwd));
+        } else if intent.outcome == "completed" && !rec.worktrees.is_empty() {
+            if cleared {
+                rev = self.save(rec, Some(rev), None).await?;
+            }
+            intent.receipt.extend(self.remove_worktrees(rec).await);
+        }
+        if let Some(doubt) = self.delivery_doubt(rec).await {
+            intent.receipt.push(doubt);
+        }
+        Ok(rev)
+    }
+
     /// The close steps after the intent, each recorded; a crash resumes from the step reached
     /// (LANE req. 51, 58-62).
     pub(super) async fn finish_close(
@@ -842,19 +868,7 @@ impl<R: Runtime> Lanes<R> {
             rev = self.save(&rec, Some(rev), None).await?;
         }
         if intent.step == "hook" {
-            // The writer may have recorded the last entry as it exited. Save any cleared
-            // doubt with the cleaned step, after it has informed worktree preservation.
-            self.reconcile_inbox(&mut rec).await;
-            if rec.empty_workspace.is_some() {
-                intent
-                    .receipt
-                    .push(format!("empty workspace {} kept", rec.cwd));
-            } else if intent.outcome == "completed" {
-                intent.receipt.extend(self.remove_worktrees(&mut rec).await);
-            }
-            if let Some(doubt) = self.delivery_doubt(&rec).await {
-                intent.receipt.push(doubt);
-            }
+            rev = self.preserve_on_close(&mut rec, &mut intent, rev).await?;
             intent.step = "cleaned".into();
             rec.intent = Some(intent.clone());
             rev = self.save(&rec, Some(rev), None).await?;
@@ -955,34 +969,29 @@ impl<R: Runtime> Lanes<R> {
         crate::omp::usage::lease(&path, &[id]).await.ok()?.free(id)
     }
 
-    /// The confirmation beat stops at doubt. Check the mailbox, since the lane's single
-    /// doubt may name another batch or a direct steer. Only the current watch may act.
-    async fn check_late_receipts(&self, key: &str, session: &Arc<R::Session>) {
-        let warn = |error: String| {
-            crate::log::warn(
-                "late work receipts not checked",
-                &[("lane", &key), ("error", &error)],
-            );
-        };
-        match self.mailbox(key).in_doubt_count().await {
-            Ok(0) => return,
-            Err(error) => return warn(error.to_string()),
-            Ok(_) => {}
+    /// Transcript I/O (possibly on a worker) must not hold the lane turn.
+    /// The original delivery IDs survive the search; the session may not.
+    async fn check_late_receipts(
+        &self,
+        key: &str,
+        session: &Arc<R::Session>,
+        unsaved: bool,
+    ) -> Result<(), String> {
+        let mailbox = self.mailbox(key);
+        let ids = mailbox.late_receipts().await;
+        if ids.is_empty() && !unsaved {
+            return Ok(());
         }
-        let _turn = match self.turn(key).await {
-            Ok(turn) => turn,
-            Err(error) => return warn(error),
-        };
+        let _turn = self.turn(key).await?;
         if !self.session(key).is_some_and(|s| Arc::ptr_eq(&s, session)) {
-            return;
+            return Ok(());
         }
-        match self.load(key).await {
-            Ok((mut rec, rev)) if rec.open() && rec.intent.is_none() => {
-                self.recover_inbox(&mut rec, rev).await;
-            }
-            Ok(_) => {}
-            Err(error) => warn(error),
+        let (mut rec, rev) = self.load(key).await?;
+        if rec.open() && rec.intent.is_none() {
+            mailbox.confirm_doubted(ids).await;
+            self.save_receipt(&mut rec, rev).await?;
         }
+        Ok(())
     }
 
     /// Follows one lane session: lost on an exit not asked for (LANE req. 67), the held-lane turn
@@ -1005,8 +1014,23 @@ impl<R: Runtime> Lanes<R> {
         let mut retry_after = None;
         let mut states = session.states();
         let mut rechecks = crate::host::inbox::Rechecks::default();
+        let mut check_late = false;
+        let mut unsaved = false;
         let mut spoken = Spoken::new(now_ms());
         loop {
+            // Check late proof once per event burst, after the normal short
+            // confirmation rechecks. An unsaved receipt needs no further proof.
+            if check_late && !rechecks.pending() && events.is_empty() {
+                check_late = false;
+                let result = self.check_late_receipts(&key, &session, unsaved).await;
+                unsaved = result.is_err();
+                if let Err(error) = result {
+                    crate::log::warn(
+                        "late work receipts not updated",
+                        &[("lane", &key), ("error", &error)],
+                    );
+                }
+            }
             // Drain events before deciding a finished turn, including any that arrive
             // during the lookup. A new turn supersedes it; a model change does not.
             if let Some(window) = spoken.finished
@@ -1067,7 +1091,7 @@ impl<R: Runtime> Lanes<R> {
                     if self.mailbox(&key).unconfirmed().await {
                         self.flush_inbox(&key, &session, false).await;
                     }
-                    self.check_late_receipts(&key, &session).await;
+                    check_late = true;
                     continue;
                 }
             };
@@ -1124,7 +1148,7 @@ impl<R: Runtime> Lanes<R> {
                         .await;
                     }
                     self.flush_inbox(&key, &session, false).await;
-                    self.check_late_receipts(&key, &session).await;
+                    check_late = true;
                     self.nudge.notify_one();
                     // Let the relay see the idle session even if its category changed mid-turn.
                     self.answered.notify_one();
@@ -1533,13 +1557,23 @@ mod tests {
         quiet(Arc::clone(&stale)).await;
         assert_eq!(mailbox.in_doubt_count().await.unwrap(), 2);
         stale.close(false).await.unwrap();
-        quiet(session).await;
+        quiet(Arc::clone(&session)).await;
         let delivered = mailbox.receipt(None, 1).await;
         assert_eq!(delivered.state, ReceiptState::Delivered);
         assert_eq!(delivered.delivery_id.as_deref(), Some("first"));
         let (mut active, rev) = lanes.load(&rec.key).await.unwrap();
         assert!(active.doubt.is_none());
         assert_eq!(mailbox.receipt(None, 2).await.state, ReceiptState::InDoubt);
+
+        // A committed mailbox proof but failed lane save leaves no new marker
+        // for that delivery. The next check still retires its saved reason.
+        active.doubt.clone_from(&rec.doubt);
+        lanes.save(&active, Some(rev), None).await.unwrap();
+        lanes
+            .check_late_receipts(&rec.key, &session, true)
+            .await
+            .unwrap();
+        assert!(lanes.load(&rec.key).await.unwrap().0.doubt.is_none());
 
         active.doubt = Some("unconfirmed; delivery second".into());
         lanes.save(&active, Some(rev), None).await.unwrap();

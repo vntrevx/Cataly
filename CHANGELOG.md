@@ -10,7 +10,7 @@
   cron), startup notice or unlinked timer can now ask for approval in the
   configured home channel instead of immediately denying the request.
 - When a work session records a message late, Cataly checks the original
-  transcript again on lane activity and at close. It updates confirmed
+  transcript again on session activity and at close. It updates confirmed
   receipts without resending the message.
 
 ## 0.3.7 (2027-01-02)
