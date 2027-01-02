@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Antigravity leads can check Cataly's work status, timers, inbox and other
+  coordination records without a separate approval card for every read.
+  Optional `[cataly] agy_mode` selects the CLI's native permission mode.
+  Remove that key before rolling back to 0.3.7 or earlier.
+- With Discord remote approvals on, a local `cataly chat send` (including
+  cron), startup notice or unlinked timer can now ask for approval in the
+  configured home channel instead of immediately denying the request.
 - Set `idle_alerts = false` under `[workers.<name>]` to keep connection changes out of
   the lead's inbox while that worker has no open or queued work. Checks and event history
   continue. Remove the setting to restore the default or before rolling back.

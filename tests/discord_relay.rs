@@ -5146,6 +5146,55 @@ fn without_gateway_buttons_an_approval_is_denied_before_posting() {
     assert_eq!(fake.creates().len(), 1, "no approval card was posted");
 }
 
+/// A local wake has no Discord message to reply to. The sole watched channel is the home,
+/// and only the owner's button press may answer the approval.
+#[test]
+fn a_chat_send_approval_reaches_the_owner_at_home() {
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &["approve"], "remote_approvals = true\n");
+    hub.start();
+    ready(&hub);
+    startup_note(&hub);
+    assert!(hub.cli(&["chat", "send", "APPROVE"]).status.success());
+    let card = question(&fake);
+    assert!(card["message_reference"].is_null(), "{card}");
+    let id = card["id"].as_str().unwrap();
+    let approve = button(&card, 0);
+    fake.press(OTHER, CH, id, &approve);
+    let refused = callback(&fake, 0).body;
+    assert_eq!(refused["type"], 4);
+    assert_eq!(refused["data"]["flags"], 64);
+    fake.press(OWNER, CH, id, &approve);
+    assert_eq!(callback(&fake, 1).body["type"], 6);
+    assert_eq!(
+        lane_questions::wait_responses(&hub, 1),
+        [json!({"type":"extension_ui_response", "id":"approval-1", "value":"Approve Once"})]
+    );
+    assert!(hub.stop().success());
+}
+
+#[test]
+fn a_chat_send_approval_without_a_home_is_denied() {
+    const SECOND: &str = "600000000000000007";
+    let fake = FakeDiscord::start();
+    let mut hub = relay_hub(&fake, &["approve"], "remote_approvals = true\n");
+    fake.channel(SECOND, 0, None);
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&config.replace(
+        &format!("channels = [\"{CH}\"]"),
+        &format!("channels = [\"{CH}\", \"{SECOND}\"]"),
+    ));
+    hub.start();
+    ready(&hub);
+    assert!(hub.cli(&["chat", "send", "APPROVE"]).status.success());
+    assert_eq!(
+        lane_questions::wait_responses(&hub, 1),
+        [json!({"type":"extension_ui_response", "id":"approval-1", "value":"Deny"})]
+    );
+    assert!(hub.stop().success());
+    assert!(fake.creates().is_empty());
+}
+
 /// Remote approvals end to end (plan §5 item 2): the card replies to the lead's request, the owner's
 /// press reaches OMP exactly once, and a second press on the closed card is refused.
 #[test]

@@ -170,8 +170,8 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
     in-doubt notice says so. Reminders and the stop notice (35) name the operation, and a final
     message never counts as an answer for the stop gate. Once a request has a final answer posted
     this way it no longer waits for one, so an approval card later in the same run goes to the newest
-    request still waiting, an earlier one, or with none is refused (as one in a run no request
-    started), and typing stops for it. On Slack,
+    request still waiting, an earlier one, or with none is refused. A completed messenger
+    request is not a local wake (81). Typing stops for it. On Slack,
     which never moves a refused post to the request's room, `answer` takes no other room. Onboarding
     holds no answer back. The request text the lead receives says, on a line of its own, that its final
     message is not posted and names the request for the call; the lead's guidance says only such a
@@ -493,10 +493,13 @@ Totals: KEEP 12, SIMPLIFY 8, MERGE 4, DROP 4.
 
 ### Permission requests (DISC-OUT-20)
 
-81. When an OMP session in a Discord-originated run raises a confirm/permission request through
-    rpc-ui and the owner has enabled remote approval, the daemon posts a reply to the originating
+81. When the lead raises a permission request in a Discord-originated run
+    and the owner has enabled remote approval, the daemon posts a reply to the originating
     owner message with a short description and two buttons, approve (success style) and deny
     (danger style). Button IDs carry a stamp derived from bot, message and request IDs.
+    Without a waiting request, route work events to their work room. A local `chat send`,
+    startup notice or unlinked timer uses the configured home. Another messenger's request,
+    a missing origin or conflicting rooms do not authorize posting an approval at home.
 82. A press counts only if all rule-69 checks pass and the stamp matches. An accepted press is
     acknowledged with a deferred update. Only the closing edit (rule 75) removes the buttons, so
     an unconfirmed press can be made again. Any other press gets an ephemeral refusal.
