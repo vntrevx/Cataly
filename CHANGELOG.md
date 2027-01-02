@@ -12,6 +12,9 @@
 - Set `idle_alerts = false` under `[workers.<name>]` to keep connection changes out of
   the lead's inbox while that worker has no open or queued work. Checks and event history
   continue. Remove the setting to restore the default or before rolling back.
+- When a work session records a message late, Cataly checks the original
+  transcript again on session activity and at close. It updates confirmed
+  receipts without resending the message.
 
 ## 0.3.7 (2027-01-02)
 

@@ -248,23 +248,28 @@ impl<R: Runtime> Lanes<R> {
         }
     }
 
-    /// Under this run's lane turn, before resuming or finishing a recorded close.
-    /// A prior recovery may already have confirmed the batch but not saved the lane.
-    pub(super) async fn recover_inbox(&self, rec: &mut Record, rev: Revision) {
-        let key = rec.key.as_str();
-        self.mailbox(key).recover_doubted().await;
+    /// Mailbox confirmation can outlive a failed lane save. Under the turn,
+    /// only retire the reason belonging to that exact delivered batch.
+    pub(super) async fn clear_delivered(&self, rec: &mut Record) -> Result<bool, String> {
         if let Some(id) = rec.doubted_delivery()
-            && let Ok(Some(state)) = self.delivery_state(key, id).await
-            && state == "delivered"
+            && self
+                .delivery_state(&rec.key, id)
+                .await
+                .map_err(|e| e.to_string())?
+                .as_deref()
+                == Some("delivered")
         {
             rec.doubt = None;
-            if let Err(error) = self.save(rec, Some(rev), None).await {
-                log::warn(
-                    "work receipt not updated",
-                    &[("lane", &key), ("error", &error)],
-                );
-            }
+            return Ok(true);
         }
+        Ok(false)
+    }
+
+    pub(super) async fn save_receipt(&self, rec: &mut Record, rev: Revision) -> Result<(), String> {
+        if self.clear_delivered(rec).await? {
+            self.save(rec, Some(rev), None).await?;
+        }
+        Ok(())
     }
 
     /// Only a deferred local runtime or an already scheduled retry can remain waiting.
@@ -296,9 +301,6 @@ impl<R: Runtime> Lanes<R> {
         {
             return false;
         }
-        if !retry {
-            self.recover_inbox(&mut rec, rev).await;
-        }
         let resumable = rec.pending_reopen.is_some()
             || matches!(rec.state, State::Running | State::Rejected | State::Claimed);
         if retry && (!resumable || rec.intent.is_some() || rec.lost.is_none()) {
@@ -307,6 +309,17 @@ impl<R: Runtime> Lanes<R> {
         if rec.intent.is_some() {
             let _ = self.finish_close(rec, rev).await;
             return false;
+        }
+        // A scheduled retry need not rescan the transcript, but a previous
+        // watcher may have committed the mailbox proof and lost the lane save.
+        if !retry {
+            self.mailbox(key).recover_doubted().await;
+        }
+        if let Err(error) = self.save_receipt(&mut rec, rev).await {
+            log::warn(
+                "work receipt not updated",
+                &[("lane", &key), ("error", &error)],
+            );
         }
         if self.session(key).is_some() {
             return false;
