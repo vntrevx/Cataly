@@ -198,7 +198,7 @@ Then the defaults, each applied only where the config says nothing yet:
 | Channels | the text channels `#cataly` (your talks with Cataly) and `#cataly-ops` (the [status panel and alerts](#ops)) are reused, missing ones created inside a category named `Cataly` (found by that name in any letter case, such as `CATALY`, else made once; an existing channel is never moved, and no category is made when no channel is to be created; a new channel takes the category's permissions); no other channel is touched. Cataly's channel the file already names (`[discord] home`, or its one watched channel) and a `cataly-ops` destination already in the file are kept by their IDs, even renamed, and then no channel is created for them. Only when Discord says such a channel is gone (unknown channel) does setup say so, create it again and point the file at the new one; when Discord cannot be read, setup stops and changes nothing. A channel made again goes in the category the other one the file names sits in, under whatever name you gave that category; only when that one is outside a category does setup look for `Cataly` by name. A `cataly-ops` destination given by name, or not on Discord, is kept as it is | |
 | Work-session forum | the forum `#cataly-work`, where each [work session](#work) opens as a post tagged with where it stands (진행 / 확인 필요 / 끝남, or In progress / Needs you / Done in English, after `[hub] language`): a watched forum that already carries these tags is kept whatever its name, else a forum of that name is reused, else one is created in the `Cataly` category like the channels above. Setup adds the forum to `channels` and makes `#cataly` the `home` when several channels are watched. When Discord refuses the forum (a server without forums, for one), setup says so and carries on without it; work sessions then open threads on your messages, and a later run tries again | |
 | Cataly | `openai-codex/gpt-6.2-sol` when listed by OMP, otherwise OMP's default (`omp config get modelRoles`) | `--model provider/id`, `--cwd` |
-| Remote approvals | on: OMP's permission requests get buttons; only your presses count | `--approvals on\|off` |
+| Remote approvals | on: permission requests get buttons; only your presses count | `--approvals on\|off` |
 | Bot profile | Cataly's avatar and banner on the bot (`PATCH /users/@me`) and the avatar as the application's icon (`PATCH /applications/@me`), each only where there is none or still the one Cataly set; your own images are kept, including one you chose in chat with Cataly (`avatar.set`: an image attached to your own message, taken only from Discord's CDN, recorded in `discord-profile.json` as your choice) | `--profile` re-applies Cataly's |
 | Home backup | to `<gh login>/cataly-home`, private, created if absent, when `gh` is logged in (see [Home backup](#home-backup)) | `--backup on\|off`, `--backup-repo owner/name` |
 | Jobs | `[jobs.health]` and `[jobs.pressure]` with their defaults, notices to `#cataly-ops`, unless a job of that kind exists | |
@@ -656,17 +656,35 @@ Antigravity uses the local `headless` runtime. SSH workers, Tern sessions,
 look-only work and OMP-specific workflows still use OMP. OMP-specific settings
 and budgets do not configure Antigravity.
 
+**Tool permissions.** For the lead, add `agy_mode = "auto"` to the existing
+`[cataly]` section to use Antigravity's own automatic review. It can allow
+workspace edits and sandboxed commands. `accept-edits` requests its edit mode;
+`default` explicitly selects its default mode. Omit the key to leave the
+session's mode alone. The choice applies when the lead starts or resumes,
+not to running turns or work sessions. Cataly checks the advertised modes
+and the selection returned by the CLI. If the CLI can't confirm your choice,
+change or remove the key and restart the chat. No AGY settings file is edited.
+
+The lead can inspect the hub's `work.status`, `work.queued`, `work.history`,
+`work.reports`, `work.subagents`, `work.workers`, `inbox`, `timers`, `jobs`,
+`decisions` and `pr.list` through its private `cataly` tool without a card
+on an ordinary permission check. This is not a grant for the whole MCP
+server. For example, `inbox.confirm`, `timer.set` and `job.run` still ask
+if Antigravity requests permission. A reported escalation other than the
+default fallback still goes to the owner.
+
 If you ask to switch the lead from Antigravity to OMP, Cataly verifies that
 the request comes from you, the owner, in the current messenger message.
 The first matching `model.set` call needs no extra prompt. A retry using the
 same message asks for approval, even if the first model was unavailable.
-Other chat and work approvals stay the same. Approve only the individual
-operation you intend.
+Approve only the individual operation you intend.
 
 **Repeated permission prompts?** “Allow once” covers only that request, even
 if the next one names the same tool. Turning off Discord buttons approves
-nothing. Cataly shows the review mode and trigger when Antigravity reports
-them. A trigger of `default_fallback` does not prove that a hook ran.
+nothing. Even in `auto`, Antigravity can ask about a web search, stopping
+a task or a command outside the sandbox. Cataly shows the review mode and
+trigger when Antigravity reports them. A trigger of `default_fallback` does
+not prove that a hook ran.
 For new prompts, open `agy` as the hub user in the same workspace and check
 `/config`, `/permissions` and `/hooks`. Look for a
 [`PreToolUse` hook](https://antigravity.google/docs/hooks#pretooluse) that
@@ -684,6 +702,7 @@ has no chat session to answer messages.
 |---|---|---|---|---|
 | `model` | string | **required** | `provider/id` | Cataly's model. |
 | `thinking` | string | OMP's default | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `auto` | Thinking level. |
+| `agy_mode` | string | native session mode | `default`, `accept-edits`, `auto` | [Antigravity permissions](#google-antigravity) for the lead's next start or resume. Remove before rolling back to 0.3.7 or earlier. |
 | `cwd` | string | `~/cataly-lead` | absolute path | Working folder for a new chat session. Unset, Cataly works in its own folder `~/cataly-lead`, made (owner-only) when a new chat session first starts there, so its files, and what keys on the working folder (project rules, memory tools), never mix with your home folder's. On resume, Cataly keeps the folder recorded in its session (a real folder you own), even if this setting or the default has changed. Cataly's stream jobs run in this folder when set, else in the folder of the chat session Cataly resumes, else in `~/cataly-lead`. |
 | `session_id` | string | none | any non-blank | Cataly resumes exactly this earlier conversation, even behind newer ones; if it cannot, Cataly is held, never replaced. `cataly chat start --fresh` is refused while it is set. |
 | `instructions` | string | none | absolute path to an owner-only file | Role instructions appended to Cataly's system prompt. Cataly's name and personality, set in chat with `persona.set` on your message, live in one block of this file marked `<!-- cataly persona`; the rest of the file stays as you wrote it. The name must be a word of that message and the personality text whole sentences or whole lines of it, copied word for word (a fragment such as the part after a comma is refused), so Cataly adds nothing of its own; Cataly then shows you the saved words. They reach Cataly when its session next starts. |
@@ -1058,7 +1077,7 @@ when both `owner` and `channels` are set; setting one without the other is an er
 | `channels` | list of strings | `[]` | Discord IDs, at most 256, duplicates dropped | Watched channels, threads, DMs and forums. Can also be set from the [ops panel](#ops)'s 📡 button; a change applies on the running connection. | `#cataly` and the forum `#cataly-work`, found or created |
 | `follow_threads` | boolean | `true` | | Also take threads under watched channels. Answers go into owner-started threads and other threads Cataly opens outside work sessions. A thread owned by a work session keeps its kickoff first and Cataly's pointer in the channel; with `[cataly] work_threads = "cataly"` Cataly's answer goes into that thread too, after the kickoff. A definite refusal may move the remaining answer to the channel; an uncertain part stays at its saved destination, even after a restart or closure. Off: answers stay in the channel. | |
 | `home` | string | the one watched channel, if there is exactly one | one of `channels` | Where OMP questions go when no request of yours is waiting: a question in a run you started goes to the room your request came from (its thread, when there is one). Questions in a run started only by work session events go to that work session's room when known, otherwise here. Setup also posts its fixed completion greeting here. | `#cataly` when there are several |
-| `remote_approvals` | boolean | `false` | | Let you approve OMP permission requests by button, on a card in `[hub] language` with the command (or an eval cell's code) in a code block. A work session's eval approvals get such a card in the work session's thread. Cataly's own tools never ask; other approvals follow your OMP settings. Cataly adds no fixed read-only command list. The card replies to your message that started Cataly's run; in a run that work session events woke, it goes to that work session's thread (else the room it started from); with neither, the request is denied. | `--approvals on\|off` (setup's default: on) |
+| `remote_approvals` | boolean | `false` | | Answer OMP and [Antigravity](#google-antigravity) lead approvals with buttons. The card replies to your Discord message or goes to the work session's room for a work event. Local `cataly chat send` (including cron), startup notices and timers not tied to a message use `home`. Choose a private channel: cards can contain commands and arguments. No safe destination means denial, not a broadcast to ops. Work session eval approvals use their own thread or home if unthreaded. | `--approvals on\|off` (setup's default: on) |
 | `form_default_after` | duration | unset | 1s–1h | A question with one recommended choice takes it after this long. Unset, Discord does not choose for you. OMP's own `ask.timeout` can still settle an ordinary form. Neither timer approves tools. | |
 | `profile` | boolean | `true` | | `cataly setup` puts Cataly's avatar and banner on the bot where the bot has none (or still has Cataly's older ones); an image you set yourself is kept. Off: setup leaves the profile alone. | `--profile` re-applies them |
 | `away` | duration | `"3h"` | 1s–720h | You count as back when your message comes this long after your previous one. | |

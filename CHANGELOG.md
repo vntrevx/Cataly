@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Antigravity leads can check Cataly's work status, timers, inbox and other
+  coordination records without a separate approval card for every read.
+  Optional `[cataly] agy_mode` selects the CLI's native permission mode.
+  Remove that key before rolling back to 0.3.7 or earlier.
+- With Discord remote approvals on, a local `cataly chat send` (including
+  cron), startup notice or unlinked timer can now ask for approval in the
+  configured home channel instead of immediately denying the request.
 - Replies to other requests in the same room no longer delay a promised recurring update.
   Rolling back restores the previous room-wide rule. No settings or data migration is needed.
 
