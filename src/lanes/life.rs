@@ -1014,6 +1014,7 @@ impl<R: Runtime> Lanes<R> {
         loop {
             // Check late proof once per event burst, after the normal short
             // confirmation rechecks. An unsaved receipt needs no further proof.
+            // A busy event stream defers this until a gap on purpose: a late receipt is not urgent.
             if check_late && !rechecks.pending() && events.is_empty() {
                 check_late = false;
                 let result = self.check_late_receipts(&key, &session, check_record).await;
