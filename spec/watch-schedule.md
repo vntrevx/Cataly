@@ -357,16 +357,16 @@ lead's OMP session. The new model: **one Rust daemon, one job table, one typed e
      carries its offset. A deadline is 1 second to 36 hours ahead; a repeat is 5 minutes to 12 hours.
 75h. An answer can register one schedule. A retry does not shift its time or undo a stop. Changing
      the schedule requires a new confirmed answer. One repeat per destination; the newest replaces it.
-     Only a fully confirmed answer from a different turn in the promising answer's actual room counts.
-     For a time or work condition it must answer the same owner message. A progress post or an answer
+     Only a fully confirmed follow-up to the same owner message from a different turn in the
+     promising answer's actual room counts. A progress post or an answer
      bound to a different promise occurrence does not discharge a one-off promise.
      A follow-up posted for a `promise.due` occurrence stays in that exact room, even if the room
      refuses the post. Keep the undelivered text for a retry with the same occurrence; never move
      it to the request's room, whose audience may be different.
      - A time: check 10 minutes after the promised time. An earlier follow-up in that room counts.
      - A repeat: each period from the last follow-up; checked 10 minutes after each. It ends after 24 hours,
-       on `promise.end`, or after two
-       periods in a row with nothing posted (the second event says so).
+       on `promise.end`, or after two consecutive periods without a follow-up to that request
+       (the second event says so).
      - Work: the given key identifies a specific run. Its report, submission or end triggers the check.
        A later run with the same key is not a substitute. Work watches last up to 24 hours. Legacy
        watches without a known run keep their one-hour reminder, without searching the answer for keys.

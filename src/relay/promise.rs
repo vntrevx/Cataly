@@ -541,9 +541,9 @@ async fn step(store: &Store, kept: &mut Kept, now: i64) -> Result<Step, String> 
             *missed = missed.saturating_add(u8::try_from(spans).unwrap_or(MISSED_MAX));
             let again = *missed < MISSED_MAX;
             let why = if again {
-                "a promised update period passed with nothing posted"
+                "a promised update period passed without a follow-up to this request"
             } else {
-                "a second update period passed with nothing posted; this repeat is no longer watched"
+                "a second period passed without a follow-up to this request; this repeat is no longer watched"
             };
             Ok(Step::Wake {
                 why: why.into(),

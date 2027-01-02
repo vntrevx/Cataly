@@ -1043,7 +1043,8 @@ After a final `answer` is confirmed, the lead can use `promise.set` with the ori
 - `key`: the work session whose report or completion should be followed up. A new run with
   the same key does not inherit the watch.
 
-The watch belongs to the room where the answer was posted. A retry does not reset the
+The watch belongs to the room where the answer was posted. Only a confirmed follow-up
+to the same owner message in that room resets a repeat's clock. A retry does not reset the
 schedule. Changing or restarting a watch requires another confirmed answer. `promise.end`
 ends watches for a request and the repeat in its room. For scheduled tasks use `timer.set`.
 

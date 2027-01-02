@@ -422,15 +422,29 @@ async fn repeats_end_on_a_real_stop_or_two_missed_periods() {
     set(&store, REQUEST, None, Some("1h"), None, Language::Korean)
         .await
         .unwrap();
-    post(&store, "14", "channel", "This is the final update.", true).await;
-    // Only an explicit stop ends the watch. The message still counts as a room update.
+    // Final wording alone does not stop the repeat. A reply to this request renews it.
+    post(
+        &store,
+        "13~update",
+        "channel",
+        "This is the final update.",
+        true,
+    )
+    .await;
     let first = due(&kept(&store).await[0]);
     check(&store, &jobs, first).await.unwrap();
     assert_eq!(due_events(&store).await.len(), 0);
+    // Another request in the same room must not postpone the next wake.
     let second = due(&kept(&store).await[0]);
+    post(&store, "14", "channel", "Done.", true).await;
+    check(&store, &jobs, second - 1).await.unwrap();
+    assert_eq!(due_events(&store).await.len(), 0);
     check(&store, &jobs, second).await.unwrap();
     assert_eq!(due_events(&store).await.len(), 1);
-    let third = due(&kept(&store).await[0]);
+    let third = second + HOUR;
+    check(&store, &jobs, third - 1).await.unwrap();
+    assert_eq!(due_events(&store).await.len(), 1);
+    assert_eq!(kept(&store).await.len(), 1);
     check(&store, &jobs, third).await.unwrap();
     let events = due_events(&store).await;
     let ids: Vec<_> = events

@@ -46,9 +46,10 @@ const CONFIRMED: &str = "NOT EXISTS (SELECT 1 FROM outbox_parts o WHERE o.relay 
     AND o.room = p.room AND o.source = p.source AND o.turn = p.turn \
     AND (o.state <> 'confirmed' OR o.uncertain <> 0 OR o.destination IS NULL))";
 
-/// A later receipt in the promised destination, not another part of the same turn.
+/// A different turn for the same owner message in the promised destination.
 const LATER_TURN: &str = "p.relay = ?1 AND p.destination = ?2 AND p.id > ?3 \
-    AND (?4 IS NULL OR p.at_ms >= ?4) AND NOT (p.room = ?5 AND p.source = ?6 AND p.turn = ?7)";
+    AND (?4 IS NULL OR p.at_ms >= ?4) AND p.room = ?5 AND p.message = ?8 \
+    AND NOT (p.source = ?6 AND p.turn = ?7)";
 
 fn progress(suffix: &str) -> bool {
     suffix.starts_with(super::relay::PROGRESS_SUFFIX) || suffix.starts_with(OCCURRENCE_PROGRESS)
@@ -364,7 +365,7 @@ impl Reads {
     ) -> rusqlite::Result<bool> {
         let mut stmt = self.0.prepare_cached(&format!(
             "SELECT p.source FROM posted_parts p WHERE {LATER_TURN} AND {CONFIRMED} \
-             AND p.room = ?5 AND p.message = ?8 AND NOT EXISTS (SELECT 1 FROM posted_parts g \
+             AND NOT EXISTS (SELECT 1 FROM posted_parts g \
              WHERE g.relay = p.relay AND g.room = p.room AND g.source = p.source AND g.turn = p.turn \
              AND (g.promised = 1 OR g.at_ms < ?4))"
         ))?;
@@ -391,7 +392,7 @@ impl Reads {
         Ok(false)
     }
 
-    /// Newest later receipt in the same actual room from a different, fully confirmed turn.
+    /// Newest fully confirmed follow-up to this request in the repeat's room.
     pub(crate) fn followed_post(
         &self,
         anchor: &PostedPart,
@@ -411,6 +412,7 @@ impl Reads {
                     anchor.room,
                     anchor.source,
                     anchor.turn,
+                    anchor.message,
                 ],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -649,6 +651,20 @@ mod tests {
         );
         assert!(
             db.timer_follow_up("discord", "request", "42", mark)
+                .unwrap()
+        );
+
+        // Other requests in this thread count for a timer, but not for this repeat.
+        for other in [
+            ("discord", "request", "43", 0),
+            ("discord", "other", "42~update", 0),
+        ] {
+            queued(&db, other, Some("thread"), 0, false);
+            assert!(confirm(&mut db, other, 14) > follow);
+            assert_eq!(db.followed_post(&anchor, follow, None).unwrap(), None);
+        }
+        assert!(
+            db.timer_follow_up("discord", "request", "42", follow)
                 .unwrap()
         );
     }
