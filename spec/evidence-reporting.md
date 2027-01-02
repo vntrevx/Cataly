@@ -128,7 +128,10 @@ lane lifecycle area consumes the completion checker, the step records and the pu
 
 17. On acceptance the daemon delivers one wake line to the lead: lane key, kind, report ID and the first 500
     characters of the display text, plus "(truncated)" when cut. Stuck, waiting-on-owner, stopped and finished start
-    a lead turn; progress is queued for the lead's next turn without starting one.
+    a lead turn. By default progress is queued for the lead's next turn without starting one.
+    With `[work] lead_progress = false`, ordinary progress remains in the report log and event
+    stream and skips the lead inbox. Reports requiring action, reports held for the lead's
+    thread, and final words from turns without a report still reach their normal destinations.
     A watched promise to report the result separately wakes the lead on the first matching
     report, submission or end, unless a matching follow-up already reached the promised room.
 18. The lane never sends anything into the lead's input itself.

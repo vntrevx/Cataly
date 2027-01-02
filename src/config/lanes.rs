@@ -39,6 +39,8 @@ pub(crate) struct LaneSettings {
     /// Send notices to the owner. When off, only urgent notices without a configured lead
     /// still reach the owner. All notices stay in the event log.
     pub(crate) owner_alerts: bool,
+    /// Deliver routine work progress to the lead's inbox.
+    pub(crate) lead_progress: bool,
     /// The 0.2.10 settings that kept lane text out of its threads (`post_kinds = []` or
     /// `post_raw = false`), by path. Ignored: the text posts unless the thread is Cataly's
     /// (`[cataly] work_threads = "cataly"`); `config check` says so.
@@ -54,6 +56,7 @@ impl Default for LaneSettings {
             cwd: None,
             thread_member: true,
             owner_alerts: true,
+            lead_progress: true,
             quiet_posts: Vec::new(),
             eval: Eval::default(),
         }
@@ -115,6 +118,9 @@ pub(super) fn parse(
     }
     if let Some(owner) = s.bool(errors, "owner_alerts") {
         lanes.owner_alerts = owner;
+    }
+    if let Some(progress) = s.bool(errors, "lead_progress") {
+        lanes.lead_progress = progress;
     }
     lanes.eval = super::session::eval(errors, &mut s);
     if let Some(mut o) = s.table(errors, "oversight") {
@@ -188,6 +194,21 @@ mod tests {
         }
         // A retired key is ignored, even with a value it once refused.
         assert!(!paths.contains(&"lanes.ceiling_cost"), "{paths:?}");
+    }
+
+    #[test]
+    fn lead_progress_defaults_on_and_accepts_only_booleans() {
+        assert!(crate::config::parse("").unwrap().lanes.lead_progress);
+        let quiet = crate::config::parse("[work]\nlead_progress = false\n").unwrap();
+        assert!(!quiet.lanes.lead_progress);
+        assert!(quiet.lanes.owner_alerts);
+        let errors = crate::config::parse("[work]\nlead_progress = \"false\"\n").unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.path == "work.lead_progress" && e.message == "expected true or false"),
+            "{errors:?}"
+        );
     }
 
     #[test]

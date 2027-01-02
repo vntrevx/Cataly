@@ -1462,6 +1462,7 @@ Defaults for work sessions that Cataly opens and the rules they run under.
 | `model` | string | OMP's default if unset | `provider/id` | Model of new work sessions. Setup also sets this to `openai-codex/gpt-6.2-sol` when applying the Sol recommendation, unless you already chose a work model. |
 | `cwd` | string | none | absolute path | Default working folder of new work sessions. |
 | `thread_member` | boolean | `true` | | Add you to work session threads the hub creates. |
+| `lead_progress` | boolean | `true` | | Set to `false` to keep ordinary progress out of Cataly's inbox. Reports remain available in `work.reports`. Thread posts, requests for action, alerts, submissions and completion notices are unchanged. Applies on reload to newly routed events. Notices skipped while it is `false` are not replayed when you set it back to `true`. Remove the key before rolling back to an older version that doesn't recognize it. |
 | `owner_alerts` | boolean | `true` | | Post work session alerts directly to you in the work session's thread, its original room, or your home room. With `false` and `[cataly]` configured, alerts go only to Cataly, even when stopped or set not to start (`autostart = false`). An urgent alert can wake a sleeping Cataly. If Cataly does not start, the alert stays queued and you get no direct notice. Without `[cataly]`, urgent alerts still reach you. Alerts use your `[hub] language`. |
 | `eval` | string | `"omp"` | `omp`, `on`, `ask`, `deny` | Browser and computer use in work sessions. `omp`: inherit OMP. `on`: enable both kernels with OMP approvals. `ask`: every cell needs your approval, never Cataly's. `deny`: hidden and refused. Look-only work always denies. Applies after a hub restart. See [`[sessions]`](#sessions). |
 
@@ -1511,7 +1512,9 @@ catch-all pattern there can make new work look like a cache.
 A work session's report is text with optional attachments, posted immediately. Its thread post keeps
 the report's line breaks and blank lines, with home folder paths as `~`, other local paths removed and
 secret-shaped text masked; a report whose secret-shaped text spans a line break posts on one line.
-Ordinary progress waits for Cataly's next turn. A report can ask for action (`needs: cataly`)
+By default, ordinary progress waits for Cataly's next turn. With `lead_progress = false`,
+Cataly can still look it up, and a promise to follow up still triggers on the report.
+A report can ask for action (`needs: cataly`)
 or your decision (`needs: owner`). If a headless session pauses its own goal after only quiet
 reports in that turn, the hub privately points Cataly to the last report once. This includes
 work resumed after a failed check or a model change at turn end. The notice doesn't resume

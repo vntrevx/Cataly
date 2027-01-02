@@ -6786,6 +6786,77 @@ fn a_lane_report_wakes_the_sleeping_lead_on_its_session() {
     hub.stop();
 }
 
+#[test]
+fn lead_progress_off_keeps_reports_in_history_and_delivers_requests_and_proof() {
+    let (mut hub, _) = lane_hub("[cataly]\nmodel = 'fake/chat'\nautostart = false\n");
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(&config.replace("[lanes]\n", "[lanes]\nlead_progress = false\n"));
+    start(&mut hub);
+    open(&hub, "updates", &json!({}));
+    let rec = record(&hub, "updates");
+    let (mut bridge, _) = hello(&hub, &rec);
+    let reports = [
+        (None, "progress-first"),
+        (None, "progress-latest"),
+        (Some("lead"), "question-for-lead"),
+        (Some("owner"), "question-for-owner"),
+    ];
+    for (needs, text) in reports {
+        let reply = bridge.lane_tool(
+            text,
+            &rec["session_id"],
+            json!({ "op": "report", "needs": needs, "text": text }),
+        );
+        assert_eq!(reply["error"], false, "{reply}");
+    }
+    drop(bridge);
+    hub.until(WAIT, || {
+        let events = work_messages(&hub);
+        reports
+            .iter()
+            .all(|&(needs, text)| {
+                events
+                    .iter()
+                    .any(|(word, urgent, ..)| word == text && *urgent == needs.is_some())
+            })
+            .then_some(())
+    });
+    lane(&hub, "submit", &json!({ "key": "updates" })).unwrap();
+
+    // The end follows every report and its proof. Check absence only after routing it.
+    let db = recovery::db(&hub);
+    hub.until(WAIT, || {
+        db.query_row(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE subject = 'updates' AND kind = 'work.ended'
+             AND id <= (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'lead_cursor'))",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap()
+        .then_some(())
+    });
+    let history = lane(&hub, "reports", &json!({ "key": "updates" })).unwrap();
+    let inbox: String = db
+        .query_row(
+            "SELECT group_concat(text, char(10)) FROM inbox WHERE target = 'lead'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    for (i, (needs, text)) in reports.into_iter().enumerate() {
+        assert_eq!(history[i]["text"], text, "{history}");
+        assert_eq!(
+            inbox.matches(text).count(),
+            usize::from(needs.is_some()),
+            "{inbox}"
+        );
+    }
+    assert!(inbox.contains("[event work.submitted]"), "{inbox}");
+    assert!(inbox.contains("pass command true"), "{inbox}");
+    assert!(inbox.contains("[event work.ended]"), "{inbox}");
+    hub.stop();
+}
+
 fn pushed_repo(work: &Path) -> PathBuf {
     let repo = work.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
