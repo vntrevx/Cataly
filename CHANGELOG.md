@@ -9,6 +9,9 @@
 - With Discord remote approvals on, a local `cataly chat send` (including
   cron), startup notice or unlinked timer can now ask for approval in the
   configured home channel instead of immediately denying the request.
+- Set `idle_alerts = false` under `[workers.<name>]` to keep connection changes out of
+  the lead's inbox while that worker has no open or queued work. Checks and event history
+  continue. Remove the setting to restore the default or before rolling back.
 - Set `lead_progress = false` under `[work]` to keep routine progress out of
   Cataly's inbox while preserving report history, thread posts and requests
   for action. The default is unchanged. Remove the key before rolling back

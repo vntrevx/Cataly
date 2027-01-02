@@ -555,6 +555,16 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
             if !to_lead || (!config.lanes.lead_progress && progress(e) && e.body_path.is_none()) {
                 continue;
             }
+            if (e.kind == EventKind::WorkerOffline.name()
+                || e.kind == EventKind::WorkerOnline.name())
+                && config
+                    .workers
+                    .get(&e.subject)
+                    .is_some_and(|w| !w.idle_alerts)
+                && hub.lanes.worker_idle(&e.subject).await
+            {
+                continue;
+            }
             let job = job_route(e);
             if job.watch == Some("repeat") {
                 continue;
