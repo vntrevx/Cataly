@@ -397,7 +397,9 @@ async fn mcp(
                 hub.config().lanes.model.is_some(),
                 hub.lanes.bots().is_some_and(|b| b.ready()),
             );
-            write(writer, &Response::ok(id, answer)).await;
+            if write(writer, &Response::ok(id, answer)).await {
+                hub.links.mcp_welcomed(handle, &key);
+            }
             return;
         }
         (None, Some(key)) => {

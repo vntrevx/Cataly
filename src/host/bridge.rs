@@ -97,11 +97,17 @@ struct Process {
     role: Option<Role>,
 }
 
+struct McpGrant {
+    role: Role,
+    key: String,
+    welcomed: bool,
+}
+
 #[derive(Default)]
 struct Inner {
     tokens: HashMap<String, Issued>,
     /// By launch handle. These keys never authorize OMP reconnects or switches.
-    mcp: HashMap<String, (Role, String)>,
+    mcp: HashMap<String, McpGrant>,
     links: HashMap<String, Link>,
     /// The control port of each terminal-runtime session (DESIGN 4.3).
     ports: HashMap<String, Arc<super::tern::Port>>,
@@ -135,7 +141,7 @@ impl Inner {
 #[derive(Default)]
 pub(crate) struct Links {
     inner: Mutex<Inner>,
-    /// Wakes a query waiting for its session's bridge to connect.
+    /// Wakes model queries and launches waiting for their own session's bridge.
     arrived: Notify,
     /// The tool calls forwarded in this hub run.
     calls: Calls,
@@ -219,14 +225,45 @@ impl Links {
         }
         let role = inner.tokens.remove(token)?.role;
         let key = super::random_hex(16);
-        inner.mcp.insert(handle.to_owned(), (role, key.clone()));
+        inner.mcp.insert(
+            handle.to_owned(),
+            McpGrant {
+                role,
+                key: key.clone(),
+                welcomed: false,
+            },
+        );
         Some((role, key))
     }
 
     pub(crate) fn mcp_role(&self, handle: &str, key: &str) -> Option<Role> {
         let inner = self.lock();
-        let (role, expected) = inner.mcp.get(handle)?;
-        (expected == key).then_some(*role)
+        let grant = inner.mcp.get(handle)?;
+        (grant.key == key).then_some(grant.role)
+    }
+
+    /// A launch can be retired or replaced while the hub writes its welcome.
+    pub(crate) fn mcp_welcomed(&self, handle: &str, key: &str) {
+        let mut inner = self.lock();
+        let Some(grant) = inner.mcp.get_mut(handle).filter(|g| g.key == key) else {
+            return;
+        };
+        grant.welcomed = true;
+        drop(inner);
+        self.arrived.notify_waiters();
+    }
+
+    /// Wait for the private tool's welcome, which may precede the ACP session reply.
+    pub(crate) async fn wait_mcp(&self, handle: &str) {
+        loop {
+            let arrived = self.arrived.notified();
+            tokio::pin!(arrived);
+            arrived.as_mut().enable();
+            if self.lock().mcp.get(handle).is_some_and(|g| g.welcomed) {
+                return;
+            }
+            arrived.await;
+        }
     }
 
     /// Retiring a launch withdraws its token, reconnect key and any ACP tool grant.

@@ -194,6 +194,13 @@ impl Process {
         let mut catalog = Catalog::open(&opened, &runtime.exe).await?;
         let target = catalog.resolve(&spec.model, spec.thinking.as_deref())?;
         catalog.apply(&client, id, target).await?;
+        // ACP can open a conversation even when it failed to start the private tool.
+        // Don't retire a working lead until the replacement has its own bridge.
+        if spec.role == Role::Lead {
+            tokio::time::timeout(Duration::from_secs(5), self.links.wait_mcp(&self.handle))
+                .await
+                .map_err(|_| "Antigravity did not connect the private `cataly` MCP tool")?;
+        }
         client.bound();
         let journal = Journal::open(spec, id, &catalog.current())?;
         Ok(Opened {

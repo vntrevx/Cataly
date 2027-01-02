@@ -23,6 +23,11 @@ pub(crate) fn server(
     handle: &str,
     model: &str,
 ) -> Result<Value, String> {
+    // AGY spawns the child, so /proc/self/exe would run AGY. The hub PID
+    // keeps the running image addressable even if an update replaces its file.
+    #[cfg(target_os = "linux")]
+    let exe = PathBuf::from(format!("/proc/{}/exe", std::process::id()));
+    #[cfg(not(target_os = "linux"))]
     let exe = std::env::current_exe().map_err(|e| format!("locating Cataly: {e}"))?;
     let command = exe.to_str().ok_or("Cataly's path is not UTF-8")?;
     let socket = socket.to_str().ok_or("Cataly's socket path is not UTF-8")?;
