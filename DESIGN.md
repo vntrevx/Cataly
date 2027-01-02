@@ -116,11 +116,16 @@ choices across models and checks the selected model and effort against ACP
 `configOptions`. A private stdio MCP child exposes only the current role's Cataly
 tool. It presents the launch grant to the same hub, not to an external service.
 
-After the spend check, the host can select `allow_once` without a dialog only
-for the Antigravity lead's `model.set` call to switch to OMP through the
-`cataly` MCP tool. The hub must verify it against the owner's original request in
-the current messenger delivery. Other requests follow the usual dialog path.
-The hub still validates the call before queuing the switch.
+The lead can opt into a native permission mode with `[cataly] agy_mode`.
+Use only a mode advertised by ACP and check its readback with the model and
+effort. Without a selection, leave the native session mode alone.
+
+After the spend check, only the private lead `cataly` MCP tool can receive
+`allow_once` without a dialog: ordinary inspections of hub coordination state
+or a `model.set` switch to OMP verified against the owner's original request
+in this delivery. A tool title is not identity. No approval is carried to the
+next call. The bridge still authenticates the session and the hub checks
+each operation. Other permission requests follow the usual dialog path.
 
 The hub binds the ACP session ID and keeps local delivery and final-answer
 records in `.cataly-agy` for the existing inbox and relay readers. Missing records
@@ -912,8 +917,10 @@ path, including remote workers and shared MCP/LSP brokers. This credential isola
   Written with a record that then fails to commit is in doubt, never resent. Senders that cannot prove a
   request was not written before (Telegram and Slack redeliver live, `cataly chat send` retries with the same
   request ID, work session messages, notes) commit first.
-- Remote approvals (off by default) deny on any doubt: a card that cannot be posted, an unacknowledged press,
-  or a run that ended.
+- Remote approvals (off by default) use the originating Discord request or work room.
+  A local lead wake without either can use the configured Discord home, not an ops broadcast.
+  An unknown source, a card that cannot be posted, an unacknowledged press
+  or a run that ended never grants permission.
 
 ### 9.4 Bounds on every external call
 
