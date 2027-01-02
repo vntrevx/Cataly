@@ -2144,6 +2144,12 @@ security boundary are described in `docs/design/workers.md`.
 | `memory_repos` | list of strings | `[]` | Required when `memory_sync` is on. Exact trusted Git origin URLs for memory transfer. |
 | `work` | integer 1-8 | `1` | Remote work sessions at once (`cataly worker add --work <n>`) |
 | `check` | duration 1m-24h | `"10m"` | How often the hub checks the worker while no work session keeps it connected: it connects, reads its versions, OS, load, free memory and disk, and closes the connection again. The panel shows the result; the worker's details button checks at once |
+| `idle_alerts` | boolean | `true` | Set to `false` to keep this worker's `worker.offline` and `worker.online` events out of the lead's inbox when it has no open or queued work. Checks, status and event history continue. |
+
+The hub checks for work when routing each notice. Starting, held and closing sessions count
+as open. If the hub cannot determine whether the worker has work, it sends the notice.
+Remove `idle_alerts` to restore the default or before rolling back to a version that does
+not recognize it.
 
 Files: the hub's key `<config>/secrets/worker-<name>` (0600), the pins `<config>/known_hosts`,
 the hub ID `<config>/hub-id`. On the worker: `<config>/worker.toml` (`omp` path and `PATH`, written

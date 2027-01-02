@@ -541,7 +541,8 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
             .read(move |r| r.route_batch(at, &selected))
             .await
             .map_err(|e| e.to_string())?;
-        let some_threads = hub.config().lead_takes_some_lane_threads();
+        let config = hub.config();
+        let some_threads = config.lead_takes_some_lane_threads();
         let mut refused = Vec::new();
         let mut through = page.through;
         for e in &page.events {
@@ -551,6 +552,16 @@ pub(crate) async fn route(hub: Arc<Hub>, mut stop: watch::Receiver<bool>) -> Res
                     && e.kind == EventKind::LaneAlert.name()
                     && hub.lanes.cataly_takes_lane(&e.subject).await?);
             if !to_lead {
+                continue;
+            }
+            if (e.kind == EventKind::WorkerOffline.name()
+                || e.kind == EventKind::WorkerOnline.name())
+                && config
+                    .workers
+                    .get(&e.subject)
+                    .is_some_and(|w| !w.idle_alerts)
+                && hub.lanes.worker_idle(&e.subject).await
+            {
                 continue;
             }
             let job = job_route(e);

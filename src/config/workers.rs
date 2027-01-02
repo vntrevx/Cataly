@@ -32,6 +32,8 @@ pub(crate) struct WorkerSettings {
     /// How often the hub checks the worker while no lane keeps it connected: `hello` and `status`
     /// over a connection it closes again.
     pub(crate) check: Duration,
+    /// Tell the lead about connection changes even without open or queued work.
+    pub(crate) idle_alerts: bool,
 }
 
 fn parse_host_port(authority: &str, allow_port: bool) -> Option<String> {
@@ -192,6 +194,7 @@ pub(super) fn parse(
         let check = s
             .duration(errors, "check", CHECK_MIN, super::DAY)
             .unwrap_or(CHECK);
+        let idle_alerts = s.bool(errors, "idle_alerts").unwrap_or(true);
         let memory_sync = s.bool(errors, "memory_sync").unwrap_or(false);
         let memory_repos = s.strings(errors, "memory_repos").unwrap_or_default();
         if memory_sync && memory_repos.is_empty() {
@@ -216,6 +219,7 @@ pub(super) fn parse(
                 memory_repos,
                 lanes,
                 check,
+                idle_alerts,
             },
         );
     }
@@ -324,7 +328,7 @@ mod tests {
         assert_eq!(c.workers["b"].check, CHECK);
         let errors = crate::config::parse(
             "[workers.b]\ndestination = \"-oProxyCommand=x\"\nlanes = 9\nrepos = [\"nope\"]\nextra = 1\n\
-             check = \"30s\"\n",
+             check = \"30s\"\nidle_alerts = \"false\"\n",
         )
         .unwrap_err();
         let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();
@@ -334,6 +338,7 @@ mod tests {
             "workers.b.repos[0]",
             "workers.b.extra",
             "workers.b.check",
+            "workers.b.idle_alerts",
         ] {
             assert!(paths.contains(&p), "{p}: {paths:?}");
         }

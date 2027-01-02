@@ -176,6 +176,80 @@ fn a_failed_check_shows_the_worker_offline() {
     assert!(hub.stop().success());
 }
 
+#[test]
+fn idle_alerts_only_skip_the_selected_workers_lead_notices() {
+    let (mut hub, repo) = lane_hub("");
+    let names = ["box", "other", "waiting"];
+    for name in names {
+        let worker = WorkerBox::new(&hub, name, 22);
+        enrol(&hub, &worker, &format!("dev@{name}"), &[]);
+    }
+    let config = std::fs::read_to_string(hub.config_path()).unwrap();
+    hub.write_config(
+        &config
+            .replace("[workers.box]", "[workers.box]\nidle_alerts = false")
+            .replace(
+                "[workers.waiting]",
+                "[workers.waiting]\nidle_alerts = false",
+            ),
+    );
+    hub.fixture("ssh", "down", Some(""));
+    start(&mut hub);
+    for name in names {
+        assert!(!hub.cli(&["worker", "doctor", name]).status.success());
+    }
+    // Inspect only events the router has passed, including the quiet online notices.
+    let db = rusqlite::Connection::open(hub.state().join("cataly.db")).unwrap();
+    let mut query = db
+        .prepare(
+            "SELECT e.subject, e.kind, i.urgent FROM events e LEFT JOIN inbox i
+               ON i.target = 'lead' AND i.identity = 'event:' || e.id
+             WHERE e.kind IN ('worker.offline', 'worker.online')
+               AND e.id <= (SELECT CAST(value AS INTEGER) FROM meta WHERE key = 'lead_cursor')
+             ORDER BY e.subject, e.kind",
+        )
+        .unwrap();
+    let mut routed = |count| {
+        hub.until(WAIT, || {
+            let rows = query
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<bool>>(2)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            (rows.len() >= count).then_some(rows)
+        })
+    };
+    assert_eq!(routed(3).len(), 3);
+    let open = json!({
+        "key": "later", "title": "Wait", "brief": "Work.", "worker": "waiting", "cwd": repo,
+        "checks": [{ "kind": "command", "argv": ["true"] }]
+    });
+    let queued = lane(&hub, "open", &open).unwrap();
+    assert!(queued["outcome"].as_str().unwrap().starts_with("queued: "));
+    std::fs::remove_file(hub.root.join("bin/ssh-data/down")).unwrap();
+    for name in names {
+        assert!(hub.cli(&["worker", "doctor", name]).status.success());
+    }
+    assert_eq!(
+        routed(6),
+        [
+            ("box".into(), "worker.offline".into(), None),
+            ("box".into(), "worker.online".into(), None),
+            ("other".into(), "worker.offline".into(), Some(true)),
+            ("other".into(), "worker.online".into(), Some(false)),
+            ("waiting".into(), "worker.offline".into(), None),
+            ("waiting".into(), "worker.online".into(), Some(false)),
+        ]
+    );
+    assert!(hub.stop().success());
+}
+
 /// A lane's connection is never checked over a new one nor closed: the check asks `status` over
 /// it, and the lane runs on.
 #[test]
