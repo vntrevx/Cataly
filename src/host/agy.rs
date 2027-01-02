@@ -191,7 +191,16 @@ impl Process {
             _ => return Err("AGY did not return a session ID".into()),
         };
         self.ownership.identify(Some(id), None)?;
-        let mut catalog = Catalog::open(&opened, &runtime.exe).await?;
+        let mode = match spec.role {
+            Role::Lead => runtime
+                .config
+                .borrow()
+                .lead
+                .as_ref()
+                .and_then(|lead| lead.agy_mode.clone()),
+            Role::Lane => None,
+        };
+        let mut catalog = Catalog::open(&opened, &runtime.exe, mode).await?;
         let target = catalog.resolve(&spec.model, spec.thinking.as_deref())?;
         catalog.apply(&client, id, target).await?;
         // ACP can open a conversation even when it failed to start the private tool.

@@ -241,6 +241,8 @@ pub(crate) struct LeadSettings {
     /// `provider/id`.
     pub(crate) model: String,
     pub(crate) thinking: Option<String>,
+    /// Native permission mode on the next AGY lead start or resume. Unset leaves AGY in control.
+    pub(crate) agy_mode: Option<String>,
     /// Working directory of a new session; default [`default_lead_cwd`].
     pub(crate) cwd: Option<PathBuf>,
     /// The lead must resume exactly this OMP session (HOST req. 82).
@@ -641,6 +643,14 @@ fn lead_section(
             &format!("expected one of {}", THINKING.join(", ")),
         ));
     }
+    let agy_mode = match l.string(errors, "agy_mode") {
+        Some(mode @ ("auto" | "default" | "accept-edits")) => Some(mode.to_owned()),
+        Some(_) => {
+            errors.push(l.error("agy_mode", "expected auto, default or accept-edits"));
+            None
+        }
+        None => None,
+    };
     let cwd = l
         .string(errors, "cwd")
         .and_then(|v| absolute(errors, &l, "cwd", v));
@@ -672,6 +682,7 @@ fn lead_section(
     Some(LeadSettings {
         model,
         thinking,
+        agy_mode,
         cwd,
         session_id,
         instructions,
@@ -746,6 +757,30 @@ pub(super) fn parse(errors: &mut Vec<ConfigError>, root: &mut Section<'_>, confi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agy_mode_is_optional_and_only_accepts_exact_safe_ids() {
+        let parse = |setting: &str| {
+            crate::config::parse(&format!("[cataly]\nmodel = 'agy/m'\n{setting}"))
+                .map(|config| config.lead.unwrap().agy_mode)
+        };
+        assert_eq!(parse("").unwrap(), None);
+        for mode in ["auto", "default", "accept-edits"] {
+            let configured = parse(&format!("agy_mode = '{mode}'")).unwrap();
+            assert_eq!(configured.as_deref(), Some(mode));
+        }
+        for value in [
+            "'dangerously-skip-permissions'",
+            "'plan'",
+            "'AUTO'",
+            "' auto'",
+            "''",
+            "true",
+        ] {
+            let errors = parse(&format!("agy_mode = {value}")).unwrap_err();
+            assert!(errors.iter().any(|e| e.path == "cataly.agy_mode"));
+        }
+    }
 
     #[test]
     fn worker_memory_requires_mnemopi_and_explicit_lead_opt_in() {

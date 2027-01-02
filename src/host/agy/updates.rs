@@ -13,15 +13,26 @@ struct Permission {
     params: Value,
 }
 
+/// The private lead bridge multiplexes reads and writes. A switch needs
+/// additional proof from the current delivery; every other write still asks.
+#[derive(Debug, PartialEq)]
+enum LeadRequest<'a> {
+    Snapshot,
+    Switch(&'a Value),
+}
+
 impl Permission {
     fn tool_call_id(&self) -> Option<&str> {
         self.params.pointer("/toolCall/toolCallId")?.as_str()
     }
 
-    /// AGY reports why it escalated some calls. Only show its two identifiers,
-    /// never the rest of the review payload or an inferred permission policy.
-    fn review(&self) -> Option<String> {
-        let review = self.params.pointer("/_meta/antigravity/autoReview")?;
+    fn review(&self) -> Option<&Value> {
+        self.params.pointer("/_meta/antigravity/autoReview")
+    }
+
+    /// Only display AGY's two identifiers, never the rest of the review payload.
+    fn reason(&self) -> Option<String> {
+        let review = self.review()?;
         let label = |path| {
             review.pointer(path)?.as_str().filter(|s| {
                 (1..=64).contains(&s.len())
@@ -41,6 +52,38 @@ impl Permission {
             .iter()
             .find(|o| o["kind"] == kind)?["optionId"]
             .as_str()
+    }
+
+    /// Use the MCP envelope, never a tool title, a command string or an
+    /// operation name supplied to some other server.
+    fn lead_request(&self, role: Role) -> Option<LeadRequest<'_>> {
+        let call = self.params.get("toolCall")?;
+        let raw = call.get("rawInput")?;
+        if role != Role::Lead
+            || raw["ServerName"] != crate::cli::agy_mcp::SERVER_NAME
+            || raw["ToolName"] != crate::omp::tools::LEAD_BRIDGE.name
+        {
+            return None;
+        }
+        let input = raw.get("Arguments")?;
+        let op = crate::params::OP.raw(input)?.as_str()?;
+        if op == "model.set" {
+            return Some(LeadRequest::Switch(input));
+        }
+        // Don't treat a command carrying MCP-like fields, or an explicit
+        // escalation reported by AGY, as a routine snapshot request.
+        if call
+            .get("kind")
+            .is_some_and(|k| k != "other" && k != "read")
+            || raw.as_object()?.len() != 3
+            || self.review().is_some_and(|r| {
+                r.pointer("/trigger/type").and_then(Value::as_str) != Some("default_fallback")
+                    || r.get("decision").and_then(Value::as_str) != Some("ask")
+            })
+        {
+            return None;
+        }
+        crate::hub::owner::lead_snapshot(op).then_some(LeadRequest::Snapshot)
     }
 }
 
@@ -71,16 +114,6 @@ fn outcome(option: Option<&str>) -> Value {
         Some(id) => json!({"outcome":{"outcome":"selected","optionId":id}}),
         None => json!({"outcome":{"outcome":"cancelled"}}),
     }
-}
-
-/// AGY identifies the MCP call in rawInput. The dialog title is only display text.
-fn switch_input(role: Role, raw: &Value) -> Option<&Value> {
-    let input = raw.get("Arguments")?;
-    (role == Role::Lead
-        && raw["ServerName"] == crate::cli::agy_mcp::SERVER_NAME
-        && raw["ToolName"] == crate::omp::tools::LEAD_BRIDGE.name
-        && crate::params::OP.raw(input)? == "model.set")
-        .then_some(input)
 }
 
 pub(super) async fn decline(client: &acp::Client, frame: &Value) -> Result<(), String> {
@@ -304,7 +337,7 @@ impl Session {
             )
         } else {
             let mut message = raw.map_or_else(String::new, Value::to_string);
-            if let Some(reason) = permission.review() {
+            if let Some(reason) = permission.reason() {
                 message.push('\n');
                 message.push_str(&reason);
             }
@@ -332,17 +365,24 @@ impl Session {
         // One prompt can carry several owner messages. Consume each approval before
         // replying to AGY, even if the tool later rejects the selected model.
         let source = self.snapshot();
-        if let Some(delivery) = prompt.delivery.as_deref()
-            && let Some(input) = raw.and_then(|raw| switch_input(source.role, raw))
-            && crate::hub::owner::take_engine_switch(
-                &self.store,
-                input,
-                delivery,
-                &source,
-                &mut prompt.approved_switches,
-            )
-            .await
-        {
+        let approved = match (
+            permission.lead_request(source.role),
+            prompt.delivery.as_deref(),
+        ) {
+            (Some(LeadRequest::Snapshot), _) => true,
+            (Some(LeadRequest::Switch(input)), Some(delivery)) => {
+                crate::hub::owner::take_engine_switch(
+                    &self.store,
+                    input,
+                    delivery,
+                    &source,
+                    &mut prompt.approved_switches,
+                )
+                .await
+            }
+            _ => false,
+        };
+        if approved {
             let result = outcome(Some(allow));
             return self.client.answer(permission.request, result).await;
         }
@@ -431,24 +471,73 @@ impl Session {
 mod tests {
     use super::*;
 
+    fn request(op: &str) -> Permission {
+        Permission {
+            request: json!(42),
+            params: json!({"toolCall": {"kind": "other", "rawInput": {
+                "ServerName": "cataly", "ToolName": "cataly", "Arguments": {"op": op}
+            }}}),
+        }
+    }
+
     #[test]
     fn only_the_private_lead_tool_can_request_an_engine_handoff() {
-        let mut call = json!({
-            "ServerName": "cataly", "ToolName": "cataly",
-            "Arguments": {"op":"model.set", "model":"openai-codex/gpt-6.2-sol", "message":"discord:1/2"}
-        });
-        assert_eq!(switch_input(Role::Lead, &call), Some(&call["Arguments"]));
-        assert!(switch_input(Role::Lane, &call).is_none());
-        assert!(switch_input(Role::Lead, &call["Arguments"]).is_none());
+        let mut call = request("model.set");
+        let args =
+            json!({"op":"model.set", "model":"openai-codex/gpt-6.2-sol", "message":"discord:1/2"});
+        call.params["toolCall"]["rawInput"]["Arguments"] = args.clone();
+        assert_eq!(
+            call.lead_request(Role::Lead),
+            Some(LeadRequest::Switch(&args))
+        );
+        for op in ["model.set", "work.status"] {
+            assert!(request(op).lead_request(Role::Lane).is_none());
+            for (field, value) in [("ServerName", "another"), ("ToolName", "cataly_work")] {
+                let mut other = request(op);
+                other.params["toolCall"]["rawInput"][field] = json!(value);
+                assert!(other.lead_request(Role::Lead).is_none());
+            }
+            let mut bare = request(op);
+            bare.params["toolCall"]["rawInput"] = json!({"op": op});
+            assert!(bare.lead_request(Role::Lead).is_none());
+        }
+    }
 
-        for (field, value) in [("ServerName", "another"), ("ToolName", "cataly_work")] {
-            let mut other = call.clone();
-            other[field] = json!(value);
-            assert!(switch_input(Role::Lead, &other).is_none());
+    #[test]
+    fn only_local_snapshots_skip_the_ordinary_mcp_prompt() {
+        for op in ["work.status", "timers", "inbox"] {
+            assert_eq!(
+                request(op).lead_request(Role::Lead),
+                Some(LeadRequest::Snapshot)
+            );
         }
-        for op in ["answer", "work.model", "secret.show", "omp.reset"] {
-            call["Arguments"]["op"] = json!(op);
-            assert!(switch_input(Role::Lead, &call).is_none());
+        for op in [
+            "answer",
+            "work.model",
+            "secret.show",
+            "omp.reset",
+            "inbox.confirm",
+            "timer.set",
+            "work.bots",
+            "job.run",
+            "unknown",
+        ] {
+            assert!(request(op).lead_request(Role::Lead).is_none(), "{op}");
         }
+        let mut call = request("timers");
+        call.params["_meta"] = json!({"antigravity":{"autoReview":{
+            "mode":"auto","decision":"ask","trigger":{"type":"default_fallback"}
+        }}});
+        assert_eq!(call.lead_request(Role::Lead), Some(LeadRequest::Snapshot));
+        for review in [
+            json!({"decision":"ask","trigger":{"type":"hook"}}),
+            json!(null),
+        ] {
+            call.params["_meta"]["antigravity"]["autoReview"] = review;
+            assert!(call.lead_request(Role::Lead).is_none());
+        }
+        let mut command = request("timers");
+        command.params["toolCall"]["rawInput"]["CommandLine"] = json!("date");
+        assert!(command.lead_request(Role::Lead).is_none());
     }
 }

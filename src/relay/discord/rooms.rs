@@ -1,12 +1,13 @@
-//! The Discord room of a run's dialog: the lane's thread or source room, or the room of the lane
-//! events that woke the lead. Callers fall back to the home channel when none is known.
+//! The Discord room of a run's dialog: a lane's thread or source room, or the configured home
+//! for the lead's own local input. An unknown origin is not evidence of local input.
 
 use serde_json::Value;
 
 use super::Snowflake;
-use crate::host::inbox::LEAD;
+use crate::host::inbox::{self, HUB_SENDER, LEAD, WATCH_SENDER};
+use crate::jobs::event::EventKind;
 use crate::lanes::record::Record;
-use crate::store::host::LATEST_PREFIX;
+use crate::store::host::{InboxRow, LATEST_PREFIX};
 use crate::store::{Reads, Store};
 
 /// A lane's room ([`Record::room`]).
@@ -23,18 +24,29 @@ fn lane(r: &Reads, key: &str) -> rusqlite::Result<Option<Snowflake>> {
 
 /// What one message handed to the lead is about.
 enum About {
-    /// No event: a hub note or a reminder.
+    /// A startup note accompanies the wake without choosing its room.
     Note,
+    /// A local owner request or an unlinked timer.
+    Home,
     /// A work event about this lane: its `lane` field, else its subject.
     Lane(String),
     /// An event of another kind.
     Other,
 }
 
-fn about(r: &Reads, identity: Option<&str>) -> rusqlite::Result<About> {
-    let Some(i) = identity else {
-        return Ok(About::Note);
+fn about(r: &Reads, row: &InboxRow) -> rusqlite::Result<About> {
+    if row.owner {
+        // `chat send` and relays both use the owner sender. A relayed request without
+        // a waiting Discord reply must not put its approval in another conversation.
+        let local = row.sender == "owner" && row.identity.is_none() && !inbox::relayed(row);
+        return Ok(if local { About::Home } else { About::Other });
+    }
+    let Some(i) = row.identity.as_deref() else {
+        return Ok(About::Other);
     };
+    if !matches!(row.sender.as_str(), HUB_SENDER | WATCH_SENDER) {
+        return Ok(About::Other);
+    }
     let (kind, key) = if let Some(rest) = i.strip_prefix("event:") {
         let Some(e) = rest
             .trim()
@@ -46,17 +58,28 @@ fn about(r: &Reads, identity: Option<&str>) -> rusqlite::Result<About> {
         else {
             return Ok(About::Other);
         };
-        let field = e
+        if e.kind == EventKind::HubResumed.name() && e.body.is_none() && e.body_path.is_none() {
+            return Ok(About::Note);
+        }
+        let fields = e
             .fields
             .as_deref()
-            .and_then(|f| serde_json::from_str::<Value>(f).ok())
-            .and_then(|f| {
-                f.get("lane")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string)
+            .and_then(|f| serde_json::from_str::<Value>(f).ok());
+        if e.kind == EventKind::TimerFired.name() {
+            // A timer can name an owner message even after that message is gone.
+            let local = fields.is_some_and(|f| {
+                f.get("answers").and_then(Value::as_str) == Some("")
+                    && f.get("message").and_then(Value::as_str) == Some("")
             });
+            return Ok(if local { About::Home } else { About::Other });
+        }
+        let field = fields.and_then(|f| {
+            f.get("lane")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
         let key = field.unwrap_or_else(|| e.subject.trim().to_string());
         if key.is_empty() {
             return Ok(About::Other);
@@ -71,28 +94,31 @@ fn about(r: &Reads, identity: Option<&str>) -> rusqlite::Result<About> {
             return Ok(About::Other);
         }
         (kind.to_string(), subject.to_string())
-    } else {
+    } else if i.starts_with("resume-note:") {
         return Ok(About::Note);
+    } else {
+        return Ok(About::Other);
     };
-    Ok(
-        if kind == crate::jobs::event::EventKind::HubResumed.name() {
-            About::Note
-        } else if kind.starts_with("work.") || kind.starts_with("lane.") {
-            About::Lane(key)
-        } else {
-            About::Other
-        },
-    )
+    Ok(if kind.starts_with("work.") || kind.starts_with("lane.") {
+        About::Lane(key)
+    } else {
+        About::Other
+    })
 }
 
-fn run(r: &Reads) -> rusqlite::Result<Option<Snowflake>> {
+fn run(r: &Reads, home: Option<Snowflake>) -> rusqlite::Result<Option<Snowflake>> {
+    let rows = r.newest_delivery_rows(LEAD)?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
     let mut room = None;
-    for row in r.newest_delivery_rows(LEAD)? {
-        if row.owner {
+    for row in rows {
+        if !matches!(row.state.as_str(), "sent" | "delivered") {
             return Ok(None);
         }
-        let here = match about(r, row.identity.as_deref())? {
+        let here = match about(r, &row)? {
             About::Note => continue,
+            About::Home => home,
             About::Lane(key) => lane(r, &key)?,
             About::Other => None,
         };
@@ -102,15 +128,13 @@ fn run(r: &Reads) -> rusqlite::Result<Option<Snowflake>> {
             _ => return Ok(None),
         }
     }
-    Ok(room)
+    Ok(room.or(home))
 }
 
-/// The room of the lead's run when hub events alone woke it: the newest batch delivered to the
-/// lead holds no owner message, and every event in it is about a lane with a room, the same one.
-/// Other hub notes in the batch name no room and are passed over; an event of
-/// another kind, a lane without a room, or two rooms leave it unknown (`None`).
-pub(crate) async fn of_run(store: &Store) -> Option<Snowflake> {
-    store.read(run).await.ok().flatten()
+/// Without a waiting Discord reply, every input in the newest delivery must agree on a room.
+/// A startup notice alone takes the home channel; missing or conflicting routes fail closed.
+pub(crate) async fn of_run(store: &Store, home: Option<Snowflake>) -> Option<Snowflake> {
+    store.read(move |r| run(r, home)).await.ok().flatten()
 }
 
 #[cfg(test)]
@@ -121,7 +145,7 @@ mod tests {
     use crate::store::NewEvent;
     use crate::store::host::{Admit, DeliveryRow, HostWrite};
     use crate::store::lanes::LaneWrite;
-    use crate::store::tests::open_temp;
+    use crate::store::tests::{event, open_temp};
 
     async fn seed_lane(store: &Store, key: &str, room: &str) {
         let record = json!({
@@ -183,21 +207,24 @@ mod tests {
             .unwrap();
     }
 
-    async fn deliver(store: &Store, delivery_id: &str, sent_ms: i64, identity: Option<&str>) {
+    /// A routed hub event (with identity) or an owner's message (without one).
+    async fn deliver(store: &Store, sent_ms: i64, text: &str, identity: Option<&str>) {
+        let delivery_id = format!("d{sent_ms}");
+        let owner = identity.is_none();
         store
             .host(HostWrite::AdmitSend {
                 admit: Admit {
                     target: LEAD.into(),
                     request_id: None,
                     digest: format!("digest-{delivery_id}"),
-                    sender: "hub".into(),
-                    text: "wake".into(),
-                    urgent: false,
-                    owner: false,
+                    sender: if owner { "owner" } else { HUB_SENDER }.into(),
+                    text: text.into(),
+                    urgent: true,
+                    owner,
                     identity: identity.map(str::to_string),
                 },
                 delivery: DeliveryRow {
-                    id: delivery_id.into(),
+                    id: delivery_id,
                     target: LEAD.into(),
                     handle: "h1".into(),
                     session_id: "s1".into(),
@@ -239,9 +266,10 @@ mod tests {
             .await
             .unwrap();
         let identity = format!("event:{}", events[0].id);
-        deliver(&store, "d1", 10, Some(&identity)).await;
+        deliver(&store, 10, "held", Some(&identity)).await;
 
-        assert_eq!(of_run(&store).await, Snowflake::parse(room));
+        let home = Snowflake::parse("600000000000000001");
+        assert_eq!(of_run(&store, home).await, Snowflake::parse(room));
     }
 
     #[tokio::test]
@@ -249,15 +277,54 @@ mod tests {
         let (store, _writer, _dir) = open_temp("discord-rooms-latest");
         let room = "123456789012345678";
         seed_lane(&store, "web-1", room).await;
-        deliver(&store, "d1", 10, Some("latest:work.tick: web-1 ")).await;
-        assert_eq!(of_run(&store).await, Snowflake::parse(room));
+        let home = Snowflake::parse("600000000000000001");
+        deliver(&store, 10, "tick", Some("latest:work.tick: web-1 ")).await;
+        assert_eq!(of_run(&store, home).await, Snowflake::parse(room));
 
-        deliver(&store, "d2", 20, Some("latest:work.tick:   ")).await;
-        assert_eq!(of_run(&store).await, None);
+        deliver(&store, 20, "tick", Some("latest:work.tick:   ")).await;
+        assert_eq!(of_run(&store, home).await, None);
         let parsed = store
-            .read(|r| about(r, Some("latest:work.tick:   ")))
+            .read(|r| about(r, &r.newest_delivery_rows(LEAD)?[0]))
             .await
             .unwrap();
         assert!(matches!(parsed, About::Other));
+        deliver(&store, 30, "tick", Some("latest:work.tick:missing")).await;
+        assert_eq!(of_run(&store, home).await, None);
+    }
+
+    #[tokio::test]
+    async fn only_local_owner_input_can_use_home_without_a_waiting_reply() {
+        let (store, _writer, _dir) = open_temp("discord-rooms-owner");
+        let home = Snowflake::parse("600000000000000001");
+        assert_eq!(of_run(&store, home).await, None);
+        deliver(&store, 1, "local wake", None).await;
+        assert_eq!(of_run(&store, home).await, home);
+        for (time, relay) in [(2, "telegram"), (3, "slack"), (4, "discord")] {
+            let tag = crate::relay::pipeline::tag(relay, "room", "123");
+            deliver(&store, time, &format!("{tag} request from the owner"), None).await;
+            assert_eq!(of_run(&store, home).await, None, "{relay}");
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_and_only_unlinked_timers_can_use_home() {
+        let (store, _writer, _dir) = open_temp("discord-rooms-local");
+        let home = Snowflake::parse("600000000000000001");
+        let startup = event("hub", EventKind::HubResumed.name(), &[]);
+        let mut timer = event("hub", EventKind::TimerFired.name(), &[]);
+        timer.fields = Some(json!({"answers":"", "message":""}).to_string());
+        let mut linked = timer.clone();
+        linked.fields = Some(
+            json!({"answers":"slack:C/123", "message":"; it answers slack:C/123"}).to_string(),
+        );
+        let events = store
+            .append_events(vec![startup, timer, linked])
+            .await
+            .unwrap();
+        for (e, expected) in [(&events[0], home), (&events[1], home), (&events[2], None)] {
+            let identity = format!("event:{}", e.id);
+            deliver(&store, e.id, &e.text, Some(&identity)).await;
+            assert_eq!(of_run(&store, home).await, expected, "{e:?}");
+        }
     }
 }
