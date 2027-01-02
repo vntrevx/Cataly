@@ -62,32 +62,42 @@ impl Mailbox {
     /// Check each original transcript once at recovery. Unlike a sent batch,
     /// a batch already in doubt can only be confirmed, never replayed.
     pub(crate) async fn recover_doubted(&self) {
+        self.confirm_doubted(self.late_receipts().await).await;
+    }
+
+    /// Collect positive evidence without writing so a watcher can recheck its
+    /// binding under the lane turn after transcript I/O.
+    pub(crate) async fn late_receipts(&self) -> Vec<String> {
         let files = match self.read_target(Reads::doubted_deliveries).await {
             Ok(files) => files,
             Err(error) => {
                 crate::log::warn("uncertain deliveries not read", &[("error", &error)]);
-                return;
+                return Vec::new();
             }
         };
+        let mut receipts = Vec::new();
         for (file, ids) in files {
             let markers = ids.into_iter().map(|id| marker(&id)).collect();
             let Ok(found) = transcript::late_receipts(file.into(), markers).await else {
                 continue;
             };
-            if found.is_empty() {
-                continue;
-            }
-            let ids = found
-                .iter()
-                .filter_map(|m| delivery_id(m).map(str::to_owned))
-                .collect();
-            let write = HostWrite::ConfirmDoubted {
-                target: self.target.clone(),
-                ids,
-            };
-            if let Err(error) = self.store.host(write).await {
-                crate::log::warn("late receipts not recorded", &[("error", &error)]);
-            }
+            let proven = found.iter().filter_map(|m| delivery_id(m));
+            receipts.extend(proven.map(str::to_owned));
+        }
+        receipts
+    }
+
+    /// Record only the proven batches still in doubt in this mailbox.
+    pub(crate) async fn confirm_doubted(&self, ids: Vec<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        let write = HostWrite::ConfirmDoubted {
+            target: self.target.clone(),
+            ids,
+        };
+        if let Err(error) = self.store.host(write).await {
+            crate::log::warn("late receipts not recorded", &[("error", &error)]);
         }
     }
 
