@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.3.7 (2027-01-02)
+
+- On Linux, if the hub's program file was replaced while it was running,
+  the hub could open an Antigravity chat without the private `cataly` tool.
+  This blocked tool replies and prevented switching back to OMP. On every
+  platform, a new Antigravity lead must now connect its private bridge before
+  taking over. If it can't connect, your active chat and saved selection
+  stay unchanged.
+- No settings or database migration is needed. Permissions are unchanged.
+- The [Apple Silicon download](https://github.com/vntrevx/Cataly/releases/tag/v0.3.7)
+  has Cataly's signed checksums but no Apple Developer ID signature or Apple
+  notarization. macOS may ask for approval or renewed privacy permissions.
+
 ## 0.3.6 (2027-01-02)
 
 - When the owner reopens a work session, Cataly saves the request and its
