@@ -5,8 +5,8 @@
 //! first wins: a local answer closes the Discord question, and a press after that is refused. A
 //! single recommended choice is submitted explicitly if the owner configured a quiet time;
 //! its timer ends when the card is removed or intake stops. Tool approvals are posted only
-//! when the owner turned remote approvals on, as a reply to the request that started the run, and
-//! deny on any doubt.
+//! when the owner turned remote approvals on, as a reply to the originating request or in the
+//! room of the input that woke the lead, and deny on any doubt.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -1040,16 +1040,16 @@ impl<T: Runtime> Intake<T> {
     }
 
     /// An approval answers the request that started the run, and a question goes to that
-    /// request's room (the thread it came from). A run no owner request started takes both to the
-    /// room of the lane events that woke it ([`rooms::of_run`]); with none known, a question goes
-    /// to the home channel and an approval nowhere.
+    /// request's room (the thread it came from). Otherwise the input that woke the lead chooses
+    /// the room, including home for local input. Only ordinary questions default to home when
+    /// that input has no clear destination.
     async fn route(&self, approval: bool) -> Option<(Snowflake, Option<Snowflake>)> {
-        let open = self
-            .store
-            .read(|r| r.answers_open(NAME))
-            .await
-            .unwrap_or_default();
-        let home = || self.settings().home().map(|c| (c, None));
+        let open = match self.store.read(|r| r.answers_open(NAME)).await {
+            Ok(open) => open,
+            Err(_) if approval => return None,
+            Err(_) => Vec::new(),
+        };
+        let home = self.settings().home();
         if let Some(h) = open.into_iter().rev().find(|h| h.answer == "waiting") {
             if !approval {
                 // The room the answer goes to: the thread started from the request, if any.
@@ -1057,12 +1057,12 @@ impl<T: Runtime> Intake<T> {
                     Ok(Some(thread)) => thread,
                     Ok(None) | Err(_) => h.room.clone(),
                 };
-                return Snowflake::parse(&room).map(|c| (c, None)).or_else(home);
+                return Snowflake::parse(&room).or(home).map(|c| (c, None));
             }
             return Some((Snowflake::parse(&h.room)?, Snowflake::parse(&h.message)));
         }
-        let run = rooms::of_run(&self.store).await.map(|c| (c, None));
-        if approval { run } else { run.or_else(home) }
+        let room = rooms::of_run(&self.store, home).await;
+        (if approval { room } else { room.or(home) }).map(|c| (c, None))
     }
 
     /// The question text with its choices and, for a recommended choice, when it is used.
@@ -1245,10 +1245,12 @@ impl<T: Runtime> Intake<T> {
         }
         let room = match &pending.target {
             Target::Lane(lane) => lane.thread.map(|thread| (thread, None)),
-            Target::Lead(_) => self
-                .route(true)
-                .await
-                .or_else(|| self.settings().home().map(|c| (c, None))),
+            Target::Lead(_) => self.route(true).await.or_else(|| {
+                if pending.dialog.kind == DialogKind::Approval {
+                    return None;
+                }
+                self.settings().home().map(|c| (c, None))
+            }),
         };
         let Some((channel, reply_to)) = room else {
             return;
@@ -1289,7 +1291,13 @@ impl<T: Runtime> Intake<T> {
                 };
                 Some((channel, None))
             }
-            Target::Lead(_) => self.route(approval).await,
+            Target::Lead(_) => {
+                if approval {
+                    // A live relay prompt can reach the lead before its hand-off commits.
+                    drop(self.lead.handoffs.write().await);
+                }
+                self.route(approval).await
+            }
         }
     }
 
@@ -1321,7 +1329,7 @@ impl<T: Runtime> Intake<T> {
         }
         let Some((channel, reply_to)) = self.card_route(pending).await else {
             return self
-                .cannot_post(pending, "no Discord request started this run")
+                .cannot_post(pending, "no safe Discord destination for this run")
                 .await;
         };
         let body = self.body(&head, &choices, recommended, &kind);
