@@ -663,6 +663,18 @@ same message asks for approval, even if the first model was unavailable.
 Other chat and work approvals stay the same. Approve only the individual
 operation you intend.
 
+**Repeated permission prompts?** “Allow once” covers only that request, even
+if the next one names the same tool. Turning off Discord buttons approves
+nothing. Cataly shows the review mode and trigger when Antigravity reports
+them. A trigger of `default_fallback` does not prove that a hook ran.
+For new prompts, open `agy` as the hub user in the same workspace and check
+`/config`, `/permissions` and `/hooks`. Look for a
+[`PreToolUse` hook](https://antigravity.google/docs/hooks#pretooluse) that
+matches every tool and returns `ask` or `force_ask`. Check
+`~/.gemini/config/hooks.json`, the workspace’s `.agents/hooks.json` and
+installed plugins. If a hook was meant to review only shell commands, narrow
+its matcher from `*` to `run_command`, then reopen the session.
+
 ## `[cataly]`
 
 With this section, the hub keeps one standing chat session for Cataly. Without it, Cataly

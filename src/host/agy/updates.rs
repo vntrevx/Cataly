@@ -10,8 +10,38 @@ use crate::host::{AssistantMessage, Control, Role, cut_message, inbox};
 
 struct Permission {
     request: Value,
-    allow: String,
-    deny: Option<String>,
+    params: Value,
+}
+
+impl Permission {
+    fn tool_call_id(&self) -> Option<&str> {
+        self.params.pointer("/toolCall/toolCallId")?.as_str()
+    }
+
+    /// AGY reports why it escalated some calls. Only show its two identifiers,
+    /// never the rest of the review payload or an inferred permission policy.
+    fn review(&self) -> Option<String> {
+        let review = self.params.pointer("/_meta/antigravity/autoReview")?;
+        let label = |path| {
+            review.pointer(path)?.as_str().filter(|s| {
+                (1..=64).contains(&s.len())
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+        };
+        let mode = label("/mode")?;
+        let trigger = label("/trigger/type")?;
+        Some(format!("Reason: Antigravity ({mode}): {trigger}"))
+    }
+
+    fn option(&self, kind: &str) -> Option<&str> {
+        self.params
+            .get("options")?
+            .as_array()?
+            .iter()
+            .find(|o| o["kind"] == kind)?["optionId"]
+            .as_str()
+    }
 }
 
 pub(super) struct Prompt {
@@ -65,27 +95,49 @@ pub(super) async fn decline(client: &acp::Client, frame: &Value) -> Result<(), S
 }
 
 impl Session {
-    pub(super) async fn receive(&self, frame: &Value) -> Result<(), String> {
+    pub(super) async fn receive(&self, mut frame: Value) -> Result<(), String> {
         let mut live = self.live.lock().await;
+        let params = frame.get_mut("params").map_or_default(Value::take);
         let Some(method) = frame.get("method").and_then(Value::as_str) else {
-            return self.finish(&mut live, frame).await;
+            return self.finish(&mut live, &frame).await;
         };
-        let params = &frame["params"];
-        if params["sessionId"].as_str() != Some(&self.id)
+        // Check before declining even a mismatched session: an outstanding ID
+        // has only one reply, and changed parameters invalidate the old dialog.
+        if let Some(id) = frame.get("id")
+            && let Some(prompt) = &mut live.turn
+            && let Some(pending) = prompt.permissions.values().find(|p| p.request == *id)
+        {
+            if method == "session/request_permission" && pending.params == params {
+                return Ok(());
+            }
+            return self
+                .withdraw_permissions(prompt, |p| p.request == *id)
+                .await;
+        }
+        if params.get("sessionId").and_then(Value::as_str) != Some(&self.id)
             || live.turn.as_ref().is_none_or(|prompt| prompt.cancelled)
         {
-            return decline(&self.client, frame).await;
+            return decline(&self.client, &frame).await;
         }
         if method == "session/request_permission" {
-            let id = frame.get("id").ok_or("missing ACP permission request ID")?;
+            let permission = Permission {
+                request: frame
+                    .get_mut("id")
+                    .ok_or("missing ACP permission request ID")?
+                    .take(),
+                params,
+            };
             self.accepted(&mut live)?;
-            return self.permission(&mut live, id, params).await;
+            return self.permission(&mut live, permission).await;
         }
         if method != "session/update" || frame.get("id").is_some() {
-            return decline(&self.client, frame).await;
+            return decline(&self.client, &frame).await;
         }
-        let update = &params["update"];
-        match update["sessionUpdate"].as_str() {
+        let Some(update) = params.get("update") else {
+            return Ok(());
+        };
+        let kind = update["sessionUpdate"].as_str();
+        match kind {
             Some("agent_message_chunk") => {
                 self.accepted(&mut live)?;
                 if let Some(prompt) = &mut live.turn
@@ -107,6 +159,14 @@ impl Session {
             }
             Some("agent_thought_chunk" | "plan") => self.accepted(&mut live)?,
             _ => {}
+        }
+        if matches!(kind, Some("tool_call" | "tool_call_update"))
+            && matches!(update["status"].as_str(), Some("completed" | "failed"))
+            && let Some(id) = update["toolCallId"].as_str().filter(|id| !id.is_empty())
+            && let Some(prompt) = &mut live.turn
+        {
+            self.withdraw_permissions(prompt, |p| p.tool_call_id() == Some(id))
+                .await?;
         }
         Ok(())
     }
@@ -146,7 +206,7 @@ impl Session {
             self.accepted(live)?;
         }
         let mut prompt = live.turn.take().ok_or("unexpected AGY prompt response")?;
-        self.withdraw_permissions(&mut prompt).await?;
+        self.withdraw_permissions(&mut prompt, |_| true).await?;
         let at_ms = now_ms();
         if stop == Some("end_turn") && !prompt.text.trim().is_empty() {
             live.journal
@@ -228,18 +288,11 @@ impl Session {
         Ok(())
     }
 
-    async fn permission(&self, live: &mut Live, id: &Value, params: &Value) -> Result<(), String> {
-        let option = |kind: &str| {
-            params["options"]
-                .as_array()?
-                .iter()
-                .find(|o| o["kind"] == kind)?["optionId"]
-                .as_str()
-                .map(str::to_owned)
+    async fn permission(&self, live: &mut Live, permission: Permission) -> Result<(), String> {
+        let Some(allow) = permission.option("allow_once") else {
+            return self.client.answer(permission.request, outcome(None)).await;
         };
-        let Some(allow) = option("allow_once") else {
-            return self.client.answer(id.clone(), outcome(None)).await;
-        };
+        let params = &permission.params;
         let key = crate::host::random_hex(12);
         let raw = params["toolCall"].get("rawInput");
         let (title, message) = if raw
@@ -250,12 +303,17 @@ impl Session {
                 "Send privately to the owner's DM".into(),
             )
         } else {
+            let mut message = raw.map_or_else(String::new, Value::to_string);
+            if let Some(reason) = permission.review() {
+                message.push('\n');
+                message.push_str(&reason);
+            }
             (
                 params
                     .pointer("/toolCall/title")
                     .and_then(Value::as_str)
                     .unwrap_or("Antigravity tool request"),
-                raw.map_or_else(String::new, Value::to_string),
+                message,
             )
         };
         let mut dialog = dialogs::dialog_of(&json!({
@@ -264,7 +322,9 @@ impl Session {
         }))
         .ok_or("invalid AGY permission")?;
         if dialog.matches_owner_phrase(&self.spend_phrases) {
-            self.client.answer(id.clone(), outcome(None)).await?;
+            self.client
+                .answer(permission.request, outcome(None))
+                .await?;
             self.emit(SessionEvent::SpendOffer, |_| {});
             return Ok(());
         }
@@ -283,16 +343,10 @@ impl Session {
             )
             .await
         {
-            return self.client.answer(id.clone(), outcome(Some(&allow))).await;
+            let result = outcome(Some(allow));
+            return self.client.answer(permission.request, result).await;
         }
-        prompt.permissions.insert(
-            key,
-            Permission {
-                request: id.clone(),
-                allow,
-                deny: option("reject_once"),
-            },
-        );
+        prompt.permissions.insert(key, permission);
         dialog.opened = source.last_event + 1;
         self.emit(
             SessionEvent::DialogOpened {
@@ -315,8 +369,12 @@ impl Session {
         });
     }
 
-    async fn withdraw_permissions(&self, prompt: &mut Prompt) -> Result<(), String> {
-        for (key, permission) in prompt.permissions.drain() {
+    async fn withdraw_permissions(
+        &self,
+        prompt: &mut Prompt,
+        matches: impl Fn(&Permission) -> bool,
+    ) -> Result<(), String> {
+        for (key, permission) in prompt.permissions.extract_if(|_, p| matches(p)) {
             self.close_dialog(&key);
             self.client
                 .answer(permission.request, outcome(None))
@@ -333,7 +391,7 @@ impl Session {
         self.client
             .notify("session/cancel", json!({"sessionId":self.id}))
             .await?;
-        self.withdraw_permissions(prompt).await
+        self.withdraw_permissions(prompt, |_| true).await
     }
 
     pub(super) async fn reply(
@@ -351,18 +409,20 @@ impl Session {
         let prompt = live.turn.as_mut().ok_or("no active AGY request")?;
         let item = prompt
             .permissions
-            .get(opening.id())
+            .remove(opening.id())
             .ok_or("unknown AGY permission")?;
+        self.close_dialog(opening.id());
         let choice = match answer["value"].as_str() {
-            Some("Approve Once") => Some(item.allow.as_str()),
-            Some("Deny") => item.deny.as_deref(),
+            Some("Approve Once") => item.option("allow_once"),
+            Some("Deny") => item.option("reject_once"),
             _ => None,
         };
-        self.client
-            .answer(item.request.clone(), outcome(choice))
-            .await?;
-        prompt.permissions.remove(opening.id());
-        self.close_dialog(opening.id());
+        let result = outcome(choice);
+        if let Err(error) = self.client.answer(item.request, result).await {
+            let why = format!("AGY permission reply unconfirmed: {error}; do not resend");
+            self.closing.send_replace(Some(Err(why.clone())));
+            return Err(why);
+        }
         Ok(())
     }
 }

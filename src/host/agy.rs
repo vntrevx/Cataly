@@ -340,7 +340,7 @@ async fn supervise(
         };
         let Some(frame) = frame else { break };
         let Some(s) = session.upgrade() else { break };
-        if let Err(error) = s.receive(&frame).await {
+        if let Err(error) = s.receive(frame).await {
             reason = Some(error);
             break;
         }
