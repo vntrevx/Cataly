@@ -814,64 +814,67 @@ fn refused_reopen_leaves_closed_and_parked_lanes_unchanged() {
     }
 }
 
+fn send_late_work(hub: &TestHub, key: &str) -> Value {
+    let before = record(hub, key);
+    let file = before["session_file"].as_str().unwrap();
+    let receipt = lane(
+        hub,
+        "send",
+        &json!({"key":key,"text":"LATE-WORK","id":"late"}),
+    )
+    .unwrap();
+    hub.until(WAIT, || {
+        std::fs::read_to_string(file)
+            .unwrap()
+            .contains("LATE-WORK")
+            .then_some(())
+    });
+    receipt
+}
+
+/// The real batch made it to disk after the hub gave up waiting for its entry.
+fn doubt_late_work(hub: &TestHub, key: &str, retained: Option<&str>) {
+    let reason =
+        "its session went idle and no entry carrying it reached the session file within 30 s";
+    let mut conn = db(hub);
+    let tx = conn.transaction().unwrap();
+    let id: String = tx
+        .query_row(
+            "UPDATE inbox SET state='in_doubt' WHERE target=?1 AND text='LATE-WORK'
+             RETURNING delivery_id",
+            [key],
+            |row| row.get(0),
+        )
+        .unwrap();
+    tx.execute(
+        "UPDATE deliveries SET state='in_doubt', confirmed_ms=NULL, detail=?2 WHERE id=?1",
+        [id.as_str(), reason],
+    )
+    .unwrap();
+    let doubt = format!("{reason}; delivery {id}");
+    tx.execute(
+        "UPDATE lanes SET record=json_set(record, '$.doubt', ?2) WHERE key=?1",
+        [key, retained.unwrap_or(&doubt)],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+}
+
 #[test]
 fn hub_restart_confirms_a_late_work_entry_without_replaying_it() {
     let (mut hub, _) = lane_hub("");
     let keys = ["review", "other"];
-    let send = |hub: &TestHub, key: &str| {
-        lane(
-            hub,
-            "send",
-            &json!({"key":key,"text":"LATE-WORK","id":"late"}),
-        )
-        .unwrap()
-    };
     start(&mut hub);
     for key in keys {
         open(&hub, key, &json!({}));
-        let before = record(&hub, key);
-        let file = before["session_file"].as_str().unwrap();
-        send(&hub, key);
-        hub.until(WAIT, || {
-            std::fs::read_to_string(file)
-                .unwrap()
-                .contains("LATE-WORK")
-                .then_some(())
-        });
+        send_late_work(&hub, key);
     }
     hub.stop();
 
-    // Both entries made it to disk after the previous hub gave up. Only the first
-    // session's retained reason belongs to the delivery that can now be confirmed.
-    let reason =
-        "its session went idle and no entry carrying it reached the session file within 30 s";
+    // Only the first session's retained reason belongs to the delivery being confirmed.
     let unrelated = "retained steering uncertainty";
-    let conn = db(&hub);
-    for key in keys {
-        let id: String = conn
-            .query_row(
-                "UPDATE inbox SET state='in_doubt' WHERE target=?1 AND text='LATE-WORK'
-                 RETURNING delivery_id",
-                [key],
-                |row| row.get(0),
-            )
-            .unwrap();
-        conn.execute(
-            "UPDATE deliveries SET state='in_doubt', confirmed_ms=NULL, detail=?2 WHERE id=?1",
-            [id.as_str(), reason],
-        )
-        .unwrap();
-        let doubt = if key == "review" {
-            format!("{reason}; delivery {id}")
-        } else {
-            unrelated.to_string()
-        };
-        conn.execute(
-            "UPDATE lanes SET record=json_set(record, '$.doubt', ?2) WHERE key=?1",
-            [key, doubt.as_str()],
-        )
-        .unwrap();
-    }
+    doubt_late_work(&hub, "review", None);
+    doubt_late_work(&hub, "other", Some(unrelated));
 
     start(&mut hub);
     hub.until(WAIT, || {
@@ -896,11 +899,47 @@ fn hub_restart_confirms_a_late_work_entry_without_replaying_it() {
                 "{status}"
             );
         }
-        let receipt = send(&hub, key);
+        let receipt = send_late_work(&hub, key);
         assert!(receipt.as_str().unwrap().contains("Delivered"), "{receipt}");
     }
     hub.stop();
     assert_eq!(reopen::prompt_count(&hub, "LATE-WORK"), 2);
+}
+
+#[test]
+fn close_confirms_a_late_work_entry_before_removing_a_clean_worktree() {
+    let (mut hub, work) = lane_hub("");
+    let repo = pushed_repo(&work);
+    let tree = work.join("late-tree");
+    let key = "late-close";
+    start(&mut hub);
+    open(
+        &hub,
+        key,
+        &json!({"cwd":repo,"worktree":{"path":tree,"branch":key,"base":"HEAD"}}),
+    );
+    send_late_work(&hub, key);
+    hub.stop();
+
+    // A fresh idle watch has no turn events or rechecks left from the send. Seed
+    // the doubt after recovery, so close is the first to find the late entry.
+    start(&mut hub);
+    hub.until(WAIT, || {
+        (hub.json(&["status", "--json"])["resumed"].is_object()
+            && record(&hub, key)["agent"] == "idle")
+            .then_some(())
+    });
+    doubt_late_work(&hub, key, None);
+    assert!(record(&hub, key)["doubt"].is_string());
+    lane(&hub, "close", &json!({"key":key,"note":"done"})).unwrap();
+    let after = record(&hub, key);
+    assert_eq!(after["state"], "closed", "{after}");
+    assert!(after["doubt"].is_null(), "{after}");
+    assert!(after["delivery_doubt"].is_null(), "{after}");
+    assert!(after["receipt"].to_string().contains("removed"), "{after}");
+    assert!(!tree.exists(), "{after}");
+    hub.stop();
+    assert_eq!(reopen::prompt_count(&hub, "LATE-WORK"), 1);
 }
 
 #[test]

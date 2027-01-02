@@ -11,6 +11,9 @@
   configured home channel instead of immediately denying the request.
 - Replies to other requests in the same room no longer delay a promised recurring update.
   Rolling back restores the previous room-wide rule. No settings or data migration is needed.
+- When a work session records a message late, Cataly checks the original
+  transcript again on session activity and at close. It updates confirmed
+  receipts without resending the message.
 
 ## 0.3.7 (2027-01-02)
 

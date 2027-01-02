@@ -459,6 +459,11 @@ async fn dispatch(
 pub(crate) struct Rechecks(Option<(tokio::time::Instant, &'static [Duration])>);
 
 impl Rechecks {
+    /// A burst of user messages has one final check after the last append.
+    pub(crate) fn pending(&self) -> bool {
+        self.0.is_some_and(|(_, checks)| !checks.is_empty())
+    }
+
     /// Follows a session event: a user message starts the checks over, counted from now.
     pub(crate) fn follow(&mut self, event: &super::SessionEvent) {
         if let super::SessionEvent::Message { role, .. } = event
