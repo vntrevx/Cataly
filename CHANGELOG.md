@@ -10,6 +10,10 @@
   platform, a new Antigravity lead must now connect its private bridge before
   taking over. If it can't connect, your active chat and saved selection
   stay unchanged.
+- If Antigravity resends the same pending permission request, Cataly keeps
+  one approval card. The card shows the review mode and trigger when
+  Antigravity reports them and closes when the tool call completes or fails.
+  Separate requests still need separate decisions.
 - No settings or database migration is needed. Permissions are unchanged.
 - The [Apple Silicon download](https://github.com/vntrevx/Cataly/releases/tag/v0.3.7)
   has Cataly's signed checksums but no Apple Developer ID signature or Apple
